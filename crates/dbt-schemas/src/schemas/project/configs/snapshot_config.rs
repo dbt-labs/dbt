@@ -857,6 +857,7 @@ impl From<ProjectSnapshotConfig> for SnapshotConfig {
                 auto_liquid_cluster: config.auto_liquid_cluster,
                 zorder: config.zorder,
                 skip_optimize: config.skip_optimize,
+                skip_merge_on_empty_source: None,
                 clustered_by: config.clustered_by,
                 buckets: config.buckets,
                 catalog: config.catalog,
