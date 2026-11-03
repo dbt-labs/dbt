@@ -7,9 +7,12 @@ use dbt_adapter_core::AdapterType;
 /// which handle identifiers.
 pub fn escape_string_literal(s: &str, backend: AdapterType) -> String {
     match backend {
-        AdapterType::Snowflake | AdapterType::Redshift | AdapterType::Postgres => {
-            s.replace('\\', "\\\\").replace('\'', "''")
-        }
+        // MySQL-family (SingleStore) literals also treat `\` as an escape character in the
+        // default sql_mode, so a trailing `\` would swallow the closing quote.
+        AdapterType::Snowflake
+        | AdapterType::Redshift
+        | AdapterType::Postgres
+        | AdapterType::SingleStore => s.replace('\\', "\\\\").replace('\'', "''"),
         AdapterType::Bigquery
         | AdapterType::Databricks
         | AdapterType::Spark
@@ -133,6 +136,7 @@ mod tests {
             AdapterType::Snowflake,
             AdapterType::Redshift,
             AdapterType::Postgres,
+            AdapterType::SingleStore,
         ] {
             for value in values {
                 let escaped = escape_string_literal(value, backend);
@@ -156,5 +160,15 @@ mod tests {
                 assert_eq!(unescape_backslash_literal(&escaped), value);
             }
         }
+    }
+
+    #[test]
+    fn singlestore_escape_string_literal_escapes_backslashes() {
+        let e = |s: &str| escape_string_literal(s, AdapterType::SingleStore);
+        assert_eq!(e("o'brien"), "o''brien");
+        assert_eq!(e("trailing\\"), "trailing\\\\");
+        assert_eq!(e("\\' or 1=1 -- "), "\\\\'' or 1=1 -- ");
+        // Other backends keep plain ANSI doubling.
+        assert_eq!(escape_string_literal("a\\b", AdapterType::DuckDB), "a\\b");
     }
 }
