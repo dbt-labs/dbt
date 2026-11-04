@@ -11,7 +11,7 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: [(
         &str, // version
     ),
     &str, // checksum
-); 464] = [
+); 474] = [
     (
         ("bigquery", "apple-darwin", "aarch64", "0.21.0.dev+dbt0.21.10"),
         "07c3a53a87d2304f37bcb5dedb9596432c5fed8e7f3403dfa9f1d5912e523aa8",
@@ -67,6 +67,10 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: [(
     (
         ("bigquery", "apple-darwin", "aarch64", "0.21.0.dev+dbt0.21.23"),
         "a25b18cdd1ff0f44c4f811976d5de42828137e92f127b1b3e0d7ccd88025ebdf",
+    ),
+    (
+        ("bigquery", "apple-darwin", "aarch64", "0.21.0.dev+dbt0.21.25"),
+        "4a0deaff09e94a2e8fe7d40aa8a156fe277f3f58b282c95b583953953ae2ddd6",
     ),
     (
         ("bigquery", "apple-darwin", "aarch64", "0.21.0.dev+dbt0.21.8"),
@@ -133,6 +137,10 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: [(
         "4cf259f78fb6e327c0235e388ff285cf2df78925b91889a0637ed06938b294b3",
     ),
     (
+        ("bigquery", "apple-darwin", "x86_64", "0.21.0.dev+dbt0.21.25"),
+        "fcb285331416829c67926e38a4d52cdde06b9b1aa911d64778fcef9882ac7af3",
+    ),
+    (
         ("bigquery", "apple-darwin", "x86_64", "0.21.0.dev+dbt0.21.8"),
         "346f3a916575f08bdba98d6dd6bc69df5d70d197e614cca25213ec839a4bb1b4",
     ),
@@ -195,6 +203,10 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: [(
     (
         ("bigquery", "manylinux_2_17-linux-gnu", "aarch64", "0.21.0.dev+dbt0.21.23"),
         "71a64617f9e7cdaeabda9860b9b5b8903957af4fc3d52efc6b6e6a14863070fb",
+    ),
+    (
+        ("bigquery", "manylinux_2_17-linux-gnu", "aarch64", "0.21.0.dev+dbt0.21.25"),
+        "d958ce12ff67ecc61ddb20fef915540826b140139c662353c4839443da7c6d5a",
     ),
     (
         ("bigquery", "manylinux_2_17-linux-gnu", "aarch64", "0.21.0.dev+dbt0.21.8"),
@@ -261,6 +273,10 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: [(
         "dda4cada31b060d76dd114e92ba29e197a9c7311aa3cd97306e3e05c31f9b39c",
     ),
     (
+        ("bigquery", "manylinux_2_17-linux-gnu", "x86_64", "0.21.0.dev+dbt0.21.25"),
+        "2a7bb0a2563297a74d3e299c9583c3aa796d2b7a082b28280d3e5d15d0fde2b5",
+    ),
+    (
         ("bigquery", "manylinux_2_17-linux-gnu", "x86_64", "0.21.0.dev+dbt0.21.8"),
         "9d1ff67cde78b73bd5cc28b2f5ab4b853c3b4b598d99f7c9f1140b8111bf126b",
     ),
@@ -325,6 +341,10 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: [(
         "97951eedbdeb95f61ac6c2c1fc17f740bbd338e63cc2ac88102120e5bf2e33fe",
     ),
     (
+        ("bigquery", "pc-windows-msvc", "x86_64", "0.21.0.dev+dbt0.21.25"),
+        "a7e10b6bf6ddda5dabe4f5b2717622f4b5e01d0355d40f668fd6ac32aaac8d07",
+    ),
+    (
         ("bigquery", "pc-windows-msvc", "x86_64", "0.21.0.dev+dbt0.21.8"),
         "ecf0127dfcc50f2917fbff4de9022f370b2f1caf44ab75ea01846d4a81990e60",
     ),
@@ -347,6 +367,10 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: [(
     (
         ("bigquery_foundry", "apple-darwin", "aarch64", "0.21.0.dev+dbt0.1.11"),
         "23e2371766a9865a41c174be8c48e2f32219e39e5386adeca2a8e9cd16560f93",
+    ),
+    (
+        ("bigquery_foundry", "apple-darwin", "aarch64", "0.21.0.dev+dbt0.1.13"),
+        "b60b6b8397b1d2d30061cfc9ff9e0ee387d2e0220fbc6bc89198c889b6840dcc",
     ),
     (
         ("bigquery_foundry", "apple-darwin", "aarch64", "0.21.0.dev+dbt0.1.2"),
@@ -389,6 +413,10 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: [(
         "e87a85f1834090ecbeec92a17b6388572b7dadec503d8368ca3cac773a4f6ab7",
     ),
     (
+        ("bigquery_foundry", "apple-darwin", "x86_64", "0.21.0.dev+dbt0.1.13"),
+        "6aab5254c5cb530c85c5acadebaf3b0913476e733e5c1197c23052909702e775",
+    ),
+    (
         ("bigquery_foundry", "apple-darwin", "x86_64", "0.21.0.dev+dbt0.1.2"),
         "97daa176420cfef4d9a806eea42e503054235811d09f7195e5a3939948a27709",
     ),
@@ -427,6 +455,10 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: [(
     (
         ("bigquery_foundry", "manylinux_2_17-linux-gnu", "aarch64", "0.21.0.dev+dbt0.1.11"),
         "43ea3bf437da57e5ce2de090cb9fa6972e706c4b7a6e7af6bd009b4c5d3e1fcb",
+    ),
+    (
+        ("bigquery_foundry", "manylinux_2_17-linux-gnu", "aarch64", "0.21.0.dev+dbt0.1.13"),
+        "fb911e7bcf32d603848ca3ed4073cd4224e974cbcb7d1a871d69e8d8bb43bef7",
     ),
     (
         ("bigquery_foundry", "manylinux_2_17-linux-gnu", "aarch64", "0.21.0.dev+dbt0.1.2"),
@@ -469,6 +501,10 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: [(
         "43617c60692386d611e70b4fa07652e21fb6762de0ab6b711b64ee73c0caca09",
     ),
     (
+        ("bigquery_foundry", "manylinux_2_17-linux-gnu", "x86_64", "0.21.0.dev+dbt0.1.13"),
+        "cfafd2d656d51028c7e5be918efa3d495f1cdf2cfdb7bbd0af88a044d7e1b2de",
+    ),
+    (
         ("bigquery_foundry", "manylinux_2_17-linux-gnu", "x86_64", "0.21.0.dev+dbt0.1.2"),
         "2fef98ce41f955153ac8bcca27c647e2d241150facfdd5e59952286c6d6ee6fe",
     ),
@@ -507,6 +543,10 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: [(
     (
         ("bigquery_foundry", "pc-windows-msvc", "x86_64", "0.21.0.dev+dbt0.1.11"),
         "6dbc191e90b27a84c59e7758b9d4fe854ebaf1d7db3ea7256e8bf40051784b2c",
+    ),
+    (
+        ("bigquery_foundry", "pc-windows-msvc", "x86_64", "0.21.0.dev+dbt0.1.13"),
+        "0dbb8dac70a7dd28908197319ed2e05e0c176ca104c7688b992fd0d461e64405",
     ),
     (
         ("bigquery_foundry", "pc-windows-msvc", "x86_64", "0.21.0.dev+dbt0.1.2"),
