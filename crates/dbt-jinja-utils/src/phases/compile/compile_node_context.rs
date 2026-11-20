@@ -22,7 +22,9 @@ use std::{
 
 use dbt_jinja_ctx::{CompileNodeCtx, JinjaObject, MacroLookupContext, to_jinja_btreemap};
 
-use crate::phases::compile_and_run_context::{FunctionFunction, SourceFunction};
+use crate::phases::compile_and_run_context::{
+    FunctionFunction, SourceFunction, without_run_filter,
+};
 use dbt_schemas::schemas::project::ConfigKeys;
 
 use super::super::compile_and_run_context::RefFunction;
@@ -187,7 +189,7 @@ where
                 &None,
                 &None,
             )?;
-            this_relation
+            without_run_filter(this_relation)
         }
         NodeType::Model => {
             let ref_name = model.common().name.clone();

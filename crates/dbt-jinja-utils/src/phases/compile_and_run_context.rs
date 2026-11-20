@@ -560,6 +560,15 @@ fn for_caller(
     Ok(respelled.map_or(relation, RelationObject::into_value))
 }
 
+/// Unit tests replace their inputs with fixture rows, so `--empty` and `--sample` must not
+/// filter them (dbt-core ignores both for unit tests too).
+pub(crate) fn without_run_filter(relation: MinijinjaValue) -> MinijinjaValue {
+    let unfiltered = relation
+        .downcast_object_ref::<RelationObject>()
+        .map(|object| object.without_filter().into_value());
+    unfiltered.unwrap_or(relation)
+}
+
 impl Object for RefFunction {
     fn call(
         self: &Arc<Self>,
@@ -591,6 +600,10 @@ impl Object for RefFunction {
 
                 for listener in listeners {
                     listener.on_ref_or_source_resolved(&unique_id);
+                }
+
+                if self.validation_config.node_type == NodeType::UnitTest {
+                    return Ok(without_run_filter(resolved_relation));
                 }
 
                 // Apply microbatch filtering if we have a microbatch context and
@@ -832,6 +845,10 @@ impl Object for SourceFunction {
                 }
 
                 self.validate_dependency(&unique_id, &source_name, &table_name)?;
+
+                if self.validation_config.node_type == NodeType::UnitTest {
+                    return Ok(without_run_filter(relation));
+                }
 
                 // Apply microbatch filtering if we have a microbatch context and
                 // the referenced source has event_time configured
@@ -1410,5 +1427,102 @@ mod tests {
                 .is_err()
         );
         assert!(ctx.is_empty());
+    }
+
+    /// A resolver built for `--empty` with one Snowflake model and one source.
+    fn empty_run_resolver() -> Arc<dyn NodeResolverTracker> {
+        use crate::node_resolver::NodeResolver;
+        use dbt_schemas::schemas::common::DbtMaterialization;
+        use dbt_schemas::schemas::relations::DEFAULT_RESOLVED_QUOTING;
+        use dbt_schemas::schemas::{DbtModel, DbtSource};
+        use dbt_schemas::state::ModelStatus;
+
+        let mut resolver = NodeResolver {
+            root_package_name: "pkg".to_string(),
+            run_filter: RunFilter {
+                empty: true,
+                sample: None,
+            },
+            ..Default::default()
+        };
+
+        let mut model = DbtModel::default();
+        model.__common_attr__.unique_id = "model.pkg.upstream".to_string();
+        model.__common_attr__.name = "upstream".to_string();
+        model.__common_attr__.package_name = "pkg".to_string();
+        model.__base_attr__.adapter = AdapterType::Snowflake;
+        model.__base_attr__.database = "d".to_string();
+        model.__base_attr__.schema = "s".to_string();
+        model.__base_attr__.alias = "upstream".to_string();
+        model.__base_attr__.materialized = DbtMaterialization::Table;
+        model.__base_attr__.quoting = DEFAULT_RESOLVED_QUOTING;
+        resolver
+            .insert_ref(&model, ModelStatus::Enabled, false)
+            .unwrap();
+
+        let mut source = DbtSource::default();
+        source.__common_attr__.unique_id = "source.pkg.raw.orders".to_string();
+        source.__common_attr__.name = "orders".to_string();
+        source.__common_attr__.package_name = "pkg".to_string();
+        source.__base_attr__.database = "d".to_string();
+        source.__base_attr__.schema = "raw".to_string();
+        source.__base_attr__.alias = "orders".to_string();
+        source.__base_attr__.quoting = DEFAULT_RESOLVED_QUOTING;
+        source.__source_attr__.identifier = "orders".to_string();
+        source.__source_attr__.source_name = "raw".to_string();
+        resolver
+            .insert_source("pkg", &source, AdapterType::Snowflake, ModelStatus::Enabled)
+            .unwrap();
+
+        Arc::new(resolver)
+    }
+
+    fn render_ref_and_source(node_type: NodeType) -> String {
+        let resolver = empty_run_resolver();
+        let runtime_config = Arc::new(DbtRuntimeConfig::default());
+        let validation_config = DependencyValidationConfig {
+            node_type,
+            ..DependencyValidationConfig::new_unvalidated()
+        };
+        let ref_fn = RefFunction::new_with_validation(
+            resolver.clone(),
+            "pkg".to_string(),
+            runtime_config.clone(),
+            validation_config.clone(),
+            "unit_test.pkg.downstream.t".to_string(),
+            AdapterType::Snowflake,
+        );
+        let source_fn = SourceFunction::new_with_validation(
+            resolver,
+            "pkg".to_string(),
+            runtime_config,
+            validation_config,
+        );
+        minijinja::Environment::new()
+            .render_str(
+                "{{ ref('upstream') }} {{ source('raw', 'orders') }}",
+                minijinja::context! {
+                    ref => MinijinjaValue::from_object(ref_fn),
+                    source => MinijinjaValue::from_object(source_fn),
+                },
+                &[],
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn unit_test_ref_and_source_ignore_empty() {
+        assert_eq!(
+            render_ref_and_source(NodeType::UnitTest),
+            r#""d"."s"."upstream" "d"."raw"."orders""#
+        );
+    }
+
+    #[test]
+    fn model_ref_and_source_keep_empty() {
+        assert_eq!(
+            render_ref_and_source(NodeType::Model),
+            r#"(select * from "d"."s"."upstream" where false limit 0) (select * from "d"."raw"."orders" where false limit 0)"#
+        );
     }
 }
