@@ -2901,6 +2901,7 @@ dependencies = [
  "dbt-flags",
  "dbt-frontend-common",
  "dbt-fusion-workspace-hack",
+ "dbt-jinja-vars",
  "dbt-runtime",
  "dbt-telemetry",
  "dbt-test-primitives",
