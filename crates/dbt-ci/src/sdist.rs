@@ -172,18 +172,30 @@ fn check_wheel_metadata_agrees(spec: &Spec, filename: &str, wheel: &[u8]) -> Res
     Ok(())
 }
 
+/// The first entry name in `archive` that matches `matches`. Fails on an entry
+/// name that zip cannot decode.
+fn find_entry_name<R: std::io::Read + std::io::Seek>(
+    archive: &zip::ZipArchive<R>,
+    matches: impl Fn(&str) -> bool,
+) -> Result<Option<String>> {
+    for name in archive.file_names() {
+        let name = name?;
+        if matches(&name) {
+            return Ok(Some(name.into_owned()));
+        }
+    }
+    Ok(None)
+}
+
 /// The `*.dist-info/METADATA` bytes from a wheel held in memory.
 fn wheel_metadata(wheel: &[u8]) -> Result<Option<Vec<u8>>> {
     let mut archive = zip::ZipArchive::new(Cursor::new(wheel)).context("open wheel as zip")?;
-    let name = archive
-        .file_names()
-        .find(|n| {
-            n.ends_with("/METADATA")
-                && n.split('/')
-                    .next()
-                    .is_some_and(|d| d.ends_with(".dist-info"))
-        })
-        .map(str::to_string);
+    let name = find_entry_name(&archive, |n| {
+        n.ends_with("/METADATA")
+            && n.split('/')
+                .next()
+                .is_some_and(|d| d.ends_with(".dist-info"))
+    })?;
     let Some(name) = name else {
         return Ok(None);
     };

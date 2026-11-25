@@ -546,7 +546,7 @@ tempfile = "3.2.0"
 term_size = "0.3.1"
 walkdir = "2.4.0"
 xshell = "0.2.7"
-zip = "8.3.0"
+zip = "9.8.2"
 
 # async + threading
 astral-tokio-tar = { version = "0.6.4" }
