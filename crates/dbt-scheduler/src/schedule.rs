@@ -628,6 +628,24 @@ impl EvalResult {
     }
 }
 
+/// Expand indirect selections while retaining unresolved cautious candidates.
+fn expand_indirect_selection_with_pending(
+    selected: &BTreeSet<String>,
+    mode: IndirectSelection,
+    deps: &BTreeMap<String, BTreeSet<String>>,
+    nodes: &Nodes,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let (expanded, indirect) = expand_selection(selected, mode, deps, nodes);
+    let mut pending_cautious = if mode == IndirectSelection::Cautious {
+        indirect.clone()
+    } else {
+        BTreeSet::new()
+    };
+    let selected = incorporate_indirect_nodes(expanded, indirect, deps, nodes, mode);
+    pending_cautious.retain(|id| !selected.contains(id));
+    (selected, pending_cautious)
+}
+
 /// Evaluate a `SelectExpression`, preserving the scope of nested `exclude:` handling
 /// blocks and expanding indirect selections before diffing.
 fn eval_selector(
@@ -760,14 +778,8 @@ fn eval_selector(
 
             // 3️⃣ indirect selection
             let mode = criteria.indirect.unwrap_or(IndirectSelection::Eager);
-            let (expanded, indirect) = expand_selection(&selected, mode, deps, nodes);
-            let mut pending_cautious = if mode == IndirectSelection::Cautious {
-                indirect.clone()
-            } else {
-                BTreeSet::new()
-            };
-            let mut selected = incorporate_indirect_nodes(expanded, indirect, deps, nodes, mode);
-            pending_cautious.retain(|id| !selected.contains(id));
+            let (mut selected, mut pending_cautious) =
+                expand_indirect_selection_with_pending(&selected, mode, deps, nodes);
 
             // 4️⃣ nested exclude inside this atom
             if let Some(ex) = &criteria.exclude {
@@ -873,14 +885,8 @@ fn eval_selector_method(
 
     // Indirect selection
     let mode = criteria.indirect.unwrap_or(IndirectSelection::Eager);
-    let (expanded, indirect) = expand_selection(&selected, mode, deps, nodes);
-    let mut pending_cautious = if mode == IndirectSelection::Cautious {
-        indirect.clone()
-    } else {
-        BTreeSet::new()
-    };
-    let mut selected = incorporate_indirect_nodes(expanded, indirect, deps, nodes, mode);
-    pending_cautious.retain(|id| !selected.contains(id));
+    let (mut selected, mut pending_cautious) =
+        expand_indirect_selection_with_pending(&selected, mode, deps, nodes);
 
     // Nested exclude
     if let Some(ex) = &criteria.exclude {
