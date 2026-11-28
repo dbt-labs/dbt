@@ -628,6 +628,35 @@ impl EvalResult {
     }
 }
 
+/// Apply graph operators using multi-source traversal.
+fn expand_graph_operators(
+    mut selected: BTreeSet<String>,
+    criteria: &dbt_common::node_selector::SelectionCriteria,
+    deps: &BTreeMap<String, BTreeSet<String>>,
+    nodes: &Nodes,
+) -> BTreeSet<String> {
+    if criteria.parents_depth.is_some() || criteria.children_depth.is_some() {
+        let mut expanded = selected.clone();
+
+        // Traverse upstream from all selected seeds.
+        if let Some(depth) = criteria.parents_depth {
+            expanded.extend(multi_source_bfs(deps, &selected, depth));
+        }
+
+        // Reverse the graph once for downstream traversal.
+        if let Some(depth) = criteria.children_depth {
+            let rev_deps = selection_children(deps, nodes);
+            expanded.extend(multi_source_bfs(&rev_deps, &selected, depth));
+        }
+
+        selected = expanded;
+    } else if criteria.childrens_parents {
+        selected = collect_childrens_parents(deps, nodes, &selected);
+    }
+
+    selected
+}
+
 /// Expand indirect selections while retaining unresolved cautious candidates.
 fn expand_indirect_selection_with_pending(
     selected: &BTreeSet<String>,
@@ -741,7 +770,7 @@ fn eval_selector(
             }
 
             // 1️⃣ base filter
-            let mut selected = filter_select_criteria_with_state_selector_results(
+            let selected = filter_select_criteria_with_state_selector_results(
                 nodes,
                 criteria,
                 previous_state,
@@ -755,26 +784,7 @@ fn eval_selector(
             // re-reverses the entire graph and re-walks overlapping sub-trees
             // for every seed), we perform a single BFS from all seeds at once
             // in each direction.  This reduces O(S × (V+E)) to O(V+E).
-            if criteria.parents_depth.is_some() || criteria.children_depth.is_some() {
-                let mut expanded = selected.clone();
-
-                // "+foo" — upstream: follow dep edges from all seeds
-                if let Some(depth) = criteria.parents_depth {
-                    expanded.extend(multi_source_bfs(deps, &selected, depth));
-                }
-
-                // "foo+" — downstream: reverse the graph once, then BFS
-                if let Some(depth) = criteria.children_depth {
-                    let rev_deps = selection_children(deps, nodes);
-                    expanded.extend(multi_source_bfs(&rev_deps, &selected, depth));
-                }
-
-                selected = expanded;
-            } else if criteria.childrens_parents {
-                // collect all lowest level descendants of the selected nodes
-                // then get all their anscestors
-                selected = collect_childrens_parents(deps, nodes, &selected);
-            }
+            let selected = expand_graph_operators(selected, criteria, deps, nodes);
 
             // 3️⃣ indirect selection
             let mode = criteria.indirect.unwrap_or(IndirectSelection::Eager);
@@ -866,22 +876,10 @@ fn eval_selector_method(
     }
 
     combined.reconsider_cautious(deps, nodes);
-    let mut selected = combined.into_final();
+    let selected = combined.into_final();
 
     // Apply graph operators on the combined result
-    if criteria.parents_depth.is_some() || criteria.children_depth.is_some() {
-        let mut expanded = selected.clone();
-        if let Some(depth) = criteria.parents_depth {
-            expanded.extend(multi_source_bfs(deps, &selected, depth));
-        }
-        if let Some(depth) = criteria.children_depth {
-            let rev_deps = selection_children(deps, nodes);
-            expanded.extend(multi_source_bfs(&rev_deps, &selected, depth));
-        }
-        selected = expanded;
-    } else if criteria.childrens_parents {
-        selected = collect_childrens_parents(deps, nodes, &selected);
-    }
+    let selected = expand_graph_operators(selected, criteria, deps, nodes);
 
     // Indirect selection
     let mode = criteria.indirect.unwrap_or(IndirectSelection::Eager);
