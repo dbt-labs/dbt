@@ -6,7 +6,8 @@ use crate::sql_types::{SdfSchema, arrow_schema_to_sdf_schema};
 use crate::time_machine::{
     args_fetch_view_definitions, args_freshness, args_freshness_all_in_schema,
     args_list_relations_in_parallel, args_list_relations_schemas,
-    args_list_relations_schemas_by_patterns, args_list_udfs, with_time_machine_metadata_wrapper,
+    args_list_relations_schemas_by_patterns, args_list_udfs, args_stage_last_modified,
+    with_time_machine_metadata_wrapper,
 };
 use crate::{AdapterEngine, metadata::*};
 
@@ -124,9 +125,9 @@ pub trait MetadataAdapter: Send + Sync {
             .map(|node| {
                 create_relation(
                     adapter_type,
-                    node.database(),
-                    node.schema(),
-                    Some(node.alias()),
+                    node.database().to_string(),
+                    node.schema().to_string(),
+                    Some(node.alias().to_string()),
                     None,
                     node.quoting(),
                 )
@@ -637,6 +638,41 @@ pub trait MetadataAdapter: Send + Sync {
         )
     }
 
+    /// The newest last modified time, in epoch milliseconds, of the files each
+    /// stage's `LIST` statement returns, keyed by [`StageListing::name`].
+    ///
+    /// A stage maps to `None` when it has no files or its `LIST` failed; a
+    /// failure also emits a warning.
+    ///
+    /// The default implementation returns `NotSupported`; adapters with
+    /// stages override it.
+    fn stage_last_modified_inner<'a>(
+        &'a self,
+        _stages: &'a [StageListing],
+        _token: CancellationToken,
+    ) -> AsyncAdapterResult<'a, BTreeMap<String, Option<i64>>> {
+        Box::pin(async {
+            Err(Cancellable::Error(AdapterError::new(
+                AdapterErrorKind::NotSupported,
+                "stage_last_modified is not supported by this adapter",
+            )))
+        })
+    }
+
+    /// Public, time-machine-recorded wrapper around `stage_last_modified_inner`.
+    fn stage_last_modified<'a>(
+        &'a self,
+        stages: &'a [StageListing],
+        token: CancellationToken,
+    ) -> AsyncAdapterResult<'a, BTreeMap<String, Option<i64>>> {
+        with_time_machine_metadata_wrapper(
+            "global",
+            "stage_last_modified",
+            args_stage_last_modified(stages.iter().map(|stage| &stage.list_sql)),
+            self.stage_last_modified_inner(stages, token),
+        )
+    }
+
     /// Returns `(referenced, dependent)` edges for the relation-cache
     /// dependency graph. Default: empty (no native pg_depend-style query).
     fn fetch_relation_dependency_links_inner<'a>(
@@ -659,7 +695,7 @@ pub(crate) fn group_relations_by_resolved_database_schema(
         let database = relation.database_as_resolved_str().unwrap_or_default();
         let schema = relation.schema_as_resolved_str().unwrap_or_default();
         groups
-            .entry((database, schema))
+            .entry((database.into_owned(), schema.into_owned()))
             .or_default()
             .push(Arc::clone(relation));
     }
@@ -758,7 +794,7 @@ pub fn create_schemas_if_not_exists(
         )?;
         let res =
         match execute_macro(state, &[RelationObject::new(Arc::from(mock_relation)).into_value()], "create_schema") {
-            Ok(_) => Ok(()),
+            Ok(_) => adapter.commit_open_transaction(state, CancellationToken::never_cancels()),
             Err(e) => {
                 if metadata_adapter.is_permission_error(&e) {
                     Ok(())

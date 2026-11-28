@@ -2,8 +2,14 @@ pub mod column_resolution;
 pub mod constraint;
 pub mod error;
 pub mod expr;
+pub mod fix;
 pub mod ident;
+pub mod listener;
+pub mod result;
 pub mod span;
+pub mod stage_ref;
+pub mod table_functions;
+pub mod table_ref;
 pub mod types;
 pub mod utils;
 

@@ -1,8 +1,10 @@
 use crate::AdapterResponse;
 use crate::adapter::adapter_impl::AdapterImpl;
+use crate::connection::ConnectionGuard;
 use crate::engine::Options;
 use adbc_core::options::OptionValue;
 
+use dbt_adbc::QueryCtx;
 use dbt_adbc::bigquery::{
     CREATE_BATCH_REQ_BATCH_ID, CREATE_BATCH_REQ_BATCH_YML, CREATE_BATCH_REQ_PARENT,
     CREATE_NOTEBOOK_EXECUTE_JOB_REQ_GSC_BUCKET, CREATE_NOTEBOOK_EXECUTE_JOB_REQ_GSC_PATH,
@@ -13,11 +15,11 @@ use dbt_adbc::bigquery::{
     DATAPROC_SUBMIT_JOB_REQ_CLUSTER_NAME, DATAPROC_SUBMIT_JOB_REQ_GCS_PATH, WRITE_GCS_BUCKET,
     WRITE_GCS_CONTENT, WRITE_GCS_OBJECT_NAME,
 };
-use dbt_adbc::{Connection, QueryCtx};
 use dbt_common::cancellation::CancellationToken;
 use dbt_common::{AdapterError, AdapterErrorKind, AdapterResult};
 use dbt_yaml::Value::Mapping;
 use dbt_yaml::{Error, Value as YmlValue};
+use minijinja::value::Object;
 use minijinja::{State, Value};
 use uuid::Uuid;
 
@@ -31,10 +33,10 @@ enum SubmissionMethod {
     BigFrames,
 }
 
-pub struct JobContext<'a> {
+pub struct JobContext<'a, 'c> {
     pub adapter: &'a AdapterImpl,
     pub ctx: &'a QueryCtx,
-    pub conn: &'a mut dyn Connection,
+    pub conn: &'a mut ConnectionGuard<'c>,
     pub config: &'a Value,
     pub token: CancellationToken,
 }
@@ -79,7 +81,7 @@ impl SubmissionMethod {
 pub fn submit_python_job(
     adapter: &AdapterImpl,
     ctx: &QueryCtx,
-    conn: &'_ mut dyn Connection,
+    conn: &mut ConnectionGuard<'_>,
     _state: &State,
     model: &Value,
     compiled_code: &str,
@@ -149,8 +151,21 @@ pub fn submit_python_job(
     )
     .ok_or_else(|| AdapterError::new(AdapterErrorKind::Internal, "Invalid submission method"))?;
 
-    let job_execution_timeout = adapter
+    let enforce_job_config = adapter
+        .behavior_object()
+        .get_value(&Value::from("bigquery_enforce_job_config"))
+        .is_some_and(|flag| flag.is_true());
+    let timeout_key = if adapter
         .get_db_config("job_execution_timeout_seconds")
+        .is_none()
+        && enforce_job_config
+    {
+        "timeout_seconds"
+    } else {
+        "job_execution_timeout_seconds"
+    };
+    let job_execution_timeout = adapter
+        .get_db_config(timeout_key)
         .map(|v| v.to_string())
         .map(|v| {
             v.parse::<i64>()
@@ -306,7 +321,7 @@ fn submit_cluster_job(
         ),
         (
             DATAPROC_POOLING_TIMEOUT.to_string(),
-            OptionValue::String(params.timeout.to_string()),
+            OptionValue::Int(params.timeout),
         ),
         (
             DATAPROC_SUBMIT_JOB_REQ_CLUSTER_NAME.to_string(),
@@ -373,7 +388,7 @@ fn submit_serverless_job(
         ),
         (
             DATAPROC_POOLING_TIMEOUT.to_string(),
-            OptionValue::String(params.timeout.to_string()),
+            OptionValue::Int(params.timeout),
         ),
     ];
 
@@ -495,7 +510,7 @@ fn submit_bigframes_job(
         ),
         (
             DATAPROC_POOLING_TIMEOUT.to_string(),
-            OptionValue::String(params.timeout.to_string()),
+            OptionValue::Int(params.timeout),
         ),
     ];
 

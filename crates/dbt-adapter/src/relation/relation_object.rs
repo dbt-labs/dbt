@@ -72,10 +72,13 @@ impl RelationObject {
     /// This is used for microbatch execution to filter refs by event_time.
     pub fn with_filter(&self, run_filter: RunFilter, event_time: Option<String>) -> Self {
         let empty = run_filter.empty || self.run_filter.as_ref().is_some_and(|f| f.empty);
+        let empty_marker =
+            run_filter.empty_marker || self.run_filter.as_ref().is_some_and(|f| f.empty_marker);
         Self {
             relation: self.relation.clone(),
             run_filter: Some(RunFilter {
                 empty,
+                empty_marker,
                 ..run_filter
             }),
             event_time,
@@ -89,6 +92,27 @@ impl RelationObject {
             run_filter: self.run_filter.clone(),
             event_time: self.event_time.clone(),
         }
+    }
+
+    /// This relation for `adapter_type`: its components (in the case its own adapter renders),
+    /// type, quote policy and run filter, with that adapter's quote character and include policy.
+    pub fn for_adapter(&self, adapter_type: AdapterType) -> Result<Self, minijinja::Error> {
+        let relation = &self.relation;
+        let (database, schema, identifier) = canonical_relation_parts(
+            Some(relation.adapter_type()),
+            relation.database().unwrap_or_default(),
+            relation.schema().unwrap_or_default(),
+            relation.identifier().unwrap_or_default(),
+        );
+        let rebuilt = do_create_relation(
+            adapter_type,
+            database,
+            schema,
+            Some(identifier),
+            relation.relation_type(),
+            relation.quote_policy(),
+        )?;
+        Ok(self.with_relation(rebuilt.into()))
     }
 
     pub fn has_filter(&self) -> bool {
@@ -149,6 +173,34 @@ impl RelationObject {
             })?;
         Ok(Value::from(dbx.render_constraints_for_create()))
     }
+}
+
+/// Parse a relation type string from user Jinja.
+pub(crate) fn parse_relation_type(s: &str) -> Result<RelationType, minijinja::Error> {
+    RelationType::try_from(s).map_err(|_| {
+        minijinja::Error::new(
+            minijinja::ErrorKind::InvalidArgument,
+            format!("'{s}' is not a valid relation type"),
+        )
+    })
+}
+
+/// Parse an optional Jinja `type` argument; none/undefined means unset.
+pub(crate) fn parse_relation_type_value(
+    value: Option<Value>,
+) -> Result<Option<RelationType>, minijinja::Error> {
+    value
+        .filter(|v| !v.is_none() && !v.is_undefined())
+        .map(|v| {
+            let s = v.as_str().ok_or_else(|| {
+                minijinja::Error::new(
+                    minijinja::ErrorKind::InvalidArgument,
+                    "'type' must be a string",
+                )
+            })?;
+            parse_relation_type(s)
+        })
+        .transpose()
 }
 
 /// Always returns the unfiltered relation string (via [`BaseRelation::render_self_as_str`]),
@@ -230,7 +282,8 @@ impl Object for RelationObject {
                 iter.finish()?;
                 let relation_type = relation_type
                     .filter(|s| !s.is_empty())
-                    .map(RelationType::from);
+                    .map(parse_relation_type)
+                    .transpose()?;
                 self.derivative(suffix, relation_type, interpret_suffix_as_full_identifier)
                     .map(|r| Value::from_object(RelationObject::new(r)))
             }
@@ -259,13 +312,7 @@ impl Object for RelationObject {
                 let relation_type_val: Option<Value> =
                     args.consume_optional_only_from_kwargs("type");
                 let location: Option<String> = args.consume_optional_only_from_kwargs("location");
-                let relation_type = relation_type_val.and_then(|v| {
-                    if v.is_none() || v.is_undefined() {
-                        None
-                    } else {
-                        v.as_str().map(RelationType::from)
-                    }
-                });
+                let relation_type = parse_relation_type_value(relation_type_val)?;
                 self.incorporate(path, relation_type, location)
                     .map(|r| Value::from_object(self.with_relation(r)))
             }
@@ -358,6 +405,7 @@ impl Object for RelationObject {
             Some("identifier") | Some("name") | Some("table") => {
                 Some(Value::from(self.identifier()))
             }
+            Some("quote_policy") => Some(Value::from_serialize(self.quote_policy())),
 
             Some("is_table") => Some(Value::from(self.is_table())),
             Some("is_delta") => Some(Value::from(self.is_delta())),
@@ -399,6 +447,8 @@ impl Object for RelationObject {
                 Some(Value::from(RelationType::MaterializedView.to_string()))
             }
             Some("Table") => Some(Value::from(RelationType::Table.to_string())),
+            // `this.incorporate(type=this.Function)` in the function materialization reads this.
+            Some("Function") => Some(Value::from(RelationType::Function.to_string())),
             Some("DynamicTable") => Some(Value::from(RelationType::DynamicTable.to_string())),
             Some("InteractiveTable") => {
                 Some(Value::from(RelationType::InteractiveTable.to_string()))
@@ -594,14 +644,17 @@ pub fn create_relation_from_source(
         .clone()
         .unwrap_or(database);
 
-    if adapter_type == AdapterType::DuckDB
-        && let Some(external) = duckdb_external_location_for_source(source)?
-    {
-        return Ok(Box::new(
-            Relation::new(AdapterType::DuckDB, database, schema, identifier)
-                .with_quoting(custom_quoting)
-                .with_external(external),
-        ));
+    match adapter_type {
+        AdapterType::DuckDB | AdapterType::MotherDuck => {
+            if let Some(external) = duckdb_external_location_for_source(source)? {
+                return Ok(Box::new(
+                    Relation::new(adapter_type, database, schema, identifier)
+                        .with_quoting(custom_quoting)
+                        .with_external(external),
+                ));
+            }
+        }
+        _ => {}
     }
 
     create_relation(
@@ -623,8 +676,8 @@ pub fn create_relation_from_node(
     if let Some(source) = node.as_any().downcast_ref::<DbtSource>() {
         return create_relation_from_source(
             adapter_type,
-            node.database(),
-            node.schema(),
+            node.database().to_string(),
+            node.schema().to_string(),
             node.base().alias.clone(), // all identifiers are consolidated to alias in InternalDbtNode
             node.quoting(),
             source,
@@ -633,8 +686,8 @@ pub fn create_relation_from_node(
 
     let mut relation = create_relation(
         adapter_type,
-        node.database(),
-        node.schema(),
+        node.database().to_string(),
+        node.schema().to_string(),
         Some(node.base().alias.clone()), // all identifiers are consolidated to alias in InternalDbtNode
         Some(RelationType::from(node.materialized())),
         node.quoting(),
@@ -895,7 +948,7 @@ impl Object for StaticBaseRelationObject {
                 iter.finish()?;
 
                 let local_config = minijinja_value_to_typed_struct::<InternalDbtNodeWrapper>(
-                    local_config_value.clone(),
+                    local_config_value,
                 )
                 .map_err(|e| {
                     minijinja::Error::new(
@@ -976,13 +1029,7 @@ pub trait StaticBaseRelation: fmt::Debug + Send + Sync {
             database,
             schema,
             identifier,
-            relation_type.and_then(|v: Value| {
-                if v.is_none() || v.is_undefined() {
-                    None
-                } else {
-                    Some(RelationType::from(v.as_str().unwrap_or_default()))
-                }
-            }),
+            parse_relation_type_value(relation_type)?,
             custom_quoting,
             temporary,
         )
@@ -1123,21 +1170,43 @@ mod tests {
         );
     }
 
+    // Takes the target's include policy: DuckDB drops a `main` database.
+    #[test]
+    fn for_adapter_respells_with_the_target_adapter() {
+        let databricks = RelationObject::new(Arc::new(
+            Relation::new(
+                AdapterType::Databricks,
+                "main".to_string(),
+                "sch".to_string(),
+                "up".to_string(),
+            )
+            .with_quoting(ResolvedQuoting::trues()),
+        ));
+        let duckdb = databricks.for_adapter(AdapterType::DuckDB).unwrap();
+        assert_eq!(duckdb.render_self_as_str(), r#""sch"."up""#);
+    }
+
     #[test]
     fn duckdb_source_external_location_formats_and_quotes_path() {
         let source = source_with_meta_location("data/{name}.csv");
 
-        let relation = create_relation_from_source(
-            AdapterType::DuckDB,
-            "main".to_string(),
-            "raw".to_string(),
-            "orders".to_string(),
-            DEFAULT_RESOLVED_QUOTING,
-            &source,
-        )
-        .unwrap();
+        for adapter_type in [AdapterType::DuckDB, AdapterType::MotherDuck] {
+            let relation = create_relation_from_source(
+                adapter_type,
+                "main".to_string(),
+                "raw".to_string(),
+                "orders".to_string(),
+                DEFAULT_RESOLVED_QUOTING,
+                &source,
+            )
+            .unwrap();
 
-        assert_eq!(relation.render_self_as_str(), "'data/orders.csv'");
+            assert_eq!(
+                relation.render_self_as_str(),
+                "'data/orders.csv'",
+                "{adapter_type:?}"
+            );
+        }
     }
 
     #[test]
@@ -1145,17 +1214,23 @@ mod tests {
         let mut source = source_with_meta_location("ignored/{name}.csv");
         source.deprecated_config.external_location = Some("read_csv('orders.csv')".to_string());
 
-        let relation = create_relation_from_source(
-            AdapterType::DuckDB,
-            "main".to_string(),
-            "raw".to_string(),
-            "orders".to_string(),
-            DEFAULT_RESOLVED_QUOTING,
-            &source,
-        )
-        .unwrap();
+        for adapter_type in [AdapterType::DuckDB, AdapterType::MotherDuck] {
+            let relation = create_relation_from_source(
+                adapter_type,
+                "main".to_string(),
+                "raw".to_string(),
+                "orders".to_string(),
+                DEFAULT_RESOLVED_QUOTING,
+                &source,
+            )
+            .unwrap();
 
-        assert_eq!(relation.render_self_as_str(), "read_csv('orders.csv')");
+            assert_eq!(
+                relation.render_self_as_str(),
+                "read_csv('orders.csv')",
+                "{adapter_type:?}"
+            );
+        }
     }
 
     #[test]
@@ -1361,6 +1436,36 @@ mod tests {
         );
     }
 
+    /// The function materialization builds its target with
+    /// `this.incorporate(type=this.Function)`. If `Function` were undefined, the
+    /// target would keep the node's unset type and GRANT statements could not
+    /// tell it is a function.
+    #[test]
+    fn function_type_name_is_exposed_and_incorporates() {
+        let relation = do_create_relation(
+            AdapterType::Snowflake,
+            "d".to_string(),
+            "s".to_string(),
+            Some("f".to_string()),
+            None,
+            DEFAULT_RESOLVED_QUOTING,
+        )
+        .unwrap();
+        let relation = Arc::new(RelationObject::new(relation.into()));
+
+        assert_eq!(
+            relation.get_value(&Value::from("Function")),
+            Some(Value::from("function"))
+        );
+
+        let mut env = minijinja::Environment::new();
+        env.add_global("this", Value::from_dyn_object(relation));
+        let rendered = env
+            .render_str("{{ this.incorporate(type=this.Function).type }}", (), &[])
+            .unwrap();
+        assert_eq!(rendered, "function");
+    }
+
     /// Asserts on `ErrorKind`, not the message: both this arm and the catch-all name the called
     /// method in their message text, so a message-only assertion would pass either way.
     #[test]
@@ -1386,6 +1491,26 @@ mod tests {
     }
 
     #[test]
+    fn relation_exposes_quote_policy() {
+        let relation = Relation::new(
+            AdapterType::Snowflake,
+            "db".to_string(),
+            "schema".to_string(),
+            "table".to_string(),
+        )
+        .with_quoting(ResolvedQuoting {
+            database: true,
+            schema: false,
+            identifier: true,
+        });
+        jinja_assert(
+            RelationObject::new(Arc::new(relation)),
+            "{{ obj.quote_policy.database }} {{ obj.quote_policy.schema }} {{ obj.quote_policy.identifier }}",
+            "True False True",
+        );
+    }
+
+    #[test]
     fn derived_relations_keep_microbatch_filter() {
         use chrono::{TimeZone, Utc};
         use dbt_schemas::filter::Sample;
@@ -1403,6 +1528,7 @@ mod tests {
             relation.into(),
             RunFilter {
                 empty: false,
+                empty_marker: false,
                 sample: Some(Sample {
                     start: Some(Utc.with_ymd_and_hms(2026, 7, 13, 0, 0, 0).unwrap()),
                     end: Some(Utc.with_ymd_and_hms(2026, 7, 14, 0, 0, 0).unwrap()),
@@ -1410,6 +1536,7 @@ mod tests {
             },
             Some("event_date".to_string()),
         );
+        let lakecompute = relation.for_adapter(AdapterType::LakeCompute).unwrap();
 
         jinja_assert(
             relation,
@@ -1427,6 +1554,11 @@ mod tests {
             (select * from "d"."s"."k" where event_date >= to_timestamp_tz('2026-07-13T00:00:00+00:00') and event_date < to_timestamp_tz('2026-07-14T00:00:00+00:00'))
             (select * from "d"."s" where event_date >= to_timestamp_tz('2026-07-13T00:00:00+00:00') and event_date < to_timestamp_tz('2026-07-14T00:00:00+00:00'))
             "#,
+        );
+        jinja_assert(
+            lakecompute,
+            "{{ obj }}",
+            r#"(select * from "d"."s"."i" where event_date >= '2026-07-13T00:00:00+00:00' and event_date < '2026-07-14T00:00:00+00:00')"#,
         );
     }
 
@@ -1521,6 +1653,27 @@ mod tests {
             derived.relation_type(),
             Some(RelationType::MaterializedView)
         );
+    }
+
+    #[test]
+    fn api_relation_create_rejects_bogus_type() {
+        let obj = create_static_relation(AdapterType::Postgres, DEFAULT_RESOLVED_QUOTING).unwrap();
+
+        let env = minijinja::Environment::new();
+        let state = State::new_for_env(&env);
+
+        let err = obj
+            .call_method(
+                &state,
+                "create",
+                &[Value::from(minijinja::value::Kwargs::from_iter([(
+                    "type",
+                    Value::from("bogus"),
+                )]))],
+                &[],
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), minijinja::ErrorKind::InvalidArgument);
     }
 
     #[test]

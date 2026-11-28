@@ -30,6 +30,7 @@ use dbt_tasks_core::test_aggregation::{
 use crate::barrier::BarrierTask;
 use crate::cloneable::RunCloneTask;
 use crate::cloneable::cloneable_task;
+use crate::injected::{InjectedRuns, InjectedTasks, TasksCtx};
 use crate::renderable::unit_test::build_unit_test_overrides_map;
 use crate::task::TasksForNodeFactory;
 
@@ -50,6 +51,21 @@ fn task_graph_phases_for_command(command: FsCommand) -> Option<&'static [TP]> {
         FsCommand::Show => Some(PHASES_RENDER_ANALYZE_SHOW),
         _ => None,
     }
+}
+
+/// The phases of `command`'s task graph, including a command that one of `injected` adds;
+/// `None` if it builds none.
+pub fn command_phases(
+    command: FsCommand,
+    injected: &[Arc<dyn InjectedTasks>],
+) -> Option<&'static [TP]> {
+    task_graph_phases_for_command(command).or_else(|| {
+        injected
+            .iter()
+            .filter_map(|tasks| tasks.command())
+            .find(|injected| command == FsCommand::Extension(injected.name))
+            .map(|injected| injected.phases)
+    })
 }
 
 fn command_uses_generic_test_aggregation(command: FsCommand) -> bool {
@@ -73,6 +89,7 @@ pub struct GraphBuilder {
     static_analysis_buckets: Arc<dyn StaticAnalysisBuckets>,
     tasks_for_node_factory: Arc<dyn TasksForNodeFactory>,
     compare_task_graph_builder: Option<Arc<dyn CompareTaskGraphBuilder>>,
+    injected_runs: InjectedRuns,
 }
 
 impl GraphBuilder {
@@ -81,6 +98,7 @@ impl GraphBuilder {
         static_analysis_buckets: Arc<dyn StaticAnalysisBuckets>,
         tasks_for_node_factory: Arc<dyn TasksForNodeFactory>,
         compare_task_graph_builder: Option<Arc<dyn CompareTaskGraphBuilder>>,
+        injected_runs: InjectedRuns,
     ) -> Self {
         let execute = Execute::from_compute_flag(arg.local_execution_backend);
         Self {
@@ -89,6 +107,7 @@ impl GraphBuilder {
             static_analysis_buckets,
             tasks_for_node_factory,
             compare_task_graph_builder,
+            injected_runs,
         }
     }
 
@@ -112,7 +131,13 @@ impl GraphBuilder {
             .contains(&OptimizeTestsOptions::TestAggregation)
             && command_uses_generic_test_aggregation(self.arg.command)
         {
-            create_generic_test_aggregation(&self.arg.io, schedule, nodes, self.execute)?
+            create_generic_test_aggregation(
+                &self.arg.io,
+                schedule,
+                nodes,
+                self.execute,
+                resolver_state.dbt_profile.default_adapter,
+            )?
         } else {
             None
         };
@@ -166,6 +191,29 @@ impl GraphBuilder {
                             self.static_analysis_buckets.as_ref(),
                             self.arg.infer_schemas_and_typeless,
                             aggregation,
+                            &self.injected_runs,
+                        )
+                    } else if let Some((phases, kinds)) = self.injected_runs.own_command() {
+                        // A command that a feature adds has tasks only for the nodes of that
+                        // feature's kinds.
+                        let mut task_schedule = schedule.clone();
+                        task_schedule.selected_nodes.retain(|unique_id| {
+                            nodes
+                                .injected
+                                .get(unique_id)
+                                .and_then(|node| node.injected_kind())
+                                .is_some_and(|kind| kinds.contains(&kind))
+                        });
+                        Self::build_phased_task_graph(
+                            &task_schedule,
+                            self.tasks_for_node_factory.as_ref(),
+                            nodes,
+                            self.execute,
+                            phases,
+                            self.static_analysis_buckets.as_ref(),
+                            self.arg.infer_schemas_and_typeless,
+                            None,
+                            &self.injected_runs,
                         )
                     } else {
                         // Freshness and `jinja-check` legitimately produce an
@@ -205,6 +253,7 @@ impl GraphBuilder {
         buckets: &dyn StaticAnalysisBuckets,
         infer_schemas: bool,
         generic_test_aggregation: Option<&GenericTestAggregation>,
+        injected_runs: &InjectedRuns,
     ) -> (DiGraph<Arc<dyn Task>, ()>, BTreeSet<String>) {
         // Build reverse dependencies map once for efficient propagation
         let reverse_deps = build_reverse_deps(&schedule.deps);
@@ -232,6 +281,7 @@ impl GraphBuilder {
             &unit_test_overrides_map,
             generic_test_aggregation,
             &reverse_deps,
+            injected_runs,
         );
 
         // Add phase transitions (e.g. render -> analyze -> run) for each node
@@ -641,6 +691,7 @@ fn initialize_graph(
     unit_test_overrides_map: &BTreeMap<String, UnitTestOverrides>,
     generic_test_aggregation: Option<&GenericTestAggregation>,
     reverse_deps: &HashMap<String, HashSet<String>>,
+    injected_runs: &InjectedRuns,
 ) -> (
     DiGraph<Arc<dyn Task>, ()>,
     BTreeMap<TP, BTreeMap<String, Arc<dyn Task>>>,
@@ -752,16 +803,27 @@ fn initialize_graph(
             analyzeable,
             runnable,
             showable,
-        } = tasks_for_node_factory.tasks_for_node(
-            unique_id,
-            nodes,
-            schedule,
-            execute,
-            &expected_node_phases,
-            generic_test_aggregation,
-            unit_test_overrides_map.get(unique_id),
-            reverse_deps,
-        );
+        } = match nodes.injected.get(unique_id) {
+            // The tasks of an injected node come from the run of its kind.
+            Some(node) => injected_runs.tasks_for_node(
+                node,
+                &TasksCtx {
+                    phases,
+                    nodes,
+                    selected: schedule.selected_nodes.contains(unique_id),
+                },
+            ),
+            None => tasks_for_node_factory.tasks_for_node(
+                unique_id,
+                nodes,
+                schedule,
+                execute,
+                &expected_node_phases,
+                generic_test_aggregation,
+                unit_test_overrides_map.get(unique_id),
+                reverse_deps,
+            ),
+        };
         if renderable.is_none() && analyzeable.is_none() && runnable.is_none() && showable.is_none()
         {
             if schedule.selected_nodes.contains(unique_id) {

@@ -86,15 +86,17 @@ writers accept that hook but do not know what a dbt `LogMessage` is.
 
 ## Middlewares
 
-Middleware order is intentional and is defined in `FsTraceConfig::build_layers`:
+Middleware order is intentional and is defined in `build_shared_middleware_layers`:
 
-1. `TelemetryMarkdownLogFilter` downgrades markdown file errors first.
-2. `TelemetryParsingErrorFilter` filters repeated parsing/deprecation errors.
-3. `TelemetryWarnErrorOptionsMiddleware` applies warn/error options, including
+1. `TelemetrySecretScrubber` masks `DBT_ENV_SECRET*` values first, so no later
+   middleware and no consumer sees them.
+2. `TelemetryMarkdownLogFilter` downgrades markdown file errors.
+3. `TelemetryParsingErrorFilter` filters repeated parsing/deprecation errors.
+4. `TelemetryWarnErrorOptionsMiddleware` applies warn/error options, including
    warning upgrades or silencing.
-4. `TelemetryNodeWarnOutcome` marks node spans with warning outcomes after warn
+5. `TelemetryNodeWarnOutcome` marks node spans with warning outcomes after warn
    transforms have settled.
-5. `TelemetryMetricAggregator` runs last so invocation metrics see the final
+6. `TelemetryMetricAggregator` runs last so invocation metrics see the final
    severity and outcome state.
 
 ## Formatters
@@ -107,6 +109,19 @@ and other dbt presentation details.
 Add formatting behavior here when the output is intended for dbt users. Add
 generic rendering behavior to `dbt-tracing` only when it can stay independent of
 dbt event schemas and CLI conventions.
+
+Formatters are `Display` types (for example `NodeProcessedEnd { node, duration,
+colorize }`), not functions returning `String`. Layers pass them to
+`SharedWriter::writeln` or `writeln!` on the locked stream, so a line is
+formatted straight into its destination. Compose new formatters from the
+existing `Display` building blocks (`MaybeColored`, `RightAligned`,
+`QualifierAlias`, `FixedWidthDuration`, ...). Call `.to_string()` only where a
+`String` is needed, e.g. to embed a message in a JSON value or to hold it until
+later.
+
+The exact terminal and `dbt.log` output is pinned by inline cases in
+`tests/output/`. Update a case's expected text when a formatting change is
+intended.
 
 ## Emitting From dbt Code
 
@@ -140,7 +155,7 @@ emit_error_log_from_fs_error(error);
 ```
 
 `dbt_emit.rs` also contains helpers for package-scoped messages, strict parse
-errors, progress messages, and stdout/stderr-oriented messages. Prefer these
+errors, progress messages, and stdout/stderr-oriented messages. Always use these
 helpers when emitting user-facing dbt logs so locations, error codes, and
 middleware expectations stay consistent. Error and warning helpers that receive
 an `FsError` retain a borrowed-only error view for in-process consumers while
