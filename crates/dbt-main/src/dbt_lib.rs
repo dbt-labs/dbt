@@ -522,7 +522,7 @@ async fn do_execute_fs(
                 run_docs_serve(
                     serve_args.clone(),
                     &feature_stack,
-                    eval_arg,
+                    &eval_arg.io.in_dir,
                     &cli.common_args(),
                 )
                 .await
@@ -1328,10 +1328,8 @@ impl<'a> AllPhasesExecutor<'a> {
             let info = show_args.info.clone();
             let inline = show_args.inline.clone();
             let metadata_dir = self.arg.metadata_dir();
-            let tables = crate::metadata::resolved_injected_tables_without_project(
-                &self.feature_stack,
-                self.arg.as_ref(),
-            );
+            let tables =
+                crate::metadata::written_injected_tables(&self.feature_stack, &metadata_dir)?;
             let format = self.arg.format;
             let limit = self.arg.limit;
             let token = token.clone();
@@ -2170,11 +2168,17 @@ impl<'a> AllPhasesExecutor<'a> {
 
             self.captured_artifacts.catalog = catalog_data;
         }
-        // A task of this command may have added rows to a table that the build adds to the
-        // information schema. When the command did not write the information schema, the
-        // one that exists still gets those tables anew.
+        // A task of an injected node may have added rows to a table that the build injects
+        // into the information schema. When the command did not write the information
+        // schema, the one that exists still gets those tables anew. Only a selected node has
+        // a task that runs: a command that selected no injected node added no row, and
+        // copies no table.
         let wrote_info_schema = self.arg.write_metadata && self.arg.generate_info_schema;
-        if !wrote_info_schema && self.arg.command != FsCommand::Show {
+        let selected_an_injected_node = schedule
+            .selected_nodes
+            .iter()
+            .any(|unique_id| resolved_state.nodes.injected.contains_key(unique_id));
+        if !wrote_info_schema && self.arg.command != FsCommand::Show && selected_an_injected_node {
             crate::metadata::refresh_injected_tables(self.arg.as_ref(), &injected_tables);
         }
 
@@ -2400,7 +2404,7 @@ async fn run_docs_generate(
         &metadata_dir,
         &index_dir,
         &info_schema_root,
-        &crate::metadata::resolved_injected_tables_without_project(&feature_stack, eval_arg),
+        &crate::metadata::published_injected_tables(&feature_stack, &info_schema_root),
     );
 
     // Nothing to export. Under `--no-compile` that is the expected way to get here;
@@ -2656,10 +2660,10 @@ async fn build_index_for_docs(
 async fn run_docs_serve(
     serve_args: ClapDocsServeArgs,
     feature_stack: &Arc<FeatureStack>,
-    eval_arg: &EvalArgs,
+    project_dir: &std::path::Path,
     common_args: &dbt_clap_core::CommonArgs,
 ) -> FsResult<()> {
-    let has_dbt_state = common_args.get_manage_state(&eval_arg.io.in_dir, false);
+    let has_dbt_state = common_args.get_manage_state(project_dir, false);
     let send_anonymous_usage_stats = common_args.get_send_anonymous_usage_stats();
     let args = dbt_docs_server::DocsServeArgs {
         target_path: serve_args.target_path,
@@ -2703,7 +2707,7 @@ async fn run_docs_serve(
         &metadata_dir,
         &index_dir,
         &info_schema_root,
-        &crate::metadata::resolved_injected_tables_without_project(feature_stack, eval_arg),
+        &crate::metadata::published_injected_tables(feature_stack, &info_schema_root),
     );
 
     let backend: Arc<dyn Backend> =

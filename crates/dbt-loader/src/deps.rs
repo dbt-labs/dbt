@@ -20,7 +20,8 @@ use fs_deps::private_package::PrivatePackageResolver;
 
 use crate::args::LoadArgs;
 use crate::loader::{
-    get_packages_install_path, resolve_and_reload_weo_from_project, resolve_bool_project_flag,
+    get_packages_install_path, merge_vars, resolve_and_reload_weo_from_project,
+    resolve_bool_project_flag, validate_vars_not_in_both, vars_data_from_root,
 };
 
 /// Execute `dbt deps` without loading a profile.
@@ -133,11 +134,17 @@ pub async fn execute_deps_command(
 /// Parse `dbt_project.yml` without touching `profiles.yml`.
 ///
 /// This is the first half of `load_simplified_project_and_profiles`, stopping
-/// before the `load_profiles` call. It is also how a command that loads no project gets
-/// what the root project sets, such as its `flags:`.
-pub fn load_simplified_project_only(arg: &LoadArgs) -> FsResult<DbtProjectSimplified> {
+/// before the `load_profiles` call.
+///
+/// It renders with the vars of `vars.yml` under those of the command line, as that first half
+/// does: a project that reads a var of `vars.yml` in `dbt_project.yml` loads here too.
+fn load_simplified_project_only(arg: &LoadArgs) -> FsResult<DbtProjectSimplified> {
     let dbt_project_path = arg.io.in_dir.join(DBT_PROJECT_YML);
     let raw = value_from_file(&dbt_project_path, false, None)?;
+
+    let vars_from_file = vars_data_from_root(&arg.io.in_dir)?;
+    validate_vars_not_in_both(&raw, !vars_from_file.is_empty())?;
+    let merged_vars = merge_vars(&vars_from_file, &arg.vars);
 
     let env = initialize_load_profile_jinja_environment();
     let ctx: BTreeMap<String, minijinja::Value> = BTreeMap::from([
@@ -147,7 +154,7 @@ pub fn load_simplified_project_only(arg: &LoadArgs) -> FsResult<DbtProjectSimpli
         ),
         (
             "var".to_owned(),
-            minijinja::Value::from_object(Var::new(arg.vars.clone())),
+            minijinja::Value::from_object(Var::new(merged_vars)),
         ),
         (
             // Empty context object — mirrors dbt-core's BaseContext.to_dict()

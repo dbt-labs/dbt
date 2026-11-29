@@ -159,7 +159,7 @@ pub fn write_info_schema(
 }
 
 /// [`write_info_schema`], then the tables that the build adds to the information schema
-/// ([`injected::publish`]): the ones whose flag is on are written beside the catalog's, and
+/// ([`injected::publish`]): the ones that are on are written beside the catalog's, and
 /// get a view in `views.sql`.
 ///
 /// Returns the number of tables written.
