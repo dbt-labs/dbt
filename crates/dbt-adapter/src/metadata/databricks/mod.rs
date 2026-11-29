@@ -11,7 +11,8 @@ use dbt_adapter_core::ExecutionPhase;
 use dbt_adapter_engine::MapReduce;
 use dbt_adapter_engine::cow::uppercase;
 use dbt_adapter_engine::databricks::query_tags::QueryTags;
-use dbt_adapter_sql::ident::{Ident, quote_identifier};
+use dbt_adapter_sql::ident::databricks::Ident;
+use dbt_adapter_sql::join_dotted;
 use dbt_adbc::QueryCtx;
 use dbt_agate::AgateTable;
 use dbt_common::ErrorCode;
@@ -43,7 +44,8 @@ use crate::metadata::databricks::describe_json::{
 use crate::metadata::databricks::describe_table::DatabricksTableMetadata;
 use crate::metadata::databricks::version::EngineVersion;
 use crate::metadata::freshness_overrides::{
-    FreshnessTask, FreshnessTaskResult, apply_freshness_task_result, run_override_query,
+    FreshnessTask, FreshnessTaskResult, apply_freshness_task_result, partition_override_relations,
+    run_override_query,
 };
 use crate::metadata::get_relation::table_format_from_provider;
 use crate::metadata::*;
@@ -139,9 +141,9 @@ fn describe_relation(
 
     // This function is called when relation lookup needs full metadata.
     // See https://github.com/databricks/dbt-databricks/blob/822b105b15e644676d9e1f47cbfd765cd4c1541f/dbt/adapters/databricks/impl.py#L418
-    let query_catalog = databricks_query_identifier(database, adapter.quoting().database);
-    let query_schema = databricks_query_identifier(schema, adapter.quoting().schema);
-    let query_identifier = databricks_query_identifier(identifier, adapter.quoting().identifier);
+    let query_catalog = Ident::from_string(database, adapter.quoting().database);
+    let query_schema = Ident::from_string(schema, adapter.quoting().schema);
+    let query_identifier = Ident::from_string(identifier, adapter.quoting().identifier);
 
     // Known system tables and older runtimes cannot use JSON describe. Spark
     // has no Databricks runtime version to check.
@@ -215,20 +217,6 @@ fn databricks_string_value(value: &str) -> String {
 
 pub(crate) fn databricks_metadata_value(value: &str) -> String {
     databricks_string_value(&value.to_lowercase())
-}
-
-fn databricks_metadata_identifier(value: &str) -> String {
-    quote_identifier(&value.to_lowercase(), AdapterType::Databricks)
-}
-
-pub(crate) fn databricks_query_identifier(value: &str, quote: bool) -> String {
-    if quote {
-        quote_identifier(value, AdapterType::Databricks)
-    } else {
-        Ident::new(value, AdapterType::Databricks)
-            .display(AdapterType::Databricks)
-            .to_string()
-    }
 }
 
 /// Whether a Databricks error means the relation does not exist: a `NotFound`
@@ -336,6 +324,9 @@ WHERE table_catalog = {catalog}
         let is_shallow_clone = !databricks_table_types.is_null(i)
             && is_shallow_clone_type(databricks_table_types.value(i));
 
+        let relation_type =
+            RelationType::from_adapter_type(AdapterType::Databricks, table_type.as_ref())
+                .map_err(|e| AdapterError::new(AdapterErrorKind::Internal, e.to_string()))?;
         let relation = Arc::new(
             Relation::new(
                 engine.adapter_type(),
@@ -343,10 +334,7 @@ WHERE table_catalog = {catalog}
                 schema.to_string(),
                 name.to_string(),
             )
-            .with_relation_type(RelationType::from_adapter_type(
-                AdapterType::Databricks,
-                table_type.as_ref(),
-            ))
+            .with_relation_type(relation_type)
             .with_quoting(engine.quoting())
             .with_is_delta(is_delta)
             .with_table_format(table_format)
@@ -358,29 +346,10 @@ WHERE table_catalog = {catalog}
     Ok(relations)
 }
 
-fn get_relation_with_quote_policy(
-    relation: &Arc<dyn BaseRelation>,
-) -> AdapterResult<(String, String, String)> {
-    let database = relation.database_as_str()?;
-    let schema = relation.schema_as_str()?;
-    let identifier = relation.identifier_as_str()?;
-
-    let quoted_database = if database.is_empty() {
-        String::new()
-    } else {
-        databricks_query_identifier(&database, relation.quote_policy().database)
-    };
-    let quoted_schema = databricks_query_identifier(&schema, relation.quote_policy().schema);
-    let quoted_identifier =
-        databricks_query_identifier(&identifier, relation.quote_policy().identifier);
-
-    Ok((quoted_database, quoted_schema, quoted_identifier))
-}
-
 pub(crate) fn databricks_relation_sql_name(
     relation: &Arc<dyn BaseRelation>,
 ) -> AdapterResult<String> {
-    let (database, schema, identifier) = get_relation_with_quote_policy(relation)?;
+    let (database, schema, identifier) = relation.fqn_pieces()?;
     let include = relation.include_policy();
     let mut parts = Vec::new();
     if include.database && !database.is_empty() {
@@ -392,7 +361,8 @@ pub(crate) fn databricks_relation_sql_name(
     if include.identifier {
         parts.push(identifier);
     }
-    Ok(parts.join("."))
+    let adapter_type = relation.adapter_type();
+    Ok(join_dotted(parts.iter().map(|part| part.display(adapter_type))).to_string())
 }
 
 fn databricks_safely_quoted_relation(
@@ -1140,9 +1110,9 @@ impl DatabricksMetadataAdapter {
         // match Mantle casing
         let sql = format!(
             "describe extended {}.{}.{};",
-            quote_identifier(database, AdapterType::Databricks),
-            quote_identifier(schema, AdapterType::Databricks),
-            quote_identifier(identifier, AdapterType::Databricks)
+            Ident::from_unquoted(database),
+            Ident::from_unquoted(schema),
+            Ident::from_unquoted(identifier)
         );
         let (_, result) =
             self.execute_sql_with_context(&sql, state, "Describe table extended", conn, token)?;
@@ -1199,7 +1169,7 @@ impl DatabricksMetadataAdapter {
         conn: &mut ConnectionGuard<'_>,
         token: CancellationToken,
     ) -> AdapterResult<AgateTable> {
-        let database_identifier = databricks_metadata_identifier(database);
+        let database_identifier = Ident::from_unquoted(database.to_lowercase());
         let database = databricks_metadata_value(database);
         let schema = databricks_metadata_value(schema);
         let identifier = databricks_metadata_value(identifier);
@@ -1231,7 +1201,7 @@ impl DatabricksMetadataAdapter {
         conn: &mut ConnectionGuard<'_>,
         token: CancellationToken,
     ) -> AdapterResult<AgateTable> {
-        let database_identifier = databricks_metadata_identifier(database);
+        let database_identifier = Ident::from_unquoted(database.to_lowercase());
         let database = databricks_metadata_value(database);
         let schema = databricks_metadata_value(schema);
         let identifier = databricks_metadata_value(identifier);
@@ -1294,7 +1264,7 @@ impl DatabricksMetadataAdapter {
         conn: &mut ConnectionGuard<'_>,
         token: CancellationToken,
     ) -> AdapterResult<AgateTable> {
-        let database_identifier = databricks_metadata_identifier(database);
+        let database_identifier = Ident::from_unquoted(database.to_lowercase());
         let database = databricks_metadata_value(database);
         let schema = databricks_metadata_value(schema);
         let identifier = databricks_metadata_value(identifier);
@@ -1325,7 +1295,7 @@ impl DatabricksMetadataAdapter {
         conn: &mut ConnectionGuard<'_>,
         token: CancellationToken,
     ) -> AdapterResult<AgateTable> {
-        let database_identifier = databricks_metadata_identifier(database);
+        let database_identifier = Ident::from_unquoted(database.to_lowercase());
         let database = databricks_metadata_value(database);
         let schema = databricks_metadata_value(schema);
         let identifier = databricks_metadata_value(identifier);
@@ -1639,7 +1609,14 @@ impl MetadataAdapter for DatabricksMetadataAdapter {
         let map_f = move |conn: &mut ConnectionGuard<'_>,
                           relation: &Arc<dyn BaseRelation>|
               -> AdapterResult<Arc<Schema>> {
-            let (database, schema, identifier) = get_relation_with_quote_policy(relation)?;
+            let (database, schema, identifier) = relation.fqn_pieces()?;
+            let adapter_type = relation.adapter_type();
+            let database_is_empty = database.is_empty();
+            let (database, schema, identifier) = (
+                database.display(adapter_type),
+                schema.display(adapter_type),
+                identifier.display(adapter_type),
+            );
 
             // Databricks system tables doesn't support `DESCRIBE TABLE EXTENDED .. AS JSON` :(
             // More details refer to the test adapter::repros::databricks_use_system_relations
@@ -1685,7 +1662,7 @@ impl MetadataAdapter for DatabricksMetadataAdapter {
                 // Schema-enabled Fabric lakehouses carry the lakehouse name in
                 // `database` (3-part naming); classic lakehouses and plain
                 // Spark leave it empty.
-                AdapterType::Spark if database.is_empty() => {
+                AdapterType::Spark if database_is_empty => {
                     format!("{schema}.{identifier}")
                 }
                 AdapterType::Spark => format!("{database}.{schema}.{identifier}"),
@@ -2077,35 +2054,12 @@ fn epoch_ms_from_history_batch(batch: &Arc<RecordBatch>) -> Option<i64> {
     }
 }
 
-/// Partition `relations` into bulk (no override) and per-override buckets.
-///
-type OverrideTargets = Vec<(Arc<dyn BaseRelation>, FreshnessOverride)>;
-
-/// Relations whose `semantic_fqn` appears in `overrides` are paired with their
-/// override and collected into the second return value; all others go into the
-/// first (bulk) return value.
-fn partition_override_relations(
-    relations: &[Arc<dyn BaseRelation>],
-    overrides: &BTreeMap<String, FreshnessOverride>,
-) -> (Vec<Arc<dyn BaseRelation>>, OverrideTargets) {
-    let mut bulk = Vec::new();
-    let mut targets = Vec::new();
-    for relation in relations {
-        if let Some(ovr) = overrides.get(&relation.semantic_fqn()) {
-            targets.push((Arc::clone(relation), ovr.clone()));
-        } else {
-            bulk.push(Arc::clone(relation));
-        }
-    }
-    (bulk, targets)
-}
-
 fn databricks_information_schema_freshness_sql(
     database: &str,
     schema: &str,
     table: &str,
 ) -> String {
-    let database = quote_identifier(database, AdapterType::Databricks);
+    let database = Ident::from_unquoted(database);
     let schema = databricks_string_value(schema);
     let table = databricks_string_value(table);
     format!(
@@ -2355,7 +2309,7 @@ mod tests {
             "decode(unhex('64625C273B2073656C65637420313B202D2D'), 'UTF-8')"
         );
         assert_eq!(
-            databricks_metadata_identifier(r"DB\`; SELECT 1; --"),
+            Ident::from_unquoted(r"DB\`; SELECT 1; --".to_lowercase()).to_string(),
             r"`db\``; select 1; --`"
         );
     }
@@ -2469,15 +2423,6 @@ mod tests {
         assert_eq!(
             DefaultStmtSplitter.split(&sql, AdapterType::Databricks),
             vec![sql.as_str()]
-        );
-    }
-
-    #[test]
-    fn databricks_query_identifier_quotes_unsafe_unquoted_values() {
-        assert_eq!(databricks_query_identifier("safe_name", false), "safe_name");
-        assert_eq!(
-            databricks_query_identifier("table`; SELECT 1; --", false),
-            "`table``; SELECT 1; --`"
         );
     }
 
@@ -2620,97 +2565,51 @@ mod tests {
     }
 
     #[test]
-    fn test_get_relation_with_quote_policy_no_quoting() {
-        let relation =
-            create_test_relation("test_db", "test_schema", "test_table", false, false, false);
+    fn test_fqn_pieces() {
+        const NAMES: [&str; 3] = ["test_db", "test_schema", "test_table"];
+        const T: bool = true;
+        const F: bool = false;
 
-        let (database, schema, identifier) = get_relation_with_quote_policy(&relation).unwrap();
+        // (names, quote policy, expected), each as [database, schema, identifier].
+        #[rustfmt::skip]
+        let cases: &[([&str; 3], [bool; 3], [&str; 3])] = &[
+            // no quoting
+            (NAMES, [F, F, F], ["test_db",   "test_schema",   "test_table"]),
+            // identifier only
+            (NAMES, [F, F, T], ["test_db",   "test_schema",   "`test_table`"]),
+            // database and schema only
+            (NAMES, [T, T, F], ["`test_db`", "`test_schema`", "test_table"]),
+            // mixed
+            (NAMES, [T, F, T], ["`test_db`", "test_schema",   "`test_table`"]),
+            // all parts
+            (NAMES, [T, T, T], ["`test_db`", "`test_schema`", "`test_table`"]),
+            // an empty database stays empty even when quoting is on
+            (["", "test_schema", "test_table"], [T, T, T],
+             ["", "`test_schema`", "`test_table`"]),
+            // special characters are quoted regardless of the policy
+            (["test-db", "test-schema", "test-table"], [F, F, T],
+             ["`test-db`", "`test-schema`", "`test-table`"]),
+            // reserved keywords
+            (["order", "select", "table"], [T, T, T],
+             ["`order`", "`select`", "`table`"]),
+        ];
 
-        assert_eq!(database, "test_db");
-        assert_eq!(schema, "test_schema");
-        assert_eq!(identifier, "test_table");
-    }
-
-    #[test]
-    fn test_get_relation_with_quote_policy_identifier_only() {
-        let relation =
-            create_test_relation("test_db", "test_schema", "test_table", false, false, true);
-
-        let (database, schema, identifier) = get_relation_with_quote_policy(&relation).unwrap();
-
-        assert_eq!(database, "test_db");
-        assert_eq!(schema, "test_schema");
-        assert_eq!(identifier, "`test_table`");
-    }
-
-    #[test]
-    fn test_get_relation_with_quote_policy_all_parts() {
-        let relation =
-            create_test_relation("test_db", "test_schema", "test_table", true, true, true);
-
-        let (database, schema, identifier) = get_relation_with_quote_policy(&relation).unwrap();
-
-        assert_eq!(database, "`test_db`");
-        assert_eq!(schema, "`test_schema`");
-        assert_eq!(identifier, "`test_table`");
-    }
-
-    #[test]
-    fn test_get_relation_with_quote_policy_all_parts_empty_db() {
-        let relation = create_test_relation("", "test_schema", "test_table", true, true, true);
-
-        let (database, schema, identifier) = get_relation_with_quote_policy(&relation).unwrap();
-
-        assert_eq!(database, "");
-        assert_eq!(schema, "`test_schema`");
-        assert_eq!(identifier, "`test_table`");
-    }
-
-    #[test]
-    fn test_get_relation_with_quote_policy_mixed_scenario() {
-        let relation =
-            create_test_relation("test_db", "test_schema", "test_table", true, false, true);
-
-        let (database, schema, identifier) = get_relation_with_quote_policy(&relation).unwrap();
-
-        assert_eq!(database, "`test_db`");
-        assert_eq!(schema, "test_schema");
-        assert_eq!(identifier, "`test_table`");
-    }
-
-    #[test]
-    fn test_get_relation_with_quote_policy_with_special_characters() {
-        let relation =
-            create_test_relation("test-db", "test-schema", "test-table", false, false, true);
-
-        let (database, schema, identifier) = get_relation_with_quote_policy(&relation).unwrap();
-
-        assert_eq!(database, "`test-db`");
-        assert_eq!(schema, "`test-schema`");
-        assert_eq!(identifier, "`test-table`");
-    }
-
-    #[test]
-    fn test_get_relation_with_quote_policy_with_reserved_keywords() {
-        let relation = create_test_relation("order", "select", "table", true, true, true);
-
-        let (database, schema, identifier) = get_relation_with_quote_policy(&relation).unwrap();
-
-        assert_eq!(database, "`order`");
-        assert_eq!(schema, "`select`");
-        assert_eq!(identifier, "`table`");
-    }
-
-    #[test]
-    fn test_get_relation_with_quote_policy_database_schema_only() {
-        let relation =
-            create_test_relation("test_db", "test_schema", "test_table", true, true, false);
-
-        let (database, schema, identifier) = get_relation_with_quote_policy(&relation).unwrap();
-
-        assert_eq!(database, "`test_db`");
-        assert_eq!(schema, "`test_schema`");
-        assert_eq!(identifier, "test_table");
+        for &(names, quote, expected) in cases {
+            let [database, schema, identifier] = names;
+            let [quote_database, quote_schema, quote_identifier] = quote;
+            let relation = create_test_relation(
+                database,
+                schema,
+                identifier,
+                quote_database,
+                quote_schema,
+                quote_identifier,
+            );
+            let (database, schema, identifier) = relation.fqn_pieces().unwrap();
+            let actual = [database, schema, identifier]
+                .map(|part| part.display(AdapterType::Databricks).to_string());
+            assert_eq!(actual, expected, "names: {names:?}, quote: {quote:?}");
+        }
     }
 
     #[test]
@@ -2987,79 +2886,6 @@ mod tests {
             .unwrap(),
         );
         assert!(epoch_ms_from_history_batch(&batch).is_none());
-    }
-
-    // ── partition_override_relations ─────────────────────────────────────────
-
-    fn make_relation(fqn: &str) -> Arc<dyn BaseRelation> {
-        // Build a relation whose semantic_fqn() matches `fqn` by using the three
-        // parts as database / schema / identifier with no quoting.
-        let parts: Vec<&str> = fqn.splitn(3, '.').collect();
-        let (db, schema, id) = match parts.as_slice() {
-            [db, sc, id] => (*db, *sc, *id),
-            _ => panic!("fqn must be db.schema.identifier, got: {fqn}"),
-        };
-        create_test_relation(db, schema, id, false, false, false)
-    }
-
-    #[test]
-    fn partition_routes_all_to_bulk_when_no_overrides() {
-        let relations: Vec<Arc<dyn BaseRelation>> =
-            vec![make_relation("db.sc.a"), make_relation("db.sc.b")];
-        let overrides = BTreeMap::new();
-        let (bulk, targets) = partition_override_relations(&relations, &overrides);
-        assert_eq!(bulk.len(), 2);
-        assert!(targets.is_empty());
-    }
-
-    #[test]
-    fn partition_routes_override_relation_to_override_bucket() {
-        let r = make_relation("db.sc.src");
-        let fqn = r.semantic_fqn();
-        let relations = vec![r];
-        let mut overrides = BTreeMap::new();
-        overrides.insert(
-            fqn.clone(),
-            FreshnessOverride::Field {
-                field: "updated_at".into(),
-                filter: None,
-            },
-        );
-        let (bulk, targets) = partition_override_relations(&relations, &overrides);
-        assert!(bulk.is_empty());
-        assert_eq!(targets.len(), 1);
-        assert_eq!(targets[0].0.semantic_fqn(), fqn);
-        assert!(
-            matches!(&targets[0].1, FreshnessOverride::Field { field, .. } if field == "updated_at")
-        );
-    }
-
-    #[test]
-    fn partition_mixed_relations_correctly_sorted() {
-        let r_bulk1 = make_relation("db.sc.bulk1");
-        let r_ovr = make_relation("db.sc.ovr");
-        let r_bulk2 = make_relation("db.sc.bulk2");
-        let fqn_ovr = r_ovr.semantic_fqn();
-
-        let relations = vec![
-            Arc::clone(&r_bulk1),
-            Arc::clone(&r_ovr),
-            Arc::clone(&r_bulk2),
-        ];
-        let mut overrides = BTreeMap::new();
-        overrides.insert(
-            fqn_ovr.clone(),
-            FreshnessOverride::Query("SELECT max(ts) FROM {{ this }}".into()),
-        );
-
-        let (bulk, targets) = partition_override_relations(&relations, &overrides);
-
-        assert_eq!(bulk.len(), 2);
-        assert_eq!(targets.len(), 1);
-        assert_eq!(targets[0].0.semantic_fqn(), fqn_ovr);
-        // bulk order is preserved
-        assert_eq!(bulk[0].semantic_fqn(), r_bulk1.semantic_fqn());
-        assert_eq!(bulk[1].semantic_fqn(), r_bulk2.semantic_fqn());
     }
 
     // ── uses_hive_metastore_listing ────────────────────────────────────────

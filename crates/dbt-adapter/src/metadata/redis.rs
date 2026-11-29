@@ -4,7 +4,7 @@ use crate::errors::{AdapterError, AdapterErrorKind, adbc_error_to_adapter_error}
 use arrow_array::{Array, StringArray};
 use arrow_schema::Schema;
 use dbt_adapter_core::AdapterType;
-use dbt_adapter_sql::ident::escape_string_literal;
+use dbt_adapter_sql::literal::escape_string_literal;
 use dbt_adbc::Connection;
 use std::collections::HashMap;
 use std::sync::Arc;

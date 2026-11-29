@@ -405,7 +405,7 @@ impl AdapterImpl {
                         DuckDB => {
                             Box::new(DuckDBMetadataAdapter::new(engine)) as Box<dyn MetadataAdapter>
                         }
-                        LakeCompute => {
+                        LakeCompute | MotherDuck => {
                             Box::new(DuckDBMetadataAdapter::new(engine)) as Box<dyn MetadataAdapter>
                         }
                         Fabric => {
@@ -755,7 +755,7 @@ impl AdapterImpl {
         use DbtIncrementalStrategy::*;
 
         match self.adapter_type() {
-            Postgres | DuckDB | LakeCompute | RedisAdbc => {
+            Postgres | DuckDB | LakeCompute | MotherDuck | RedisAdbc => {
                 &[Append, DeleteInsert, Merge, Microbatch]
             }
             Snowflake => &[Append, DeleteInsert, InsertOverwrite, Merge, Microbatch],
@@ -1337,13 +1337,13 @@ impl AdapterImpl {
             Replay(
                 adapter_type @ (Postgres | Redshift | Salesforce | DuckDB | LakeCompute | Spark
                 | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-                | Datafusion | Dremio | Oracle),
+                | Datafusion | Dremio | Oracle | MotherDuck),
                 _,
             )
             | Impl(
                 adapter_type @ (Postgres | Redshift | Salesforce | DuckDB | LakeCompute | Spark
                 | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-                | Datafusion | Dremio | Oracle),
+                | Datafusion | Dremio | Oracle | MotherDuck),
                 _,
             ) => Err(AdapterError::new(
                 AdapterErrorKind::Internal,
@@ -1374,7 +1374,7 @@ impl AdapterImpl {
             }
             Snowflake | Databricks | Redshift | Spark | DuckDB | Postgres | Salesforce | Fabric
             | ClickHouse | Exasol | Athena | Starburst | Trino | Datafusion | Dremio | Oracle
-            | LakeCompute | Bigquery | RedisAdbc => {
+            | LakeCompute | Bigquery | MotherDuck | RedisAdbc => {
                 use crate::macro_exec::execute_macro_wrapper;
                 use minijinja::value::{Kwargs, Value};
 
@@ -1485,7 +1485,7 @@ impl AdapterImpl {
                 }
                 Postgres => "nspname",
                 DuckDB => "schema_name",
-                LakeCompute => "schema_name",
+                LakeCompute | MotherDuck => "schema_name",
                 Fabric => "schema",
                 // https://github.com/ClickHouse/dbt-clickhouse/blob/main/dbt/include/clickhouse/macros/adapters.sql
                 ClickHouse => "name",
@@ -1800,7 +1800,7 @@ impl AdapterImpl {
             }
             Postgres | Bigquery | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle | RedisAdbc => {
+            | Datafusion | Dremio | Oracle | MotherDuck | RedisAdbc => {
                 let err = format!(
                     "describe_dynamic_table is not supported by the {} adapter",
                     adapter_type
@@ -1865,7 +1865,7 @@ impl AdapterImpl {
             }
             Postgres | Bigquery | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle | RedisAdbc => {
+            | Datafusion | Dremio | Oracle | MotherDuck | RedisAdbc => {
                 let err = format!(
                     "describe_interactive_table is not supported by the {} adapter",
                     adapter_type
@@ -2092,7 +2092,7 @@ impl AdapterImpl {
         name: &str,
         token: CancellationToken,
     ) -> AdapterResult<Option<bool>> {
-        fn duckdb_is_motherduck(config: &AdapterConfig) -> bool {
+        let duckdb_is_motherduck = |config: &AdapterConfig| -> bool {
             matches!(
                 dbt_auth::DuckDbTarget::from_config(config),
                 Ok(dbt_auth::DuckDbTarget::MotherduckBrowserLogin { .. })
@@ -2100,11 +2100,14 @@ impl AdapterImpl {
                     | Ok(dbt_auth::DuckDbTarget::MotherduckSaasBrowserLogin { .. })
                     | Ok(dbt_auth::DuckDbTarget::MotherduckSaasTokenAuth { .. })
             )
-        }
+        };
 
         // All-platform features.
         if name == "transactions" {
             if self.adapter_type() == DuckDB && duckdb_is_motherduck(self.engine().get_config()) {
+                return Ok(Some(false));
+            }
+            if self.adapter_type() == MotherDuck {
                 return Ok(Some(false));
             }
             return Ok(Some(true));
@@ -2118,6 +2121,17 @@ impl AdapterImpl {
                     emit_warn_log_message(
                         ErrorCode::InvalidArgument,
                         format!("Unrecognized feature: {name} for {} adapter", DuckDB),
+                    );
+                    Ok(None)
+                }
+            },
+            // FIXME: may be dead code, kept for safety
+            MotherDuck => match name {
+                "motherduck" => Ok(Some(true)),
+                _ => {
+                    emit_warn_log_message(
+                        ErrorCode::InvalidArgument,
+                        format!("Unrecognized feature: {name} for {} adapter", MotherDuck),
                     );
                     Ok(None)
                 }
@@ -2348,7 +2362,7 @@ impl AdapterImpl {
             // "macro does not exist" error
             Athena | ClickHouse | Datafusion | Dremio | DuckDB | LakeCompute | Exasol | Fabric
             | Oracle | Postgres | Redshift | Salesforce | Snowflake | Spark | Starburst | Trino
-            | RedisAdbc => execute_macro(
+            | MotherDuck | RedisAdbc => execute_macro(
                 state,
                 &[RelationObject::new(relation.to_owned()).into_value()],
                 "get_columns_in_relation",
@@ -2641,7 +2655,7 @@ impl AdapterImpl {
             Impl(
                 Snowflake | Databricks | Redshift | Salesforce | Postgres | Spark | DuckDB
                 | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-                | Datafusion | Dremio | Oracle | RedisAdbc,
+                | Datafusion | Dremio | Oracle | MotherDuck | RedisAdbc,
                 _,
             ) => {
                 // downcast relation
@@ -2692,7 +2706,7 @@ impl AdapterImpl {
             Impl(
                 Postgres | Bigquery | Databricks | Redshift | Spark | DuckDB | LakeCompute | Fabric
                 | ClickHouse | Exasol | Starburst | Athena | Trino | Datafusion | Dremio | Oracle
-                | RedisAdbc,
+                | MotherDuck | RedisAdbc,
                 _,
             ) => {
                 if quote_config.unwrap_or(true) {
@@ -2837,7 +2851,7 @@ impl AdapterImpl {
             Replay(_, replay) => {
                 replay.replay_expand_target_column_types(state, from_relation, to_relation)
             }
-            Impl(Bigquery, _) | Impl(DuckDB, _) | Impl(LakeCompute, _) => {
+            Impl(Bigquery, _) | Impl(DuckDB, _) | Impl(LakeCompute, _) | Impl(MotherDuck, _) => {
                 // This method is a noop for BigQuery and DuckDB.
                 // BigQuery: https://github.com/dbt-labs/dbt-adapters/blob/main/dbt-bigquery/src/dbt/adapters/bigquery/impl.py#L260-L261
                 // DuckDB: type widening (e.g. INT→BIGINT) is handled implicitly;
@@ -2996,7 +3010,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | Fabric | DuckDB
             | LakeCompute | ClickHouse | Exasol | Starburst | Athena | Trino | Datafusion
-            | Dremio | Oracle | RedisAdbc => {
+            | Dremio | Oracle | MotherDuck | RedisAdbc => {
                 unimplemented!("only available with BigQuery adapter")
             }
         }
@@ -3041,7 +3055,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | Exasol | Starburst | Athena | Trino | Datafusion | Dremio
-            | Oracle | RedisAdbc => {
+            | Oracle | MotherDuck | RedisAdbc => {
                 let mut result = vec![];
                 for (_, column) in columns_map {
                     let col_name = if column.quote.unwrap_or(false) {
@@ -3277,7 +3291,8 @@ impl AdapterImpl {
         }
 
         match self.adapter_type() {
-            Postgres | Bigquery | DuckDB | LakeCompute | Exasol | ClickHouse | RedisAdbc => {
+            Postgres | Bigquery | DuckDB | LakeCompute | Exasol | ClickHouse | MotherDuck
+            | RedisAdbc => {
                 let grantee_cols = record_batch.column_values::<StringArray>("grantee")?;
                 let privilege_cols = record_batch.column_values::<StringArray>("privilege_type")?;
 
@@ -3502,7 +3517,7 @@ impl AdapterImpl {
             }
             Snowflake | Bigquery | Databricks | Spark | DuckDB | LakeCompute | Postgres
             | Salesforce | Fabric | ClickHouse | Exasol | Athena | Starburst | Trino
-            | Datafusion | Dremio | Oracle | RedisAdbc => Err(AdapterError::new(
+            | Datafusion | Dremio | Oracle | MotherDuck | RedisAdbc => Err(AdapterError::new(
                 AdapterErrorKind::NotSupported,
                 "build_catalog_from_show_tables_and_svv_columns is only supported for Redshift",
             )),
@@ -3518,7 +3533,7 @@ impl AdapterImpl {
             Bigquery => nest_column_data_types(columns, constraints),
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle | RedisAdbc => {
+            | Datafusion | Dremio | Oracle | MotherDuck | RedisAdbc => {
                 unimplemented!("only available with BigQuery adapter")
             }
         }
@@ -3553,7 +3568,7 @@ impl AdapterImpl {
             Bigquery => Ok(Value::from(render_struct_projection(col_name, data_type))),
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle | RedisAdbc => {
+            | Datafusion | Dremio | Oracle | MotherDuck | RedisAdbc => {
                 unimplemented!("only available with BigQuery adapter")
             }
         }
@@ -3657,7 +3672,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle | RedisAdbc => {
+            | Datafusion | Dremio | Oracle | MotherDuck | RedisAdbc => {
                 unimplemented!("only available with BigQuery adapter")
             }
         }
@@ -3721,7 +3736,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle | RedisAdbc => {
+            | Datafusion | Dremio | Oracle | MotherDuck | RedisAdbc => {
                 unimplemented!("only available with BigQuery adapter")
             }
         }
@@ -3779,7 +3794,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle | RedisAdbc => {
+            | Datafusion | Dremio | Oracle | MotherDuck | RedisAdbc => {
                 unimplemented!("only available with BigQuery adapter")
             }
         }
@@ -3865,7 +3880,7 @@ impl AdapterImpl {
 
                 Ok(none_value())
             }
-            DuckDB => {
+            DuckDB | MotherDuck => {
                 // DuckDB cannot access local files when `motherduck_saas_mode`
                 // is enabled. In that case, we need to load the dataset in
                 // memory and bulk-ingest it into the motherduck instance
@@ -3989,7 +4004,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle | RedisAdbc => {
+            | Datafusion | Dremio | Oracle | MotherDuck | RedisAdbc => {
                 unimplemented!("only available with BigQuery adapter")
             }
         }
@@ -4148,7 +4163,7 @@ impl AdapterImpl {
                 Self::verify_catalog(adapter_type, &database)?;
                 Ok(Value::from(()))
             }
-            Impl(adapter_type @ (Postgres | DuckDB | LakeCompute), engine) => {
+            Impl(adapter_type @ (Postgres | DuckDB | LakeCompute | MotherDuck), engine) => {
                 if let Some(configured_database) = engine.get_configured_database_name() {
                     if database == configured_database {
                         Ok(Value::from(()))
@@ -4270,7 +4285,7 @@ impl AdapterImpl {
             }
             adapter_type @ (Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark
             | DuckDB | LakeCompute | Fabric | ClickHouse | Exasol | Starburst
-            | Athena | Trino | Datafusion | Dremio | Oracle) => {
+            | Athena | Trino | Datafusion | Dremio | Oracle | MotherDuck) => {
                 unimplemented!(
                     "is_replaceable is only available with BigQuery adapter, not {}",
                     adapter_type
@@ -4336,7 +4351,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle | RedisAdbc => {
+            | Datafusion | Dremio | Oracle | MotherDuck | RedisAdbc => {
                 unimplemented!("only available with BigQuery adapter")
             }
         }
@@ -4360,7 +4375,7 @@ impl AdapterImpl {
             ),
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle | RedisAdbc => {
+            | Datafusion | Dremio | Oracle | MotherDuck | RedisAdbc => {
                 unimplemented!("only available with BigQuery adapter")
             }
         }
@@ -4396,7 +4411,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle | RedisAdbc => {
+            | Datafusion | Dremio | Oracle | MotherDuck | RedisAdbc => {
                 unimplemented!("only available with BigQuery adapter")
             }
         }
@@ -4423,7 +4438,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle | RedisAdbc => Err(minijinja::Error::new(
+            | Datafusion | Dremio | Oracle | MotherDuck | RedisAdbc => Err(minijinja::Error::new(
                 minijinja::ErrorKind::InvalidOperation,
                 "get_common_options is only available with BigQuery adapter",
             )),
@@ -4466,7 +4481,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle | RedisAdbc => {
+            | Datafusion | Dremio | Oracle | MotherDuck | RedisAdbc => {
                 unimplemented!("only available with BigQuery adapter")
             }
         }
@@ -4547,7 +4562,7 @@ impl AdapterImpl {
             Impl(Redshift, engine) => {
                 redshift::list_relations(engine.as_ref(), query_ctx, conn, db_schema, token)
             }
-            Impl(DuckDB, engine) => {
+            Impl(DuckDB | MotherDuck, engine) => {
                 duckdb::list_relations(engine.as_ref(), query_ctx, conn, db_schema, token)
             }
             Impl(LakeCompute, engine) => {
@@ -4671,7 +4686,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Bigquery | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle | RedisAdbc => {
+            | Datafusion | Dremio | Oracle | MotherDuck | RedisAdbc => {
                 unimplemented!("only available with Databricksadapter")
             }
         }
@@ -4824,7 +4839,7 @@ impl AdapterImpl {
 
             Postgres | Snowflake | Bigquery | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle | RedisAdbc => {
+            | Datafusion | Dremio | Oracle | MotherDuck | RedisAdbc => {
                 unimplemented!("only available with Databricks adapter")
             }
         }
@@ -4902,7 +4917,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Bigquery | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle | RedisAdbc => {
+            | Datafusion | Dremio | Oracle | MotherDuck | RedisAdbc => {
                 unimplemented!("only available with Databricks adapter")
             }
         }
@@ -5011,7 +5026,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Bigquery | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle | RedisAdbc => {
+            | Datafusion | Dremio | Oracle | MotherDuck | RedisAdbc => {
                 unimplemented!("only available with Databricks adapter")
             }
         }
@@ -5386,7 +5401,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle | RedisAdbc => {
+            | Datafusion | Dremio | Oracle | MotherDuck | RedisAdbc => {
                 unimplemented!("only available with BigQuery adapter")
             }
         }
@@ -5629,13 +5644,48 @@ impl AdapterImpl {
                     OptionValue::String("true".to_string()),
                 )];
 
-                let timeout = bigquery_job_timeout_from_state(state).or_else(|| {
-                    self.get_db_config("job_execution_timeout_seconds")
-                        .and_then(|v| v.parse::<i64>().ok())
-                });
+                let enforce_job_config = self
+                    .behavior_object()
+                    .get_value(&Value::from("bigquery_enforce_job_config"))
+                    .is_some_and(|flag| flag.is_true());
+
+                let job_execution_timeout = self
+                    .get_db_config("job_execution_timeout_seconds")
+                    .and_then(|v| v.parse::<i64>().ok());
+                // v1 reads the legacy profile key `timeout_seconds` as
+                // `job_execution_timeout_seconds`.
+                let legacy_timeout = self
+                    .get_db_config("timeout_seconds")
+                    .and_then(|v| v.parse::<i64>().ok());
+
+                let timeout = bigquery_job_timeout_from_state(state)
+                    .or(job_execution_timeout)
+                    .or_else(|| legacy_timeout.filter(|_| enforce_job_config));
 
                 if let Some(t) = timeout {
                     options.push((QUERY_JOB_TIMEOUT.to_string(), OptionValue::Int(t * 1000)));
+                }
+
+                if !enforce_job_config
+                    && job_execution_timeout.is_none()
+                    && legacy_timeout.is_some()
+                    && !self
+                        .engine()
+                        .behavior_flag_overrides()
+                        .contains_key("bigquery_enforce_job_config")
+                {
+                    static WARN_TIMEOUT_NOT_ENFORCED: Once = Once::new();
+                    WARN_TIMEOUT_NOT_ENFORCED.call_once(|| {
+                        emit_warn_log_message(
+                            ErrorCode::BigqueryTimeoutSecondsNotEnforced,
+                            "`timeout_seconds` is set in your profile, but it is not \
+                             respected without the `bigquery_enforce_job_config` behavior \
+                             flag. To enforce it, set \
+                             `flags: {bigquery_enforce_job_config: true}` in \
+                             dbt_project.yml, or rename it to \
+                             `job_execution_timeout_seconds`.",
+                        )
+                    });
                 }
 
                 if let Some(priority) = self.get_db_config_value("priority")
@@ -8233,6 +8283,47 @@ mod tests {
         let state = State::new_for_env(&env);
         let options = adapter.get_adbc_execute_options(&state);
         assert!(!options.iter().any(|(k, _)| k == QUERY_MAX_BYTES_BILLED));
+    }
+
+    fn bigquery_job_timeout_with_job_config_flag(config: Mapping, flag: bool) -> Option<i64> {
+        let project_flags = BTreeMap::from([("bigquery_enforce_job_config".to_string(), flag)]);
+        let adapter = AdapterImpl::new(
+            build_engine_with_behavior(Bigquery, config, project_flags),
+            None,
+        );
+        let env = Environment::new();
+        let state = State::new_for_env(&env);
+        find_job_timeout(&adapter.get_adbc_execute_options(&state))
+    }
+
+    #[test]
+    fn test_bigquery_timeout_seconds_is_applied_when_flag_enabled() {
+        let config = Mapping::from_iter([("timeout_seconds".into(), 7_i64.into())]);
+        assert_eq!(
+            bigquery_job_timeout_with_job_config_flag(config, true),
+            Some(7 * 1000)
+        );
+    }
+
+    #[test]
+    fn test_bigquery_timeout_seconds_is_not_applied_by_default() {
+        let config = Mapping::from_iter([("timeout_seconds".into(), 7_i64.into())]);
+        let adapter = AdapterImpl::new(build_engine(Bigquery, config), None);
+        let env = Environment::new();
+        let state = State::new_for_env(&env);
+        assert!(find_job_timeout(&adapter.get_adbc_execute_options(&state)).is_none());
+    }
+
+    #[test]
+    fn test_bigquery_job_execution_timeout_seconds_wins_over_timeout_seconds() {
+        let config = Mapping::from_iter([
+            ("timeout_seconds".into(), 7_i64.into()),
+            ("job_execution_timeout_seconds".into(), 300_i64.into()),
+        ]);
+        assert_eq!(
+            bigquery_job_timeout_with_job_config_flag(config, true),
+            Some(300 * 1000)
+        );
     }
 
     #[test]

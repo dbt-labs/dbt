@@ -72,10 +72,13 @@ impl RelationObject {
     /// This is used for microbatch execution to filter refs by event_time.
     pub fn with_filter(&self, run_filter: RunFilter, event_time: Option<String>) -> Self {
         let empty = run_filter.empty || self.run_filter.as_ref().is_some_and(|f| f.empty);
+        let empty_marker =
+            run_filter.empty_marker || self.run_filter.as_ref().is_some_and(|f| f.empty_marker);
         Self {
             relation: self.relation.clone(),
             run_filter: Some(RunFilter {
                 empty,
+                empty_marker,
                 ..run_filter
             }),
             event_time,
@@ -172,6 +175,34 @@ impl RelationObject {
     }
 }
 
+/// Parse a relation type string from user Jinja.
+pub(crate) fn parse_relation_type(s: &str) -> Result<RelationType, minijinja::Error> {
+    RelationType::try_from(s).map_err(|_| {
+        minijinja::Error::new(
+            minijinja::ErrorKind::InvalidArgument,
+            format!("'{s}' is not a valid relation type"),
+        )
+    })
+}
+
+/// Parse an optional Jinja `type` argument; none/undefined means unset.
+pub(crate) fn parse_relation_type_value(
+    value: Option<Value>,
+) -> Result<Option<RelationType>, minijinja::Error> {
+    value
+        .filter(|v| !v.is_none() && !v.is_undefined())
+        .map(|v| {
+            let s = v.as_str().ok_or_else(|| {
+                minijinja::Error::new(
+                    minijinja::ErrorKind::InvalidArgument,
+                    "'type' must be a string",
+                )
+            })?;
+            parse_relation_type(s)
+        })
+        .transpose()
+}
+
 /// Always returns the unfiltered relation string (via [`BaseRelation::render_self_as_str`]),
 /// reference: https://github.com/dbt-labs/dbt-adapters/blob/616a8d3cb595605872c011070c240e7a2b825d79/dbt-adapters/src/dbt/adapters/base/relation.py#L268-L269
 fn render_without_filter(ro: &Arc<RelationObject>) -> Value {
@@ -251,7 +282,8 @@ impl Object for RelationObject {
                 iter.finish()?;
                 let relation_type = relation_type
                     .filter(|s| !s.is_empty())
-                    .map(RelationType::from);
+                    .map(parse_relation_type)
+                    .transpose()?;
                 self.derivative(suffix, relation_type, interpret_suffix_as_full_identifier)
                     .map(|r| Value::from_object(RelationObject::new(r)))
             }
@@ -280,13 +312,7 @@ impl Object for RelationObject {
                 let relation_type_val: Option<Value> =
                     args.consume_optional_only_from_kwargs("type");
                 let location: Option<String> = args.consume_optional_only_from_kwargs("location");
-                let relation_type = relation_type_val.and_then(|v| {
-                    if v.is_none() || v.is_undefined() {
-                        None
-                    } else {
-                        v.as_str().map(RelationType::from)
-                    }
-                });
+                let relation_type = parse_relation_type_value(relation_type_val)?;
                 self.incorporate(path, relation_type, location)
                     .map(|r| Value::from_object(self.with_relation(r)))
             }
@@ -616,14 +642,17 @@ pub fn create_relation_from_source(
         .clone()
         .unwrap_or(database);
 
-    if adapter_type == AdapterType::DuckDB
-        && let Some(external) = duckdb_external_location_for_source(source)?
-    {
-        return Ok(Box::new(
-            Relation::new(AdapterType::DuckDB, database, schema, identifier)
-                .with_quoting(custom_quoting)
-                .with_external(external),
-        ));
+    match adapter_type {
+        AdapterType::DuckDB | AdapterType::MotherDuck => {
+            if let Some(external) = duckdb_external_location_for_source(source)? {
+                return Ok(Box::new(
+                    Relation::new(adapter_type, database, schema, identifier)
+                        .with_quoting(custom_quoting)
+                        .with_external(external),
+                ));
+            }
+        }
+        _ => {}
     }
 
     create_relation(
@@ -998,13 +1027,7 @@ pub trait StaticBaseRelation: fmt::Debug + Send + Sync {
             database,
             schema,
             identifier,
-            relation_type.and_then(|v: Value| {
-                if v.is_none() || v.is_undefined() {
-                    None
-                } else {
-                    Some(RelationType::from(v.as_str().unwrap_or_default()))
-                }
-            }),
+            parse_relation_type_value(relation_type)?,
             custom_quoting,
             temporary,
         )
@@ -1165,17 +1188,23 @@ mod tests {
     fn duckdb_source_external_location_formats_and_quotes_path() {
         let source = source_with_meta_location("data/{name}.csv");
 
-        let relation = create_relation_from_source(
-            AdapterType::DuckDB,
-            "main".to_string(),
-            "raw".to_string(),
-            "orders".to_string(),
-            DEFAULT_RESOLVED_QUOTING,
-            &source,
-        )
-        .unwrap();
+        for adapter_type in [AdapterType::DuckDB, AdapterType::MotherDuck] {
+            let relation = create_relation_from_source(
+                adapter_type,
+                "main".to_string(),
+                "raw".to_string(),
+                "orders".to_string(),
+                DEFAULT_RESOLVED_QUOTING,
+                &source,
+            )
+            .unwrap();
 
-        assert_eq!(relation.render_self_as_str(), "'data/orders.csv'");
+            assert_eq!(
+                relation.render_self_as_str(),
+                "'data/orders.csv'",
+                "{adapter_type:?}"
+            );
+        }
     }
 
     #[test]
@@ -1183,17 +1212,23 @@ mod tests {
         let mut source = source_with_meta_location("ignored/{name}.csv");
         source.deprecated_config.external_location = Some("read_csv('orders.csv')".to_string());
 
-        let relation = create_relation_from_source(
-            AdapterType::DuckDB,
-            "main".to_string(),
-            "raw".to_string(),
-            "orders".to_string(),
-            DEFAULT_RESOLVED_QUOTING,
-            &source,
-        )
-        .unwrap();
+        for adapter_type in [AdapterType::DuckDB, AdapterType::MotherDuck] {
+            let relation = create_relation_from_source(
+                adapter_type,
+                "main".to_string(),
+                "raw".to_string(),
+                "orders".to_string(),
+                DEFAULT_RESOLVED_QUOTING,
+                &source,
+            )
+            .unwrap();
 
-        assert_eq!(relation.render_self_as_str(), "read_csv('orders.csv')");
+            assert_eq!(
+                relation.render_self_as_str(),
+                "read_csv('orders.csv')",
+                "{adapter_type:?}"
+            );
+        }
     }
 
     #[test]
@@ -1491,6 +1526,7 @@ mod tests {
             relation.into(),
             RunFilter {
                 empty: false,
+                empty_marker: false,
                 sample: Some(Sample {
                     start: Some(Utc.with_ymd_and_hms(2026, 7, 13, 0, 0, 0).unwrap()),
                     end: Some(Utc.with_ymd_and_hms(2026, 7, 14, 0, 0, 0).unwrap()),
@@ -1615,6 +1651,27 @@ mod tests {
             derived.relation_type(),
             Some(RelationType::MaterializedView)
         );
+    }
+
+    #[test]
+    fn api_relation_create_rejects_bogus_type() {
+        let obj = create_static_relation(AdapterType::Postgres, DEFAULT_RESOLVED_QUOTING).unwrap();
+
+        let env = minijinja::Environment::new();
+        let state = State::new_for_env(&env);
+
+        let err = obj
+            .call_method(
+                &state,
+                "create",
+                &[Value::from(minijinja::value::Kwargs::from_iter([(
+                    "type",
+                    Value::from("bogus"),
+                )]))],
+                &[],
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), minijinja::ErrorKind::InvalidArgument);
     }
 
     #[test]

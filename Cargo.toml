@@ -90,6 +90,7 @@ members = [
   "crates/dbt-tui-progress",
   "crates/dbt-metricflow",
   "crates/dbt-sql-keywords",
+  "crates/dbt-sqlparser-compat",
 
   "crates/dbt-sql/dbt-lexer-bigquery",
   "crates/dbt-sql/dbt-lexer-databricks",
@@ -154,7 +155,6 @@ sqlparser = { git = "https://github.com/sdf-labs/datafusion-sqlparser-rs", rev =
 # sqlparser = { path = "../datafusion-sqlparser-rs" }
 
 # All arrow dependencies (run `cargo tree --prefix none | grep ^arrow | cut -d ' ' -f1 | sort -u` to get this list)
-arrow-flight = { git = "https://github.com/sdf-labs/arrow-rs", rev = "4419807fa617c6f4d9c7ab5d86c9ae94c4b9b854" } # @ sdf/58.4.0
 arrow = { git = "https://github.com/sdf-labs/arrow-rs", rev = "4419807fa617c6f4d9c7ab5d86c9ae94c4b9b854" } # @ sdf/58.4.0
 arrow-arith = { git = "https://github.com/sdf-labs/arrow-rs", rev = "4419807fa617c6f4d9c7ab5d86c9ae94c4b9b854" } # @ sdf/58.4.0
 arrow-array = { git = "https://github.com/sdf-labs/arrow-rs", rev = "4419807fa617c6f4d9c7ab5d86c9ae94c4b9b854" } # @ sdf/58.4.0
@@ -335,6 +335,7 @@ dbt-lexer-trino = { path = "crates/dbt-sql/dbt-lexer-trino" }
 dbt-sql-base = { path = "crates/dbt-sql-base" }
 dbt-sql-keywords = { path = "crates/dbt-sql-keywords" }
 dbt-sql-utils = { path = "crates/dbt-sql/dbt-sql-utils" }
+dbt-sqlparser-compat = { path = "crates/dbt-sqlparser-compat" }
 
 # jinja dependencies
 minijinja-typecheck-builtins = { path = "crates/minijinja-typecheck-builtins" }
@@ -357,7 +358,7 @@ minijinja-contrib = { path = "crates/dbt-jinja/minijinja-contrib", features = [
 snowflake-api = { path = "crates/snowflake-rs/snowflake-api" }
 
 # serde
-dbt-yaml = { version = "0.9.6", features = [
+dbt-yaml = { version = "0.9.7", features = [
   "filename",
   "yaml_11",
   "schemars",
@@ -405,7 +406,6 @@ arrow-buffer = { version = "=58.4.0" }
 arrow-cast = { version = "=58.4.0" }
 arrow-csv = { version = "=58.4.0" }
 arrow-data = { version = "=58.4.0" }
-arrow-flight = { version = "=58.4.0" }
 arrow-ipc = { version = "=58.4.0" }
 arrow-json = { version = "=58.4.0" }
 arrow-schema = { version = "=58.4.0", features = ["serde"] }
@@ -567,7 +567,7 @@ tempfile = "3.2.0"
 walkdir = "2.4.0"
 windows-sys = "0.61"
 xshell = "0.2.7"
-zip = "8.3.0"
+zip = "9.8.2"
 zstd = "0.13"
 
 # async + threading

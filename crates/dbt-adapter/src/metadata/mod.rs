@@ -142,12 +142,14 @@ pub(crate) mod salesforce;
 pub mod snowflake; // XXX: temporarily pub before the refactor is complete
 pub(crate) mod spark;
 pub(crate) mod sql;
+pub(crate) mod stage_listing;
 pub(crate) mod view_definition;
 
 // Re-export `metadata_adapter` symbols
 // NOTE: this is temporary until all the metadata-releated code
 // is verticalized and moved to the metadata module.
 pub use metadata_adapter::*;
+pub use stage_listing::StageListing;
 pub use view_definition::{ViewDefinition, ViewDefinitionFetchResult};
 
 /// The canonical list of BigQuery pseudocolumns (queryable columns absent from
@@ -215,14 +217,20 @@ impl From<&dyn BaseRelation> for CatalogAndSchema {
         let rendered_catalog = if resolved_catalog.is_empty() {
             "".to_string()
         } else {
-            relation.quoted(&resolved_catalog)
+            relation
+                .quoted(&resolved_catalog)
+                .display(relation.adapter_type())
+                .to_string()
         };
 
         let resolved_schema = relation.schema_as_resolved_str().unwrap_or_default();
         let rendered_schema = if resolved_schema.is_empty() {
             "".to_string()
         } else {
-            relation.quoted(&resolved_schema)
+            relation
+                .quoted(&resolved_schema)
+                .display(relation.adapter_type())
+                .to_string()
         };
 
         Self {
@@ -448,8 +456,9 @@ pub fn build_relation_clauses(
         let (input_schema, database, input_table) = get_input_schema_database_and_table(relation)?;
         let adapter_type = relation.adapter_type();
         let input_schema =
-            dbt_adapter_sql::ident::escape_string_literal(&input_schema, adapter_type);
-        let input_table = dbt_adapter_sql::ident::escape_string_literal(&input_table, adapter_type);
+            dbt_adapter_sql::literal::escape_string_literal(&input_schema, adapter_type);
+        let input_table =
+            dbt_adapter_sql::literal::escape_string_literal(&input_table, adapter_type);
 
         where_clauses_by_database
             .entry(database.as_ref().to_owned())

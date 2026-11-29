@@ -68,7 +68,8 @@ impl RelationContext<'_> {
                     format!("Unsupported Redis relation type: {other}"),
                 )),
             },
-            _ => Ok(RelationType::from_adapter_type(self.adapter_type, value)),
+            _ => RelationType::from_adapter_type(self.adapter_type, value)
+                .map_err(|e| AdapterError::new(AdapterErrorKind::Internal, e.to_string())),
         }
     }
 }

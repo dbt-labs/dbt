@@ -143,8 +143,13 @@ pub(crate) fn load_csv_file(engine: &dyn AdapterEngine, mut load: CsvLoad) -> Ad
     if load.limit == Some(0) {
         load.limit = None;
     }
-    use dbt_adapter_sql::ident::quote_identifier;
-    let quote = |name: &str| quote_identifier(name, engine.adapter_type());
+    use dbt_adapter_sql::ident::Ident;
+    let backend = engine.adapter_type();
+    let quote = |name: &str| {
+        Ident::from_unquoted(name, backend)
+            .display(backend)
+            .to_string()
+    };
     let casts = load
         .column_types
         .iter()

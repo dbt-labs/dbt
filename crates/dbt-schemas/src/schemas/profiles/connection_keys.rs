@@ -192,3 +192,15 @@ pub(super) const CLICK_HOUSE: &[&str] = &[
     "sync_request_timeout",
     "compress_block_size",
 ];
+
+pub(super) const MOTHER_DUCK: &[&str] = &[
+    "host",
+    "port",
+    "database",
+    "schema",
+    "sslrootcert",
+    "connect_timeout",
+    "region",
+    "session_name",
+    "attach_mode",
+];

@@ -52,7 +52,7 @@ pub fn adapter_specific_behavior_flags(adapter_type: AdapterType) -> Vec<Behavio
         Fabric => fabric_behavior_flags(),
         Redshift => redshift_behavior_flags(),
         Postgres | Salesforce | Spark | DuckDB | LakeCompute | ClickHouse | Exasol | Starburst
-        | Athena | Trino | Datafusion | Dremio | Oracle | RedisAdbc => vec![],
+        | Athena | Trino | Datafusion | Dremio | Oracle | MotherDuck | RedisAdbc => vec![],
     }
 }
 
@@ -149,6 +149,15 @@ fn bigquery_behavior_flags() -> Vec<BehaviorFlag> {
             false,
             Some(
                 "Apply the profile's maximum_bytes_billed to each query job, so jobs that would bill more bytes fail, as in v1. v2 ignored this setting before.",
+            ),
+            None,
+            None,
+        ),
+        BehaviorFlag::new(
+            "bigquery_enforce_job_config",
+            false,
+            Some(
+                "Apply BigQuery profile job settings that v2 ignored before, as in v1. Covers the legacy timeout_seconds key, read as job_execution_timeout_seconds.",
             ),
             None,
             None,

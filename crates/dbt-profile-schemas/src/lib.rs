@@ -105,6 +105,13 @@ impl ProfileSetup {
                     existing.map(|c| c.as_ref()),
                 ))))
             }
+            MotherDuck => {
+                let _c0 = unwrap_db_config!(MotherDuck);
+                Err(fs_err!(
+                    ErrorCode::UnsupportedFusionFeature,
+                    "Interactive MotherDuck profile setup is not yet implemented."
+                ))
+            }
         }
     }
 }

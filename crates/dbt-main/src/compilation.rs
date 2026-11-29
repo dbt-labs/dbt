@@ -2,7 +2,8 @@ use crate::freshness::run_freshness_command;
 use crate::{dbt_lib::write_catalog_json, version_check};
 use arrow::datatypes::SchemaRef;
 use dbt_adapter::{
-    Adapter, adapter::AdapterFactory, relation::create_relation, sql_types::TypeOpsFactory,
+    Adapter, adapter::AdapterFactory, relation::create_relation, response::AdapterResponse,
+    sql_types::TypeOpsFactory,
 };
 use dbt_adapter_core::AdapterType;
 use dbt_clap_core::{Cli, Command, CompileArgs, CoreCommand, ShowArgs};
@@ -12,6 +13,7 @@ use dbt_common::{
     stats::NodeStatus,
     tracing::{
         dbt_metrics::{FusionMetricKey, return_exit_code_from_error_counter},
+        invocation::{InjectedNodeCounts, record_injected_node_counts},
         metrics::increment_metric,
     },
 };
@@ -23,11 +25,12 @@ use dbt_dag::{deps_mgmt::reverse, schedule::Schedule};
 use dbt_defer::DeferState;
 use dbt_features::feature_stack::FeatureStack;
 use dbt_features::index::write_metadata_parquet;
+use dbt_index_core::info_schema::injected::ResolvedInjectedTable;
 use dbt_index_core::ingest::ingest_state::IngestState;
 use dbt_index_core::ingest::metadata_to_parquet::{
     has_persisted_state, ingest_from_metadata_direct,
 };
-use dbt_index_core::{WriteSource, save_artifact_meta, write_info_schema};
+use dbt_index_core::{WriteSource, save_artifact_meta, write_info_schema_with_injected};
 use dbt_jinja_utils::{
     JinjaFactory,
     invocation_args::InvocationArgs,
@@ -59,15 +62,16 @@ use dbt_tasks_core::{
 };
 
 use dbt_common::{
-    DiscreteEventEmitter, ErrorCode, FsResult,
-    artifact_io::write_artifact_to_file,
-    cancellation::CancellationToken,
+    DiscreteEventEmitter, ErrorCode, FsError, FsResult,
+    artifact_io::{ArtifactSerialization, write_artifact_to_file},
+    cancellation::{CancellationToken, CancelledError},
     constants::{DBT_MANIFEST_JSON, DBT_SEMANTIC_MANIFEST_JSON},
     fail_fast::FailFast,
     fs_err,
     io_args::{
         EvalArgs, EvalArgsBuilder, ListOutputFormat, Phases, ShowOptions,
-        optimize_test_defaults_from_project_flags, resolve_effective_optimize_tests,
+        optimize_test_defaults_from_project_flags, project_flag_lookup,
+        resolve_effective_optimize_tests,
     },
     io_utils::{checkpoint_error_count_maybe_exit, checkpoint_maybe_exit},
     path::DbtPath,
@@ -91,10 +95,8 @@ use dbt_schemas::{
     state::{CacheState, DbtPackage, DbtState, Macros, ModelStatus, ResolverState},
     stats::Stats,
 };
-use dbt_tasks_core::task::TP;
 use dbt_tasks_core::task_runner_hooks::TaskRunnerHooksFactory;
-use dbt_tasks_sa::experimental::ExperimentalRuns;
-use dbt_tasks_sa::graph::command_phases;
+use dbt_tasks_sa::injected::{InjectedRuns, injected_nodes_with_tasks};
 use dbt_tasks_sa::utils::{
     update_columns_from_schemas, update_resolved_states_manifest_with_schemas_and_compiled_sql,
 };
@@ -105,7 +107,10 @@ use dbt_tasks_sa::{
         schedule_with_select, schedule_with_unique_ids, selection_reads_previous_state,
     },
 };
-use dbt_tasks_sa::{compiled_sql_cache::CompiledSqlCacheImpl, task_runner::TaskRunner};
+use dbt_tasks_sa::{
+    compiled_sql_cache::CompiledSqlCacheImpl,
+    task_runner::{TaskRunner, summarize_task_runner_stats},
+};
 use dbt_tasks_sa::{
     constraints::render_all_model_constraint_refs_in_place,
     run_operation::{INLINE_SQL_NAME, run_operation, run_operation_inline_sql},
@@ -455,7 +460,7 @@ impl<'a> CompilationPhasesExecutor<'a> {
             // Write semantic manifest
             if !resolved_state.semantic_layer_spec_is_legacy {
                 write_artifact_to_file(
-                    &semantic_manifest,
+                    ArtifactSerialization::WithYamlFlattening(&semantic_manifest),
                     ArtifactType::SemanticManifest,
                     &self.arg.io.out_dir,
                     DBT_SEMANTIC_MANIFEST_JSON,
@@ -468,7 +473,7 @@ impl<'a> CompilationPhasesExecutor<'a> {
             if self.arg.command == FsCommand::Parse {
                 let dbt_manifest = self.memoized_manifest(invocation_id, resolved_state);
                 write_artifact_to_file(
-                    &dbt_manifest,
+                    ArtifactSerialization::Direct(&dbt_manifest),
                     ArtifactType::Manifest,
                     &self.arg.io.out_dir,
                     DBT_MANIFEST_JSON,
@@ -495,8 +500,12 @@ impl<'a> CompilationPhasesExecutor<'a> {
         // parse-time gate queries. Stating it as its own condition rather than leaning on the
         // implied index is the point — `--no-write-index` must not decide whether a check runs,
         // and it did for as long as this was the index's write site alone.
+        //
+        // The information schema is built from the same epochs, so its default needs them
+        // for the same reason the index's does.
         if self.cli.common_args.effective_partial_parse()
             || self.arg.write_index
+            || self.arg.generate_info_schema
             || self.parse_time_checks_will_run(resolved_state)
         {
             let dbt_state = loaded_project.dbt_state();
@@ -566,7 +575,13 @@ impl<'a> CompilationPhasesExecutor<'a> {
                 crate::metadata::write_catalog_epochs(catalog, self.arg.as_ref()).await;
             }
 
-            write_parse_artifacts(&self.arg);
+            write_parse_artifacts(
+                &self.arg,
+                &crate::metadata::resolved_injected_tables(
+                    feature_stack,
+                    &project_flag_lookup(loaded_project.dbt_state().root_project().flags.as_ref()),
+                ),
+            );
         }
 
         if self.arg.io.should_show(ShowOptions::Manifest) {
@@ -626,7 +641,6 @@ impl<'a> CompilationPhasesExecutor<'a> {
                                     assertion: false,
                                 })
                                 .collect(),
-                            nodes: Some(resolved_state.nodes.clone()),
                             batch_results: Default::default(),
                             compiled_code: Default::default(),
                         };
@@ -636,6 +650,7 @@ impl<'a> CompilationPhasesExecutor<'a> {
                                 // TODO: should also be captured by the caller?
                                 &build_run_results_artifact(
                                     &error_stats,
+                                    &resolved_state.nodes,
                                     // Adapter responses are not available during parse phase.
                                     &HashMap::new(),
                                     self.arg.as_ref(),
@@ -648,6 +663,7 @@ impl<'a> CompilationPhasesExecutor<'a> {
                         if self.arg.write_metadata {
                             crate::utils::write_runtime_results_parquet(
                                 &error_stats,
+                                &resolved_state.nodes,
                                 &HashMap::new(),
                                 self.arg.as_ref(),
                             );
@@ -656,7 +672,7 @@ impl<'a> CompilationPhasesExecutor<'a> {
 
                     let dbt_manifest = self.memoized_manifest(invocation_id, resolved_state);
                     write_artifact_to_file(
-                        dbt_manifest,
+                        ArtifactSerialization::Direct(dbt_manifest),
                         ArtifactType::Manifest,
                         &self.arg.io.out_dir,
                         DBT_MANIFEST_JSON,
@@ -774,11 +790,14 @@ impl<'a> CompilationPhasesExecutor<'a> {
         }
     }
 
+    /// `empty_by_sql_rewrite`: `--empty` is applied by rewriting the compiled SQL
+    /// rather than by rendering relations as zero-row subqueries.
     fn refresh_node_resolver(
         &self,
         loaded_project: &DbtLoadedProject,
         build_cache_changes: Option<&CacheState>,
         resolved_state: &mut ResolverState,
+        empty_by_sql_rewrite: bool,
     ) -> FsResult<()> {
         if build_cache_changes.is_some() {
             resolved_state.node_resolver = {
@@ -790,7 +809,10 @@ impl<'a> CompilationPhasesExecutor<'a> {
                     resolved_state.adapter_type,
                     root_project_name,
                     None,
-                    RunFilter::try_from(self.arg.empty, self.arg.sample.clone())?,
+                    RunFilter {
+                        empty_marker: empty_by_sql_rewrite,
+                        ..RunFilter::try_from(self.arg.empty, self.arg.sample.clone())?
+                    },
                     BTreeMap::new(), // renaming
                     compile_or_test,
                     PackageSearchOrder::resolve(
@@ -893,6 +915,41 @@ pub type DbtRunTasksResult = (
     Arc<Adapter>,
     Arc<DbtProjectCompilationCacheState>,
 );
+
+/// What run_results.json needs from a run that Ctrl+C or `--fail-fast` stopped.
+#[derive(Debug)]
+pub struct CancelledRun {
+    /// Only the nodes with a result.
+    pub stats: Stats,
+    pub adapter_responses: HashMap<String, AdapterResponse>,
+    /// The run's own state. Its nodes carry what the run added to them, which run_results.json
+    /// reports.
+    pub resolved_state: Arc<ResolverState>,
+}
+
+/// How [`DbtProjectCompilation::run_tasks`] fails.
+#[derive(Debug)]
+pub enum RunTasksError {
+    /// Ctrl+C or `--fail-fast` stopped the run.
+    Cancelled(Box<CancelledRun>),
+    Failed(Box<FsError>),
+}
+
+impl RunTasksError {
+    /// A cancelled run becomes a plain cancellation error.
+    pub fn into_fs_error(self) -> Box<FsError> {
+        match self {
+            RunTasksError::Cancelled(_) => CancelledError.into(),
+            RunTasksError::Failed(err) => err,
+        }
+    }
+}
+
+impl<E: Into<Box<FsError>>> From<E> for RunTasksError {
+    fn from(err: E) -> Self {
+        RunTasksError::Failed(err.into())
+    }
+}
 
 use crate::partial_parse::{
     PrevCompilationResult, try_lazy_load_fast_path, try_load_prev_compilation,
@@ -1460,6 +1517,14 @@ impl DbtProjectCompilation {
             )
             .await?;
 
+        // The root project's `flags:` is loaded: report what it sets that has no effect.
+        for warning in dbt_flags::FlagSnapshot::project_warnings(
+            &feature_stack.injected_kinds.kinds.known_flags(),
+            &project_flag_lookup(loaded_project.dbt_state().root_project().flags.as_ref()),
+        ) {
+            emit_warn_log_message(ErrorCode::InvalidConfig, warning);
+        }
+
         // PHASE 2: Use Pipeline for Resolve
         // ========================================================================
 
@@ -1468,8 +1533,24 @@ impl DbtProjectCompilation {
             CompleteStateWithKind::from_dbt_state(&executor.arg.io, &loaded_project.dbt_state())?;
         token.check_cancellation()?;
 
+        // Where the SQL rewriter applies `--empty`, relations render after a
+        // marker instead of as zero-row subqueries.
+        let empty_by_sql_rewrite = dbt_flags::USE_V2_EMPTY_SQL_REWRITE
+            .resolve_with_project(&project_flag_lookup(
+                loaded_project.dbt_state().root_project().flags.as_ref(),
+            ))
+            .value
+            && feature_stack.task_runner.sql_rewriter.applies_empty(
+                loaded_project
+                    .dbt_state()
+                    .dbt_profile
+                    .default_db_config()
+                    .adapter_type(),
+            );
+
         let (mut resolved_state, jinja_env) = {
-            let resolve_args = ResolveArgs::try_from_eval_args(executor.arg.as_ref())?;
+            let mut resolve_args = ResolveArgs::try_from_eval_args(executor.arg.as_ref())?;
+            resolve_args.sample_config.empty_marker = empty_by_sql_rewrite;
             let invocation_args = InvocationArgs::from_eval_args(executor.arg.as_ref());
 
             loaded_project
@@ -1480,10 +1561,7 @@ impl DbtProjectCompilation {
                     token,
                     jinja_type_checking_event_listener_factory.clone(),
                     feature_stack.resolver.hooks.clone(),
-                    feature_stack
-                        .experimentals
-                        .experimentals
-                        .resolve_experimentals(),
+                    feature_stack.injected_kinds.kinds.resolvable_nodes(),
                 )
                 .await?
         };
@@ -1618,6 +1696,7 @@ impl DbtProjectCompilation {
             &loaded_project,
             build_cache_changes.as_ref(),
             &mut resolved_state,
+            empty_by_sql_rewrite,
         )?;
         token.check_cancellation()?;
 
@@ -1742,6 +1821,8 @@ impl DbtProjectCompilation {
 
     /// Run tasks based on the arguments.
     /// This can be called multiple times on the same compilation.
+    /// A run that Ctrl+C or `--fail-fast` stopped fails with [`RunTasksError::Cancelled`], which
+    /// carries its results.
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::cognitive_complexity)]
     pub async fn run_tasks(
@@ -1759,7 +1840,7 @@ impl DbtProjectCompilation {
         token: &CancellationToken,
         previous_batch_results: HashMap<String, dbt_schemas::schemas::BatchResults>,
         artifacts_sink: &mut DbtCommandExecutionArtifacts,
-    ) -> FsResult<DbtRunTasksResult> {
+    ) -> Result<DbtRunTasksResult, RunTasksError> {
         token.check_cancellation()?;
 
         let dbt_cloud_config = self.dbt_cloud_config().cloned();
@@ -1812,7 +1893,8 @@ impl DbtProjectCompilation {
                                 ErrorCode::InvalidArgument,
                                 "Macros cannot be previewed. The selected path '{}' resolves to a macro. Only models, seeds, snapshots, analyses, and tests can be previewed with 'dbt show'",
                                 matched
-                            ));
+                            )
+                            .into());
                         }
                     }
                 }
@@ -1966,7 +2048,10 @@ impl DbtProjectCompilation {
             }
         };
 
-        let is_duckdb_adapter = self.adapter_type() == AdapterType::DuckDB;
+        let is_duckdb_adapter = matches!(
+            self.adapter_type(),
+            AdapterType::DuckDB | AdapterType::MotherDuck
+        );
 
         // Sidecar/service schemas and all remote entries in the epoch cache share
         // this directory, so clear it before loading schemas from the current run.
@@ -2251,14 +2336,16 @@ impl DbtProjectCompilation {
             return Err(fs_err!(
                 ErrorCode::InvalidArgument,
                 "Use --state or --defer-state to provide a state manifest for cloning"
-            ));
+            )
+            .into());
         }
         if run_task_args.command == FsCommand::Extension("compare") && self.previous_state.is_none()
         {
             return Err(fs_err!(
                 ErrorCode::InvalidArgument,
                 "Compare command requires a state manifest (via --state, --defer-state, or dbt Cloud)"
-            ));
+            )
+            .into());
         }
 
         if let Some(replay_adapter) = adapter.as_replay() {
@@ -2384,7 +2471,6 @@ impl DbtProjectCompilation {
 
             let run_stats = Stats {
                 stats: vec![stat],
-                nodes: Some(resolved_state.nodes.clone()),
                 batch_results: Default::default(),
                 compiled_code: Default::default(),
             };
@@ -2394,6 +2480,7 @@ impl DbtProjectCompilation {
                 write_run_results_json(
                     &build_run_results_artifact(
                         &run_stats,
+                        &resolved_state.nodes,
                         // NOTE: dbt Core v1 does not populate AdapterResponse on `dbt run-operation`.
                         // However we technically could pull the adapter responses from the macro
                         // execution and add them here. We just have to wire it up.
@@ -2406,7 +2493,7 @@ impl DbtProjectCompilation {
                 )?;
             }
 
-            return Err(return_exit_code_from_error_counter());
+            return Err(return_exit_code_from_error_counter().into());
         };
         token.check_cancellation()?;
 
@@ -2425,17 +2512,13 @@ impl DbtProjectCompilation {
         let tasks_for_node_factory = Arc::clone(&feature_stack.task_runner.tasks_for_node_factory);
         let compare_task_graph_builder =
             feature_stack.task_runner.compare_task_graph_builder.clone();
-        // Start the experimentals with selected nodes before the graph is built, so one that can't
-        // run stops the invocation before any node runs.
-        let experimentals = feature_stack.experimentals.experimentals.clone();
-        let runs_nodes = command_phases(run_task_args.command, &experimentals)
-            .is_some_and(|phases| phases.contains(&TP::Run));
-        let experimental_runs = ExperimentalRuns::start(
-            &experimentals,
+        // Start the features that have selected nodes before the graph is built, so one that
+        // can't run stops the invocation before any node runs.
+        let injected_runs = InjectedRuns::start(
+            feature_stack.injected_kinds.kinds.injected_tasks(),
             &run_task_args,
             &resolved_state.nodes,
             &schedule,
-            runs_nodes,
         )
         .await?;
         let graph_builder = GraphBuilder::new(
@@ -2443,8 +2526,7 @@ impl DbtProjectCompilation {
             Arc::clone(&static_analysis_buckets),
             tasks_for_node_factory,
             compare_task_graph_builder,
-            experimentals,
-            experimental_runs.clone(),
+            injected_runs.clone(),
         );
 
         // Increment counters used in final run reporting.
@@ -2455,6 +2537,7 @@ impl DbtProjectCompilation {
         // or for neither.
         let count_checks = !arg.skip_checks
             && dbt_tasks_sa::check::metadata_unavailable_reason(&arg.metadata_dir()).is_none();
+        let only_injected_nodes_have_tasks = injected_runs.own_command().is_some();
         schedule.selected_nodes.iter().for_each(|unique_id| {
             let node = self
                 .resolved_state
@@ -2465,11 +2548,13 @@ impl DbtProjectCompilation {
             if node_type == NodeType::Check && !count_checks {
                 return;
             }
-            // An experimental node is graph work only while its experimental runs.
-            if node
-                .experimental_type()
-                .is_some_and(|experimental_type| !experimental_runs.is_running(experimental_type))
-            {
+            // An injected node is counted once the graph is built: when it has a task.
+            if node.injected_kind().is_some() {
+                return;
+            }
+            // The graph of a command that a feature adds has tasks only for that feature's
+            // nodes. It selects the nodes they depend on, and does not process them.
+            if only_injected_nodes_have_tasks {
                 return;
             }
             increment_metric(FusionMetricKey::NodeCounts(node_type), 1);
@@ -2525,6 +2610,18 @@ impl DbtProjectCompilation {
                     graph_builder.build(&schedule, &task_runner.resolved_state)
                 }?;
 
+                // An injected node is graph work when the graph has a task for it. The count
+                // by node type has one stand-in for every kind; the summary names the kinds.
+                let injected_nodes = injected_nodes_with_tasks(&graph);
+                let injected_total: u64 = injected_nodes.values().sum();
+                if injected_total > 0 {
+                    increment_metric(
+                        FusionMetricKey::NodeCounts(NodeType::Experimental),
+                        injected_total,
+                    );
+                    record_injected_node_counts(InjectedNodeCounts(injected_nodes));
+                }
+
                 if run_task_args.io.should_show(ShowOptions::TaskGraph) {
                     task_runner.show_taskgraph(&graph);
                 }
@@ -2562,9 +2659,9 @@ impl DbtProjectCompilation {
                         token.clone(),
                     )
                     .await;
-                // Experimental runs finish whatever the graph's outcome. A run that fails to finish
-                // is reported without discarding the results.
-                experimental_runs.finish();
+                // The runs of features finish whatever the graph's outcome. A run that fails to
+                // finish is reported without discarding the results.
+                injected_runs.finish();
                 if run_result.is_err() {
                     run_cache_service_after_run_failed(
                         &run_cache_ctx_on_error,
@@ -2572,9 +2669,37 @@ impl DbtProjectCompilation {
                     )
                     .await;
                 }
-                run_result?
+                match run_result {
+                    Ok(run_task_results) => run_task_results,
+                    // Ctrl+C stopped the run outside the visit, e.g. in an on-run-start hook: it
+                    // keeps the results it has, which may be none.
+                    Err(_) if token.is_cancelled() => {
+                        let ctx = run_cache_ctx_on_error;
+                        return Err(RunTasksError::Cancelled(Box::new(CancelledRun {
+                            stats: summarize_task_runner_stats(&ctx, &ctx.inner.schedule).run,
+                            adapter_responses: dbt_common::sccmap::to_vec_cloned(
+                                &ctx.inner.main_adapter_responses,
+                            )
+                            .into_iter()
+                            .collect(),
+                            resolved_state: Arc::clone(&ctx.resolver_state),
+                        })));
+                    }
+                    Err(err) => return Err(err.into()),
+                }
             }
         };
+
+        // Ctrl+C or `--fail-fast` stopped the run, possibly just now: skip the remaining work.
+        // That includes the sidecar client's shutdown below, which waits for its runner to exit:
+        // the command only has `TIMEOUT_AFTER_CTRL_C` to write its results.
+        if token.is_cancelled() {
+            return Err(RunTasksError::Cancelled(Box::new(CancelledRun {
+                stats: run_task_results.stats.run,
+                adapter_responses: run_task_results.adapter_responses,
+                resolved_state: run_task_results.resolved_state,
+            })));
+        }
 
         // Shut down the adapter-level sidecar client so its dbt-db-runner
         // subprocess releases the DuckDB advisory lock before the next
@@ -2587,8 +2712,6 @@ impl DbtProjectCompilation {
         if let Some(client) = &sidecar_client {
             let _ = client.shutdown();
         }
-
-        token.check_cancellation()?;
 
         // Flush the parquet schema cache to disk (no-op for non-ParquetCache stores).
         if let Err(e) = schema_store.save(&arg.io.out_dir) {
@@ -3184,7 +3307,7 @@ async fn create_run_cache_state_selector_args(
 ///
 /// What `parse` can produce is limited: nodes and node-level lineage, but no
 /// column types and no column-level lineage, both of which need a compile.
-fn write_parse_artifacts(arg: &EvalArgs) {
+fn write_parse_artifacts(arg: &EvalArgs, injected_tables: &[ResolvedInjectedTable<'_>]) {
     let metadata_dir = arg.metadata_dir();
 
     if arg.write_index {
@@ -3230,7 +3353,12 @@ fn write_parse_artifacts(arg: &EvalArgs) {
         } else {
             arg.info_schema_staging_dir()
         };
-        match write_info_schema(&metadata_dir, &info_schema_dir, &staging_dir) {
+        match write_info_schema_with_injected(
+            &metadata_dir,
+            &info_schema_dir,
+            &staging_dir,
+            injected_tables,
+        ) {
             Ok(_) => emit_warn_log_message(
                 ErrorCode::InfoSchemaIncomplete,
                 "--generate-info-schema: the information schema produced by `parse` is incomplete; column types, column-level lineage, and runtime results are only written by `compile`, `run`, or `build`.",

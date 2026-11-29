@@ -4,7 +4,7 @@ use adbc_core::{
     options::{OptionDatabase, OptionValue},
 };
 use dbt_adapter_core::AdapterType;
-use dbt_adapter_sql::ident::escape_string_literal;
+use dbt_adapter_sql::literal::escape_string_literal;
 use dbt_adbc::{Connection, database};
 use dbt_auth::AdapterConfig;
 

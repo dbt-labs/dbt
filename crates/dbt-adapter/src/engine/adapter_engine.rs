@@ -451,9 +451,15 @@ pub(crate) fn adbc_execute_with_options(
             return Ok((schema, Vec::new(), rows_affected));
         }
 
-        // Redshift-only: other adapters need execute()'s schema metadata
-        // (query_id, BigQuery row counts) that this path drops.
-        if adapter_type == AdapterType::Redshift && !fetch {
+        // Other adapters need execute()'s schema metadata (query_id, BigQuery
+        // row counts) that this path drops. DuckDB reports the rows a
+        // statement wrote only as the driver's rows_affected, and its result
+        // carries no metadata.
+        if matches!(
+            adapter_type,
+            AdapterType::Redshift | AdapterType::ClickHouse | AdapterType::DuckDB
+        ) && !fetch
+        {
             let rows_affected = stmt.execute_update()?;
             token.check_cancellation()?;
             return Ok((Arc::new(Schema::empty()), Vec::new(), rows_affected));
@@ -614,36 +620,39 @@ fn attach_execution_metadata(
     // Execution stashes warnings and query IDs in local statement options.
     // Attach them only after dropping the reader that borrows the statement;
     // reading these options does not make another RPC.
-    match adapter_type {
-        AdapterType::LakeCompute => {}
+    // (statement option, schema metadata key)
+    let options: &[(&str, &str)] = match adapter_type {
+        AdapterType::LakeCompute => &[
+            (
+                dbt_adbc::lake_compute::LAST_WARNINGS,
+                dbt_adbc::lake_compute::schema_metadata::WARNINGS,
+            ),
+            (
+                dbt_adbc::lake_compute::LAST_QUERY_ID,
+                dbt_adbc::lake_compute::schema_metadata::QUERY_ID,
+            ),
+        ],
+        AdapterType::ClickHouse => &[(
+            dbt_adbc::clickhouse::QUERY_ID,
+            dbt_adbc::clickhouse::schema_metadata::QUERY_ID,
+        )],
         _ => return schema,
-    }
-    let warnings = stmt
-        .get_option_string(OptionStatement::Other(
-            dbt_adbc::lake_compute::LAST_WARNINGS.to_string(),
-        ))
-        .unwrap_or_default();
-    let query_id = stmt
-        .get_option_string(OptionStatement::Other(
-            dbt_adbc::lake_compute::LAST_QUERY_ID.to_string(),
-        ))
-        .unwrap_or_default();
-    if warnings.is_empty() && query_id.is_empty() {
+    };
+    // Replayed statements report an empty value for options that were not recorded.
+    let values: Vec<(String, String)> = options
+        .iter()
+        .filter_map(|(option, key)| {
+            let value = stmt
+                .get_option_string(OptionStatement::Other(option.to_string()))
+                .unwrap_or_default();
+            (!value.is_empty()).then(|| (key.to_string(), value))
+        })
+        .collect();
+    if values.is_empty() {
         return schema;
     }
     let mut metadata = schema.metadata().clone();
-    if !warnings.is_empty() {
-        metadata.insert(
-            dbt_adbc::lake_compute::schema_metadata::WARNINGS.to_string(),
-            warnings,
-        );
-    }
-    if !query_id.is_empty() {
-        metadata.insert(
-            dbt_adbc::lake_compute::schema_metadata::QUERY_ID.to_string(),
-            query_id,
-        );
-    }
+    metadata.extend(values);
     Arc::new(Schema::new_with_metadata(schema.fields().clone(), metadata))
 }
 

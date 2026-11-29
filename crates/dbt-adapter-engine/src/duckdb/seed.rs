@@ -9,7 +9,8 @@ use adbc_core::options::{OptionStatement, OptionValue};
 use arrow_schema::Schema;
 
 use dbt_adapter_core::AdapterType;
-use dbt_adapter_sql::ident::{escape_string_literal, quote_identifier};
+use dbt_adapter_sql::ident::duckdb::Ident;
+use dbt_adapter_sql::literal::escape_string_literal;
 use dbt_adapter_sql::types::SqlType;
 use dbt_adbc::driver::Builder as DriverBuilder;
 use dbt_adbc::{Backend, Connection, Database, LoadStrategy, QueryCtx, database};
@@ -183,9 +184,9 @@ pub fn copy_seed_csv(
     let mut stmt = conn.new_statement().map_err(adbc_error_to_adapter_error)?;
     stmt.set_sql_query(&format!(
         "COPY {}.{}.{} FROM '{}' (FORMAT CSV, HEADER TRUE, DELIMITER '{}')",
-        quote_identifier(database, duckdb),
-        quote_identifier(schema, duckdb),
-        quote_identifier(table_name, duckdb),
+        Ident::from_unquoted(database),
+        Ident::from_unquoted(schema),
+        Ident::from_unquoted(table_name),
         escape_string_literal(path, duckdb),
         escape_string_literal(delimiter, duckdb),
     ))
@@ -586,12 +587,14 @@ mod tests {
     }
 
     // Records #17438. The fix for each type changes its test to `assert_seed_loads_as`.
+    // A system-installed DuckDB can report an older diagnostic for the same failure.
     #[test]
     fn seed_load_records_time_column_rendering_gap() {
         // `SqlType` renders the column as `TIME(6) WITHOUT TIME ZONE`.
         let err = seed_load_error("time.csv", "c\n13:45:00\n", "TIME");
         assert!(
-            err.contains("Type 'TIME' does not take any type parameters"),
+            err.contains(r#"Value "TIME(6) WITHOUT TIME ZONE" can not be converted"#)
+                || err.contains("Type 'TIME' does not take any type parameters"),
             "{err}"
         );
     }
@@ -617,7 +620,11 @@ mod tests {
     #[test]
     fn seed_load_records_map_column_rendering_gap() {
         let err = seed_load_error("map.csv", "c\n\"{a=1}\"\n", "MAP(VARCHAR, INTEGER)");
-        assert!(err.contains(r#"Value "MAP" can not be converted"#), "{err}");
+        assert!(
+            err.contains(r#"Type "MAP" requires type parameters"#)
+                || err.contains(r#"Value "MAP" can not be converted"#),
+            "{err}"
+        );
     }
 
     // Records #17438.

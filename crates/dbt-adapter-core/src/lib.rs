@@ -21,6 +21,7 @@ pub const STATIC_ANALYSIS_SUPPORTED_ADAPTERS: &[AdapterType] = &[
     AdapterType::Databricks,
     AdapterType::Spark,
     AdapterType::DuckDB,
+    AdapterType::MotherDuck,
 ];
 
 /// Adapters that support concurrent execution of microbatch models.
@@ -92,6 +93,8 @@ pub enum AdapterType {
     /// `lake_compute`, its names before its two renames, are not accepted on
     /// input; see `test_retired_names_are_not_accepted_on_input`.
     LakeCompute,
+    /// MotherDuck
+    MotherDuck,
     /// Redis through the Redis ADBC driver.
     #[strum(to_string = "redis_adbc", serialize = "redis_adbc")]
     #[serde(rename = "redis_adbc")]
@@ -135,7 +138,7 @@ pub fn quote_char(adapter_type: AdapterType) -> char {
         Redshift => '"',
         Postgres | Salesforce => '"',
         Fabric => '"',
-        DuckDB | LakeCompute | RedisAdbc => '"',
+        DuckDB | LakeCompute | MotherDuck | RedisAdbc => '"',
         Athena | Trino | Starburst => '"',
         Datafusion => '"',
         // https://clickhouse.com/docs/sql-reference/syntax#identifiers
@@ -197,6 +200,7 @@ mod tests {
             ("tRino", AdapterType::Trino),
             ("dAtafusion", AdapterType::Datafusion),
             ("lAkecompute", AdapterType::LakeCompute),
+            ("mOtherduck", AdapterType::MotherDuck),
         ];
         for (input, expected) in cases {
             let res = input.parse::<AdapterType>();
@@ -290,6 +294,7 @@ mod tests {
                 (AdapterType::Dremio, "dremio"),
                 (AdapterType::Oracle, "oracle"),
                 (AdapterType::LakeCompute, "lakecompute"),
+                (AdapterType::MotherDuck, "motherduck"),
                 (AdapterType::RedisAdbc, "redis_adbc"),
             ]
         );
@@ -318,6 +323,7 @@ mod tests {
             AdapterType::Starburst,
             AdapterType::Datafusion,
             AdapterType::Exasol,
+            AdapterType::MotherDuck,
             AdapterType::RedisAdbc,
         ] {
             assert_eq!(quote_char(adapter_type), '"', "{adapter_type:?}");

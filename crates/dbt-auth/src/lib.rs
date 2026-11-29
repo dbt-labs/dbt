@@ -17,6 +17,7 @@ mod databricks;
 mod duckdb;
 mod exasol;
 mod lake_compute;
+mod motherduck;
 mod postgres;
 mod redis_adbc;
 mod redshift;
@@ -93,6 +94,7 @@ pub fn auth_for_backend_with_warnings(
             ..
         } => Box::new(redis_adbc::RedisAuth::new(backend)),
         Backend::Trino => unimplemented!("trino backend authentication"),
+        Backend::MotherDuck => Box::new(motherduck::MotherDuckAuth::new(warning_printer)),
         Backend::Generic { .. } => unimplemented!("generic backend authentication"),
     }
 }
