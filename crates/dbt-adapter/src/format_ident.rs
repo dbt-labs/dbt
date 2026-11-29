@@ -63,6 +63,12 @@ pub fn need_quotes(id: &str, adapter: AdapterType) -> bool {
         return true;
     }
 
+    // Redis follows PostgreSQL and normalizes unquoted identifiers to
+    // lowercase, so any uppercase letter forces quoting to preserve case.
+    if adapter == AdapterType::RedisAdbc && id.chars().any(|c| c.is_ascii_uppercase()) {
+        return true;
+    }
+
     false
 }
 
@@ -545,6 +551,21 @@ mod tests {
     fn test_format_ident_quoted_backtick_dialects() {
         for adapter in [AdapterType::Databricks, AdapterType::Spark] {
             assert_eq!(format_ident("a-b", adapter), "`a-b`");
+        }
+    }
+
+    #[test]
+    fn test_format_ident_redis_quotes_uppercase_to_preserve_case() {
+        // Redis folds unquoted identifiers to lowercase, so unit-test fixture
+        // columns such as `LocationID` must be quoted to match `"LocationID"`.
+        for (id, expected) in [
+            ("LocationID", "\"LocationID\""),
+            ("VendorID", "\"VendorID\""),
+            ("Borough", "\"Borough\""),
+            ("service_zone", "service_zone"),
+            ("trip_id2", "trip_id2"),
+        ] {
+            assert_eq!(format_ident(id, AdapterType::RedisAdbc), expected, "{id}");
         }
     }
 

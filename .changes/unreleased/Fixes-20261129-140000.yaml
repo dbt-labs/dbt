@@ -1,0 +1,7 @@
+kind: Fixes
+body: '[Redis] Quote identifiers with uppercase letters, so unit-test fixture columns such as "LocationID" keep their case.'
+time: 2026-11-29T14:00:00.000000-08:00
+custom:
+    author: alberttwong
+    issue: ""
+    project: dbt-core
