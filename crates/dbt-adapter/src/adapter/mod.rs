@@ -237,10 +237,17 @@ impl Adapter {
     /// ```python
     /// def commit(self) -> None
     /// ```
-    pub fn commit(&self) -> Result<Value, minijinja::Error> {
-        // No-op: Fusion connections are shared across nodes, so we never mutate
-        // their transaction state from this Jinja hook. DuckDB autocommits each
-        // statement; macros that need statement isolation use `auto_begin=False`.
+    pub fn commit(&self, state: &State) -> Result<Value, minijinja::Error> {
+        // No-op except for Redshift, which ends the transaction opened by `auto_begin`.
+        // Fusion connections are shared across nodes, so everywhere else we never mutate their
+        // transaction state from this Jinja hook. DuckDB autocommits each statement; macros that
+        // need statement isolation use `auto_begin=False`.
+        if let Typed { adapter, .. } = &self.inner
+            && adapter.manages_transactions()
+            && crate::connection::open_transaction().is_some()
+        {
+            self.exec_stmt(state, "commit", false)?;
+        }
         Ok(Value::from(true))
     }
 
@@ -707,7 +714,8 @@ impl Adapter {
                 | AdapterType::Spark
                 | AdapterType::Databricks
                 | AdapterType::DuckDB
-                | AdapterType::LakeCompute => {
+                | AdapterType::LakeCompute
+                | AdapterType::MotherDuck => {
                     format!("({expr1} IS NOT DISTINCT FROM {expr2})")
                 }
                 _ => format!(
@@ -2570,7 +2578,8 @@ impl Adapter {
                     | AdapterType::Datafusion
                     | AdapterType::Dremio
                     | AdapterType::Oracle
-                    | AdapterType::LakeCompute => Err(AdapterError::new(
+                    | AdapterType::LakeCompute
+                    | AdapterType::MotherDuck => Err(AdapterError::new(
                         AdapterErrorKind::NotSupported,
                         format!("has_dbr_capability is only supported by the Databricks adapter. Use the portable adapter.has_feature(\"{}\") instead.", capability_name),
                     )
@@ -2600,7 +2609,8 @@ impl Adapter {
                 | AdapterType::Datafusion
                 | AdapterType::Dremio
                 | AdapterType::Oracle
-                | AdapterType::LakeCompute => Ok(Value::from(false)),
+                | AdapterType::LakeCompute
+                | AdapterType::MotherDuck => Ok(Value::from(false)),
             },
         }
     }
@@ -2676,6 +2686,7 @@ impl Adapter {
     #[tracing::instrument(skip(self, state), level = "trace")]
     pub fn is_motherduck(&self, state: &State) -> AdapterResult<Value> {
         match self.adapter_type() {
+            AdapterType::MotherDuck => Ok(Value::from(true)),
             AdapterType::DuckDB => self
                 .has_feature(state, &[Value::from("motherduck")])
                 .map_err(|e| AdapterError::new(AdapterErrorKind::UnexpectedResult, e.to_string())),
@@ -2692,7 +2703,7 @@ impl Adapter {
     pub fn disable_transactions(&self, state: &State) -> AdapterResult<Value> {
         let result = match &self.inner {
             Typed { adapter, .. } => match adapter.adapter_type() {
-                AdapterType::DuckDB => {
+                AdapterType::DuckDB | AdapterType::MotherDuck => {
                     let transactions_enabled = adapter.has_feature(
                         state,
                         "transactions",
@@ -3763,6 +3774,29 @@ impl Adapter {
         }
     }
 
+    /// Ends the transaction a node left open, if transactions are managed. Call it when the
+    /// node finishes, so its locks are not held until the next node on this thread.
+    #[tracing::instrument(skip(self), level = "trace")]
+    pub fn end_node_transaction(&self, node_id: &str) -> FsResult<()> {
+        if let Some(tm) = self.time_machine()
+            && tm.is_replaying()
+        {
+            return Ok(());
+        }
+
+        match &self.inner {
+            Typed { adapter, .. } if adapter.has_open_transaction() => {
+                let mut conn = adapter.borrow_tlocal_connection(None, Some(node_id.to_string()))?;
+                adapter.rollback_open_transaction(
+                    &mut conn,
+                    node_id,
+                    self.cancellation_token.clone(),
+                )
+            }
+            _ => Ok(()),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[tracing::instrument(skip(self, state), level = "trace")]
     pub fn load_dataframe(&self, state: &State, args: &[Value]) -> Result<Value, minijinja::Error> {
@@ -4061,7 +4095,7 @@ impl Adapter {
             "render_raw_columns_constraints" => self.render_raw_columns_constraints(state, args),
             // database: str
             "verify_database" => self.verify_database(state, args),
-            "commit" => self.commit(),
+            "commit" => self.commit(state),
             // context: dict, strategy: str
             "get_incremental_strategy_macro" => self.get_incremental_strategy_macro(state, args),
             // database: str, schema: str
@@ -4292,9 +4326,7 @@ impl Adapter {
                             )
                         })?;
 
-                let full_path = seed
-                    .file_path_from_root()
-                    .unwrap_or_else(|| seed.__common_attr__.original_file_path.to_path_buf());
+                let full_path = seed.resolve_file_path(std::path::Path::new(""));
                 Ok(Value::from(full_path.display().to_string()))
             }
             "external_root" => {

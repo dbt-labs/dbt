@@ -83,6 +83,16 @@ impl<'a> ConfigValue<'a> {
     }
 }
 
+/// Formats a scalar accepted by `ConfigValue::validate_scalar` as a driver option string.
+fn scalar_driver_string(value: &YmlValue) -> String {
+    match value {
+        YmlValue::String(value, _) => value.clone(),
+        YmlValue::Bool(value, _) => value.to_string(),
+        YmlValue::Number(value, _) => value.to_string(),
+        _ => unreachable!("config_options values are validated as scalars"),
+    }
+}
+
 impl ConfigValue<'_> {
     fn validate_scalar(key: &str, value: &YmlValue) -> Result<(), AuthError> {
         match value {
@@ -97,10 +107,7 @@ impl ConfigValue<'_> {
 
     fn into_driver_string(self) -> String {
         match self {
-            Self::Scalar(value) => value
-                .as_scalar_string()
-                .expect("validated scalar")
-                .into_owned(),
+            Self::Scalar(value) => scalar_driver_string(value),
             Self::List(values) => {
                 let values: Vec<String> = values
                     .iter()
@@ -111,10 +118,7 @@ impl ConfigValue<'_> {
                         YmlValue::String(value, _) => {
                             format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
                         }
-                        value => value
-                            .as_scalar_string()
-                            .expect("validated scalar")
-                            .into_owned(),
+                        value => scalar_driver_string(value),
                     })
                     .collect();
                 format!("[{}]", values.join(", "))

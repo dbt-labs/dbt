@@ -1,7 +1,10 @@
 use crate::catalog_relation::CatalogRelation;
 use crate::column::{BigqueryColumnMode, Column, ColumnBuilder};
 use crate::config::AdapterConfig;
-use crate::connection::{ConnectionGuard, borrow_tlocal_connection};
+use crate::connection::{
+    ConnectionGuard, borrow_tlocal_connection, clear_open_transaction, open_transaction,
+    set_open_transaction,
+};
 use crate::engine::{
     AdapterEngine, AdbcEngine, Options as ExecuteOptions, execute_query_with_retry,
 };
@@ -402,7 +405,7 @@ impl AdapterImpl {
                         DuckDB => {
                             Box::new(DuckDBMetadataAdapter::new(engine)) as Box<dyn MetadataAdapter>
                         }
-                        LakeCompute => {
+                        LakeCompute | MotherDuck => {
                             Box::new(DuckDBMetadataAdapter::new(engine)) as Box<dyn MetadataAdapter>
                         }
                         Fabric => {
@@ -545,6 +548,25 @@ impl AdapterImpl {
                 unreachable!("only Redshift adapter should call reset_database, got {other:?}")
             }
         }
+        Ok(())
+    }
+
+    /// Whether a node left a transaction open on this thread's connection.
+    pub(crate) fn has_open_transaction(&self) -> bool {
+        self.manages_transactions() && open_transaction().is_some()
+    }
+
+    /// Rolls back the transaction a node left open. dbt-adapters does this when it releases the
+    /// node's connection. Data tests need it: `statement('main')` begins a transaction and the
+    /// test materialization commits only when it stores failures.
+    pub fn rollback_open_transaction(
+        &self,
+        conn: &mut ConnectionGuard,
+        node_id: &str,
+        token: CancellationToken,
+    ) -> FsResult<()> {
+        let ctx = QueryCtx::default().with_node_id(node_id);
+        self.exec_stmt(&ctx, conn, "rollback", false, token)?;
         Ok(())
     }
 
@@ -733,7 +755,9 @@ impl AdapterImpl {
         use DbtIncrementalStrategy::*;
 
         match self.adapter_type() {
-            Postgres | DuckDB | LakeCompute => &[Append, DeleteInsert, Merge, Microbatch],
+            Postgres | DuckDB | LakeCompute | MotherDuck => {
+                &[Append, DeleteInsert, Merge, Microbatch]
+            }
             Snowflake => &[Append, DeleteInsert, InsertOverwrite, Merge, Microbatch],
             Bigquery => &[Append],
             Databricks => &[
@@ -804,7 +828,32 @@ impl AdapterImpl {
         conn: &mut ConnectionGuard<'_>,
         ctx: &QueryCtx,
         sql: &str,
-        _auto_begin: bool,
+        auto_begin: bool,
+        fetch: bool,
+        limit: Option<i64>,
+        options: Option<ExecuteOptions>,
+        token: CancellationToken,
+    ) -> AdapterResult<(AdapterResponse, AgateTable)> {
+        let bridge = engine.get_config().use_dbt_cloud_credentials();
+        let result = self.execute_statements(
+            engine, state, conn, ctx, sql, auto_begin, fetch, limit, options, token,
+        );
+        if bridge && let Err(err) = &result {
+            conn.discard_on_bridge_error(err);
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn execute_statements(
+        &self,
+        engine: Arc<dyn AdapterEngine>,
+        state: Option<&State>,
+        conn: &mut ConnectionGuard<'_>,
+        ctx: &QueryCtx,
+        sql: &str,
+        auto_begin: bool,
         fetch: bool,
         _limit: Option<i64>,
         options: Option<ExecuteOptions>,
@@ -860,7 +909,54 @@ impl AdapterImpl {
 
         let mut last_batch = None;
         let mut transaction_open = false;
+        let manages_transactions = self.manages_transactions();
+        let node_id = state.and_then(node_id_from_state);
+        if manages_transactions && let Some(owner) = open_transaction() {
+            if owner.is_some() && node_id.is_some() && owner != node_id {
+                // shortcut: a node that never called `adapter.commit()` is rolled back when the
+                // next node reaches this connection, not when it finishes; revisit if that
+                // holds locks too long.
+                if let Err(err) = execute_query_with_retry(
+                    engine.clone(),
+                    state,
+                    conn.as_mut(),
+                    ctx,
+                    "rollback",
+                    /* retry_limit = */ 1,
+                    &options,
+                    false,
+                    token.clone(),
+                ) {
+                    conn.discard_conn_on_drop();
+                    return Err(err);
+                }
+                clear_open_transaction();
+            } else {
+                transaction_open = true;
+            }
+        }
         for sql in statements {
+            // dbt-redshift opens a transaction before the first statement that asks for one
+            // (`auto_begin`) and `adapter.commit()` ends it.
+            if manages_transactions
+                && auto_begin
+                && !transaction_open
+                && transaction_boundary(sql).is_none()
+            {
+                execute_query_with_retry(
+                    engine.clone(),
+                    state,
+                    conn.as_mut(),
+                    ctx,
+                    "begin",
+                    /* retry_limit = */ 1,
+                    &options,
+                    false,
+                    token.clone(),
+                )?;
+                transaction_open = true;
+                set_open_transaction(node_id.clone());
+            }
             match execute_query_with_retry(
                 engine.clone(),
                 state,
@@ -874,17 +970,51 @@ impl AdapterImpl {
             ) {
                 Ok(batch) => {
                     match transaction_boundary(sql) {
-                        Some(TransactionBoundary::Begin) => transaction_open = true,
-                        Some(TransactionBoundary::End) => transaction_open = false,
+                        Some(TransactionBoundary::Begin) => {
+                            transaction_open = true;
+                            if manages_transactions {
+                                set_open_transaction(node_id.clone());
+                            }
+                        }
+                        Some(TransactionBoundary::End) => {
+                            transaction_open = false;
+                            if manages_transactions {
+                                clear_open_transaction();
+                            }
+                        }
                         None => {}
                     }
                     last_batch = Some(batch);
                 }
                 Err(err) => {
                     if transaction_open {
-                        // The driver may have given up on a request the warehouse is still
-                        // running, so the session's transaction state is unknown. Retire the
-                        // connection (closing its session) instead of recycling it.
+                        // The warehouse answered with an error, so the session is idle and its
+                        // transaction is aborted. Roll it back and keep the connection, as
+                        // dbt-adapters does (`rollback_if_open` in its exception handler):
+                        // closing it would also drop the session's state.
+                        if manages_transactions
+                            && is_server_error(&err)
+                            && execute_query_with_retry(
+                                engine.clone(),
+                                state,
+                                conn.as_mut(),
+                                ctx,
+                                "rollback",
+                                /* retry_limit = */ 1,
+                                &options,
+                                false,
+                                token,
+                            )
+                            .is_ok()
+                        {
+                            clear_open_transaction();
+                            return Err(with_create_or_alter_hint(adapter_type, sql, err));
+                        }
+                        // Any other failure (a cancelled or abandoned request, a lost
+                        // connection, or a failed rollback): the driver may have given up on a
+                        // request the warehouse is still running, so the session's transaction
+                        // state is unknown. Retire the connection (closing its session) instead
+                        // of recycling it.
                         conn.discard_conn_on_drop();
                         return Err(AdapterError::new_with_sqlstate_and_vendor_code(
                             err.kind(),
@@ -1200,13 +1330,13 @@ impl AdapterImpl {
             Replay(
                 adapter_type @ (Postgres | Redshift | Salesforce | DuckDB | LakeCompute | Spark
                 | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-                | Datafusion | Dremio | Oracle),
+                | Datafusion | Dremio | Oracle | MotherDuck),
                 _,
             )
             | Impl(
                 adapter_type @ (Postgres | Redshift | Salesforce | DuckDB | LakeCompute | Spark
                 | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-                | Datafusion | Dremio | Oracle),
+                | Datafusion | Dremio | Oracle | MotherDuck),
                 _,
             ) => Err(AdapterError::new(
                 AdapterErrorKind::Internal,
@@ -1238,7 +1368,7 @@ impl AdapterImpl {
             }
             Snowflake | Databricks | Redshift | Spark | DuckDB | Postgres | Salesforce | Fabric
             | ClickHouse | Exasol | Athena | Starburst | Trino | Datafusion | Dremio | Oracle
-            | LakeCompute | Bigquery => {
+            | LakeCompute | Bigquery | MotherDuck => {
                 use crate::macro_exec::execute_macro_wrapper;
                 use minijinja::value::{Kwargs, Value};
 
@@ -1346,7 +1476,7 @@ impl AdapterImpl {
                 }
                 Postgres => "nspname",
                 DuckDB => "schema_name",
-                LakeCompute => "schema_name",
+                LakeCompute | MotherDuck => "schema_name",
                 Fabric => "schema",
                 // https://github.com/ClickHouse/dbt-clickhouse/blob/main/dbt/include/clickhouse/macros/adapters.sql
                 ClickHouse => "name",
@@ -1381,6 +1511,7 @@ impl AdapterImpl {
         let relation = relation.without_identifier()?;
         let args = [RelationObject::new(relation).into_value()];
         execute_macro(state, &args, "create_schema")?;
+        self.commit_open_transaction(state, CancellationToken::never_cancels())?;
         Ok(none_value())
     }
 
@@ -1397,6 +1528,7 @@ impl AdapterImpl {
         let dropped_schema = relation.schema().map(str::to_string);
         let args = [RelationObject::new(relation).into_value()];
         execute_macro(state, &args, "drop_schema")?;
+        self.commit_open_transaction(state, CancellationToken::never_cancels())?;
         // httpclient.py `database_dropped` parity: after dropping the
         // connection's own default database, clear it so follow-up statements
         // don't fail with UNKNOWN_DATABASE (falls back to the user's default
@@ -1659,7 +1791,7 @@ impl AdapterImpl {
             }
             Postgres | Bigquery | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle => {
+            | Datafusion | Dremio | Oracle | MotherDuck => {
                 let err = format!(
                     "describe_dynamic_table is not supported by the {} adapter",
                     adapter_type
@@ -1724,7 +1856,7 @@ impl AdapterImpl {
             }
             Postgres | Bigquery | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle => {
+            | Datafusion | Dremio | Oracle | MotherDuck => {
                 let err = format!(
                     "describe_interactive_table is not supported by the {} adapter",
                     adapter_type
@@ -1951,7 +2083,7 @@ impl AdapterImpl {
         name: &str,
         token: CancellationToken,
     ) -> AdapterResult<Option<bool>> {
-        fn duckdb_is_motherduck(config: &AdapterConfig) -> bool {
+        let duckdb_is_motherduck = |config: &AdapterConfig| -> bool {
             matches!(
                 dbt_auth::DuckDbTarget::from_config(config),
                 Ok(dbt_auth::DuckDbTarget::MotherduckBrowserLogin { .. })
@@ -1959,11 +2091,14 @@ impl AdapterImpl {
                     | Ok(dbt_auth::DuckDbTarget::MotherduckSaasBrowserLogin { .. })
                     | Ok(dbt_auth::DuckDbTarget::MotherduckSaasTokenAuth { .. })
             )
-        }
+        };
 
         // All-platform features.
         if name == "transactions" {
             if self.adapter_type() == DuckDB && duckdb_is_motherduck(self.engine().get_config()) {
+                return Ok(Some(false));
+            }
+            if self.adapter_type() == MotherDuck {
                 return Ok(Some(false));
             }
             return Ok(Some(true));
@@ -1977,6 +2112,17 @@ impl AdapterImpl {
                     emit_warn_log_message(
                         ErrorCode::InvalidArgument,
                         format!("Unrecognized feature: {name} for {} adapter", DuckDB),
+                    );
+                    Ok(None)
+                }
+            },
+            // FIXME: may be dead code, kept for safety
+            MotherDuck => match name {
+                "motherduck" => Ok(Some(true)),
+                _ => {
+                    emit_warn_log_message(
+                        ErrorCode::InvalidArgument,
+                        format!("Unrecognized feature: {name} for {} adapter", MotherDuck),
                     );
                     Ok(None)
                 }
@@ -2185,13 +2331,12 @@ impl AdapterImpl {
             // have a get_columns_in_relation() macro, it will fail with a
             // "macro does not exist" error
             Athena | ClickHouse | Datafusion | Dremio | DuckDB | LakeCompute | Exasol | Fabric
-            | Oracle | Postgres | Redshift | Salesforce | Snowflake | Spark | Starburst | Trino => {
-                execute_macro(
-                    state,
-                    &[RelationObject::new(relation.to_owned()).into_value()],
-                    "get_columns_in_relation",
-                )
-            }
+            | Oracle | Postgres | Redshift | Salesforce | Snowflake | Spark | Starburst | Trino
+            | MotherDuck => execute_macro(
+                state,
+                &[RelationObject::new(relation.to_owned()).into_value()],
+                "get_columns_in_relation",
+            ),
         };
 
         macro_result
@@ -2480,7 +2625,7 @@ impl AdapterImpl {
             Impl(
                 Snowflake | Databricks | Redshift | Salesforce | Postgres | Spark | DuckDB
                 | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-                | Datafusion | Dremio | Oracle,
+                | Datafusion | Dremio | Oracle | MotherDuck,
                 _,
             ) => {
                 // downcast relation
@@ -2530,7 +2675,8 @@ impl AdapterImpl {
             }
             Impl(
                 Postgres | Bigquery | Databricks | Redshift | Spark | DuckDB | LakeCompute | Fabric
-                | ClickHouse | Exasol | Starburst | Athena | Trino | Datafusion | Dremio | Oracle,
+                | ClickHouse | Exasol | Starburst | Athena | Trino | Datafusion | Dremio | Oracle
+                | MotherDuck,
                 _,
             ) => {
                 if quote_config.unwrap_or(true) {
@@ -2675,7 +2821,7 @@ impl AdapterImpl {
             Replay(_, replay) => {
                 replay.replay_expand_target_column_types(state, from_relation, to_relation)
             }
-            Impl(Bigquery, _) | Impl(DuckDB, _) | Impl(LakeCompute, _) => {
+            Impl(Bigquery, _) | Impl(DuckDB, _) | Impl(LakeCompute, _) | Impl(MotherDuck, _) => {
                 // This method is a noop for BigQuery and DuckDB.
                 // BigQuery: https://github.com/dbt-labs/dbt-adapters/blob/main/dbt-bigquery/src/dbt/adapters/bigquery/impl.py#L260-L261
                 // DuckDB: type widening (e.g. INT→BIGINT) is handled implicitly;
@@ -2834,7 +2980,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | Fabric | DuckDB
             | LakeCompute | ClickHouse | Exasol | Starburst | Athena | Trino | Datafusion
-            | Dremio | Oracle => {
+            | Dremio | Oracle | MotherDuck => {
                 unimplemented!("only available with BigQuery adapter")
             }
         }
@@ -2879,7 +3025,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | Exasol | Starburst | Athena | Trino | Datafusion | Dremio
-            | Oracle => {
+            | Oracle | MotherDuck => {
                 let mut result = vec![];
                 for (_, column) in columns_map {
                     let col_name = if column.quote.unwrap_or(false) {
@@ -3115,7 +3261,7 @@ impl AdapterImpl {
         }
 
         match self.adapter_type() {
-            Postgres | Bigquery | DuckDB | LakeCompute | Exasol | ClickHouse => {
+            Postgres | Bigquery | DuckDB | LakeCompute | Exasol | ClickHouse | MotherDuck => {
                 let grantee_cols = record_batch.column_values::<StringArray>("grantee")?;
                 let privilege_cols = record_batch.column_values::<StringArray>("privilege_type")?;
 
@@ -3340,7 +3486,7 @@ impl AdapterImpl {
             }
             Snowflake | Bigquery | Databricks | Spark | DuckDB | LakeCompute | Postgres
             | Salesforce | Fabric | ClickHouse | Exasol | Athena | Starburst | Trino
-            | Datafusion | Dremio | Oracle => Err(AdapterError::new(
+            | Datafusion | Dremio | Oracle | MotherDuck => Err(AdapterError::new(
                 AdapterErrorKind::NotSupported,
                 "build_catalog_from_show_tables_and_svv_columns is only supported for Redshift",
             )),
@@ -3356,7 +3502,7 @@ impl AdapterImpl {
             Bigquery => nest_column_data_types(columns, constraints),
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle => {
+            | Datafusion | Dremio | Oracle | MotherDuck => {
                 unimplemented!("only available with BigQuery adapter")
             }
         }
@@ -3391,7 +3537,7 @@ impl AdapterImpl {
             Bigquery => Ok(Value::from(render_struct_projection(col_name, data_type))),
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle => {
+            | Datafusion | Dremio | Oracle | MotherDuck => {
                 unimplemented!("only available with BigQuery adapter")
             }
         }
@@ -3495,7 +3641,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle => {
+            | Datafusion | Dremio | Oracle | MotherDuck => {
                 unimplemented!("only available with BigQuery adapter")
             }
         }
@@ -3559,7 +3705,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle => {
+            | Datafusion | Dremio | Oracle | MotherDuck => {
                 unimplemented!("only available with BigQuery adapter")
             }
         }
@@ -3617,7 +3763,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle => {
+            | Datafusion | Dremio | Oracle | MotherDuck => {
                 unimplemented!("only available with BigQuery adapter")
             }
         }
@@ -3691,7 +3837,7 @@ impl AdapterImpl {
 
                 Ok(none_value())
             }
-            DuckDB => {
+            DuckDB | MotherDuck => {
                 // DuckDB cannot access local files when `motherduck_saas_mode`
                 // is enabled. In that case, we need to load the dataset in
                 // memory and bulk-ingest it into the motherduck instance
@@ -3814,7 +3960,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle => {
+            | Datafusion | Dremio | Oracle | MotherDuck => {
                 unimplemented!("only available with BigQuery adapter")
             }
         }
@@ -3962,7 +4108,7 @@ impl AdapterImpl {
                     ))
                 }
             }
-            Impl(adapter_type @ (Postgres | DuckDB | LakeCompute), engine) => {
+            Impl(adapter_type @ (Postgres | DuckDB | LakeCompute | MotherDuck), engine) => {
                 if let Some(configured_database) = engine.get_configured_database_name() {
                     if database == configured_database {
                         Ok(Value::from(()))
@@ -4080,7 +4226,7 @@ impl AdapterImpl {
             }
             adapter_type @ (Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark
             | DuckDB | LakeCompute | Fabric | ClickHouse | Exasol | Starburst
-            | Athena | Trino | Datafusion | Dremio | Oracle) => {
+            | Athena | Trino | Datafusion | Dremio | Oracle | MotherDuck) => {
                 unimplemented!(
                     "is_replaceable is only available with BigQuery adapter, not {}",
                     adapter_type
@@ -4146,7 +4292,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle => {
+            | Datafusion | Dremio | Oracle | MotherDuck => {
                 unimplemented!("only available with BigQuery adapter")
             }
         }
@@ -4170,7 +4316,7 @@ impl AdapterImpl {
             ),
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle => {
+            | Datafusion | Dremio | Oracle | MotherDuck => {
                 unimplemented!("only available with BigQuery adapter")
             }
         }
@@ -4206,7 +4352,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle => {
+            | Datafusion | Dremio | Oracle | MotherDuck => {
                 unimplemented!("only available with BigQuery adapter")
             }
         }
@@ -4233,7 +4379,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle => Err(minijinja::Error::new(
+            | Datafusion | Dremio | Oracle | MotherDuck => Err(minijinja::Error::new(
                 minijinja::ErrorKind::InvalidOperation,
                 "get_common_options is only available with BigQuery adapter",
             )),
@@ -4276,7 +4422,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle => {
+            | Datafusion | Dremio | Oracle | MotherDuck => {
                 unimplemented!("only available with BigQuery adapter")
             }
         }
@@ -4354,7 +4500,7 @@ impl AdapterImpl {
             Impl(Redshift, engine) => {
                 redshift::list_relations(engine.as_ref(), query_ctx, conn, db_schema, token)
             }
-            Impl(DuckDB, engine) => {
+            Impl(DuckDB | MotherDuck, engine) => {
                 duckdb::list_relations(engine.as_ref(), query_ctx, conn, db_schema, token)
             }
             Impl(LakeCompute, engine) => {
@@ -4478,7 +4624,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Bigquery | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle => {
+            | Datafusion | Dremio | Oracle | MotherDuck => {
                 unimplemented!("only available with Databricksadapter")
             }
         }
@@ -4631,7 +4777,7 @@ impl AdapterImpl {
 
             Postgres | Snowflake | Bigquery | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle => {
+            | Datafusion | Dremio | Oracle | MotherDuck => {
                 unimplemented!("only available with Databricks adapter")
             }
         }
@@ -4709,7 +4855,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Bigquery | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle => {
+            | Datafusion | Dremio | Oracle | MotherDuck => {
                 unimplemented!("only available with Databricks adapter")
             }
         }
@@ -4818,7 +4964,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Bigquery | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle => {
+            | Datafusion | Dremio | Oracle | MotherDuck => {
                 unimplemented!("only available with Databricks adapter")
             }
         }
@@ -5193,7 +5339,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle => {
+            | Datafusion | Dremio | Oracle | MotherDuck => {
                 unimplemented!("only available with BigQuery adapter")
             }
         }
@@ -5436,13 +5582,48 @@ impl AdapterImpl {
                     OptionValue::String("true".to_string()),
                 )];
 
-                let timeout = bigquery_job_timeout_from_state(state).or_else(|| {
-                    self.get_db_config("job_execution_timeout_seconds")
-                        .and_then(|v| v.parse::<i64>().ok())
-                });
+                let enforce_job_config = self
+                    .behavior_object()
+                    .get_value(&Value::from("bigquery_enforce_job_config"))
+                    .is_some_and(|flag| flag.is_true());
+
+                let job_execution_timeout = self
+                    .get_db_config("job_execution_timeout_seconds")
+                    .and_then(|v| v.parse::<i64>().ok());
+                // v1 reads the legacy profile key `timeout_seconds` as
+                // `job_execution_timeout_seconds`.
+                let legacy_timeout = self
+                    .get_db_config("timeout_seconds")
+                    .and_then(|v| v.parse::<i64>().ok());
+
+                let timeout = bigquery_job_timeout_from_state(state)
+                    .or(job_execution_timeout)
+                    .or_else(|| legacy_timeout.filter(|_| enforce_job_config));
 
                 if let Some(t) = timeout {
                     options.push((QUERY_JOB_TIMEOUT.to_string(), OptionValue::Int(t * 1000)));
+                }
+
+                if !enforce_job_config
+                    && job_execution_timeout.is_none()
+                    && legacy_timeout.is_some()
+                    && !self
+                        .engine()
+                        .behavior_flag_overrides()
+                        .contains_key("bigquery_enforce_job_config")
+                {
+                    static WARN_TIMEOUT_NOT_ENFORCED: Once = Once::new();
+                    WARN_TIMEOUT_NOT_ENFORCED.call_once(|| {
+                        emit_warn_log_message(
+                            ErrorCode::BigqueryTimeoutSecondsNotEnforced,
+                            "`timeout_seconds` is set in your profile, but it is not \
+                             respected without the `bigquery_enforce_job_config` behavior \
+                             flag. To enforce it, set \
+                             `flags: {bigquery_enforce_job_config: true}` in \
+                             dbt_project.yml, or rename it to \
+                             `job_execution_timeout_seconds`.",
+                        )
+                    });
                 }
 
                 if let Some(priority) = self.get_db_config_value("priority")
@@ -5583,6 +5764,14 @@ enum TransactionBoundary {
     End,
 }
 
+/// Whether the warehouse itself rejected the statement, so the session is idle and usable.
+/// The driver reports that as a `Driver` error with a SQLSTATE. A cancelled request (SQLSTATE
+/// 57014) or an error without a SQLSTATE, such as a dropped connection, leaves the session in an
+/// unknown state.
+fn is_server_error(err: &AdapterError) -> bool {
+    err.kind() == AdapterErrorKind::Driver && err.sqlstate() != "00000"
+}
+
 fn transaction_boundary(sql: &str) -> Option<TransactionBoundary> {
     let sql = sql.trim().trim_end_matches(';').trim().to_ascii_lowercase();
     let mut words = sql.split_whitespace();
@@ -5642,6 +5831,46 @@ fn with_create_or_alter_hint(
 }
 
 impl AdapterImpl {
+    /// Whether this adapter wraps a node's statements in a server transaction, like dbt-redshift.
+    /// Opt-in through `redshift_use_transactions`; `redshift_skip_autocommit_transaction_statements`
+    /// still turns it off, as it does in dbt-redshift.
+    pub(crate) fn manages_transactions(&self) -> bool {
+        let flag = |name: &str| {
+            self.behavior_object()
+                .get_value(&Value::from(name))
+                .is_some_and(|flag| flag.is_true())
+        };
+        self.adapter_type() == Redshift
+            && flag("redshift_use_transactions")
+            && !flag("redshift_skip_autocommit_transaction_statements")
+    }
+
+    /// Commits the transaction a macro opened on this thread, if transactions are managed and one
+    /// is open. dbt-adapters does this after schema DDL (`SQLAdapter.create_schema`); without it
+    /// the schema stays invisible to other workers until the next node on this thread commits.
+    pub(crate) fn commit_open_transaction(
+        &self,
+        state: &State,
+        token: CancellationToken,
+    ) -> AdapterResult<()> {
+        if !self.manages_transactions() || open_transaction().is_none() {
+            return Ok(());
+        }
+        let mut conn = self.borrow_tlocal_connection(Some(state), node_id_from_state(state))?;
+        self.execute(
+            Some(state),
+            &mut conn,
+            None,
+            "commit",
+            false,
+            false,
+            None,
+            None,
+            token,
+        )?;
+        Ok(())
+    }
+
     pub fn new(
         engine: Arc<dyn AdapterEngine>,
         schema_store: Option<Arc<dyn SchemaStoreTrait>>,
@@ -6522,6 +6751,27 @@ mod tests {
         // Not a driver (database) error.
         let config = AdapterError::new(AdapterErrorKind::Configuration, "CREATE OR ALTER");
         assert!(!gets_hint(Snowflake, CREATE_OR_ALTER_SQL, config));
+    }
+
+    #[test]
+    fn is_server_error_needs_a_sqlstate_that_is_not_a_connection_failure() {
+        let err = |kind, sqlstate: &[u8; 5]| {
+            AdapterError::new_with_sqlstate_and_vendor_code(
+                kind,
+                "boom".to_string(),
+                *sqlstate,
+                None,
+            )
+        };
+        // The warehouse rejected the statement: the session is idle and can be rolled back.
+        assert!(is_server_error(&err(AdapterErrorKind::Driver, b"22012")));
+        // A cancelled request, or an error without a SQLSTATE, leaves the session in an unknown
+        // state.
+        assert!(!is_server_error(&err(
+            AdapterErrorKind::Cancelled,
+            b"57014"
+        )));
+        assert!(!is_server_error(&err(AdapterErrorKind::Driver, b"00000")));
     }
 
     #[test]
@@ -7971,6 +8221,47 @@ mod tests {
         let state = State::new_for_env(&env);
         let options = adapter.get_adbc_execute_options(&state);
         assert!(!options.iter().any(|(k, _)| k == QUERY_MAX_BYTES_BILLED));
+    }
+
+    fn bigquery_job_timeout_with_job_config_flag(config: Mapping, flag: bool) -> Option<i64> {
+        let project_flags = BTreeMap::from([("bigquery_enforce_job_config".to_string(), flag)]);
+        let adapter = AdapterImpl::new(
+            build_engine_with_behavior(Bigquery, config, project_flags),
+            None,
+        );
+        let env = Environment::new();
+        let state = State::new_for_env(&env);
+        find_job_timeout(&adapter.get_adbc_execute_options(&state))
+    }
+
+    #[test]
+    fn test_bigquery_timeout_seconds_is_applied_when_flag_enabled() {
+        let config = Mapping::from_iter([("timeout_seconds".into(), 7_i64.into())]);
+        assert_eq!(
+            bigquery_job_timeout_with_job_config_flag(config, true),
+            Some(7 * 1000)
+        );
+    }
+
+    #[test]
+    fn test_bigquery_timeout_seconds_is_not_applied_by_default() {
+        let config = Mapping::from_iter([("timeout_seconds".into(), 7_i64.into())]);
+        let adapter = AdapterImpl::new(build_engine(Bigquery, config), None);
+        let env = Environment::new();
+        let state = State::new_for_env(&env);
+        assert!(find_job_timeout(&adapter.get_adbc_execute_options(&state)).is_none());
+    }
+
+    #[test]
+    fn test_bigquery_job_execution_timeout_seconds_wins_over_timeout_seconds() {
+        let config = Mapping::from_iter([
+            ("timeout_seconds".into(), 7_i64.into()),
+            ("job_execution_timeout_seconds".into(), 300_i64.into()),
+        ]);
+        assert_eq!(
+            bigquery_job_timeout_with_job_config_flag(config, true),
+            Some(300 * 1000)
+        );
     }
 
     #[test]

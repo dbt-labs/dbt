@@ -604,7 +604,7 @@ pub const fn get_field_sql_type_metadata_key(adapter_type: AdapterType) -> &'sta
         AdapterType::Postgres => todo!(),
         AdapterType::Salesforce => todo!(),
         AdapterType::Spark => todo!(),
-        AdapterType::DuckDB | AdapterType::LakeCompute => todo!(),
+        AdapterType::DuckDB | AdapterType::LakeCompute | AdapterType::MotherDuck => todo!(),
         AdapterType::Fabric => FABRIC_METADATA_SQL_TYPE_KEY,
         AdapterType::ClickHouse => CLICKHOUSE_METADATA_SQL_TYPE_KEY,
         AdapterType::Exasol => "DATA_TYPE",
@@ -656,7 +656,7 @@ impl SdfSchemaBuilder {
         let metadata = field.metadata();
         let comment = match self.adapter_type {
             Bigquery => metadata.get("Description"),
-            Redshift | Databricks | Spark | DuckDB | LakeCompute => {
+            Redshift | Databricks | Spark | DuckDB | LakeCompute | MotherDuck => {
                 metadata.get(ARROW_FIELD_COMMENT_METADATA_KEY)
             }
             // no evidence that these drivers store comments in metadata, but just in case
@@ -702,7 +702,8 @@ impl SdfSchemaBuilder {
         use AdapterType::*;
         match self.adapter_type {
             Bigquery | Redshift | Databricks | Spark | DuckDB | LakeCompute | Fabric
-            | ClickHouse | Exasol | Starburst | Athena | Trino | Dremio | Oracle | Datafusion => {
+            | ClickHouse | Exasol | Starburst | Athena | Trino | Dremio | Oracle | Datafusion
+            | MotherDuck => {
                 let original_fields = self.original.fields();
                 let mut sdf_fields = Vec::with_capacity(original_fields.len());
                 for field in original_fields {
@@ -749,7 +750,7 @@ pub mod bigquery {
     // XXX: make private once all tests are moved to here
     use arrow_schema::{DataType, Field};
     use dbt_adapter_core::AdapterType;
-    use dbt_adapter_sql::ident::Ident;
+    use dbt_adapter_sql::ident::bigquery::Ident;
 
     use crate::AdapterResult;
     use crate::sql_types::{DefaultTypeOps, get_field_sql_type_metadata_key};
@@ -798,11 +799,7 @@ pub mod bigquery {
                     .map(|field| {
                         let mut field_type = String::new();
                         try_format_type(field.data_type(), field.is_nullable(), &mut field_type)?;
-                        Ok(format!(
-                            "{} {field_type}",
-                            Ident::new(field.name(), AdapterType::Bigquery)
-                                .display(AdapterType::Bigquery)
-                        ))
+                        Ok(format!("{} {field_type}", Ident::new(field.name())))
                     })
                     .collect::<AdapterResult<Vec<_>>>()?;
 
@@ -1120,7 +1117,8 @@ pub const fn max_varchar_size(adapter_type: AdapterType) -> Option<usize> {
         Snowflake => Some(16_777_216),
         Redshift => Some(256),
         Postgres | Bigquery | Databricks | Salesforce | Spark | DuckDB | LakeCompute | Fabric
-        | ClickHouse | Exasol | Starburst | Athena | Trino | Dremio | Oracle | Datafusion => None,
+        | ClickHouse | Exasol | Starburst | Athena | Trino | Dremio | Oracle | Datafusion
+        | MotherDuck => None,
     }
 }
 
@@ -1131,7 +1129,8 @@ pub const fn max_varbinary_size(adapter_type: AdapterType) -> Option<usize> {
         Redshift => Some(65_535),
         // TODO: define limits for more systems
         Postgres | Bigquery | Databricks | Salesforce | Spark | DuckDB | LakeCompute | Fabric
-        | ClickHouse | Exasol | Starburst | Athena | Trino | Dremio | Oracle | Datafusion => None,
+        | ClickHouse | Exasol | Starburst | Athena | Trino | Dremio | Oracle | Datafusion
+        | MotherDuck => None,
     }
 }
 
