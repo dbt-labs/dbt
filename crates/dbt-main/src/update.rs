@@ -7,8 +7,6 @@ use dbt_common::tracing::event_info::store_event_attributes;
 use dbt_dist::packages::InstallLocation;
 use dbt_telemetry::PackageUpdate;
 use rand::Rng as _;
-#[cfg(not(target_os = "windows"))]
-use run_script::ScriptOptions;
 use std::env;
 use std::path::Path;
 use std::process::Command;
@@ -36,14 +34,20 @@ use std::time::{Duration, Instant};
 // Retry policy for CDN fetches
 // ---------------------------------------------------------------------------
 
-/// Total attempts (1 initial + 4 retries) for transient CDN failures.
-const CDN_MAX_ATTEMPTS: u32 = 5;
-/// Initial backoff; doubles each retry with ≤25% random jitter (500ms, ~1s, ~2s, ~4s).
+/// Total attempts (1 initial + 6 retries) for transient CDN failures. CDN 5xx
+/// bursts can last about 10s, so the last attempt starts at least 23.5s after
+/// the first.
+const CDN_MAX_ATTEMPTS: u32 = 7;
+/// Initial backoff; doubles each retry up to `CDN_BACKOFF_MAX`, plus up to 50%
+/// random jitter (500ms, 1s, 2s, 4s, 8s, 8s before jitter).
 const CDN_BACKOFF_INITIAL: Duration = Duration::from_millis(500);
+const CDN_BACKOFF_MAX: Duration = Duration::from_secs(8);
 /// Per-attempt time budget: caps hung TLS handshakes / stuck body reads so the
 /// "bounded retries" guarantee actually holds. Total worst-case wall time is
-/// `CDN_MAX_ATTEMPTS * CDN_REQUEST_TIMEOUT` plus backoff (~157s in the extreme).
-const CDN_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// `CDN_MAX_ATTEMPTS` times the timeout plus backoff: ~105s for text, ~245s
+/// for archives.
+const CDN_TEXT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const CDN_BYTES_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn is_retryable_status(status: reqwest::StatusCode) -> bool {
     status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS
@@ -73,7 +77,8 @@ fn fmt_duration(d: Duration) -> String {
 /// Run `fetch` up to `max_attempts` times with a per-attempt `request_timeout`,
 /// retrying only on transient failures. The inner closure returns
 /// `Err((retryable, code, message))` — `retryable=false` short-circuits the loop.
-/// Backoff doubles each retry with up to 25% random jitter.
+/// Backoff doubles each retry up to `CDN_BACKOFF_MAX`, with up to 50% random
+/// jitter so clients that failed together do not retry together.
 async fn fetch_with_retries<T, F, Fut>(
     url: &str,
     max_attempts: u32,
@@ -106,8 +111,7 @@ where
                         "HTTP GET {url} failed after {attempt} attempt(s): {msg}"
                     );
                 }
-                let jitter_ms = rand::rng().random_range(0u64..=(delay.as_millis() / 4) as u64);
-                let sleep_dur = delay + Duration::from_millis(jitter_ms);
+                let sleep_dur = with_jitter(delay);
                 emit_warn_log_message(
                     ErrorCode::IoError,
                     format!(
@@ -116,11 +120,20 @@ where
                     ),
                 );
                 tokio::time::sleep(sleep_dur).await;
-                delay = delay.saturating_mul(2);
+                delay = next_backoff(delay);
             }
         }
     }
     unreachable!("loop always returns once max_attempts >= 1")
+}
+
+fn next_backoff(delay: Duration) -> Duration {
+    delay.saturating_mul(2).min(CDN_BACKOFF_MAX)
+}
+
+fn with_jitter(delay: Duration) -> Duration {
+    let jitter_ms = rand::rng().random_range(0u64..=(delay.as_millis() / 2) as u64);
+    delay + Duration::from_millis(jitter_ms)
 }
 
 // ---------------------------------------------------------------------------
@@ -256,7 +269,7 @@ impl ReqwestUpdateClient {
             url,
             CDN_MAX_ATTEMPTS,
             CDN_BACKOFF_INITIAL,
-            CDN_REQUEST_TIMEOUT,
+            CDN_TEXT_REQUEST_TIMEOUT,
             || async {
                 let response = reqwest::get(url).await.map_err(|e| {
                     (
@@ -299,7 +312,7 @@ impl ReqwestUpdateClient {
             url,
             CDN_MAX_ATTEMPTS,
             CDN_BACKOFF_INITIAL,
-            CDN_REQUEST_TIMEOUT,
+            CDN_BYTES_REQUEST_TIMEOUT,
             || async {
                 let response = reqwest::get(url).await.map_err(|e| {
                     (
@@ -775,8 +788,6 @@ async fn exec_update_legacy(
     let script_url = format!("{}/install/install.sh", cdn_base_url());
     let script = client.get_text(&script_url).await?;
 
-    let options = ScriptOptions::new();
-
     let (option, path) = script_option(location)?;
     let mut script_args = vec![
         String::from("--update"),
@@ -794,17 +805,26 @@ async fn exec_update_legacy(
         script_args.push(package.to_string());
     }
 
-    let (code, output, error) = match run_script::run(&script, &script_args, &options) {
+    let result = match Command::new("sh")
+        .arg("-c")
+        .arg(&script)
+        .arg("sh")
+        .args(&script_args)
+        .stdin(std::process::Stdio::inherit())
+        .output()
+    {
         Ok(result) => result,
         Err(e) => {
             return err!(ErrorCode::IoError, "Failed to run install script: {}", e);
         }
     };
 
+    let output = String::from_utf8_lossy(&result.stdout);
+    let error = String::from_utf8_lossy(&result.stderr);
     let output = output.trim();
     let error = error.trim();
 
-    if code != 0 {
+    if !result.status.success() {
         let err_msg = if !error.is_empty() {
             format!("{error}\nFailed to update dbt: {output}")
         } else {
@@ -1333,9 +1353,24 @@ mod tests {
         dbt_tarball: Vec<u8>,
         runner_tarball: Vec<u8>,
     ) -> MockHttpClient {
+        native_update_client_with_manifest(
+            &test_versions_json(),
+            version,
+            dbt_tarball,
+            runner_tarball,
+        )
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn native_update_client_with_manifest(
+        versions: &serde_json::Value,
+        version: &str,
+        dbt_tarball: Vec<u8>,
+        runner_tarball: Vec<u8>,
+    ) -> MockHttpClient {
         let target = current_target_triple().unwrap();
         let base = cdn_base_url();
-        let manifest = serde_json::to_string(&test_versions_json()).unwrap();
+        let manifest = serde_json::to_string(versions).unwrap();
 
         MockHttpClient::new()
             .with_text(format!("{base}/versions.json"), &manifest)
@@ -1356,6 +1391,17 @@ mod tests {
             "dev":     { "tag": "v2.0.0-preview.157", "date": "2026-03-18" },
             "canary":  { "tag": "v2.0.0-preview.157", "date": "2026-03-18" }
         })
+    }
+
+    /// `test_versions_json()` plus the `nightly` and `preview` tracks, each ahead of the
+    /// alias that follows it (`dev` and `canary`). `stable` is already behind `latest`.
+    fn test_versions_json_with_alias_targets() -> serde_json::Value {
+        let mut versions = test_versions_json();
+        versions["nightly"] =
+            serde_json::json!({ "tag": "v2.0.0-preview.160", "date": "2026-03-20" });
+        versions["preview"] =
+            serde_json::json!({ "tag": "v2.0.0-preview.159", "date": "2026-03-19" });
+        versions
     }
 
     #[test]
@@ -1400,6 +1446,149 @@ mod tests {
         let version = Some("canary");
         let version = resolve_target_version(version, &client).await.unwrap();
         assert_eq!(version, "2.0.0-preview.157");
+    }
+
+    #[dbt_runtime::test]
+    async fn test_resolve_target_version_nightly_alias() {
+        let manifest = serde_json::to_string(&test_versions_json_with_alias_targets()).unwrap();
+        let client =
+            MockHttpClient::new().with_text(format!("{}/versions.json", cdn_base_url()), &manifest);
+
+        let version = resolve_target_version(Some("nightly"), &client)
+            .await
+            .unwrap();
+        assert_eq!(version, "2.0.0-preview.160");
+    }
+
+    #[dbt_runtime::test]
+    async fn test_resolve_target_version_dev_follows_nightly() {
+        let manifest = serde_json::to_string(&test_versions_json_with_alias_targets()).unwrap();
+        let client =
+            MockHttpClient::new().with_text(format!("{}/versions.json", cdn_base_url()), &manifest);
+
+        // The manifest's own `dev` entry is preview.157; `dev` must follow `nightly` instead.
+        let version = resolve_target_version(Some("dev"), &client).await.unwrap();
+        assert_eq!(version, "2.0.0-preview.160");
+    }
+
+    #[dbt_runtime::test]
+    async fn test_resolve_target_version_dev_without_nightly_uses_dev_entry() {
+        let manifest = serde_json::to_string(&test_versions_json()).unwrap();
+        let client =
+            MockHttpClient::new().with_text(format!("{}/versions.json", cdn_base_url()), &manifest);
+
+        let version = resolve_target_version(Some("dev"), &client).await.unwrap();
+        assert_eq!(version, "2.0.0-preview.157");
+    }
+
+    #[dbt_runtime::test]
+    async fn test_resolve_target_version_preview_alias() {
+        let manifest = serde_json::to_string(&test_versions_json_with_alias_targets()).unwrap();
+        let client =
+            MockHttpClient::new().with_text(format!("{}/versions.json", cdn_base_url()), &manifest);
+
+        let version = resolve_target_version(Some("preview"), &client)
+            .await
+            .unwrap();
+        assert_eq!(version, "2.0.0-preview.159");
+    }
+
+    #[dbt_runtime::test]
+    async fn test_resolve_target_version_canary_follows_preview() {
+        let manifest = serde_json::to_string(&test_versions_json_with_alias_targets()).unwrap();
+        let client =
+            MockHttpClient::new().with_text(format!("{}/versions.json", cdn_base_url()), &manifest);
+
+        // The manifest's own `canary` entry is preview.157; `canary` must follow `preview`.
+        let version = resolve_target_version(Some("canary"), &client)
+            .await
+            .unwrap();
+        assert_eq!(version, "2.0.0-preview.159");
+    }
+
+    #[dbt_runtime::test]
+    async fn test_resolve_target_version_latest_follows_stable() {
+        let manifest = serde_json::to_string(&test_versions_json()).unwrap();
+        let client =
+            MockHttpClient::new().with_text(format!("{}/versions.json", cdn_base_url()), &manifest);
+
+        // The manifest's own `latest` entry is preview.154; `latest` must follow `stable`.
+        let version = resolve_target_version(Some("latest"), &client)
+            .await
+            .unwrap();
+        assert_eq!(version, "2.0.0-preview.150");
+    }
+
+    #[dbt_runtime::test]
+    async fn test_resolve_target_version_latest_without_stable_uses_latest_entry() {
+        let manifest = r#"{"latest":{"tag":"v2.0.0-preview.154"}}"#;
+        let client =
+            MockHttpClient::new().with_text(format!("{}/versions.json", cdn_base_url()), manifest);
+
+        let version = resolve_target_version(Some("latest"), &client)
+            .await
+            .unwrap();
+        assert_eq!(version, "2.0.0-preview.154");
+    }
+
+    /// Runs a native update for `requested` and checks it installs `expected_version`.
+    /// Only the `expected_version` tarballs are served, so resolving `requested` to
+    /// `unexpected_version` (its own manifest entry) would fail the download.
+    #[cfg(not(target_os = "windows"))]
+    async fn assert_native_update_resolves_to(
+        requested: &str,
+        expected_version: &str,
+        unexpected_version: &str,
+    ) {
+        let client = native_update_client_with_manifest(
+            &test_versions_json_with_alias_targets(),
+            expected_version,
+            build_fake_tarball("dbt", b"expected-dbt"),
+            build_fake_tarball("dbt-db-runner", b"expected-runner"),
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        exec_update_native(Some(requested), Some("dbt"), tmp.path(), None, &client)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read(tmp.path().join("dbt")).unwrap(),
+            b"expected-dbt"
+        );
+        let target = current_target_triple().unwrap();
+        let requested_urls = client.requested_urls();
+        assert!(
+            requested_urls.contains(&format!(
+                "{}/cli/fs-v{expected_version}-{target}.tar.gz",
+                cdn_base_url()
+            )),
+            "{expected_version} tarball should be requested: {requested_urls:?}"
+        );
+        assert!(
+            !requested_urls
+                .iter()
+                .any(|url| url.contains(unexpected_version)),
+            "{unexpected_version} should not be requested: {requested_urls:?}"
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[dbt_runtime::test]
+    async fn test_native_update_dev_installs_nightly_version() {
+        assert_native_update_resolves_to("dev", "2.0.0-preview.160", "2.0.0-preview.157").await;
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[dbt_runtime::test]
+    async fn test_native_update_canary_installs_preview_version() {
+        assert_native_update_resolves_to("canary", "2.0.0-preview.159", "2.0.0-preview.157").await;
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[dbt_runtime::test]
+    async fn test_native_update_latest_installs_stable_version() {
+        assert_native_update_resolves_to("latest", "2.0.0-preview.150", "2.0.0-preview.154").await;
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -1843,6 +2032,22 @@ mod tests {
         let msg = format!("{}", result.unwrap_err());
         assert!(msg.contains("timed out"), "got: {msg}");
         assert_eq!(attempts, 3, "timeout should be retried up to max_attempts");
+    }
+
+    #[test]
+    fn test_retry_backoff_outlasts_cdn_burst() {
+        let mut delay = CDN_BACKOFF_INITIAL;
+        let mut delays = Vec::new();
+        for _ in 1..CDN_MAX_ATTEMPTS {
+            delays.push(delay);
+            delay = next_backoff(delay);
+        }
+        assert_eq!(
+            delays,
+            [500, 1000, 2000, 4000, 8000, 8000].map(Duration::from_millis)
+        );
+        let sleep = with_jitter(CDN_BACKOFF_MAX);
+        assert!(sleep >= CDN_BACKOFF_MAX && sleep <= CDN_BACKOFF_MAX * 3 / 2);
     }
 
     #[test]

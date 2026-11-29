@@ -1,4 +1,4 @@
-use super::resolve_properties::MinimalPropertiesEntry;
+use super::properties_index::PropertiesEntry;
 use crate::args::ResolveArgs;
 use crate::dbt_project_config::{
     ProjectConfigResolver, RootProjectConfigs, strip_resource_paths_from_ref_path,
@@ -7,6 +7,11 @@ use crate::renderer::{
     RenderCtx, RenderCtxInner, SqlFileRenderResult, collect_adapter_identifiers_detect_unsafe,
     render_unresolved_sql_files, strip_deprecated_warehouse_keys_from_properties,
 };
+use crate::resolve::injected_properties::{
+    self, InjectedPropertiesByKind, InjectedPropertiesReader, NoInjectedPropertiesByKind,
+    ReadInjectedProperties,
+};
+use crate::resolve::resolvable_node::{ResolvableNode, ResolveCtx};
 use crate::resolve::resolve_tests::persist_generic_data_tests::TestableNodeTrait;
 use crate::resolve::resolve_tests::persist_generic_data_tests::{
     TestUnrenderedConfigs, extract_test_unrendered_configs,
@@ -22,6 +27,7 @@ use crate::utils::{
     update_node_relation_components,
 };
 use crate::validation::check_node_static_analysis;
+use async_trait::async_trait;
 use dbt_adapter_core::AdapterType;
 use dbt_common::cancellation::CancellationToken;
 use dbt_common::constants::DBT_SNAPSHOTS_DIR_NAME;
@@ -34,7 +40,7 @@ use dbt_common::{ErrorCode, FsResult, fs_err, stdfs, unexpected_fs_err};
 use dbt_jinja_utils::jinja_environment::JinjaEnv;
 use dbt_jinja_utils::listener::DefaultJinjaTypeCheckEventListenerFactory;
 use dbt_jinja_utils::node_resolver::NodeResolver;
-use dbt_jinja_utils::phases::parse::ParseAdapterScopes;
+use dbt_jinja_utils::phases::AdapterScopes;
 use dbt_jinja_utils::serde::into_typed_with_jinja;
 use dbt_schemas::schemas::common::{
     DbtChecksum, DbtQuoting, ModelFreshnessRules, NodeDependsOn,
@@ -59,8 +65,64 @@ use minijinja::Value as MinijinjaValue;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::marker::PhantomData;
 use std::path::PathBuf;
 use std::sync::Arc;
+
+/// How a package's snapshots resolve. `P` names the properties that are injected into the
+/// entries of snapshots.
+pub(crate) struct Snapshots<P = NoInjectedPropertiesByKind>(PhantomData<P>);
+
+impl<P> Default for Snapshots<P> {
+    fn default() -> Self {
+        Snapshots(PhantomData)
+    }
+}
+
+#[async_trait]
+impl<P: InjectedPropertiesByKind> ResolvableNode for Snapshots<P> {
+    fn properties_keys(&self) -> &'static [&'static str] {
+        &["snapshots"]
+    }
+
+    async fn resolve(&self, ctx: &mut ResolveCtx<'_>) -> FsResult<()> {
+        // TODO: resolve_snapshots still creates its own local JinjaTypeCheckingEventListenerFactory
+        // instead of receiving the top-level one, so snapshot macro dependencies are populated
+        // locally rather than via update_manifest_with_macro_depends_on. Out of scope for now.
+        // Resolve snapshots based on the dbt_state, database, schema, and project name
+        let injected = InjectedPropertiesReader::of::<P::Snapshot>(ctx);
+        let (snapshots, disabled_snapshots, injected) = resolve_snapshots(
+            ctx.arg,
+            ctx.package,
+            ctx.package_quoting,
+            ctx.dbt_state.root_package(),
+            ctx.root_project_configs,
+            ctx.properties.take_entries("snapshots"),
+            &ctx.macros.macros,
+            ctx.database,
+            ctx.schema,
+            &ctx.parse_adapter_scopes,
+            ctx.adapter_type,
+            &ctx.root_project_configs.adapter_quoting,
+            ctx.jinja_env.clone(),
+            &ctx.base_ctx,
+            ctx.runtime_config.clone(),
+            ctx.root_runtime_config.clone(),
+            &mut ctx.node_resolver,
+            &mut ctx.collected_generic_tests,
+            ctx.test_name_truncations,
+            ctx.seen_generic_test_paths,
+            ctx.token,
+            &injected,
+        )
+        .await?;
+        ctx.nodes.snapshots.extend(snapshots);
+        ctx.disabled_nodes.snapshots.extend(disabled_snapshots);
+        injected_properties::give_back(ctx, injected, |ctx, unique_id| {
+            ctx.nodes.snapshots.get(unique_id).cloned()
+        })
+    }
+}
 
 #[allow(clippy::too_many_arguments, clippy::cognitive_complexity)]
 pub async fn resolve_snapshots(
@@ -69,15 +131,15 @@ pub async fn resolve_snapshots(
     package_quoting: DbtQuoting,
     root_package: &DbtPackage,
     root_project_configs: &RootProjectConfigs,
-    mut snapshot_properties: BTreeMap<String, MinimalPropertiesEntry>,
+    mut snapshot_properties: BTreeMap<String, PropertiesEntry>,
     macros: &BTreeMap<String, DbtMacro>,
     database: &str,
     schema: &str,
-    parse_adapter_scopes: &Arc<ParseAdapterScopes>,
+    parse_adapter_scopes: &Arc<AdapterScopes>,
     default_adapter: AdapterType,
     adapter_quoting: &IndexMap<AdapterType, DbtQuoting>,
     jinja_env: Arc<JinjaEnv>,
-    base_ctx: &BTreeMap<String, MinijinjaValue>,
+    base_ctx: &Arc<BTreeMap<String, MinijinjaValue>>,
     runtime_config: Arc<DbtRuntimeConfig>,
     root_runtime_config: Arc<DbtRuntimeConfig>,
     node_resolver: &mut NodeResolver,
@@ -85,10 +147,14 @@ pub async fn resolve_snapshots(
     test_name_truncations: &mut HashMap<String, String>,
     seen_generic_test_paths: &mut HashMap<PathBuf, String>,
     token: &CancellationToken,
+    injected: &InjectedPropertiesReader,
 ) -> FsResult<(
     HashMap<String, Arc<DbtSnapshot>>,
     HashMap<String, Arc<DbtSnapshot>>,
+    Vec<(String, ReadInjectedProperties)>,
 )> {
+    // The injected properties of each snapshot whose entry has some, by the snapshot's unique id.
+    let mut read_injected: Vec<(String, ReadInjectedProperties)> = Vec::new();
     let mut snapshots: HashMap<String, Arc<DbtSnapshot>> = HashMap::new();
     let mut disabled_snapshots: HashMap<String, Arc<DbtSnapshot>> = HashMap::new();
     let jinja_type_checking_event_listener_factory =
@@ -224,11 +290,20 @@ pub async fn resolve_snapshots(
             // still go through Jinja as before.
             let raw_description =
                 yaml_field_utils::detach_field_from_mapping(&mut schema_value, "description");
+            // Read before the entry is typed as a snapshot's.
+            if let Some(read) = injected.read(
+                &mut schema_value,
+                &jinja_env,
+                base_ctx.as_ref(),
+                dependency_package_name,
+            )? {
+                read_injected.push((format!("snapshot.{package_name}.{snapshot_name}"), read));
+            }
             let mut snapshot: SnapshotProperties = into_typed_with_jinja(
                 schema_value,
                 false,
                 &jinja_env,
-                base_ctx,
+                base_ctx.as_ref(),
                 &[],
                 dependency_package_name,
                 true,
@@ -312,12 +387,13 @@ pub async fn resolve_snapshots(
             root_project_name: root_package.dbt_project.name.clone(),
             config_resolver,
             adapter_hint: None,
+            adapter_layer: None,
             parse_adapter_scopes: Some(parse_adapter_scopes.clone()),
             adapter_quoting: root_project_configs.adapter_quoting.clone(),
             package_quoting,
             uses_snapshot_fqn: true,
             defer_render_errors_to_compile: true,
-            base_ctx: base_ctx.clone(),
+            base_ctx: Arc::clone(base_ctx),
             package_name: package_name.to_string(),
             adapter_type: default_adapter,
             database: database.to_string(),
@@ -369,7 +445,6 @@ pub async fn resolve_snapshots(
         alias_adapter,
         raw_code,
         macro_dependencies,
-        macro_spans: _macro_spans,
         properties: maybe_properties,
         status,
         render_error_deferred,
@@ -622,7 +697,7 @@ pub async fn resolve_snapshots(
                         .clone(),
                     table_format: snapshot_config.table_format.clone(),
                 },
-                __adapter_attr__: AdapterAttr::from_config_and_dialect(
+                __adapter_attr__: AdapterAttr::from_lazy_config_and_dialect(
                     &snapshot_config.__warehouse_specific_config__,
                     selected_adapter,
                 ),
@@ -772,6 +847,7 @@ pub async fn resolve_snapshots(
         package.dbt_project.name.as_str(),
         &root_package.dbt_project.name,
         runtime_config,
+        parse_adapter_scopes,
         token,
     )
     .await?;
@@ -782,7 +858,7 @@ pub async fn resolve_snapshots(
             .map(|(k, _)| (k.__common_attr__.unique_id.clone(), Arc::new(k))),
     );
 
-    Ok((snapshots, disabled_snapshots))
+    Ok((snapshots, disabled_snapshots, read_injected))
 }
 
 /// Extract the verbatim body between `{% snapshot ... %}` and `{% endsnapshot %}`

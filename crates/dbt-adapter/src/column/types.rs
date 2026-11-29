@@ -1,4 +1,7 @@
 use dbt_adapter_engine::cow::{lowercase, uppercase};
+use dbt_adapter_sql::ident::Ident;
+use dbt_adapter_sql::join_comma_separated;
+use dbt_adapter_sql::tokenizer::QuotingStyle;
 use dbt_adapter_sql::types::{SqlType, StructField};
 use dbt_common::current_function_name;
 use regex::Regex;
@@ -18,6 +21,7 @@ use minijinja::{
 
 use dbt_schemas::schemas::dbt_column::DbtColumn;
 
+use crate::sql_types::{DefaultTypeOps, TypeOps};
 use crate::value::columns_to_value;
 
 static LOG_RE: LazyLock<Regex> =
@@ -185,17 +189,22 @@ impl ColumnStatic {
         )
     }
 
-    /// TODO: reconcile with [quote_char] for ClickHouse and remove the special handling
-    /// For ClickHouse, this function returns "{s}" (double quotes), while [quote_char]
-    /// returns `{s}` (backticks). This was done deliberately to avoid changing goldie
-    /// recordings and avoid CI job failures
-    fn quote(&self, s: &str) -> String {
+    /// Quote a column name with `dbt-adapter-sql`'s [Ident]. Render it with
+    /// `.display(adapter_type)`.
+    ///
+    /// Like dbt-adapters v1, this always quotes. Unlike v1, which wraps the
+    /// name in quotes without escaping it, quote characters (and backslashes,
+    /// where the adapter treats them as escapes) inside the name are escaped,
+    /// so such names render as valid SQL.
+    fn quoted(&self, name: &str) -> Ident {
         match self.0 {
-            AdapterType::ClickHouse => format!("\"{s}\""),
-            _ => {
-                let q = quote_char(self.0);
-                format!("{q}{s}{q}")
-            }
+            // TODO: reconcile with the backtick that relations use for
+            // ClickHouse. Columns keep "..." to avoid changing goldie
+            // recordings.
+            AdapterType::ClickHouse => Ident::unquoted(QuotingStyle::Double, name),
+            // Athena's DML runs on Trino, which quotes identifiers with "...".
+            AdapterType::Athena => Ident::unquoted(QuotingStyle::Double, name),
+            adapter_type => Ident::from_string(name, true, adapter_type),
         }
     }
 
@@ -318,11 +327,12 @@ impl ColumnStatic {
             unimplemented!("Only available for Databricks")
         };
 
-        Ok(columns
-            .iter()
-            .map(|c| format!("{} {}", c.quoted(), c.core_dtype))
-            .collect::<Vec<String>>()
-            .join(", "))
+        Ok(join_comma_separated(
+            columns
+                .iter()
+                .map(|c| format!("{} {}", c.quoted().display(self.0), c.core_dtype)),
+        )
+        .to_string())
     }
 
     /// https://github.com/databricks/dbt-databricks/blob/822b105b15e644676d9e1f47cbfd765cd4c1541f/dbt/adapters/databricks/column.py#L62
@@ -334,11 +344,10 @@ impl ColumnStatic {
             unimplemented!("Only available for Databricks")
         };
 
-        Ok(columns
-            .iter()
-            .map(|c| c.quoted())
-            .collect::<Vec<String>>()
-            .join(", "))
+        Ok(
+            join_comma_separated(columns.iter().map(|c| c.quoted().into_display(self.0)))
+                .to_string(),
+        )
     }
 
     /// https://github.com/databricks/dbt-databricks/blob/5e20eeaef43e671913f995d8079d4ec2b8a1da6d/dbt/adapters/databricks/column.py#L34
@@ -348,7 +357,7 @@ impl ColumnStatic {
         };
 
         if column.quote.unwrap_or(false) {
-            self.quote(&column.name)
+            self.quoted(&column.name).display(self.0).to_string()
         } else {
             column.name.to_string()
         }
@@ -419,7 +428,7 @@ pub struct Column {
     ///
     /// This is needed to support upstream-style persist-docs behavior, including clearing existing
     /// comments by setting them to the empty string when the model column has no description.
-    comment: Option<String>,
+    pub comment: Option<String>,
 
     /// dbt Core's degenerate representation of dtype, derived from _original_sql_str
     core_dtype: String,
@@ -608,6 +617,26 @@ impl Column {
         }
     }
 
+    #[inline(never)]
+    pub fn new_boxed(
+        adapter_type: AdapterType,
+        name: String,
+        original_sql_str: String,
+        char_size: Option<u32>,
+        numeric_precision: Option<u64>,
+        numeric_scale: Option<u64>,
+    ) -> Box<Self> {
+        let column = Self::new(
+            adapter_type,
+            name,
+            original_sql_str,
+            char_size,
+            numeric_precision,
+            numeric_scale,
+        );
+        Box::new(column)
+    }
+
     /// Construct based on a value parsed from dbt Core Jinja
     fn from_dbt_core(adapter_type: AdapterType, col: DbtCoreBaseColumn) -> Self {
         Self {
@@ -662,12 +691,13 @@ impl Column {
     /// Create a new BigQuery column
     ///
     /// `mode` ias a field is seen in BQ (https://cloud.google.com/bigquery/docs/schemas#modes)
+    #[inline(never)]
     pub fn new_bigquery(
         name: String,
         original_sql_str: String,
         fields: impl IntoIterator<Item = Arc<Column>>,
         mode: BigqueryColumnMode,
-    ) -> Self {
+    ) -> Box<Self> {
         use BigqueryColumnMode::*;
         let (nullable, repeated) = match mode {
             Nullable => (Some(true), None),
@@ -678,7 +708,7 @@ impl Column {
             Self::make_degenerate_types(AdapterType::Bigquery, &original_sql_str);
         // TODO: change _fields to be Vec<Arc<Column>> to avoid this transformation
         let fields = fields.into_iter().map(Arc::unwrap_or_clone).collect();
-        Self {
+        let column = Self {
             _adapter_type: AdapterType::Bigquery,
             _nullable: nullable,
             _repeated: repeated,
@@ -692,7 +722,8 @@ impl Column {
             numeric_precision: None,
             numeric_scale: None,
             collation: None,
-        }
+        };
+        Box::new(column)
     }
 
     pub fn as_static(&self) -> ColumnStatic {
@@ -1021,8 +1052,9 @@ impl Column {
         }
     }
 
-    fn quoted(&self) -> String {
-        self.as_static().quote(&self.name)
+    /// The name, always quoted. See [ColumnStatic::quoted].
+    fn quoted(&self) -> Ident {
+        self.as_static().quoted(&self.name)
     }
 
     pub fn dtype(&self) -> &str {
@@ -1067,7 +1099,10 @@ impl Column {
                             .iter()
                             .map(|f| {
                                 let field_type = bigquery_data_type_inner(f);
-                                format!("{} {field_type}", col.as_static().quote(f.name()))
+                                format!(
+                                    "{} {field_type}",
+                                    col.as_static().quoted(f.name()).display(col._adapter_type)
+                                )
                             })
                             .collect::<Vec<_>>()
                             .join(", ");
@@ -1115,8 +1150,12 @@ impl Column {
     /// Reference: https://github.com/databricks/dbt-databricks/blob/822b105b15e644676d9e1f47cbfd765cd4c1541f/dbt/adapters/databricks/column.py#L167-L179
     pub fn render_for_create(&self) -> String {
         match self._adapter_type {
-            AdapterType::Databricks | AdapterType::Spark => {
-                let mut s = format!("{} {}", self.quoted(), self.data_type());
+            adapter_type @ (AdapterType::Databricks | AdapterType::Spark) => {
+                let mut s = format!(
+                    "{} {}",
+                    self.quoted().display(adapter_type),
+                    self.data_type()
+                );
                 if self._nullable == Some(false) {
                     s.push_str(" NOT NULL");
                 }
@@ -1160,11 +1199,25 @@ impl Column {
 
     /// https://github.com/dbt-labs/dbt-adapters/blob/main/dbt-adapters/src/dbt/adapters/base/column.py#L102-L103
     pub fn can_expand_to(&self, other: &Column) -> Result<bool, minijinja::Error> {
-        // Databricks strings have no size to widen; `expand_target_column_types` would otherwise
-        // ALTER them to `character varying(256)`.
-        // https://github.com/databricks/dbt-databricks/blob/6cc739d473043d4e1c94be9ca391850edd02e7fb/dbt/adapters/databricks/column.py#L169-L172
-        if self._adapter_type == AdapterType::Databricks {
-            return Ok(false);
+        match self._adapter_type {
+            // Databricks strings have no size to widen; `expand_target_column_types` would
+            // otherwise ALTER them to `character varying(256)`.
+            // https://github.com/databricks/dbt-databricks/blob/6cc739d473043d4e1c94be9ca391850edd02e7fb/dbt/adapters/databricks/column.py#L169-L172
+            AdapterType::Databricks => return Ok(false),
+            AdapterType::DuckDB | AdapterType::MotherDuck => {
+                let same_type = DefaultTypeOps::new(AdapterType::DuckDB)
+                    .normalize_and_compare_sql_types(&self.data_type(), &other.data_type())
+                    .map_err(|error| {
+                        minijinja::Error::new(
+                            minijinja::ErrorKind::InvalidOperation,
+                            error.to_string(),
+                        )
+                    })?;
+                if same_type {
+                    return Ok(true);
+                }
+            }
+            _ => {}
         }
         Ok(self.is_string()
             && other.is_string()
@@ -1190,9 +1243,8 @@ impl Column {
         };
 
         if self._fields.is_empty() {
-            // XXX: change new_bigquery to return a Box<Self>
             let column = Self::new_bigquery(new_prefix, original_sql_str, [], self.mode());
-            Vec::from([Arc::new(column)])
+            Vec::from([Arc::from(column)])
         } else {
             let mut new_fields = Vec::new();
             for f in &self._fields {
@@ -1258,7 +1310,9 @@ impl Object for Column {
         match key.as_str() {
             // @property methods
             Some("name") | Some("column") => Some(Value::from(&self.name)),
-            Some("quoted") => Some(Value::from(self.quoted())),
+            Some("quoted") => Some(Value::from(
+                self.quoted().display(self._adapter_type).to_string(),
+            )),
             Some("data_type") => Some(Value::from(self.data_type())),
             // direct fields
             Some("dtype") => Some(Value::from(&self.core_dtype)),
@@ -1371,6 +1425,128 @@ mod tests {
         );
     }
 
+    /// `Column::quoted` renders exactly like dbt-adapters v1 unless the name
+    /// has something to escape, where v1 would emit broken SQL.
+    mod quoted {
+        use super::*;
+        use dbt_adapter_sql::ident::escaped_identifier;
+
+        /// The quote character v1 wraps column names in.
+        fn quote_char_v1(adapter_type: AdapterType) -> char {
+            match adapter_type {
+                AdapterType::ClickHouse => '"',
+                _ => quote_char(adapter_type),
+            }
+        }
+
+        /// The old string-based `ColumnStatic::quote`: wrap the name in the
+        /// quote character without escaping it, like dbt-adapters v1.
+        fn quoted_v1(adapter_type: AdapterType, name: &str) -> String {
+            let q = quote_char_v1(adapter_type);
+            format!("{q}{name}{q}")
+        }
+
+        /// Every adapter [quote_char] supports.
+        const ADAPTERS: &[AdapterType] = &[
+            AdapterType::Snowflake,
+            AdapterType::Bigquery,
+            AdapterType::Databricks,
+            AdapterType::Spark,
+            AdapterType::Redshift,
+            AdapterType::Postgres,
+            AdapterType::Salesforce,
+            AdapterType::Fabric,
+            AdapterType::DuckDB,
+            AdapterType::LakeCompute,
+            AdapterType::MotherDuck,
+            AdapterType::Athena,
+            AdapterType::Trino,
+            AdapterType::Starburst,
+            AdapterType::Datafusion,
+            AdapterType::ClickHouse,
+            AdapterType::Exasol,
+        ];
+
+        const NAMES: &[&str] = &[
+            "",
+            "a",
+            "MixedCase",
+            "UPPER",
+            "snake_case",
+            "with$dollar",
+            "1leading_digit",
+            "select",
+            "a-b",
+            "a b",
+            "a.b",
+            "a\"b",
+            "\"",
+            "a`b",
+            "a\\b",
+            "a'b",
+            "日本語",
+            "café",
+        ];
+
+        fn column(adapter_type: AdapterType, name: &str) -> Column {
+            Column::new(
+                adapter_type,
+                name.to_string(),
+                "int".to_string(),
+                None,
+                None,
+                None,
+            )
+        }
+
+        #[test]
+        fn matches_v1_when_nothing_needs_escaping() {
+            for &adapter_type in ADAPTERS {
+                let q = quote_char_v1(adapter_type);
+                for &name in NAMES {
+                    if escaped_identifier(name.into(), adapter_type, q) != name {
+                        continue;
+                    }
+                    assert_eq!(
+                        column(adapter_type, name)
+                            .quoted()
+                            .display(adapter_type)
+                            .to_string(),
+                        quoted_v1(adapter_type, name),
+                        "adapter_type={adapter_type:?} name={name:?}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn escapes_where_v1_emits_broken_sql() {
+            #[rustfmt::skip]
+            let cases = [
+                (AdapterType::Snowflake,  "a\"b",  "\"a\"\"b\""),
+                (AdapterType::Postgres,   "a\"b",  "\"a\"\"b\""),
+                (AdapterType::Athena,     "a\"b",  "\"a\"\"b\""),
+                (AdapterType::Bigquery,   "a`b",   "`a\\`b`"),
+                (AdapterType::Bigquery,   "a\\b",  "`a\\\\b`"),
+                (AdapterType::Databricks, "a`b",   "`a``b`"),
+                (AdapterType::Spark,      "a`b",   "`a``b`"),
+                (AdapterType::ClickHouse, "a\"b",  "\"a\"\"b\""),
+                (AdapterType::ClickHouse, "a\\b",  "\"a\\\\b\""),
+            ];
+            for (adapter_type, name, expected) in cases {
+                assert_ne!(quoted_v1(adapter_type, name), expected);
+                assert_eq!(
+                    column(adapter_type, name)
+                        .quoted()
+                        .display(adapter_type)
+                        .to_string(),
+                    expected,
+                    "adapter_type={adapter_type:?} name={name:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_identifier_quoting_per_adapter() {
         // Spark, like Databricks and BigQuery, quotes identifiers with backticks.
@@ -1389,7 +1565,7 @@ mod tests {
                 None,
             );
             assert_eq!(
-                col.quoted(),
+                col.quoted().display(adapter).to_string(),
                 "`id`",
                 "{adapter:?} should backtick-quote identifiers"
             );
@@ -1405,7 +1581,7 @@ mod tests {
                 None,
             );
             assert_eq!(
-                col.quoted(),
+                col.quoted().display(adapter).to_string(),
                 "\"id\"",
                 "{adapter:?} should double-quote identifiers"
             );
@@ -1581,12 +1757,12 @@ mod tests {
 
     #[test]
     fn test_bq_flatten() {
-        let simple = Arc::new(Column::new_bigquery(
+        let simple = Column::new_bigquery(
             "col".to_string(),
             "NUMBER".to_string(),
             [],
             BigqueryColumnMode::Nullable,
-        ));
+        );
         assert!(
             simple
                 .flatten()
@@ -1606,7 +1782,7 @@ mod tests {
         let nested = Column::new_bigquery(
             "parent".to_string(),
             "STRUCT<NUMBER col>".to_string(),
-            [simple],
+            [simple.into()],
             BigqueryColumnMode::Nullable,
         );
         assert!(
@@ -1628,7 +1804,7 @@ mod tests {
         let deeply_nested = Column::new_bigquery(
             "grandpa".to_string(),
             "STRUCT<NUMBER col>".to_string(),
-            [Arc::new(nested)],
+            [Arc::from(nested)],
             BigqueryColumnMode::Nullable,
         );
         assert!(
@@ -1651,13 +1827,13 @@ mod tests {
             "parent".to_string(),
             "STRUCT<NUMBER a, BOOLEAN b>".to_string(),
             [
-                Arc::new(Column::new_bigquery(
+                Arc::from(Column::new_bigquery(
                     "a".to_string(),
                     "NUMBER".to_string(),
                     [],
                     BigqueryColumnMode::Nullable,
                 )),
-                Arc::new(Column::new_bigquery(
+                Arc::from(Column::new_bigquery(
                     "b".to_string(),
                     "BOOLEAN".to_string(),
                     [],
@@ -1704,13 +1880,13 @@ mod tests {
             "coords".to_string(),
             "STRUCT".to_string(),
             [
-                Arc::new(Column::new_bigquery(
+                Arc::from(Column::new_bigquery(
                     "lat".to_string(),
                     "FLOAT64".to_string(),
                     [],
                     BigqueryColumnMode::Nullable,
                 )),
-                Arc::new(Column::new_bigquery(
+                Arc::from(Column::new_bigquery(
                     "lon".to_string(),
                     "FLOAT64".to_string(),
                     [],
@@ -1723,7 +1899,7 @@ mod tests {
         let location = Column::new_bigquery(
             "location_entity".to_string(),
             "STRUCT".to_string(),
-            [Arc::new(city), Arc::new(coords)],
+            [Arc::from(city), Arc::from(coords)],
             BigqueryColumnMode::Nullable,
         );
 
@@ -1745,7 +1921,7 @@ mod tests {
         let content = Column::new_bigquery(
             "content_entity".to_string(),
             "STRUCT".to_string(),
-            [Arc::new(authors)],
+            [Arc::from(authors)],
             BigqueryColumnMode::Nullable,
         );
 
@@ -1803,6 +1979,60 @@ mod tests {
             Column::try_from_snowflake_raw_data_type("c", "VARCHAR(20) COLLATE 'en-ci'").unwrap();
         assert!(small.can_expand_to(&large).unwrap());
         assert!(!large.can_expand_to(&small).unwrap());
+    }
+
+    #[test]
+    fn test_can_expand_to_duckdb_equivalent_types() {
+        let col = |ty: &str| {
+            Column::new(
+                AdapterType::DuckDB,
+                "c".to_string(),
+                ty.to_string(),
+                None,
+                None,
+                None,
+            )
+        };
+        for (source, target) in [
+            ("integer", "INTEGER"),
+            ("bigint", "BIGINT"),
+            ("double", "DOUBLE"),
+            ("decimal(18, 3)", "DECIMAL(18,3)"),
+            ("timestamp", "TIMESTAMP"),
+            ("boolean", "BOOLEAN"),
+            ("date", "DATE"),
+            ("VARCHAR", "VARCHAR"),
+        ] {
+            assert!(
+                col(source).can_expand_to(&col(target)).unwrap(),
+                "{source} vs {target}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_can_expand_to_duckdb_real_differences() {
+        let col = |ty: &str| {
+            Column::new(
+                AdapterType::DuckDB,
+                "c".to_string(),
+                ty.to_string(),
+                None,
+                None,
+                None,
+            )
+        };
+        for (source, target) in [
+            ("bigint", "INTEGER"),
+            ("decimal(18, 4)", "DECIMAL(18,3)"),
+            ("timestamptz", "TIMESTAMP"),
+            ("varchar", "INTEGER"),
+        ] {
+            assert!(
+                !col(source).can_expand_to(&col(target)).unwrap(),
+                "{source} vs {target}"
+            );
+        }
     }
 
     #[test]

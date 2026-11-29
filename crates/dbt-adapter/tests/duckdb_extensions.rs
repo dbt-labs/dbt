@@ -130,7 +130,7 @@ impl Auth for IsolatedDuckDbAuth {
     fn configure(&self, config: &AdapterConfig) -> Result<database::Builder, AuthError> {
         let mut builder = self.inner.configure(config)?;
         for (name, value) in &self.options {
-            builder.with_named_option(name, value.as_str())?;
+            builder.with_named_option(*name, value.as_str())?;
         }
         Ok(builder)
     }

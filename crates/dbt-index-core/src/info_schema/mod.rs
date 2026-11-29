@@ -30,9 +30,10 @@
 //! invocation, so removing the output directory is enough to force a rebuild
 //! even when staging is up to date.
 //!
-//! The COPY path skips staging. It executes [`epoch_views::generate`] on one
-//! in-memory connection and `COPY (SELECT * FROM <view>) TO '<file>'` per
-//! table. Cold and steady cost the same: every run re-reads the epochs.
+//! The COPY path skips staging. It executes [`epoch_views::generate_with`] on one
+//! in-memory connection, with the latest-row lookups as tables, and
+//! `COPY (SELECT * FROM <view>) TO '<file>'` per table. Cold and steady cost the
+//! same: every run re-reads the epochs.
 //!
 //! Tables are described declaratively so the schema can be reviewed as data
 //! rather than as code, and so output column types are derived from their
@@ -44,6 +45,7 @@ pub mod bench;
 mod copy;
 pub mod epoch;
 pub mod epoch_views;
+pub mod injected;
 pub mod parse_safe;
 pub mod project;
 pub mod schema;
@@ -156,6 +158,22 @@ pub fn write_info_schema(
     )
 }
 
+/// [`write_info_schema`], then the tables that the build adds to the information schema
+/// ([`injected::publish`]): the ones whose flag is on are written beside the catalog's, and
+/// get a view in `views.sql`.
+///
+/// Returns the number of tables written.
+pub fn write_info_schema_with_injected(
+    metadata_dir: &Path,
+    info_schema_dir: &Path,
+    staging_dir: &Path,
+    tables: &[injected::ResolvedInjectedTable<'_>],
+) -> Result<usize, IndexError> {
+    let written = write_info_schema(metadata_dir, info_schema_dir, staging_dir)?;
+    let added = injected::publish(tables, metadata_dir, &versioned_dir(info_schema_dir))?;
+    Ok(written + added)
+}
+
 /// [`write_info_schema`] with an explicit materializer. The bench pins Arrow
 /// vs Copy; production goes through [`write_info_schema`].
 pub fn write_info_schema_with(
@@ -204,6 +222,27 @@ pub fn refresh_invocations(metadata_dir: &Path, info_schema_dir: &Path) -> Resul
         .ok_or_else(|| IndexError::Other("info schema: no dbt_rt.invocations spec".to_string()))?;
     let out = project::out_schema(spec)?;
     let src = crate::ingest::invocation_batches(metadata_dir)?;
+    let batches = project::project_table(spec, &src, &out)?;
+    write_output(&out_dir, spec, &out, &batches)
+}
+
+/// Refresh `dbt_rt.freshness` on its own, after a freshness command has recorded its results.
+///
+/// The information schema a command writes is built before `dbt source freshness` records
+/// its own results, so without this the published table shows the previous run's rows, or
+/// none on the first run. Like [`refresh_invocations`], it projects that one table straight
+/// from the epochs over the directory already written, and no-ops when no write finished.
+pub fn refresh_freshness(metadata_dir: &Path, info_schema_dir: &Path) -> Result<(), IndexError> {
+    let out_dir = versioned_dir(info_schema_dir);
+    if !out_dir.join(views::VIEWS_SQL_FILE_NAME).exists() {
+        return Ok(());
+    }
+    let spec = INFO_SCHEMA
+        .iter()
+        .find(|spec| spec.ns == spec::Ns::DbtRt && spec.name == "freshness")
+        .ok_or_else(|| IndexError::Other("info schema: no dbt_rt.freshness spec".to_string()))?;
+    let out = project::out_schema(spec)?;
+    let src = crate::ingest::freshness_batches(metadata_dir)?;
     let batches = project::project_table(spec, &src, &out)?;
     write_output(&out_dir, spec, &out, &batches)
 }
@@ -320,7 +359,11 @@ fn project_all(staging_dir: &Path, out_dir: &Path) -> Result<usize, IndexError> 
             Src::Join { left, right, .. } => {
                 let l = read_source(staging_dir, left);
                 let r = read_source(staging_dir, right);
-                project::project_join(spec, &l, &r, &out)?
+                let mut projected = project::project_join(spec, &l, &r, &out)?;
+                if spec.name == "data_tests" {
+                    fill_singular_test_config(&out, &mut projected)?;
+                }
+                projected
             }
             Src::Own => build_own(staging_dir, spec, &out)?,
         };
@@ -339,9 +382,6 @@ fn build_own(
     match spec.name {
         "dag_nodes" => build_dag_nodes(staging_dir, out),
         "relations" => build_relations(staging_dir, out),
-        // No source of taxonomy data yet; the shape is published so it can be
-        // filled without a schema change.
-        "classifiers" => Ok(Vec::new()),
         other => Err(IndexError::Other(format!(
             "info schema: no builder for assembled table '{other}'"
         ))),
@@ -628,6 +668,88 @@ fn fill_last_full_parse_at(
     for batch in batches.iter_mut() {
         let mut cols: Vec<arrow_array::ArrayRef> = batch.columns().to_vec();
         cols[idx] = Arc::new(timestamps(vec![stamp; batch.num_rows()], out, idx));
+        *batch = RecordBatch::try_new(Arc::clone(out), cols)
+            .map_err(|e| IndexError::Other(format!("info schema project: {e}")))?;
+    }
+    Ok(())
+}
+
+/// A singular test has no `test_metadata`, so the join leaves its severity and thresholds NULL,
+/// but its `config` carries them and dbt's manifest gives it the same defaults a generic test
+/// gets. Fill them from `config`, as the COPY path does from the payload.
+fn fill_singular_test_config(
+    out: &SchemaRef,
+    batches: &mut [RecordBatch],
+) -> Result<(), IndexError> {
+    use arrow_array::{BooleanArray, Int64Array};
+    let index = |name: &str| out.index_of(name).ok();
+    let (Some(config), Some(test_name)) = (index("config"), index("test_name")) else {
+        return Ok(());
+    };
+    for batch in batches.iter_mut() {
+        let (Some(configs), Some(names)) = (
+            batch.column(config).as_any().downcast_ref::<StringArray>(),
+            batch
+                .column(test_name)
+                .as_any()
+                .downcast_ref::<StringArray>(),
+        ) else {
+            continue;
+        };
+        let parsed: Vec<Option<serde_json::Value>> = (0..batch.num_rows())
+            .map(|i| {
+                (names.is_null(i) && !configs.is_null(i))
+                    .then(|| serde_json::from_str(configs.value(i)).ok())
+                    .flatten()
+            })
+            .collect();
+        let mut cols: Vec<arrow_array::ArrayRef> = batch.columns().to_vec();
+        for (name, default) in [
+            ("severity", None),
+            ("warn_if", Some("!= 0")),
+            ("error_if", Some("!= 0")),
+            ("fail_calc", Some("count(*)")),
+            ("store_failures_as", None),
+            ("where", None),
+        ] {
+            let Some(i) = index(name) else { continue };
+            let Some(current) = cols[i].as_any().downcast_ref::<StringArray>() else {
+                continue;
+            };
+            let filled: StringArray = (0..current.len())
+                .map(|row| match (&parsed[row], current.is_null(row)) {
+                    (Some(config), true) => config
+                        .get(name)
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .or_else(|| default.map(str::to_string)),
+                    _ => (!current.is_null(row)).then(|| current.value(row).to_string()),
+                })
+                .collect();
+            cols[i] = Arc::new(filled);
+        }
+        if let Some(i) = index("store_failures")
+            && let Some(current) = cols[i].as_any().downcast_ref::<BooleanArray>()
+        {
+            let filled: BooleanArray = (0..current.len())
+                .map(|row| match (&parsed[row], current.is_null(row)) {
+                    (Some(config), true) => config.get("store_failures").and_then(|v| v.as_bool()),
+                    _ => (!current.is_null(row)).then(|| current.value(row)),
+                })
+                .collect();
+            cols[i] = Arc::new(filled);
+        }
+        if let Some(i) = index("limit")
+            && let Some(current) = cols[i].as_any().downcast_ref::<Int64Array>()
+        {
+            let filled: Int64Array = (0..current.len())
+                .map(|row| match (&parsed[row], current.is_null(row)) {
+                    (Some(config), true) => config.get("limit").and_then(|v| v.as_i64()),
+                    _ => (!current.is_null(row)).then(|| current.value(row)),
+                })
+                .collect();
+            cols[i] = Arc::new(filled);
+        }
         *batch = RecordBatch::try_new(Arc::clone(out), cols)
             .map_err(|e| IndexError::Other(format!("info schema project: {e}")))?;
     }

@@ -11,7 +11,8 @@ use adbc_core::error::{Error, Status};
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, RecordBatch};
 use dbt_adapter_core::AdapterType;
-use dbt_adapter_sql::ident::{escape_string_literal, quote_identifier};
+use dbt_adapter_sql::ident::duckdb::Ident;
+use dbt_adapter_sql::literal::escape_string_literal;
 use dbt_adbc::{Connection, Database};
 use dbt_auth::{
     AdapterConfig, DuckDbInit, DuckDbRepositoryDeclaration, DuckDbRepositoryKey,
@@ -19,16 +20,22 @@ use dbt_auth::{
 };
 use dbt_common::AdapterResult;
 
+use super::adbc::disable_buggy_duckdb_window_optimizer;
 use crate::errors::{
     AdapterError, AdapterErrorKind, adbc_error_to_adapter_error, auth_error_to_adapter_error,
 };
 
 /// Initializes a newly created database with the profile's DuckDB init SQL, followed by
 /// `catalog_attach_stmts`. Uses a temporary connection, opened only if there is work to do.
+///
+/// For a native DuckDB database (`uses_native_duckdb`), it also applies
+/// [`disable_buggy_duckdb_window_optimizer`], before any profile setting that locks the
+/// configuration and once at the end.
 pub(crate) fn initialize(
     database: &dyn Database,
     config: &AdapterConfig,
     catalog_attach_stmts: Vec<String>,
+    uses_native_duckdb: bool,
 ) -> AdapterResult<()> {
     let init = DuckDbInit::from_config(config).map_err(auth_error_to_adapter_error)?;
     let mut conn = None;
@@ -54,12 +61,27 @@ pub(crate) fn initialize(
     let stmts = init.render(user_repositories);
     for (idx, sql) in stmts.iter().chain(&catalog_attach_stmts).enumerate() {
         new_connection(&mut conn)?;
-        execute(conn.as_deref_mut().unwrap(), sql).map_err(|e| {
+        let conn = conn.as_deref_mut().unwrap();
+        const LOCK_CONFIGURATION: &str = "SET lock_configuration = ";
+        // dbt-auth renders profile settings as `SET {key} = {literal}`. Apply
+        // the workaround before a profile setting freezes the configuration.
+        if uses_native_duckdb
+            && sql
+                .get(..LOCK_CONFIGURATION.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(LOCK_CONFIGURATION))
+        {
+            disable_buggy_duckdb_window_optimizer(conn)?;
+        }
+        execute(conn, sql).map_err(|e| {
             adbc_error_to_adapter_error(Error::with_message_and_status(
                 format!("DuckDB init SQL statement {} failed: {e}", idx + 1),
                 Status::Internal,
             ))
         })?;
+    }
+    if uses_native_duckdb {
+        new_connection(&mut conn)?;
+        disable_buggy_duckdb_window_optimizer(conn.as_deref_mut().unwrap())?;
     }
     Ok(())
 }
@@ -213,7 +235,7 @@ where
 fn create_sql(declaration: &DuckDbRepositoryDeclaration<'_>) -> String {
     let mut sql = format!(
         "CREATE EXTENSION REPOSITORY IF NOT EXISTS {} WITH PREFIX '{}'",
-        quote_identifier(declaration.name, AdapterType::DuckDB),
+        Ident::from_unquoted(declaration.name),
         escape_string_literal(declaration.prefix, AdapterType::DuckDB)
     );
     if let DuckDbRepositoryKey::Pinned(key) = declaration.key {
