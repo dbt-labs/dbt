@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use dbt_adapter_core::AdapterType;
 use dbt_common::ErrorCode;
 use dbt_common::tracing::dbt_emit::emit_warn_log_message;
 use dbt_schemas::dbt_types::RelationType;
@@ -354,7 +355,7 @@ impl TimeMachineSerializable for crate::column::Column {
             // recording keeps them only as split fields, so rebuild the raw type and
             // parse it again. Otherwise `original_sql_str` collapses to the bare `dtype`
             // and unit-test fixture SQL loses precision/scale.
-            dbt_adapter_core::AdapterType::Snowflake => {
+            AdapterType::Snowflake => {
                 let raw =
                     snowflake_raw_data_type(&sql_str, char_size, numeric_precision, numeric_scale);
                 match crate::column::Column::try_from_snowflake_raw_data_type(&name, &raw) {

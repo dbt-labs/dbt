@@ -37,7 +37,9 @@
 {%- endmacro -%}
 
 
-{# Warehouse storage format of an existing relation: iceberg, delta, or none. UniForm is delta. #}
+{# Warehouse storage format of an existing relation. UniForm is delta. Views have none.
+   Tables that are neither Iceberg nor Delta (e.g. parquet) are 'other' so a switch
+   onto managed Iceberg or Delta drops instead of CREATE OR REPLACE. #}
 {% macro databricks_storage_format_from_relation(relation) %}
   {%- if relation is none -%}
     {{ return(none) }}
@@ -45,6 +47,8 @@
     {{ return('iceberg') }}
   {%- elif relation.is_delta -%}
     {{ return('delta') }}
+  {%- elif relation.is_table -%}
+    {{ return('other') }}
   {%- else -%}
     {{ return(none) }}
   {%- endif -%}

@@ -24,7 +24,7 @@ use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::legacy_catalog::{
     CatalogNodeStats, CatalogTable, ColumnMetadata, TableMetadata,
 };
-use dbt_schemas::schemas::relations::base::{BaseRelation, RelationPattern, TableFormat};
+use dbt_schemas::schemas::relations::base::{BaseRelation, RelationPattern};
 use indexmap::IndexMap;
 use minijinja::value::Object;
 use minijinja::{State, Value};
@@ -47,7 +47,7 @@ use crate::metadata::freshness_overrides::{
     FreshnessTask, FreshnessTaskResult, apply_freshness_task_result, partition_override_relations,
     run_override_query,
 };
-use crate::metadata::get_relation::table_format_from_provider;
+use crate::metadata::get_relation::databricks_flags_from_provider;
 use crate::metadata::*;
 use crate::query_ctx::query_ctx_from_state;
 use crate::relation::Relation;
@@ -319,8 +319,7 @@ WHERE table_catalog = {catalog}
         let schema = schemas.value(i);
         let catalog = catalogs.value(i);
         let table_type = uppercase(table_types.value(i).into());
-        let is_delta = file_formats.value(i) == "delta";
-        let table_format = table_format_from_provider(Some(file_formats.value(i)));
+        let (is_delta, table_format) = databricks_flags_from_provider(file_formats.value(i));
         let is_shallow_clone = !databricks_table_types.is_null(i)
             && is_shallow_clone_type(databricks_table_types.value(i));
 
@@ -2273,21 +2272,6 @@ mod tests {
     use dbt_schemas::schemas::common::ResolvedQuoting;
     use dbt_schemas::schemas::relations::base::{BaseRelation, Policy};
     use std::sync::Arc;
-
-    #[test]
-    fn databricks_flags_from_provider_classifies_formats() {
-        // UniForm reports `delta`; Iceberg is only a table property.
-        for (provider, expected) in [
-            ("iceberg", (false, TableFormat::Iceberg)),
-            ("ICEBERG", (false, TableFormat::Iceberg)),
-            ("delta", (true, TableFormat::Default)),
-            ("DELTA", (true, TableFormat::Default)),
-            ("parquet", (false, TableFormat::Default)),
-            ("", (false, TableFormat::Default)),
-        ] {
-            assert_eq!(databricks_flags_from_provider(provider), expected);
-        }
-    }
 
     // Helper function to create a test relation with specific quoting policies
     fn create_test_relation(

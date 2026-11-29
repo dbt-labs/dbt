@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use dbt_adapter::catalog_relation::CatalogRelation;
-use dbt_adapter::relation::RelationObject;
+use dbt_adapter::relation::{Relation, RelationObject};
 use dbt_adapter::relation::databricks::typed_constraint::TypedConstraint;
 use dbt_adapter_core::AdapterType;
 use dbt_schemas::dbt_types::RelationType;
@@ -1085,6 +1085,10 @@ __additional_properties__: {}
             render_storage_format_from_relation(warehouse_table(true, TableFormat::Default)),
             "delta"
         );
+        assert_eq!(
+            render_storage_format_from_relation(warehouse_table(false, TableFormat::Default)),
+            "other"
+        );
         let view = Relation::new(
             AdapterType::Databricks,
             "d".to_string(),
@@ -1152,6 +1156,20 @@ __additional_properties__: {}
                 CatalogRelation::default_catalog_relation_databricks()
             ),
             "False"
+        );
+        assert_eq!(
+            render_drop_before_replace(
+                Some(warehouse_table(false, TableFormat::Default)),
+                iceberg_catalog(false)
+            ),
+            "True"
+        );
+        assert_eq!(
+            render_drop_before_replace(
+                Some(warehouse_table(false, TableFormat::Default)),
+                CatalogRelation::default_catalog_relation_databricks()
+            ),
+            "True"
         );
     }
 
