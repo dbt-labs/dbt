@@ -1,7 +1,7 @@
 kind: Fixes
 body: Generate POSIX ustar headers for source distributions to comply with Python packaging requirements.
-time: 2026-11-29T01:45:39.3003635+08:00
+time: 2026-11-29T11:36:01.5987909+08:00
 custom:
     author: LittleChenLiya
-    issue: ""
+    issue: "17313"
     project: dbt-core
