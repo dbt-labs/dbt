@@ -57,19 +57,19 @@ pub fn need_quotes(id: &str, adapter: AdapterType) -> bool {
         return true;
     }
 
-    // Snowflake normalizes unquoted identifiers to uppercase, so any lowercase
-    // letter forces quoting to preserve case.
-    if adapter == AdapterType::Snowflake && id.chars().any(|c| c.is_ascii_lowercase()) {
-        return true;
-    }
+    unquoted_case_would_change(id, adapter)
+}
 
-    // Redis follows PostgreSQL and normalizes unquoted identifiers to
-    // lowercase, so any uppercase letter forces quoting to preserve case.
-    if adapter == AdapterType::RedisAdbc && id.chars().any(|c| c.is_ascii_uppercase()) {
-        return true;
+/// Whether `adapter` would change the case of `id` if it were left unquoted,
+/// so quoting is needed to preserve it.
+fn unquoted_case_would_change(id: &str, adapter: AdapterType) -> bool {
+    match adapter {
+        // Snowflake normalizes unquoted identifiers to uppercase.
+        AdapterType::Snowflake => id.chars().any(|c| c.is_ascii_lowercase()),
+        // Redis follows PostgreSQL and normalizes them to lowercase.
+        AdapterType::RedisAdbc => id.chars().any(|c| c.is_ascii_uppercase()),
+        _ => false,
     }
-
-    false
 }
 
 fn is_valid_identifier_char(adapter: AdapterType, c: char) -> bool {
