@@ -15,8 +15,8 @@ use dbt_adapter_sql::ident::duckdb::Ident;
 use dbt_adapter_sql::literal::escape_string_literal;
 use dbt_adbc::{Connection, Database};
 use dbt_auth::{
-    AdapterConfig, DuckDbInit, DuckDbRepositoryDeclaration, DuckDbRepositoryKey,
-    DuckDbUserRepositories,
+    AdapterConfig, DuckDbInit, DuckDbRepositoryAccess, DuckDbRepositoryDeclaration,
+    DuckDbRepositoryKey, DuckDbUserRepositories,
 };
 use dbt_common::AdapterResult;
 
@@ -143,9 +143,8 @@ fn register(
         ));
     }
 
-    // 'forbidden' distrusts every user-provided repository, including ones registered earlier,
-    // so their extensions could not be loaded even when nothing needs to be created.
-    // https://github.com/duckdb/duckdb/blob/d54cbbe3df17e8e5ce68312f483b4155836112aa/src/main/extension/extension_helper.cpp#L877-L882
+    // A setting that distrusts repositories registered by prefix would keep their extensions
+    // from loading, even when nothing needs to be created.
     let batch = query(
         conn,
         "SELECT current_setting('allow_extension_repositories')",
@@ -153,23 +152,34 @@ fn register(
     let access = strings(&batch, 0)?
         .next()
         .flatten()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if access == "forbidden" {
+        .and_then(DuckDbRepositoryAccess::parse);
+    if let Some(access) = access.filter(|access| access.distrusts_prefixed_repositories()) {
         return Err(AdapterError::new(
             AdapterErrorKind::Configuration,
-            "the profile uses custom extension repositories, but allow_extension_repositories is \
-             'forbidden', so DuckDB neither adds nor trusts them",
+            format!(
+                "the profile uses custom extension repositories, but allow_extension_repositories \
+                 is '{}', so DuckDB neither adds nor trusts them",
+                access.as_str()
+            ),
         ));
     }
 
     let missing = unregistered(conn, declarations)?;
-    // Using custom repositories in the profile opts in to them. Leave 'undecided' unless
-    // creating a repository or installing from one requires 'allowed'; DuckDB permits changing
-    // it from 'undecided' while the database is running.
+    // Using custom repositories in the profile opts in to them. Change the default to
+    // 'allowed' only when DuckDB requires it, which it permits while the database is running.
+    // DuckDB 2.0.0 requires it to create a repository and to install from one.
     // https://github.com/duckdb/duckdb/blob/d54cbbe3df17e8e5ce68312f483b4155836112aa/src/main/settings/custom_settings.cpp#L215-L222
-    let needs_allowed = !missing.is_empty() || init.installs_from_user_repositories();
-    if access == "undecided" && needs_allowed {
+    // DuckDB 2.0.1 requires it only to create a repository by prefix.
+    // https://github.com/duckdb/duckdb/blob/8d78114e90a53823803660bf821f6073ac87da8c/src/main/extension/extension_repository_manager.cpp#L307-L316
+    // https://github.com/duckdb/duckdb/blob/8d78114e90a53823803660bf821f6073ac87da8c/src/main/settings/custom_settings.cpp#L218-L225
+    let needs_allowed = match access {
+        Some(DuckDbRepositoryAccess::Undecided) => {
+            !missing.is_empty() || init.installs_from_user_repositories()
+        }
+        Some(DuckDbRepositoryAccess::Hosts) => !missing.is_empty(),
+        _ => false,
+    };
+    if needs_allowed {
         execute(conn, "SET allow_extension_repositories = 'allowed'")
             .map_err(adbc_error_to_adapter_error)?;
     }

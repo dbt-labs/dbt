@@ -92,15 +92,16 @@ case-insensitive. Built-in names (`core`, `core_nightly`, `community`,
 `local_build_debug`, `local_build_release`) cannot be declared. `public_key`
 accepts a PEM key, several concatenated PEM keys, or the base64 body of a PEM key.
 
-DuckDB only adds repositories, and installs from them, while
-`allow_extension_repositories` is `allowed`. Declaring or using a custom
-repository in the profile opts in to them: dbt changes the setting from
-`undecided` to `allowed` when it creates a repository or installs from one, and
-otherwise leaves it unchanged. If the setting is `forbidden` when the database
-is opened, initialization fails, because DuckDB then trusts no custom
-repository. `settings` are applied after extensions, so
-`allow_extension_repositories: forbidden` in `settings` cannot be combined with
-`extension_repositories`.
+DuckDB only adds a repository by prefix while `allow_extension_repositories` is
+`allowed`. DuckDB 2.0.0 also requires `allowed` to install from one. Declaring or
+using a custom repository in the profile opts in to them: dbt changes the
+setting from its default (`undecided` in DuckDB 2.0.0, `hosts` from DuckDB
+2.0.1) to `allowed` only when DuckDB requires it, and otherwise leaves it
+unchanged. If the setting is `forbidden`, or `hosts_only` (DuckDB 2.0.1), when
+the database is opened, initialization fails, because DuckDB then trusts no
+repository registered by prefix. `settings` are applied after extensions, so
+`allow_extension_repositories: forbidden` or `hosts_only` in `settings` cannot
+be combined with `extension_repositories`.
 
 Repositories are stored in DuckDB's `extension_repository_directory`, by default
 `~/.duckdb/extension_repositories`. DuckDB only accepts a different directory when

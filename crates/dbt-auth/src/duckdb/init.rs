@@ -212,6 +212,53 @@ pub enum DuckDbUserRepositories {
     Supported,
 }
 
+/// DuckDB's `allow_extension_repositories` setting. DuckDB 2.0.0 defaults to 'undecided';
+/// DuckDB 2.0.1 defaults to 'hosts' and adds 'hosts_only'. DuckDB parses the value
+/// case-insensitively.
+// https://github.com/duckdb/duckdb/blob/d54cbbe3df17e8e5ce68312f483b4155836112aa/src/main/extension/extension_repository_manager.cpp#L201-L215
+// https://github.com/duckdb/duckdb/blob/8d78114e90a53823803660bf821f6073ac87da8c/src/main/extension/extension_repository_manager.cpp#L235-L252
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DuckDbRepositoryAccess {
+    Undecided,
+    Hosts,
+    HostsOnly,
+    Allowed,
+    Forbidden,
+}
+
+impl DuckDbRepositoryAccess {
+    pub fn parse(value: &str) -> Option<Self> {
+        [
+            Self::Undecided,
+            Self::Hosts,
+            Self::HostsOnly,
+            Self::Allowed,
+            Self::Forbidden,
+        ]
+        .into_iter()
+        .find(|access| value.eq_ignore_ascii_case(access.as_str()))
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Undecided => "undecided",
+            Self::Hosts => "hosts",
+            Self::HostsOnly => "hosts_only",
+            Self::Allowed => "allowed",
+            Self::Forbidden => "forbidden",
+        }
+    }
+
+    /// Whether DuckDB distrusts repositories registered by prefix, as declared ones are:
+    /// 'forbidden' distrusts every user-provided repository, 'hosts_only' all but those
+    /// resolved from their host.
+    // https://github.com/duckdb/duckdb/blob/d54cbbe3df17e8e5ce68312f483b4155836112aa/src/main/extension/extension_helper.cpp#L877-L882
+    // https://github.com/duckdb/duckdb/blob/8d78114e90a53823803660bf821f6073ac87da8c/src/main/extension/extension_repository_manager.cpp#L271-L292
+    pub fn distrusts_prefixed_repositories(self) -> bool {
+        matches!(self, Self::Forbidden | Self::HostsOnly)
+    }
+}
+
 /// The repositories built into DuckDB, which cannot be declared in `extension_repositories`.
 // https://github.com/duckdb/duckdb/blob/d54cbbe3df17e8e5ce68312f483b4155836112aa/src/main/extension_install_info.cpp#L27-L33
 const BUILT_IN_REPOSITORIES: &[&str] = &[
@@ -803,22 +850,24 @@ impl<'a> DuckDbInit<'a> {
             settings: Settings::from_config(config)?,
             attachments: Attachments::from_config(config)?,
         };
-        // Repositories are registered before `settings` are applied, so a forbidding setting
-        // would only take effect after they were trusted. DuckDB matches setting names and
-        // parses this value case-insensitively:
+        // Repositories are registered before `settings` are applied, so a setting that distrusts
+        // them would only take effect after they were trusted. DuckDB matches setting names
+        // case-insensitively:
         // https://github.com/duckdb/duckdb/blob/d54cbbe3df17e8e5ce68312f483b4155836112aa/src/include/duckdb/common/identifier.hpp#L32-L33
-        // https://github.com/duckdb/duckdb/blob/d54cbbe3df17e8e5ce68312f483b4155836112aa/src/main/extension/extension_repository_manager.cpp#L201-L215
-        let forbidden = init.settings.settings().any(|(key, value)| {
-            key.eq_ignore_ascii_case("allow_extension_repositories")
-                && value
-                    .as_str()
-                    .is_some_and(|v| v.eq_ignore_ascii_case("forbidden"))
-        });
-        if !init.extension_repositories.is_empty() && forbidden {
-            return Err(AuthError::config(
-                "settings.allow_extension_repositories: 'forbidden' conflicts with extension_repositories, \
-                 which are registered before settings are applied",
-            ));
+        if !init.extension_repositories.is_empty() {
+            let distrusting = init
+                .settings
+                .settings()
+                .filter(|(key, _)| key.eq_ignore_ascii_case("allow_extension_repositories"))
+                .filter_map(|(_, value)| value.as_str().and_then(DuckDbRepositoryAccess::parse))
+                .find(|access| access.distrusts_prefixed_repositories());
+            if let Some(access) = distrusting {
+                return Err(AuthError::config(format!(
+                    "settings.allow_extension_repositories: '{}' conflicts with extension_repositories, \
+                     which are registered before settings are applied",
+                    access.as_str()
+                )));
+            }
         }
         Ok(init)
     }
@@ -834,10 +883,11 @@ impl<'a> DuckDbInit<'a> {
         !self.extension_repositories.is_empty() || self.extensions.uses_user_repository()
     }
 
-    /// Whether [`Self::render`] installs from a user-provided repository, which DuckDB only
+    /// Whether [`Self::render`] installs from a user-provided repository, which DuckDB 2.0.0 only
     /// permits while `allow_extension_repositories` is 'allowed', even when the extension is
-    /// already installed.
+    /// already installed. DuckDB 2.0.1 also permits it under its 'hosts' default.
     // https://github.com/duckdb/duckdb/blob/d54cbbe3df17e8e5ce68312f483b4155836112aa/src/main/extension/extension_install_dynamic.cpp#L438-L445
+    // https://github.com/duckdb/duckdb/blob/8d78114e90a53823803660bf821f6073ac87da8c/src/main/extension/extension_install_dynamic.cpp#L429-L437
     pub fn installs_from_user_repositories(&self) -> bool {
         self.target.installs_extensions() && self.extensions.uses_user_repository()
     }
@@ -1742,6 +1792,21 @@ extensions:
     }
 
     #[test]
+    fn test_repository_access_parses_case_insensitively() {
+        for (value, expected) in [
+            ("undecided", Some(DuckDbRepositoryAccess::Undecided)),
+            ("Hosts", Some(DuckDbRepositoryAccess::Hosts)),
+            ("HOSTS_ONLY", Some(DuckDbRepositoryAccess::HostsOnly)),
+            ("allowed", Some(DuckDbRepositoryAccess::Allowed)),
+            ("Forbidden", Some(DuckDbRepositoryAccess::Forbidden)),
+            ("hosts-only", None),
+            ("", None),
+        ] {
+            assert_eq!(DuckDbRepositoryAccess::parse(value), expected, "{value}");
+        }
+    }
+
+    #[test]
     fn test_forbidding_setting_conflicts_with_declared_repositories() {
         const REPOSITORY: &str =
             "extension_repositories: [{name: repo_a, prefix: 'https://a.invalid'}]";
@@ -1750,21 +1815,24 @@ extensions:
             ("allow_extension_repositories", "FORBIDDEN"),
             ("ALLOW_EXTENSION_REPOSITORIES", "forbidden"),
             ("Allow_Extension_Repositories", "Forbidden"),
+            ("allow_extension_repositories", "hosts_only"),
+            ("ALLOW_EXTENSION_REPOSITORIES", "Hosts_Only"),
         ] {
             let config = config_from_yaml(&format!("{REPOSITORY}\nsettings: {{{name}: {value}}}"));
             let err = DuckDbInit::from_config(&config).err().unwrap();
-            assert!(
-                err.msg()
-                    .starts_with("settings.allow_extension_repositories: 'forbidden' conflicts"),
-                "{}",
-                err.msg()
+            let expected = format!(
+                "settings.allow_extension_repositories: '{}' conflicts",
+                value.to_ascii_lowercase()
             );
+            assert!(err.msg().starts_with(&expected), "{}", err.msg());
         }
         // Allowing them, or forbidding them without declarations, is not a conflict.
-        let config = config_from_yaml(&format!(
-            "{REPOSITORY}\nsettings: {{allow_extension_repositories: allowed}}"
-        ));
-        assert!(DuckDbInit::from_config(&config).is_ok());
+        for value in ["allowed", "hosts", "undecided"] {
+            let config = config_from_yaml(&format!(
+                "{REPOSITORY}\nsettings: {{allow_extension_repositories: {value}}}"
+            ));
+            assert!(DuckDbInit::from_config(&config).is_ok(), "{value}");
+        }
         let config = config_from_yaml("settings: {allow_extension_repositories: forbidden}");
         assert_eq!(
             generate_duckdb_init_sql(&config).unwrap(),

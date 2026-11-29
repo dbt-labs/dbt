@@ -234,6 +234,22 @@ fn access(conn: &mut Box<dyn Connection>) -> String {
     )
 }
 
+/// The loaded driver's default `allow_extension_repositories`: 'undecided' in DuckDB 2.0.0,
+/// 'hosts' from DuckDB 2.0.1.
+fn default_access() -> String {
+    access(&mut connect("type: duckdb\npath: ':memory:'", vec![]).unwrap())
+}
+
+/// The `allow_extension_repositories` values that distrust repositories registered by prefix
+/// in the loaded driver. DuckDB 2.0.1 adds 'hosts_only'.
+fn distrusting_access() -> Vec<&'static str> {
+    if default_access() == "hosts" {
+        vec!["forbidden", "hosts_only"]
+    } else {
+        vec!["forbidden"]
+    }
+}
+
 #[test]
 #[ignore = "loads the DuckDB ADBC driver and downloads a community extension"]
 fn extension_dictionary_installs_and_loads_from_community() {
@@ -316,6 +332,7 @@ fn extension_repository_is_registered_then_reused() {
 
     // A later run reuses the matching registration without opting in again, including with
     // the key omitted (no fetch from the `.invalid` prefix), a trailing slash, or another case.
+    let default = default_access();
     for profile in [
         declared.clone(),
         repository_profile("test_repo", "https://repo-a.invalid", None, "[]"),
@@ -324,7 +341,7 @@ fn extension_repository_is_registered_then_reused() {
     ] {
         let mut conn = connect(&profile, storage.repository_options())
             .unwrap_or_else(|e| panic!("{profile}\n{e}"));
-        assert_eq!(access(&mut conn), "undecided", "{profile}");
+        assert_eq!(access(&mut conn), default, "{profile}");
     }
 }
 
@@ -375,35 +392,42 @@ fn extension_repository_trust_changes_are_rejected() {
 #[ignore = "needs a DuckDB 2.0 driver; offline"]
 fn extension_repositories_are_rejected_when_forbidden() {
     require_duckdb_major("2");
-    let storage = Storage::new();
-    let declared = repository_profile("test_repo", "https://repo-a.invalid", Some(KEY_A), "[]");
-    let forbidden = || {
-        let mut options = storage.repository_options();
-        options.push(("allow_extension_repositories", "forbidden".to_owned()));
-        options
-    };
+    for distrusting in distrusting_access() {
+        let storage = Storage::new();
+        let declared = repository_profile("test_repo", "https://repo-a.invalid", Some(KEY_A), "[]");
+        let options = || {
+            let mut options = storage.repository_options();
+            options.push(("allow_extension_repositories", distrusting.to_owned()));
+            options
+        };
 
-    // Missing, then already registered.
-    for _ in 0..2 {
-        let err = connect(&declared, forbidden()).err().unwrap();
-        assert!(
-            err.message()
-                .contains("allow_extension_repositories is 'forbidden'"),
-            "{err}"
-        );
-        connect(&declared, storage.repository_options()).unwrap();
+        // Missing, then already registered.
+        for _ in 0..2 {
+            let err = connect(&declared, options()).err().unwrap();
+            assert!(
+                err.message()
+                    .contains(&format!("allow_extension_repositories is '{distrusting}'")),
+                "{err}"
+            );
+            connect(&declared, storage.repository_options()).unwrap();
+        }
     }
 
     // A late `settings` value that DuckDB refuses after the opt-in fails with DuckDB's error
-    // rather than being reordered or overridden.
+    // rather than being reordered or overridden. Neither DuckDB 2.0 release lets the setting
+    // return to its default while the database is running.
+    let storage = Storage::new();
     let mut profile = repository_profile("other_repo", "https://repo-b.invalid", Some(KEY_B), "[]");
-    profile.push_str("settings:\n  allow_extension_repositories: undecided\n");
+    profile.push_str(&format!(
+        "settings:\n  allow_extension_repositories: {}\n",
+        default_access()
+    ));
     let err = connect(&profile, storage.repository_options())
         .err()
         .unwrap();
     assert!(
         err.message()
-            .contains("allow_extension_repositories can only be changed"),
+            .contains("allow_extension_repositories can only be"),
         "{err}"
     );
 }
@@ -415,8 +439,9 @@ fn extension_repository_is_registered_before_installing_from_it() {
     let storage = Storage::new();
     let installs = "[{name: a5, repo: test_repo}]";
     // On the first run the repository is created; on the second it is reused, and installing
-    // from it still needs 'allowed'. Either way the install reaches the repository's prefix,
-    // which is unreachable here, instead of failing on an unknown repository or a permission.
+    // from it still needs 'allowed' in DuckDB 2.0.0. Either way the install reaches the
+    // repository's prefix, which is unreachable here, instead of failing on an unknown
+    // repository or a permission.
     for _ in 0..2 {
         let err = connect(
             &repository_profile("test_repo", "https://repo-a.invalid", Some(KEY_A), installs),
@@ -426,11 +451,12 @@ fn extension_repository_is_registered_before_installing_from_it() {
         .unwrap();
         assert!(err.message().contains("repo-a.invalid"), "{err}");
         assert!(!err.message().contains("not a known"), "{err}");
-        assert!(
-            !err.message()
-                .contains("requires allow_extension_repositories"),
-            "{err}"
-        );
+        for permission_error in [
+            "requires allow_extension_repositories",
+            "is not permitted while allow_extension_repositories",
+        ] {
+            assert!(!err.message().contains(permission_error), "{err}");
+        }
     }
 }
 
@@ -463,18 +489,22 @@ fn cached_database_is_not_reused_for_other_repository_declarations() {
     engine.new_connection_with_config(&first).unwrap();
 }
 
-/// `settings` that forbid repositories, as DuckDB would read them: setting names are
-/// case-insensitive.
-const FORBIDDING_SETTINGS: [&str; 3] = [
+/// `settings` that distrust repositories registered by prefix, as DuckDB would read them:
+/// setting names and values are case-insensitive. Rejected by the profile on any DuckDB.
+const FORBIDDING_SETTINGS: [&str; 4] = [
     "settings:\n  allow_extension_repositories: forbidden\n",
     "settings:\n  ALLOW_EXTENSION_REPOSITORIES: forbidden\n",
     "settings:\n  Allow_Extension_Repositories: Forbidden\n",
+    "settings:\n  allow_extension_repositories: Hosts_Only\n",
 ];
 
 fn assert_forbidding_conflict(err: &AdapterError) {
     assert!(
         err.message()
-            .contains("settings.allow_extension_repositories: 'forbidden' conflicts"),
+            .starts_with("settings.allow_extension_repositories: '")
+            && err
+                .message()
+                .contains("' conflicts with extension_repositories"),
         "{err}"
     );
 }
