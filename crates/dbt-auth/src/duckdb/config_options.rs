@@ -62,6 +62,11 @@ fn option_name(key: &YmlValue) -> Result<&str, AuthError> {
                 "config_options.{key}: this connection option is managed by the adapter; use the profile's path or MotherDuck settings instead"
             )))
         }
+        // The adapter changes DuckDB configuration after the database opens, which a
+        // startup lock would refuse. `settings` applies it after that initialization.
+        "lock_configuration" => Err(AuthError::config(format!(
+            "config_options.{key}: set lock_configuration under settings instead; the adapter changes DuckDB configuration after opening the database"
+        ))),
         _ => Ok(key),
     }
 }
@@ -250,6 +255,18 @@ config_options:
                 assert!(error.contains("managed by the adapter"), "{error}");
                 assert!(!error.contains("secret"), "{error}");
             }
+        }
+    }
+
+    #[test]
+    fn rejects_lock_configuration_in_any_case() {
+        for key in ["lock_configuration", "LOCK_CONFIGURATION"] {
+            let error = configure(&format!("config_options:\n  {key}: true"))
+                .unwrap_err()
+                .msg()
+                .to_owned();
+            assert!(error.contains(&format!("config_options.{key}")), "{error}");
+            assert!(error.contains("under settings"), "{error}");
         }
     }
 

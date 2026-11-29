@@ -47,6 +47,11 @@ adapter. `path`, `uri`, `username`, `password`, `motherduck_token`, and
 `motherduck_saas_mode` cannot be supplied in `config_options` (case-insensitive).
 Use the profile's `path` and existing MotherDuck configuration instead.
 
+`lock_configuration` cannot be supplied in `config_options` either
+(case-insensitive), because the adapter changes DuckDB configuration after
+opening the database. Set it under `settings`, which applies it after that
+initialization.
+
 `settings` continues to execute SQL `SET` statements after opening the database
 and processing extensions. If an option appears in both fields, its
 `config_options` value applies first and its `settings` value applies later,
