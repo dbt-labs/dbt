@@ -6,6 +6,7 @@ use crate::relation::redshift::materialized_view_config::{
     DescribeMaterializedViewResults, RedshiftMaterializedViewConfig,
     RedshiftMaterializedViewConfigChangeset,
 };
+use crate::relation::relation_object::{parse_relation_type, parse_relation_type_value};
 use crate::relation::snowflake::config::relation_types::{dynamic_table, interactive_table};
 use crate::relation::snowflake::config::{
     DYNAMIC_TABLE_KEY, INTERACTIVE_TABLE_KEY, SnowflakeDescribeResults, components,
@@ -14,8 +15,8 @@ use crate::relation::{RelationObject, StaticBaseRelation};
 use crate::value::none_value;
 
 use dbt_adapter_core::AdapterType;
-use dbt_adapter_engine::cow::{lowercase, uppercase};
-use dbt_adapter_sql::ident::max_identifier_length;
+use dbt_adapter_sql::ident::{Ident, max_identifier_length};
+use dbt_adapter_sql::join_dotted;
 use dbt_common::{ErrorCode, FsResult, constants::DBT_CTE_PREFIX, fs_err};
 use dbt_frontend_common::ident::Identifier;
 use dbt_schema_store::CanonicalFqn;
@@ -35,13 +36,12 @@ use minijinja::arg_utils::ArgsIter;
 use serde::Deserialize;
 
 use std::any::Any;
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 fn include_policy(adapter_type: AdapterType, path: &RelationPath) -> Policy {
     match adapter_type {
-        AdapterType::DuckDB => Policy::new(
+        AdapterType::DuckDB | AdapterType::MotherDuck => Policy::new(
             path.database.as_ref().is_some_and(|db| {
                 !db.is_empty()
                     && !db.eq_ignore_ascii_case("main")
@@ -117,8 +117,13 @@ impl StaticBaseRelation for RelationStatic {
                     _ => TableFormat::Default,
                 };
 
+                let relation_type = relation_type
+                    .as_deref()
+                    .map(parse_relation_type)
+                    .transpose()?;
+
                 let relation = Relation::new(AdapterType::Snowflake, database, schema, identifier)
-                    .with_relation_type(relation_type.map(|s| RelationType::from(s.as_str())))
+                    .with_relation_type(relation_type)
                     .with_quoting(custom_quoting)
                     .with_table_format(table_format)
                     .validate()?;
@@ -147,13 +152,7 @@ impl StaticBaseRelation for RelationStatic {
                     });
 
                 let relation = Relation::new(AdapterType::ClickHouse, database, schema, identifier)
-                    .with_relation_type(relation_type.and_then(|v: Value| {
-                        if v.is_none() || v.is_undefined() {
-                            None
-                        } else {
-                            Some(RelationType::from(v.as_str().unwrap_or_default()))
-                        }
-                    }))
+                    .with_relation_type(parse_relation_type_value(relation_type)?)
                     .with_quoting(custom_quoting.unwrap_or(self.quoting))
                     .with_temporary(temporary.unwrap_or(false))
                     .with_can_exchange(can_exchange.unwrap_or(false))
@@ -184,13 +183,7 @@ impl StaticBaseRelation for RelationStatic {
                     });
 
                 Relation::new(self.adapter_type, database, schema, identifier)
-                    .with_relation_type(relation_type.and_then(|v: Value| {
-                        if v.is_none() || v.is_undefined() {
-                            None
-                        } else {
-                            Some(RelationType::from(v.as_str().unwrap_or_default()))
-                        }
-                    }))
+                    .with_relation_type(parse_relation_type_value(relation_type)?)
                     .with_quoting(custom_quoting.unwrap_or(self.quoting))
                     .with_temporary(temporary.unwrap_or(false))
                     .with_is_staging(is_staging.unwrap_or(false))
@@ -258,7 +251,7 @@ pub struct Relation {
     pub refreshable_append: bool,
     /// The location/region for this relation (BigQuery only, e.g., "US", "EU").
     pub location: Option<String>,
-    /// DuckDB external source location, rendered in place of schema/table.
+    /// DuckDB and MotherDuck external source location, rendered in place of schema/table.
     pub external: Option<String>,
     /// The table format of the relation
     pub table_format: TableFormat,
@@ -333,7 +326,7 @@ impl BaseRelationProperties for Relation {
             }
         };
 
-        let schema = if self.quote_policy().database {
+        let schema = if self.quote_policy().schema {
             schema_str
         } else {
             match self.adapter_type {
@@ -343,7 +336,7 @@ impl BaseRelationProperties for Relation {
             }
         };
 
-        let ident = if self.quote_policy().database {
+        let ident = if self.quote_policy().identifier {
             ident_str
         } else {
             match self.adapter_type {
@@ -1252,20 +1245,14 @@ impl BaseRelation for Relation {
         }
     }
 
-    fn normalize_component<'a>(&self, component: &'a str) -> Cow<'a, str> {
-        use AdapterType::*;
-        match self.adapter_type {
-            Salesforce | Bigquery | ClickHouse => Cow::Borrowed(component),
-            Snowflake => uppercase(component.into()),
-            _ => lowercase(component.into()),
-        }
-    }
-
     fn render_self_as_str(&self) -> String {
-        if self.adapter_type == AdapterType::DuckDB
-            && let Some(external) = &self.external
-        {
-            return external.clone();
+        match self.adapter_type {
+            AdapterType::DuckDB | AdapterType::MotherDuck => {
+                if let Some(external) = &self.external {
+                    return external.clone();
+                }
+            }
+            _ => {}
         }
 
         // Render BigQuery INFORMATION_SCHEMA view names using proper qualifiers
@@ -1275,9 +1262,7 @@ impl BaseRelation for Relation {
                 .schema
                 .as_deref()
                 .expect("INFORMATION_SCHEMA relation needs dataset");
-            let dataset = dbt_adapter_sql::ident::Ident::new(dataset, AdapterType::Bigquery)
-                .display(AdapterType::Bigquery)
-                .to_string();
+            let dataset = Ident::new(dataset, AdapterType::Bigquery);
             let view_name = self.path.identifier.as_deref();
 
             // Detect if user has set `project == location` and normalize
@@ -1301,7 +1286,10 @@ impl BaseRelation for Relation {
             };
 
             let fqn = if let Some(project) = &project {
-                format!("{}.{fqn_no_project}", self.quoted(project))
+                format!(
+                    "{}.{fqn_no_project}",
+                    self.quoted(project).display(self.adapter_type)
+                )
             } else {
                 fqn_no_project
             };
@@ -1318,13 +1306,13 @@ impl BaseRelation for Relation {
 
         let include_policy = self.include_policy;
         let quote_policy = self.quote_policy;
-        let mut parts: Vec<String> = Vec::new();
+        let mut parts: Vec<Ident> = Vec::new();
 
         let quote_part = |val: &str, quote_policy: bool| {
             if quote_policy {
                 self.quoted(val)
             } else {
-                val.to_string()
+                Ident::plain(val)
             }
         };
 
@@ -1347,7 +1335,8 @@ impl BaseRelation for Relation {
             parts.push(quote_part(identifier, quote_policy.identifier));
         }
 
-        let rendered = parts.join(".");
+        let rendered =
+            join_dotted(parts.iter().map(|part| part.display(self.adapter_type))).to_string();
 
         if matches!(self.adapter_type, AdapterType::Databricks) {
             rendered.to_ascii_lowercase()
@@ -1685,6 +1674,7 @@ mod tests {
         fn test_render_with_run_filter_empty() {
             let run_filter = RunFilter {
                 empty: true,
+                empty_marker: false,
                 sample: None,
             };
             let result = filter_relation().render_with_run_filter(&run_filter, &None);
@@ -1695,9 +1685,46 @@ mod tests {
         }
 
         #[test]
+        fn test_render_with_run_filter_empty_marker() {
+            let run_filter = RunFilter {
+                empty: true,
+                empty_marker: true,
+                sample: None,
+            };
+            let result = filter_relation().render_with_run_filter(&run_filter, &None);
+            assert_eq!(result, "/*dbt-empty*/my_db.my_schema.my_table");
+        }
+
+        #[test]
+        fn test_render_with_run_filter_empty_marker_and_sample() {
+            let run_filter = RunFilter {
+                empty: true,
+                empty_marker: true,
+                sample: Some(Sample {
+                    start: Some(DateTime::<Utc>::from_naive_utc_and_offset(
+                        NaiveDate::from_ymd_opt(2024, 7, 1)
+                            .unwrap()
+                            .and_hms_opt(0, 0, 0)
+                            .unwrap(),
+                        Utc,
+                    )),
+                    end: None,
+                }),
+            };
+            let result = filter_relation()
+                .render_with_run_filter(&run_filter, &Some("created_at".to_string()));
+            // The marker stays right before the table, inside the sample subquery.
+            assert!(
+                result.starts_with("(select * from /*dbt-empty*/my_db.my_schema.my_table where "),
+                "{result}"
+            );
+        }
+
+        #[test]
         fn test_render_with_run_filter_no_sample() {
             let run_filter = RunFilter {
                 empty: false,
+                empty_marker: false,
                 sample: None,
             };
             let event_time = Some("created_at".to_string());
@@ -1723,6 +1750,7 @@ mod tests {
 
             let run_filter = RunFilter {
                 empty: false,
+                empty_marker: false,
                 sample: Some(sample),
             };
             let event_time = Some("created_at".to_string());
@@ -1748,6 +1776,7 @@ mod tests {
 
             let run_filter = RunFilter {
                 empty: false,
+                empty_marker: false,
                 sample: Some(sample),
             };
             let event_time = Some("created_at".to_string());
@@ -1773,6 +1802,7 @@ mod tests {
 
             let run_filter = RunFilter {
                 empty: false,
+                empty_marker: false,
                 sample: Some(sample),
             };
             let event_time = Some("created_at".to_string());
@@ -1793,6 +1823,7 @@ mod tests {
 
             let run_filter = RunFilter {
                 empty: false,
+                empty_marker: false,
                 sample: Some(sample),
             };
             let event_time = Some("created_at".to_string());
@@ -1815,6 +1846,7 @@ mod tests {
 
             let run_filter = RunFilter {
                 empty: false,
+                empty_marker: false,
                 sample: Some(sample),
             };
 
@@ -1840,6 +1872,7 @@ mod tests {
 
             let run_filter = RunFilter {
                 empty: true,
+                empty_marker: false,
                 sample: Some(sample),
             };
             let event_time = Some("created_at".to_string());
@@ -1876,6 +1909,7 @@ mod tests {
                 inner,
                 RunFilter {
                     empty: true,
+                    empty_marker: false,
                     sample: None,
                 },
                 Some("event_date".to_string()),
@@ -1884,6 +1918,7 @@ mod tests {
             // Microbatch overwrites the filter with a batch window (empty: false)
             let batch_filter = RunFilter {
                 empty: false,
+                empty_marker: false,
                 sample: Some(Sample {
                     start: Some(start),
                     end: Some(end),
@@ -2254,16 +2289,22 @@ mod tests {
         use super::*;
         #[test]
         fn test_external_relation_renders_location() {
-            let relation = Relation::new(
-                AdapterType::DuckDB,
-                "main".to_string(),
-                "raw".to_string(),
-                "orders".to_string(),
-            )
-            .with_quoting(DEFAULT_RESOLVED_QUOTING)
-            .with_external("'data/RawOrders.csv'");
+            for adapter_type in [AdapterType::DuckDB, AdapterType::MotherDuck] {
+                let relation = Relation::new(
+                    adapter_type,
+                    "main".to_string(),
+                    "raw".to_string(),
+                    "orders".to_string(),
+                )
+                .with_quoting(DEFAULT_RESOLVED_QUOTING)
+                .with_external("'data/RawOrders.csv'");
 
-            assert_eq!(relation.render_self_as_str(), "'data/RawOrders.csv'");
+                assert_eq!(
+                    relation.render_self_as_str(),
+                    "'data/RawOrders.csv'",
+                    "{adapter_type:?}"
+                );
+            }
         }
 
         fn path_from_db(db: Option<&str>) -> RelationPath {
@@ -2276,18 +2317,23 @@ mod tests {
 
         #[test]
         fn test_include_policy_for_attached_catalog() {
-            assert!(
-                include_policy(AdapterType::DuckDB, &path_from_db(Some("stocks_dev"))).database
-            );
+            for adapter_type in [AdapterType::DuckDB, AdapterType::MotherDuck] {
+                assert!(
+                    include_policy(adapter_type, &path_from_db(Some("stocks_dev"))).database,
+                    "{adapter_type:?}"
+                );
+            }
         }
 
         #[test]
         fn test_should_not_include_database_for_default_catalog() {
-            assert!(!include_policy(AdapterType::DuckDB, &path_from_db(Some("main"))).database);
-            assert!(!include_policy(AdapterType::DuckDB, &path_from_db(Some("memory"))).database);
-            assert!(!include_policy(AdapterType::DuckDB, &path_from_db(Some("MEMORY"))).database);
-            assert!(!include_policy(AdapterType::DuckDB, &path_from_db(Some(""))).database);
-            assert!(!include_policy(AdapterType::DuckDB, &path_from_db(None)).database);
+            for adapter_type in [AdapterType::DuckDB, AdapterType::MotherDuck] {
+                assert!(!include_policy(adapter_type, &path_from_db(Some("main"))).database);
+                assert!(!include_policy(adapter_type, &path_from_db(Some("memory"))).database);
+                assert!(!include_policy(adapter_type, &path_from_db(Some("MEMORY"))).database);
+                assert!(!include_policy(adapter_type, &path_from_db(Some(""))).database);
+                assert!(!include_policy(adapter_type, &path_from_db(None)).database);
+            }
         }
     }
 
@@ -2397,6 +2443,30 @@ mod tests {
             assert_eq!(relation.relation_type, None);
             assert_eq!(relation.table_format, TableFormat::Default);
             assert_eq!(relation.render_self_as_str(), r#""d"."s"."i""#);
+        }
+
+        // Each part keeps its case only when its own quote policy quotes it.
+        #[test]
+        fn test_canonical_fqn_cases_each_part_by_its_own_quote_policy() {
+            for (policy, expected) in [
+                (Policy::new(true, false, false), "analytics.STAGING.ORDERS"),
+                (Policy::new(false, true, false), "ANALYTICS.Staging.ORDERS"),
+                (Policy::new(false, false, true), "ANALYTICS.STAGING.Orders"),
+                (Policy::new(false, true, true), "ANALYTICS.Staging.Orders"),
+            ] {
+                let relation = Relation::new(
+                    AdapterType::Snowflake,
+                    "analytics".to_string(),
+                    "Staging".to_string(),
+                    "Orders".to_string(),
+                )
+                .with_quoting(policy);
+                assert_eq!(
+                    relation.get_canonical_fqn().unwrap().to_string(),
+                    expected,
+                    "{policy:?}"
+                );
+            }
         }
 
         #[test]
@@ -2742,6 +2812,146 @@ mod tests {
                 .expect("target_lag going from None to Some always produces a diff");
 
             assert!(changeset.requires_full_refresh());
+        }
+    }
+
+    /// `quoted` renders exactly like the string-based version it replaced,
+    /// kept here as `quoted_v1`.
+    mod quoted {
+        use super::*;
+        use dbt_adapter_core::quote_char;
+        use dbt_adapter_sql::ident::escaped_identifier;
+
+        /// The old string-based `BaseRelation::quoted`: always wrap `id` in
+        /// the adapter's [quote_char], escaping it per the adapter's rules.
+        fn quoted_v1(adapter_type: AdapterType, id: &str) -> String {
+            let quote = quote_char(adapter_type);
+            let escaped = escaped_identifier(id.into(), adapter_type, quote);
+            format!("{quote}{escaped}{quote}")
+        }
+
+        const IDS: &[&str] = &[
+            "",
+            "a",
+            "MixedCase",
+            "UPPER",
+            "snake_case",
+            "with$dollar",
+            "1leading_digit",
+            "select",
+            "a-b",
+            "a b",
+            "a.b",
+            "a\"b",
+            "a\"\"b",
+            "\"",
+            "a`b",
+            "a\\b",
+            "a'b",
+            "a;drop table t;--",
+            "日本語",
+            "café",
+        ];
+
+        fn assert_quoted_matches_v1(adapter_type: AdapterType) {
+            let relation = Relation::new(
+                adapter_type,
+                "db".to_string(),
+                "schema".to_string(),
+                "table".to_string(),
+            );
+            for id in IDS {
+                assert_eq!(
+                    relation.quoted(id).display(adapter_type).to_string(),
+                    quoted_v1(adapter_type, id),
+                    "adapter_type={adapter_type:?} id={id:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn snowflake() {
+            assert_quoted_matches_v1(AdapterType::Snowflake);
+        }
+
+        #[test]
+        fn bigquery() {
+            assert_quoted_matches_v1(AdapterType::Bigquery);
+        }
+
+        #[test]
+        fn databricks() {
+            assert_quoted_matches_v1(AdapterType::Databricks);
+        }
+
+        #[test]
+        fn redshift() {
+            assert_quoted_matches_v1(AdapterType::Redshift);
+        }
+
+        #[test]
+        fn clickhouse() {
+            assert_quoted_matches_v1(AdapterType::ClickHouse);
+        }
+
+        #[test]
+        fn spark() {
+            assert_quoted_matches_v1(AdapterType::Spark);
+        }
+
+        #[test]
+        fn postgres() {
+            assert_quoted_matches_v1(AdapterType::Postgres);
+        }
+
+        #[test]
+        fn duckdb() {
+            assert_quoted_matches_v1(AdapterType::DuckDB);
+        }
+
+        #[test]
+        fn motherduck() {
+            assert_quoted_matches_v1(AdapterType::MotherDuck);
+        }
+
+        #[test]
+        fn lakecompute() {
+            assert_quoted_matches_v1(AdapterType::LakeCompute);
+        }
+
+        #[test]
+        fn salesforce() {
+            assert_quoted_matches_v1(AdapterType::Salesforce);
+        }
+
+        #[test]
+        fn fabric() {
+            assert_quoted_matches_v1(AdapterType::Fabric);
+        }
+
+        #[test]
+        fn athena() {
+            assert_quoted_matches_v1(AdapterType::Athena);
+        }
+
+        #[test]
+        fn trino() {
+            assert_quoted_matches_v1(AdapterType::Trino);
+        }
+
+        #[test]
+        fn starburst() {
+            assert_quoted_matches_v1(AdapterType::Starburst);
+        }
+
+        #[test]
+        fn datafusion() {
+            assert_quoted_matches_v1(AdapterType::Datafusion);
+        }
+
+        #[test]
+        fn exasol() {
+            assert_quoted_matches_v1(AdapterType::Exasol);
         }
     }
 

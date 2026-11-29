@@ -1,5 +1,5 @@
 use dbt_adapter_core::AdapterType;
-use dbt_common::FsResult;
+use dbt_common::{ErrorCode, FsResult, fs_err};
 use dbt_schemas::schemas::profiles::DbConfig;
 
 mod bigquery_config;
@@ -130,6 +130,13 @@ impl ProfileSetup {
                 Ok(DbConfig::LakeCompute(Box::new(lake_compute_config(
                     existing.map(|c| c.as_ref()),
                 ))))
+            }
+            MotherDuck => {
+                let _c0 = unwrap_db_config!(MotherDuck);
+                Err(fs_err!(
+                    ErrorCode::UnsupportedFusionFeature,
+                    "Interactive MotherDuck profile setup is not yet implemented."
+                ))
             }
         }
     }

@@ -695,6 +695,14 @@ pub(crate) async fn run_unit_test_render(
     run_blocking_task_operation(move || {
         let mut ctx = ctx;
         let res = render_unit_test(&node, &mut ctx, given_relations, task_hooks);
+        // The schema probe runs statements on this thread, and the run phase may be scheduled on
+        // another one. End its transaction here, not when the run phase finishes.
+        let res = match ctx.adapter_for(node.as_ref()) {
+            Ok(adapter) => {
+                crate::materialize::end_node_transaction(&adapter, node.unique_id(), res)
+            }
+            Err(_) => res,
+        };
         handle_render_result(
             res,
             node.unique_id(),
@@ -1113,6 +1121,7 @@ fn infer_unit_test_expected_schema(
     // introspection (never in system.columns), so infer via the query schema.
     let materialization = if unit_test.node_adapter() == AdapterType::DuckDB
         || unit_test.node_adapter() == AdapterType::ClickHouse
+        || unit_test.node_adapter() == AdapterType::MotherDuck
         || options.use_query_schema_fallback
     {
         r#"
@@ -1134,6 +1143,8 @@ fn infer_unit_test_expected_schema(
     {% do run_query(get_create_table_as_sql(True, temp_relation, get_empty_subquery_sql(sql, select_sql_header))) %}
     {%- set columns_in_relation = adapter.get_columns_in_relation(temp_relation) -%}
     {% do adapter.drop_relation(temp_relation) %}
+    {# DIVERGENCE: commit the drop before the render phase ends; end_node_transaction rolls back an open transaction (https://github.com/dbt-labs/dbt/issues/16499) #}
+    {% do adapter.commit() %}
     {{ return(columns_in_relation) }}
 {%- endmacro %}"#
     };
@@ -2665,7 +2676,7 @@ fn is_supported_type(adapter_type: AdapterType, ref_type: &DataType) -> bool {
                 DatabricksTyping::is_timestamp_ntz(ref_type)
                     || dbt_adapter::sql_types::databricks::is_complex_type(ref_type)
             }
-            AdapterType::DuckDB => {
+            AdapterType::DuckDB | AdapterType::MotherDuck => {
                 // DuckDB distinct types are wrapped as FixedSizeList(Field(name, ..), 1)
                 match ref_type {
                     DataType::FixedSizeList(_, 1) => true,

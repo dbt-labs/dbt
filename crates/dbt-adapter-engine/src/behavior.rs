@@ -52,7 +52,7 @@ pub fn adapter_specific_behavior_flags(adapter_type: AdapterType) -> Vec<Behavio
         Fabric => fabric_behavior_flags(),
         Redshift => redshift_behavior_flags(),
         Postgres | Salesforce | Spark | DuckDB | LakeCompute | ClickHouse | Exasol | Starburst
-        | Athena | Trino | Datafusion | Dremio | Oracle => vec![],
+        | Athena | Trino | Datafusion | Dremio | Oracle | MotherDuck => vec![],
     }
 }
 
@@ -153,6 +153,15 @@ fn bigquery_behavior_flags() -> Vec<BehaviorFlag> {
             None,
             None,
         ),
+        BehaviorFlag::new(
+            "bigquery_enforce_job_config",
+            false,
+            Some(
+                "Apply BigQuery profile job settings that v2 ignored before, as in v1. Covers the legacy timeout_seconds key, read as job_execution_timeout_seconds.",
+            ),
+            None,
+            None,
+        ),
     ]
 }
 
@@ -186,6 +195,18 @@ fn redshift_behavior_flags() -> Vec<BehaviorFlag> {
             false,
             Some(
                 "Enable Redshift grants for groups and roles using 'user:', 'group:', and 'role:' prefixes. Unprefixed grantees remain users for backward compatibility.",
+            ),
+            None,
+            None,
+        ),
+        // Fusion has never wrapped Redshift statements in a transaction, so this is opt-in.
+        // dbt-redshift always does, unless `redshift_skip_autocommit_transaction_statements`
+        // is set.
+        BehaviorFlag::new(
+            "redshift_use_transactions",
+            false,
+            Some(
+                "When enabled, run each node's statements in one transaction (BEGIN before the first statement, COMMIT at adapter.commit(), rollback on failure), as dbt-redshift does. Off by default: each statement commits on its own. Concurrent transactions can fail with a serialization conflict, which Fusion does not retry. Has no effect when redshift_skip_autocommit_transaction_statements is enabled.",
             ),
             None,
             None,
