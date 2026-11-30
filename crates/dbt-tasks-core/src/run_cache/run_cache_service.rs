@@ -2921,6 +2921,7 @@ async fn submit_model(
                 context,
                 &ctx.inner.materialization_resolver,
                 create_macro_resolver(ctx),
+                create_node_resolver(ctx),
             )
         },
     )
@@ -3290,6 +3291,7 @@ async fn prepare_write_only_execution_record(
                 context.request,
                 &ctx.inner.materialization_resolver,
                 create_macro_resolver(ctx),
+                create_node_resolver(ctx),
             )?,
         )))
     } else if let Some(snapshot) = node.as_any().downcast_ref::<DbtSnapshot>() {
@@ -3311,7 +3313,12 @@ async fn prepare_write_only_execution_record(
         }
         remove_cache_decision_fields(&mut context.request);
         Ok(Some(RunCachePendingExecutionRecord::sql(
-            build_snapshot_sql_request(snapshot, context.request, create_macro_resolver(ctx))?,
+            build_snapshot_sql_request(
+                snapshot,
+                context.request,
+                create_macro_resolver(ctx),
+                create_node_resolver(ctx),
+            )?,
         )))
     } else if let Some(seed) = node.as_any().downcast_ref::<DbtSeed>() {
         let is_defer_to_profile = ctx
@@ -3375,7 +3382,14 @@ async fn submit_snapshot(
         full_refresh,
         None,
         client,
-        |context| build_snapshot_sql_request(snapshot, context, create_macro_resolver(ctx)),
+        |context| {
+            build_snapshot_sql_request(
+                snapshot,
+                context,
+                create_macro_resolver(ctx),
+                create_node_resolver(ctx),
+            )
+        },
     )
     .await
 }
@@ -3932,6 +3946,12 @@ fn build_lenient_dependencies(
         .filter(|fqn| request_dependencies.contains(fqn.as_str()))
         .cloned()
         .collect()
+}
+
+fn create_node_resolver<'a>(
+    ctx: &'a TaskRunnerCtx,
+) -> impl Fn(&str) -> Option<&'a dyn InternalDbtNodeAttributes> {
+    |id| ctx.nodes().get_node(id)
 }
 
 fn create_macro_resolver<'a>(ctx: &'a TaskRunnerCtx) -> impl Fn(&str) -> Option<&'a DbtMacro> {
@@ -8079,6 +8099,7 @@ pub(crate) mod tests {
                 model.as_ref(),
                 context,
                 &ctx.inner.materialization_resolver,
+                |_| None,
                 |_| None,
             )
         };
