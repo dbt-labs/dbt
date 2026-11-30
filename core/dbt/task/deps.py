@@ -10,7 +10,7 @@ import dbt.exceptions
 import dbt.utils
 from dbt.config import Project
 from dbt.config.project import load_yml_dict, package_config_from_data
-from dbt.config.renderer import PackageRenderer
+from dbt.config.renderer import PackageRenderer, RestrictedPackageRenderer
 from dbt.constants import PACKAGE_LOCK_FILE_NAME, PACKAGE_LOCK_HASH_KEY
 from dbt.contracts.project import PackageSpec
 from dbt.deps.base import downloads_directory
@@ -37,6 +37,20 @@ from dbt_common.events.types import Formatting
 class dbtPackageDumper(yaml.Dumper):
     def increase_indent(self, flow=False, indentless=False):
         return super(dbtPackageDumper, self).increase_indent(flow, False)
+
+
+# The keys that carry a package's source identifier, in the order dbt resolves them.
+_PACKAGE_IDENTIFIER_KEYS = ("package", "git", "private", "tarball", "local")
+
+
+def _package_identifier(entry: Dict[str, Any]) -> Optional[str]:
+    """Return the source identifier string of a package entry (its git url,
+    tarball url, local path, private name, or hub name), or None."""
+    for key in _PACKAGE_IDENTIFIER_KEYS:
+        value = entry.get(key)
+        if isinstance(value, str):
+            return value
+    return None
 
 
 def _create_sha1_hash(packages: List[PackageSpec]) -> str:
@@ -262,7 +276,9 @@ class DepsTask(BaseTask):
 
         # this loop is to create the package-lock.yml in the same format as original packages.yml
         # package-lock.yml includes both the stated packages in packages.yml along with dependent packages
-        renderer = PackageRenderer(self.cli_vars)
+        # get_project_name reads a downloaded package's own dbt_project.yml, so it uses the
+        # restricted renderer, which cannot read host env vars.
+        renderer = RestrictedPackageRenderer(self.cli_vars)
         for package in resolved_deps:
             package_dict = package.to_dict()
             package_dict["name"] = package.get_project_name(self.project, renderer)
@@ -276,6 +292,34 @@ class DepsTask(BaseTask):
             yaml.dump(packages_installed, lock_obj, Dumper=dbtPackageDumper)
 
         fire_event(DepsLockUpdating(lock_filepath=lock_filepath))
+
+    def _render_lock_packages(self, packages_lock_dict: Dict[str, Any]) -> Dict[str, Any]:
+        """Render the entries of package-lock.yml.
+
+        package-lock.yml holds both the packages the root project declared and the
+        packages pulled in transitively. An entry the root project declared is
+        rendered with the secret-capable renderer, so a root git url may still use
+        env_var (for example to supply a token). Every other entry is rendered with
+        the restricted renderer, which cannot read host env vars, so a transitive
+        entry cannot resolve one into the url that dbt connects to.
+        """
+        secret_renderer = PackageRenderer(self.cli_vars)
+        restricted_renderer = RestrictedPackageRenderer(self.cli_vars)
+
+        root_identifiers = set()
+        for package in self.project.packages.packages:
+            identifier = _package_identifier(getattr(package, "unrendered", None) or {})
+            if identifier is not None:
+                root_identifiers.add(identifier)
+
+        rendered = dict(packages_lock_dict)
+        rendered_packages = []
+        for entry in packages_lock_dict.get("packages", []) or []:
+            is_root = _package_identifier(entry) in root_identifiers
+            renderer = secret_renderer if is_root else restricted_renderer
+            rendered_packages.append(renderer.render_data(entry))
+        rendered["packages"] = rendered_packages
+        return rendered
 
     def run(self) -> None:
         move_to_nearest_project_dir(self.args.project_dir)
@@ -308,9 +352,9 @@ class DepsTask(BaseTask):
 
         packages_lock_dict = load_yml_dict(f"{self.project.project_root}/{PACKAGE_LOCK_FILE_NAME}")
 
-        renderer = PackageRenderer(self.cli_vars)
+        rendered_lock_dict = self._render_lock_packages(packages_lock_dict)
         packages_lock_config = package_config_from_data(
-            renderer.render_data(packages_lock_dict), packages_lock_dict
+            rendered_lock_dict, packages_lock_dict
         ).packages
 
         if not packages_lock_config:
@@ -319,7 +363,9 @@ class DepsTask(BaseTask):
 
         with downloads_directory():
             lock_defined_deps = resolve_lock_packages(packages_lock_config)
-            renderer = PackageRenderer(self.cli_vars)
+            # install() reads each downloaded package's own metadata, so it uses the
+            # restricted renderer, which cannot read host env vars.
+            renderer = RestrictedPackageRenderer(self.cli_vars)
 
             packages_to_upgrade = []
 

@@ -1,0 +1,9 @@
+kind: Fixes
+body: 'During `dbt deps`, render a downloaded package''s own metadata without access
+  to host environment variables. `env_var` in a dependency''s packages.yml or
+  dbt_project.yml now resolves only to a provided default; the secret-capable
+  renderer stays reserved for the root project''s own files.'
+time: 2026-12-01T02:08:21.000000-00:00
+custom:
+    Author: itsnamangoyal
+    Issue: "N/A"
