@@ -306,10 +306,17 @@ pub async fn setup_and_execute_fs(
 is false. This should not happen."
         );
         let result_string = build_result_string(&result);
+        let node_count = i32::try_from(artifacts_sink.node_count).unwrap_or(i32::MAX);
         tokio::task::spawn_blocking(move || {
             // This blocks on the worker thread until the final batch(es)
             // are sent, so we run it as a blocking tokio task.
-            invocation_end_event(invocation_id, result_string, dbt_distribution, shutdown);
+            invocation_end_event(
+                invocation_id,
+                result_string,
+                node_count,
+                dbt_distribution,
+                shutdown,
+            );
         })
         .instrument(invocation_span.clone())
         .await
@@ -1904,6 +1911,7 @@ impl<'a> AllPhasesExecutor<'a> {
                     // selected node as an error below.
                     let (err, has_results) = match run_error {
                         RunTasksError::Cancelled(cancelled) => {
+                            self.captured_artifacts.node_count = cancelled.node_count;
                             self.write_run_results(
                                 &compilation,
                                 &cancelled.stats,
@@ -2000,6 +2008,7 @@ impl<'a> AllPhasesExecutor<'a> {
         // Tasks are done. Release their freed memory before the artifacts are built.
         crate::utils::release_free_heap_memory();
 
+        self.captured_artifacts.node_count = run_task_results.node_count;
         let resolved_state = Arc::clone(&run_task_results.resolved_state);
 
         self.write_run_results(

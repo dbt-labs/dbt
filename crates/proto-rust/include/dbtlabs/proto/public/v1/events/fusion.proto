@@ -153,6 +153,12 @@ message Invocation {
   // The distribution of dbt that was used to run this command.
   string distribution = 11;
   v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 12;
+
+  // The number of selected nodes that the invocation runs, not counting
+  // ephemeral models. This includes seeds, snapshots, data tests, unit tests
+  // and skipped nodes, the same as dbt Core's RunModel `total`. Set only on
+  // the end event. 0 when the command does not run nodes.
+  int32 node_count = 13;
 }
 
 // Invocation Environment Event is the primary way we are able to associate
@@ -301,11 +307,10 @@ message RunModel {
   // start of the fusion process.
   string invocation_id = 3;
 
-  // the numerical index of that model with respect to the total models being run
-  int32 index = 4;
-
-  // the total number of models being run in this invocation
-  int32 total = 5;
+  // Removed. Fusion only sent 0. The run's node count is now
+  // Invocation.node_count.
+  reserved 4, 5;
+  reserved "index", "total";
 
   // the time it took for a model to execute in seconds. This should mirror what
   // is displayed in the dbt output logs next to each model.

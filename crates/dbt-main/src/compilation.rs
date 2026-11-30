@@ -861,6 +861,8 @@ pub struct CancelledRun {
     /// The run's own state. Its nodes carry what the run added to them, which run_results.json
     /// reports.
     pub resolved_state: Arc<ResolverState>,
+    /// [`RunTaskResults::node_count`]. 0 when the run stopped outside the visit.
+    pub node_count: usize,
 }
 
 /// How [`DbtProjectCompilation::run_tasks`] fails.
@@ -2315,6 +2317,7 @@ impl DbtProjectCompilation {
                             .into_iter()
                             .collect(),
                             resolved_state: Arc::clone(&ctx.resolver_state),
+                            node_count: 0,
                         })));
                     }
                     Err(err) => return Err(err.into()),
@@ -2330,6 +2333,7 @@ impl DbtProjectCompilation {
                 stats: run_task_results.stats.run,
                 adapter_responses: run_task_results.adapter_responses,
                 resolved_state: run_task_results.resolved_state,
+                node_count: run_task_results.node_count,
             })));
         }
 

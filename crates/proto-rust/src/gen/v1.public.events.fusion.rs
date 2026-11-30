@@ -168,6 +168,12 @@ pub struct Invocation {
     pub common_context: ::core::option::Option<
         super::super::common::vortex_telemetry_contexts::VortexTelemetryCommonContext,
     >,
+    /// The number of selected nodes that the invocation runs, not counting
+    /// ephemeral models. This includes seeds, snapshots, data tests, unit tests
+    /// and skipped nodes, the same as dbt Core's RunModel `total`. Set only on
+    /// the end event. 0 when the command does not run nodes.
+    #[prost(int32, tag = "13")]
+    pub node_count: i32,
 }
 impl ::prost::Name for Invocation {
     const NAME: &'static str = "Invocation";
@@ -369,12 +375,6 @@ pub struct RunModel {
     /// start of the fusion process.
     #[prost(string, tag = "3")]
     pub invocation_id: ::prost::alloc::string::String,
-    /// the numerical index of that model with respect to the total models being run
-    #[prost(int32, tag = "4")]
-    pub index: i32,
-    /// the total number of models being run in this invocation
-    #[prost(int32, tag = "5")]
-    pub total: i32,
     /// the time it took for a model to execute in seconds. This should mirror what
     /// is displayed in the dbt output logs next to each model.
     #[prost(double, tag = "6")]
