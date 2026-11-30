@@ -212,7 +212,7 @@ pub async fn setup_and_execute_fs(
     // Resolve EvalArgs from SystemArgs and Cli. This will create out folders,
     // for commands that need it and canonicalize the paths. May error on invalid paths.
     // If this fails (e.g., not in a dbt project directory), print a concise error and exit 1.
-    let mut eval_arg = cli.to_eval_args(system_arg.clone()).map_err(|e| {
+    let eval_arg = cli.to_eval_args(system_arg.clone()).map_err(|e| {
         // before the logger is initialized, so we print directly to stderr
         eprintln!(
             "{} {}",
@@ -221,17 +221,6 @@ pub async fn setup_and_execute_fs(
         );
         FsError::exit_with_status(1)
     })?;
-
-    // --dirty without --select: synthesize a `seed_id+ path:<added_file>+ ...` selector so the
-    // scheduler runs only the dirty nodes and their descendants — ancestors are loaded
-    // for dep closure but not scheduled. With no cache or nothing dirty, select stays None: the
-    // fast path loads (so runs) nothing, a full parse (e.g. a non-SQL file added) runs everything.
-    if cli.common_args().dirty && eval_arg.select.is_none() {
-        use dbt_metadata::partial_parse::dirty_select_expression;
-        if let Some(expr) = dirty_select_expression(&eval_arg.io) {
-            eval_arg.select = Some(expr);
-        }
-    }
 
     let invocation_id = eval_arg.io.invocation_id.to_string();
     let send_anonymous_usage_stats = eval_arg.io.send_anonymous_usage_stats;
@@ -1360,9 +1349,7 @@ impl<'a> AllPhasesExecutor<'a> {
         // when no metadata/index/catalog flag was passed explicitly. `dbt retry` reconstructs
         // `command` but keeps the `EvalArgs` produced from `Retry`, which never went through
         // `Cli::to_eval_args` and so never got that default. Honor `--no-write-index` the same
-        // way the default does. Do not set `Cli.common_args.write_index`: that turns partial
-        // parse/load on, and a warm `dbt check --select <model>` unique_id-filters checks out
-        // of `ResolverState` (empty success).
+        // way the default does.
         //
         // Read `common_args.write_catalog`/`write_metadata` (raw flags), not `self.arg`'s
         // (derived: `arg.write_metadata` folds in `effective_write_index()` and
@@ -2811,6 +2798,25 @@ pub fn check_options(cli: &Cli) {
         );
     }
 
+    // Partial parse was removed: these flags are still accepted, and do nothing. dbt v2 parses
+    // a whole project faster than dbt v1 parses one partially, which is what the warning says.
+    for (used, flag) in [
+        (common_args.partial_parse, "--partial-parse"),
+        (common_args.partial_load, "--partial-load"),
+        (common_args.dirty, "--dirty"),
+        (common_args.verify_partial_parse, "--verify-partial-parse"),
+        (common_args.verify_partial_load, "--verify-partial-load"),
+    ] {
+        if used {
+            emit_warn_log_message(
+                ErrorCode::DeprecatedOption,
+                format!(
+                    "{flag} is deprecated and has no effect. The parse performance of dbt v2 \
+                     supersedes the partial parsing of dbt v1."
+                ),
+            );
+        }
+    }
     if common_args.partial_parse_file_diff || common_args.no_partial_parse_file_diff {
         emit_warn_log_message(
             ErrorCode::NoLongerSupportedOption,

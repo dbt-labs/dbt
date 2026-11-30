@@ -549,9 +549,7 @@ got {:?}, expected an instance of {}",
         // `build`, `run`, and `check` write the index by default.
         //
         // After the lineage block above so a defaulted index does not turn on `write_lineage`.
-        // Explicit `--write-index` still does. Set on `EvalArgs`, not `Cli.common_args`:
-        // `effective_partial_parse()` / `effective_partial_load()` read the raw flag, so
-        // leaving it unset keeps partial parse/load off for a plain `dbt build`/`run`/`check`.
+        // Explicit `--write-index` still does. Set on `EvalArgs`, not `Cli.common_args`.
         // Skip if the caller already set metadata, index, or catalog so `--write-metadata`
         // stays epochs-without-index and `--write-catalog` stays explicit.
         if matches!(
@@ -888,8 +886,7 @@ impl CheckArgs {
         eval_args.limit = self.limit.into();
         // Implied index is set on `EvalArgs` in `Cli::to_eval_args` (same as
         // `build` / `run`), not here: setting `write_index` on this struct
-        // before that function's lineage block would turn on `write_lineage`,
-        // and setting `Cli.common_args` would turn on partial parse/load.
+        // before that function's lineage block would turn on `write_lineage`.
         eval_args.check_names = self.check_names.clone();
         eval_args
     }
@@ -2193,8 +2190,8 @@ pub struct CommonArgs {
     #[arg(global = true, long, default_value_t=false, action = ArgAction::SetTrue, env = "DBT_WRITE_CATALOG", value_parser = BoolishValueParser::new(), help_heading = help_headings::ARTIFACTS, hide_short_help = true)]
     pub write_catalog: bool,
 
-    /// Enable full metadata output: incremental parse cache, epoch parquet state, and no JSON
-    /// artifacts. Implies --partial-parse --no-write-json.
+    /// Enable full metadata output: epoch parquet state, and no JSON artifacts.
+    /// Implies --no-write-json.
     ///
     /// Not user-facing: kept for backwards compatibility with programmatic callers.
     #[arg(global = true, long, default_value_t=false, action = ArgAction::SetTrue, env = "DBT_WRITE_METADATA", value_parser = BoolishValueParser::new(), hide = true)]
@@ -2401,7 +2398,9 @@ pub struct CommonArgs {
     #[arg(global = true, long, default_value_t = false, action = ArgAction::SetTrue, env = "DBT_MACRO_DEBUGGING", value_parser = BoolishValueParser::new(),hide = true)]
     pub no_macro_debugging: bool,
 
-    // Allow for partial parsing by looking for and writing to a pickle file in the target directory. This overrides the user configuration file.
+    // Partial parse was removed. `--partial-parse`, `--partial-load`, `--dirty` and the
+    // `--verify-partial-*` flags are still accepted so existing invocations keep working:
+    // they do nothing, and `check_options` warns that they are deprecated.
     #[arg(global = true, long , default_value_t = false,  action = ArgAction::SetTrue, env = "DBT_PARTIAL_PARSE", value_parser = BoolishValueParser::new(), hide = true)]
     pub partial_parse: bool,
     #[arg(global = true, long, default_value_t = false,  action = ArgAction::SetTrue, env = "DBT_PARTIAL_PARSE", value_parser = BoolishValueParser::new(), hide = true)]
@@ -2420,10 +2419,7 @@ pub struct CommonArgs {
     #[arg(global = true, long, default_value_t = false, action = ArgAction::SetTrue, value_parser = BoolishValueParser::new(), hide = true)]
     pub no_partial_load: bool,
 
-    /// Select only nodes whose source files have changed or been added since the last
-    /// --partial-parse run, plus all their downstream dependents. Implies --partial-parse.
-    /// Use with --partial-load for full speed: --partial-load --dirty
-    #[arg(global = true, long, default_value_t = false, action = ArgAction::SetTrue, env = "DBT_DIRTY", value_parser = BoolishValueParser::new(), help_heading = help_headings::EXECUTION, hide_short_help = true)]
+    #[arg(global = true, long, default_value_t = false, action = ArgAction::SetTrue, env = "DBT_DIRTY", value_parser = BoolishValueParser::new(), hide = true)]
     pub dirty: bool,
 
     #[arg(global = true, long, default_value_t = false, action = ArgAction::SetTrue, env = "DBT_VERIFY_PARTIAL_PARSE", value_parser = BoolishValueParser::new(), hide = true)]
@@ -2945,47 +2941,10 @@ impl CommonArgs {
         }
     }
 
-    /// `--verify-partial-load` implies `--partial-load` implies `--partial-parse`.
-    /// `--dirty` implies `--partial-parse`.
-    /// `--verify-partial-load` → `--partial-load` → `--partial-parse`
-    /// `--verify-partial-parse` → `--partial-parse`
-    /// `--dirty` → `--partial-parse`
-    /// `--write-index` / `--generate-info-schema` → `--write-metadata` → `--partial-parse`
-    pub fn effective_partial_parse(&self) -> bool {
-        self.write_metadata
-            || self.effective_write_index()
-            || self.effective_generate_info_schema()
-            || self.partial_parse
-            || self.partial_load
-            || self.verify_partial_load
-            || self.verify_partial_parse
-            || self.dirty
-    }
-
-    /// `--verify-partial-load` implies `--partial-load`. `--write-metadata` implies both.
-    /// `--write-index` and `--generate-info-schema` imply `--write-metadata`, hence both.
-    ///
-    /// `--no-partial-load` cancels the fast path whatever turned it on here, so a caller keeps
-    /// the index without it (`--no-write-index` drops both). `--dirty` is cancelled at the
-    /// fast-path call site.
-    pub fn effective_partial_load(&self) -> bool {
-        !self.no_partial_load
-            && (self.write_metadata
-                || self.effective_write_index()
-                || self.effective_generate_info_schema()
-                || self.partial_load
-                || self.verify_partial_load)
-    }
-
     /// `--write-index` after `--no-write-index` cancels it.
     ///
-    /// Both `effective_partial_*` gates go through this rather than reading `write_index`
-    /// directly, because those implications exist only to serve the index. Cancelling the index
-    /// without cancelling them would leave the caller with no index but still on the
-    /// partial-load fast path. An explicit `--write-metadata` still implies both on its own;
-    /// `--no-write-index` only cancels the index.
-    /// (`--generate-info-schema` implies `--write-metadata` independently, so it stays in the gates
-    /// above regardless of `--no-write-index`.)
+    /// `--no-write-index` only cancels the index: an explicit `--write-metadata` still writes
+    /// the epochs, and `--generate-info-schema` still implies `--write-metadata`.
     pub fn effective_write_index(&self) -> bool {
         self.write_index && !self.no_write_index
     }
@@ -3641,69 +3600,27 @@ mod tests {
     }
 
     #[test]
-    fn no_write_index_cancels_the_index_and_its_implications() {
-        // `--write-index` alone: index on, and it implies partial parse + partial load.
+    fn no_write_index_cancels_the_index() {
         let mut args = CommonArgs {
             write_index: true,
             ..Default::default()
         };
         assert!(args.effective_write_index());
-        assert!(args.effective_partial_parse());
-        assert!(args.effective_partial_load());
 
-        // Adding `--no-write-index` must cancel all three together. Cancelling only the index
-        // would leave the caller with no index *and* the partial-load fast path, which cannot
-        // see files it has not already recorded.
         args.no_write_index = true;
         assert!(!args.effective_write_index());
-        assert!(!args.effective_partial_parse());
-        assert!(!args.effective_partial_load());
     }
 
     #[test]
-    fn no_partial_load_cancels_the_fast_path_but_keeps_the_index() {
-        // `--write-index --no-partial-load`: the caller keeps the index and opts out of the
-        // fast path. Before this, `--no-write-index` was the only way out and dropped both.
-        let args = CommonArgs {
-            write_index: true,
-            no_partial_load: true,
-            ..Default::default()
-        };
-        assert!(!args.effective_partial_load());
-        assert!(args.effective_write_index());
-        assert!(args.effective_partial_parse());
-    }
-
-    /// `effective_partial_load()` negates `no_partial_load`, so sharing `DBT_PARTIAL_LOAD` with
-    /// `partial_load` would make `DBT_PARTIAL_LOAD=1` turn the fast path off.
-    #[test]
-    fn no_partial_load_flag_is_not_populated_from_env() {
-        let reads_env = <CommonArgs as clap::Args>::augment_args(clap::Command::new("t"))
-            .get_arguments()
-            .find(|arg| arg.get_id() == "no_partial_load")
-            .map(|arg| arg.get_env().is_some());
-
-        assert_eq!(
-            reads_env,
-            Some(false),
-            "--no-partial-load must not read DBT_PARTIAL_LOAD via clap"
-        );
-    }
-
-    #[test]
-    fn no_generate_info_schema_cancels_the_flag_and_its_implications() {
+    fn no_generate_info_schema_cancels_the_flag() {
         let mut args = CommonArgs {
             generate_info_schema: true,
             ..Default::default()
         };
         assert!(args.effective_generate_info_schema());
-        assert!(args.effective_partial_parse());
-        assert!(args.effective_partial_load());
 
         args.no_generate_info_schema = true;
         assert!(!args.effective_generate_info_schema());
-        assert!(!args.effective_partial_parse());
-        assert!(!args.effective_partial_load());
     }
 
     #[test]
@@ -3729,20 +3646,6 @@ mod tests {
         ] {
             assert!(!args.defaults_info_schema());
         }
-    }
-
-    #[test]
-    fn no_write_index_leaves_explicit_write_metadata_alone() {
-        // `--write-metadata` implies partial parse/load on its own, so `--no-write-index`
-        // cancels only the index: this stays epochs-without-index.
-        let args = CommonArgs {
-            write_metadata: true,
-            no_write_index: true,
-            ..Default::default()
-        };
-        assert!(!args.effective_write_index());
-        assert!(args.effective_partial_parse());
-        assert!(args.effective_partial_load());
     }
 
     #[test]
