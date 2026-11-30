@@ -3001,6 +3001,11 @@ mod tests {
         fn exasol() {
             assert_quoted_matches_v1(AdapterType::Exasol);
         }
+
+        #[test]
+        fn mariadb() {
+            assert_quoted_matches_v1(AdapterType::MariaDB);
+        }
     }
 
     mod clickhouse {
