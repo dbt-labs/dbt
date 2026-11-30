@@ -3291,8 +3291,7 @@ impl AdapterImpl {
         }
 
         match self.adapter_type() {
-            Postgres | Bigquery | DuckDB | LakeCompute | Exasol | ClickHouse | MotherDuck
-            | RedisAdbc => {
+            Postgres | Bigquery | DuckDB | LakeCompute | Exasol | ClickHouse | MotherDuck => {
                 let grantee_cols = record_batch.column_values::<StringArray>("grantee")?;
                 let privilege_cols = record_batch.column_values::<StringArray>("privilege_type")?;
 
@@ -3487,7 +3486,7 @@ impl AdapterImpl {
                 Ok(result)
             }
             Salesforce | Spark | Fabric | Starburst | Athena | Trino | Datafusion | Dremio
-            | Oracle => {
+            | Oracle | RedisAdbc => {
                 unimplemented!("grants not implemented")
             }
         }
