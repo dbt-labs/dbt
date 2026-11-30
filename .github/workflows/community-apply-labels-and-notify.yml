@@ -66,3 +66,26 @@ jobs:
               repo: context.repo.repo,
               labels: labelsToAdd
             })
+
+      - name: Send Slack notification for new PR
+        if: env.ISSUE_NUMBER != '' && github.event.workflow_run.event == 'pull_request'
+        env:
+          SLACK_PR_WEBHOOK_URL: ${{ secrets.SLACK_NEW_PRS_WEBHOOK }}
+        run: |
+          curl -X POST -H 'Content-type: application/json' \
+          --data "{
+            \"message\": \"*New PR Opened:* https://github.com/dbt-labs/dbt/${{ env.ISSUE_NUMBER }} \"
+          }" \
+          "$SLACK_PR_WEBHOOK_URL"
+
+
+      - name: Send Slack notification for new issue
+        if: env.ISSUE_NUMBER != '' && github.event.workflow_run.event == 'issues'
+        env:
+          SLACK_ISSUES_WEBHOOK_URL: ${{ secrets.SLACK_NEW_ISSUES_WEBHOOK }}
+        run: |
+          curl -X POST -H 'Content-type: application/json' \
+          --data "{
+            \"message\": \"*New Issue Opened:* https://github.com/dbt-labs/dbt/${{ env.ISSUE_NUMBER }} \"
+          }" \
+          "$SLACK_ISSUES_WEBHOOK_URL"
