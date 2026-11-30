@@ -46,6 +46,52 @@ fn test_normalize_for_cast() {
 }
 
 #[test]
+fn duckdb_postfix_arrays_preserve_nested_container_types() {
+    for backend in [DuckDB, MotherDuck] {
+        for input in [
+            "INT[][]",
+            "STRUCT(a INT, b VARCHAR)[]",
+            "STRUCT(a INT[], b STRUCT(c VARCHAR)[][])",
+            "MAP(VARCHAR, STRUCT(a INT[])[])[]",
+        ] {
+            let (datatype, nullable) = SqlType::parse(backend, input).unwrap();
+            assert!(nullable);
+            assert!(datatype.is_complete(), "{input}");
+            assert_eq!(datatype.to_string(backend), input);
+        }
+        let (datatype, nullable) = SqlType::parse(backend, "INTEGER[] NOT NULL").unwrap();
+        assert!(!nullable);
+        assert!(matches!(datatype, Array(Some(element)) if matches!(element.as_ref(), Integer)));
+        assert!(SqlType::parse(backend, "STRUCT(a INTEGER[)").is_err());
+    }
+    for backend in [Postgres, Redshift] {
+        let (datatype, nullable) = SqlType::parse(backend, "INTEGER[][] NOT NULL").unwrap();
+        assert!(!nullable);
+        assert!(matches!(datatype, Array(Some(outer))
+            if matches!(outer.as_ref(), Array(Some(inner)) if matches!(inner.as_ref(), Integer))));
+    }
+}
+
+#[test]
+fn container_parser_retains_legacy_angle_delimiters() {
+    for backend in [DuckDB, MotherDuck] {
+        for (input, expected) in [
+            ("STRUCT<a INT[]>", "STRUCT(a INT[])"),
+            (
+                "MAP<VARCHAR, STRUCT<a INT>[]>",
+                "MAP(VARCHAR, STRUCT(a INT)[])",
+            ),
+        ] {
+            let (datatype, _) = SqlType::parse(backend, input).unwrap();
+            assert!(datatype.is_complete());
+            assert_eq!(datatype.to_string(backend), expected);
+        }
+    }
+    let (datatype, _) = SqlType::parse(Snowflake, "MAP<VARCHAR, INT>").unwrap();
+    assert_eq!(datatype.to_string(Snowflake), "MAP(VARCHAR, INT)");
+}
+
+#[test]
 fn test_bigquery_range_arrow_roundtrip() {
     for input in ["RANGE<DATE>", "RANGE<DATETIME>", "RANGE<TIMESTAMP>"] {
         let (sql_type, _) = SqlType::parse(Bigquery, input).unwrap();
@@ -1312,7 +1358,7 @@ fn expected_type_rendering_for(backend: AdapterType) -> Vec<(u32, SqlType, &'sta
             line!(),
             Map(Some((Box::new(SqlType::varchar(None)), Box::new(Integer)))),
             "MAP<STRING, INT64>",
-            "MAP<VARCHAR, INT>",
+            "MAP(VARCHAR, INT)",
             "MAP<VARCHAR, INT>",
             "MAP<VARCHAR, INT>",
             "MAP<STRING, INT>",
@@ -1878,7 +1924,7 @@ fn duckdb_renders_arrow_timestamp_units_as_its_own_types() {
 }
 
 #[test]
-fn duckdb_from_arrow_type_keeps_the_list_element_type() {
+fn typed_container_backends_from_arrow_keep_the_list_element_type() {
     use arrow_schema::{DataType, Field};
     use std::sync::Arc;
 
@@ -1889,11 +1935,13 @@ fn duckdb_from_arrow_type_keeps_the_list_element_type() {
         DataType::ListView(item.clone()),
         DataType::LargeListView(item),
     ] {
-        let sql_type = SqlType::from_arrow_type(DuckDB, &list);
-        assert!(
-            matches!(&sql_type, Array(Some(element)) if matches!(**element, BigInt)),
-            "{list} -> {sql_type:?}"
-        );
+        for backend in [DuckDB, MotherDuck, Snowflake] {
+            let sql_type = SqlType::from_arrow_type(backend, &list);
+            assert!(
+                matches!(&sql_type, Array(Some(element)) if matches!(**element, BigInt)),
+                "{backend}: {list} -> {sql_type:?}"
+            );
+        }
     }
 }
 
@@ -1903,7 +1951,7 @@ fn from_arrow_type_keeps_untyped_lists_for_other_backends() {
     use std::sync::Arc;
 
     let item = Arc::new(Field::new("item", DataType::Int64, true));
-    for backend in [Postgres, Bigquery, Snowflake, Databricks, Redshift] {
+    for backend in [Postgres, Bigquery, Databricks, Redshift] {
         for list in [
             DataType::List(item.clone()),
             DataType::LargeList(item.clone()),
@@ -2034,4 +2082,37 @@ fn other_backends_keep_their_struct_rendering() {
         sql_type.to_string(Bigquery),
         "STRUCT<name STRING, age INT64 NOT NULL>"
     );
+}
+
+#[test]
+fn nested_struct_array_map_roundtrip_uses_backend_delimiters() {
+    for backend in [Snowflake, DuckDB, MotherDuck] {
+        let source = match backend {
+            Snowflake => "OBJECT(\"a\" ARRAY(MAP(VARCHAR, OBJECT(\"A\" BOOLEAN NOT NULL))))",
+            _ => "STRUCT(\"a\" MAP(VARCHAR, STRUCT(\"A\" BOOLEAN))[])",
+        };
+        let (datatype, _) = SqlType::parse(backend, source).unwrap();
+        let rendered = datatype.to_string(backend);
+        let (roundtrip, _) = SqlType::parse(backend, &rendered).unwrap();
+        assert_eq!(roundtrip.to_string(backend), rendered);
+        assert!(rendered.contains("MAP("), "{rendered}");
+    }
+}
+
+#[test]
+fn native_alias_array_suffixes_remain_structural() {
+    for alias in [
+        "sf_period_bound_ntz",
+        "sf_period_bound_ltz",
+        "sf_period_bound_tz",
+        "sf_snowflake_value_v1",
+        "sf_snowflake_object_v1",
+    ] {
+        let input = format!("{alias}[]");
+        let (datatype, _) = SqlType::parse(DuckDB, &input).unwrap();
+        let Array(Some(element)) = datatype else {
+            panic!("array suffix was consumed as part of {input}")
+        };
+        assert!(matches!(element.as_ref(), Other(name) if name == alias));
+    }
 }

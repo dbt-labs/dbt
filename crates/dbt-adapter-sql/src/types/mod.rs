@@ -10,6 +10,8 @@ use dbt_adapter_core::AdapterType;
 use super::ident::Ident;
 use super::tokenizer::{Token, Tokenizer};
 
+pub mod snowflake;
+
 #[cfg(test)]
 mod tests;
 
@@ -1090,11 +1092,12 @@ impl SqlType {
             }
             (_, Map(None)) => write!(out, "MAP"),
             (_, Map(Some((key, value)))) => {
-                write!(out, "MAP<")?;
+                let parentheses = matches!(backend, Snowflake | DuckDB | MotherDuck);
+                write!(out, "MAP{}", if parentheses { "(" } else { "<" })?;
                 key.write(backend, out)?;
                 write!(out, ", ")?;
                 value.write(backend, out)?;
-                write!(out, ">")
+                write!(out, "{}", if parentheses { ")" } else { ">" })
             }
             (_, Enum(entries, attrs)) => {
                 match (backend, attrs.bit_width) {
@@ -1290,7 +1293,7 @@ impl SqlType {
             // DuckDB keeps the element type: an untyped `ARRAY` is not a DuckDB type.
             // Other backends keep the untyped array until each one is checked.
             (
-                DuckDB | LakeCompute | MotherDuck,
+                DuckDB | LakeCompute | MotherDuck | Snowflake,
                 DataType::List(item)
                 | DataType::LargeList(item)
                 | DataType::ListView(item)
@@ -1330,7 +1333,16 @@ impl SqlType {
                 SqlType::Struct(Some(sql_fields))
             }
             (_, DataType::Union(..)) => SqlType::Other("UNION".to_string()),
-            (_, DataType::Map(..)) => SqlType::Map(None), // TODO: handle key/value types
+            (Snowflake | DuckDB | MotherDuck, DataType::Map(entries, _)) => {
+                match entries.data_type() {
+                    DataType::Struct(fields) if fields.len() == 2 => SqlType::Map(Some((
+                        Box::new(Self::from_arrow_type(backend, fields[0].data_type())),
+                        Box::new(Self::from_arrow_type(backend, fields[1].data_type())),
+                    ))),
+                    _ => SqlType::Map(None),
+                }
+            }
+            (_, DataType::Map(..)) => SqlType::Map(None),
             (_, DataType::Dictionary(_, value_type)) => Self::from_arrow_type(backend, value_type),
             (_, DataType::RunEndEncoded(_, values)) => {
                 Self::from_arrow_type(backend, values.as_ref().data_type())
@@ -2639,8 +2651,8 @@ impl<'source> Parser<'source> {
     ) -> Result<SqlType, ParseError<'source>> {
         use AdapterType::*;
         let mut sql_type = self.parse_inner(backend)?;
-        // postfix-[] syntax for arrays in Postgres and Generic SQL
-        if matches!(backend, Postgres | Redshift) {
+        // Postfix array syntax also applies recursively to container members.
+        if matches!(backend, Postgres | Redshift | DuckDB | MotherDuck) {
             while self.match_(Token::LBracket) {
                 self.expect(Token::RBracket)?;
                 sql_type = SqlType::Array(Some(Box::new(sql_type)));
@@ -2833,6 +2845,19 @@ impl<'source> Parser<'source> {
                 } else if eqi(w, "DOUBLE") {
                     let _ = self.match_word("PRECISION");
                     SqlType::Double
+                } else if matches!(backend, DuckDB | LakeCompute | MotherDuck)
+                    && [
+                        "sf_period_bound_ntz",
+                        "sf_period_bound_ltz",
+                        "sf_period_bound_tz",
+                        "sf_snowflake_value_v1",
+                        "sf_snowflake_object_v1",
+                    ]
+                    .iter()
+                    .any(|alias| eqi(w, alias))
+                {
+                    // Stop at the alias token so array suffixes remain structural.
+                    SqlType::Other(w.to_string())
                 } else if eqi(w, "DECIMAL")
                     || eqi(w, "NUMERIC")
                     // Snowflake uses NUMBER as an alias for DECIMAL and NUMERIC
@@ -3124,27 +3149,39 @@ impl<'source> Parser<'source> {
                     SqlType::Struct(None)
                 } else if eqi(w, "OBJECT") || eqi(w, "STRUCT") {
                     let (left, right) = match backend {
-                        Snowflake => (Token::LParen, Token::RParen),
+                        Snowflake | DuckDB | MotherDuck => (Token::LParen, Token::RParen),
                         _ => (Token::LAngle, Token::RAngle),
                     };
                     let inner_fields = if self.match_(left) {
                         let fields = self.struct_fields(backend, right)?;
                         Some(fields)
+                    } else if matches!(backend, DuckDB | MotherDuck) && self.match_(Token::LAngle) {
+                        Some(self.struct_fields(backend, Token::RAngle)?)
                     } else {
                         None
                     };
                     SqlType::Struct(inner_fields)
                 } else if eqi(w, "MAP") {
-                    let (left, right) = if backend == ClickHouse {
-                        (Token::LParen, Token::RParen)
+                    let (left, right) =
+                        if matches!(backend, ClickHouse | Snowflake | DuckDB | MotherDuck) {
+                            (Token::LParen, Token::RParen)
+                        } else {
+                            (Token::LAngle, Token::RAngle)
+                        };
+                    let closing = if self.match_(left) {
+                        Some(right)
+                    } else if matches!(backend, Snowflake | DuckDB | MotherDuck)
+                        && self.match_(Token::LAngle)
+                    {
+                        Some(Token::RAngle)
                     } else {
-                        (Token::LAngle, Token::RAngle)
+                        None
                     };
-                    let kv = if self.match_(left) {
+                    let kv = if let Some(closing) = closing {
                         let key_type = self.parse_unconstrained_type(backend)?;
                         self.expect(Token::Comma)?;
                         let value_type = self.parse_unconstrained_type(backend)?;
-                        self.expect(right)?;
+                        self.expect(closing)?;
                         Some((Box::new(key_type), Box::new(value_type)))
                     } else {
                         None
