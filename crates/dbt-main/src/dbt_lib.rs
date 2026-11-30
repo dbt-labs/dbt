@@ -212,7 +212,7 @@ pub async fn setup_and_execute_fs(
     // Resolve EvalArgs from SystemArgs and Cli. This will create out folders,
     // for commands that need it and canonicalize the paths. May error on invalid paths.
     // If this fails (e.g., not in a dbt project directory), print a concise error and exit 1.
-    let mut eval_arg = cli.to_eval_args(system_arg.clone()).map_err(|e| {
+    let eval_arg = cli.to_eval_args(system_arg.clone()).map_err(|e| {
         // before the logger is initialized, so we print directly to stderr
         eprintln!(
             "{} {}",
@@ -221,17 +221,6 @@ pub async fn setup_and_execute_fs(
         );
         FsError::exit_with_status(1)
     })?;
-
-    // --dirty without --select: synthesize a `seed_id+ path:<added_file>+ ...` selector so the
-    // scheduler runs only the dirty nodes and their descendants — ancestors are loaded
-    // for dep closure but not scheduled. With no cache or nothing dirty, select stays None: the
-    // fast path loads (so runs) nothing, a full parse (e.g. a non-SQL file added) runs everything.
-    if cli.common_args().dirty && eval_arg.select.is_none() {
-        use dbt_metadata::partial_parse::dirty_select_expression;
-        if let Some(expr) = dirty_select_expression(&eval_arg.io) {
-            eval_arg.select = Some(expr);
-        }
-    }
 
     let invocation_id = eval_arg.io.invocation_id.to_string();
     let send_anonymous_usage_stats = eval_arg.io.send_anonymous_usage_stats;
@@ -522,7 +511,7 @@ async fn do_execute_fs(
                 run_docs_serve(
                     serve_args.clone(),
                     &feature_stack,
-                    eval_arg,
+                    &eval_arg.io.in_dir,
                     &cli.common_args(),
                 )
                 .await
@@ -1328,10 +1317,8 @@ impl<'a> AllPhasesExecutor<'a> {
             let info = show_args.info.clone();
             let inline = show_args.inline.clone();
             let metadata_dir = self.arg.metadata_dir();
-            let tables = crate::metadata::resolved_injected_tables_without_project(
-                &self.feature_stack,
-                self.arg.as_ref(),
-            );
+            let tables =
+                crate::metadata::written_injected_tables(&self.feature_stack, &metadata_dir)?;
             let format = self.arg.format;
             let limit = self.arg.limit;
             let token = token.clone();
@@ -1362,9 +1349,7 @@ impl<'a> AllPhasesExecutor<'a> {
         // when no metadata/index/catalog flag was passed explicitly. `dbt retry` reconstructs
         // `command` but keeps the `EvalArgs` produced from `Retry`, which never went through
         // `Cli::to_eval_args` and so never got that default. Honor `--no-write-index` the same
-        // way the default does. Do not set `Cli.common_args.write_index`: that turns partial
-        // parse/load on, and a warm `dbt check --select <model>` unique_id-filters checks out
-        // of `ResolverState` (empty success).
+        // way the default does.
         //
         // Read `common_args.write_catalog`/`write_metadata` (raw flags), not `self.arg`'s
         // (derived: `arg.write_metadata` folds in `effective_write_index()` and
@@ -2170,11 +2155,17 @@ impl<'a> AllPhasesExecutor<'a> {
 
             self.captured_artifacts.catalog = catalog_data;
         }
-        // A task of this command may have added rows to a table that the build adds to the
-        // information schema. When the command did not write the information schema, the
-        // one that exists still gets those tables anew.
+        // A task of an injected node may have added rows to a table that the build injects
+        // into the information schema. When the command did not write the information
+        // schema, the one that exists still gets those tables anew. Only a selected node has
+        // a task that runs: a command that selected no injected node added no row, and
+        // copies no table.
         let wrote_info_schema = self.arg.write_metadata && self.arg.generate_info_schema;
-        if !wrote_info_schema && self.arg.command != FsCommand::Show {
+        let selected_an_injected_node = schedule
+            .selected_nodes
+            .iter()
+            .any(|unique_id| resolved_state.nodes.injected.contains_key(unique_id));
+        if !wrote_info_schema && self.arg.command != FsCommand::Show && selected_an_injected_node {
             crate::metadata::refresh_injected_tables(self.arg.as_ref(), &injected_tables);
         }
 
@@ -2400,7 +2391,7 @@ async fn run_docs_generate(
         &metadata_dir,
         &index_dir,
         &info_schema_root,
-        &crate::metadata::resolved_injected_tables_without_project(&feature_stack, eval_arg),
+        &crate::metadata::published_injected_tables(&feature_stack, &info_schema_root),
     );
 
     // Nothing to export. Under `--no-compile` that is the expected way to get here;
@@ -2656,10 +2647,10 @@ async fn build_index_for_docs(
 async fn run_docs_serve(
     serve_args: ClapDocsServeArgs,
     feature_stack: &Arc<FeatureStack>,
-    eval_arg: &EvalArgs,
+    project_dir: &std::path::Path,
     common_args: &dbt_clap_core::CommonArgs,
 ) -> FsResult<()> {
-    let has_dbt_state = common_args.get_manage_state(&eval_arg.io.in_dir, false);
+    let has_dbt_state = common_args.get_manage_state(project_dir, false);
     let send_anonymous_usage_stats = common_args.get_send_anonymous_usage_stats();
     let args = dbt_docs_server::DocsServeArgs {
         target_path: serve_args.target_path,
@@ -2703,7 +2694,7 @@ async fn run_docs_serve(
         &metadata_dir,
         &index_dir,
         &info_schema_root,
-        &crate::metadata::resolved_injected_tables_without_project(feature_stack, eval_arg),
+        &crate::metadata::published_injected_tables(feature_stack, &info_schema_root),
     );
 
     let backend: Arc<dyn Backend> =
@@ -2807,6 +2798,25 @@ pub fn check_options(cli: &Cli) {
         );
     }
 
+    // Partial parse was removed: these flags are still accepted, and do nothing. dbt v2 parses
+    // a whole project faster than dbt v1 parses one partially, which is what the warning says.
+    for (used, flag) in [
+        (common_args.partial_parse, "--partial-parse"),
+        (common_args.partial_load, "--partial-load"),
+        (common_args.dirty, "--dirty"),
+        (common_args.verify_partial_parse, "--verify-partial-parse"),
+        (common_args.verify_partial_load, "--verify-partial-load"),
+    ] {
+        if used {
+            emit_warn_log_message(
+                ErrorCode::DeprecatedOption,
+                format!(
+                    "{flag} is deprecated and has no effect. The parse performance of dbt v2 \
+                     supersedes the partial parsing of dbt v1."
+                ),
+            );
+        }
+    }
     if common_args.partial_parse_file_diff || common_args.no_partial_parse_file_diff {
         emit_warn_log_message(
             ErrorCode::NoLongerSupportedOption,

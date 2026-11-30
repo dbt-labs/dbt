@@ -763,7 +763,7 @@ pub fn vars_data_from_root(project_root: &Path) -> FsResult<BTreeMap<String, dbt
 }
 
 /// Error if vars are defined in both `vars.yml` and `dbt_project.yml`.
-fn validate_vars_not_in_both(
+pub(crate) fn validate_vars_not_in_both(
     raw_dbt_project: &dbt_yaml::Value,
     has_vars_file: bool,
 ) -> FsResult<()> {
