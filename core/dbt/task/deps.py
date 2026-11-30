@@ -67,13 +67,24 @@ def _package_identity(entry: Dict[str, Any]) -> PackageIdentity:
 
 
 def _root_package_identities(root_packages: Iterable[Any]) -> Set[PackageIdentity]:
-    """Collect the identities the root project declared (from the unrendered
-    entries), used to tell a root-declared lock entry from a transitive one."""
+    """Collect the identities the root project declared, used to tell a
+    root-declared lock entry from a transitive one.
+
+    The source identifier (for example a git url) is taken raw from the
+    unrendered entry, because the lock stores that identifier unrendered too.
+    The subdirectory is taken from the rendered package, because the lock stores
+    the rendered subdirectory (see GitPinnedPackage.to_dict). Pairing the raw
+    identifier with the rendered subdirectory lets a root-declared entry still
+    match its lock entry when the subdirectory uses env_var."""
     identities = set()
     for package in root_packages:
         unrendered = getattr(package, "unrendered", None) or {}
-        if _identifier_key(unrendered) is not None:
-            identities.add(_package_identity(unrendered))
+        key = _identifier_key(unrendered)
+        if key is None:
+            continue
+        identifier = unrendered.get(key)
+        subdirectory = getattr(package, "subdirectory", None) or None
+        identities.add((key, identifier if isinstance(identifier, str) else None, subdirectory))
     return identities
 
 

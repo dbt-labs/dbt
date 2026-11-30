@@ -46,10 +46,16 @@ class TestDepsRestrictedRenderer(unittest.TestCase):
             resolve_packages([], mock.MagicMock(project_name="test"), {})
         mock_renderer.assert_called_once_with({})
 
-    def _deps_task(self, root_unrendered):
+    def _deps_task(self, root_unrendered, root_subdirectories=None):
+        # Each root package carries its unrendered dict (raw templates, as the
+        # lock stores the source identifier) and its rendered subdirectory (as
+        # the lock stores the subdirectory).
         task = DepsTask.__new__(DepsTask)
         task.cli_vars = {}
-        root_packages = [SimpleNamespace(unrendered=u) for u in root_unrendered]
+        subs = root_subdirectories or [None] * len(root_unrendered)
+        root_packages = [
+            SimpleNamespace(unrendered=u, subdirectory=s) for u, s in zip(root_unrendered, subs)
+        ]
         task.project = SimpleNamespace(packages=SimpleNamespace(packages=root_packages))
         return task
 
@@ -129,7 +135,9 @@ class TestDepsRestrictedRenderer(unittest.TestCase):
         # with secrets; other fields (here subdirectory) cannot read host secrets.
         root_url = "https://{{ env_var('DBT_ENV_SECRET_TOK') }}@example/repo.git"
         sub = "{{ env_var('DBT_ENV_SECRET_SUB', 'sd') }}"
-        task = self._deps_task([{"git": root_url, "subdirectory": sub}])
+        # The lock stores the rendered subdirectory, so the root package's
+        # rendered subdirectory matches the lock entry's subdirectory value.
+        task = self._deps_task([{"git": root_url, "subdirectory": sub}], root_subdirectories=[sub])
 
         lock_dict = {
             "packages": [
@@ -148,3 +156,37 @@ class TestDepsRestrictedRenderer(unittest.TestCase):
         # The subdirectory is NOT secret-rendered, even though the entry is root-declared.
         self.assertEqual(entry["subdirectory"], "sd")
         self.assertNotIn("leaked", entry["subdirectory"])
+
+    def test_render_lock_packages_matches_root_with_rendered_subdirectory(self):
+        # A root package can declare a templated subdirectory. The lock stores
+        # the rendered subdirectory, while the root's unrendered entry keeps the
+        # raw template. Matching must still recognize the entry as root-declared,
+        # so its url credential keeps secret rendering instead of failing or
+        # falling back to a default under the restricted renderer.
+        root_url = "https://{{ env_var('DBT_ENV_SECRET_TOK') }}@example/repo.git"
+        raw_subdirectory = "{{ env_var('PKG_SUBDIR', 'models') }}"
+        rendered_subdirectory = "models"
+        task = self._deps_task(
+            [{"git": root_url, "subdirectory": raw_subdirectory}],
+            root_subdirectories=[rendered_subdirectory],
+        )
+
+        # The lock entry carries the raw url identifier and the rendered subdirectory.
+        lock_dict = {
+            "packages": [
+                {
+                    "git": root_url,
+                    "subdirectory": rendered_subdirectory,
+                    "name": "root_dep",
+                    "revision": "main",
+                },
+            ]
+        }
+
+        with mock.patch.dict(os.environ, {"DBT_ENV_SECRET_TOK": "tok"}, clear=True):
+            safe_set_invocation_context()
+            rendered = task._render_lock_packages(lock_dict)
+
+        entry = rendered["packages"][0]
+        self.assertEqual(entry["git"], "https://tok@example/repo.git")
+        self.assertEqual(entry["subdirectory"], rendered_subdirectory)
