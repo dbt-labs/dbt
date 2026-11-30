@@ -13563,6 +13563,13 @@
           "enum": [
             "custommaterialization"
           ]
+        },
+        {
+          "description": "The node's adapter has no static analysis.",
+          "type": "string",
+          "enum": [
+            "unsupportedadapter"
+          ]
         }
       ]
     },
