@@ -100,3 +100,51 @@ class TestDepsRestrictedRenderer(unittest.TestCase):
         name = rendered["packages"][0]["name"]
         self.assertEqual(name, payload_name)
         self.assertNotIn("s3cret", name)
+
+    def test_render_lock_packages_distinguishes_subdirectory(self):
+        # A transitive package in a different subdirectory of the same repo the
+        # root declared must not inherit the root's secret rendering just because
+        # it shares the url.
+        root_url = "https://example/repo.git"
+        task = self._deps_task([{"git": root_url}])
+        payload = "{{ env_var('DBT_ENV_SECRET_SUB', 'safe') }}"
+
+        lock_dict = {
+            "packages": [
+                {"git": root_url, "name": "root_dep", "revision": "main"},
+                {"git": root_url, "subdirectory": payload, "name": "sub_dep", "revision": "main"},
+            ]
+        }
+
+        with mock.patch.dict(os.environ, {"DBT_ENV_SECRET_SUB": "leaked"}, clear=True):
+            safe_set_invocation_context()
+            rendered = task._render_lock_packages(lock_dict)
+
+        sub_entry = rendered["packages"][1]
+        self.assertEqual(sub_entry["subdirectory"], "safe")
+        self.assertNotIn("leaked", sub_entry["subdirectory"])
+
+    def test_render_lock_packages_renders_only_root_identifier_with_secrets(self):
+        # Even for a root-declared entry, only the source identifier is rendered
+        # with secrets; other fields (here subdirectory) cannot read host secrets.
+        root_url = "https://{{ env_var('DBT_ENV_SECRET_TOK') }}@example/repo.git"
+        sub = "{{ env_var('DBT_ENV_SECRET_SUB', 'sd') }}"
+        task = self._deps_task([{"git": root_url, "subdirectory": sub}])
+
+        lock_dict = {
+            "packages": [
+                {"git": root_url, "subdirectory": sub, "name": "root_dep", "revision": "main"},
+            ]
+        }
+
+        env = {"DBT_ENV_SECRET_TOK": "tok", "DBT_ENV_SECRET_SUB": "leaked"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            safe_set_invocation_context()
+            rendered = task._render_lock_packages(lock_dict)
+
+        entry = rendered["packages"][0]
+        # The identifier (url) IS secret-rendered for the root entry.
+        self.assertEqual(entry["git"], "https://tok@example/repo.git")
+        # The subdirectory is NOT secret-rendered, even though the entry is root-declared.
+        self.assertEqual(entry["subdirectory"], "sd")
+        self.assertNotIn("leaked", entry["subdirectory"])
