@@ -197,6 +197,9 @@ pub enum ErrorCode {
     /// the body), and analysis could not bind its body to infer one, so calls
     /// to it cannot be typed.
     FunctionReturnTypeNotInferred = 1167,
+    /// Selected nodes on a non-default adapter without static analysis, and their downstream
+    /// nodes, are off.
+    StaticAnalysisUnsupportedAdapter = 1171,
 
     // Network/HTTP [1200–1249]
     NetworkError = 1200,

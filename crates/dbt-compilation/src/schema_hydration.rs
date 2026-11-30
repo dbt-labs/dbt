@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use dbt_adapter::Adapter;
 use dbt_adapter::cache::hydrate_relation_cache_if_not_already_cached;
 use dbt_adapter::engine::SidecarClient;
+use dbt_adapter::{Adapter, AdapterStore};
 use dbt_common::FsError;
 use dbt_common::FsResult;
 use dbt_common::cancellation::CancellationToken;
@@ -67,7 +67,7 @@ pub trait SchemaHydrator: Send + Sync {
 pub trait SchemaHydratorFactory: Send + Sync {
     fn create(
         &self,
-        adapter: Arc<Adapter>,
+        adapter_store: Arc<AdapterStore>,
         execute_mode: Execute,
         compilation_config: CompilationConfig,
         schema_store: Arc<SchemaStore>,

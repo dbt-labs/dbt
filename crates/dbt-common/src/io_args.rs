@@ -1477,6 +1477,8 @@ pub enum StaticAnalysisOffReason {
     /// `RunResultOutput` deserializes this field, so a `run_results.json`
     /// written by an older Fusion must still parse (e.g. `dbt retry`).
     CustomMaterialization,
+    /// The node's adapter has no static analysis.
+    UnsupportedAdapter,
 }
 
 impl FromStr for StaticAnalysisKind {

@@ -1894,7 +1894,7 @@ impl DbtProjectCompilation {
 
             DeferState::load(
                 arg,
-                adapter.clone(),
+                &adapter_store,
                 &schedule,
                 &mut resolved_state,
                 &jinja_env,
@@ -1922,7 +1922,7 @@ impl DbtProjectCompilation {
         // FEATURES: static_analysis build_cache test_runner csv_loader snapshot_strategy on_run_hooks freshness semantic_layer
         // Renders, Analyzes, and Runs Tasks (lineage is handled in background for lineage command)
         let schema_hydrator = feature_stack.task_runner.schema_hydrator_factory.create(
-            adapter.clone(),
+            adapter_store.clone(),
             execute_mode,
             self.loaded_project.config().clone(),
             schema_store.clone(),
