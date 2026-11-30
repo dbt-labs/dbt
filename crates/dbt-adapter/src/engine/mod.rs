@@ -21,6 +21,7 @@ mod adapter_engine;
 pub use adapter_engine::AdapterEngine;
 
 mod adbc;
+mod duckdb_init;
 pub use adbc::AdbcEngine;
 pub(crate) use adbc::resolve_connection_config;
 
