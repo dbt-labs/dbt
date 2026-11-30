@@ -973,14 +973,9 @@ mod execute_inner_txn {
             Ok(())
         }
 
+        /// Echoes the option name, so a test can tell which option was read.
         fn get_option_string(&self, key: OptionStatement) -> Result<String> {
-            match key {
-                OptionStatement::Other(name) if name == dbt_adbc::clickhouse::QUERY_ID => {
-                    Ok(CLICKHOUSE_QUERY_ID.to_string())
-                }
-                // Only ClickHouse reads a statement option back.
-                _ => unimplemented!(),
-            }
+            Ok(key.as_ref().to_string())
         }
 
         fn cancel(&mut self) -> Result<()> {
@@ -1229,10 +1224,11 @@ mod execute_inner_txn {
 
         let response = result.expect("the statement should succeed");
         assert_eq!(session.execute_update_calls, 1);
-        assert_eq!(response.query_id().as_deref(), Some(CLICKHOUSE_QUERY_ID));
+        assert_eq!(
+            response.query_id().as_deref(),
+            Some(dbt_adbc::clickhouse::QUERY_ID)
+        );
     }
-
-    const CLICKHOUSE_QUERY_ID: &str = "query_s3ijwxOjm13MoJeH";
 
     const USE_TRANSACTIONS: &str = "redshift_use_transactions";
     const SKIP_TRANSACTIONS: &str = "redshift_skip_autocommit_transaction_statements";
