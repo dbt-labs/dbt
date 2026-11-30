@@ -99,9 +99,7 @@ class GitPinnedPackage(GitPackageMixin, PinnedPackage):
             raise
         return os.path.join(get_downloads_path(), dir_)
 
-    def _fetch_metadata(
-        self, project: Project, renderer: BaseRenderer
-    ) -> ProjectPackageMetadata:
+    def _fetch_metadata(self, project: Project, renderer: BaseRenderer) -> ProjectPackageMetadata:
         path = self._checkout()
 
         # raise warning (or error) if this package is not pinned

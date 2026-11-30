@@ -44,9 +44,7 @@ class LocalPinnedPackage(LocalPackageMixin, PinnedPackage):
             project.project_root,
         )
 
-    def _fetch_metadata(
-        self, project: Project, renderer: BaseRenderer
-    ) -> ProjectPackageMetadata:
+    def _fetch_metadata(self, project: Project, renderer: BaseRenderer) -> ProjectPackageMetadata:
         partial = PartialProject.from_project_root(self.resolve_path(project))
         return partial.render_package_metadata(renderer)
 
