@@ -1,7 +1,7 @@
 import json
 from hashlib import sha1
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Set
 
 import yaml
 
@@ -10,7 +10,7 @@ import dbt.exceptions
 import dbt.utils
 from dbt.config import Project
 from dbt.config.project import load_yml_dict, package_config_from_data
-from dbt.config.renderer import PackageRenderer, RestrictedPackageRenderer
+from dbt.config.renderer import BaseRenderer, PackageRenderer, RestrictedPackageRenderer
 from dbt.constants import PACKAGE_LOCK_FILE_NAME, PACKAGE_LOCK_HASH_KEY
 from dbt.contracts.project import PackageSpec
 from dbt.deps.base import downloads_directory
@@ -51,6 +51,30 @@ def _package_identifier(entry: Dict[str, Any]) -> Optional[str]:
         if isinstance(value, str):
             return value
     return None
+
+
+def _root_package_identifiers(root_packages: Iterable[Any]) -> Set[str]:
+    """Collect the unrendered source identifiers the root project declared, used
+    to tell a root-declared lock entry from one pulled in transitively."""
+    identifiers = set()
+    for package in root_packages:
+        identifier = _package_identifier(getattr(package, "unrendered", None) or {})
+        if identifier is not None:
+            identifiers.add(identifier)
+    return identifiers
+
+
+def _render_lock_entry(entry: Dict[str, Any], renderer: BaseRenderer) -> Dict[str, Any]:
+    """Render one package-lock.yml entry with the given renderer, but keep the
+    entry's `name` literal. The name is taken from the downloaded package's own
+    dbt_project.yml, so it is package-controlled and must not be evaluated as
+    Jinja, even when the rest of the entry is rendered with secrets."""
+    name = entry.get("name")
+    renderable = {key: value for key, value in entry.items() if key != "name"}
+    rendered_entry = renderer.render_data(renderable)
+    if name is not None:
+        rendered_entry["name"] = name
+    return rendered_entry
 
 
 def _create_sha1_hash(packages: List[PackageSpec]) -> str:
@@ -301,24 +325,23 @@ class DepsTask(BaseTask):
         rendered with the secret-capable renderer, so a root git url may still use
         env_var (for example to supply a token). Every other entry is rendered with
         the restricted renderer, which cannot read host env vars, so a transitive
-        entry cannot resolve one into the url that dbt connects to.
+        entry cannot resolve one into the url that dbt connects to. The entry's
+        `name` is kept literal in both cases (see _render_lock_entry).
         """
         secret_renderer = PackageRenderer(self.cli_vars)
         restricted_renderer = RestrictedPackageRenderer(self.cli_vars)
+        root_identifiers = _root_package_identifiers(self.project.packages.packages)
 
-        root_identifiers = set()
-        for package in self.project.packages.packages:
-            identifier = _package_identifier(getattr(package, "unrendered", None) or {})
-            if identifier is not None:
-                root_identifiers.add(identifier)
+        def renderer_for(entry: Dict[str, Any]) -> BaseRenderer:
+            if _package_identifier(entry) in root_identifiers:
+                return secret_renderer
+            return restricted_renderer
 
         rendered = dict(packages_lock_dict)
-        rendered_packages = []
-        for entry in packages_lock_dict.get("packages", []) or []:
-            is_root = _package_identifier(entry) in root_identifiers
-            renderer = secret_renderer if is_root else restricted_renderer
-            rendered_packages.append(renderer.render_data(entry))
-        rendered["packages"] = rendered_packages
+        rendered["packages"] = [
+            _render_lock_entry(entry, renderer_for(entry))
+            for entry in packages_lock_dict.get("packages", []) or []
+        ]
         return rendered
 
     def run(self) -> None:
