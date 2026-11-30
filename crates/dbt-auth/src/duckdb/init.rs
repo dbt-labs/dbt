@@ -275,11 +275,7 @@ impl<'a> Extensions<'a> {
 
         let mut out = Vec::with_capacity(items.len() * 2);
         for (name, repo) in &items {
-            match repo {
-                Some(repo) if !repo.is_empty() => out.push(format!("INSTALL {name} FROM {repo}")),
-                _ => out.push(format!("INSTALL {name}")),
-            }
-            out.push(format!("LOAD {name}"));
+            push_install_load(&mut out, name, repo.as_deref());
         }
         out
     }
@@ -299,21 +295,47 @@ impl<'a> Extensions<'a> {
         };
         items.extend(self.sanitized());
 
+        // Under SaaS the repository is not named on `LOAD`: `LOAD ... FROM` is
+        // not verified there.
+        let saas = matches!(
+            target,
+            DuckDbTarget::MotherduckSaasBrowserLogin { .. }
+                | DuckDbTarget::MotherduckSaasTokenAuth { .. }
+        );
+
         let mut out = Vec::with_capacity(items.len() * 2);
         for (name, repo) in &items {
-            match target {
-                DuckDbTarget::MotherduckSaasBrowserLogin { .. }
-                | DuckDbTarget::MotherduckSaasTokenAuth { .. } => {}
-                _ => match repo {
-                    Some(repo) if !repo.is_empty() => {
-                        out.push(format!("INSTALL {name} FROM {repo}"))
-                    }
-                    _ => out.push(format!("INSTALL {name}")),
-                },
+            if saas {
+                out.push(format!("LOAD {name}"));
+            } else {
+                push_install_load(&mut out, name, repo.as_deref());
             }
-            out.push(format!("LOAD {name}"));
         }
         out
+    }
+}
+
+/// Repositories DuckDB trusts without any user setup.
+const BUILTIN_REPOSITORIES: [&str; 3] = ["core", "core_nightly", "community"];
+
+/// Append `INSTALL` and `LOAD` for one sanitized extension.
+///
+/// A repository other than the built-in ones can hold extensions signed with a
+/// key the user registered. For those, a plain `LOAD` fails, so `LOAD` names the
+/// repository too. Built-in repositories keep a plain `LOAD`: `LOAD ... FROM` is
+/// a parse error before DuckDB 2.0, and a plain `LOAD` is enough for them.
+/// An empty `repo` is treated as absent.
+fn push_install_load(out: &mut Vec<String>, name: &str, repo: Option<&str>) {
+    let repo = repo.filter(|r| !r.is_empty());
+    match repo {
+        Some(repo) => out.push(format!("INSTALL {name} FROM {repo}")),
+        None => out.push(format!("INSTALL {name}")),
+    }
+    match repo {
+        Some(repo) if !BUILTIN_REPOSITORIES.contains(&repo) => {
+            out.push(format!("LOAD {name} FROM {repo}"))
+        }
+        _ => out.push(format!("LOAD {name}")),
     }
 }
 
@@ -804,6 +826,210 @@ extensions:
     }
 
     #[test]
+    fn test_extensions_custom_repo_names_repo_on_load() {
+        let config = config_from_yaml(
+            r#"
+extensions:
+  - name: otel_logging
+    repo: otel
+"#,
+        );
+        let stmts = generate_duckdb_init_sql(&config).unwrap();
+        assert_eq!(
+            stmts,
+            vec![
+                "INSTALL otel_logging FROM otel",
+                "LOAD otel_logging FROM otel"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_extensions_builtin_repos_keep_plain_load() {
+        let config = config_from_yaml(
+            r#"
+extensions:
+  - name: fts
+    repo: core
+  - name: spatial
+    repo: core_nightly
+  - name: h3
+    repo: community
+"#,
+        );
+        let stmts = generate_duckdb_init_sql(&config).unwrap();
+        assert_eq!(
+            stmts,
+            vec![
+                "INSTALL fts FROM core",
+                "LOAD fts",
+                "INSTALL spatial FROM core_nightly",
+                "LOAD spatial",
+                "INSTALL h3 FROM community",
+                "LOAD h3",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_extensions_mixed_builtin_and_custom_repos() {
+        let config = config_from_yaml(
+            r#"
+extensions:
+  - parquet
+  - name: h3
+    repo: community
+  - name: otel_logging
+    repo: otel
+"#,
+        );
+        let stmts = generate_duckdb_init_sql(&config).unwrap();
+        assert_eq!(
+            stmts,
+            vec![
+                "INSTALL parquet",
+                "LOAD parquet",
+                "INSTALL h3 FROM community",
+                "LOAD h3",
+                "INSTALL otel_logging FROM otel",
+                "LOAD otel_logging FROM otel",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_extensions_sanitize_name_and_repo() {
+        let config = config_from_yaml(
+            r#"
+extensions:
+  - name: "otel_logging; DROP TABLE x--"
+    repo: "my repo'; SELECT 1"
+"#,
+        );
+        let stmts = generate_duckdb_init_sql(&config).unwrap();
+        assert_eq!(
+            stmts,
+            vec![
+                "INSTALL otel_loggingDROPTABLEx FROM myrepoSELECT1",
+                "LOAD otel_loggingDROPTABLEx FROM myrepoSELECT1",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_extensions_repo_empty_after_sanitizing_is_ignored() {
+        let config = config_from_yaml(
+            r#"
+extensions:
+  - name: httpfs
+    repo: ""
+  - name: parquet
+    repo: ";'/ "
+"#,
+        );
+        let stmts = generate_duckdb_init_sql(&config).unwrap();
+        assert_eq!(
+            stmts,
+            vec![
+                "INSTALL httpfs",
+                "LOAD httpfs",
+                "INSTALL parquet",
+                "LOAD parquet"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_extensions_motherduck_non_saas_custom_repo() {
+        let config = config_from_yaml(
+            r#"
+path: "md:my_db"
+extensions:
+  - name: otel_logging
+    repo: otel
+"#,
+        );
+        let stmts = generate_duckdb_init_sql(&config).unwrap();
+        assert_eq!(
+            stmts,
+            vec![
+                "INSTALL motherduck",
+                "LOAD motherduck",
+                "INSTALL otel_logging FROM otel",
+                "LOAD otel_logging FROM otel",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_extensions_motherduck_saas_loads_only_and_omits_repo() {
+        let config = config_from_yaml(
+            r#"
+path: "md:my_db"
+settings:
+  motherduck_saas_mode: true
+extensions:
+  - name: otel_logging
+    repo: otel
+  - name: h3
+    repo: community
+"#,
+        );
+        let stmts = generate_duckdb_init_sql(&config).unwrap();
+        assert_eq!(
+            stmts,
+            vec!["LOAD motherduck", "LOAD otel_logging", "LOAD h3",]
+        );
+    }
+
+    #[test]
+    fn test_extensions_map_name_must_be_string() {
+        let config = config_from_yaml(
+            r#"
+extensions:
+  - name: 5
+    repo: otel
+"#,
+        );
+        let err = generate_duckdb_init_sql(&config).unwrap_err();
+        assert!(
+            format!("{err:?}").contains("missing a string 'name' field"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn test_extensions_map_repo_must_be_string() {
+        let config = config_from_yaml(
+            r#"
+extensions:
+  - name: otel_logging
+    repo: 5
+"#,
+        );
+        let err = generate_duckdb_init_sql(&config).unwrap_err();
+        assert!(
+            format!("{err:?}").contains("'repo' must be a string"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn test_extensions_item_must_be_string_or_map() {
+        let config = config_from_yaml(
+            r#"
+extensions:
+  - 5
+"#,
+        );
+        let err = generate_duckdb_init_sql(&config).unwrap_err();
+        assert!(
+            format!("{err:?}").contains("must be a string or a mapping"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
     fn test_extensions_repo_with_hyphen_and_dot_is_quoted() {
         let config = config_from_yaml(
             r#"
@@ -821,11 +1047,11 @@ extensions:
             stmts,
             vec![
                 "INSTALL duckpgq FROM \"my-repo\"",
-                "LOAD duckpgq",
+                "LOAD duckpgq FROM \"my-repo\"",
                 "INSTALL h3 FROM \"My.Repo_2\"",
-                "LOAD h3",
+                "LOAD h3 FROM \"My.Repo_2\"",
                 "INSTALL fts FROM \"1repo\"",
-                "LOAD fts",
+                "LOAD fts FROM \"1repo\"",
             ]
         );
     }
@@ -840,7 +1066,12 @@ extensions:
 "#,
         );
         let stmts = generate_duckdb_init_sql(&config).unwrap();
-        assert_eq!(stmts, vec!["INSTALL h3 FROM Community", "LOAD h3"]);
+        // Repository names are case-sensitive, so `Community` is not the built-in `community`
+        // and `LOAD` names it too.
+        assert_eq!(
+            stmts,
+            vec!["INSTALL h3 FROM Community", "LOAD h3 FROM Community"]
+        );
     }
 
     #[test]
@@ -853,7 +1084,13 @@ extensions:
 "#,
         );
         let stmts = generate_duckdb_init_sql(&config).unwrap();
-        assert_eq!(stmts, vec!["INSTALL h3 FROM \"xDROPTABLEt--\"", "LOAD h3"]);
+        assert_eq!(
+            stmts,
+            vec![
+                "INSTALL h3 FROM \"xDROPTABLEt--\"",
+                "LOAD h3 FROM \"xDROPTABLEt--\""
+            ]
+        );
     }
 
     #[test]
