@@ -194,46 +194,91 @@ impl<'a> DuckDbTarget<'a> {
     }
 }
 
+/// One parsed `extensions:` entry: a bare name (`httpfs`) or a map with a
+/// required `name` and an optional repository to install from
+/// (`{name: duckpgq, repo: community}`), matching upstream dbt-duckdb.
+struct Extension<'a> {
+    name: &'a str,
+    repo: Option<&'a str>,
+}
+
 struct Extensions<'a> {
-    names: Vec<&'a str>,
+    items: Vec<Extension<'a>>,
 }
 
 impl<'a> Extensions<'a> {
     fn from_config(config: &'a AdapterConfig) -> Result<Self, AuthError> {
         match config.get("extensions") {
             Some(YmlValue::Sequence(seq, _)) => {
-                let names = seq
+                let items = seq
                     .iter()
                     .enumerate()
-                    .map(|(i, item)| {
-                        item.as_str().ok_or_else(|| {
-                            AuthError::config(format!(
-                                "extensions: item {i} must be a string, got {item:?}"
-                            ))
-                        })
+                    .map(|(i, item)| -> Result<Extension<'a>, AuthError> {
+                        match item {
+                            YmlValue::Mapping(map, _) => {
+                                let name = map
+                                    .get("name")
+                                    .and_then(|v| v.as_str())
+                                    .ok_or_else(|| {
+                                        AuthError::config(format!(
+                                            "extensions: item {i} is a mapping but is missing a string 'name' field, got {item:?}"
+                                        ))
+                                    })?;
+                                let repo = match map.get("repo") {
+                                    None => None,
+                                    Some(v) => Some(v.as_str().ok_or_else(|| {
+                                        AuthError::config(format!(
+                                            "extensions: item {i}: 'repo' must be a string, got {v:?}"
+                                        ))
+                                    })?),
+                                };
+                                Ok(Extension { name, repo })
+                            }
+                            _ => {
+                                let name = item.as_str().ok_or_else(|| {
+                                    AuthError::config(format!(
+                                        "extensions: item {i} must be a string or a mapping with 'name' and optional 'repo', got {item:?}"
+                                    ))
+                                })?;
+                                Ok(Extension { name, repo: None })
+                            }
+                        }
                     })
                     .collect::<Result<_, _>>()?;
-                Ok(Extensions { names })
+                Ok(Extensions { items })
             }
-            None => Ok(Extensions { names: vec![] }),
+            None => Ok(Extensions { items: vec![] }),
             Some(other) => Err(AuthError::config(format!(
                 "extensions: expected a sequence, got {other:?}"
             ))),
         }
     }
 
+    /// SQL-ready `(name, repo)` pairs. Names are sanitized and empty names are dropped;
+    /// repos are rendered by [`sql_repository_reference`], and an unusable repo is treated as absent.
+    fn sanitized(&self) -> Vec<(String, Option<String>)> {
+        self.items
+            .iter()
+            .map(|ext| {
+                (
+                    sanitize_identifier(ext.name),
+                    ext.repo.and_then(sql_repository_reference),
+                )
+            })
+            .filter(|(name, _)| !name.is_empty())
+            .collect()
+    }
+
     /// `INSTALL`/`LOAD` for the configured extensions (local/memory paths).
     fn render(&self) -> Vec<String> {
-        let names: Vec<String> = self
-            .names
-            .iter()
-            .map(|s| sanitize_identifier(s))
-            .filter(|s| !s.is_empty())
-            .collect();
+        let items = self.sanitized();
 
-        let mut out = Vec::with_capacity(names.len() * 2);
-        for name in &names {
-            out.push(format!("INSTALL {name}"));
+        let mut out = Vec::with_capacity(items.len() * 2);
+        for (name, repo) in &items {
+            match repo {
+                Some(repo) if !repo.is_empty() => out.push(format!("INSTALL {name} FROM {repo}")),
+                _ => out.push(format!("INSTALL {name}")),
+            }
             out.push(format!("LOAD {name}"));
         }
         out
@@ -243,28 +288,28 @@ impl<'a> Extensions<'a> {
     /// `install` is false under SaaS, where file access is locked at open and only `LOAD` can run.
     fn render_with_motherduck(&self, target: &DuckDbTarget<'_>) -> Vec<String> {
         let has_motherduck = self
-            .names
+            .items
             .iter()
-            .any(|s| s.eq_ignore_ascii_case("motherduck"));
+            .any(|ext| ext.name.eq_ignore_ascii_case("motherduck"));
 
-        let mut names: Vec<String> = if has_motherduck {
+        let mut items: Vec<(String, Option<String>)> = if has_motherduck {
             vec![]
         } else {
-            vec!["motherduck".to_owned()]
+            vec![("motherduck".to_owned(), None)]
         };
-        for ext in &self.names {
-            let sanitized = sanitize_identifier(ext);
-            if !sanitized.is_empty() {
-                names.push(sanitized);
-            }
-        }
+        items.extend(self.sanitized());
 
-        let mut out = Vec::with_capacity(names.len() * 2);
-        for name in &names {
+        let mut out = Vec::with_capacity(items.len() * 2);
+        for (name, repo) in &items {
             match target {
                 DuckDbTarget::MotherduckSaasBrowserLogin { .. }
                 | DuckDbTarget::MotherduckSaasTokenAuth { .. } => {}
-                _ => out.push(format!("INSTALL {name}")),
+                _ => match repo {
+                    Some(repo) if !repo.is_empty() => {
+                        out.push(format!("INSTALL {name} FROM {repo}"))
+                    }
+                    _ => out.push(format!("INSTALL {name}")),
+                },
             }
             out.push(format!("LOAD {name}"));
         }
@@ -564,6 +609,30 @@ fn sanitize_identifier(name: &str) -> String {
         .collect()
 }
 
+/// Render a DuckDB repository name for use after `FROM` in `INSTALL`.
+///
+/// Repository names are case-sensitive and may contain the characters GitHub allows in a
+/// repository name: ASCII letters, digits, `_`, `-` and `.`. Anything else is dropped
+/// (SQL injection prevention). A name that is not a plain identifier (for example `my-repo`
+/// or `my.repo`) is emitted as a double-quoted identifier, since `FROM my-repo` is a parse
+/// error in DuckDB. Returns `None` when nothing usable is left.
+fn sql_repository_reference(name: &str) -> Option<String> {
+    let name: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        .collect();
+    if name.is_empty() {
+        return None;
+    }
+    let is_plain_identifier = !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if is_plain_identifier {
+        Some(name)
+    } else {
+        Some(format!("\"{name}\""))
+    }
+}
+
 /// Escape single quotes for SQL string literals (`'` → `''`).
 fn escape_single_quotes(s: &str) -> String {
     s.replace('\'', "''")
@@ -640,6 +709,164 @@ extensions:
                 "LOAD parquet",
             ]
         );
+    }
+
+    // dbt-core#14451 / dbt#16884: map-form extension entries ({name, repo})
+    // are the documented dbt-duckdb way to install community extensions.
+    #[test]
+    fn test_extensions_as_map_with_repo() {
+        let config = config_from_yaml(
+            r#"
+extensions:
+  - name: duckpgq
+    repo: community
+"#,
+        );
+        let stmts = generate_duckdb_init_sql(&config).unwrap();
+        assert_eq!(
+            stmts,
+            vec!["INSTALL duckpgq FROM community", "LOAD duckpgq"]
+        );
+    }
+
+    #[test]
+    fn test_extensions_mixed_strings_and_maps() {
+        let config = config_from_yaml(
+            r#"
+extensions:
+  - httpfs
+  - name: duckpgq
+    repo: community
+  - parquet
+"#,
+        );
+        let stmts = generate_duckdb_init_sql(&config).unwrap();
+        assert_eq!(
+            stmts,
+            vec![
+                "INSTALL httpfs",
+                "LOAD httpfs",
+                "INSTALL duckpgq FROM community",
+                "LOAD duckpgq",
+                "INSTALL parquet",
+                "LOAD parquet",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_extensions_map_without_repo_uses_plain_install() {
+        let config = config_from_yaml(
+            r#"
+extensions:
+  - name: httpfs
+"#,
+        );
+        let stmts = generate_duckdb_init_sql(&config).unwrap();
+        assert_eq!(stmts, vec!["INSTALL httpfs", "LOAD httpfs"]);
+    }
+
+    #[test]
+    fn test_extensions_map_missing_name_is_error() {
+        let config = config_from_yaml(
+            r#"
+extensions:
+  - repo: community
+"#,
+        );
+        let err = generate_duckdb_init_sql(&config).unwrap_err();
+        assert!(
+            format!("{err:?}").contains("missing a string 'name' field"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn test_extensions_motherduck_auto_inject_with_map_form() {
+        let config = config_from_yaml(
+            r#"
+path: "md:my_db"
+extensions:
+  - name: duckpgq
+    repo: community
+"#,
+        );
+        let stmts = generate_duckdb_init_sql(&config).unwrap();
+        assert_eq!(
+            stmts,
+            vec![
+                "INSTALL motherduck",
+                "LOAD motherduck",
+                "INSTALL duckpgq FROM community",
+                "LOAD duckpgq",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_extensions_repo_with_hyphen_and_dot_is_quoted() {
+        let config = config_from_yaml(
+            r#"
+extensions:
+  - name: duckpgq
+    repo: my-repo
+  - name: h3
+    repo: My.Repo_2
+  - name: fts
+    repo: 1repo
+"#,
+        );
+        let stmts = generate_duckdb_init_sql(&config).unwrap();
+        assert_eq!(
+            stmts,
+            vec![
+                "INSTALL duckpgq FROM \"my-repo\"",
+                "LOAD duckpgq",
+                "INSTALL h3 FROM \"My.Repo_2\"",
+                "LOAD h3",
+                "INSTALL fts FROM \"1repo\"",
+                "LOAD fts",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_extensions_repo_keeps_case() {
+        let config = config_from_yaml(
+            r#"
+extensions:
+  - name: h3
+    repo: Community
+"#,
+        );
+        let stmts = generate_duckdb_init_sql(&config).unwrap();
+        assert_eq!(stmts, vec!["INSTALL h3 FROM Community", "LOAD h3"]);
+    }
+
+    #[test]
+    fn test_extensions_repo_injection_is_neutralized() {
+        let config = config_from_yaml(
+            r#"
+extensions:
+  - name: h3
+    repo: 'x"; DROP TABLE t; --'
+"#,
+        );
+        let stmts = generate_duckdb_init_sql(&config).unwrap();
+        assert_eq!(stmts, vec!["INSTALL h3 FROM \"xDROPTABLEt--\"", "LOAD h3"]);
+    }
+
+    #[test]
+    fn test_extensions_repo_with_no_usable_characters_is_ignored() {
+        let config = config_from_yaml(
+            r#"
+extensions:
+  - name: h3
+    repo: ";'/ "
+"#,
+        );
+        let stmts = generate_duckdb_init_sql(&config).unwrap();
+        assert_eq!(stmts, vec!["INSTALL h3", "LOAD h3"]);
     }
 
     #[test]
