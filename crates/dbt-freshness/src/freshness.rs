@@ -51,6 +51,7 @@ use dbt_telemetry::{
 };
 use futures::future::join_all;
 use itertools::Itertools;
+use minijinja::value::{OverlayMap, Value};
 use std::collections::HashMap;
 use std::path::Path;
 use std::{
@@ -217,8 +218,8 @@ async fn measure_query_based_freshness(
     if !loaded_at_field.is_empty() {
         let filter = node.get_freshness_filter().unwrap_or("");
         match calculate_freshness(
-            &loaded_at_field.escape_default().to_string(),
-            &filter.escape_default().to_string(),
+            loaded_at_field,
+            filter,
             node,
             adapter_type,
             jinja_env,
@@ -316,13 +317,19 @@ pub async fn calculate_freshness(
         .ok_or_else(|| unexpected_fs_err!("{} needs a relation name", node.kind_label()))?
         .as_str();
     let macro_expr = if filter.is_empty() {
-        format!("collect_freshness('{relation}', '{loaded_at_field}').table")
+        "collect_freshness(__dbt_freshness_relation, __dbt_freshness_loaded_at_field).table"
     } else {
-        format!("collect_freshness('{relation}', '{loaded_at_field}', '{filter}').table")
+        "collect_freshness(__dbt_freshness_relation, __dbt_freshness_loaded_at_field, __dbt_freshness_filter).table"
     };
+    let macro_args = [
+        ("__dbt_freshness_relation", relation),
+        ("__dbt_freshness_loaded_at_field", loaded_at_field),
+        ("__dbt_freshness_filter", filter),
+    ];
 
     calculate_freshness_common(
-        &macro_expr,
+        macro_expr,
+        &macro_args,
         node,
         adapter_type,
         jinja_env,
@@ -434,14 +441,14 @@ pub async fn calculate_freshness_custom_sql(
         })
         .await??
     };
-    // Insert loaded_at_query as an escaped string
-    let macro_expr = format!(
-        "collect_freshness_custom_sql('{relation}', '{}').table",
-        rendered_query.escape_default()
-    );
+    let macro_args = [
+        ("__dbt_freshness_relation", relation),
+        ("__dbt_freshness_loaded_at_query", rendered_query.as_str()),
+    ];
 
     calculate_freshness_common(
-        &macro_expr,
+        "collect_freshness_custom_sql(__dbt_freshness_relation, __dbt_freshness_loaded_at_query).table",
+        &macro_args,
         node,
         adapter_type,
         jinja_env,
@@ -457,7 +464,8 @@ pub async fn calculate_freshness_custom_sql(
 #[allow(clippy::too_many_arguments)]
 #[tracing::instrument(skip_all, level = "trace")]
 async fn calculate_freshness_common(
-    macro_expr: &str,
+    macro_expr: &'static str,
+    macro_args: &[(&str, &str)],
     node: &dyn FreshnessNodeRef,
     adapter_type: AdapterType,
     jinja_env: &Arc<JinjaEnv>,
@@ -479,14 +487,21 @@ async fn calculate_freshness_common(
         dependencies,
     );
 
+    // The user's strings reach the macro as context variables, not as literals
+    // in the expression source, so they never go through Jinja string escaping.
+    let mut context = OverlayMap::extending(&Value::from_serialize(&context));
+    for (name, value) in macro_args {
+        context.insert(*name, Value::from(*value));
+    }
+    let context = Value::from_object(context);
+
     // The `collect_freshness` macros query the warehouse, so the expression has
     // to be evaluated on the blocking pool: every database connection must be
     // created by a `dbt-runtime` worker thread.
     let table = {
         let jinja_env = Arc::clone(jinja_env);
-        let macro_expr = macro_expr.to_owned();
         run_blocking_task_operation(move || {
-            let expr = jinja_env.compile_expression(&macro_expr)?;
+            let expr = jinja_env.compile_expression(macro_expr)?;
             expr.eval(&context, &[])?
                 .downcast_object::<AgateTable>()
                 .ok_or_else(|| unexpected_fs_err!("Agate table expected"))
@@ -499,7 +514,7 @@ async fn calculate_freshness_common(
     // check if table has one row and 2 columns, if not raise an error
     if batch.num_rows() != 1 || batch.num_columns() != 2 {
         return err!(
-            code => ErrorCode::Unexpected,
+            code => ErrorCode::FreshnessConfigInvalid,
             loc => node.get_node_path(NodePathKind::Definition, io_args.in_dir.as_path(), io_args.out_dir.as_path()).into_owned(),
             "{} '{}' freshness result table should have 1 row and 2 columns, but got {} rows and {} columns",
             node.kind_label(),
@@ -1079,7 +1094,7 @@ async fn run_freshness_with_spans(
                 .remove(&node.common().unique_id)
                 .unwrap_or_else(|| {
                     fs_err!(
-                        code => ErrorCode::Unexpected,
+                        code => ErrorCode::FreshnessMetadataWarning,
                         loc => node.common().name_span.start.clone(),
                         "Could not find freshness information for {kind} '{}'. Please verify that you have access to view metadata for this {kind} in the warehouse.",
                         node.common().unique_id
@@ -1217,7 +1232,7 @@ fn validate_and_extract_timestamp_column(
         DataType::Timestamp(_, Some(_)) => Ok(batch.column(column_index).clone()),
         _ => {
             err!(
-                code => ErrorCode::Unexpected,
+                code => ErrorCode::ColumnTypeMismatch,
                 loc => node.get_node_path(NodePathKind::Definition, io_args.in_dir.as_path(), io_args.out_dir.as_path()).into_owned(),
                 "{} '{}' {} should have a timestamp type, but got {} type",
                 node.kind_label(),
@@ -1428,7 +1443,7 @@ fn build_artifact(
     let generated_at: DateTime<Utc> = Utc::now();
     let metadata = FreshnessResultsMetadata {
         dbt_schema_version: dbt_schema_version.to_string(),
-        dbt_version: env!("CARGO_PKG_VERSION").to_string(),
+        dbt_version: dbt_common::version::dbt_version().to_string(),
         generated_at,
         invocation_id: invocation_id.to_string(),
         invocation_started_at: None,
@@ -2300,5 +2315,29 @@ mod tests {
         node.__source_attr__.loaded_at_field = Some(String::new());
         node.__source_attr__.loaded_at_query = Some(String::new());
         assert!(!collects_freshness_during_build(&node));
+    }
+
+    #[test]
+    fn non_timestamp_column_is_column_type_mismatch() {
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            arrow::datatypes::Field::new("loaded_at", DataType::Int64, false),
+        ]));
+        let batch = arrow::record_batch::RecordBatch::try_new(
+            schema,
+            vec![Arc::new(arrow::array::Int64Array::from(vec![1_i64]))],
+        )
+        .unwrap();
+
+        let node = metadata_source("my_source");
+        let err = validate_and_extract_timestamp_column(
+            &batch,
+            0,
+            &node,
+            "loaded_at",
+            &IoArgs::default(),
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ColumnTypeMismatch);
     }
 }
