@@ -2,7 +2,9 @@ use dbt_common::FsResult;
 use dbt_common::constants::DBT_PROJECT_YML;
 use dbt_common::tracing::dbt_emit::emit_warn_log_from_fs_error;
 use dbt_common::{ErrorCode, fs_err};
-use dbt_jinja_utils::serde::{into_typed_with_jinja, value_from_file};
+use dbt_jinja_utils::serde::{
+    into_typed_with_jinja, project::into_dbt_project_with_jinja, value_from_file,
+};
 use dbt_jinja_utils::{Var, jinja_environment::JinjaEnv, phases::parse::build_resolve_context};
 use dbt_schemas::schemas::project::DbtProject;
 use dbt_schemas::schemas::project::{
@@ -392,7 +394,7 @@ pub fn load_project_yml(
     strip_package_flags(&mut yml_to_type, dependency_package_name);
 
     // Parse the template without vars using Jinja
-    let mut dbt_project: DbtProject = into_typed_with_jinja(
+    let mut dbt_project = into_dbt_project_with_jinja(
         yml_to_type,
         false,
         env,
