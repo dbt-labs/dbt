@@ -1846,6 +1846,15 @@ impl DbtProjectCompilation {
             let mut run_task_args =
                 RunTasksArgs::from_eval_args(arg, feature_stack.cli.fail_fast.clone())
                     .with_resolved_profile(&self.resolved_state.dbt_profile);
+            if dbt_flags::WRITE_RENDER_TRACE.enabled() {
+                run_task_args.render_trace_live_ids = Some(
+                    self.resolved_state
+                        .nodes
+                        .iter()
+                        .map(|(id, _)| id.clone())
+                        .collect(),
+                );
+            }
             run_task_args.optimize_tests = optimize_tests;
             run_task_args.sample_renaming = BTreeMap::new();
             run_task_args.previous_batch_results = previous_batch_results;

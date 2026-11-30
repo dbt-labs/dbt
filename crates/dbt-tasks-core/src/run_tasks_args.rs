@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 
@@ -132,6 +132,8 @@ pub struct RunTasksArgs {
     /// task can find it — `EvalArgs::metadata_dir()` is not reachable from the task layer, and
     /// deriving it from `out_dir` would silently ignore the override.
     pub metadata_dir: PathBuf,
+    /// Complete parse inventory used to prune retained traces independently of selection.
+    pub render_trace_live_ids: Option<HashSet<String>>,
     /// Resolved index directory (`--index-dir` or `<out_dir>/index`). See `metadata_dir`.
     pub index_dir: PathBuf,
     /// `show --query-id <id>`: fetch a previously completed LakeCompute query's
@@ -145,6 +147,7 @@ impl RunTasksArgs {
             command: arg.command,
             io: arg.io.clone(),
             metadata_dir: arg.metadata_dir(),
+            render_trace_live_ids: None,
             index_dir: arg.index_dir(),
             query_id: arg.query_id.clone(),
             profile: arg.profile.clone(),

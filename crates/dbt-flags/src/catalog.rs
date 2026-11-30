@@ -170,6 +170,20 @@ pub static LIST_UDFS: FlagDef = FlagDef {
     docs_url: None,
 };
 
+/// Export execution provenance from the real model Jinja render.
+pub static WRITE_RENDER_TRACE: FlagDef = FlagDef {
+    name: "write_render_trace",
+    description: "Write experimental model render-provenance artifacts.",
+    stage: Stage::Experimental,
+    default: false,
+    remote: Remote::Never,
+    aliases: &[],
+    legacy_env: &[],
+    tracking: None,
+    remove_by: None,
+    docs_url: None,
+};
+
 /// Every flag declared in this crate.
 pub static ALL: &[&FlagDef] = &[
     &GIT_DEPS_FAST_PATH,
@@ -183,6 +197,7 @@ pub static ALL: &[&FlagDef] = &[
     &MULTI_ADAPTER,
     &LOCAL_UNIT_TESTS,
     &LIST_UDFS,
+    &WRITE_RENDER_TRACE,
 ];
 
 #[cfg(test)]
