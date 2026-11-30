@@ -1,14 +1,14 @@
 use crate::{AdapterConfig, Auth, AuthError, AuthWarningPrinter, auth_configure_pipeline};
 use database::Builder as DatabaseBuilder;
 use dbt_adbc::duration::parse_duration;
-use dbt_adbc::{Backend, database, mysql};
+use dbt_adbc::{Backend, database};
 use std::borrow::Cow;
 use std::time::Duration;
 
-// The ADBC MySQL driver rejects a URI without a host, so dbt picks the default.
+// The ADBC MariaDB driver rejects a URI without a host, so dbt picks the default.
 const DEFAULT_HOST: &str = "localhost";
 // The driver appends `:3306` to a URI host without a port:
-// https://github.com/adbc-drivers/mysql/blob/4f13448fc0e1612c1692a97eaa139801b518b5d9/go/db_factory.go#L177-L181
+// https://github.com/adbc-drivers/mariadb/blob/5ad92f7eb6fa33b7f4317acf25b587907cd55bc3/go/db_factory.go#L181-L185
 const DEFAULT_PORT: &str = "3306";
 // An unset or zero `timeout` means no dial timeout in go-sql-driver:
 // https://github.com/go-sql-driver/mysql/blob/7ca26e801d130be8be84c1e265be71784f6f70c1/connector.go#L92
@@ -83,9 +83,9 @@ impl<'a> MariaDbAuthIR<'a> {
                 // exist yet, and dbt always renders `schema`.`identifier`.
                 // An IPv6 host needs brackets in a URI.
                 let uri = if host.contains(':') && !host.starts_with('[') {
-                    format!("mysql://[{host}]:{port}/?tls={tls}&timeout={connect_timeout}")
+                    format!("mariadb://[{host}]:{port}/?tls={tls}&timeout={connect_timeout}")
                 } else {
-                    format!("mysql://{host}:{port}/?tls={tls}&timeout={connect_timeout}")
+                    format!("mariadb://{host}:{port}/?tls={tls}&timeout={connect_timeout}")
                 };
 
                 builder.with_parse_uri(uri)?;
@@ -131,10 +131,9 @@ fn parse_auth<'a>(
 
 fn apply_connection_args(
     _config: &AdapterConfig,
-    mut builder: DatabaseBuilder,
+    builder: DatabaseBuilder,
     _warning_printer: &dyn AuthWarningPrinter,
 ) -> Result<DatabaseBuilder, AuthError> {
-    builder.with_named_option(mysql::VENDOR, mysql::VENDOR_MARIADB)?;
     Ok(builder)
 }
 
@@ -150,7 +149,7 @@ impl MariaDbAuth {
 
 impl Auth for MariaDbAuth {
     fn backend(&self) -> Backend {
-        Backend::MySQL
+        Backend::MariaDB
     }
 
     fn configure(&self, config: &AdapterConfig) -> Result<database::Builder, AuthError> {
@@ -161,7 +160,7 @@ impl Auth for MariaDbAuth {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_options::{other_option_value, uri_value};
+    use crate::test_options::uri_value;
     use dbt_test_primitives::assert_contains;
     use dbt_yaml::Mapping;
 
@@ -183,11 +182,7 @@ mod tests {
         let builder = configure(base_config()).expect("configure");
 
         let uri = uri_value(&builder);
-        assert_eq!(uri, "mysql://localhost:3306/?tls=preferred&timeout=0s");
-        assert_eq!(
-            other_option_value(&builder, mysql::VENDOR),
-            Some(mysql::VENDOR_MARIADB)
-        );
+        assert_eq!(uri, "mariadb://localhost:3306/?tls=preferred&timeout=0s");
     }
 
     #[test]
@@ -200,7 +195,7 @@ mod tests {
         let builder = configure(config).expect("configure");
 
         let uri = uri_value(&builder);
-        assert_contains!(&uri, "mysql://db.internal:3307/?");
+        assert_contains!(&uri, "mariadb://db.internal:3307/?");
         assert_contains!(&uri, "&timeout=10s");
     }
 
@@ -242,7 +237,7 @@ mod tests {
 
         let builder = configure(config).expect("configure");
 
-        assert_contains!(&uri_value(&builder), "mysql://[::1]:3306/?");
+        assert_contains!(&uri_value(&builder), "mariadb://[::1]:3306/?");
     }
 
     #[test]

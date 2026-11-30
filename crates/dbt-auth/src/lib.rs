@@ -89,7 +89,7 @@ pub fn auth_for_backend_with_warnings(
         Backend::ClickHouse => Box::new(clickhouse::ClickHouseAuth::new(warning_printer)),
         Backend::Athena => Box::new(athena::AthenaAuth::new(warning_printer)),
         Backend::Exasol => Box::new(exasol::ExasolAuth::new(warning_printer)),
-        Backend::MySQL => Box::new(mariadb::MariaDbAuth::new(warning_printer)),
+        Backend::MariaDB => Box::new(mariadb::MariaDbAuth::new(warning_printer)),
         Backend::Trino => unimplemented!("trino backend authentication"),
         Backend::MotherDuck => Box::new(motherduck::MotherDuckAuth::new(warning_printer)),
         Backend::Generic { .. } => unimplemented!("generic backend authentication"),

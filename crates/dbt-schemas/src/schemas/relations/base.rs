@@ -648,7 +648,7 @@ pub trait BaseRelation: BaseRelationProperties + Any + Send + Sync + fmt::Debug 
             // Exasol and MariaDB datetime literals take no time-zone offset; strip the
             // (always +00:00) offset and 'T' from the UTC rfc3339 boundary. The ADBC
             // driver sets the MariaDB session time zone to UTC:
-            // https://github.com/adbc-drivers/mysql/blob/4f13448fc0e1612c1692a97eaa139801b518b5d9/go/db_factory.go#L84-L93
+            // https://github.com/adbc-drivers/mariadb/blob/5ad92f7eb6fa33b7f4317acf25b587907cd55bc3/go/db_factory.go#L61-L88
             adapter_type @ (AdapterType::Exasol | AdapterType::MariaDB) => {
                 let prefix = match adapter_type {
                     AdapterType::Exasol => "TIMESTAMP ",

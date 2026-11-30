@@ -17,7 +17,7 @@ mod tests {
     use dbt_adbc::{
         Backend, Connection, Database, Driver, Statement, athena, bigquery, connection,
         database::{self, LogLevel},
-        driver, mysql, salesforce, snowflake,
+        driver, salesforce, snowflake,
     };
     use std::collections::HashSet;
     use std::env;
@@ -165,18 +165,17 @@ mod tests {
                     .with_password(password);
                 Ok(builder)
             }
-            Backend::MySQL => {
+            Backend::MariaDB => {
                 let mut builder = database::Builder::new(backend);
-                let uri = env::var("ADBC_MYSQL_URI")
-                    .unwrap_or_else(|_| "mysql://localhost:3306/?tls=preferred".to_owned());
+                let uri = env::var("ADBC_MARIADB_URI")
+                    .unwrap_or_else(|_| "mariadb://localhost:3306/?tls=preferred".to_owned());
                 let username =
-                    env::var("ADBC_MYSQL_USERNAME").unwrap_or_else(|_| "root".to_owned());
-                let password = env::var("ADBC_MYSQL_PASSWORD").unwrap_or_default();
+                    env::var("ADBC_MARIADB_USERNAME").unwrap_or_else(|_| "root".to_owned());
+                let password = env::var("ADBC_MARIADB_PASSWORD").unwrap_or_default();
                 builder
                     .with_parse_uri(uri)?
                     .with_username(username)
-                    .with_password(password)
-                    .with_named_option(mysql::VENDOR, mysql::VENDOR_MARIADB)?;
+                    .with_password(password);
                 Ok(builder)
             }
             Backend::Trino => unimplemented!("trino backend database builder in tests"),
@@ -301,7 +300,7 @@ mod tests {
                 | Backend::Databricks
                 | Backend::DuckDB
                 | Backend::DuckDBExtended
-                | Backend::MySQL => {
+                | Backend::MariaDB => {
                     assert_eq!(batch.column(0).as_primitive::<Int32Type>().value(0), 42);
                 }
                 Backend::ClickHouse => {
@@ -895,9 +894,9 @@ mod tests {
         execute_statement(Backend::Exasol)
     }
 
-    #[test_with::env(ADBC_MYSQL_URI)]
+    #[test_with::env(ADBC_MARIADB_URI)]
     #[test]
-    fn statement_execute_mysql() -> Result<()> {
-        execute_statement(Backend::MySQL)
+    fn statement_execute_mariadb() -> Result<()> {
+        execute_statement(Backend::MariaDB)
     }
 }

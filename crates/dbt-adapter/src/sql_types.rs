@@ -624,7 +624,7 @@ pub const fn get_field_sql_type_metadata_key(adapter_type: AdapterType) -> &'sta
         AdapterType::ClickHouse => CLICKHOUSE_METADATA_SQL_TYPE_KEY,
         AdapterType::Exasol => "DATA_TYPE",
         // The key the ADBC driver sets:
-        // https://github.com/adbc-drivers/mysql/blob/4f13448fc0e1612c1692a97eaa139801b518b5d9/go/mysql.go#L129
+        // https://github.com/adbc-drivers/mariadb/blob/5ad92f7eb6fa33b7f4317acf25b587907cd55bc3/go/mariadb.go#L234
         // `original_type_string` does not read it for MariaDB: the value is a
         // bare type name (`DECIMAL`, `DATETIME`) without length or precision,
         // which the Arrow type carries.

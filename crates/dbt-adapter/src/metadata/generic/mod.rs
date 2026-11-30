@@ -180,7 +180,7 @@ impl MetadataAdapter for GenericMetadataAdapter {
 
         // A 2-part name system (dbt `database` is a placeholder). The Arrow
         // schema comes straight from a zero-row probe: the Exasol driver
-        // (exarrow-rs >= 0.12.7) and the MySQL driver return the result-set
+        // (exarrow-rs >= 0.12.7) and the MariaDB driver return the result-set
         // schema even for empty results, so no string-based type parsing is
         // needed. The probe
         // must render the name exactly as materializations do (quote policy

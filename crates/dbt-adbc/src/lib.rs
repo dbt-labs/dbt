@@ -48,7 +48,6 @@ pub mod clickhouse;
 pub mod databricks;
 pub mod lake_compute;
 pub mod motherduck;
-pub mod mysql;
 pub mod redshift;
 pub mod salesforce;
 pub mod snowflake;
