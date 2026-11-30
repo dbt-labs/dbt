@@ -1,0 +1,36 @@
+name: Community PR Label Prep
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  determine-community-pr:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Determine labels and save metadata
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        if: |
+          (
+            github.event.pull_request.draft == false
+            && !contains(github.event.pull_request.labels.*.name, 'community')
+            && github.event.pull_request.user.type != 'Bot'
+            && github.event.pull_request.author_association != 'OWNER'
+            && github.event.pull_request.author_association != 'MEMBER'
+            && github.event.pull_request.user.login != 'dependabot[bot]'
+            && github.event.pull_request.user.login != 'fa-assistant'
+            && github.event.pull_request.user.login != 'FishtownBuildBot' 
+          )
+        run: |
+          mkdir -p label-data
+          echo "$PR_NUMBER" > label-data/issue_number.txt
+
+      - name: Upload label metadata
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # actions/upload-artifact@v7.0.2
+        with:
+          name: issue-labels
+          path: label-data/
+          retention-days: 1
