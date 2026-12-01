@@ -397,6 +397,7 @@ aws-sdk-secretsmanager = { version = "1.63.0", default-features = false, feature
   "default-https-client",
   "rt-tokio",
 ] }
+aws-smithy-checksums = "0.64"
 aws-smithy-types = ">=1.4, <1.7.0"
 
 # arrow + parquet
