@@ -102,7 +102,8 @@ jobs:
         env:
           SLACK_PR_WEBHOOK_URL: ${{ secrets.SLACK_NEW_PRS_WEBHOOK }}
         run: |
-          curl -X POST -H 'Content-type: application/json' \
+          curl --fail-with-body --silent --show-error \
+          -X POST -H 'Content-type: application/json' \
           --data "{
             \"message\": \"*New PR Opened:* https://github.com/dbt-labs/dbt/pull/${{ env.ISSUE_NUMBER }} \"
           }" \
@@ -114,7 +115,8 @@ jobs:
         env:
           SLACK_ISSUES_WEBHOOK_URL: ${{ secrets.SLACK_NEW_ISSUES_WEBHOOK }}
         run: |
-          curl -X POST -H 'Content-type: application/json' \
+          curl --fail-with-body --silent --show-error \
+          -X POST -H 'Content-type: application/json' \
           --data "{
             \"message\": \"*New Issue Opened:* https://github.com/dbt-labs/dbt/issues/${{ env.ISSUE_NUMBER }} \"
           }" \
