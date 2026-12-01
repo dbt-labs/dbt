@@ -49,7 +49,7 @@ jobs:
             
             // Exit if file is empty - indicates a non-community PR
             const stats = fs.statSync(path.join(process.env.ARTIFACT_DIR, 'issue_number.txt'));
-            if (stats.size < 1) {
+            if (stats.size < 2) {
               return;
             }
             
@@ -63,10 +63,26 @@ jobs:
             }
             core.exportVariable('ISSUE_NUMBER', prNumber);
 
+      # Avoid race conditions by checking if it's already labeled
+      # Also fails if the issue ID doesn't exist in the repo
+      - name: Check existing labels
+        id: check-label
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # actions/github-script@v9.0.0
+        if: env.ISSUE_NUMBER != ''
+        with:
+          script: |
+            const issueNumber = process.env.ISSUE_NUMBER;
+            const { data: labels } = await github.rest.issues.listLabelsOnIssue({
+              owner: 'dbt-labs',
+              repo: 'dbt',
+              issue_number: issueNumber,
+            });
+            // Return if already labeled
+            return labels.some(label => label.name === 'community');
 
       - name: Apply labels via GitHub API
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # actions/github-script@v9.0.0
-        if: env.ISSUE_NUMBER != ''
+        if: env.ISSUE_NUMBER != '' && steps.check-label.outputs.result == 'false'
         env:
           LABELS: ${{ github.event.workflow_run.event == 'pull_request' && env.COMMUNITY_PR_LABELS || github.event.workflow_run.event == 'issues' && env.COMMUNITY_ISSUE_LABELS }}
         with:
@@ -82,7 +98,7 @@ jobs:
 
       # Sends to the feed-dbt-oss-prs workflow's webhook
       - name: Send Slack notification for new PR
-        if: env.ISSUE_NUMBER != '' && github.event.workflow_run.event == 'pull_request'
+        if: env.ISSUE_NUMBER != '' && steps.check-label.outputs.result == 'false' && github.event.workflow_run.event == 'pull_request'
         env:
           SLACK_PR_WEBHOOK_URL: ${{ secrets.SLACK_NEW_PRS_WEBHOOK }}
         run: |
@@ -94,7 +110,7 @@ jobs:
 
       # Sends to the feed-dbt-oss-issues workflow's webhook
       - name: Send Slack notification for new issue
-        if: env.ISSUE_NUMBER != '' && github.event.workflow_run.event == 'issues'
+        if: env.ISSUE_NUMBER != '' && steps.check-label.outputs.result == 'false' && github.event.workflow_run.event == 'issues'
         env:
           SLACK_ISSUES_WEBHOOK_URL: ${{ secrets.SLACK_NEW_ISSUES_WEBHOOK }}
         run: |
