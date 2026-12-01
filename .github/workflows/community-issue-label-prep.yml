@@ -15,7 +15,12 @@ jobs:
   determine-community-issue:
     runs-on: ubuntu-latest
     steps:
-      - name: Determine labels and save metadata
+      - name: Create artifact
+        run: |
+          mkdir -p label-data
+          touch label-data/issue_number.txt
+
+      - name: Determine labels and save metadata for community issue
         env:
           ISSUE_NUMBER: ${{ github.event.issue.number }}
         if: |
@@ -29,13 +34,11 @@ jobs:
             && github.event.issue.user.login != 'fa-assistant'
             && github.event.issue.user.login != 'FishtownBuildBot'
           )
-        run: |
-          mkdir -p label-data
-          echo "$ISSUE_NUMBER" > label-data/issue_number.txt
+        run: echo "$ISSUE_NUMBER" > label-data/issue_number.txt
 
       - name: Upload label metadata
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # actions/upload-artifact@v7.0.2
         with:
           name: issue-labels
           path: label-data/
-          retention-days: 1
+          retention-days: 2

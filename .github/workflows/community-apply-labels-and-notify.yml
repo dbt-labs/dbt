@@ -25,6 +25,7 @@ jobs:
         github.event.workflow_run.conclusion == 'success'
         && (github.event.workflow_run.event == 'pull_request'
         || github.event.workflow_run.event == 'issues')
+      )
     runs-on: ubuntu-latest
     steps:
       - name: Download label artifact
@@ -43,7 +44,13 @@ jobs:
           script: |
             const fs = require('fs');
             const path = require('path');
-
+            
+            // Exit if file is empty - indicates a non-community PR
+            const stats = fs.statSync(path.join(process.env.ARTIFACT_DIR, 'issue_number.txt'));
+            if (stats.size < 1) {
+              return;
+            }
+            
             const prRaw = fs.readFileSync(path.join(process.env.ARTIFACT_DIR, 'issue_number.txt'), 'utf8').trim();
 
             // Strictly validate untrusted inputs before use
