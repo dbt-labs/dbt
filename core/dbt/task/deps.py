@@ -76,7 +76,7 @@ def _root_package_identities(root_packages: Iterable[Any]) -> Set[PackageIdentit
     the rendered subdirectory (see GitPinnedPackage.to_dict). Pairing the raw
     identifier with the rendered subdirectory lets a root-declared entry still
     match its lock entry when the subdirectory uses env_var."""
-    identities = set()
+    identities: Set[PackageIdentity] = set()
     for package in root_packages:
         unrendered = getattr(package, "unrendered", None) or {}
         key = _identifier_key(unrendered)
