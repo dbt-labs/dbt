@@ -300,13 +300,15 @@ impl BigqueryPartitionConfig {
     ) -> Result<MinijinjaValue, MinijinjaError> {
         let alias = self.get_alias(args)?;
 
-        // At interval 1 every value is a bucket start. BigQuery can prune on the bare column.
-        // https://cloud.google.com/bigquery/docs/querying-partitioned-tables#query_an_integer-range_partitioned_table
         if self.data_type == "int64"
             && let Ok(range) = self.range()
-            && range.interval != 1
         {
             let column = self.render(alias)?;
+            // At interval 1 every value is a bucket start. BigQuery can prune on the bare column.
+            // https://cloud.google.com/bigquery/docs/querying-partitioned-tables#query_an_integer-range_partitioned_table
+            if range.interval == 1 {
+                return Ok(column);
+            }
             let column = column.as_str().unwrap();
             return Ok(MinijinjaValue::from(format!(
                 "({column} - MOD({column} - {}, {}))",
