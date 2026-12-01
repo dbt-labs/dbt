@@ -1,0 +1,48 @@
+# Extracts the issue number for newly opened PRs from community members.
+# This runs on every newly opened PR so for security purposes, this workflow
+# has read-only access. It extracts the issue number which is then used by the
+# community-apply-labels-and-notify.yml workflow to tag the PR and notify Slack.
+
+name: Community PR Label Prep
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  determine-community-pr:
+    runs-on: ubuntu-latest
+    steps:
+      # Always create and upload the artifact even if it's not a
+      # community PR - this workflow will still succeed even if
+      # the PR isn't from the community, so this ensures the
+      # downstream workflow will always have a file to read
+      - name: Create artifact
+        run: |
+          mkdir -p label-data
+          touch label-data/issue_number.txt
+
+      - name: Determine labels and save metadata
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        if: |
+          (
+            github.event.pull_request.draft == false
+            && !contains(github.event.pull_request.labels.*.name, 'community')
+            && github.event.pull_request.user.type != 'Bot'
+            && github.event.pull_request.author_association != 'OWNER'
+            && github.event.pull_request.author_association != 'MEMBER'
+            && github.event.pull_request.user.login != 'dependabot[bot]'
+            && github.event.pull_request.user.login != 'fa-assistant'
+            && github.event.pull_request.user.login != 'FishtownBuildBot' 
+          )
+        run: echo "$PR_NUMBER" > label-data/issue_number.txt
+
+      - name: Upload label metadata
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # actions/upload-artifact@v7.0.2
+        with:
+          name: issue-labels
+          path: label-data/
+          retention-days: 2
