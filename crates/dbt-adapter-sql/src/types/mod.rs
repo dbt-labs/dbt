@@ -395,6 +395,8 @@ pub enum SqlType {
     Double,
     /// (DECIMAL | NUMERIC) [ '(' precision [ ',' scale ] ')' ]
     Numeric(Option<(u8, Option<i8>)>),
+    /// Snowflake decimal floating point, or its DuckDB STRUCT alias.
+    Decfloat(u8),
     /// (BIGDECIMAL | BIGNUMERIC) [ '(' precision [ ',' scale ] ')' ]
     BigNumeric(Option<(u8, Option<i8>)>),
     /// (CHAR | CHARACTER | NCHAR | NATIONAL CHAR) [ '(' length ')' ]
@@ -592,6 +594,8 @@ impl SqlType {
         use SqlType::*;
         use fmt::Write as _;
         match (backend, self) {
+            (DuckDB | LakeCompute | MotherDuck, Decfloat(38)) => write!(out, "sf_decfloat"),
+            (_, Decfloat(precision)) => write!(out, "DECFLOAT({precision})"),
             // Bigquery {{{
             (Bigquery, Boolean) => write!(out, "BOOL"),
             (Bigquery, TinyInt | SmallInt | Integer | BigInt) => write!(out, "INT64"),
@@ -1141,6 +1145,11 @@ impl SqlType {
     /// doesn't contain the SQL type string.
     pub fn from_arrow_type(backend: AdapterType, data_type: &DataType) -> SqlType {
         use AdapterType::*;
+        if backend == Snowflake
+            && let Some(precision) = snowflake::decfloat::precision(data_type)
+        {
+            return SqlType::Decfloat(precision);
+        }
         match (backend, data_type) {
             (_, DataType::Null) => SqlType::Varchar(None, Default::default()),
             (_, DataType::Boolean) => SqlType::Boolean,
@@ -1648,6 +1657,7 @@ impl SqlType {
             (_, Real) => DataType::Float32,
             (_, Float(_)) => DataType::Float32,
             (_, Double) => DataType::Float64,
+            (_, Decfloat(precision)) => snowflake::decfloat::logical_type(*precision),
 
             (_, Numeric(Some((p, s))) | BigNumeric(Some((p, s)))) => {
                 let (p, s) = (*p, s.unwrap_or(0));
@@ -2845,6 +2855,12 @@ impl<'source> Parser<'source> {
                 } else if eqi(w, "DOUBLE") {
                     let _ = self.match_word("PRECISION");
                     SqlType::Double
+                } else if eqi(w, "DECFLOAT") && backend == Snowflake {
+                    SqlType::Decfloat(self.precision()?.unwrap_or(38))
+                } else if eqi(w, "sf_decfloat")
+                    && matches!(backend, DuckDB | LakeCompute | MotherDuck)
+                {
+                    SqlType::Decfloat(38)
                 } else if matches!(backend, DuckDB | LakeCompute | MotherDuck)
                     && [
                         "sf_period_bound_ntz",

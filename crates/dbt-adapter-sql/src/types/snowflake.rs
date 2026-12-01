@@ -2,6 +2,8 @@ use std::{collections::HashSet, sync::Arc};
 
 use arrow_schema::{ArrowError, DataType, Field, Fields};
 
+pub mod decfloat;
+
 type Result<T> = std::result::Result<T, ArrowError>;
 
 pub const SNOWFLAKE_OBJECT_FIELD_PREFIX: &str = "__sdf_sfobj1_";

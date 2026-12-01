@@ -2098,6 +2098,18 @@ fn nested_struct_array_map_roundtrip_uses_backend_delimiters() {
         assert!(rendered.contains("MAP("), "{rendered}");
     }
 }
+#[test]
+fn decimal_float_alias_roundtrip_retains_nominal_type_without_struct_shape_guessing() {
+    let (native, _) = SqlType::parse(DuckDB, "sf_decfloat").unwrap();
+    assert_eq!(native.to_string(Snowflake), "DECFLOAT(38)");
+    let (source, _) = SqlType::parse(Snowflake, "DECFLOAT(38)").unwrap();
+    assert_eq!(source.to_string(DuckDB), "sf_decfloat");
+    let datatype = source.pick_best_arrow_type(Snowflake);
+    assert_eq!(super::snowflake::decfloat::precision(&datatype), Some(38));
+    let (ordinary, _) =
+        SqlType::parse(DuckDB, "STRUCT(coefficient HUGEINT,exponent SMALLINT)").unwrap();
+    assert!(ordinary.to_string(Snowflake).starts_with("OBJECT("));
+}
 
 #[test]
 fn native_alias_array_suffixes_remain_structural() {
