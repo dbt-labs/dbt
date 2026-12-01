@@ -309,7 +309,7 @@ impl AgateTable {
             } else {
                 field.name().clone()
             };
-            fields.push(Field::new(name, field.data_type().clone(), true));
+            fields.push(field.as_ref().clone().with_name(name).with_nullable(true));
             arrays.push(gather(right_batch.column(i), &right_row_indices)?);
         }
 

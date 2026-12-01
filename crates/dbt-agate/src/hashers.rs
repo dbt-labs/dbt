@@ -6,8 +6,8 @@ use arrow::array::{AsArray as _, PrimitiveArray};
 use arrow::buffer::{BooleanBuffer, NullBuffer, ScalarBuffer};
 use arrow::datatypes::*;
 use arrow_array::{
-    Array, ArrowPrimitiveType, BooleanArray, GenericByteArray, GenericByteViewArray,
-    OffsetSizeTrait,
+    Array, ArrowPrimitiveType, BooleanArray, FixedSizeBinaryArray, GenericByteArray,
+    GenericByteViewArray, OffsetSizeTrait,
 };
 use arrow_buffer::i256;
 use arrow_schema::ArrowError;
@@ -387,6 +387,36 @@ type StringViewColumnHasher = ByteViewColumnHasher<StringViewType>;
 type BinaryViewColumnHasher = ByteViewColumnHasher<BinaryViewType>;
 // }}}
 
+// FixedSizeBinary {{{
+struct FixedSizeBinaryColumnHasher {
+    array: FixedSizeBinaryArray,
+}
+
+impl FixedSizeBinaryColumnHasher {
+    pub fn new(array: &FixedSizeBinaryArray) -> Self {
+        Self {
+            array: array.clone(),
+        }
+    }
+}
+
+impl ColumnHasher for FixedSizeBinaryColumnHasher {
+    fn write_row(&self, hasher: &mut sip128::SipHasher13, row_idx: usize) {
+        let is_valid = self.array.is_valid(row_idx);
+        let value = if is_valid {
+            self.array.value(row_idx)
+        } else {
+            b""
+        };
+        write_bytes_value(hasher, is_valid, value);
+    }
+
+    fn write_null(&self, hasher: &mut sip128::SipHasher13) {
+        write_bytes_value(hasher, false, b"");
+    }
+}
+// }}}
+
 struct DictionaryColumnHasher<K: ArrowPrimitiveType> {
     keys: PrimitiveArray<K>,
     values: Box<dyn ColumnHasher>,
@@ -601,6 +631,9 @@ pub fn make_column_hasher(array: &dyn Array) -> Result<Box<dyn ColumnHasher>, Ar
         DataType::Utf8 => Box::new(StringColumnHasher::new(array.as_string())),
         DataType::LargeUtf8 => Box::new(LargeStringColumnHasher::new(array.as_string::<i64>())),
         DataType::Binary => Box::new(BinaryColumnHasher::new(array.as_binary())),
+        DataType::FixedSizeBinary(_) => Box::new(FixedSizeBinaryColumnHasher::new(
+            array.as_fixed_size_binary(),
+        )),
         DataType::LargeBinary => Box::new(LargeBinaryColumnHasher::new(array.as_binary::<i64>())),
         DataType::Utf8View => Box::new(StringViewColumnHasher::new(array.as_string_view())),
         DataType::BinaryView => Box::new(BinaryViewColumnHasher::new(array.as_binary_view())),
@@ -701,10 +734,10 @@ mod tests {
     use super::*;
     use arrow_array::{
         ArrayRef, BinaryArray, BinaryViewArray, Date32Array, Decimal32Array, Decimal64Array,
-        Decimal128Array, Decimal256Array, DictionaryArray, Float32Array, Float64Array, Int8Array,
-        Int16Array, Int32Array, Int64Array, LargeBinaryArray, LargeStringArray, StringArray,
-        StringViewArray, TimestampMicrosecondArray, UInt8Array, UInt16Array, UInt32Array,
-        UInt64Array, make_array,
+        Decimal128Array, Decimal256Array, DictionaryArray, FixedSizeBinaryArray, Float32Array,
+        Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, LargeBinaryArray,
+        LargeStringArray, StringArray, StringViewArray, TimestampMicrosecondArray, UInt8Array,
+        UInt16Array, UInt32Array, UInt64Array, make_array,
     };
     use std::sync::Arc;
 
@@ -794,6 +827,19 @@ mod tests {
             Arc::new(BinaryViewArray::from_iter_values([
                 "a", "garbage", "", long, "b",
             ])),
+            Arc::new(
+                FixedSizeBinaryArray::try_from_iter(
+                    [
+                        [1u8, 2, 3, 4],
+                        [9, 9, 9, 9],
+                        [0, 0, 0, 0],
+                        [7, 7, 7, 7],
+                        [5, 6, 7, 8],
+                    ]
+                    .into_iter(),
+                )
+                .unwrap(),
+            ),
         ];
         for array in arrays {
             assert_null_rows_ignore_the_values(array);
@@ -874,6 +920,13 @@ mod tests {
         let small = BinaryArray::from(vec![Some(b"hello".as_ref())]);
         let view = BinaryViewArray::from(vec![Some(b"hello".as_ref())]);
         assert_eq!(hash_first_row(&small), hash_first_row(&view));
+    }
+
+    #[test]
+    fn fixed_size_binary_hashes_like_binary() {
+        let small = BinaryArray::from(vec![Some(b"hello".as_ref())]);
+        let fixed = FixedSizeBinaryArray::try_from_iter([b"hello".as_slice()].into_iter()).unwrap();
+        assert_eq!(hash_first_row(&small), hash_first_row(&fixed));
     }
 
     #[test]

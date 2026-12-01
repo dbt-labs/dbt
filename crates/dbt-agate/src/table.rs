@@ -638,7 +638,7 @@ impl AgateTable {
         batch: Arc<RecordBatch>,
         row_names: Option<Arc<StringViewArray>>,
     ) -> Result<Self, ArrowError> {
-        Self::try_from_record_batch_impl(batch, None, row_names)
+        Self::try_from_record_batch_impl(Arc::clone(&batch), Some(batch), row_names)
     }
 
     pub fn new(batch: Arc<RecordBatch>, row_names: Option<Arc<StringViewArray>>) -> Self {
@@ -654,7 +654,7 @@ impl AgateTable {
 
     /// Create an AgateTable from an Arrow RecordBatch.
     pub fn from_record_batch(batch: Arc<RecordBatch>) -> Self {
-        Self::from_record_batch_impl(Arc::clone(&batch), Some(batch), None)
+        Self::try_from_record_batch(batch).unwrap()
     }
 
     /// Constructor for callers that do their own batch transformation but
@@ -667,7 +667,8 @@ impl AgateTable {
         Self::try_from_record_batch_impl(batch, original, row_names).unwrap()
     }
 
-    fn try_from_record_batch_impl(
+    /// Fallible variant of [`AgateTable::from_record_batch_impl`].
+    pub fn try_from_record_batch_impl(
         batch: Arc<RecordBatch>,
         original: Option<Arc<RecordBatch>>,
         row_names: Option<Arc<StringViewArray>>,
@@ -1808,36 +1809,96 @@ mod tests {
         assert_eq!(table.column_name(0).unwrap(), "embedding");
     }
 
-    /// MotherDuck returns UUID as the `arrow.uuid` extension (`FixedSizeBinary(16)`).
-    /// Building the table must not panic, and the cells are standard UUID text.
+    /// `arrow.uuid` (`FixedSizeBinary(16)`) converts lazily to standard 8-4-4-4-12 UUID text
+    /// while preserving the underlying Arrow type, whereas plain `FixedSizeBinary` yields bytes.
     #[test]
     fn agate_table_reads_arrow_uuid_column() {
-        use arrow_array::FixedSizeBinaryArray;
-        use arrow_schema::extension::EXTENSION_TYPE_NAME_KEY;
+        use arrow::array::{FixedSizeBinaryArray, FixedSizeBinaryBuilder, ListBuilder};
+        use arrow_schema::extension::{EXTENSION_TYPE_NAME_KEY, ExtensionType as _, Uuid};
+        use minijinja::value::ValueKind;
         use std::collections::HashMap;
 
-        let ids = FixedSizeBinaryArray::try_from_iter(
-            vec![vec![
-                0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44,
-                0x00, 0x00,
-            ]]
-            .into_iter(),
+        let uuid_a = [
+            0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44,
+            0x00, 0x00,
+        ];
+        let uuid_b = [0u8; 16];
+        let uuid_meta = HashMap::from([(EXTENSION_TYPE_NAME_KEY.to_string(), Uuid::NAME.into())]);
+
+        let ids = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+            [Some(uuid_a.as_slice()), None, Some(uuid_a.as_slice())].into_iter(),
+            16,
         )
         .unwrap();
-        let field =
-            Field::new("id", DataType::FixedSizeBinary(16), true).with_metadata(HashMap::from([(
-                EXTENSION_TYPE_NAME_KEY.to_string(),
-                "arrow.uuid".to_string(),
-            )]));
+        let mut list_builder = ListBuilder::new(FixedSizeBinaryBuilder::new(16)).with_field(
+            Field::new("item", DataType::FixedSizeBinary(16), true)
+                .with_metadata(uuid_meta.clone()),
+        );
+        list_builder.values().append_value(uuid_a).unwrap();
+        list_builder.values().append_value(uuid_b).unwrap();
+        list_builder.append(true);
+        list_builder.append(false);
+        list_builder.values().append_value(uuid_b).unwrap();
+        list_builder.append(true);
+        let id_lists = list_builder.finish();
+
+        let blobs = FixedSizeBinaryArray::try_from_iter(
+            vec![vec![0x0au8, 0x0b], vec![0x00, 0xff], vec![0x0a, 0x0b]].into_iter(),
+        )
+        .unwrap();
+
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::FixedSizeBinary(16), true).with_metadata(uuid_meta),
+            Field::new("tags", id_lists.data_type().clone(), true),
+            Field::new("blob", DataType::FixedSizeBinary(2), true),
+        ]);
         let batch = Arc::new(
-            RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![Arc::new(ids)]).unwrap(),
+            RecordBatch::try_new(
+                Arc::new(schema),
+                vec![Arc::new(ids), Arc::new(id_lists), Arc::new(blobs)],
+            )
+            .unwrap(),
         );
 
-        let table = AgateTable::from_record_batch(batch);
+        let table = AgateTable::from_record_batch(Arc::clone(&batch));
+        assert_eq!(table.original_record_batch().num_columns(), 3);
+        assert_eq!(
+            table.to_record_batch().column(0).data_type(),
+            &DataType::FixedSizeBinary(16)
+        );
         assert_eq!(table.column_types()[0].type_name(), "Text");
         assert_eq!(
             table.cell(0, 0).unwrap(),
             Value::from("550e8400-e29b-41d4-a716-446655440000")
+        );
+        assert!(table.cell(1, 0).unwrap().is_none());
+        // Flattened `List<uuid>` becomes `Dictionary(Int64, FixedSizeBinary(16))` and still
+        // converts lazily to UUID strings.
+        assert_eq!(
+            table.cell(0, 1).unwrap(),
+            Value::from("550e8400-e29b-41d4-a716-446655440000")
+        );
+        assert_eq!(
+            table.cell(0, 2).unwrap(),
+            Value::from("00000000-0000-0000-0000-000000000000")
+        );
+        assert!(table.cell(1, 1).unwrap().is_none());
+        // Non-UUID FixedSizeBinary stays bytes, matching Binary/LargeBinary/BinaryView.
+        let blob = table.cell(0, 3).unwrap();
+        assert_eq!(blob.kind(), ValueKind::Bytes);
+        assert_eq!(blob.as_bytes(), Some([0x0au8, 0x0b].as_slice()));
+
+        // Hashing, sorting, and joining (including right-table projection) preserve `arrow.uuid`.
+        let out = Environment::new()
+            .render_str(
+                "{{ t.columns[0].values_distinct() | list }}|{{ t.columns[0].values_without_nulls_sorted() | list }}|{{ t.join(t, 'id', inner=true).rows[0]['tags.02'] }}",
+                context! { t => table.to_value() },
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            out,
+            "['550e8400-e29b-41d4-a716-446655440000', None]|['550e8400-e29b-41d4-a716-446655440000', '550e8400-e29b-41d4-a716-446655440000']|550e8400-e29b-41d4-a716-446655440000"
         );
     }
 
