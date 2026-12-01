@@ -2859,6 +2859,7 @@ fn parse_manage_state_env(value: Option<&OsStr>) -> FsResult<Option<bool>> {
 fn validate_manage_state_env() -> FsResult<()> {
     parse_manage_state_env(env::var_os(MANAGE_STATE_ENV).as_deref()).map(|_| ())
 }
+
 /// Read an explicit `DBT_FAIL_FAST` value, if one is set. Returns `None`
 /// when the variable is unset, blank, or not a boolean. Clap already
 /// validates this variable while parsing, so an invalid value cannot
