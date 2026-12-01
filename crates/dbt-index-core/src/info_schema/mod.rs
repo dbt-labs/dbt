@@ -43,6 +43,7 @@
 #[cfg(any(test, feature = "bench"))]
 pub mod bench;
 mod copy;
+pub mod docs;
 pub mod epoch;
 pub mod epoch_views;
 pub mod injected;
@@ -829,6 +830,8 @@ fn fill_singular_test_config(
 mod tests;
 #[cfg(test)]
 mod tests_copy;
+#[cfg(test)]
+mod tests_docs;
 #[cfg(test)]
 mod tests_epoch;
 #[cfg(test)]
