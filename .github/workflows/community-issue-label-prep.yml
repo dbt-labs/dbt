@@ -15,6 +15,10 @@ jobs:
   determine-community-issue:
     runs-on: ubuntu-latest
     steps:
+      # Always create and upload the artifact even if it's not a
+      # community issues - this workflow will still succeed even if
+      # the issue isn't from the community, so this ensures the
+      # downstream workflow will always have a file to read
       - name: Create artifact
         run: |
           mkdir -p label-data

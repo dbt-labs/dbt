@@ -36,6 +36,8 @@ jobs:
           run-id: ${{ github.event.workflow_run.id }}
           path: ${{ runner.temp }}/label-data
 
+      # The upstream workflows will write the issue number to issue_number.txt
+      # if the PR/issue is from the community; otherwise, the file is empty
       - name: Extract and validate artifact
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # actions/github-script@v9.0.0
         env:
