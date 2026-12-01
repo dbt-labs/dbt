@@ -16,7 +16,7 @@ permissions:
 
 env:
   COMMUNITY_PR_LABELS: '["community"]'
-  COMMUNITY_ISSUE_LABEL: '["community", "triage"]'
+  COMMUNITY_ISSUE_LABELS: '["community", "triage"]'
 
 jobs:
   apply:
@@ -69,7 +69,7 @@ jobs:
           LABELS: ${{ github.event.workflow_run.event == 'pull_request' && env.COMMUNITY_PR_LABELS || github.event.workflow_run.event == 'issues' && env.COMMUNITY_ISSUE_LABELS }}
         with:
           script: |
-            const labelsToAdd = process.env.LABELS;
+            const labelsToAdd = JSON.parse(process.env.LABELS);
             const issueNumber = process.env.ISSUE_NUMBER;
             await github.rest.issues.addLabels({
               issue_number: Number(issueNumber),
@@ -86,7 +86,7 @@ jobs:
         run: |
           curl -X POST -H 'Content-type: application/json' \
           --data "{
-            \"message\": \"*New PR Opened:* https://github.com/dbt-labs/dbt/${{ env.ISSUE_NUMBER }} \"
+            \"message\": \"*New PR Opened:* https://github.com/dbt-labs/dbt/pull/${{ env.ISSUE_NUMBER }} \"
           }" \
           "$SLACK_PR_WEBHOOK_URL"
 
@@ -98,6 +98,6 @@ jobs:
         run: |
           curl -X POST -H 'Content-type: application/json' \
           --data "{
-            \"message\": \"*New Issue Opened:* https://github.com/dbt-labs/dbt/${{ env.ISSUE_NUMBER }} \"
+            \"message\": \"*New Issue Opened:* https://github.com/dbt-labs/dbt/issues/${{ env.ISSUE_NUMBER }} \"
           }" \
           "$SLACK_ISSUES_WEBHOOK_URL"
