@@ -95,6 +95,10 @@ pub enum AdapterType {
     LakeCompute,
     /// MotherDuck
     MotherDuck,
+    /// Redis through the Redis ADBC driver.
+    #[strum(to_string = "redis_adbc", serialize = "redis_adbc")]
+    #[serde(rename = "redis_adbc")]
+    RedisAdbc,
 }
 
 impl AdapterType {
@@ -134,7 +138,7 @@ pub fn quote_char(adapter_type: AdapterType) -> char {
         Redshift => '"',
         Postgres | Salesforce => '"',
         Fabric => '"',
-        DuckDB | LakeCompute | MotherDuck => '"',
+        DuckDB | LakeCompute | MotherDuck | RedisAdbc => '"',
         Athena | Trino | Starburst => '"',
         Datafusion => '"',
         // https://clickhouse.com/docs/sql-reference/syntax#identifiers
@@ -291,6 +295,7 @@ mod tests {
                 (AdapterType::Oracle, "oracle"),
                 (AdapterType::LakeCompute, "lakecompute"),
                 (AdapterType::MotherDuck, "motherduck"),
+                (AdapterType::RedisAdbc, "redis_adbc"),
             ]
         );
     }
@@ -319,6 +324,7 @@ mod tests {
             AdapterType::Datafusion,
             AdapterType::Exasol,
             AdapterType::MotherDuck,
+            AdapterType::RedisAdbc,
         ] {
             assert_eq!(quote_char(adapter_type), '"', "{adapter_type:?}");
         }
@@ -357,5 +363,27 @@ mod dialect_string_tests {
                 "as_ref() and Display disagree for {adapter_type:?}; dialect keys would not match"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod redis_adbc_tests {
+    use super::*;
+    use std::str::FromStr;
+
+    #[test]
+    fn redis_identity_is_consistent_and_experimental() {
+        let adapter = AdapterType::RedisAdbc;
+        assert_eq!(adapter.as_ref(), "redis_adbc");
+        assert_eq!(adapter.to_string(), "redis_adbc");
+        assert_eq!(AdapterType::from_str("redis_adbc").unwrap(), adapter);
+        assert_eq!(serde_json::to_string(&adapter).unwrap(), "\"redis_adbc\"");
+        assert_eq!(
+            serde_json::from_str::<AdapterType>("\"redis_adbc\"").unwrap(),
+            adapter
+        );
+        assert_eq!(quote_char(adapter), '"');
+        assert!(!NON_EXPERIMENTAL_ADAPTERS.contains(&adapter));
+        assert!(!STATIC_ANALYSIS_SUPPORTED_ADAPTERS.contains(&adapter));
     }
 }
