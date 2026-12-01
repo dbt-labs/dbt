@@ -1,5 +1,6 @@
 from dbt.clients.jinja_static import statically_parse_unrendered_config
 from dbt.flags import get_flags
+from dbt.utils import dedupe_grantees
 from dbt_common.contracts.config.base import BaseConfig
 
 
@@ -55,15 +56,12 @@ def _without_merged_grants(stored: dict, from_code: dict) -> dict:
 
 
 def _dedupe_stored_grants(unrendered_config: dict) -> None:
-    """Drop repeated grantees from stored grants. Schema YAML grants used to be stored as their
-    rendered and unrendered values concatenated, which for literal grants repeats every entry."""
+    """Drop repeated grantees from stored grants, as the current parse does. Schema YAML grants
+    used to be stored as their rendered and unrendered values concatenated, which for literal
+    grants repeats every entry."""
     for key in BaseConfig.mergebehavior["dict_key_append"]:
-        grants = unrendered_config.get(key)
-        if not isinstance(grants, dict):
-            continue
-        for privilege, grantees in grants.items():
-            if isinstance(grantees, list) and all(isinstance(g, str) for g in grantees):
-                grants[privilege] = list(dict.fromkeys(grantees))
+        if isinstance(unrendered_config.get(key), dict):
+            unrendered_config[key] = dedupe_grantees(unrendered_config[key])
 
 
 def _node_is_simple_builtin_generic_test(node: dict) -> bool:

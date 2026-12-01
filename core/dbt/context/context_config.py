@@ -11,7 +11,7 @@ from dbt.contracts.graph.model_config import get_config_for
 from dbt.exceptions import ParsingError, SchemaConfigError
 from dbt.flags import get_flags
 from dbt.node_types import NodeType
-from dbt.utils import fqn_search
+from dbt.utils import dedupe_grantees, fqn_search
 from dbt_common.contracts.config.base import (
     BaseConfig,
     MergeBehavior,
@@ -310,12 +310,13 @@ class UnrenderedConfigGenerator(BaseContextConfigGenerator[Dict[str, Any]]):
         # unrendered_config reflects grants inherited from parent levels. A plain update
         # would let the deepest level clobber them, hiding parent changes from state:modified.
         # The accumulated value is merged onto {} first so that its own `+` keys are folded in,
-        # as they are when the rendered config starts from its default.
+        # as they are when the rendered config starts from its default. A grantee repeated across
+        # levels is kept once, as granting it twice changes nothing.
         for key in BaseConfig.mergebehavior["dict_key_append"]:
             if isinstance(result.get(key), dict) and isinstance(translated.get(key), dict):
                 accumulated = _merge_field_value(MergeBehavior.DictKeyAppend, {}, result[key])
-                translated[key] = _merge_field_value(
-                    MergeBehavior.DictKeyAppend, accumulated, translated[key]
+                translated[key] = dedupe_grantees(
+                    _merge_field_value(MergeBehavior.DictKeyAppend, accumulated, translated[key])
                 )
         result.update(translated)
         return result

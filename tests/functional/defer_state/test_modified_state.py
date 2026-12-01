@@ -1561,3 +1561,56 @@ class TestModifiedEnvVarYamlGrantsUnderModelGrants(BaseModifiedState):
         )
         results = run_dbt(["ls", "--select", "state:modified", "--state", "./state"])
         assert results == ["test.static_model"]
+
+
+versioned_grants_schema_yml = """
+models:
+  - name: versioned_model
+    latest_version: 1
+    config:
+      grants:
+        select: ["{role}"]
+    versions:
+      - v: 1
+        config:
+          grants:
+            select: ["role_b"]
+"""
+
+
+class TestModifiedVersionedModelLevelGrants(BaseModifiedState):
+    @pytest.fixture(scope="class")
+    def models(self):
+        return {
+            "versioned_model_v1.sql": "select 1 as id",
+            "schema.yml": versioned_grants_schema_yml.format(role="role_a"),
+        }
+
+    def test_changed_model_level_grants(self, project):
+        run_dbt(["parse"])
+        self.copy_state()
+        assert run_dbt(["ls", "--select", "state:modified", "--state", "./state"]) == []
+
+        write_file(versioned_grants_schema_yml.format(role="role_x"), "models", "schema.yml")
+        results = run_dbt(["ls", "--select", "state:modified", "--state", "./state"])
+        assert results == ["test.versioned_model.v1"]
+
+
+class TestModifiedRepeatedGranteeAcrossVersions(BaseModifiedState):
+    @pytest.fixture(scope="class")
+    def models(self):
+        return {"static_model.sql": "{{ config(grants={'+select': ['role_a']}) }}\nselect 1"}
+
+    @pytest.fixture(scope="class")
+    def project_config_update(self):
+        return _project_grants_config("role_a")
+
+    def test_unchanged_repeated_grantee(self, project):
+        run_dbt(["parse"])
+        self.copy_state()
+        with open("state/manifest.json") as f:
+            state_manifest = json.load(f)
+        state_manifest["metadata"]["dbt_version"] = "1.10.0"
+        with open("state/manifest.json", "w") as f:
+            json.dump(state_manifest, f)
+        assert run_dbt(["ls", "--select", "state:modified", "--state", "./state"]) == []

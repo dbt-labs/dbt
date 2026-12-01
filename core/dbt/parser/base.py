@@ -427,9 +427,14 @@ class ConfiguredParser(
                             )
                             # deep_merge concatenates the rendered and unrendered lists in
                             # grants; keep only the unrendered ones
-                            for key in BaseConfig.mergebehavior["dict_key_append"]:
-                                if key in unrendered_patch_config:
-                                    patch_config_dict[key] = unrendered_patch_config[key]
+                            patch_config_dict.update(
+                                _unrendered_patch_grants(
+                                    patch_file,
+                                    schema_key,
+                                    parsed_node.name,
+                                    getattr(parsed_node, "version", None),
+                                )
+                            )
 
         # unrendered_config is used to compare the original database/schema/alias
         # values and to handle 'same_config' and 'same_contents' calls
@@ -562,3 +567,17 @@ class SQLParser(ConfiguredParser[FileBlock, FinalNode], Generic[FinalNode]):
 
 class SimpleSQLParser(SQLParser[FinalNode]):
     pass
+
+
+def _unrendered_patch_grants(
+    patch_file: SchemaSourceFile, schema_key: str, name: str, version: Any
+) -> Dict[str, Any]:
+    """Unrendered schema YAML dict_key_append configs (grants). A versioned model's patch merges
+    the model's config with the version's, so their unrendered grants are merged the same way."""
+    levels = [patch_file.get_unrendered_config(schema_key, name)]
+    if version is not None:
+        levels.append(patch_file.get_unrendered_config(schema_key, name, version))
+    keys = BaseConfig.mergebehavior["dict_key_append"]
+    return deep_merge(
+        {}, *[{k: v for k, v in level.items() if k in keys} for level in levels if level]
+    )
