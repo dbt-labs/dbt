@@ -5,7 +5,7 @@ use dbt_sql_utils::{is_empty_or_comment_only, sql_split_statements};
 
 use crate::AdapterType;
 
-pub(crate) mod clickhouse;
+mod clickhouse;
 
 /// Trait for SQL statement splitting functionality
 pub trait StmtSplitter: Send + Sync + Debug {
