@@ -106,6 +106,7 @@ pub const UPDATE_DATASET_AUTHORIZE_VIEW_TO_DATASETS: &str =
 // JSON {project, dataset}: the query returns the dataset's `location` (no row if
 // it doesn't exist), read with datasets.get rather than INFORMATION_SCHEMA.
 pub const GET_DATASET_LOCATION: &str = "bigquery.dataset.get_location";
+pub const LAST_UPDATE_JOB_ID: &str = "adbc.bigquery.sql.query.last_update_job_id";
 
 pub const DATAPROC_REGION: &str = "adbc.bigquery.dataproc.compute_region";
 pub const DATAPROC_PROJECT: &str = "adbc.bigquery.dataproc.project";

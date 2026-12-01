@@ -1,0 +1,7 @@
+kind: Fixes
+body: Use synchronous BigQuery updates for statements that discard results when the driver reports the completed job ID.
+time: 2026-12-01T10:08:48.233273-08:00
+custom:
+    author: holmbergf
+    issue: "17379"
+    project: dbt-core

@@ -853,7 +853,31 @@ impl AdapterEngine for AdbcEngine {
         if matches!(self.mode, EngineMode::Mock) {
             return Ok(RecordBatch::new_empty(Arc::new(Schema::empty())));
         }
-        adbc_execute_with_options(self, state, ctx, conn, sql, options, fetch, token)
+        let native_bigquery =
+            self.adapter_type == AdapterType::Bigquery && !self.config.use_dbt_cloud_credentials();
+        // Options that invoke a driver operation require ExecuteQuery.
+        let try_bigquery_update = native_bigquery
+            && options.iter().all(|(name, _)| {
+                matches!(
+                    name.as_str(),
+                    bigquery::QUERY_LINK_FAILED_JOB
+                        | bigquery::QUERY_JOB_TIMEOUT
+                        | bigquery::QUERY_PRIORITY
+                        | bigquery::QUERY_MAX_BYTES_BILLED
+                        | bigquery::QUERY_RESERVATION
+                )
+            });
+        adbc_execute_with_options(
+            self,
+            state,
+            ctx,
+            conn,
+            sql,
+            options,
+            fetch,
+            token,
+            try_bigquery_update,
+        )
     }
 
     fn behavior(&self) -> &Arc<Behavior> {

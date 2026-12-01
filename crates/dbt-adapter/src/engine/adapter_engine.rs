@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
+use adbc_core::error::Status;
 use adbc_core::options::{OptionStatement, OptionValue};
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
@@ -15,7 +16,7 @@ use dbt_adapter_engine::concat_batches::concat_batches_safely;
 use dbt_adapter_engine::databricks::query_tags::QueryTags;
 use dbt_adapter_engine::record_batch::RecordBatchExt;
 use dbt_adapter_engine::sidecar_client::SidecarClient;
-use dbt_adbc::bigquery::QUERY_LABELS;
+use dbt_adbc::bigquery::{self, QUERY_LABELS};
 use dbt_adbc::{Backend, Connection, QueryCtx, Statement};
 use dbt_auth::AdapterConfig;
 use dbt_common::behavior_flags::Behavior;
@@ -165,7 +166,7 @@ pub trait AdapterEngine: Send + Sync {
         fetch: bool,
         token: CancellationToken,
     ) -> AdapterResult<RecordBatch> {
-        adbc_execute_with_options(self, state, ctx, conn, sql, options, fetch, token)
+        adbc_execute_with_options(self, state, ctx, conn, sql, options, fetch, token, false)
     }
 
     // -- Methods with default implementations ---------------------------------
@@ -266,6 +267,58 @@ fn redshift_known_rows_affected(rows_affected: Option<i64>) -> Option<i64> {
     rows_affected.filter(|rows| *rows != 0)
 }
 
+type ExecuteOutput = (Arc<Schema>, Vec<RecordBatch>, Option<i64>);
+
+fn bigquery_update_job_id_option(
+    stmt: &TrackedStatement,
+) -> Result<Option<OptionStatement>, adbc_core::error::Error> {
+    let option = OptionStatement::Other(bigquery::LAST_UPDATE_JOB_ID.to_string());
+    match stmt.get_option_string(option.clone()) {
+        Ok(_) => Ok(Some(option)),
+        // Older drivers do not expose completed update job IDs.
+        Err(err) => match err.status {
+            Status::NotFound | Status::NotImplemented | Status::InvalidArguments => Ok(None),
+            _ => Err(err),
+        },
+    }
+}
+
+fn try_execute_update(
+    adapter_type: AdapterType,
+    stmt: &mut TrackedStatement,
+    token: &CancellationToken,
+    try_bigquery_update: bool,
+) -> Result<Option<ExecuteOutput>, Cancellable<adbc_core::error::Error>> {
+    let job_id_option = match adapter_type {
+        AdapterType::Bigquery if try_bigquery_update => {
+            let Some(option) = bigquery_update_job_id_option(stmt)? else {
+                return Ok(None);
+            };
+            Some(option)
+        }
+        AdapterType::Redshift | AdapterType::ClickHouse | AdapterType::DuckDB => None,
+        _ => return Ok(None),
+    };
+
+    let rows_affected = stmt.execute_update()?;
+    let rows_affected = match adapter_type {
+        AdapterType::Redshift => redshift_known_rows_affected(rows_affected),
+        _ => rows_affected,
+    };
+    token.check_cancellation()?;
+
+    let mut schema = Schema::empty();
+    if let Some(job_id) = job_id_option
+        .and_then(|option| stmt.get_option_string(option).ok())
+        .filter(|job_id| !job_id.is_empty())
+    {
+        schema
+            .metadata
+            .insert(bigquery::schema_metadata::QUERY_ID.to_string(), job_id);
+    }
+    Ok(Some((Arc::new(schema), Vec::new(), rows_affected)))
+}
+
 /// Default ADBC-based execute_with_options implementation.
 ///
 /// Used by engines whose connections implement the full ADBC protocol
@@ -280,6 +333,7 @@ pub(crate) fn adbc_execute_with_options(
     options: Options,
     fetch: bool,
     token: CancellationToken,
+    try_bigquery_update: bool,
 ) -> AdapterResult<RecordBatch> {
     assert!(!sql.is_empty() || !options.is_empty());
 
@@ -332,7 +386,6 @@ pub(crate) fn adbc_execute_with_options(
         _ => {}
     }
 
-    type ExecuteOutput = (Arc<Schema>, Vec<RecordBatch>, Option<i64>);
     let do_execute = |conn: &'_ mut dyn Connection| -> Result<
         ExecuteOutput,
         Cancellable<adbc_core::error::Error>,
@@ -344,7 +397,7 @@ pub(crate) fn adbc_execute_with_options(
             engine.new_query_cache_statement(stmt).map_err(|e| {
                 Cancellable::Error(adbc_core::error::Error::with_message_and_status(
                     e.message(),
-                    adbc_core::error::Status::Internal,
+                    Status::Internal,
                 ))
             })?
         } else {
@@ -468,23 +521,11 @@ pub(crate) fn adbc_execute_with_options(
             return Ok((schema, Vec::new(), rows_affected));
         }
 
-        // Other adapters need execute()'s schema metadata (query_id, BigQuery
-        // row counts) that this path drops. DuckDB reports the rows a
-        // statement wrote only as the driver's rows_affected, and its result
-        // carries no metadata.
-        if matches!(
-            adapter_type,
-            AdapterType::Redshift | AdapterType::ClickHouse | AdapterType::DuckDB
-        ) && !fetch
+        if !fetch
+            && let Some(update) =
+                try_execute_update(adapter_type, &mut stmt, &token, try_bigquery_update)?
         {
-            let rows_affected = stmt.execute_update()?;
-            let rows_affected = if adapter_type == AdapterType::Redshift {
-                redshift_known_rows_affected(rows_affected)
-            } else {
-                rows_affected
-            };
-            token.check_cancellation()?;
-            return Ok((Arc::new(Schema::empty()), Vec::new(), rows_affected));
+            return Ok(update);
         }
 
         let t_exec = std::time::Instant::now();

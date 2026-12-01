@@ -908,6 +908,7 @@ mod execute_inner_txn {
     struct Session {
         executed: Vec<String>,
         execute_update_calls: usize,
+        bigquery_update_job_id: Option<&'static str>,
         discarded: bool,
         script: VecDeque<Step>,
     }
@@ -970,6 +971,26 @@ mod execute_inner_txn {
 
         fn set_option(&mut self, _key: OptionStatement, _value: OptionValue) -> Result<()> {
             Ok(())
+        }
+
+        fn get_option_string(&self, key: OptionStatement) -> Result<String> {
+            let session = self.session.lock().unwrap();
+            match (&key, session.bigquery_update_job_id) {
+                (OptionStatement::Other(name), Some(id))
+                    if name == dbt_adbc::bigquery::LAST_UPDATE_JOB_ID =>
+                {
+                    Ok(if session.execute_update_calls == 0 {
+                        ""
+                    } else {
+                        id
+                    }
+                    .to_string())
+                }
+                _ => Err(Error::with_message_and_status(
+                    "unknown option",
+                    Status::NotFound,
+                )),
+            }
         }
 
         fn cancel(&mut self) -> Result<()> {
@@ -1214,6 +1235,71 @@ mod execute_inner_txn {
 
         assert!(result.is_ok());
         assert_eq!(session.execute_update_calls, 1);
+    }
+
+    #[test]
+    fn bigquery_uses_execute_update_only_for_supported_unfetched_sql() {
+        use dbt_adbc::bigquery::{
+            QUERY_JOB_TIMEOUT, QUERY_LINK_FAILED_JOB, UPDATE_DATASET_AUTHORIZE_VIEW_TO_DATASETS,
+            schema_metadata::QUERY_ID,
+        };
+
+        for (supports_update, fetch, bridge, special_operation) in [
+            (true, false, false, false),
+            (false, false, false, false),
+            (true, true, false, false),
+            (true, false, true, false),
+            (true, false, false, true),
+        ] {
+            let engine = engine_with(AdapterType::Bigquery, bridge, &[]);
+            let session = Arc::new(Mutex::new(Session {
+                bigquery_update_job_id: supports_update.then_some("test-job"),
+                ..Session::default()
+            }));
+            let mut conn = ScriptedConnection(Arc::clone(&session));
+            let mut options = vec![
+                (
+                    QUERY_LINK_FAILED_JOB.to_string(),
+                    OptionValue::String("true".to_owned()),
+                ),
+                (QUERY_JOB_TIMEOUT.to_string(), OptionValue::Int(120_000)),
+            ];
+            if special_operation {
+                options.push((
+                    UPDATE_DATASET_AUTHORIZE_VIEW_TO_DATASETS.to_string(),
+                    OptionValue::String("{}".to_owned()),
+                ));
+            }
+
+            let sql = "UPDATE t SET col = 1";
+            let result = engine
+                .execute_with_options(
+                    None,
+                    &QueryCtx::new("test"),
+                    &mut conn,
+                    sql,
+                    options,
+                    fetch,
+                    CancellationToken::never_cancels(),
+                )
+                .expect("scripted statement");
+            let will_update = supports_update && !fetch && !bridge && !special_operation;
+            let session = session.lock().unwrap();
+            assert_eq!(session.executed, [sql]);
+            assert_eq!(session.execute_update_calls, usize::from(will_update));
+            let schema = result.schema();
+            let metadata = schema.metadata();
+            assert_eq!(
+                metadata.get(QUERY_ID).map(String::as_str),
+                will_update.then_some("test-job")
+            );
+            assert_eq!(
+                metadata
+                    .get(crate::record_batch::ROWS_AFFECTED_META)
+                    .map(String::as_str),
+                will_update.then_some("0")
+            );
+        }
     }
 
     const USE_TRANSACTIONS: &str = "redshift_use_transactions";
