@@ -1,4 +1,8 @@
-# .github/workflows/pr-label-apply.yml
+# Apply labels and sends Slack notifications for new community PRs.
+# Triggered after community-issue-label-prep.yml or community-pr-label-prep.yml runs.
+# The "workflow_run" event type guarantees that this workflow will ONLY run from the
+# main branch, so it can safely access repo secrets and read/write issues.
+
 name: Apply Community Labels
 on:
   workflow_run:
@@ -67,6 +71,7 @@ jobs:
               labels: labelsToAdd
             })
 
+      # Sends to the feed-dbt-oss-prs workflow's webhook
       - name: Send Slack notification for new PR
         if: env.ISSUE_NUMBER != '' && github.event.workflow_run.event == 'pull_request'
         env:
@@ -78,7 +83,7 @@ jobs:
           }" \
           "$SLACK_PR_WEBHOOK_URL"
 
-
+      # Sends to the feed-dbt-oss-issues workflow's webhook
       - name: Send Slack notification for new issue
         if: env.ISSUE_NUMBER != '' && github.event.workflow_run.event == 'issues'
         env:
