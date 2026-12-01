@@ -1645,3 +1645,33 @@ class TestModifiedRepeatedGranteeAtOneLevelAcrossVersions(
     @pytest.fixture(scope="class")
     def project_config_update(self):
         return {}
+
+
+version_only_grants_schema_yml = """
+models:
+  - name: versioned_model
+    latest_version: 1
+    versions:
+      - v: 1
+        config:
+          grants:
+            select: ["{role}"]
+"""
+
+
+class TestModifiedVersionLevelGrantsPartialParse(BaseModifiedState):
+    @pytest.fixture(scope="class")
+    def models(self):
+        return {
+            "versioned_model_v1.sql": "select 1 as id",
+            "schema.yml": version_only_grants_schema_yml.format(role="role_a"),
+        }
+
+    def test_changed_version_level_grants(self, project):
+        run_dbt(["parse"])
+        self.copy_state()
+
+        # partial parsing reparses the changed schema file
+        write_file(version_only_grants_schema_yml.format(role="role_b"), "models", "schema.yml")
+        results = run_dbt(["ls", "--select", "state:modified", "--state", "./state"])
+        assert results == ["test.versioned_model.v1"]
