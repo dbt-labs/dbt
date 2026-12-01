@@ -31,6 +31,7 @@ from dbt.node_types import AccessType, ModelLanguage, NodeType
 from dbt.parser.common import resource_types_to_schema_file_keys
 from dbt.parser.search import FileBlock
 from dbt_common.clients._jinja_blocks import ExtractWarning
+from dbt_common.contracts.config.base import BaseConfig
 from dbt_common.dataclass_schema import ValidationError
 from dbt_common.utils import deep_merge
 
@@ -424,6 +425,11 @@ class ConfiguredParser(
                             patch_config_dict = deep_merge(
                                 patch_config_dict, unrendered_patch_config
                             )
+                            # deep_merge concatenates the rendered and unrendered lists in
+                            # grants; keep only the unrendered ones
+                            for key in BaseConfig.mergebehavior["dict_key_append"]:
+                                if key in unrendered_patch_config:
+                                    patch_config_dict[key] = unrendered_patch_config[key]
 
         # unrendered_config is used to compare the original database/schema/alias
         # values and to handle 'same_config' and 'same_contents' calls

@@ -1521,3 +1521,43 @@ class TestModifiedProjectGrantsUnderModelGrants(BaseModifiedState):
         )
         results = run_dbt(["ls", "--select", "state:modified", "--state", "./state"])
         assert sorted(results) == ["test.jinja_model", "test.static_model", "test.yaml_model"]
+
+
+env_var_yaml_grants_schema_yml = """
+models:
+  - name: static_model
+    config:
+      grants:
+        +select: ["{{ env_var('DBT_TEST_GRANTS_ROLE') }}"]
+"""
+
+
+class TestModifiedEnvVarYamlGrantsUnderModelGrants(BaseModifiedState):
+    @pytest.fixture(scope="class")
+    def models(self):
+        return {
+            "static_model.sql": inline_grants_static_model_sql,
+            "schema.yml": env_var_yaml_grants_schema_yml,
+        }
+
+    @pytest.fixture(scope="class")
+    def project_config_update(self):
+        return _project_grants_config("role_a")
+
+    def test_env_var_grants(self, project, monkeypatch):
+        monkeypatch.setenv("DBT_TEST_GRANTS_ROLE", "role_prod")
+        manifest = run_dbt(["parse"])
+        assert manifest.nodes["model.test.static_model"].config.grants == {
+            "select": ["role_a", "role_prod", "role_b"]
+        }
+        self.copy_state()
+
+        # only the rendered env_var differs, so the model is unchanged
+        monkeypatch.setenv("DBT_TEST_GRANTS_ROLE", "role_dev")
+        assert run_dbt(["ls", "--select", "state:modified", "--state", "./state"]) == []
+
+        update_config_file(
+            _project_grants_config("role_x"), project.project_root, "dbt_project.yml"
+        )
+        results = run_dbt(["ls", "--select", "state:modified", "--state", "./state"])
+        assert results == ["test.static_model"]

@@ -27,6 +27,7 @@ def upgrade_unrendered_config(manifest: dict) -> dict:
         for unique_id, node in manifest.get("nodes", {}).items():
             if _node_is_simple_builtin_generic_test(node):
                 continue
+            _dedupe_stored_grants(node.get("unrendered_config") or {})
             if node.get("raw_code") and node.get("unrendered_config"):
                 new_unrendered_config_from_code = _without_merged_grants(
                     node["unrendered_config"],
@@ -51,6 +52,18 @@ def _without_merged_grants(stored: dict, from_code: dict) -> dict:
             and isinstance(value, dict)
         )
     }
+
+
+def _dedupe_stored_grants(unrendered_config: dict) -> None:
+    """Drop repeated grantees from stored grants. Schema YAML grants used to be stored as their
+    rendered and unrendered values concatenated, which for literal grants repeats every entry."""
+    for key in BaseConfig.mergebehavior["dict_key_append"]:
+        grants = unrendered_config.get(key)
+        if not isinstance(grants, dict):
+            continue
+        for privilege, grantees in grants.items():
+            if isinstance(grantees, list) and all(isinstance(g, str) for g in grantees):
+                grants[privilege] = list(dict.fromkeys(grantees))
 
 
 def _node_is_simple_builtin_generic_test(node: dict) -> bool:
