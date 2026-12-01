@@ -98,7 +98,12 @@ class FunctionRunner(CompileRunner[FunctionNode]):
 
         # Execute the root function
         context = generate_runtime_function_context(compiled_node, self.config, manifest)
-        MacroGenerator(materialization_macro, context=context)()
+        result = MacroGenerator(materialization_macro, context=context)()
+
+        # Cache the function so that later nodes in this invocation find it in the
+        # target and don't defer to the state version.
+        for relation in (result or {}).get("relations", []):
+            self.adapter.cache_added(relation.incorporate(dbt_created=True))
 
         # Execute each overload with the same database name but different
         # arguments/returns/body. We attempt every overload regardless of
