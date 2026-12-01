@@ -1596,6 +1596,21 @@ class TestModifiedVersionedModelLevelGrants(BaseModifiedState):
         assert results == ["test.versioned_model.v1"]
 
 
+repeated_grantee_versioned_schema_yml = """
+models:
+  - name: versioned_model
+    latest_version: 1
+    config:
+      grants:
+        select: ["role_c"]
+    versions:
+      - v: 1
+        config:
+          grants:
+            select: ["role_c"]
+"""
+
+
 class TestModifiedRepeatedGranteeAcrossVersions(BaseModifiedState):
     @pytest.fixture(scope="class")
     def models(self):
@@ -1614,3 +1629,19 @@ class TestModifiedRepeatedGranteeAcrossVersions(BaseModifiedState):
         with open("state/manifest.json", "w") as f:
             json.dump(state_manifest, f)
         assert run_dbt(["ls", "--select", "state:modified", "--state", "./state"]) == []
+
+
+class TestModifiedRepeatedGranteeAtOneLevelAcrossVersions(
+    TestModifiedRepeatedGranteeAcrossVersions
+):
+    @pytest.fixture(scope="class")
+    def models(self):
+        return {
+            "literal_model.sql": "{{ config(grants={'select': ['role_b', 'role_b']}) }}\nselect 1",
+            "versioned_model_v1.sql": "select 1 as id",
+            "schema.yml": repeated_grantee_versioned_schema_yml,
+        }
+
+    @pytest.fixture(scope="class")
+    def project_config_update(self):
+        return {}
