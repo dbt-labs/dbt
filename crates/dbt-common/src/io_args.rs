@@ -711,6 +711,9 @@ pub struct EvalArgs {
     pub skip_creating_generic_tests: bool,
     /// Compute and write column-level lineage into compile/cll parquet (requires --write-metadata and --static-analysis strict)
     pub write_lineage: bool,
+    /// True when `write_lineage` came from the information schema default rather than from the
+    /// command line. Same role as `generate_info_schema_implied`.
+    pub write_lineage_implied: bool,
     /// Positional check names from `dbt check <name>...`. Empty means every check.
     ///
     /// A filter on which checks run, not a node selection: the parse-time gate still

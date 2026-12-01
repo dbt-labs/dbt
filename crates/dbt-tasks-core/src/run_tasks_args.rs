@@ -59,6 +59,8 @@ pub struct RunTasksArgs {
     pub classify_with_warehouse_tags: bool,
     /// Whether to compute and write column-level lineage into compile/cll parquet.
     pub write_lineage: bool,
+    /// True when `write_lineage` came from a command default, not from the command line.
+    pub write_lineage_implied: bool,
     /// Whether this is the main command or a subcommand
     pub from_main: bool,
     /// Number of threads: the cap on the `dbt-runtime` blocking pool, which
@@ -167,6 +169,7 @@ impl RunTasksArgs {
             write_metadata: arg.write_metadata,
             write_index: arg.write_index,
             write_lineage: arg.write_lineage,
+            write_lineage_implied: arg.write_lineage_implied,
             from_main: arg.from_main,
             num_threads: arg.num_threads.unwrap_or(0),
             no_parallel: arg.no_parallel,

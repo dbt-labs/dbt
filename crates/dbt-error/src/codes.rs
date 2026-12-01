@@ -494,6 +494,9 @@ pub enum ErrorCode {
     /// A column whose relation `--infer-schemas` inferred matches more than one
     /// candidate relation, so column lineage through it is incomplete.
     AmbiguousInferredColumn = 3501,
+    /// Column lineage has no rule for a plan node or expression in a node's plan, so that
+    /// node gets no lineage.
+    UnsupportedLineagePlan = 3502,
 
     // --------------------------------------------------------------------------------------------
     // SQL frontend library

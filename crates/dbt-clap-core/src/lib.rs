@@ -387,6 +387,21 @@ pub fn info_schema_is_default_for(command: FsCommand) -> bool {
     matches!(command, FsCommand::Run | FsCommand::Build)
 }
 
+/// Turns on the default information schema. Under strict it carries column lineage, as an
+/// explicit `--generate-info-schema` does.
+pub fn apply_info_schema_default(arg: &mut EvalArgs, common_args: &CommonArgs) {
+    arg.write_metadata = true;
+    arg.generate_info_schema = true;
+    arg.generate_info_schema_implied = true;
+    if arg.static_analysis == Some(StaticAnalysisKind::Strict)
+        && !arg.write_lineage
+        && !common_args.no_write_lineage
+    {
+        arg.write_lineage = true;
+        arg.write_lineage_implied = true;
+    }
+}
+
 /// The output directory `in_out_dir` will choose, computed before project setup
 /// and without touching the filesystem beyond the `dbt_project.yml` search.
 /// Falls back to the current directory when no project is found.
@@ -543,6 +558,7 @@ got {:?}, expected an instance of {}",
         }
         if (arg.write_index || arg.generate_info_schema)
             && arg.static_analysis == Some(StaticAnalysisKind::Strict)
+            && !common_args.no_write_lineage
         {
             arg.write_lineage = true;
         }
@@ -564,12 +580,11 @@ got {:?}, expected an instance of {}",
             arg.write_index = true;
             arg.write_index_implied = true;
         }
-        // `build` and `run` write the information schema by default. Placed and scoped like
-        // the index default above: after the lineage block, on `EvalArgs` only.
+        // `build` and `run` write the information schema by default, on `EvalArgs` only like
+        // the index default above. `infer_schemas_and_typeless` is already computed, so
+        // analysis fetches no extra schemas.
         if info_schema_is_default_for(arg.command) && common_args.defaults_info_schema() {
-            arg.write_metadata = true;
-            arg.generate_info_schema = true;
-            arg.generate_info_schema_implied = true;
+            apply_info_schema_default(&mut arg, &common_args);
         }
         Ok(arg)
     }
@@ -2260,6 +2275,9 @@ pub struct CommonArgs {
     /// `--write-index`) is combined with `--static-analysis strict`.
     #[arg(global = true, long, default_value_t=false, action = ArgAction::SetTrue, env = "DBT_WRITE_LINEAGE", value_parser = BoolishValueParser::new(), hide = true)]
     pub write_lineage: bool,
+    /// Write no column-level lineage, not even what a strict `build` or `run` writes by default.
+    #[arg(global = true, long, action = ArgAction::SetTrue, default_value_t=false, value_parser = BoolishValueParser::new(), hide = true)]
+    pub no_write_lineage: bool,
 
     // Support for query cache
     #[arg(global = true, long, env = "DBT_BETA_USE_QUERY_CACHE", hide = true)]
@@ -2955,6 +2973,11 @@ impl CommonArgs {
         self.generate_info_schema && !self.no_generate_info_schema
     }
 
+    /// `--no-write-lineage` cancels `--write-lineage` and the lineage strict implies.
+    pub fn effective_write_lineage(&self) -> bool {
+        self.write_lineage && !self.no_write_lineage
+    }
+
     /// Whether a command's default information schema applies. Not when the flag was passed
     /// (it is already on) or opted out of, and not under `--no-write-index`, which keeps
     /// meaning no default metadata artifacts. Not under `--write-metadata` either, so that
@@ -3169,7 +3192,8 @@ impl CommonArgs {
             skip_post_hooks: false,
             skip_on_run_start_hooks: false,
             skip_creating_generic_tests: false,
-            write_lineage: self.write_lineage,
+            write_lineage: self.effective_write_lineage(),
+            write_lineage_implied: false,
             force_enable_linter: false,
             force_enable_formatter_diagnostics: false,
             maximum_seed_size_mib: self.resolve_maximum_seed_size_mib(in_dir),
@@ -3649,12 +3673,71 @@ mod tests {
     }
 
     #[test]
+    fn info_schema_default_writes_lineage_under_strict() {
+        let project_dir = tempfile::tempdir().unwrap();
+        stdfs::write(
+            project_dir.path().join(DBT_PROJECT_YML),
+            "name: p\nprofile: p\n",
+        )
+        .unwrap();
+        let dir = project_dir.path().to_str().unwrap();
+        let eval = |args: &[&str]| {
+            let (command, flags) = args.split_first().unwrap();
+            let argv = ["dbt", command, "--project-dir", dir]
+                .into_iter()
+                .chain(flags.iter().copied());
+            let cli = CliParser::new("dbt", "2.0.0", Box::new(NoopParser))
+                .try_parse_from(argv)
+                .expect("args should parse");
+            cli.to_eval_args(from_lib(&cli)).expect("eval args")
+        };
+
+        for command in ["build", "run"] {
+            let strict = eval(&[command, "--static-analysis", "strict"]);
+            assert!(strict.generate_info_schema_implied, "{command}");
+            assert!(strict.write_lineage, "{command}");
+            assert!(strict.write_lineage_implied, "{command}");
+        }
+        for args in [
+            &["build", "--static-analysis", "baseline"][..],
+            &[
+                "build",
+                "--static-analysis",
+                "strict",
+                "--no-generate-info-schema",
+            ],
+            // `check` defaults the index, not the information schema.
+            &["check", "--static-analysis", "strict"],
+            &["build", "--static-analysis", "strict", "--no-write-lineage"],
+            &[
+                "build",
+                "--static-analysis",
+                "strict",
+                "--generate-info-schema",
+                "--no-write-lineage",
+            ],
+            &["build", "--write-lineage", "--no-write-lineage"],
+        ] {
+            assert!(!eval(args).write_lineage, "{args:?}");
+        }
+        let explicit = eval(&[
+            "build",
+            "--static-analysis",
+            "strict",
+            "--generate-info-schema",
+        ]);
+        assert!(explicit.write_lineage);
+        assert!(!explicit.write_lineage_implied);
+    }
+
+    #[test]
     fn hidden_artifact_flags_are_absent_from_long_help_but_still_parse() {
         use clap::CommandFactory;
 
         let help = CommonArgs::command().render_long_help().to_string();
         for flag in [
             "--write-lineage",
+            "--no-write-lineage",
             "--write-index",
             "--write-metadata",
             "--lineage",
@@ -3677,12 +3760,14 @@ mod tests {
             "dbt",
             "--write-catalog",
             "--write-lineage",
+            "--no-write-lineage",
             "--write-index",
             "--write-metadata",
         ])
         .expect("hidden artifact flags must remain accepted");
         assert!(parsed.write_catalog);
         assert!(parsed.write_lineage);
+        assert!(parsed.no_write_lineage);
         assert!(parsed.write_index);
         assert!(parsed.write_metadata);
 

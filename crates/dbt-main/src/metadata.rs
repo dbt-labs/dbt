@@ -158,7 +158,8 @@ async fn write_metadata_impl(
             .await
         {
             Ok(column_lineage) => {
-                if column_lineage.is_empty() {
+                // A default that finds nothing to trace (e.g. no refs) is not worth a warning.
+                if column_lineage.is_empty() && !arg.write_lineage_implied {
                     emit_warn_log_message(
                         ErrorCode::Generic,
                         "column-level lineage requires --static-analysis strict; no column lineage written.",

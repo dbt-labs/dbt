@@ -1383,10 +1383,7 @@ impl<'a> AllPhasesExecutor<'a> {
             && !self.arg.generate_info_schema
             && self.cli.common_args.defaults_info_schema()
         {
-            let arg = self.arg.to_mut();
-            arg.write_metadata = true;
-            arg.generate_info_schema = true;
-            arg.generate_info_schema_implied = true;
+            dbt_clap_core::apply_info_schema_default(self.arg.to_mut(), &self.cli.common_args);
         }
         // The invocation record is written from these, not from the flags the run started with.
         self.captured_artifacts.metadata_flags = Some(metadata_flags(&self.arg));
@@ -1442,7 +1439,11 @@ impl<'a> AllPhasesExecutor<'a> {
                 "column types will not be populated without `--static-analysis strict`, which also enables column-level lineage."
             };
             emit_warn_log_message(ErrorCode::Generic, format!("{advised_flag}: {advice}"));
-        } else if advise_index_flags && strict_static_analysis && !self.arg.write_lineage {
+        } else if advise_index_flags
+            && strict_static_analysis
+            && !self.arg.write_lineage
+            && !self.cli.common_args.no_write_lineage
+        {
             emit_warn_log_message(
                 ErrorCode::Generic,
                 format!(
