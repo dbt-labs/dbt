@@ -1131,6 +1131,13 @@ async fn bulk_prefetch_last_modified_by_schema(
             .get(semantic_fqn)
             .map(|m| m.last_altered.timestamp_millis());
         if let Some(guard) = prefetch_guards.get(name) {
+            // Type first: a reader that sees the epoch must also see the type.
+            if let Some(object_type) = freshness
+                .get(semantic_fqn)
+                .and_then(|m| m.object_type.as_ref())
+            {
+                guard.insert_object_type(name, object_type.clone());
+            }
             guard.insert_last_modified_epoch(name, epoch);
         }
     }
@@ -4127,12 +4134,49 @@ async fn collect_table_modified_infos(
         .map(|(fqn, rel)| (fqn.clone(), Arc::clone(rel)))
         .collect();
 
-    apply_unresolvable_last_modified_overrides(
-        &ctx.inner.run_cache_ctx.run_cache_metadata,
-        ctx.inner.run_cache_ctx.heuristic_clock.get(),
-        unresolvable_tables,
-        &freshness_overrides,
-    );
+    // Unresolvable relations are filtered by table type below, so make sure
+    // the type is cached for any whose freshness the prefetch did not cover.
+    // Relations with a freshness override are skipped: the override decides
+    // their epoch. Speculative builds must not issue warehouse queries.
+    if !speculative {
+        let unknown_type = unresolvable_tables
+            .iter()
+            .filter(|name| {
+                !freshness_overrides.contains_key(*name)
+                    && ctx
+                        .inner
+                        .run_cache_ctx
+                        .run_cache_metadata
+                        .object_type(name)
+                        .is_none()
+            })
+            .filter_map(|name| {
+                relations
+                    .get(name)
+                    .map(|relation| (name.clone(), Arc::clone(relation)))
+            })
+            .collect::<BTreeMap<_, _>>();
+        prefetch_last_modified_epochs(ctx, &unknown_type, &freshness_overrides).await;
+    }
+
+    let keeps_freshness = |object_type: &str| {
+        ctx.env
+            .get_adapter_ref()
+            .and_then(|adapter| adapter.metadata_adapter())
+            .is_some_and(|m| m.keeps_freshness_when_unresolvable(object_type))
+    };
+    // A speculative build must not touch the shared cache: its fallback epoch
+    // would invalidate the in-flight prefetch and outlive it as a synthetic
+    // "now". It instead sends no epoch for such relations (see below).
+    if !speculative {
+        apply_unresolvable_last_modified_overrides(
+            &ctx.inner.run_cache_ctx.run_cache_metadata,
+            ctx.inner.run_cache_ctx.heuristic_clock.get(),
+            unresolvable_tables,
+            &freshness_overrides,
+            keeps_freshness,
+        );
+    }
 
     // Speculative builds run while the global prefetch is still in flight, so
     // they must not issue their own blocking per-node warehouse queries. They
@@ -4147,7 +4191,20 @@ async fn collect_table_modified_infos(
 
     let mut table_infos = Vec::new();
     for (name, _) in leaf_table_relations {
-        let last_modified_epoch = last_modified_epoch_for_relation(ctx, &name).await?;
+        let mut last_modified_epoch = last_modified_epoch_for_relation(ctx, &name).await?;
+        // Request-local counterpart of the apply above: the service treats a
+        // missing epoch as modified now.
+        if speculative
+            && unresolvable_tables.contains(&name)
+            && !ctx
+                .inner
+                .run_cache_ctx
+                .run_cache_metadata
+                .object_type(&name)
+                .is_some_and(|object_type| keeps_freshness(&object_type))
+        {
+            last_modified_epoch = None;
+        }
         if last_modified_epoch.is_some() || name != target_name {
             table_infos.push(TableModifiedInfo {
                 name,
@@ -4183,7 +4240,12 @@ fn apply_unresolvable_last_modified_overrides(
     clock: Option<&HeuristicClock>,
     unresolvable_tables: &BTreeSet<String>,
     freshness_overrides: &BTreeMap<String, FreshnessOverride>,
+    keeps_freshness: impl Fn(&str) -> bool,
 ) {
+    let unresolvable_tables: Vec<&String> = unresolvable_tables
+        .iter()
+        .filter(|name| !cache.object_type(name).is_some_and(|t| keeps_freshness(&t)))
+        .collect();
     let Some(clock) = clock else {
         for name in unresolvable_tables {
             cache.remove_last_modified_epoch(name);
@@ -4350,15 +4412,15 @@ async fn last_modified_epoch_for_relation(
 async fn fetch_last_modified_epoch_for_relation(
     ctx: TaskRunnerCtx,
     relation: Arc<dyn BaseRelation>,
-) -> FsResult<Option<i64>> {
+) -> FsResult<(Option<i64>, Option<String>)> {
     let Some(adapter) = ctx.env.get_adapter_ref() else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let Some(metadata_adapter) = adapter.metadata_adapter() else {
-        return Ok(None);
+        return Ok((None, None));
     };
     if !has_metadata_address(ctx.default_adapter_type(), relation.as_ref()) {
-        return Ok(None);
+        return Ok((None, None));
     }
 
     // This helper runs inside the cache's per-relation single-flight lock. Do
@@ -4376,9 +4438,11 @@ async fn fetch_last_modified_epoch_for_relation(
     .await
     .map_err(into_fs_error)?;
     let semantic_fqn = relations[0].semantic_fqn();
-    Ok(freshness
-        .get(&semantic_fqn)
-        .map(|metadata| metadata.last_altered.timestamp_millis()))
+    let metadata = freshness.get(&semantic_fqn);
+    Ok((
+        metadata.map(|metadata| metadata.last_altered.timestamp_millis()),
+        metadata.and_then(|metadata| metadata.object_type.clone()),
+    ))
 }
 
 pub(crate) async fn legacy_freshness(
@@ -4528,7 +4592,7 @@ async fn refresh_last_modified_epoch_for_relation(
         .get_adapter_ref()
         .map(|adapter| adapter.cancellation_token());
     let result = cache
-        .get_or_try_insert_last_modified_epoch(&lookup_name, move || {
+        .get_or_try_insert_last_modified_epoch_with_object_type(&lookup_name, move || {
             fetch_last_modified_epoch_for_relation(fetch_ctx.clone(), Arc::clone(&relation))
         })
         .await;
@@ -4902,6 +4966,13 @@ async fn refresh_last_modified_epochs_group<'g>(
             .get(&semantic_fqn)
             .map(|metadata| metadata.last_altered.timestamp_millis());
         if let Some(guard) = prefetch_guards.get(&name) {
+            // Type first: a reader that sees the epoch must also see the type.
+            if let Some(object_type) = freshness
+                .get(&semantic_fqn)
+                .and_then(|m| m.object_type.as_ref())
+            {
+                guard.insert_object_type(&name, object_type.clone());
+            }
             guard.insert_last_modified_epoch(&name, epoch);
         }
     }
@@ -7807,6 +7878,34 @@ pub(crate) mod tests {
                 .last_modified_epoch(&upstream_fqn),
             None,
         );
+    }
+
+    #[dbt_runtime::test]
+    async fn speculative_build_sends_no_epoch_for_unresolvable_without_touching_cache() {
+        let (ctx, model, upstream_fqn) = ctx_model_with_unresolved_upstream();
+        let cache = &ctx.inner.run_cache_ctx.run_cache_metadata;
+        cache.insert_last_modified_epoch(&upstream_fqn, Some(5));
+
+        let tables = collect_table_modified_infos(
+            &ctx,
+            model.as_ref(),
+            false,
+            &BTreeSet::from([upstream_fqn.clone()]),
+            &BTreeMap::new(),
+            &BTreeSet::from([upstream_fqn.clone()]),
+            &BTreeMap::new(),
+            true,
+        )
+        .await
+        .unwrap();
+
+        assert!(tables.tables.contains(&TableModifiedInfo {
+            name: upstream_fqn.clone(),
+            last_modified_epoch: None,
+            kind: DependencyKind::Unknown as i32,
+        }));
+        // The shared cache keeps the prefetched epoch for the regular build.
+        assert_eq!(cache.last_modified_epoch(&upstream_fqn), Some(Some(5)));
     }
 
     #[dbt_runtime::test]
@@ -11761,6 +11860,7 @@ pub(crate) mod tests {
             Some(&clock),
             &BTreeSet::from([fqn.clone()]),
             &BTreeMap::new(),
+            |_| false,
         );
 
         assert_eq!(
@@ -11791,6 +11891,7 @@ pub(crate) mod tests {
             Some(&clock),
             &BTreeSet::from([fqn.clone()]),
             &overrides,
+            |_| false,
         );
 
         assert_eq!(cache.last_modified_epoch(&fqn), None);
@@ -11807,9 +11908,81 @@ pub(crate) mod tests {
             None,
             &BTreeSet::from([fqn.clone()]),
             &BTreeMap::new(),
+            |_| false,
         );
 
         assert_eq!(cache.last_modified_epoch(&fqn), None);
+    }
+
+    #[test]
+    fn unresolvable_last_modified_keeps_epoch_when_object_type_keeps_freshness() {
+        let cache = RunCacheMetadataCache::new();
+        let fqn = r#""DB"."S"."T""#.to_string();
+        cache.insert_last_modified_epoch(&fqn, Some(123));
+        cache.insert_object_type(&fqn, "BASE TABLE");
+        let clock = HeuristicClock {
+            start_ts_ms: 1_700_000_000_000,
+            start_instant: Instant::now(),
+        };
+
+        apply_unresolvable_last_modified_overrides(
+            &cache,
+            Some(&clock),
+            &BTreeSet::from([fqn.clone()]),
+            &BTreeMap::new(),
+            |t| t == "BASE TABLE",
+        );
+
+        assert_eq!(cache.last_modified_epoch(&fqn).flatten(), Some(123));
+    }
+
+    #[test]
+    fn unresolvable_last_modified_overrides_epoch_when_object_type_does_not_keep_freshness() {
+        let cache = RunCacheMetadataCache::new();
+        let fqn = r#""DB"."S"."T""#.to_string();
+        cache.insert_last_modified_epoch(&fqn, Some(123));
+        cache.insert_object_type(&fqn, "VIEW");
+        let clock = HeuristicClock {
+            start_ts_ms: 1_700_000_000_000,
+            start_instant: Instant::now(),
+        };
+
+        apply_unresolvable_last_modified_overrides(
+            &cache,
+            Some(&clock),
+            &BTreeSet::from([fqn.clone()]),
+            &BTreeMap::new(),
+            |t| t == "BASE TABLE",
+        );
+
+        assert_eq!(
+            cache.last_modified_epoch(&fqn).flatten(),
+            Some(1_700_000_000_000)
+        );
+    }
+
+    #[test]
+    fn unresolvable_last_modified_overrides_epoch_when_object_type_unknown() {
+        let cache = RunCacheMetadataCache::new();
+        let fqn = r#""DB"."S"."T""#.to_string();
+        cache.insert_last_modified_epoch(&fqn, Some(123));
+        let clock = HeuristicClock {
+            start_ts_ms: 1_700_000_000_000,
+            start_instant: Instant::now(),
+        };
+
+        apply_unresolvable_last_modified_overrides(
+            &cache,
+            Some(&clock),
+            &BTreeSet::from([fqn.clone()]),
+            &BTreeMap::new(),
+            |t| t == "BASE TABLE",
+        );
+
+        assert_eq!(
+            cache.last_modified_epoch(&fqn).flatten(),
+            Some(1_700_000_000_000)
+        );
     }
 
     #[test]
@@ -12281,6 +12454,7 @@ pub(crate) mod tests {
                         MetadataFreshness {
                             last_altered: Utc.timestamp_millis_opt(epoch_millis).unwrap(),
                             is_view: false,
+                            object_type: None,
                         },
                     )
                 })

@@ -66,6 +66,14 @@ pub trait MetadataAdapter: Send + Sync {
     fn adapter_type(&self) -> AdapterType; // TODO: remove this and pass Arc
     // into ViewDefinitionTraverser instead
 
+    /// Whether a relation of this warehouse-reported `object_type` keeps its
+    /// freshness when its definition could not be fetched (see
+    /// `ViewDefinitionFetchResult::unresolvable`). Defaults to `false`: the
+    /// relation is treated as modified.
+    fn keeps_freshness_when_unresolvable(&self, _object_type: &str) -> bool {
+        false
+    }
+
     fn build_schemas_from_stats_sql(
         &self,
         _: Arc<RecordBatch>,
@@ -933,6 +941,7 @@ mod tests {
                     MetadataFreshness {
                         last_altered: Utc.timestamp_millis_opt(1_234_000).unwrap(),
                         is_view: false,
+                        object_type: None,
                     },
                 )]))
             })
