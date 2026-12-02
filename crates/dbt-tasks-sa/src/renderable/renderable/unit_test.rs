@@ -2481,7 +2481,14 @@ fn render_unit_test(
     let actual_table = format!("{model_alias}_actual");
     let fqn_actual = format_fqn(type_ops, &model_catalog, &model_schema, &actual_table);
 
-    subqueries.push((fqn_actual.clone(), raw_sql));
+    // A terminal `;` would land inside `<model>_actual as ( ... )` (databricks/dbt-databricks#1729).
+    // The model's source is rendered as part of the whole query, so a `;` written in the source or
+    // produced by a macro only appears after rendering. Mark where the source ends, so the `;`
+    // can be stripped from the rendered query.
+    subqueries.push((
+        fqn_actual.clone(),
+        format!("{raw_sql}{TESTED_MODEL_END_MARKER}"),
+    ));
 
     // now build the final query
     let mut query_str = String::new();
@@ -2577,6 +2584,8 @@ WITH
         .rendering_listener_factory
         .drain_macro_spans(original_file_path);
 
+    let rendered_sql = strip_tested_model_terminator(rendered_sql, adapter_type);
+
     // todo: use Jinja to render all refs, here we just replace the fqns with the actual values
     let rendered_sql =
         replace_subquery_refs_with_cte_names(adapter_type, type_ops, rendered_sql, &subqueries);
@@ -2604,6 +2613,29 @@ WITH
         },
         config_map,
     ))
+}
+
+/// Follows the tested model's source in the unit-test query until the query is rendered.
+const TESTED_MODEL_END_MARKER: &str = "/* dbt: end of the tested model */";
+
+/// Drop the statement terminator that ends the tested model's rendered SQL, and the marker after
+/// it. The query is unchanged if the marker is missing.
+fn strip_tested_model_terminator(rendered_sql: String, adapter_type: AdapterType) -> String {
+    let Some(end) = rendered_sql.rfind(TESTED_MODEL_END_MARKER) else {
+        return rendered_sql;
+    };
+    let (head, tail) = rendered_sql.split_at(end);
+    let statement = DefaultStmtSplitter.strip_trailing_statement_terminator(head, adapter_type);
+    // `StmtSplitter` returns subslices of its input, so `statement` lies within `head`; it may
+    // also be trimmed at its start. Keep everything up to its end and drop only what follows it.
+    let statement_start = statement.as_ptr() as usize - head.as_ptr() as usize;
+    debug_assert!(statement_start + statement.len() <= head.len());
+    let statement_end = statement_start + statement.len();
+    format!(
+        "{}{}",
+        &head[..statement_end],
+        &tail[TESTED_MODEL_END_MARKER.len()..]
+    )
 }
 
 fn format_unit_test_subquery(adapter_type: AdapterType, fqn: &str, values: &str) -> String {
@@ -5250,6 +5282,52 @@ mod tests {
                 format!("\t\"database_schema_model_actual\" as ({values})")
             );
         }
+    }
+
+    /// The CTE for `body` after the marker is added, the query rendered (here a no-op) and the
+    /// terminator stripped.
+    fn tested_model_cte(body: &str) -> String {
+        let marked = format_unit_test_subquery(
+            AdapterType::Snowflake,
+            "\"database_schema_model_actual\"",
+            &format!("{body}{TESTED_MODEL_END_MARKER}"),
+        );
+        strip_tested_model_terminator(marked, AdapterType::Snowflake)
+    }
+
+    #[test]
+    fn test_tested_model_without_terminator_is_unchanged() {
+        for body in [
+            "SELECT 1",
+            "SELECT ';'",
+            "SELECT 1\n-- trailing comment",
+            "SELECT 1\n-- terminated comment\n",
+        ] {
+            assert_eq!(
+                tested_model_cte(body),
+                format_unit_test_subquery(
+                    AdapterType::Snowflake,
+                    "\"database_schema_model_actual\"",
+                    body,
+                ),
+                "{body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_terminator_strip_keeps_the_rest_of_the_query() {
+        let query = |model: &str| {
+            format!(
+                "-- Build actual result given inputs\nWITH\n\t\"expect\" as (SELECT 1 AS id),\n\
+                 \t\"actual\" as ({model})\nSELECT * FROM \"actual\""
+            )
+        };
+        let rendered = query(&format!("SELECT 1 AS id;{TESTED_MODEL_END_MARKER}"));
+        assert_eq!(
+            strip_tested_model_terminator(rendered, AdapterType::Snowflake),
+            query("SELECT 1 AS id")
+        );
     }
 
     #[test]
