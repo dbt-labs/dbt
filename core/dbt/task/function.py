@@ -88,7 +88,10 @@ class FunctionRunner(CompileRunner[FunctionNode]):
             batch_results=None,
         )
 
-    def _cache_function_relations(self, result: Optional[Dict[str, Any]]) -> None:
+    def _execute_root_function(
+        self, materialization_macro: MacroProtocol, context: Dict[str, Any]
+    ) -> None:
+        result: Optional[Dict[str, Any]] = MacroGenerator(materialization_macro, context=context)()
         # Cache the function so that later nodes in this invocation find it in the
         # target and don't defer to the state version.
         for relation in (result or {}).get("relations", []):
@@ -104,8 +107,7 @@ class FunctionRunner(CompileRunner[FunctionNode]):
 
         # Execute the root function
         context = generate_runtime_function_context(compiled_node, self.config, manifest)
-        result = MacroGenerator(materialization_macro, context=context)()
-        self._cache_function_relations(result)
+        self._execute_root_function(materialization_macro, context)
 
         # Execute each overload with the same database name but different
         # arguments/returns/body. We attempt every overload regardless of
