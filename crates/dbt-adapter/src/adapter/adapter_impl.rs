@@ -249,25 +249,6 @@ fn warn_duplicate_columns(node_id: Option<String>) -> impl FnOnce(&[RenamedColum
     }
 }
 
-/// Keep native query values when the display uses JSON strings.
-fn record_batch_to_agate_table(
-    adapter_type: AdapterType,
-    batch: RecordBatch,
-) -> AdapterResult<AgateTable> {
-    match adapter_type {
-        Databricks => {
-            let original = Arc::new(batch);
-            let display = original
-                .as_ref()
-                .clone()
-                .jsonify_nested_columns(jsonify_column);
-            AgateTable::try_from_record_batch_impl(Arc::new(display), Some(original), None)
-        }
-        _ => AgateTable::try_from_record_batch(Arc::new(batch)),
-    }
-    .map_err(arrow_error_to_adapter_error)
-}
-
 #[cfg(debug_assertions)]
 fn debug_compare_column_types(
     state: &State,
@@ -1067,7 +1048,19 @@ impl AdapterImpl {
             }
         };
 
-        let table = record_batch_to_agate_table(self.adapter_type(), last_batch)?;
+        // Keep native query values when the display uses JSON strings.
+        let table = match self.adapter_type() {
+            Databricks => {
+                let original = Arc::new(last_batch);
+                let display = original
+                    .as_ref()
+                    .clone()
+                    .jsonify_nested_columns(jsonify_column);
+                AgateTable::from_record_batch_impl(Arc::new(display), Some(original), None)
+            }
+            _ => AgateTable::try_from_record_batch(Arc::new(last_batch))
+                .map_err(arrow_error_to_adapter_error)?,
+        };
 
         Ok((response, table))
     }

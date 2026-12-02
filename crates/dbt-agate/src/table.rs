@@ -667,8 +667,7 @@ impl AgateTable {
         Self::try_from_record_batch_impl(batch, original, row_names).unwrap()
     }
 
-    /// Fallible variant of [`AgateTable::from_record_batch_impl`].
-    pub fn try_from_record_batch_impl(
+    fn try_from_record_batch_impl(
         batch: Arc<RecordBatch>,
         original: Option<Arc<RecordBatch>>,
         row_names: Option<Arc<StringViewArray>>,
