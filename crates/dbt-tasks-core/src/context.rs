@@ -700,6 +700,14 @@ pub fn adapter_type_outside_compute_platform(
     }
 }
 
+/// The adapter whose warehouse holds this node's relation, for schema lookups.
+pub fn schema_warehouse_adapter_type(
+    node: &dyn InternalDbtNodeAttributes,
+    run_adapter: AdapterType,
+) -> AdapterType {
+    adapter_type_outside_compute_platform(node.node_adapter(), run_adapter)
+}
+
 /// Adds one batch's main-response metrics to the model's total; a batch with no response unsets it.
 pub fn record_microbatch_metrics(
     totals: &SccHashMap<String, ExecutionMetrics>,
@@ -819,6 +827,7 @@ mod execution_metrics_tests {
 #[cfg(test)]
 mod adapter_routing_tests {
     use super::*;
+    use dbt_schemas::schemas::{DbtModel, NodeBaseAttributes};
 
     #[test]
     fn adapter_type_outside_compute_platform_routes_only_lakecompute_to_the_run_adapter() {
@@ -839,6 +848,33 @@ mod adapter_routing_tests {
         ] {
             assert_eq!(
                 adapter_type_outside_compute_platform(AdapterType::LakeCompute, run_adapter),
+                run_adapter
+            );
+        }
+    }
+
+    #[test]
+    fn schema_warehouse_adapter_type_is_the_nodes_adapter_except_lakecompute() {
+        let model_on = |adapter| DbtModel {
+            __base_attr__: NodeBaseAttributes {
+                adapter,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for node_adapter in [
+            AdapterType::DuckDB,
+            AdapterType::Bigquery,
+            AdapterType::Snowflake,
+        ] {
+            assert_eq!(
+                schema_warehouse_adapter_type(&model_on(node_adapter), AdapterType::Snowflake),
+                node_adapter
+            );
+        }
+        for run_adapter in [AdapterType::Snowflake, AdapterType::Bigquery] {
+            assert_eq!(
+                schema_warehouse_adapter_type(&model_on(AdapterType::LakeCompute), run_adapter),
                 run_adapter
             );
         }

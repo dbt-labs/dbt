@@ -14,7 +14,9 @@ use dbt_common::io_args::FsCommand;
 use dbt_common::node_selector::SelectionCriteria;
 use dbt_common::node_selector::{MethodName, selectors_require_manifest};
 use dbt_common::static_analysis::is_strict_static_analysis;
-use dbt_common::tracing::dbt_emit::{emit_trace_log_message, emit_warn_log_message};
+use dbt_common::tracing::dbt_emit::{
+    emit_debug_log_message, emit_trace_log_message, emit_warn_log_message,
+};
 use dbt_common::tracing::span_info::SpanStatusRecorder as _;
 use dbt_common::{ErrorCode, FsResult};
 use dbt_dag::schedule::Schedule;
@@ -32,7 +34,7 @@ use dbt_schemas::schemas::semantic_layer::semantic_manifest::SemanticManifest;
 use dbt_schemas::schemas::{InternalDbtNode, InternalDbtNodeAttributes};
 use dbt_schemas::state::{NodeResolverTracker, ResolverState};
 use dbt_state::run_cache_defer::RunCacheProfileResolver;
-use dbt_tasks_core::context::adapter_type_outside_compute_platform;
+use dbt_tasks_core::context::schema_warehouse_adapter_type;
 use dbt_tasks_core::run_cache_lifecycle::RunCacheLifecycle;
 use dbt_telemetry::{ExecutionPhase, NodeType, PhaseExecuted};
 
@@ -481,6 +483,7 @@ async fn filter_by_relation_availability_per_adapter(
         return Ok(filter_by_relation_availability(refs_to_update, resolver_state, &adapter).await);
     }
     let mut to_defer = BTreeSet::new();
+    // Sequential on purpose: every group's progress bar uses the same operation id.
     for (adapter_type, group) in group_by_availability_adapter(
         refs_to_update,
         &resolver_state.nodes,
@@ -488,8 +491,14 @@ async fn filter_by_relation_availability_per_adapter(
         adapter_store.declared(),
     ) {
         // An adapter that cannot be built answers nothing, as a failed listing does.
-        let Ok(group_adapter) = adapter_store.get(adapter_type) else {
-            continue;
+        let group_adapter = match adapter_store.get(adapter_type) {
+            Ok(group_adapter) => group_adapter,
+            Err(err) => {
+                emit_debug_log_message(format!(
+                    "Deferral candidates on adapter '{adapter_type}' were not checked: {err}"
+                ));
+                continue;
+            }
         };
         to_defer
             .extend(filter_by_relation_availability(&group, resolver_state, &group_adapter).await);
@@ -510,7 +519,7 @@ fn group_by_availability_adapter(
         let Some(node) = nodes.get_node(dep_id) else {
             continue;
         };
-        let adapter_type = adapter_type_outside_compute_platform(node.node_adapter(), run_adapter);
+        let adapter_type = schema_warehouse_adapter_type(node, run_adapter);
         let adapter_type = if declared.contains(&adapter_type) {
             adapter_type
         } else {
