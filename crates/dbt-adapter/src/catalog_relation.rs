@@ -1025,6 +1025,10 @@ impl CatalogRelation {
     /// than derived. Tracked alongside the String->enum migration follow-up.
     pub fn duckdb_write_strategy(&self) -> DuckDbWriteStrategy {
         match self.adapter_type {
+            // Amazon Athena has no RENAME and builds every table with one CTAS.
+            AdapterType::DuckDB if self.catalog_type == CatalogType::Athena => {
+                DuckDbWriteStrategy::DirectCreateAsSelect
+            }
             AdapterType::DuckDB => {
                 // Only true Iceberg catalogs use the direct-create path. DuckLake
                 // always writes via the standard CTAS flow, so guard on
@@ -1259,13 +1263,16 @@ fn from_model_config_and_catalogs_default(
                 &catalog_name,
             )
         }
+        (AdapterType::DuckDB, CatalogType::Athena) => {
+            CatalogRelation::build_duckdb_athena_with_catalogs(catalog, &catalog_name)
+        }
         (AdapterType::Spark, CatalogType::Glue | CatalogType::IcebergRest) => {
             CatalogRelation::build_spark_with_catalogs(catalog, &catalog_name)
         }
         (AdapterType::DuckDB, other) => Err(AdapterError::new(
             AdapterErrorKind::Configuration,
             format!(
-                "Catalog '{catalog_name}' has type '{}'; DuckDB v2 mapping supports only 'iceberg_rest', 'ducklake', and 'local_filesystem'",
+                "Catalog '{catalog_name}' has type '{}'; DuckDB v2 mapping supports only 'iceberg_rest', 'horizon', 'unity', 'ducklake', 'local_filesystem', and 'athena'",
                 other.as_str()
             ),
         )),
@@ -2207,6 +2214,43 @@ impl CatalogRelation {
             integration_name: None,
             catalog_type: catalog.catalog_type,
             table_format,
+            file_format: None,
+            external_volume: None,
+            catalog_database: None,
+            lakehouse_catalog: None,
+            base_location: None,
+            adapter_properties,
+            is_transient: None,
+        })
+    }
+
+    fn build_duckdb_athena_with_catalogs(
+        catalog: &CatalogSpecView<'_>,
+        catalog_name: &str,
+    ) -> AdapterResult<CatalogRelation> {
+        let duckdb = require_platform_block(catalog, catalog_name, "duckdb")?;
+        let location_root = get_yaml_str(duckdb, FIELD_LOCATION_ROOT)
+            .map(|s| s.to_string())
+            .ok_or_else(|| {
+                AdapterError::new(
+                    AdapterErrorKind::Configuration,
+                    format!("Catalog '{catalog_name}' duckdb config requires 'location_root'"),
+                )
+            })?;
+
+        let mut adapter_properties = BTreeMap::new();
+        adapter_properties.insert(
+            "attached_database".to_string(),
+            catalog.resolved_attach_alias().unwrap_or_default(),
+        );
+        adapter_properties.insert(ADAPTER_PROP_EXTERNAL_ROOT.to_string(), location_root);
+
+        Ok(CatalogRelation {
+            adapter_type: AdapterType::DuckDB,
+            catalog_name: Some(catalog_name.to_string()),
+            integration_name: None,
+            catalog_type: catalog.catalog_type,
+            table_format: catalog.table_format,
             file_format: None,
             external_volume: None,
             catalog_database: None,
@@ -3964,6 +4008,52 @@ catalogs:
         );
         assert!(!r.adapter_properties.contains_key("catalog_linked_database"));
         assert!(!r.adapter_properties.contains_key("data_path"));
+    }
+
+    #[test]
+    fn duckdb_athena_builds_relation() {
+        let catalogs = load_catalogs_yaml(
+            r#"
+catalogs:
+  - name: athena_prod
+    type: athena
+    table_format: iceberg
+    config:
+      duckdb:
+        region: us-west-2
+        workgroup: dbt-duckdb
+        location_root: s3://my-bucket/dbt/
+        catalog_database: ath
+"#,
+        );
+        let conf = json!({ "catalog_name": "athena_prod" });
+        let m = model(AdapterType::DuckDB, conf);
+
+        let r = from_model_config_and_catalogs_default(AdapterType::DuckDB, &m, Arc::new(catalogs))
+            .unwrap();
+
+        assert_eq!(r.catalog_name.as_deref(), Some("athena_prod"));
+        assert_eq!(r.catalog_type, CatalogType::Athena);
+        assert_eq!(r.catalog_type.as_str(), "athena");
+        assert_eq!(r.table_format, TableFormat::Iceberg);
+        assert_eq!(
+            r.adapter_properties
+                .get("attached_database")
+                .map(|s| s.as_str()),
+            Some("ath")
+        );
+        assert_eq!(
+            r.adapter_properties
+                .get("external_root")
+                .map(|s| s.as_str()),
+            Some("s3://my-bucket/dbt/")
+        );
+        // One CTAS per table: Athena has no RENAME and needs table properties.
+        assert_eq!(
+            r.duckdb_write_strategy(),
+            DuckDbWriteStrategy::DirectCreateAsSelect
+        );
+        assert!(r.supports_stage_create());
     }
 
     #[test]

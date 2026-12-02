@@ -16,6 +16,8 @@ pub enum DuckDbAttachKind {
     /// Horizon, Unity, and Glue are Iceberg REST services under the hood.
     IcebergRest,
     DuckLake,
+    /// AWS's `athena` extension, attached to a DuckDB-engine Athena workgroup.
+    Athena,
 }
 
 pub fn duckdb_attaches_via(catalog_type: CatalogType) -> Option<DuckDbAttachKind> {
@@ -25,6 +27,7 @@ pub fn duckdb_attaches_via(catalog_type: CatalogType) -> Option<DuckDbAttachKind
         | CatalogType::Unity
         | CatalogType::Glue => Some(DuckDbAttachKind::IcebergRest),
         CatalogType::DuckLake => Some(DuckDbAttachKind::DuckLake),
+        CatalogType::Athena => Some(DuckDbAttachKind::Athena),
         CatalogType::LocalFilesystem
         | CatalogType::HiveMetastore
         | CatalogType::BiglakeMetastore

@@ -20,7 +20,9 @@ use crate::errors::{AdapterError, AdapterErrorKind};
 
 /// Pure: compose the DuckDB catalog ATTACH statements for a parsed
 /// `DbtCatalogsView`. Returns the statements in emission order, with a
-/// leading `INSTALL ducklake` prelude when any DuckLake catalog is present.
+/// leading `INSTALL ducklake` prelude when any DuckLake catalog is present, and
+/// a `CREATE EXTENSION REPOSITORY` + `INSTALL`/`LOAD athena` prelude when an Amazon Athena catalog is (DuckDB
+/// platform only).
 ///
 /// Local filesystem catalogs intentionally do not emit ATTACH SQL; they provide
 /// file roots and defaults consumed by source rendering and external writes.
@@ -33,11 +35,16 @@ pub fn compose_catalog_attach_stmts(
 ) -> AdapterResult<Vec<String>> {
     // INSTALL ducklake must lead all ATTACHes but we can't know it's needed until we've seen the catalogs
     let mut needs_ducklake = false;
+    let mut needs_athena = false;
     let mut stmts: Vec<String> = Vec::new();
     let mut seen_aliases: HashMap<String, String> = HashMap::new();
 
     for (catalog, duckdb, kind) in view.catalogs.iter().filter_map(|catalog| {
         let kind = duckdb_attaches_via(catalog.catalog_type)?;
+        // Only the local DuckDB engine loads the athena extension.
+        if kind == DuckDbAttachKind::Athena && platform != AdapterType::DuckDB.as_ref() {
+            return None;
+        }
         // Prefer the caller's platform block (e.g. `lake_compute` for the compute
         // engine), falling back to the `duckdb` block.
         let duckdb = catalog
@@ -53,6 +60,10 @@ pub fn compose_catalog_attach_stmts(
             DuckDbAttachKind::IcebergRest => {
                 build_duckdb_iceberg_rest_attach_stmt(catalog, duckdb)?
             }
+            DuckDbAttachKind::Athena => {
+                needs_athena = true;
+                build_duckdb_athena_attach_stmt(catalog, duckdb)?
+            }
         };
         if let Some(prior) = seen_aliases.get(&alias) {
             return Err(AdapterError::new(
@@ -67,11 +78,68 @@ pub fn compose_catalog_attach_stmts(
         stmts.push(stmt);
     }
 
+    if needs_athena {
+        // AWS publishes the extension in its own repository, which DuckDB does not
+        // know until it is registered. `IF NOT EXISTS`: DuckDB saves the
+        // registration under ~/.duckdb, so it is there on later runs. A plain LOAD
+        // does not find an extension from a non-built-in repository, so LOAD names
+        // it too.
+        // https://docs.aws.amazon.com/athena/latest/ug/connect-with-duckdb-extension.html
+        stmts.splice(
+            0..0,
+            [
+                format!("CREATE EXTENSION REPOSITORY IF NOT EXISTS {ATHENA_EXTENSION_REPOSITORY}"),
+                format!("INSTALL athena FROM {ATHENA_EXTENSION_REPOSITORY}"),
+                format!("LOAD athena FROM {ATHENA_EXTENSION_REPOSITORY}"),
+            ],
+        );
+    }
     if needs_ducklake {
         stmts.insert(0, "INSTALL ducklake".to_string());
     }
 
     Ok(stmts)
+}
+
+const ATHENA_EXTENSION_REPOSITORY: &str = "aws.amazon.com";
+
+/// `ATTACH 'arn:aws:athena' AS <alias> (TYPE athena, ...)` for an Amazon Athena catalog.
+fn build_duckdb_athena_attach_stmt(
+    catalog: &CatalogSpecView<'_>,
+    duckdb: &dbt_yaml::Mapping,
+) -> AdapterResult<(String, String)> {
+    let alias = resolve_required_attach_alias(catalog)?;
+
+    let mut opts = vec!["TYPE athena".to_string()];
+    if let Some(secret) = duckdb_get_str(duckdb, "secret") {
+        let secret = dbt_adapter_sql::ident::sanitize_identifier(secret, AdapterType::DuckDB);
+        if !secret.is_empty() {
+            opts.push(format!("SECRET {secret}"));
+        }
+    }
+    for (key, sql_key) in [
+        ("region", "REGION"),
+        ("workgroup", "WORKGROUP"),
+        ("catalog", "CATALOG"),
+    ] {
+        if let Some(val) = duckdb_get_str(duckdb, key) {
+            opts.push(format!(
+                "{sql_key} '{}'",
+                escape_string_literal(val, AdapterType::DuckDB)
+            ));
+        }
+    }
+    if duckdb_get_bool(duckdb, "read_only")?.unwrap_or(false) {
+        opts.push("READ_ONLY".to_string());
+    }
+
+    Ok((
+        alias.clone(),
+        format!(
+            "ATTACH IF NOT EXISTS 'arn:aws:athena' AS {alias} ({})",
+            opts.join(", ")
+        ),
+    ))
 }
 
 /// The catalog's sanitized attach alias (via [`CatalogSpecDuckDbExt`], the same

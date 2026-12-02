@@ -1,0 +1,21 @@
+# Scenario: Amazon Athena catalog with every option, next to a DuckLake catalog.
+# Exercises: SECRET, CATALOG, READ_ONLY and a catalog_database alias; quote escaping; INSTALL ducklake still leads.
+catalogs:
+  - name: athena_prod
+    type: athena
+    table_format: iceberg
+    config:
+      duckdb:
+        region: us-east-1
+        workgroup: o'brien
+        location_root: s3://my-bucket/dbt/
+        catalog: AwsDataCatalog
+        secret: athena_creds
+        catalog_database: ath
+        read_only: true
+  - name: lake_demo
+    type: ducklake
+    table_format: default
+    config:
+      duckdb:
+        metadata_path: "metadata.db"

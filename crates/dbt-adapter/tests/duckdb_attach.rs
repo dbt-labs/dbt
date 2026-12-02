@@ -11,6 +11,8 @@ use dbt_adapter_engine::duckdb::attach::compose_catalog_attach_stmts;
 
 const SCENARIOS: &[&str] = &[
     "alias_collision_error",
+    "athena_full_options",
+    "athena_minimal",
     "ducklake_full_options",
     "ducklake_minimal",
     "empty_alias_error",
@@ -60,4 +62,41 @@ fn attach_fixtures() {
             { insta::assert_snapshot!("output", render(&yaml)) }
         );
     }
+}
+
+/// Only the local DuckDB engine loads AWS's `athena` extension: lake compute attaches
+/// the other catalogs and leaves Athena out, with no INSTALL/LOAD prelude.
+#[test]
+fn lake_compute_does_not_attach_athena() {
+    let yaml = r#"
+catalogs:
+  - name: ath
+    type: athena
+    table_format: iceberg
+    config:
+      duckdb:
+        region: us-west-2
+        workgroup: dbt-duckdb
+        location_root: s3://my-bucket/dbt/
+  - name: lake_demo
+    type: ducklake
+    table_format: default
+    config:
+      duckdb:
+        metadata_path: "metadata.db"
+"#;
+    let parsed: dbt_yaml::Value = dbt_yaml::from_str(yaml).expect("valid YAML");
+    let dbt_yaml::Value::Mapping(repr, span) = parsed else {
+        panic!("fixture must be a top-level mapping");
+    };
+    let catalogs = DbtCatalogs::new(repr, span);
+    let view = catalogs.view().expect("valid v2 catalog view");
+    let stmts = compose_catalog_attach_stmts(&view, "lakecompute").expect("composes");
+    assert_eq!(
+        stmts,
+        vec![
+            "INSTALL ducklake".to_string(),
+            "ATTACH IF NOT EXISTS 'ducklake:metadata.db' AS lake_demo".to_string(),
+        ]
+    );
 }

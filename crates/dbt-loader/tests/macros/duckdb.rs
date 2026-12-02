@@ -12,6 +12,7 @@ use crate::macro_test_harness::{MacroTestHarness, assert_executed_contains, exec
 
 fn catalog_relation(write_strategy: &str) -> Value {
     let catalog_relation = Arc::new(MockJinjaObject::new());
+    catalog_relation.set_attr("catalog_type", Value::from("duckdb"));
     catalog_relation.set_attr("duckdb_write_strategy", Value::from(write_strategy));
     // Some macros may still read supports_stage_create directly; keep it consistent
     // with the strategy (the CTAS strategies stage-create directly from SELECT).
@@ -22,6 +23,18 @@ fn catalog_relation(write_strategy: &str) -> Value {
             "create_as_select" | "direct_create_as_select"
         )),
     );
+    Value::from_dyn_object(catalog_relation)
+}
+
+/// The catalog relation of a model in a catalogs.yml `type: athena` catalog attached as
+/// `attached_database`.
+fn athena_catalog_relation(attached_database: &str) -> Value {
+    let catalog_relation = Arc::new(MockJinjaObject::new());
+    catalog_relation.set_attr("duckdb_write_strategy", Value::from("direct_create"));
+    catalog_relation.set_attr("supports_stage_create", Value::from(false));
+    catalog_relation.set_attr("catalog_type", Value::from("athena"));
+    catalog_relation.set_attr("attached_database", Value::from(attached_database));
+    catalog_relation.set_attr("external_root", Value::from("s3://bucket/dbt/"));
     Value::from_dyn_object(catalog_relation)
 }
 
@@ -51,6 +64,11 @@ fn build_harness(
         Ok(Value::from(table_format))
     });
     mock.on("commit", |_| Ok(Value::UNDEFINED));
+    // No MotherDuck; transactions on.
+    mock.on("has_feature", |args| {
+        let name = args.first().and_then(|v| v.as_str()).unwrap_or_default();
+        Ok(Value::from(name == "transactions"))
+    });
     mock.on("quote_as_configured", |args| {
         Ok(args.first().cloned().unwrap_or(Value::UNDEFINED))
     });
@@ -282,12 +300,20 @@ fn render_table_materialization_with_columns(
     write_strategy: &'static str,
     user_columns: BTreeMap<String, Value>,
 ) -> MacroTestHarness {
+    render_table_materialization_inner(user_columns, move || catalog_relation(write_strategy))
+}
+
+/// `model_catalog_relation` is what `adapter.build_catalog_relation(model)` returns.
+fn render_table_materialization_inner(
+    user_columns: BTreeMap<String, Value>,
+    model_catalog_relation: impl Fn() -> Value + Send + Sync + 'static,
+) -> MacroTestHarness {
     let harness = build_harness("iceberg_demo", "ducklake_demo");
     harness
         .mock()
         .on("table_format", |_| Ok(Value::from("iceberg")));
     harness.mock().on("build_catalog_relation", move |_| {
-        Ok(catalog_relation(write_strategy))
+        Ok(model_catalog_relation())
     });
     harness.mock().on("get_relation", |_| Ok(Value::from(())));
     harness.mock().on("drop_relation", |_| Ok(Value::UNDEFINED));
@@ -442,6 +468,52 @@ fn table_materialization_ctas_in_place_for_staged_create_opt_in() {
     );
 }
 
+/// Amazon Athena has no RENAME and no CREATE OR REPLACE TABLE, and its CREATE TABLE
+/// needs `WITH (type, location)`: drop the target, then one CTAS with the properties.
+/// The location comes from the catalog's `location_root`.
+#[test]
+fn table_materialization_athena_drops_then_ctas_with_table_properties() {
+    let harness = render_table_materialization_inner(BTreeMap::new(), || {
+        athena_catalog_relation("iceberg_demo")
+    });
+
+    harness
+        .mock()
+        .observed_calls()
+        .assert_not_called("rename_relation");
+    let executed = executed_sql(harness.mock()).join("\n");
+    assert!(
+        !executed.contains("__dbt_tmp"),
+        "Athena tables must not use an intermediate relation, got: {executed}"
+    );
+    assert!(
+        executed.contains("type = 'ICEBERG'"),
+        "Athena CTAS must set the table type, got: {executed}"
+    );
+    assert!(
+        executed.contains("location = 's3://bucket/dbt/main/orders/"),
+        "Athena CTAS must write under <location_root>/<schema>/<identifier>/, got: {executed}"
+    );
+    assert!(
+        executed.contains(" as (") && !executed.contains("insert into"),
+        "Athena tables must be one CTAS, not create-then-insert, got: {executed}"
+    );
+}
+
+/// A relation outside the model's Athena catalog keeps the normal Iceberg path: no
+/// Athena table properties.
+#[test]
+fn table_materialization_outside_the_athena_catalog_keeps_the_iceberg_path() {
+    let harness =
+        render_table_materialization_inner(BTreeMap::new(), || athena_catalog_relation("ath"));
+
+    let executed = executed_sql(harness.mock()).join("\n");
+    assert!(
+        !executed.contains("type = 'ICEBERG'"),
+        "a relation outside the Athena catalog must not get Athena table properties, got: {executed}"
+    );
+}
+
 const SEED_FILE_PATH: &str = "/tmp/jobs/run/seeds/raw_orders.csv";
 
 fn render_load_csv_rows(dbt_version: &str, fast: bool) -> (MacroTestHarness, String) {
@@ -491,6 +563,7 @@ fn render_load_csv_rows(dbt_version: &str, fast: bool) -> (MacroTestHarness, Str
             _ => Ok(default),
         }
     });
+    config.set_attr("model", model.clone());
 
     let ctx = harness
         .materialization_context("raw_orders", "")
@@ -797,4 +870,284 @@ mod on_schema_change {
         let target = vec![column("only_target", "VARCHAR")];
         assert_eq!(render_diff(source, target).trim(), "[]");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Amazon Athena catalog (catalogs.yml `type: athena`)
+// ---------------------------------------------------------------------------
+
+/// A harness and context for model `ath.main.orders` in an Athena catalog attached as
+/// `ath`, with `location_root` `s3://bucket/dbt/`. `configs` answers `config.get`.
+fn athena_harness(
+    configs: BTreeMap<&'static str, Value>,
+    relation_type: RelationType,
+    extras: Vec<(&'static str, Value)>,
+) -> (MacroTestHarness, BTreeMap<String, Value>) {
+    let harness = build_harness("ath", "ducklake_demo");
+    harness.mock().on("build_catalog_relation", |_| {
+        Ok(athena_catalog_relation("ath"))
+    });
+    harness.mock().on("drop_relation", |_| Ok(Value::UNDEFINED));
+    harness.mock().on("get_relation", |_| Ok(Value::from(())));
+
+    let model = Value::from_serialize(BTreeMap::from([
+        ("alias", Value::from("orders")),
+        ("unique_id", Value::from("model.test_project.orders")),
+        ("columns", Value::from(BTreeMap::<String, Value>::new())),
+        ("language", Value::from("sql")),
+        ("compiled_code", Value::from("select 1 as id")),
+        ("config", Value::from(BTreeMap::<String, Value>::new())),
+    ]));
+    let config = Arc::new(MockJinjaObject::new());
+    config.on("get", move |args| {
+        let key = args.first().and_then(|v| v.as_str()).unwrap_or_default();
+        let default = args.get(1).cloned().unwrap_or(Value::UNDEFINED);
+        match key {
+            "contract" => Ok(Value::from_serialize(BTreeMap::from([(
+                "enforced".to_string(),
+                Value::from(false),
+            )]))),
+            _ => Ok(configs.get(key).cloned().unwrap_or(default)),
+        }
+    });
+    config.on("persist_column_docs", |_| Ok(Value::from(false)));
+    config.on("persist_relation_docs", |_| Ok(Value::from(false)));
+    config.set_attr("model", model.clone());
+
+    let mut builder = harness
+        .materialization_context("orders", "select 1 as id")
+        .database("ath")
+        .schema("main")
+        .relation_type(relation_type)
+        .config(Value::from_dyn_object(config))
+        .with("model", model);
+    for (key, value) in extras {
+        builder = builder.with(key, value);
+    }
+    let ctx = builder.build();
+    (harness, ctx)
+}
+
+#[test]
+fn athena_table_properties_hive_table_with_format() {
+    let (harness, ctx) = athena_harness(
+        BTreeMap::from([
+            ("table_type", Value::from("hive")),
+            ("format", Value::from("textfile")),
+        ]),
+        RelationType::Table,
+        vec![],
+    );
+    let rendered = harness
+        .render("{{ duckdb__athena_table_properties(this) }}", ctx)
+        .expect("render should succeed");
+    assert!(rendered.contains("type = 'HIVE'"), "got: {rendered}");
+    assert!(rendered.contains("format = 'textfile'"), "got: {rendered}");
+    assert!(
+        rendered.contains("location = 's3://bucket/dbt/main/orders/"),
+        "got: {rendered}"
+    );
+}
+
+/// `location` is the model's own table location: the incremental staging table must
+/// not write there.
+#[test]
+fn athena_table_properties_location_applies_only_to_the_model_table() {
+    let harness_relation = build_harness("ath", "ducklake_demo");
+    let staging = harness_relation.relation(
+        "ath",
+        "dbt_temp",
+        "orders__dbt_tmp",
+        Some(RelationType::Table),
+    );
+    let (harness, ctx) = athena_harness(
+        BTreeMap::from([("location", Value::from("s3://bucket/custom/orders/"))]),
+        RelationType::Table,
+        vec![("staging", RelationObject::new(staging).into_value())],
+    );
+    let rendered = harness
+        .render(
+            "{{ duckdb__athena_table_properties(this) }}|{{ duckdb__athena_table_properties(staging) }}",
+            ctx,
+        )
+        .expect("render should succeed");
+    let (model_table, staging_table) = rendered.split_once('|').unwrap();
+    assert!(
+        model_table.contains("location = 's3://bucket/custom/orders/'"),
+        "got: {model_table}"
+    );
+    assert!(
+        staging_table.contains("location = 's3://bucket/dbt/dbt_temp/orders__dbt_tmp/")
+            && !staging_table.contains("custom"),
+        "got: {staging_table}"
+    );
+}
+
+#[test]
+fn athena_table_properties_rejects_an_unknown_table_type() {
+    let (harness, ctx) = athena_harness(
+        BTreeMap::from([("table_type", Value::from("delta"))]),
+        RelationType::Table,
+        vec![],
+    );
+    let err = harness
+        .render("{{ duckdb__athena_table_properties(this) }}", ctx)
+        .expect_err("render should fail");
+    assert!(
+        format!("{err:?}").contains("Athena table_type must be 'iceberg' or 'hive'"),
+        "got: {err:?}"
+    );
+}
+
+/// Athena cannot rename a view: the shared create_or_replace_view() replaces it in
+/// place and drops a table that is in the way. Like dbt-snowflake and dbt-bigquery, it
+/// runs only the hooks inside the transaction.
+#[test]
+fn athena_view_materialization_replaces_in_place() {
+    let hook = |sql: &str, transaction: bool| {
+        Value::from_serialize(BTreeMap::from([
+            ("sql", Value::from(sql)),
+            ("transaction", Value::from(transaction)),
+        ]))
+    };
+    let (mut harness, ctx) = athena_harness(
+        BTreeMap::new(),
+        RelationType::View,
+        vec![
+            (
+                "pre_hooks",
+                Value::from(vec![
+                    hook("select 'pre outside'", false),
+                    hook("select 'pre inside'", true),
+                ]),
+            ),
+            (
+                "post_hooks",
+                Value::from(vec![
+                    hook("select 'post inside'", true),
+                    hook("select 'post outside'", false),
+                ]),
+            ),
+        ],
+    );
+    let existing_table = harness.relation("ath", "main", "orders", Some(RelationType::Table));
+    let existing_table = RelationObject::new(existing_table).into_value();
+    harness
+        .mock()
+        .on("get_relation", move |_| Ok(existing_table.clone()));
+    // Hooks render their SQL through `render`; these hooks hold plain SQL.
+    harness
+        .env_mut()
+        .env
+        .add_function("render", |sql: Value| Ok(sql));
+
+    harness
+        .render("{{ materialization_view_duckdb() }}", ctx)
+        .expect("render should succeed");
+
+    harness
+        .mock()
+        .observed_calls()
+        .assert_not_called("rename_relation");
+    assert_eq!(
+        harness.mock().observed_calls().to("drop_relation").count(),
+        1,
+        "the table in the way must be dropped"
+    );
+    let executed = executed_sql(harness.mock()).join("\n");
+    assert!(
+        executed.contains("create or replace view"),
+        "got: {executed}"
+    );
+    for hook in ["pre inside", "post inside"] {
+        assert!(
+            executed.contains(hook),
+            "hook '{hook}' did not run, got: {executed}"
+        );
+    }
+}
+
+fn athena_seed_ctx(rows: Vec<Vec<Value>>) -> (MacroTestHarness, BTreeMap<String, Value>) {
+    let (harness, mut ctx) = athena_harness(BTreeMap::new(), RelationType::Table, vec![]);
+    for (method, value) in [
+        ("get_seed_file_path", Value::from(SEED_FILE_PATH)),
+        ("convert_type", Value::from("varchar")),
+        ("get_binding_char", Value::from("?")),
+    ] {
+        harness.mock().on(method, move |_| Ok(value.clone()));
+    }
+    harness
+        .mock()
+        .on("load_dataframe", |_| Ok(Value::UNDEFINED));
+    harness.mock().on("add_query", |_| Ok(Value::UNDEFINED));
+    harness
+        .mock()
+        .on("convert_datetimes_to_strs", |args| Ok(args[0].clone()));
+    harness.mock().on("quote_seed_column", |args| {
+        Ok(args.first().cloned().unwrap_or(Value::UNDEFINED))
+    });
+    ctx.insert(
+        "agate_table".to_string(),
+        Value::from_serialize(BTreeMap::from([
+            ("column_names", Value::from_serialize(["id", "note"])),
+            ("rows", Value::from_serialize(rows)),
+        ])),
+    );
+    (harness, ctx)
+}
+
+/// An Athena seed table is created with its table properties, so an empty CSV (for
+/// which the seed materialization skips `load_csv_rows`) still gets its table.
+#[test]
+fn athena_seed_table_is_created_with_table_properties() {
+    let (harness, ctx) = athena_seed_ctx(vec![]);
+    harness
+        .render("{{ duckdb__create_csv_table(model, agate_table) }}", ctx)
+        .expect("render should succeed");
+
+    let executed = executed_sql(harness.mock()).join("\n");
+    assert!(
+        executed.contains("create table") && executed.contains("type = 'ICEBERG'"),
+        "an Athena seed table needs its table properties, got: {executed}"
+    );
+}
+
+/// Athena refuses COPY and Arrow ingest into its tables, so seeds use batched INSERTs
+/// even with `fast: true` (the default).
+#[test]
+fn athena_seed_rows_load_with_inserts_not_bulk_ingest() {
+    let (harness, ctx) = athena_seed_ctx(vec![
+        vec![Value::from(1), Value::from("a")],
+        vec![Value::from(2), Value::from("b")],
+    ]);
+    harness
+        .render("{{ duckdb__load_csv_rows(model, agate_table) }}", ctx)
+        .expect("render should succeed");
+
+    harness
+        .mock()
+        .observed_calls()
+        .assert_not_called("load_dataframe");
+    let inserts = harness.mock().observed_calls().to("add_query").count();
+    assert_eq!(inserts, 1, "two narrow rows fit in one INSERT");
+}
+
+/// Athena rejects a query over 262144 characters and the extension inlines bind values,
+/// so wide rows get smaller batches.
+#[test]
+fn athena_seed_batches_wide_rows_under_the_query_length_limit() {
+    let wide = "x".repeat(60_000);
+    let rows = (0..3)
+        .map(|i| vec![Value::from(i), Value::from(wide.as_str())])
+        .collect();
+    let (harness, ctx) = athena_seed_ctx(rows);
+    harness
+        .render("{{ duckdb__load_csv_rows(model, agate_table) }}", ctx)
+        .expect("render should succeed");
+
+    let inserts = harness.mock().observed_calls().to("add_query").count();
+    assert_eq!(
+        inserts, 3,
+        "each 120k-character row must go in its own INSERT"
+    );
 }
