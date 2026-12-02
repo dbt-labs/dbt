@@ -1,4 +1,4 @@
-# [the once and future dbt](https://en.wikipedia.org/wiki/The_Once_and_Future_King)
+# [The Once and Future dbt](https://en.wikipedia.org/wiki/The_Once_and_Future_King) (December 2026)
 
 We did it! [We leveled up](https://www.youtube.com/watch?v=NyAtdyd7XOg&t=2s)! 
 
