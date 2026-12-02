@@ -940,14 +940,17 @@ pub fn args_create_schemas_if_not_exists(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "time-machine-replay")]
     use super::super::{
         EventReplayer, TIME_MACHINE_TEST_LOCK, get_or_init_recording, get_or_init_replayer,
         reset_time_machine_globals,
     };
     use super::*;
     use arrow_schema::{DataType, Field, TimeUnit};
+    #[cfg(feature = "time-machine-replay")]
     use dbt_common::cancellation::CancellationToken;
     use dbt_frontend_common::column_resolution::IdentifierCaseSensitivity;
+    #[cfg(feature = "time-machine-replay")]
     use dbt_schemas::dbt_types::RelationType;
 
     #[test]
@@ -1163,6 +1166,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "time-machine-replay")]
     #[dbt_runtime::test]
     async fn list_relations_in_parallel_replays_recorded_relations() {
         let _guard = TIME_MACHINE_TEST_LOCK.lock().await;

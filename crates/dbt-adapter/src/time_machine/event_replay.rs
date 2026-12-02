@@ -7,23 +7,23 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{self, BufRead, BufReader};
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::LazyLock;
 
 use dbt_adapter_engine::cow::uppercase;
-use dbt_adapter_sql::tokenizer::{Token, Tokenizer};
+use dbt_adapter_sql::statements::is_readonly_statement;
 use flate2::read::GzDecoder;
 use parking_lot::RwLock;
 use regex::Regex;
-use serde::{Deserialize, Serialize};
 use similar::{ChangeTag, TextDiff};
 
 use super::event::{
     AdapterCallEvent, CacheInvalidationEvent, MetadataCallArgs, MetadataCallEvent, RecordedEvent,
     RecordingHeader, RunCacheCloneEvent, RunRemoteAdhocEvent, SaoEvent,
 };
+use super::replay_types::{ReplayError, read_recording_header};
 use super::semantic::SemanticCategory;
 use super::serde::values_match;
 use super::validation::{SqlSanitizer, TmpSuffixSanitizer, UuidSanitizer};
@@ -54,121 +54,23 @@ fn is_sql_method(method: &str) -> bool {
     method == "execute" || method == "run_query"
 }
 
-/// Return true when a CTE's main statement is a SELECT with no data-modifying CTE.
-fn is_read_only_cte_sql(sql: &str) -> bool {
-    let mut tokenizer = Tokenizer::new_skipping_comments(sql);
-    let Some(Token::Word(first)) = tokenizer.next() else {
-        return false;
-    };
-    if !first.eq_ignore_ascii_case("WITH") {
-        return false;
-    }
-    let mut token = tokenizer.next();
-    if matches!(&token, Some(Token::Word(word)) if word.eq_ignore_ascii_case("RECURSIVE")) {
-        token = tokenizer.next();
-    }
-    loop {
-        // Each CTE is `name [(column, ...)] AS (body)`.
-        if !matches!(token, Some(Token::Word(_))) {
-            return false;
-        }
-        token = tokenizer.next();
-        if matches!(token, Some(Token::LParen)) {
-            loop {
-                match tokenizer.next() {
-                    Some(Token::RParen) => break,
-                    Some(Token::Word(_) | Token::Comma) => {}
-                    _ => return false,
-                }
-            }
-            token = tokenizer.next();
-        }
-        if !matches!(&token, Some(Token::Word(word)) if word.eq_ignore_ascii_case("AS"))
-            || !matches!(tokenizer.next(), Some(Token::LParen))
-        {
-            return false;
-        }
-        token = tokenizer.next();
-        // A body that starts with a nested WITH can end in DML (Postgres), so
-        // it stays a write too.
-        if matches!(&token, Some(Token::Word(word)) if ["INSERT", "UPDATE", "DELETE", "MERGE", "WITH"].iter().any(|keyword| word.eq_ignore_ascii_case(keyword)))
-        {
-            return false;
-        }
-
-        // The first body token is already read. Count it too, for example the
-        // `(` in `as ((select 1) union all (select 2))`.
-        let mut depth = 1usize;
-        loop {
-            let Some(current) = token else {
-                return false;
-            };
-            token = tokenizer.next();
-            match current {
-                Token::LParen => depth += 1,
-                Token::RParen => {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        match token {
-            Some(Token::Comma) => token = tokenizer.next(),
-            Some(Token::Word(word)) => return word.eq_ignore_ascii_case("SELECT"),
-            _ => return false,
-        }
-    }
-}
-
-/// Returns true if the SQL string is read-only and cannot mutate DB state.
-///
-/// These are calls that use execute/run_query but are semantically reads —
-/// for example compile-time probe queries from dbt macros like dbt_utils.date_spine
-/// (`SELECT datediff(...)`) or Snowflake parameter reads (`SHOW PARAMETERS ...`).
-/// A WITH query is read-only only when its main statement and every CTE body are read-only.
-/// SQL that starts with a comment is not read-only.
-///
-/// Public so the Mantle replay engine (`sdf-adapter`) classifies read-only statements
-/// identically; both engines must agree on what counts as an ordering barrier.
-pub fn is_read_only_sql(sql: &str) -> bool {
-    // Only check the first 8 chars to keep this O(1) for non-CTE SQL.
-    let prefix: String = sql
-        .trim()
-        .chars()
-        .take(8)
-        .map(|c| c.to_ascii_uppercase())
-        .collect();
-    if prefix.starts_with("WITH") {
-        // The tokenizer does not know backslash escapes, dollar-quoted strings,
-        // `//` comments or triple-quoted strings, so a `)` or keyword inside one
-        // can change the result. Keep such SQL a write.
-        return !["\\", "$", "//", "'''", "\"\"\""]
-            .iter()
-            .any(|syntax| sql.contains(syntax))
-            && is_read_only_cte_sql(sql);
-    }
-    prefix.starts_with("SELECT")
-        || prefix.starts_with("SHOW")
-        || prefix.starts_with("EXPLAIN")
-        || prefix.starts_with("DESCRIBE")
-}
-
 /// Returns true if this recorded event is a read-only execute/run_query call.
-fn is_read_only_execute_event(event: &AdapterCallEvent) -> bool {
+fn is_read_only_execute_event(event: &AdapterCallEvent, adapter_type: AdapterType) -> bool {
     is_sql_method(&event.method)
         && extract_sql_from_args(&event.args)
-            .map(is_read_only_sql)
+            .map(|sql| is_readonly_statement(sql, adapter_type))
             .unwrap_or(false)
 }
 
 /// Returns true if this incoming replay call is a read-only execute/run_query.
-pub(crate) fn is_read_only_execute_call(method: &str, args: &serde_json::Value) -> bool {
+pub(crate) fn is_read_only_execute_call(
+    method: &str,
+    args: &serde_json::Value,
+    adapter_type: AdapterType,
+) -> bool {
     is_sql_method(method)
         && extract_sql_from_args(args)
-            .map(is_read_only_sql)
+            .map(|sql| is_readonly_statement(sql, adapter_type))
             .unwrap_or(false)
 }
 
@@ -605,128 +507,6 @@ impl GetRelationArgs {
     }
 }
 
-/// Replay ordering mode.
-///
-/// Controls how events are matched during replay.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReplayMode {
-    /// Events must match in exact recorded sequence order.
-    ///
-    /// This is the most restrictive mode and enforces deterministic replay.
-    /// Used if calls must all strictly be in the same order.
-    #[default]
-    Strict,
-
-    /// Events are matched based on semantic constraints.
-    ///
-    /// Write operations act as barriers and must match in strict order.
-    /// Read operations can match flexibly within a "segment" (between writes).
-    ///
-    /// This mode is useful when:
-    /// - The code version being tested may have minor reordering of reads
-    /// - You want to test semantic equivalence rather than exact call sequence
-    Semantic,
-}
-
-impl ReplayMode {
-    pub fn allows_flexible_reads(&self) -> bool {
-        matches!(self, Self::Semantic)
-    }
-}
-
-impl std::fmt::Display for ReplayMode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Strict => write!(f, "strict"),
-            Self::Semantic => write!(f, "semantic"),
-        }
-    }
-}
-
-/// Read `header.json` from a recording directory.
-pub(crate) fn read_recording_header(recording_dir: &Path) -> Result<RecordingHeader, ReplayError> {
-    let header_path = recording_dir.join("header.json");
-    let header_content = std::fs::read_to_string(&header_path)
-        .map_err(|e| ReplayError::InvalidFormat(format!("Failed to read header.json: {}", e)))?;
-    Ok(serde_json::from_str(&header_content)?)
-}
-
-/// Errors that can occur during replay.
-#[derive(Debug)]
-pub enum ReplayError {
-    /// IO error
-    Io(io::Error),
-    /// JSON parse error
-    Json(serde_json::Error),
-    /// Recording not found
-    NotFound(String),
-    /// Invalid recording format
-    InvalidFormat(String),
-    /// Method mismatch
-    MethodMismatch { expected: String, actual: String },
-    /// No recorded event found
-    NoRecordedEvent {
-        node_id: String,
-        method: String,
-        seq: u32,
-    },
-    /// Recorded call failed
-    RecordedFailure(String),
-}
-
-impl std::fmt::Display for ReplayError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Io(e) => write!(f, "IO error: {}", e),
-            Self::Json(e) => write!(f, "JSON parse error: {}", e),
-            Self::NotFound(path) => write!(f, "Recording not found at: {}", path),
-            Self::InvalidFormat(msg) => write!(f, "Invalid recording format: {}", msg),
-            Self::MethodMismatch { expected, actual } => {
-                write!(
-                    f,
-                    "Method mismatch: expected '{}', got '{}'",
-                    expected, actual
-                )
-            }
-            Self::NoRecordedEvent {
-                node_id,
-                method,
-                seq,
-            } => {
-                write!(
-                    f,
-                    "No recorded event for node '{}' method '{}' (seq {})",
-                    node_id, method, seq
-                )
-            }
-            Self::RecordedFailure(msg) => write!(f, "Recorded call failed: {}", msg),
-        }
-    }
-}
-
-impl std::error::Error for ReplayError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io(e) => Some(e),
-            Self::Json(e) => Some(e),
-            _ => None,
-        }
-    }
-}
-
-impl From<io::Error> for ReplayError {
-    fn from(e: io::Error) -> Self {
-        Self::Io(e)
-    }
-}
-
-impl From<serde_json::Error> for ReplayError {
-    fn from(e: serde_json::Error) -> Self {
-        Self::Json(e)
-    }
-}
-
 /// A loaded recording ready for replay.
 #[derive(Debug)]
 pub struct Recording {
@@ -768,13 +548,14 @@ pub struct Recording {
 
 fn read_only_execute_seqs_by_node(
     events_by_node: &BTreeMap<String, Vec<AdapterCallEvent>>,
+    adapter_type: AdapterType,
 ) -> BTreeMap<String, HashSet<u32>> {
     events_by_node
         .iter()
         .filter_map(|(node_id, events)| {
             let seqs = events
                 .iter()
-                .filter(|event| is_read_only_execute_event(event))
+                .filter(|event| is_read_only_execute_event(event, adapter_type))
                 .map(|event| event.seq)
                 .collect::<HashSet<_>>();
             (!seqs.is_empty()).then(|| (node_id.clone(), seqs))
@@ -885,8 +666,10 @@ impl Recording {
 
         // Sort run_remote_adhoc events by seq
         run_remote_adhoc_events.sort_by_key(|e| e.seq);
-        let read_only_execute_seqs_by_node =
-            read_only_execute_seqs_by_node(&adapter_events_by_node);
+        let read_only_execute_seqs_by_node = read_only_execute_seqs_by_node(
+            &adapter_events_by_node,
+            AdapterType::from_str(&header.adapter_type).unwrap_or(AdapterType::Snowflake),
+        );
 
         Ok(Self {
             header,
@@ -1084,7 +867,7 @@ impl Recording {
                 // SELECT during Jinja compilation. These are semantically reads even
                 // though the method is classified as Write. Treat them as untracked
                 // reads so ordering differences don't cause false-positive mismatches.
-                if is_read_only_execute_call(method, args) {
+                if is_read_only_execute_call(method, args, self.adapter_type()) {
                     return self.find_read_in_segment_untracked(events, node_state, method, args);
                 }
                 // Real writes are barriers - must match the next write in sequence.
@@ -1778,52 +1561,7 @@ pub fn validate_replay(
 mod tests {
     use super::*;
     use crate::sql::diff::compare_sql;
-
-    #[test]
-    fn test_read_only_sql_classifies_ctes_and_plain_select() {
-        for sql in [
-            "select * from tables",
-            "select 'C:\\' as p",
-            "with tables as (select * from information_schema.tables) select * from tables",
-            " WITH tables as (select 1) select * from tables",
-            "with a as ((select 1) union all (select 2)) select * from a",
-            "with a as (/* ) */ select 1 -- )\n), b as (select 2) select * from a, b",
-            "with tables as (select * from information_schema.tables where (table_schema = 'x) as')), columns as (select column_name from information_schema.columns where table_schema = 'x' and column_name = 'as)') select * from tables join columns using (table_schema)",
-            "with recursive numbers (n) as (select 1 union all select n + 1 from numbers where n < 2) select * from numbers",
-            "with cte(\"as\") as (select 'as)' as \"as\") select \"as\" from cte",
-        ] {
-            assert!(is_read_only_sql(sql), "{sql}");
-        }
-
-        for sql in [
-            "with rows_to_delete as (select id from t) delete from t where id in (select id from rows_to_delete)",
-            "with rows_to_insert as (select 1 as id) insert into t select id from rows_to_insert",
-            "with rows_to_update as (select id from t) update t set x = 1",
-            "with rows_to_merge as (select id from s) merge into t using rows_to_merge on t.id = rows_to_merge.id when matched then update set x = 1",
-            "with deleted as (delete from t returning *) select count(*) from deleted",
-            "create table t as with rows as (select 1) select * from rows",
-            "with a as ((select 1) union all (select 2)) delete from t",
-            // A nested WITH body can end in DML, so any nested WITH body is a write.
-            "with d as (with x as (select 1) delete from t where id in (select * from x) returning *) select * from d",
-            "with d as (with x as (select 1) insert into t select * from x returning *) select * from d",
-            "with d as (with x as (select 1) select * from x) select * from d",
-            // A CTE needs AS after its name and optional column list.
-            "with t (select 1) insert into x with u as (select 2) select * from u",
-            "with t as materialized (select 1) select * from t",
-            // The tokenizer does not know these strings or comments, so it would see a SELECT.
-            "with a as (select 'x\\' ) select 1 --') delete from t",
-            "with a as (select $$ ) select 1 $$) delete from t",
-            "with a as (select $q$ ) select 1 $q$) delete from t",
-            "with a as (select 1 // ) select 1\n) delete from t",
-            "with a as (select '''it's ) select 1 --''') delete from t",
-            // Leading comments are not trimmed.
-            "/* c */ select 1",
-            "-- c\nshow parameters",
-            "/* catalog probe */ with tables as (select 1) select * from tables",
-        ] {
-            assert!(!is_read_only_sql(sql), "{sql}");
-        }
-    }
+    use crate::time_machine::replay_types::ReplayMode;
 
     #[test]
     fn test_semantic_mode_reorders_cte_reads_but_not_writes() {
@@ -1931,7 +1669,7 @@ mod tests {
             events.sort_by_key(|e| e.seq);
         }
         let read_only_execute_seqs_by_node =
-            read_only_execute_seqs_by_node(&adapter_events_by_node);
+            read_only_execute_seqs_by_node(&adapter_events_by_node, AdapterType::Snowflake);
 
         Recording {
             header: RecordingHeader {
@@ -2667,7 +2405,7 @@ mod tests {
                 .push(event);
         }
         let read_only_execute_seqs_by_node =
-            read_only_execute_seqs_by_node(&adapter_events_by_node);
+            read_only_execute_seqs_by_node(&adapter_events_by_node, AdapterType::Snowflake);
 
         let recording = Recording {
             header: RecordingHeader {
@@ -4009,7 +3747,7 @@ mod tests {
             sao_events_map.insert(event.node_id.clone(), event);
         }
         let read_only_execute_seqs_by_node =
-            read_only_execute_seqs_by_node(&adapter_events_by_node);
+            read_only_execute_seqs_by_node(&adapter_events_by_node, AdapterType::Snowflake);
 
         Recording {
             header: RecordingHeader {

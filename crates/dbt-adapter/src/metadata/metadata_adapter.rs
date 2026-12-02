@@ -841,14 +841,9 @@ pub fn flatten_catalog_schemas(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::time_machine::{
-        EventReplayer, MetadataCallArgs, RecordedEvent, TIME_MACHINE_TEST_LOCK,
-        get_or_init_recording, get_or_init_replayer, reset_time_machine_globals,
-    };
+    use crate::time_machine::TIME_MACHINE_TEST_LOCK;
     use chrono::{TimeZone, Utc};
     use dbt_schemas::schemas::common::ResolvedQuoting;
-    use flate2::read::GzDecoder;
-    use std::io::{BufRead, BufReader};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct MockMetadataAdapter {
@@ -992,159 +987,170 @@ mod tests {
         ));
     }
 
-    #[dbt_runtime::test]
-    async fn strict_replay_method_mismatch_has_distinct_error_kind() {
-        let _guard = TIME_MACHINE_TEST_LOCK.lock().await;
-        reset_time_machine_globals().await.unwrap();
-
-        let dir = tempfile::tempdir().unwrap();
-        let handle = get_or_init_recording(
-            dir.path(),
-            "snowflake",
-            "method-mismatch",
-            None,
-            CancellationToken::never_cancels(),
-        );
-        let adapter = MockMetadataAdapter::new();
-        let relation: Arc<dyn BaseRelation> = create_relation(
-            AdapterType::Snowflake,
-            "db".to_string(),
-            "schema".to_string(),
-            Some("table".to_string()),
-            None,
-            ResolvedQuoting::default(),
-        )
-        .unwrap()
-        .into();
-        let relations = [relation];
-        adapter
-            .freshness_all_in_schema(
-                "db",
-                "schema",
-                &relations,
-                &MetadataQueryOptions::default(),
-                CancellationToken::never_cancels(),
-            )
-            .await
-            .unwrap();
-        handle.shutdown().await.unwrap();
-
-        reset_time_machine_globals().await.unwrap();
-        get_or_init_replayer(|| Ok(Arc::new(EventReplayer::load(dir.path())?))).unwrap();
-
-        let result = adapter
-            .freshness(&relations, CancellationToken::never_cancels())
-            .await;
-        assert!(matches!(
-            result,
-            Err(Cancellable::Error(error))
-                if error.kind() == AdapterErrorKind::ReplayMethodMismatch
-        ));
-        assert_eq!(
-            ErrorCode::from(AdapterErrorKind::ReplayMethodMismatch),
-            ErrorCode::ReplayDataInvalid
-        );
-
-        reset_time_machine_globals().await.unwrap();
-    }
-
-    #[dbt_runtime::test]
-    async fn schema_wide_freshness_records_and_replays_without_calling_inner() {
-        let _guard = TIME_MACHINE_TEST_LOCK.lock().await;
-        reset_time_machine_globals().await.unwrap();
-
-        let dir = tempfile::tempdir().unwrap();
-        let handle = get_or_init_recording(
-            dir.path(),
-            "snowflake",
-            "test-invocation",
-            None,
-            CancellationToken::never_cancels(),
-        );
-
-        let relation: Arc<dyn BaseRelation> = create_relation(
-            AdapterType::Snowflake,
-            "db".to_string(),
-            "schema".to_string(),
-            Some("table".to_string()),
-            None,
-            ResolvedQuoting::default(),
-        )
-        .unwrap()
-        .into();
-        let relations = vec![relation];
-        let adapter = MockMetadataAdapter::new();
-
-        let recorded = adapter
-            .freshness_all_in_schema(
-                "db",
-                "schema",
-                &relations,
-                &MetadataQueryOptions::default(),
-                CancellationToken::never_cancels(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            adapter.freshness_all_in_schema_calls.load(Ordering::SeqCst),
-            1
-        );
-
-        handle.shutdown().await.unwrap();
-
-        let events = read_recorded_events(dir.path());
-        let RecordedEvent::MetadataCall(event) = &events[0] else {
-            panic!("expected metadata event");
+    #[cfg(feature = "time-machine-replay")]
+    mod replay {
+        use super::*;
+        use crate::time_machine::{
+            EventReplayer, MetadataCallArgs, RecordedEvent, get_or_init_recording,
+            get_or_init_replayer, reset_time_machine_globals,
         };
-        assert_eq!(event.caller_id, "global");
-        assert_eq!(event.method, "freshness_all_in_schema");
-        assert!(matches!(
-            &event.args,
-            MetadataCallArgs::FreshnessAllInSchema {
-                database,
-                schema,
-                relations: args,
-                warehouse,
-            } if database == "db"
-                && schema == "schema"
-                && args == &vec![relations[0].semantic_fqn()]
-                && warehouse.is_none()
-        ));
+        use flate2::read::GzDecoder;
+        use std::io::{BufRead, BufReader};
 
-        reset_time_machine_globals().await.unwrap();
-        get_or_init_replayer(|| Ok(Arc::new(EventReplayer::load(dir.path())?))).unwrap();
+        #[dbt_runtime::test]
+        async fn strict_replay_method_mismatch_has_distinct_error_kind() {
+            let _guard = TIME_MACHINE_TEST_LOCK.lock().await;
+            reset_time_machine_globals().await.unwrap();
 
-        let replay_adapter = MockMetadataAdapter::new();
-        let replayed = replay_adapter
-            .freshness_all_in_schema(
-                "db",
-                "schema",
-                &relations,
-                &MetadataQueryOptions::default(),
+            let dir = tempfile::tempdir().unwrap();
+            let handle = get_or_init_recording(
+                dir.path(),
+                "snowflake",
+                "method-mismatch",
+                None,
                 CancellationToken::never_cancels(),
+            );
+            let adapter = MockMetadataAdapter::new();
+            let relation: Arc<dyn BaseRelation> = create_relation(
+                AdapterType::Snowflake,
+                "db".to_string(),
+                "schema".to_string(),
+                Some("table".to_string()),
+                None,
+                ResolvedQuoting::default(),
             )
-            .await
-            .unwrap();
+            .unwrap()
+            .into();
+            let relations = [relation];
+            adapter
+                .freshness_all_in_schema(
+                    "db",
+                    "schema",
+                    &relations,
+                    &MetadataQueryOptions::default(),
+                    CancellationToken::never_cancels(),
+                )
+                .await
+                .unwrap();
+            handle.shutdown().await.unwrap();
 
-        assert_eq!(
-            replay_adapter
-                .freshness_all_in_schema_calls
-                .load(Ordering::SeqCst),
-            0
-        );
-        assert_eq!(recorded.len(), replayed.len());
-        let key = relations[0].semantic_fqn();
-        assert_eq!(recorded[&key].last_altered, replayed[&key].last_altered);
-        assert_eq!(recorded[&key].is_view, replayed[&key].is_view);
+            reset_time_machine_globals().await.unwrap();
+            get_or_init_replayer(|| Ok(Arc::new(EventReplayer::load(dir.path())?))).unwrap();
 
-        reset_time_machine_globals().await.unwrap();
-    }
+            let result = adapter
+                .freshness(&relations, CancellationToken::never_cancels())
+                .await;
+            assert!(matches!(
+                result,
+                Err(Cancellable::Error(error))
+                    if error.kind() == AdapterErrorKind::ReplayMethodMismatch
+            ));
+            assert_eq!(
+                ErrorCode::from(AdapterErrorKind::ReplayMethodMismatch),
+                ErrorCode::ReplayDataInvalid
+            );
 
-    fn read_recorded_events(path: &std::path::Path) -> Vec<RecordedEvent> {
-        let file = std::fs::File::open(path.join("events.ndjson.gz")).unwrap();
-        BufReader::new(GzDecoder::new(file))
-            .lines()
-            .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
-            .collect()
+            reset_time_machine_globals().await.unwrap();
+        }
+
+        #[dbt_runtime::test]
+        async fn schema_wide_freshness_records_and_replays_without_calling_inner() {
+            let _guard = TIME_MACHINE_TEST_LOCK.lock().await;
+            reset_time_machine_globals().await.unwrap();
+
+            let dir = tempfile::tempdir().unwrap();
+            let handle = get_or_init_recording(
+                dir.path(),
+                "snowflake",
+                "test-invocation",
+                None,
+                CancellationToken::never_cancels(),
+            );
+
+            let relation: Arc<dyn BaseRelation> = create_relation(
+                AdapterType::Snowflake,
+                "db".to_string(),
+                "schema".to_string(),
+                Some("table".to_string()),
+                None,
+                ResolvedQuoting::default(),
+            )
+            .unwrap()
+            .into();
+            let relations = vec![relation];
+            let adapter = MockMetadataAdapter::new();
+
+            let recorded = adapter
+                .freshness_all_in_schema(
+                    "db",
+                    "schema",
+                    &relations,
+                    &MetadataQueryOptions::default(),
+                    CancellationToken::never_cancels(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                adapter.freshness_all_in_schema_calls.load(Ordering::SeqCst),
+                1
+            );
+
+            handle.shutdown().await.unwrap();
+
+            let events = read_recorded_events(dir.path());
+            let RecordedEvent::MetadataCall(event) = &events[0] else {
+                panic!("expected metadata event");
+            };
+            assert_eq!(event.caller_id, "global");
+            assert_eq!(event.method, "freshness_all_in_schema");
+            assert!(matches!(
+                &event.args,
+                MetadataCallArgs::FreshnessAllInSchema {
+                    database,
+                    schema,
+                    relations: args,
+                    warehouse,
+                } if database == "db"
+                    && schema == "schema"
+                    && args == &vec![relations[0].semantic_fqn()]
+                    && warehouse.is_none()
+            ));
+
+            reset_time_machine_globals().await.unwrap();
+            get_or_init_replayer(|| Ok(Arc::new(EventReplayer::load(dir.path())?))).unwrap();
+
+            let replay_adapter = MockMetadataAdapter::new();
+            let replayed = replay_adapter
+                .freshness_all_in_schema(
+                    "db",
+                    "schema",
+                    &relations,
+                    &MetadataQueryOptions::default(),
+                    CancellationToken::never_cancels(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(
+                replay_adapter
+                    .freshness_all_in_schema_calls
+                    .load(Ordering::SeqCst),
+                0
+            );
+            assert_eq!(recorded.len(), replayed.len());
+            let key = relations[0].semantic_fqn();
+            assert_eq!(recorded[&key].last_altered, replayed[&key].last_altered);
+            assert_eq!(recorded[&key].is_view, replayed[&key].is_view);
+
+            reset_time_machine_globals().await.unwrap();
+        }
+
+        fn read_recorded_events(path: &std::path::Path) -> Vec<RecordedEvent> {
+            let file = std::fs::File::open(path.join("events.ndjson.gz")).unwrap();
+            BufReader::new(GzDecoder::new(file))
+                .lines()
+                .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+                .collect()
+        }
     }
 }
