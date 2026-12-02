@@ -6,7 +6,7 @@
 name: Apply Community Labels
 on:
   workflow_run:
-    workflows: ["Community PR Label Prep", "Community Issue Label Prep"]
+    workflows: ["Community PR Label Prep"]
     types: [completed]
 
 permissions:
@@ -15,22 +15,18 @@ permissions:
   pull-requests: write # Required to add/edit labels on pull requests
 
 env:
+  COMMUNITY_LABEL_ID: "LA_kwDOAzEXQ88AAAACpzCbtw"
   COMMUNITY_PR_LABELS: '["community"]'
-  COMMUNITY_ISSUE_LABELS: '["community", "triage"]'
 
 jobs:
   # Reads the PR or issue number from the prep workflow's artifact. The number
   # is output only if it belongs to a community PR or issue.
   extract:
-    if: |
-      (
-        github.event.workflow_run.conclusion == 'success'
-        && (github.event.workflow_run.event == 'pull_request'
-        || github.event.workflow_run.event == 'issues')
-      )
+    if: github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     outputs:
       issue_number: ${{ steps.extract.outputs.issue_number }}
+      sender_id: ${{ steps.extract.outputs.sender_id }}
     steps:
       - name: Download label artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # actions/download-artifact@v8.0.2
@@ -59,11 +55,18 @@ jobs:
             }
             
             const prRaw = fs.readFileSync(path.join(process.env.ARTIFACT_DIR, 'issue_number.txt'), 'utf8').trim();
+            const senderIdRaw = fs.readFileSync(path.join(process.env.ARTIFACT_DIR, 'sender_id.txt'), 'utf8').trim();
 
             // Strictly validate untrusted inputs before use
             const prNumber = Number(prRaw);
             if (!Number.isInteger(prNumber) || prNumber <= 0) {
               core.setFailed('Invalid PR number in artifact');
+              return;
+            }
+
+            const senderId = Number(senderIdRaw);
+            if (!Number.isInteger(senderId) || senderId <= 0) {
+              core.setFailed('Invalid sender ID in artifact');
               return;
             }
 
@@ -91,10 +94,17 @@ jobs:
               }
             }
             core.setOutput('issue_number', prNumber);
+            core.setOutput('sender_id', senderId);
 
-  apply:
+  parse:
     needs: extract
-    if: needs.extract.outputs.issue_number != ''
+    if: needs.extract.outputs.issue_number != '' && needs.extract.outputs.sender_id != ''
+    outputs:
+      prUrl: ${{ steps.parsed-graphql-pr.outputs.prUrl }}
+      prClosed: ${{ steps.parsed-graphql-pr.outputs.prClosed }}
+      prDraft: ${{ steps.parsed-graphql-pr.outputs.prDraft }}
+      prAuthorAssociation: ${{ steps.parsed-graphql-pr.outputs.prAuthorAssociation }}
+      prHasCommunityLabel: ${{ steps.parsed-graphql-pr.outputs.prHasCommunityLabel }}
     # Runs for the same PR or issue wait in a queue and run one at a time, so a
     # later run sees the label added by an earlier one and skips the Slack post
     concurrency:
@@ -104,31 +114,111 @@ jobs:
     runs-on: ubuntu-latest
     env:
       ISSUE_NUMBER: ${{ needs.extract.outputs.issue_number }}
+      SENDER_ID: ${{ needs.extract.outputs.sender_id }}
     steps:
       # Avoid race conditions by checking if it's already labeled
       # Also fails if the issue ID doesn't exist in the repo
-      - name: Check existing labels
-        id: check-label
+      - name: Gather PR metadata
+        id: pr-metadata
+        uses: octokit/graphql-action@ddde8ebb2493e79f390e6449c725c21663a67505 # octokit/graphql-action@v3.0.2
+        with:
+          query: |
+            query pullRequestMetadata($prNumber: Int!) {
+              repository(owner: "dbt-labs", name: "dbt") {
+                pullRequest(number: $prNumber) {
+                  url
+                  closed
+                  isDraft
+                  authorAssociation
+                  author {
+                    login
+                    ... on User {
+                      databaseId
+                    }
+                  }
+                  labels(first: 10) {
+                    nodes {
+                      id
+                    }
+                    totalCount
+                  }
+                }
+              }
+            }
+          prNumber: ${{ fromJSON(env.ISSUE_NUMBER) }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Parse PR metadata
+        id: parsed-graphql-pr
+        env:
+          GRAPHQL_PR_OUTPUT: ${{ steps.pr-metadata.outputs.data }}
+        run: |
+          uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # actions/github-script@v9.0.0
+        with:
+          script: |
+            const data = JSON.parse(process.env.GRAPHQL_PR_OUTPUT);
+            const prAuthorId = data.repository.pullRequest.author.databaseId;
+            const prUrl = data.repository.pullRequest.url;
+            const prClosed = data.repository.pullRequest.closed;
+            const prDraft = data.repository.pullRequest.isDraft;
+            const prAuthorAssociation = data.repository.pullRequest.authorAssociation;
+            const prLabelCount = data.repository.pullRequest.labels.totalCount;
+            if (Number(prLabelCount) > 0) {
+              const prLabels = data.repository.pullRequest.labels.nodes;
+              const prHasCommunityLabel = prLabels.some(label => label.id === process.env.COMMUNITY_LABEL_ID);
+            } else {
+              const prHasCommunityLabel = false;
+            }
+            core.setOutput('prAuthorId', prAuthorId);
+            core.setOutput('prUrl', prUrl);
+            core.setOutput('prClosed', prClosed);
+            core.setOutput('prDraft', prDraft);
+            core.setOutput('prAuthorAssociation', prAuthorAssociation);
+            core.setOutput('prHasCommunityLabel', prHasCommunityLabel);
+
+      - name: Verify PR author matches event sender
+        env:
+          PR_AUTHOR_ID: ${{ fromJSON(steps.parsed-graphql-pr.outputs.prAuthorId) }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # actions/github-script@v9.0.0
         with:
           script: |
-            const issueNumber = process.env.ISSUE_NUMBER;
-            const { data: labels } = await github.rest.issues.listLabelsOnIssue({
-              owner: 'dbt-labs',
-              repo: 'dbt',
-              issue_number: issueNumber,
-            });
-            // Return if already labeled
-            return labels.some(label => label.name === 'community');
+            const parsedPrAuthorId = JSON.parse(process.env.PR_AUTHOR_ID);
+            const parsedSenderId = JSON.parse(process.env.SENDER_ID);
+            if (!parsedPrAuthorId) {
+              core.setFailed("No PR author found");
+            } else if (parsedPrAuthor != parsedSenderId) {
+              core.setFailed("PR author does not match event sender");
+            } else {
+              core.info("PR author matches sender ID");
+            }
 
+  apply:
+    needs: [parse, extract]
+    if: |
+      (
+        needs.parse.outputs.prClosed == 'false' 
+        && needs.parse.outputs.prDraft == 'false'
+        && needs.parse.outputs.prHasCommunityLabel == 'false'
+        && needs.parse.outputs.prAuthorAssociation != 'MEMBER'
+        && needs.parse.outputs.prAuthorAssociation != 'OWNER'
+      )
+    # Runs for the same PR or issue wait in a queue and run one at a time, so a
+    # later run sees the label added by an earlier one and skips the Slack post
+    concurrency:
+      group: ${{ github.workflow }}-${{ needs.extract.outputs.issue_number }}
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    env:
+      PR_URL: ${{ needs.extract.outputs.prUrl }}
+      ISSUE_NUMBER: ${{ needs.extract.outputs.issue_number }}
+    steps:
       - name: Apply labels via GitHub API
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # actions/github-script@v9.0.0
-        if: steps.check-label.outputs.result == 'false'
-        env:
-          LABELS: ${{ github.event.workflow_run.event == 'pull_request' && env.COMMUNITY_PR_LABELS || github.event.workflow_run.event == 'issues' && env.COMMUNITY_ISSUE_LABELS }}
         with:
           script: |
-            const labelsToAdd = JSON.parse(process.env.LABELS);
+            const labelsToAdd = JSON.parse(process.env.COMMUNITY_PR_LABELS);
             const issueNumber = process.env.ISSUE_NUMBER;
             await github.rest.issues.addLabels({
               issue_number: Number(issueNumber),
@@ -139,26 +229,13 @@ jobs:
 
       # Sends to the feed-dbt-oss-prs workflow's webhook
       - name: Send Slack notification for new PR
-        if: steps.check-label.outputs.result == 'false' && github.event.workflow_run.event == 'pull_request'
         env:
           SLACK_PR_WEBHOOK_URL: ${{ secrets.SLACK_NEW_PRS_WEBHOOK }}
         run: |
           curl --fail-with-body --silent --show-error \
           -X POST -H 'Content-type: application/json' \
           --data "{
-            \"message\": \"*New PR Opened:* https://github.com/dbt-labs/dbt/pull/${{ env.ISSUE_NUMBER }} \"
+            \"message\": \"New PR Opened: ${{ env.PR_URL }}\",
+            \"url\": \"${{ env.PR_URL }}\"
           }" \
           "$SLACK_PR_WEBHOOK_URL"
-
-      # Sends to the feed-dbt-oss-issues workflow's webhook
-      - name: Send Slack notification for new issue
-        if: env.ISSUE_NUMBER != '' && steps.check-label.outputs.result == 'false' && github.event.workflow_run.event == 'issues'
-        env:
-          SLACK_ISSUES_WEBHOOK_URL: ${{ secrets.SLACK_NEW_ISSUES_WEBHOOK }}
-        run: |
-          curl --fail-with-body --silent --show-error \
-          -X POST -H 'Content-type: application/json' \
-          --data "{
-            \"message\": \"*New Issue Opened:* https://github.com/dbt-labs/dbt/issues/${{ env.ISSUE_NUMBER }} \"
-          }" \
-          "$SLACK_ISSUES_WEBHOOK_URL"
