@@ -14,17 +14,18 @@
 //! `__minijinja_current_path`, `__minijinja_current_span`).
 //!
 //! Object-typed slots stay `MinijinjaValue` for the same reasons as
-//! [`crate::CompileNodeCtx`]: their concrete impls (`RunConfig`,
-//! `LazyModelWrapper`, `WriteConfig`, `HookConfig`, `RelationObject`) live
-//! in `dbt-jinja-utils` / `dbt-adapter` and need a follow-up move to tighten
-//! to `JinjaObject<T>`.
+//! [`crate::CompileNodeCtx`]: their concrete impls (`RunConfig`, the lazy
+//! node context, `WriteConfig`, `HookConfig`, `RelationObject`) live in
+//! `dbt-jinja-utils` / `dbt-schemas` / `dbt-adapter` and need a follow-up
+//! move to tighten to `JinjaObject<T>`.
 
 use minijinja::Value as MinijinjaValue;
 use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::JinjaObject;
-use crate::objects::{LazyModelWrapper, MacroLookupContext};
+use crate::compile::CompileBaseCtx;
+use crate::objects::MacroLookupContext;
 
 /// Per-node run-time overlay layered onto [`crate::CompileBaseCtx`] for each
 /// node materialization. Today's `build_run_node_context<S>` populates this
@@ -41,6 +42,13 @@ use crate::objects::{LazyModelWrapper, MacroLookupContext};
 /// the agate table is supplied).
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct RunNodeCtx {
+    /// Typed base context. `None` on today's BTreeMap-overlay path; `Some`
+    /// on the future typed-throughout path where this struct is passed
+    /// directly to `render_named_str`. Flattened so base keys appear at the
+    /// top level; per-node fields declared below shadow any shared keys.
+    #[serde(flatten)]
+    pub base: Option<CompileBaseCtx>,
+
     /// `{{ this }}` — `RelationObject` for the node's adapter relation.
     #[schemars(with = "serde_json::Value")]
     pub this: MinijinjaValue,
@@ -73,15 +81,17 @@ pub struct RunNodeCtx {
     #[schemars(with = "serde_json::Value")]
     pub config: MinijinjaValue,
 
-    /// `{{ model.* }}` — `LazyModelWrapper` Object that lazy-loads
-    /// `compiled_code` from the on-disk compiled SQL on first attribute
-    /// access. Shadows the base.
-    pub model: JinjaObject<LazyModelWrapper>,
+    /// `{{ model.* }}` — node-backed Object that reads `compiled_code` from
+    /// the on-disk compiled SQL. Shadows the base.
+    #[schemars(with = "serde_json::Value")]
+    pub model: MinijinjaValue,
 
-    /// `{{ node.* }}` — same `LazyModelWrapper` content as `model` (run
-    /// phase aliases them; compile-node does not). Shadows
+    /// `{{ node.* }}` — a separate Object that shares `model`'s data, so
+    /// writes through either are visible through both but `node is sameas
+    /// model` is false (compile-node does not set it). Shadows
     /// [`crate::CompileBaseCtx::node`] (`Value::NONE`).
-    pub node: JinjaObject<LazyModelWrapper>,
+    #[schemars(with = "serde_json::Value")]
+    pub node: MinijinjaValue,
 
     /// `{{ connection_name }}` — empty string at run scope (overlays).
     pub connection_name: String,

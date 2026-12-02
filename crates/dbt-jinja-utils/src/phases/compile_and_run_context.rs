@@ -7,26 +7,31 @@ use std::sync::{Arc, OnceLock};
 use chrono::{DateTime, Utc};
 
 use crate::functions::build_flat_graph;
-use crate::jinja_environment::JinjaEnv;
+use crate::invocation_graph::invocation_graph;
+use crate::jinja_environment::{JinjaEnv, adapter_api_value};
 use crate::phases::compile::DependencyValidationConfig;
-use dbt_adapter::Adapter;
+use crate::phases::{AdapterScope, AdapterScopes};
 use dbt_adapter::load_store::ResultStore;
 use dbt_adapter::relation::RelationObject;
+use dbt_adapter::{Adapter, AdapterStore, AdapterType};
+use dbt_common::FsResult;
 use dbt_common::once_cell_vars::DISPATCH_CONFIG;
+use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::filter::{RunFilter, Sample};
 use dbt_schemas::schemas::Nodes;
-use dbt_schemas::state::{DbtRuntimeConfig, NodeResolverTracker};
+use dbt_schemas::state::{DbtProfile, DbtRuntimeConfig, NodeResolverTracker};
 use dbt_telemetry::NodeType;
 use minijinja::arg_utils::ArgParser;
+use minijinja::constants::DIALECT;
 use minijinja::listener::RenderingEventListener;
-use minijinja::value::Object;
+use minijinja::value::{Object, ValueMap};
 use minijinja::{
     Error as MinijinjaError, ErrorKind as MinijinjaErrorKind, Value as MinijinjaValue,
 };
 use minijinja::{State, UndefinedBehavior};
 use std::rc::Rc;
 
-use dbt_jinja_ctx::{CompileBaseCtx, JinjaObject, to_jinja_btreemap};
+use dbt_jinja_ctx::{CompileBaseCtx, DummyConfig, JinjaObject, OperationCtx, to_jinja_btreemap};
 
 /// Configure the Jinja environment for the compile phase.
 pub fn configure_compile_and_run_jinja_environment(env: &mut JinjaEnv, adapter: Arc<Adapter>) {
@@ -34,24 +39,118 @@ pub fn configure_compile_and_run_jinja_environment(env: &mut JinjaEnv, adapter: 
     env.set_undefined_behavior(UndefinedBehavior::Lenient);
 }
 
-// `DummyConfig` moved to `dbt_jinja_ctx::objects::compile`. Re-exported
-// here so existing call sites that imported it from this crate keep
-// working unchanged. Removed once every consumer migrates to
-// `dbt-jinja-ctx` directly.
-pub use dbt_jinja_ctx::DummyConfig;
+/// The run's adapter store and the scopes of the adapters it declares, from one profile.
+pub struct NodeAdapterGlobals {
+    store: Arc<AdapterStore>,
+    scopes: AdapterScopes,
+}
 
-/// Configure the Jinja environment for the compile phase.
+impl NodeAdapterGlobals {
+    /// `store` must be built from `profile`.
+    pub fn new(store: Arc<AdapterStore>, profile: &DbtProfile) -> Self {
+        debug_assert!(
+            store.default_adapter_type() == profile.default_adapter
+                && store.declared().iter().eq(profile.adapters.keys()),
+            "the adapter store {store:?} is not built from profile '{}'",
+            profile.profile
+        );
+        Self {
+            scopes: AdapterScopes::from_profile(profile),
+            store,
+        }
+    }
+
+    /// Every adapter the active target declares, built on first use.
+    pub fn store(&self) -> &Arc<AdapterStore> {
+        &self.store
+    }
+
+    /// Shadows the env's `adapter`, `api` and `dialect` in `ctx` with `adapter_type`'s, and
+    /// `target`/`env` for a declared non-default adapter. The node context already holds the
+    /// node's own `database` and `schema`.
+    pub fn insert_for_node(
+        &self,
+        ctx: &mut impl Extend<(String, MinijinjaValue)>,
+        adapter_type: AdapterType,
+    ) -> FsResult<()> {
+        if let Some(scope) = self.insert_adapter(ctx, adapter_type)? {
+            scope.insert_target(ctx);
+        }
+        Ok(())
+    }
+
+    /// [`Self::insert_for_node`] plus the connection's `database` and `schema`, for a render
+    /// whose context holds no node.
+    pub fn insert_for_connection(
+        &self,
+        ctx: &mut impl Extend<(String, MinijinjaValue)>,
+        adapter_type: AdapterType,
+    ) -> FsResult<()> {
+        if let Some(scope) = self.insert_adapter(ctx, adapter_type)? {
+            // The overlay's `dialect`, when present, equals the one `insert_adapter` just wrote.
+            scope.insert_overlay(ctx);
+        }
+        Ok(())
+    }
+
+    /// [`Self::insert_for_node`] plus the `database` and `schema` a node of `adapter_type` starts
+    /// from, for an on-run hook, whose `DbtOperation` holds the default adapter's.
+    pub fn insert_for_hook(
+        &self,
+        ctx: &mut impl Extend<(String, MinijinjaValue)>,
+        adapter_type: AdapterType,
+    ) -> FsResult<()> {
+        if let Some(scope) = self.insert_adapter(ctx, adapter_type)? {
+            scope.insert_target(ctx);
+            ctx.extend([
+                (
+                    "database".to_string(),
+                    MinijinjaValue::from(scope.database.as_str()),
+                ),
+                (
+                    "schema".to_string(),
+                    MinijinjaValue::from(scope.schema.as_str()),
+                ),
+            ]);
+        }
+        Ok(())
+    }
+
+    fn insert_adapter(
+        &self,
+        ctx: &mut impl Extend<(String, MinijinjaValue)>,
+        adapter_type: AdapterType,
+    ) -> FsResult<Option<&AdapterScope>> {
+        let adapter = self.store.get(adapter_type)?;
+        let scope = self.scopes.declared(adapter_type)?;
+        ctx.extend([
+            ("api".to_string(), adapter_api_value(&adapter)),
+            ("adapter".to_string(), adapter.as_value()),
+            (
+                DIALECT.to_string(),
+                MinijinjaValue::from(adapter_type.as_ref()),
+            ),
+        ]);
+        Ok(scope)
+    }
+}
+
+/// Build the truly-shared compile/run base ctx — values that are identical
+/// across REPL, `run-operation`, per-node compile, and per-node run renders.
+/// Leaf ctxs ([`OperationCtx`], `CompileNodeCtx`, `RunNodeCtx`) hold this via
+/// `#[serde(flatten)]` and add their scope-specific overlay.
 ///
 /// `defer_nodes`, when supplied (compile/run with `--defer --state`), drives
 /// the `defer_relation` field on each deferrable graph node. (#1366)
-pub fn build_compile_and_run_base_context(
+pub fn build_compile_base_ctx(
     node_resolver: Arc<dyn NodeResolverTracker>,
     package_name: &str,
     nodes: &Nodes,
     defer_nodes: Option<&Nodes>,
     runtime_config: Arc<DbtRuntimeConfig>,
     namespace_keys: Vec<String>,
-) -> BTreeMap<String, MinijinjaValue> {
+    result_store: Option<ResultStore>,
+) -> CompileBaseCtx {
     // Wrap each per-namespace search order as `Value::from(Vec<String>)` —
     // dispatch lookup downcasts to `Vec<String>` so the underlying Object
     // type must be exactly that, not the `MutableVec<Value>` that
@@ -82,8 +181,11 @@ pub fn build_compile_and_run_base_context(
     builtins.insert("ref".to_string(), ref_value.clone());
 
     // Create source function
-    let source_function =
-        SourceFunction::new_unvalidated(node_resolver.clone(), package_name.to_owned());
+    let source_function = SourceFunction::new_unvalidated(
+        node_resolver.clone(),
+        package_name.to_owned(),
+        runtime_config.clone(),
+    );
     let source_value = MinijinjaValue::from_object(source_function);
     builtins.insert("source".to_string(), source_value.clone());
 
@@ -107,7 +209,7 @@ pub fn build_compile_and_run_base_context(
     let mut packages: BTreeSet<String> = runtime_config.dependencies.keys().cloned().collect();
     packages.insert(package_name.to_string());
 
-    let result_store = ResultStore::default();
+    let result_store = result_store.unwrap_or_default();
 
     let dbt_namespaces: BTreeMap<String, JinjaObject<DbtNamespace>> = namespace_keys
         .into_iter()
@@ -117,8 +219,7 @@ pub fn build_compile_and_run_base_context(
         })
         .collect();
 
-    let ctx = CompileBaseCtx {
-        config: JinjaObject::new(DummyConfig {}),
+    CompileBaseCtx {
         macro_dispatch_order,
         ref_fn: ref_value,
         source: source_value,
@@ -128,11 +229,11 @@ pub fn build_compile_and_run_base_context(
         execute: true,
         builtins: MinijinjaValue::from_object(builtins),
         dbt_metadata_envs: MinijinjaValue::from_object(meta_envs),
-        context: JinjaObject::new(MacroLookupContext {
-            root_project_name: package_name.to_string(),
-            current_project_name: None,
+        context: JinjaObject::new(MacroLookupContext::new(
+            package_name.to_string(),
+            None,
             packages,
-        }),
+        )),
         graph: MinijinjaValue::from_object(LazyFlatGraph::new(nodes, defer_nodes)),
         store_result: MinijinjaValue::from_function(result_store.store_result()),
         load_result: MinijinjaValue::from_function(result_store.load_result()),
@@ -140,14 +241,67 @@ pub fn build_compile_and_run_base_context(
         node: MinijinjaValue::NONE,
         connection_name: String::new(),
         dbt_namespaces,
-    };
+    }
+}
 
-    to_jinja_btreemap(&ctx)
+/// Build the operation-scope ctx (REPL / `run-operation` / pre-compile macro
+/// evaluation): the shared base values plus a no-op [`DummyConfig`] for
+/// `{{ config(...) }}` calls in macros that aren't tied to a specific node.
+pub fn build_operation_context(
+    node_resolver: Arc<dyn NodeResolverTracker>,
+    package_name: &str,
+    nodes: &Nodes,
+    defer_nodes: Option<&Nodes>,
+    runtime_config: Arc<DbtRuntimeConfig>,
+    namespace_keys: Vec<String>,
+    base_ctx: Option<CompileBaseCtx>,
+) -> OperationCtx {
+    let base = base_ctx.unwrap_or_else(|| {
+        build_compile_base_ctx(
+            node_resolver,
+            package_name,
+            nodes,
+            defer_nodes,
+            runtime_config,
+            namespace_keys,
+            None,
+        )
+    });
+    OperationCtx {
+        base,
+        config: JinjaObject::new(DummyConfig {}),
+    }
+}
+
+/// Backward-compat shim: today's callers consume the operation-scope context
+/// as a `BTreeMap<String, MinijinjaValue>`. Wraps [`build_operation_context`]
+/// + [`to_jinja_btreemap`] so call-site migration can land separately.
+///
+/// New callers should use [`build_operation_context`] or
+/// [`build_compile_base_ctx`] directly.
+pub fn build_operation_context_btreemap(
+    node_resolver: Arc<dyn NodeResolverTracker>,
+    package_name: &str,
+    nodes: &Nodes,
+    defer_nodes: Option<&Nodes>,
+    runtime_config: Arc<DbtRuntimeConfig>,
+    namespace_keys: Vec<String>,
+    base_ctx: Option<CompileBaseCtx>,
+) -> BTreeMap<String, MinijinjaValue> {
+    to_jinja_btreemap(&build_operation_context(
+        node_resolver,
+        package_name,
+        nodes,
+        defer_nodes,
+        runtime_config,
+        namespace_keys,
+        base_ctx,
+    ))
 }
 
 // `DbtNamespace` moved to `dbt_jinja_ctx::objects::lookup`. Re-exported here
 // so existing call sites in this crate (`build_resolve_context`,
-// `build_compile_and_run_base_context`, etc.) keep importing the type from
+// `build_operation_context_btreemap`, etc.) keep importing the type from
 // the path they always have. The transitional re-export is removed once
 // every call site has been migrated to consume `dbt-jinja-ctx` directly.
 pub use dbt_jinja_ctx::DbtNamespace;
@@ -189,6 +343,7 @@ impl MicrobatchRefContext {
     pub fn to_run_filter(&self) -> RunFilter {
         RunFilter {
             empty: false,
+            empty_marker: false,
             sample: Some(Sample {
                 start: Some(self.event_time_start),
                 end: Some(self.event_time_end),
@@ -216,6 +371,8 @@ pub struct RefFunction {
     /// The unique_id of the node that owns this ref context.
     /// Used for O(1) defer decisions via `NodeResolver::prefers_deferred`.
     current_node_unique_id: String,
+    /// Adapter of the node that owns this ref context; `ref()` spells relations for it.
+    caller_adapter: Option<AdapterType>,
 }
 
 impl RefFunction {
@@ -233,6 +390,7 @@ impl RefFunction {
             validation_config: DependencyValidationConfig::default(),
             microbatch_context: None,
             current_node_unique_id: String::new(),
+            caller_adapter: None,
         }
     }
 
@@ -243,6 +401,7 @@ impl RefFunction {
         runtime_config: Arc<DbtRuntimeConfig>,
         validation_config: DependencyValidationConfig,
         current_node_unique_id: String,
+        caller_adapter: AdapterType,
     ) -> Self {
         Self {
             node_resolver,
@@ -251,6 +410,7 @@ impl RefFunction {
             validation_config,
             microbatch_context: None,
             current_node_unique_id,
+            caller_adapter: Some(caller_adapter),
         }
     }
 
@@ -266,6 +426,7 @@ impl RefFunction {
         validation_config: DependencyValidationConfig,
         microbatch_context: MicrobatchRefContext,
         current_node_unique_id: String,
+        caller_adapter: AdapterType,
     ) -> Self {
         Self {
             node_resolver,
@@ -274,6 +435,7 @@ impl RefFunction {
             validation_config,
             microbatch_context: Some(microbatch_context),
             current_node_unique_id,
+            caller_adapter: Some(caller_adapter),
         }
     }
 
@@ -378,6 +540,26 @@ To fix this, add the following hint to the top of the model \"{model_name}\":
     }
 }
 
+/// Respells a resolved relation for `caller_adapter` when it was built for another adapter.
+/// Ephemeral relations pass through: every adapter renders them as `__dbt__cte__<identifier>`.
+fn for_caller(
+    relation: MinijinjaValue,
+    caller_adapter: Option<AdapterType>,
+) -> Result<MinijinjaValue, MinijinjaError> {
+    let Some(caller_adapter) = caller_adapter else {
+        return Ok(relation);
+    };
+    let respelled = relation
+        .downcast_object_ref::<RelationObject>()
+        .filter(|object| {
+            object.adapter_type() != caller_adapter
+                && object.relation_type() != Some(RelationType::Ephemeral)
+        })
+        .map(|object| object.for_adapter(caller_adapter))
+        .transpose()?;
+    Ok(respelled.map_or(relation, RelationObject::into_value))
+}
+
 impl Object for RefFunction {
     fn call(
         self: &Arc<Self>,
@@ -405,6 +587,7 @@ impl Object for RefFunction {
                     (true, Some(deferred)) => deferred,
                     _ => relation,
                 };
+                let resolved_relation = for_caller(resolved_relation, self.caller_adapter)?;
 
                 for listener in listeners {
                     listener.on_ref_or_source_resolved(&unique_id);
@@ -493,6 +676,7 @@ impl Object for RefFunction {
 pub struct SourceFunction {
     node_resolver: Arc<dyn NodeResolverTracker>,
     package_name: String,
+    runtime_config: Arc<DbtRuntimeConfig>,
     microbatch_context: Option<MicrobatchRefContext>,
     validation_config: DependencyValidationConfig,
 }
@@ -505,11 +689,13 @@ impl SourceFunction {
     pub fn new_with_microbatch_context(
         node_resolver: Arc<dyn NodeResolverTracker>,
         package_name: String,
+        runtime_config: Arc<DbtRuntimeConfig>,
         microbatch_context: MicrobatchRefContext,
     ) -> Self {
         Self {
             node_resolver,
             package_name,
+            runtime_config,
             microbatch_context: Some(microbatch_context),
             validation_config: DependencyValidationConfig::default(),
         }
@@ -522,10 +708,12 @@ impl SourceFunction {
     pub fn new_unvalidated(
         node_resolver: Arc<dyn NodeResolverTracker>,
         package_name: String,
+        runtime_config: Arc<DbtRuntimeConfig>,
     ) -> Self {
         Self {
             node_resolver,
             package_name,
+            runtime_config,
             microbatch_context: None,
             validation_config: DependencyValidationConfig::default(),
         }
@@ -535,11 +723,13 @@ impl SourceFunction {
     pub fn new_with_validation(
         node_resolver: Arc<dyn NodeResolverTracker>,
         package_name: String,
+        runtime_config: Arc<DbtRuntimeConfig>,
         validation_config: DependencyValidationConfig,
     ) -> Self {
         Self {
             node_resolver,
             package_name,
+            runtime_config,
             microbatch_context: None,
             validation_config,
         }
@@ -583,23 +773,50 @@ Or remove the source() from the model if it's unused."
 }
 
 impl Object for SourceFunction {
+    fn get_value(self: &Arc<Self>, key: &MinijinjaValue) -> Option<MinijinjaValue> {
+        match key.as_str()? {
+            "config" => Some(MinijinjaValue::from_dyn_object(self.runtime_config.clone())),
+            "function_name" => Some(MinijinjaValue::from("source")),
+            _ => None,
+        }
+    }
+
     fn call(
         self: &Arc<Self>,
         _state: &State<'_, '_>,
         args: &[MinijinjaValue],
         listeners: &[Rc<dyn RenderingEventListener>],
     ) -> Result<MinijinjaValue, MinijinjaError> {
-        let parser = ArgParser::new(args, None);
-        let num_args = parser.positional_len();
+        let mut parser = ArgParser::new(args, None);
+        let num_args = parser.positional_len() + parser.kwargs_len();
         let (source_name, table_name) = match num_args {
             0 | 1 => Err(MinijinjaError::new(
                 MinijinjaErrorKind::MissingArgument,
                 "source macro requires 2 arguments: source name and table name",
             )),
-            2 => Ok((
-                args[0].as_str().unwrap().to_string(), // source name (namespace)
-                args[1].as_str().unwrap().to_string(), // name (relation name)
-            )),
+            2 => {
+                let source_name_value = parser.get::<MinijinjaValue>("source_name")?;
+                let table_name_value = parser.get::<MinijinjaValue>("table_name")?;
+                let source_name = source_name_value.as_str().ok_or_else(|| {
+                    MinijinjaError::new(
+                        MinijinjaErrorKind::InvalidOperation,
+                        format!(
+                            "The source name (first) argument to source() must be a string, got {}",
+                            source_name_value.kind()
+                        ),
+                    )
+                })?;
+                let table_name = table_name_value.as_str().ok_or_else(|| {
+                    MinijinjaError::new(
+                        MinijinjaErrorKind::InvalidOperation,
+                        format!(
+                            "The table name (second) argument to source() must be a string, got {}",
+                            table_name_value.kind()
+                        ),
+                    )
+                })?;
+                Ok((source_name.to_string(), table_name.to_string()))
+            }
             _ => Err(MinijinjaError::new(
                 MinijinjaErrorKind::TooManyArguments,
                 "source",
@@ -820,7 +1037,7 @@ impl Object for FunctionFunction {
 }
 
 // `MacroLookupContext` moved to `dbt_jinja_ctx::objects::lookup`. Re-exported
-// here so existing call sites in this crate (`build_compile_and_run_base_context`,
+// here so existing call sites in this crate (`build_operation_context_btreemap`,
 // the parse-phase resolve-model context, etc.) keep importing from the path
 // they always have. The transitional re-export is removed once every call
 // site has been migrated to consume `dbt-jinja-ctx` directly.
@@ -849,7 +1066,15 @@ impl LazyFlatGraph {
 
     fn get_graph(&self) -> &MinijinjaValue {
         self.graph.get_or_init(|| {
-            MinijinjaValue::from(build_flat_graph(&self.nodes, self.defer_nodes.as_ref()))
+            // Seed the flat graph into the invocation-wide `graph` mapping
+            // rather than into a private map, so scratch state written by
+            // macros during parsing (and by other base contexts) survives.
+            // `update` merges, so only the derived flat-graph keys (`nodes`,
+            // `sources`, `macros`, …) are overwritten. dbt-labs/fs#13454.
+            let shared = invocation_graph();
+            let flat = build_flat_graph(&self.nodes, self.defer_nodes.as_ref());
+            shared.update(&ValueMap::from(flat));
+            MinijinjaValue::from_dyn_object(shared)
         })
     }
 }
@@ -915,6 +1140,7 @@ impl Object for LazyFlatGraph {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dbt_adapter::relation::StaticBaseRelationObject;
     use dbt_schemas::state::DummyNodeResolverTracker;
     use dbt_test_utils::TestEnvGuard;
     use std::env;
@@ -939,13 +1165,14 @@ mod tests {
         let runtime_config = Arc::new(DbtRuntimeConfig::default());
 
         // Act
-        let ctx = build_compile_and_run_base_context(
+        let ctx = build_compile_base_ctx(
             node_resolver,
             "test_pkg",
             &nodes,
             None,
             runtime_config,
             vec![],
+            None,
         );
 
         // Cleanup env to avoid side effects
@@ -955,9 +1182,7 @@ mod tests {
         }
 
         // Assert
-        let meta = ctx
-            .get("dbt_metadata_envs")
-            .expect("dbt_metadata_envs should be set");
+        let meta = ctx.dbt_metadata_envs;
         let map = meta
             .as_object()
             .and_then(|o| o.downcast_ref::<BTreeMap<String, MinijinjaValue>>())
@@ -968,5 +1193,222 @@ mod tests {
             Some("bar"),
             "Expected dbt_metadata_envs['FOO']='bar'"
         );
+    }
+
+    #[test]
+    fn build_operation_context_includes_config_as_dummy_config() {
+        let node_resolver = Arc::new(DummyNodeResolverTracker);
+        let nodes = Nodes::default();
+        let runtime_config = Arc::new(DbtRuntimeConfig::default());
+
+        let ctx = build_operation_context(
+            node_resolver,
+            "test_pkg",
+            &nodes,
+            None,
+            runtime_config,
+            vec![],
+            None,
+        );
+
+        let registered = to_jinja_btreemap(&ctx);
+        let config = registered
+            .get("config")
+            .expect("config must be present in OperationCtx");
+        let downcast = config
+            .as_object()
+            .and_then(|obj| obj.downcast::<DummyConfig>());
+        assert!(
+            downcast.is_some(),
+            "OperationCtx.config must be a DummyConfig Object"
+        );
+    }
+
+    /// A Snowflake-default store that also declares BigQuery, built from mock adapters.
+    fn snowflake_default_store() -> AdapterStore {
+        AdapterStore::new_mock(
+            vec![AdapterType::Snowflake, AdapterType::Bigquery],
+            AdapterType::Snowflake,
+        )
+        .expect("valid store")
+    }
+
+    /// A Snowflake-default target that also declares BigQuery.
+    fn snowflake_default_profile() -> DbtProfile {
+        use dbt_schemas::schemas::profiles::{DbConfig, SnowflakeDbConfig};
+        use dbt_schemas::state::ProfileAdapter;
+        let snowflake: DbConfig = SnowflakeDbConfig {
+            account: Some("acct".to_string()),
+            database: Some("ANALYTICS".to_string()),
+            schema: Some("DBT_X".to_string()),
+            ..Default::default()
+        }
+        .into();
+        let bigquery: DbConfig =
+            dbt_yaml::from_str("type: bigquery\nmethod: oauth\nproject: bq-proj\ndataset: bq_ds\n")
+                .expect("bigquery config");
+        DbtProfile {
+            profile: "p".to_string(),
+            target: "dev".to_string(),
+            defer_to_target: None,
+            allow_clones: true,
+            adapters: [snowflake, bigquery]
+                .into_iter()
+                .map(|config| (config.adapter_type(), ProfileAdapter::single(config)))
+                .collect(),
+            default_adapter: AdapterType::Snowflake,
+            database: "ANALYTICS".to_string(),
+            schema: "DBT_X".to_string(),
+            relative_profile_path: "profiles.yml".into(),
+            threads: None,
+        }
+    }
+
+    fn snowflake_default_globals() -> NodeAdapterGlobals {
+        NodeAdapterGlobals::new(
+            Arc::new(snowflake_default_store()),
+            &snowflake_default_profile(),
+        )
+    }
+
+    fn keys(ctx: &BTreeMap<String, MinijinjaValue>) -> Vec<&str> {
+        ctx.keys().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn default_adapter_globals_are_the_store_default() {
+        let globals = snowflake_default_globals();
+        type Insert = fn(
+            &NodeAdapterGlobals,
+            &mut BTreeMap<String, MinijinjaValue>,
+            AdapterType,
+        ) -> FsResult<()>;
+        let inserts: [Insert; 3] = [
+            NodeAdapterGlobals::insert_for_node,
+            NodeAdapterGlobals::insert_for_connection,
+            NodeAdapterGlobals::insert_for_hook,
+        ];
+        for insert in inserts {
+            let mut ctx = BTreeMap::new();
+            insert(&globals, &mut ctx, AdapterType::Snowflake).expect("default globals");
+            // No `target`/`env`/`database`/`schema`: the env globals already hold the default's.
+            assert_eq!(keys(&ctx), ["adapter", "api", "dialect"]);
+            let adapter = ctx["adapter"]
+                .downcast_object::<Adapter>()
+                .expect("adapter object");
+            let default = globals.store().default_adapter().expect("default adapter");
+            assert!(Arc::ptr_eq(adapter.engine(), default.engine()));
+            assert_eq!(
+                ctx["dialect"].as_str(),
+                Some(AdapterType::Snowflake.to_string().as_str())
+            );
+        }
+        assert!(!globals.store().is_built(AdapterType::Bigquery));
+    }
+
+    /// The env's `dialect` global is `to_string()`; the overlay's is `as_ref()`.
+    #[test]
+    fn dialect_overlay_spells_the_env_global_for_every_adapter_type() {
+        for (adapter_type, _) in AdapterType::iter_with_names() {
+            assert_eq!(
+                adapter_type.as_ref(),
+                adapter_type.to_string(),
+                "{adapter_type:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn node_globals_shadow_adapter_api_dialect_and_target() {
+        let globals = snowflake_default_globals();
+        let mut ctx = BTreeMap::new();
+        globals
+            .insert_for_node(&mut ctx, AdapterType::Bigquery)
+            .expect("bigquery globals");
+        // No `database`/`schema`: a node context holds the node's own.
+        assert_eq!(keys(&ctx), ["adapter", "api", "dialect", "env", "target"]);
+        assert_eq!(
+            ctx["target"].get_attr("type").unwrap().as_str(),
+            Some("bigquery")
+        );
+        assert_eq!(
+            ctx["target"].get_attr("database").unwrap().as_str(),
+            Some("bq-proj")
+        );
+        assert_eq!(ctx["env"], ctx["target"]);
+        let adapter = ctx["adapter"]
+            .downcast_object::<Adapter>()
+            .expect("adapter object");
+        assert_eq!(adapter.adapter_type(), AdapterType::Bigquery);
+        let relation = ctx["api"].get_attr("Relation").expect("api.Relation");
+        let relation = relation
+            .downcast_object_ref::<StaticBaseRelationObject>()
+            .expect("api.Relation is a static relation");
+        assert_eq!(relation.get_adapter_type(), "bigquery");
+        assert!(
+            !ctx["api"]
+                .get_attr("Column")
+                .expect("api.Column")
+                .is_undefined()
+        );
+        assert_eq!(ctx["dialect"].as_str(), Some("bigquery"));
+        assert!(globals.store().is_built(AdapterType::Bigquery));
+        assert!(!globals.store().is_built(AdapterType::Snowflake));
+    }
+
+    #[test]
+    fn connection_globals_add_the_connection_database_and_schema() {
+        let globals = snowflake_default_globals();
+        let mut ctx = BTreeMap::new();
+        globals
+            .insert_for_connection(&mut ctx, AdapterType::Bigquery)
+            .expect("bigquery globals");
+        assert_eq!(
+            keys(&ctx),
+            [
+                "adapter", "api", "database", "dialect", "env", "schema", "target"
+            ]
+        );
+        assert_eq!(ctx["database"].as_str(), Some("bq-proj"));
+        assert_eq!(ctx["schema"].as_str(), Some("bq_ds"));
+        assert_eq!(ctx["dialect"].as_str(), Some("bigquery"));
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "is not built from profile")]
+    fn adapter_globals_reject_a_store_with_another_default() {
+        let store = AdapterStore::new_mock(
+            vec![AdapterType::Snowflake, AdapterType::Bigquery],
+            AdapterType::Bigquery,
+        )
+        .expect("valid store");
+        NodeAdapterGlobals::new(Arc::new(store), &snowflake_default_profile());
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "is not built from profile")]
+    fn adapter_globals_reject_a_store_with_other_declared_adapters() {
+        let store = AdapterStore::new_mock(vec![AdapterType::Snowflake], AdapterType::Snowflake)
+            .expect("valid store");
+        NodeAdapterGlobals::new(Arc::new(store), &snowflake_default_profile());
+    }
+
+    #[test]
+    fn adapter_globals_error_for_an_undeclared_adapter() {
+        let globals = snowflake_default_globals();
+        let mut ctx = BTreeMap::new();
+        assert!(
+            globals
+                .insert_for_node(&mut ctx, AdapterType::Databricks)
+                .is_err()
+        );
+        assert!(
+            globals
+                .insert_for_connection(&mut ctx, AdapterType::Databricks)
+                .is_err()
+        );
+        assert!(ctx.is_empty());
     }
 }

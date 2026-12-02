@@ -21,7 +21,10 @@ pub struct BigqueryPartitionConfig {
     pub data_type: String,
     #[serde(flatten)]
     pub __inner__: BigqueryPartitionConfigInner,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::schemas::serde::yaml_11_bool_default"
+    )]
     pub copy_partitions: bool,
 }
 
@@ -93,7 +96,10 @@ pub struct TimeConfig {
     /// When this is true, the [`BigqueryPartitionConfig::field`] will be used as the `_PARTITIONTIME` pseudo column
     /// _PARTITIONTIME: https://cloud.google.com/bigquery/docs/partitioned-tables#ingestion_time
     /// https://docs.getdbt.com/reference/resource-configs/bigquery-configs#partitioning-by-an-ingestion-date-or-timestamp
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::schemas::serde::yaml_11_bool_default"
+    )]
     pub time_ingestion_partitioning: bool,
 }
 
@@ -156,12 +162,16 @@ impl BigqueryPartitionConfig {
     /// Return the data type of partitions for replacement.
     /// When time_ingestion_partitioning is enabled, the data type supported are date & timestamp.
     pub fn data_type_for_partition(&self) -> Result<MinijinjaValue, MinijinjaError> {
-        let data_type = if !self.time_ingestion_partitioning() || self.data_type == "date" {
+        Ok(MinijinjaValue::from(self.partition_data_type()))
+    }
+
+    /// The type that `declare_dbt_max_partition` gives the `_dbt_max_partition` variable.
+    pub fn partition_data_type(&self) -> &str {
+        if !self.time_ingestion_partitioning() || self.data_type == "date" {
             self.data_type.as_str()
         } else {
             "timestamp"
-        };
-        Ok(MinijinjaValue::from(data_type))
+        }
     }
 
     pub fn reject_partition_field_column(
@@ -290,6 +300,18 @@ impl BigqueryPartitionConfig {
     ) -> Result<MinijinjaValue, MinijinjaError> {
         let alias = self.get_alias(args)?;
 
+        // The partition key for RANGE [start, end) partitioned tables is always "start",
+        if self.data_type == "int64" {
+            if let Ok(range) = self.range() {
+                let column = self.render(alias)?;
+                let column = column.as_str().unwrap();
+                return Ok(MinijinjaValue::from(format!(
+                    "({column} - MOD({column} - {}, {}))",
+                    range.start, range.interval
+                )));
+            }
+        }
+
         if (self.data_type == "date"
             || self.data_type == "timestamp"
             || self.data_type == "datetime")
@@ -381,6 +403,70 @@ mod tests {
             config.__inner__,
             BigqueryPartitionConfigInner::Time(_)
         ));
+    }
+
+    /// The `partition_by` booleans hit the same YAML 1.1 divergence as `contract.enforced`, and
+    /// `time_ingestion_partitioning` fails through the untagged enum.
+    #[test]
+    fn test_partition_config_resolves_yaml_11_boolean_tokens() {
+        for (token, expected) in [("no", false), ("off", false), ("yes", true), ("on", true)] {
+            let json = dbt_yaml::from_str(&format!(
+                "field: created_at\ndata_type: timestamp\ncopy_partitions: {token}\ntime_ingestion_partitioning: {token}\n"
+            ))
+            .unwrap();
+            let config: BigqueryPartitionConfig = dbt_yaml::from_value(json).unwrap();
+            assert_eq!(config.copy_partitions, expected, "token: {token}");
+            assert_eq!(
+                config.time_ingestion_partitioning(),
+                expected,
+                "token: {token}"
+            );
+        }
+
+        // Asserted on `copy_partitions`, which errors precisely; a bad
+        // `time_ingestion_partitioning` errors too, but through the untagged-enum wrapper.
+        let json = dbt_yaml::from_str("field: created_at\ncopy_partitions: maybe\n").unwrap();
+        let result: Result<BigqueryPartitionConfig, _> = dbt_yaml::from_value(json);
+        assert!(result.is_err());
+    }
+
+    /// `partition_data_type` is the type the materialization declares `_dbt_max_partition` with,
+    /// and the type `data_type_for_partition` renders.
+    #[test]
+    fn test_partition_data_type() {
+        let data_type = |yaml: &str| {
+            let config: BigqueryPartitionConfig =
+                dbt_yaml::from_value(dbt_yaml::from_str(yaml).unwrap()).unwrap();
+            let rendered = config.data_type_for_partition().unwrap();
+            let data_type = config.partition_data_type().to_string();
+            assert_eq!(rendered.to_string(), data_type);
+            data_type
+        };
+        // The default is `date`.
+        assert_eq!(data_type("field: created_at"), "date");
+        assert_eq!(
+            data_type("field: created_at\ndata_type: timestamp"),
+            "timestamp"
+        );
+        assert_eq!(
+            data_type("field: created_at\ndata_type: datetime"),
+            "datetime"
+        );
+        assert_eq!(
+            data_type(
+                "field: id\ndata_type: int64\nrange:\n  start: 0\n  end: 100\n  interval: 10"
+            ),
+            "int64"
+        );
+        // Ingestion-time partitioning declares a `date` or a `timestamp`.
+        assert_eq!(
+            data_type("field: created_at\ndata_type: date\ntime_ingestion_partitioning: true"),
+            "date"
+        );
+        assert_eq!(
+            data_type("field: created_at\ndata_type: datetime\ntime_ingestion_partitioning: true"),
+            "timestamp"
+        );
     }
 
     #[test]
@@ -628,6 +714,127 @@ mod tests {
                 }
             })
         ));
+    }
+
+    fn time_config(
+        field: &str,
+        data_type: &str,
+        granularity: &str,
+        time_ingestion_partitioning: bool,
+    ) -> BigqueryPartitionConfig {
+        BigqueryPartitionConfig {
+            field: field.to_string(),
+            data_type: data_type.to_string(),
+            __inner__: BigqueryPartitionConfigInner::Time(TimeConfig {
+                granularity: granularity.to_string(),
+                time_ingestion_partitioning,
+            }),
+            copy_partitions: false,
+        }
+    }
+
+    fn range_config(field: &str, start: i64, end: i64, interval: i64) -> BigqueryPartitionConfig {
+        BigqueryPartitionConfig {
+            field: field.to_string(),
+            data_type: "int64".to_string(),
+            __inner__: BigqueryPartitionConfigInner::Range(RangeConfig {
+                range: Range {
+                    start,
+                    end,
+                    interval,
+                },
+            }),
+            copy_partitions: false,
+        }
+    }
+
+    fn rendered_wrapped(config: &BigqueryPartitionConfig, alias: Option<&str>) -> String {
+        let args: Vec<MinijinjaValue> = match alias {
+            Some(a) => vec![MinijinjaValue::from(a)],
+            None => vec![],
+        };
+        config
+            .render_wrapped(&args)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn test_render_wrapped_range_int64() {
+        let config = range_config("user_id", 0, 100, 10);
+        assert_eq!(
+            rendered_wrapped(&config, None),
+            "(user_id - MOD(user_id - 0, 10))"
+        );
+    }
+
+    #[test]
+    fn test_render_wrapped_range_int64_with_alias() {
+        let config = range_config("user_id", 5, 100, 10);
+        assert_eq!(
+            rendered_wrapped(&config, Some("t")),
+            "(t.user_id - MOD(t.user_id - 5, 10))"
+        );
+    }
+
+    #[test]
+    fn test_render_wrapped_date_day_wraps_in_cast() {
+        // date with day granularity is not truncated, so it is wrapped in date(...)
+        let config = time_config("created_at", "date", "day", false);
+        assert_eq!(rendered_wrapped(&config, None), "date(created_at)");
+    }
+
+    #[test]
+    fn test_render_wrapped_date_day_with_alias() {
+        let config = time_config("created_at", "date", "day", false);
+        assert_eq!(rendered_wrapped(&config, Some("t")), "date(t.created_at)");
+    }
+
+    #[test]
+    fn test_render_wrapped_date_month_is_truncated() {
+        // date with non-day granularity is truncated, not wrapped
+        let config = time_config("created_at", "date", "month", false);
+        assert_eq!(
+            rendered_wrapped(&config, None),
+            "date_trunc(created_at, month)"
+        );
+    }
+
+    #[test]
+    fn test_render_wrapped_timestamp_is_truncated() {
+        // timestamp is always truncated, never wrapped in a cast
+        let config = time_config("created_at", "timestamp", "hour", false);
+        assert_eq!(
+            rendered_wrapped(&config, None),
+            "timestamp_trunc(created_at, hour)"
+        );
+    }
+
+    #[test]
+    fn test_render_wrapped_datetime_is_truncated() {
+        let config = time_config("created_at", "datetime", "day", false);
+        assert_eq!(
+            rendered_wrapped(&config, None),
+            "datetime_trunc(created_at, day)"
+        );
+    }
+
+    #[test]
+    fn test_render_wrapped_date_time_ingestion_uses_partition_date() {
+        // ingestion-time date partitioning renders the pseudo column without a cast
+        let config = time_config("created_at", "date", "day", true);
+        assert_eq!(rendered_wrapped(&config, None), "_PARTITIONDATE");
+    }
+
+    #[test]
+    fn test_render_wrapped_timestamp_time_ingestion_uses_partition_time() {
+        let config = time_config("created_at", "timestamp", "hour", true);
+        assert_eq!(
+            rendered_wrapped(&config, None),
+            "timestamp_trunc(_PARTITIONTIME, hour)"
+        );
     }
 
     #[test]

@@ -1,14 +1,20 @@
+use dbt_adapter_core::AdapterType;
 use dbt_common::ErrorCode;
 use dbt_common::FsResult;
 use dbt_common::io_args::IoArgs;
-use dbt_common::path::DbtPath;
+use dbt_common::path::{DbtPath, resource_extension};
 use dbt_common::stdfs::diff_paths;
-use dbt_common::tracing::dbt_emit::{emit_warn_log_from_fs_error, emit_warn_log_message};
+use dbt_common::tracing::dbt_emit::{
+    emit_compatibility_probe, emit_warn_log_from_fs_error, emit_warn_log_message,
+};
+use dbt_common::tracing::dbt_metrics::NamedProbe;
+use dbt_common::tracing::event_info::store_event_attributes;
+use dbt_common::tracing::span_info::record_span_status;
 use dbt_common::{err, fs_err};
 use dbt_jinja_utils::jinja_environment::JinjaEnv;
+use dbt_jinja_utils::listener::DefaultJinjaTypeCheckEventListenerFactory;
 use dbt_jinja_utils::phases::parse::sql_resource::SqlResource;
 use dbt_jinja_utils::serde::into_typed_with_jinja;
-use dbt_jinja_utils::utils::dependency_package_name_from_ctx;
 use dbt_schemas::schemas::macros::DbtDocsMacro;
 use dbt_schemas::schemas::macros::DbtMacro;
 use dbt_schemas::schemas::macros::MacroArgument;
@@ -16,16 +22,38 @@ use dbt_schemas::schemas::macros::MacroConfig;
 use dbt_schemas::schemas::macros::MacroDependsOn;
 use dbt_schemas::schemas::properties::MacrosProperties;
 use dbt_schemas::state::DbtAsset;
+use dbt_telemetry::GenericOpExecuted;
 use minijinja::Value as MinijinjaValue;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use crate::resolve::resolve_properties::MinimalPropertiesEntry;
+use crate::resolve::properties_index::PropertiesEntry;
+use crate::resolve::resolvable_node::{ResolvableNode, ResolveCtx};
+use async_trait::async_trait;
 
 use crate::utils::parse_macro_statements;
+
+/// The properties of a package's macros.
+///
+/// Macros resolve before any package's nodes. Their properties are only collected here:
+/// [`apply_macro_patches`] applies them once every package has resolved.
+pub(crate) struct MacroProperties;
+
+#[async_trait]
+impl ResolvableNode for MacroProperties {
+    fn properties_keys(&self) -> &'static [&'static str] {
+        &["macros"]
+    }
+
+    async fn resolve(&self, ctx: &mut ResolveCtx<'_>) -> FsResult<()> {
+        ctx.macro_properties = ctx.properties.take_entries("macros");
+        Ok(())
+    }
+}
 
 /// Resolve docs macros from a list of docs macro files
 pub fn resolve_docs_macros(
@@ -39,7 +67,7 @@ pub fn resolve_docs_macros(
         if let Err(err) = process_docs_macro_file(io, &mut docs_map, docs_asset, embedded_contents)
         {
             let err = err.with_location(docs_asset.path.clone());
-            emit_warn_log_from_fs_error(&err, io.status_reporter.as_ref());
+            emit_warn_log_from_fs_error(err);
         }
     }
 
@@ -69,7 +97,7 @@ fn process_docs_macro_file(
                 let part = &docs_macro[span.start_offset as usize..span.end_offset as usize];
                 if let Some(existing_doc) = docs_map.get(&unique_id) {
                     return err!(
-                        ErrorCode::Unexpected,
+                        ErrorCode::DuplicateDocsBlock,
                         "dbt found two docs with the same name: '{}' in files: '{}' and '{}'",
                         name,
                         docs_asset.path.display(),
@@ -81,8 +109,8 @@ fn process_docs_macro_file(
                     DbtDocsMacro {
                         name: name.clone(),
                         package_name: package_name.to_string(),
-                        path: docs_asset.path.clone(),
-                        original_file_path: relative_docs_file_path.clone(),
+                        path: DbtPath::from(&docs_asset.path),
+                        original_file_path: DbtPath::from(relative_docs_file_path),
                         unique_id,
                         block_contents: part.trim().to_string(),
                     },
@@ -115,14 +143,11 @@ pub fn resolve_macros(
             base_path,
             package_name,
         } = dbt_asset;
-        let ext = macro_file
-            .extension()
-            .and_then(OsStr::to_str)
-            .map(str::to_ascii_lowercase);
+        let ext = resource_extension(macro_file).map(str::to_ascii_lowercase);
         if ext.as_deref() == Some("jinja") || ext.as_deref() == Some("sql") {
-            let macro_file_path = base_path.join(macro_file);
+            let macro_file_path = DbtPath::from(base_path.join(macro_file));
             let macro_sql = read_file_content(macro_file, &macro_file_path, embedded_contents)?;
-            let relative_macro_file_path = diff_paths(&macro_file_path, base_path)?;
+            let relative_macro_file_path = DbtPath::from(diff_paths(&macro_file_path, base_path)?);
             let resources = parse_macro_statements(
                 &macro_sql,
                 &relative_macro_file_path,
@@ -143,7 +168,7 @@ pub fn resolve_macros(
                         let dbt_macro = DbtMacro {
                             name: name.clone(),
                             package_name: package_name.clone(),
-                            path: macro_file.clone(),
+                            path: DbtPath::from(macro_file),
                             original_file_path: relative_macro_file_path.clone(),
                             absolute_path: macro_file_path.clone(),
                             span: Some(span),
@@ -157,6 +182,7 @@ pub fn resolve_macros(
                             config: MacroConfig::default(),
                             patch_path: None,
                             funcsign: None,
+                            supported_languages: None,
                             args: args.clone(),
                             arguments: vec![],
                             macro_name_span: Some(macro_name_span),
@@ -173,7 +199,7 @@ pub fn resolve_macros(
                         let dbt_macro = DbtMacro {
                             name: name.clone(),
                             package_name: package_name.clone(),
-                            path: macro_file.clone(),
+                            path: DbtPath::from(macro_file),
                             original_file_path: relative_macro_file_path.clone(),
                             absolute_path: macro_file_path.clone(),
                             span: Some(span),
@@ -187,6 +213,7 @@ pub fn resolve_macros(
                             config: MacroConfig::default(),
                             patch_path: None,
                             funcsign: func_sign.clone(),
+                            supported_languages: None,
                             args: args.clone(),
                             arguments: vec![],
                             macro_name_span: Some(macro_name_span),
@@ -195,7 +222,13 @@ pub fn resolve_macros(
 
                         nodes.insert(unique_id, dbt_macro);
                     }
-                    SqlResource::Materialization(name, _, span, macro_name_span) => {
+                    SqlResource::Materialization(
+                        name,
+                        _,
+                        supported_languages,
+                        span,
+                        macro_name_span,
+                    ) => {
                         let split_macro_sql =
                             &macro_sql[span.start_offset as usize..span.end_offset as usize];
                         // TODO: Return the adapter type with the SqlResource (for now, default always)
@@ -203,7 +236,7 @@ pub fn resolve_macros(
                         let dbt_macro = DbtMacro {
                             name: name.clone(),
                             package_name: package_name.clone(),
-                            path: macro_file.clone(),
+                            path: DbtPath::from(macro_file),
                             original_file_path: relative_macro_file_path.clone(),
                             absolute_path: macro_file_path.clone(),
                             span: Some(span),
@@ -216,6 +249,7 @@ pub fn resolve_macros(
                             config: MacroConfig::default(),
                             patch_path: None,
                             funcsign: None,
+                            supported_languages,
                             args: vec![],
                             arguments: vec![],
                             macro_name_span: Some(macro_name_span),
@@ -232,7 +266,7 @@ pub fn resolve_macros(
                         let dbt_macro = DbtMacro {
                             name: name.clone(),
                             package_name: package_name.clone(),
-                            path: macro_file.clone(),
+                            path: DbtPath::from(macro_file),
                             original_file_path: relative_macro_file_path.clone(),
                             absolute_path: macro_file_path.clone(),
                             span: Some(span),
@@ -246,6 +280,7 @@ pub fn resolve_macros(
                             config: MacroConfig::default(),
                             patch_path: None,
                             funcsign: None,
+                            supported_languages: None,
                             args: vec![],
                             arguments: vec![],
                             macro_name_span: Some(macro_name_span),
@@ -275,7 +310,7 @@ fn read_file_content(
     absolute_path: &Path,
     embedded_contents: Option<&HashMap<DbtPath, String>>,
 ) -> FsResult<String> {
-    match embedded_contents.and_then(|m| m.get(&DbtPath::from_path(relative_path))) {
+    match embedded_contents.and_then(|m| m.get(&DbtPath::from(relative_path))) {
         Some(content) => Ok(content.clone()),
         None => fs::read_to_string(absolute_path).map_err(|e| {
             fs_err!(
@@ -374,17 +409,20 @@ pub fn is_valid_macro_arg_type(s: &str) -> bool {
 /// Apply macro patches from YAML schema files to the resolved macros.
 /// This updates description and patch_path fields based on YAML macro definitions.
 ///
+/// `dependency_package_name` is `Some` when `package_name` is not the root project, which
+/// downgrades strict-parse diagnostics from the render.
+///
 /// When `validate_macro_args` is true (from dbt_project.yml flags), this function also:
 /// - Warns when YAML argument names don't match the actual Jinja macro parameters
 /// - Warns when YAML argument `type` values use unsupported or malformed type syntax
 /// - Infers undocumented parameters from the Jinja definition and adds them to `arguments`
 pub fn apply_macro_patches(
-    io: &IoArgs,
     macros: &mut BTreeMap<String, DbtMacro>,
-    macro_properties: &BTreeMap<String, MinimalPropertiesEntry>,
+    macro_properties: &BTreeMap<String, PropertiesEntry>,
     package_name: &str,
     jinja_env: &JinjaEnv,
     base_ctx: &BTreeMap<String, MinijinjaValue>,
+    dependency_package_name: Option<&str>,
     validate_macro_args: bool,
 ) -> FsResult<()> {
     for (macro_name, props_entry) in macro_properties {
@@ -395,13 +433,12 @@ pub fn apply_macro_patches(
         if let Some(dbt_macro) = macros.get_mut(&unique_id) {
             // Parse the macro properties with Jinja rendering (for doc blocks)
             let macro_props: MacrosProperties = into_typed_with_jinja(
-                io,
                 props_entry.schema_value.clone(),
                 false,
                 jinja_env,
                 base_ctx,
                 &[],
-                dependency_package_name_from_ctx(jinja_env, base_ctx),
+                dependency_package_name,
                 true,
             )?;
 
@@ -463,7 +500,6 @@ pub fn apply_macro_patches(
                                     props_entry.relative_path.display(),
                                     yml_arg.name
                                 ),
-                                io.status_reporter.as_ref(),
                             );
                         }
                     }
@@ -482,14 +518,13 @@ pub fn apply_macro_patches(
                                         props_entry.relative_path.display(),
                                         yml_arg.name
                                     ),
-                                    io.status_reporter.as_ref(),
                                 );
                             }
                         }
                     }
 
                     // Infer undocumented Jinja args and append them to the arguments list
-                    let documented_names: std::collections::HashSet<String> =
+                    let documented_names: HashSet<String> =
                         arguments.iter().map(|a| a.name.clone()).collect();
                     for jinja_arg in &dbt_macro.args {
                         if !documented_names.contains(&jinja_arg.name) {
@@ -532,7 +567,6 @@ pub fn apply_macro_patches(
                     "Found patch for macro \"{}\" which was not found",
                     macro_name
                 ),
-                io.status_reporter.as_ref(),
             );
         }
     }
@@ -540,62 +574,223 @@ pub fn apply_macro_patches(
     Ok(())
 }
 
+/// Typecheck each macro body to discover macro→macro call edges and backfill
+/// `depends_on.macros` on every macro node.
+///
+/// Must be called after the Jinja env is fully built (so all macros are
+/// registered) and after `apply_macro_patches`. Snapshot stubs
+/// (unique_id starts with `"snapshot."`) are skipped — they have their own
+/// processing path and no meaningful Jinja body to analyse.
+#[tracing::instrument(
+    level = "debug",
+    skip_all,
+    fields(
+        _e = ?store_event_attributes(GenericOpExecuted::new(
+            "resolve.typecheck_macros".to_string(),
+            "typechecking macros".to_string(),
+            None,
+        )),
+    )
+)]
+pub fn typecheck_macros(
+    io: &IoArgs,
+    macros: &mut BTreeMap<String, DbtMacro>,
+    jinja_env: Arc<JinjaEnv>,
+    adapter_type: AdapterType,
+    root_package_name: &str,
+    dbt_and_adapters_namespace: MinijinjaValue,
+) -> FsResult<()> {
+    let factory = Arc::new(DefaultJinjaTypeCheckEventListenerFactory::default());
+    let noqa = HashMap::new();
+
+    // Some macro bodies (especially third-party/vendored ones) can hit panics
+    // deep inside the type-inference VM. Fault-isolate each macro so a single
+    // bad macro can't crash the whole parse/run, and suppress the default
+    // panic hook's backtrace since these are expected/handled failures.
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    for (unique_id, dbt_macro) in macros.iter() {
+        if unique_id.starts_with("snapshot.") {
+            continue;
+        }
+        let file_path = dbt_macro.original_file_path.as_path().to_path_buf();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = dbt_jinja_utils::typecheck::typecheck(
+                io,
+                jinja_env.clone(),
+                &noqa,
+                factory.clone(),
+                // `macro_namespace_template_resolver` resolves a default-valued
+                // macro parameter's own signature via `{target_package}.{name}`
+                // first; passing `None` here made every "current package"
+                // candidate fall back to the hardcoded `"dbt"` package, so any
+                // package macro (e.g. `dbt_utils.default__unpivot`) with a
+                // default-valued argument couldn't resolve its own signature
+                // and hit a codegen path that pushes no value for that
+                // argument at all -- a stack underflow at `compile_assignment`
+                // once typechecking reached it. Passing the macro's real
+                // package here lets that resolution succeed.
+                Some(dbt_macro.package_name.clone()),
+                root_package_name,
+                dbt_and_adapters_namespace.clone(),
+                &file_path,
+                &dbt_macro.macro_sql,
+                &dbt_common::CodeLocationWithFile::new(1, 1, 0, file_path.clone()),
+                unique_id,
+                adapter_type,
+                true,
+                None,
+            );
+        }));
+    }
+    std::panic::set_hook(prev_hook);
+
+    let all_depends_on = factory.depends_on();
+    for (unique_id, dbt_macro) in macros.iter_mut() {
+        if let Some(deps) = all_depends_on.get(unique_id) {
+            dbt_macro.depends_on.macros = deps.iter().cloned().collect();
+        }
+    }
+
+    // Compute the transitive closure of "reaches an introspective adapter
+    // call" over the macro call graph (`all_depends_on`), seeded from the
+    // macros observed directly calling one (`direct_introspective`). Used by
+    // `JinjaRenderMode::Symbolic` to treat a whole macro call as an opaque
+    // taint boundary -- see `JinjaEnv::introspective_macros`'s doc comment
+    // for why call-site-level fine-grained propagation alone isn't enough.
+    let mut introspective: HashSet<String> =
+        factory.direct_introspective().iter().cloned().collect();
+    let mut worklist: Vec<String> = introspective.iter().cloned().collect();
+    while let Some(callee) = worklist.pop() {
+        for (caller, callees) in all_depends_on.iter() {
+            if callees.contains(&callee) && introspective.insert(caller.clone()) {
+                worklist.push(caller.clone());
+            }
+        }
+    }
+    jinja_env.set_introspective_macros(introspective);
+
+    // `instrument` opens the span but never writes dbt's span status; this
+    // function has a single exit, so record success here.
+    record_span_status(&tracing::Span::current(), None);
+
+    Ok(())
+}
+
+/// Internal macros that dbt's documentation tells users to override.
+const DOCUMENTED_OVERRIDE_HOOKS: [&str; 3] = [
+    "generate_schema_name",
+    "generate_alias_name",
+    "generate_database_name",
+];
+
+/// The macro name without a dispatch prefix: `default__foo` -> `foo`.
+fn undispatched_name(macro_name: &str) -> &str {
+    macro_name
+        .split_once("__")
+        .map_or(macro_name, |(_, rest)| rest)
+}
+
+/// True for macros whose override is expected or already reported elsewhere:
+/// the documented hooks (and their dispatched variants), and the `unit`
+/// materialization / `get_unit_test_sql`, which dbt never calls
+/// (`UnitTestMacroOverrideIgnored` covers those).
+fn is_exempt_override(macro_name: &str) -> bool {
+    let name = undispatched_name(macro_name);
+    DOCUMENTED_OVERRIDE_HOOKS.contains(&name)
+        || name == "get_unit_test_sql"
+        || macro_name.starts_with("materialization_unit_")
+}
+
+/// Emit [`NamedProbe::InternalMacroOverride`] once for each root-project macro
+/// that overrides an internal dbt or adapter macro.
+///
+/// dbt searches the root project before the internal packages, so such a macro
+/// replaces the internal one everywhere, including in calls dbt makes itself.
+/// `dbt_and_adapters_namespaces` is the `dialect -> (macro_name -> package)`
+/// map published as `DBT_AND_ADAPTERS_NAMESPACE`.
+pub fn probe_internal_macro_overrides(
+    macros: &BTreeMap<String, DbtMacro>,
+    root_package_name: &str,
+    dbt_and_adapters_namespaces: &minijinja::value::ValueMap,
+) {
+    let namespaces = dialect_namespaces(dbt_and_adapters_namespaces);
+    for dbt_macro in macros.values() {
+        if is_internal_macro_override(dbt_macro, root_package_name, &namespaces) {
+            emit_compatibility_probe(NamedProbe::InternalMacroOverride);
+        }
+    }
+}
+
+/// The per-dialect `macro_name -> package` maps of `DBT_AND_ADAPTERS_NAMESPACE`.
+fn dialect_namespaces(
+    dbt_and_adapters_namespaces: &minijinja::value::ValueMap,
+) -> Vec<Arc<minijinja::value::ValueMap>> {
+    dbt_and_adapters_namespaces
+        .values()
+        .filter_map(|v| v.clone().downcast_object::<minijinja::value::ValueMap>())
+        .collect()
+}
+
+/// True if `dbt_macro` is in the root project and shadows an internal macro in
+/// any served dialect. Dependency packages are not checked: their macros only
+/// override inside that package, and the user can't edit them.
+fn is_internal_macro_override(
+    dbt_macro: &DbtMacro,
+    root_package_name: &str,
+    namespaces: &[Arc<minijinja::value::ValueMap>],
+) -> bool {
+    if dbt_macro.package_name != root_package_name
+        || !dbt_macro.unique_id.starts_with("macro.")
+        || is_exempt_override(&dbt_macro.name)
+    {
+        return false;
+    }
+    let name = MinijinjaValue::from(dbt_macro.name.as_str());
+    namespaces.iter().any(|namespace| {
+        namespace
+            .get(&name)
+            .and_then(|p| p.as_str())
+            // The root project can itself be an internal package
+            // (e.g. when developing an adapter's macros).
+            .is_some_and(|package| package != root_package_name)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dbt_common::FsError;
-    use dbt_common::io_args::{IoArgs, StaticAnalysisKind, StaticAnalysisOffReason};
-    use dbt_common::io_utils::StatusReporter;
-    use dbt_common::path::DbtPath;
-    use dbt_telemetry::{ExecutionPhase, NodeOutcome};
+    use dbt_common::tracing::fs_error_log::FsErrorLog;
+    use dbt_tracing::{
+        SeverityNumber,
+        init::create_tracing_subcriber_with_layer,
+        layer::ConsumerLayer,
+        test_support::mocks::{TestLayer, test_data_layer},
+    };
     use dbt_yaml::Span;
     use std::fs;
     use std::path::PathBuf;
-    use std::sync::{Arc, Mutex};
     use tempfile::tempdir;
-
-    #[derive(Default)]
-    struct MockStatusReporter {
-        warnings: Mutex<Vec<(ErrorCode, Option<dbt_common::CodeLocationWithFile>)>>,
-    }
-
-    impl MockStatusReporter {
-        fn warnings(&self) -> Vec<(ErrorCode, Option<dbt_common::CodeLocationWithFile>)> {
-            self.warnings.lock().unwrap().clone()
-        }
-    }
-
-    impl StatusReporter for MockStatusReporter {
-        fn collect_error(&self, _error: &FsError) {}
-
-        fn collect_warning(&self, warning: &FsError) {
-            self.warnings
-                .lock()
-                .unwrap()
-                .push((warning.code, warning.location.clone()));
-        }
-
-        fn collect_node_evaluation(
-            &self,
-            _unique_id: &str,
-            _execution_phase: ExecutionPhase,
-            _node_outcome: NodeOutcome,
-            _upstream_target: Option<(String, String, bool)>,
-            _static_analysis: StaticAnalysisKind,
-            _static_analysis_off_reason: (Option<StaticAnalysisOffReason>, Span),
-        ) {
-        }
-
-        fn show_progress(&self, _action: &str, _target: &str, _description: Option<&str>) {}
-
-        fn bulk_publish_empty(&self, _file_paths: Vec<DbtPath>) {}
-    }
 
     #[test]
     fn invalid_markdown_doc_reports_warning_and_continues() -> FsResult<()> {
         let tmp_dir = tempdir().unwrap();
         let base_path = tmp_dir.path().to_path_buf();
         fs::create_dir_all(base_path.join("models")).unwrap();
+
+        let (test_layer, _, _, log_records) = TestLayer::new();
+        let subscriber = create_tracing_subcriber_with_layer(
+            tracing::level_filters::LevelFilter::TRACE,
+            test_data_layer(
+                1,
+                None,
+                false,
+                std::iter::empty(),
+                std::iter::once(Box::new(test_layer) as ConsumerLayer),
+            ),
+            &[],
+        )
+        .expect("test tracing subscriber should be valid");
 
         struct InvalidCase<'a> {
             name: &'a str,
@@ -631,84 +826,91 @@ mod tests {
                     "#,
                     ),
                 ],
-                expected_code: ErrorCode::Unexpected,
+                expected_code: ErrorCode::DuplicateDocsBlock,
                 expected_warning_paths: vec!["models/dup_second.md"],
             },
         ];
 
-        for case in invalid_cases {
-            let reporter = Arc::new(MockStatusReporter::default());
+        tracing::subscriber::with_default(subscriber, || {
             let io_args = IoArgs {
                 in_dir: base_path.clone(),
-                status_reporter: Some(reporter.clone()),
                 ..Default::default()
             };
 
-            let mut assets = Vec::new();
-            for (file_name, content) in &case.files {
-                let file_path = PathBuf::from(format!("models/{}", file_name));
-                fs::write(base_path.join(&file_path), content).unwrap();
-                assets.push(DbtAsset {
-                    base_path: base_path.clone(),
-                    original_path: file_path.clone(),
-                    path: file_path,
-                    package_name: "pkg".to_string(),
-                });
-            }
+            for case in invalid_cases {
+                let mut assets = Vec::new();
+                for (file_name, content) in &case.files {
+                    let file_path = PathBuf::from(format!("models/{file_name}"));
+                    fs::write(base_path.join(&file_path), content).unwrap();
+                    assets.push(DbtAsset {
+                        base_path: base_path.clone(),
+                        original_path: file_path.clone(),
+                        path: file_path,
+                        package_name: "pkg".to_string(),
+                    });
+                }
 
-            let _ = resolve_docs_macros(&io_args, &assets, None)?;
-            let warnings = reporter.warnings();
-            assert_eq!(
-                warnings.len(),
-                case.expected_warning_paths.len(),
-                "expected one warning for case {}",
-                case.name
-            );
-            for (warning, expected_path) in warnings.iter().zip(case.expected_warning_paths.iter())
-            {
-                assert_eq!(warning.0, case.expected_code);
+                let previous_record_count = log_records.lock().unwrap().len();
+                let _ = resolve_docs_macros(&io_args, &assets, None)?;
+                let records = log_records.lock().unwrap();
+                let warnings = &records[previous_record_count..];
                 assert_eq!(
-                    warning.1.as_ref().map(|loc| loc.file.as_ref().clone()),
-                    Some(PathBuf::from(expected_path)),
-                    "expected warning location for case {}",
+                    warnings.len(),
+                    case.expected_warning_paths.len(),
+                    "expected one warning for case {}",
                     case.name
                 );
+                for (warning, expected_path) in
+                    warnings.iter().zip(case.expected_warning_paths.iter())
+                {
+                    assert_eq!(warning.severity_number, SeverityNumber::Warn);
+                    let warning = warning
+                        .attributes
+                        .downcast_ref::<FsErrorLog>()
+                        .expect("warning should retain its FsError");
+                    assert_eq!(warning.get_fs_error().code, case.expected_code);
+                    assert_eq!(
+                        warning
+                            .get_fs_error()
+                            .location
+                            .as_ref()
+                            .map(|loc| loc.file.as_ref().clone()),
+                        Some(PathBuf::from(expected_path)),
+                        "expected warning location for case {}",
+                        case.name
+                    );
+                }
             }
-        }
 
-        // Positive case
-        let valid_path = PathBuf::from("models/valid_doc.md");
-        fs::write(
-            base_path.join(&valid_path),
-            "{% docs ok_doc %}all good{% enddocs %}",
-        )
-        .unwrap();
+            // Positive case
+            let valid_path = PathBuf::from("models/valid_doc.md");
+            fs::write(
+                base_path.join(&valid_path),
+                "{% docs ok_doc %}all good{% enddocs %}",
+            )
+            .unwrap();
 
-        let reporter = Arc::new(MockStatusReporter::default());
-        let io_args = IoArgs {
-            in_dir: base_path.clone(),
-            status_reporter: Some(reporter.clone()),
-            ..Default::default()
-        };
+            let docs_asset = DbtAsset {
+                base_path: base_path.clone(),
+                original_path: valid_path.clone(),
+                path: valid_path,
+                package_name: "pkg".to_string(),
+            };
 
-        let docs_asset = DbtAsset {
-            base_path,
-            original_path: valid_path.clone(),
-            path: valid_path,
-            package_name: "pkg".to_string(),
-        };
+            let previous_record_count = log_records.lock().unwrap().len();
+            let docs = resolve_docs_macros(&io_args, &[docs_asset], None)?;
+            assert!(
+                docs.contains_key("doc.pkg.ok_doc"),
+                "expected valid doc to be collected"
+            );
+            assert_eq!(
+                log_records.lock().unwrap().len(),
+                previous_record_count,
+                "did not expect warnings for valid doc"
+            );
 
-        let docs = resolve_docs_macros(&io_args, &[docs_asset], None)?;
-        assert!(
-            docs.contains_key("doc.pkg.ok_doc"),
-            "expected valid doc to be collected"
-        );
-        assert!(
-            reporter.warnings().is_empty(),
-            "did not expect warnings for valid doc"
-        );
-
-        Ok(())
+            Ok(())
+        })
     }
 
     #[test]
@@ -809,9 +1011,9 @@ select 1 as id, current_timestamp as updated_at
             DbtMacro {
                 name: "my_macro".to_string(),
                 package_name: "test_pkg".to_string(),
-                path: PathBuf::from("macros/my_macro.sql"),
-                original_file_path: PathBuf::from("macros/my_macro.sql"),
-                absolute_path: PathBuf::default(),
+                path: DbtPath::from("macros/my_macro.sql"),
+                original_file_path: DbtPath::from("macros/my_macro.sql"),
+                absolute_path: DbtPath::default(),
                 span: Some(dummy_span),
                 unique_id: unique_id.clone(),
                 macro_sql: "{% macro my_macro() %}{% endmacro %}".to_string(),
@@ -822,6 +1024,7 @@ select 1 as id, current_timestamp as updated_at
                 config: MacroConfig::default(),
                 patch_path: None,
                 funcsign: None,
+                supported_languages: None,
                 args: vec![],
                 arguments: vec![],
                 macro_name_span: Some(dummy_span),
@@ -832,8 +1035,8 @@ select 1 as id, current_timestamp as updated_at
         let yaml_str = "name: my_macro\nmeta:\n  owner: alice\ndocs:\n  show: false\n";
         let schema_value: dbt_yaml::Value = dbt_yaml::from_str(yaml_str).unwrap();
 
-        use crate::resolve::resolve_properties::MinimalPropertiesEntry;
-        let props_entry = MinimalPropertiesEntry {
+        use crate::resolve::properties_index::PropertiesEntry;
+        let props_entry = PropertiesEntry {
             name: "my_macro".to_string(),
             name_span: Span::default(),
             relative_path: PathBuf::from("macros/schema.yml"),
@@ -844,14 +1047,13 @@ select 1 as id, current_timestamp as updated_at
         };
         let macro_properties = BTreeMap::from([("my_macro".to_string(), props_entry)]);
 
-        let io = IoArgs::default();
         apply_macro_patches(
-            &io,
             &mut macros,
             &macro_properties,
             "test_pkg",
             &jinja_env,
             &base_ctx,
+            None,
             false,
         )?;
 
@@ -872,5 +1074,327 @@ select 1 as id, current_timestamp as updated_at
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn typecheck_macros_isolates_panic_and_still_populates_other_macros() -> FsResult<()> {
+        use minijinja::compiler::typecheck::FunctionRegistry;
+        use minijinja::machinery::Span as MinijinjaSpan;
+        use minijinja::{Argument, DynTypeObject, Environment, Type, UserDefinedFunctionType};
+
+        fn make_macro(unique_id: &str, sql: &str) -> DbtMacro {
+            let path = DbtPath::from(PathBuf::from(format!("macros/{unique_id}.sql")));
+            DbtMacro {
+                name: unique_id.rsplit('.').next().unwrap().to_string(),
+                package_name: "pkg".to_string(),
+                path: path.clone(),
+                original_file_path: path,
+                absolute_path: DbtPath::from(PathBuf::new()),
+                span: None,
+                unique_id: unique_id.to_string(),
+                macro_sql: sql.to_string(),
+                depends_on: MacroDependsOn { macros: vec![] },
+                description: String::new(),
+                meta: BTreeMap::new(),
+                docs: None,
+                config: MacroConfig::default(),
+                patch_path: None,
+                funcsign: None,
+                supported_languages: None,
+                args: vec![],
+                arguments: vec![],
+                macro_name_span: None,
+                __other__: BTreeMap::new(),
+            }
+        }
+
+        // Register a "helper" macro directly in the function registry so calls to
+        // it are resolved without going through the (deliberately broken, see
+        // below) macro-namespace resolver.
+        let mut function_registry: FunctionRegistry = FunctionRegistry::new();
+        function_registry.insert(
+            "helper".to_string(),
+            DynTypeObject::new(Arc::new(UserDefinedFunctionType::new(
+                "helper",
+                Vec::<Argument>::new(),
+                Type::Any { hard: false },
+                Path::new("macros/helper.sql"),
+                &MinijinjaSpan::default(),
+                "macro.pkg.helper",
+            ))),
+        );
+
+        let mut jinja_env = JinjaEnv::new(Environment::new());
+        jinja_env.jinja_function_registry = Arc::new(function_registry);
+        let jinja_env = Arc::new(jinja_env);
+
+        // Alphabetically, the panicking macro sorts between the other two so we
+        // exercise both "processed before" and "processed after" ordering.
+        let mut macros = BTreeMap::new();
+        macros.insert(
+            "macro.pkg.a_before".to_string(),
+            make_macro("macro.pkg.a_before", "{{ helper() }}"),
+        );
+        macros.insert(
+            "macro.pkg.m_panicking".to_string(),
+            // Calls a name that isn't in the function registry, forcing a fall
+            // through to the macro-namespace resolver below.
+            make_macro("macro.pkg.m_panicking", "{{ some_unregistered_macro() }}"),
+        );
+        macros.insert(
+            "macro.pkg.z_after".to_string(),
+            make_macro("macro.pkg.z_after", "{{ helper() }}"),
+        );
+
+        let io = IoArgs::default();
+        // Deliberately malformed: `macro_namespace_template_resolver` expects
+        // this value to be a `ValueMap` object and unwraps it unconditionally,
+        // which panics for any other value (e.g. this plain string) once a
+        // macro body calls an unresolved macro name.
+        let bad_dbt_and_adapters_namespace = MinijinjaValue::from("not-a-valuemap");
+
+        typecheck_macros(
+            &io,
+            &mut macros,
+            jinja_env,
+            AdapterType::Postgres,
+            "pkg",
+            bad_dbt_and_adapters_namespace,
+        )?;
+
+        assert!(
+            macros["macro.pkg.m_panicking"].depends_on.macros.is_empty(),
+            "panicking macro should keep empty depends_on.macros instead of crashing the run"
+        );
+        assert_eq!(
+            macros["macro.pkg.a_before"].depends_on.macros,
+            vec!["macro.pkg.helper".to_string()],
+            "macro processed before the panicking one should still be typechecked correctly"
+        );
+        assert_eq!(
+            macros["macro.pkg.z_after"].depends_on.macros,
+            vec!["macro.pkg.helper".to_string()],
+            "macro processed after the panicking one should still be typechecked correctly"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn typecheck_macros_flags_direct_introspective_call() -> FsResult<()> {
+        use minijinja::Environment;
+
+        fn make_macro(unique_id: &str, sql: &str) -> DbtMacro {
+            let path = DbtPath::from(PathBuf::from(format!("macros/{unique_id}.sql")));
+            DbtMacro {
+                name: unique_id.rsplit('.').next().unwrap().to_string(),
+                package_name: "pkg".to_string(),
+                path: path.clone(),
+                original_file_path: path,
+                absolute_path: DbtPath::from(PathBuf::new()),
+                span: None,
+                unique_id: unique_id.to_string(),
+                macro_sql: sql.to_string(),
+                depends_on: MacroDependsOn { macros: vec![] },
+                description: String::new(),
+                meta: BTreeMap::new(),
+                docs: None,
+                config: MacroConfig::default(),
+                patch_path: None,
+                funcsign: None,
+                supported_languages: None,
+                args: vec![],
+                arguments: vec![],
+                macro_name_span: None,
+                __other__: BTreeMap::new(),
+            }
+        }
+
+        let jinja_env = Arc::new(JinjaEnv::new(Environment::new()));
+
+        let mut macros = BTreeMap::new();
+        macros.insert(
+            "macro.pkg.introspects".to_string(),
+            make_macro("macro.pkg.introspects", "{{ adapter.execute('select 1') }}"),
+        );
+        macros.insert(
+            "macro.pkg.plain".to_string(),
+            make_macro("macro.pkg.plain", "{{ 1 + 1 }}"),
+        );
+
+        let io = IoArgs::default();
+        typecheck_macros(
+            &io,
+            &mut macros,
+            jinja_env.clone(),
+            AdapterType::Postgres,
+            "pkg",
+            MinijinjaValue::from(()),
+        )?;
+
+        assert!(jinja_env.is_introspective_macro("macro.pkg.introspects"));
+        assert!(!jinja_env.is_introspective_macro("macro.pkg.plain"));
+
+        Ok(())
+    }
+
+    mod internal_macro_overrides {
+        use super::super::{dialect_namespaces, is_internal_macro_override};
+        use dbt_common::path::DbtPath;
+        use dbt_schemas::schemas::macros::DbtMacro;
+        use minijinja::Value;
+        use minijinja::value::ValueMap;
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+
+        const ROOT: &str = "my_project";
+
+        /// Names of the macros `probe_internal_macro_overrides` emits a probe for.
+        fn overrides<'a>(
+            macros: &'a BTreeMap<String, DbtMacro>,
+            root: &str,
+            ns: &ValueMap,
+        ) -> Vec<&'a str> {
+            let namespaces = dialect_namespaces(ns);
+            macros
+                .values()
+                .filter(|m| is_internal_macro_override(m, root, &namespaces))
+                .map(|m| m.name.as_str())
+                .collect()
+        }
+
+        fn dbt_macro(package: &str, name: &str) -> (String, DbtMacro) {
+            let unique_id = format!("macro.{package}.{name}");
+            let path = DbtPath::from(PathBuf::from(format!("macros/{name}.sql")));
+            let dbt_macro = DbtMacro {
+                name: name.to_string(),
+                package_name: package.to_string(),
+                path: path.clone(),
+                original_file_path: path,
+                unique_id: unique_id.clone(),
+                ..Default::default()
+            };
+            (unique_id, dbt_macro)
+        }
+
+        /// `dialect -> (macro_name -> package)`, as the environment builder publishes it.
+        fn namespaces(entries: &[(&str, &[(&str, &str)])]) -> ValueMap {
+            let mut outer = ValueMap::new();
+            for (dialect, macros) in entries {
+                let mut inner = ValueMap::new();
+                for (macro_name, package) in *macros {
+                    inner.insert(Value::from(*macro_name), Value::from(*package));
+                }
+                outer.insert(Value::from(*dialect), Value::from_object(inner));
+            }
+            outer
+        }
+
+        fn duckdb_namespace() -> ValueMap {
+            namespaces(&[(
+                "duckdb",
+                &[
+                    ("create_schema", "dbt"),
+                    ("duckdb__create_schema", "dbt_duckdb"),
+                    ("generate_schema_name", "dbt"),
+                    ("default__generate_schema_name", "dbt"),
+                    ("generate_alias_name", "dbt"),
+                    ("generate_database_name", "dbt"),
+                    ("get_unit_test_sql", "dbt"),
+                    ("materialization_unit_default", "dbt"),
+                ],
+            )])
+        }
+
+        #[test]
+        fn root_overrides_of_internal_macros_are_probed() {
+            let macros = BTreeMap::from([
+                dbt_macro(ROOT, "create_schema"),
+                dbt_macro(ROOT, "duckdb__create_schema"),
+                dbt_macro(ROOT, "my_helper"),
+            ]);
+            assert_eq!(
+                overrides(&macros, ROOT, &duckdb_namespace()),
+                ["create_schema", "duckdb__create_schema"]
+            );
+        }
+
+        #[test]
+        fn exempt_macros_are_not_probed() {
+            let macros = BTreeMap::from([
+                dbt_macro(ROOT, "generate_schema_name"),
+                dbt_macro(ROOT, "default__generate_schema_name"),
+                dbt_macro(ROOT, "generate_alias_name"),
+                dbt_macro(ROOT, "generate_database_name"),
+                dbt_macro(ROOT, "get_unit_test_sql"),
+                dbt_macro(ROOT, "materialization_unit_default"),
+            ]);
+            assert!(overrides(&macros, ROOT, &duckdb_namespace()).is_empty());
+        }
+
+        #[test]
+        fn dependency_and_internal_macros_are_not_probed() {
+            let macros = BTreeMap::from([
+                dbt_macro("some_package", "create_schema"),
+                dbt_macro("dbt", "create_schema"),
+                dbt_macro("dbt_duckdb", "duckdb__create_schema"),
+            ]);
+            assert!(overrides(&macros, ROOT, &duckdb_namespace()).is_empty());
+            // A root project that is itself an internal package.
+            assert!(overrides(&macros, "dbt", &duckdb_namespace()).is_empty());
+        }
+
+        #[test]
+        fn override_in_any_served_dialect_is_probed() {
+            let ns = namespaces(&[
+                ("duckdb", &[("create_schema", "dbt")]),
+                ("snowflake", &[("snowflake__get_columns", "dbt_snowflake")]),
+            ]);
+            let macros = BTreeMap::from([dbt_macro(ROOT, "snowflake__get_columns")]);
+            assert_eq!(overrides(&macros, ROOT, &ns), ["snowflake__get_columns"]);
+        }
+
+        /// Runs the real emitter under a root span and reads the probe counter.
+        #[test]
+        fn probe_counts_one_per_overriding_macro() {
+            use super::super::probe_internal_macro_overrides;
+            use dbt_common::tracing::dbt_metrics::{FusionMetricKey, NamedProbe};
+            use dbt_tracing::{
+                TelemetryOutputFlags,
+                emit::create_root_info_span,
+                init::create_tracing_subcriber_with_layer,
+                metrics::get_metric,
+                test_support::mocks::{MockDynSpanEvent, test_data_layer},
+            };
+
+            let macros = BTreeMap::from([
+                dbt_macro(ROOT, "create_schema"),
+                dbt_macro(ROOT, "duckdb__create_schema"),
+                dbt_macro(ROOT, "generate_schema_name"), // exempt
+                dbt_macro(ROOT, "my_helper"),            // not internal
+            ]);
+            let subscriber = create_tracing_subcriber_with_layer(
+                tracing::level_filters::LevelFilter::TRACE,
+                test_data_layer(1, None, false, std::iter::empty(), std::iter::empty()),
+                &[],
+            )
+            .expect("test tracing subscriber should be valid");
+
+            // Metrics are stored on the root span, so run inside one.
+            let hits = tracing::subscriber::with_default(subscriber, || {
+                let _root = create_root_info_span(MockDynSpanEvent {
+                    name: "root".to_string(),
+                    flags: TelemetryOutputFlags::ALL,
+                    ..Default::default()
+                })
+                .entered();
+                probe_internal_macro_overrides(&macros, ROOT, &duckdb_namespace());
+                get_metric(FusionMetricKey::CompatibilityProbe(
+                    NamedProbe::InternalMacroOverride.into(),
+                ))
+            });
+
+            assert_eq!(hits, 2);
+        }
     }
 }

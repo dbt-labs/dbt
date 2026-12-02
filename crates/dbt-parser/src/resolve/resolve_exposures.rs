@@ -1,11 +1,16 @@
 use crate::args::ResolveArgs;
-use crate::dbt_project_config::{ProjectConfigResolver, RootProjectConfigs, init_project_config};
+use crate::dbt_project_config::{
+    ProjectConfigResolver, RootProjectConfigs, disallow_plus_prefix_from_flags, init_project_config,
+};
+use crate::resolve::resolvable_node::{ResolvableNode, ResolveCtx};
 use crate::resolve::resolve_utils::build_unrendered_config;
 use crate::resolve::resolve_utils::extract_config_map;
 use crate::utils::{extract_resource_config_from_raw_project, get_node_fqn};
+use async_trait::async_trait;
 use dbt_adapter_core::AdapterType;
-use dbt_common::error::AbstractLocation;
-use dbt_common::io_args::{IoArgs, StaticAnalysisKind};
+use dbt_common::CodeLocationWithFile;
+use dbt_common::io_args::StaticAnalysisKind;
+use dbt_common::path::DbtPath;
 use dbt_common::tracing::dbt_emit::emit_error_log_from_fs_error;
 use dbt_common::{ErrorCode, FsResult, err, fs_err};
 use dbt_jinja_utils::jinja_environment::JinjaEnv;
@@ -17,7 +22,7 @@ use dbt_schemas::schemas::common::NodeDependsOn;
 use dbt_schemas::schemas::nodes::{
     CommonAttributes, DbtExposure, DbtExposureAttr, NodeBaseAttributes,
 };
-use dbt_schemas::schemas::project::{ExposureConfig, ResolvedExposureConfig};
+use dbt_schemas::schemas::project::{ExposureConfig, InlineConfigAliasing, ResolvableConfig};
 use dbt_schemas::schemas::properties::ExposureProperties;
 use dbt_schemas::schemas::ref_and_source::{DbtRef, DbtSourceWrapper};
 use dbt_schemas::schemas::relations::DEFAULT_DBT_QUOTING;
@@ -25,18 +30,50 @@ use dbt_schemas::state::{DbtPackage, DbtRuntimeConfig};
 use dbt_yaml::Spanned;
 use minijinja::value::Value as MinijinjaValue;
 use regex::Regex;
+use serde::Serialize;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use super::resolve_properties::MinimalPropertiesEntry;
+use super::properties_index::PropertiesEntry;
+
+/// How a package's exposures resolve.
+pub(crate) struct Exposures;
+
+#[async_trait]
+impl ResolvableNode for Exposures {
+    fn properties_keys(&self) -> &'static [&'static str] {
+        &["exposures"]
+    }
+
+    async fn resolve(&self, ctx: &mut ResolveCtx<'_>) -> FsResult<()> {
+        let (exposures, disabled_exposures) = resolve_exposures(
+            ctx.arg,
+            // A later definition of an exposure replaces an earlier one.
+            &mut ctx.properties.take_last_entries("exposures"),
+            ctx.package,
+            ctx.dbt_state.root_package(),
+            ctx.root_project_configs,
+            ctx.database,
+            ctx.schema,
+            ctx.adapter_type,
+            ctx.package_name,
+            &ctx.jinja_env,
+            &ctx.base_ctx,
+        )
+        .await?;
+        ctx.nodes.exposures.extend(exposures);
+        ctx.disabled_nodes.exposures.extend(disabled_exposures);
+        Ok(())
+    }
+}
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub async fn resolve_exposures(
     args: &ResolveArgs,
-    exposure_properties: &mut BTreeMap<String, MinimalPropertiesEntry>,
+    exposure_properties: &mut BTreeMap<String, PropertiesEntry>,
     package: &DbtPackage,
     root_package: &DbtPackage,
     root_project_configs: &RootProjectConfigs,
@@ -59,21 +96,27 @@ pub async fn resolve_exposures(
         is_dependency,
         || {
             init_project_config(
-                &args.io,
                 &package.dbt_project.exposures,
                 (),
                 dependency_package_name,
+                disallow_plus_prefix_from_flags(root_package.dbt_project.flags.as_ref()),
+                adapter_type,
             )
         },
+        adapter_type,
     )?;
 
-    let raw_local_project_config =
-        extract_resource_config_from_raw_project(&package.raw_project_yml, "exposures");
+    let raw_local_project_config = extract_resource_config_from_raw_project(
+        &package.raw_project_yml,
+        "exposures",
+        adapter_type,
+    )?;
     let raw_root_project_cfg = if is_dependency {
         Some(extract_resource_config_from_raw_project(
             &root_package.raw_project_yml,
             "exposures",
-        ))
+            adapter_type,
+        )?)
     } else {
         None
     };
@@ -90,7 +133,7 @@ pub async fn resolve_exposures(
                     "Exposure name '{}' can only contain letters, numbers, and underscores.",
                     exposure_name
                 );
-                emit_error_log_from_fs_error(&e, args.io.status_reporter.as_ref());
+                emit_error_log_from_fs_error(*e);
             }
 
             let unique_id = format!("exposure.{}.{}", &package_name, exposure_name);
@@ -106,7 +149,6 @@ pub async fn resolve_exposures(
             let raw_properties_yml_config = extract_config_map(&schema_value);
             // ExposureProperties is for the yaml schema
             let exposure: ExposureProperties = into_typed_with_jinja(
-                &args.io,
                 schema_value,
                 false,
                 env,
@@ -133,7 +175,7 @@ pub async fn resolve_exposures(
                     depends_on,
                     env,
                     base_ctx,
-                    &exposure_properties_config,
+                    &ExposureConfig::from(exposure_properties_config.clone()),
                     database,
                     schema,
                     adapter_type,
@@ -141,7 +183,6 @@ pub async fn resolve_exposures(
                     &root_package.dbt_project.name,
                     fqn.clone(),
                     &mpe.relative_path.to_string_lossy(),
-                    &args.io,
                     args.static_analysis,
                 )?
             } else {
@@ -154,18 +195,19 @@ pub async fn resolve_exposures(
                 raw_properties_yml_config.as_ref(),
                 None,
                 false,
-            );
+                adapter_type,
+            )?;
 
             let dbt_exposure = DbtExposure {
                 __common_attr__: CommonAttributes {
                     name: exposure_name.to_string(),
                     package_name: package_name.to_string(),
-                    path: mpe.relative_path.clone(),
+                    path: DbtPath::from(&mpe.relative_path),
                     name_span: dbt_common::Span::from_serde_span(
                         mpe.name_span.clone(),
                         mpe.relative_path.clone(),
                     ),
-                    original_file_path: mpe.relative_path.clone(),
+                    original_file_path: DbtPath::from(&mpe.relative_path),
                     unique_id: unique_id.clone(),
                     fqn,
                     // dbt-core: description is always default ''
@@ -176,13 +218,18 @@ pub async fn resolve_exposures(
                     raw_code: None,
                     tags: exposure_properties_config
                         .tags
+                        .inner()
                         .clone()
-                        .map(|tags| tags.into())
+                        .map(Into::into)
                         .unwrap_or_default(),
                     classifiers: Default::default(),
                     meta: exposure_properties_config.meta.clone().unwrap_or_default(),
                 },
                 __base_attr__: NodeBaseAttributes {
+                    adapter: adapter_type,
+                    // This node type has no `+propagate` config; nothing is published.
+                    propagate: Vec::new(),
+                    effective_propagation_target: None,
                     database: "".to_string(),
                     schema: "".to_string(),
                     alias: "".to_string(),
@@ -207,7 +254,7 @@ pub async fn resolve_exposures(
                 __exposure_attr__: DbtExposureAttr {
                     owner: exposure.owner,
                     label: exposure.label.clone(),
-                    maturity: exposure.maturity.clone(),
+                    maturity: normalize_maturity(exposure.maturity.as_deref()),
                     type_: exposure.type_.clone(),
                     url: exposure.url,
                     unrendered_config,
@@ -230,11 +277,12 @@ pub async fn resolve_exposures(
 
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::type_complexity)]
-pub fn resolve_yaml_depends_on(
+pub fn resolve_yaml_depends_on<T: ResolvableConfig<T> + Serialize + 'static>(
     depends_on: &[Spanned<String>],
     env: &JinjaEnv,
     base_ctx: &BTreeMap<String, MinijinjaValue>,
-    exposure_config: &ResolvedExposureConfig,
+    // Only seeds the context the calls render in.
+    config: &T,
     database: &str,
     schema: &str,
     adapter_type: AdapterType,
@@ -242,10 +290,8 @@ pub fn resolve_yaml_depends_on(
     root_project_name: &str,
     fqn: Vec<String>,
     relative_path: &str,
-    io_args: &IoArgs,
     global_static_analysis: Option<StaticAnalysisKind>,
 ) -> FsResult<(Vec<DbtRef>, Vec<DbtSourceWrapper>, Vec<Vec<String>>)> {
-    let exposure_config: ExposureConfig = exposure_config.clone().into();
     let mut dependent_refs = vec![];
     let mut dependent_sources = vec![];
     let mut dependent_metrics = vec![];
@@ -254,26 +300,30 @@ pub fn resolve_yaml_depends_on(
         depends_on.iter().flat_map(split_depends_on_item).collect();
 
     for dependency in &expanded {
-        let sql_resources: Arc<Mutex<Vec<SqlResource<ExposureConfig>>>> =
-            Arc::new(Mutex::new(Vec::new()));
+        let sql_resources: Arc<Mutex<Vec<SqlResource<T>>>> = Arc::new(Mutex::new(Vec::new()));
 
         let mut resolve_model_context = base_ctx.clone();
         resolve_model_context.extend(build_resolve_model_context(
-            &exposure_config,
+            config,
+            false,
             adapter_type,
             database,
             schema,
+            None,
+            InlineConfigAliasing::fixed(adapter_type),
             &fqn.join("."),
             fqn.clone(),
             package_name,
             root_project_name,
-            DEFAULT_DBT_QUOTING,                   // package_quoting
-            Arc::new(DbtRuntimeConfig::default()), // runtime_config
+            DEFAULT_DBT_QUOTING,
+            Arc::new(DbtRuntimeConfig::default()),
+            Arc::new(DbtRuntimeConfig::default()),
             sql_resources.clone(),
             Arc::new(AtomicBool::new(false)),
             &PathBuf::from(relative_path),
-            io_args,
+            &PathBuf::new(),
             global_static_analysis,
+            None,
         ));
 
         let sql_resource = render_extract_ref_or_source_expr(
@@ -283,19 +333,30 @@ pub fn resolve_yaml_depends_on(
             dependency,
         )?;
 
+        let dep_location = if dependency.has_valid_span() {
+            Some(CodeLocationWithFile::new(
+                dependency.span().start.line as u32,
+                dependency.span().start.column as u32,
+                dependency.span().start.index as u32,
+                relative_path.to_string(),
+            ))
+        } else {
+            None
+        };
+
         match sql_resource {
             SqlResource::Ref(ref_info) => {
                 dependent_refs.push(DbtRef {
                     name: ref_info.0,
                     package: ref_info.1,
                     version: ref_info.2,
-                    location: Some(ref_info.3.with_file(relative_path)),
+                    location: dep_location,
                 });
             }
             SqlResource::Source(source_info) => {
                 dependent_sources.push(DbtSourceWrapper {
                     source: vec![source_info.0, source_info.1],
-                    location: Some(source_info.2.with_file(relative_path)),
+                    location: dep_location,
                 });
             }
             SqlResource::Metric(metric_info) => {
@@ -303,7 +364,7 @@ pub fn resolve_yaml_depends_on(
             }
             _ => {
                 return err!(
-                    ErrorCode::Unexpected,
+                    ErrorCode::InvalidConfig,
                     "Invalid dependency input: {}",
                     dependency.as_str()
                 );
@@ -355,6 +416,16 @@ fn split_depends_on_item(dep: &Spanned<String>) -> Vec<Spanned<String>> {
     parts
 }
 
+/// Keep exposure maturity within the values accepted by the manifest schema.
+fn normalize_maturity(maturity: Option<&str>) -> Option<String> {
+    match maturity? {
+        "low" => Some("low".to_string()),
+        "medium" => Some("medium".to_string()),
+        "high" => Some("high".to_string()),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -402,6 +473,35 @@ mod tests {
             split("ref('a', version=2), ref('b')"),
             vec!["ref('a', version=2)", "ref('b')"]
         );
+    }
+
+    #[test]
+    fn test_normalize_maturity_valid_values_preserved() {
+        assert_eq!(normalize_maturity(Some("low")), Some("low".to_string()));
+        assert_eq!(
+            normalize_maturity(Some("medium")),
+            Some("medium".to_string())
+        );
+        assert_eq!(normalize_maturity(Some("high")), Some("high".to_string()));
+    }
+
+    #[test]
+    fn test_normalize_maturity_invalid_value_dropped_to_none() {
+        // e.g. `maturity: production`, which the manifest schema rejects.
+        assert_eq!(normalize_maturity(Some("production")), None);
+        assert_eq!(normalize_maturity(Some("")), None);
+        assert_eq!(normalize_maturity(Some("   ")), None);
+    }
+
+    #[test]
+    fn test_normalize_maturity_none_stays_none() {
+        assert_eq!(normalize_maturity(None), None);
+    }
+
+    #[test]
+    fn test_normalize_maturity_requires_exact_schema_value() {
+        assert_eq!(normalize_maturity(Some("HIGH")), None);
+        assert_eq!(normalize_maturity(Some("  medium  ")), None);
     }
 
     #[test]

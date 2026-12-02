@@ -11,16 +11,14 @@ use indexmap::IndexMap;
 use dbt_agate::AgateTable;
 use dbt_common::{
     CodeLocationWithFile, ErrorCode, FsError, fs_err,
-    io_args::IoArgs,
-    io_utils::StatusReporter,
     tracing::dbt_emit::{emit_warn_log_from_fs_error, emit_warn_log_message},
     tracing::emit::{emit_debug_event, emit_info_event},
     warn_error_options::{WarnErrorDecision, WarnErrorOptions},
 };
+use dbt_schemas::schemas::Nodes;
 use dbt_schemas::schemas::manifest::{
     defer_relation_for_model, defer_relation_for_seed, defer_relation_for_snapshot,
 };
-use dbt_schemas::schemas::{InternalDbtNode, Nodes};
 use dbt_telemetry::UserLogMessage;
 use minijinja::{
     arg_utils::ArgsIter,
@@ -35,7 +33,7 @@ use minijinja::{
     value::{Kwargs, Object},
 };
 type YmlValue = dbt_yaml::Value;
-use crate::utils::{ENV_VARS, get_status_reporter, node_metadata_from_state};
+use crate::utils::{ENV_VARS, node_metadata_from_state};
 
 use crate::functions::contract_error::get_contract_mismatches;
 use serde::Serialize;
@@ -89,18 +87,14 @@ fn to_json_string_python_style<T: Serialize>(value: &T) -> Result<String, serde_
 pub use dbt_jinja_vars::{LookupFn, SECRET_PLACEHOLDER, Var};
 
 /// Registers all the functions shared across all contexts
-pub fn register_base_functions(
-    env: &mut Environment,
-    io_args: IoArgs,
-    warn_error_options: WarnErrorOptions,
-) {
-    env.add_global("dbt_version", Value::from(crate::utils::DBT_VERSION));
+pub fn register_base_functions(env: &mut Environment, warn_error_options: WarnErrorOptions) {
+    env.add_global(
+        "dbt_version",
+        Value::from(dbt_common::version::dbt_version()),
+    );
     env.add_global(
         "exceptions".to_owned(),
-        Value::from_object(Exceptions {
-            io_args,
-            warn_error_options,
-        }),
+        Value::from_object(Exceptions { warn_error_options }),
     );
     // dbt-core templates commonly use Python-ish constants (capitalized).
     // In Jinja2 the canonical values are `none/true/false`, but many dbt projects
@@ -111,6 +105,8 @@ pub fn register_base_functions(
     env.add_global("True", Value::from(true));
     env.add_global("False", Value::from(false));
 
+    env.add_function("otel_trace_id", otel_trace_id_fn());
+    env.add_func_func("otel_span_id", otel_span_id);
     env.add_func_func("fromjson", fromjson);
     env.add_func_func("tojson", tojson);
     env.add_func_func("fromyaml", fromyaml);
@@ -148,8 +144,10 @@ pub fn silence_base_context(base_ctx: &mut BTreeMap<String, Value>) {
 /// A struct that represents a reusable doc object to be used in configuration contexts
 #[derive(Debug)]
 pub struct DocMacro {
-    /// The name of the current package being rendered
-    package_name: String,
+    /// Package precedence for unqualified doc references.
+    package_search_order: Vec<String>,
+    /// Core-compatible argument and missing-target checking.
+    strict: bool,
     /// The actual doc strings stored once to avoid duplication
     docs_content: Vec<String>,
     /// Maps (package_name, doc_name) to index in docs_content
@@ -161,6 +159,23 @@ pub struct DocMacro {
 impl DocMacro {
     /// Initializes the doc macro
     pub fn new(package_name: String, docs: BTreeMap<(String, String), String>) -> Self {
+        Self::new_internal(vec![package_name], docs, false)
+    }
+
+    /// Core's `DocsRuntimeContext` `doc()`: one or two positional strings, and a
+    /// missing target aborts rendering.
+    pub fn new_strict_with_search_order(
+        package_search_order: Vec<String>,
+        docs: BTreeMap<(String, String), String>,
+    ) -> Self {
+        Self::new_internal(package_search_order, docs, true)
+    }
+
+    fn new_internal(
+        package_search_order: Vec<String>,
+        docs: BTreeMap<(String, String), String>,
+        strict: bool,
+    ) -> Self {
         let mut docs_content = Vec::new();
         let mut package_doc_map = HashMap::new();
         let mut doc_name_map: HashMap<String, Vec<(String, usize)>> = HashMap::new();
@@ -179,7 +194,8 @@ impl DocMacro {
         }
 
         Self {
-            package_name,
+            package_search_order,
+            strict,
             docs_content,
             package_doc_map,
             doc_name_map,
@@ -213,50 +229,82 @@ impl Object for DocMacro {
         _listeners: &[Rc<dyn RenderingEventListener>],
     ) -> Result<Value, Error> {
         let mut args = ArgParser::new(args, None);
-        let arg1 = args.get::<String>("");
-        let arg2 = args.get_optional::<String>("");
-
-        let (doc, target_package, doc_name) = match (&arg1, &arg2) {
-            // Two arguments: explicit package and doc name
-            (Ok(package_name), Some(doc_name)) => (
-                self.lookup_doc(package_name, doc_name),
-                package_name.clone(),
-                doc_name.clone(),
-            ),
-            // One argument: search in current package first, then others
-            (Ok(doc_name), None) => {
-                if let Some(doc) = self.lookup_doc(&self.package_name, doc_name) {
-                    (Some(doc), self.package_name.clone(), doc_name.clone())
-                } else {
-                    (
-                        self.lookup_doc_in_packages(doc_name),
-                        self.package_name.clone(),
-                        doc_name.clone(),
-                    )
-                }
-            }
-
-            _ => {
-                return Err(Error::new(
+        // Core's `doc(self, *args: str)`. Lenient mode keeps the historical tolerance,
+        // because model/source/column descriptions still render through it.
+        if self.strict && (args.kwargs_len() != 0 || !(1..=2).contains(&args.positional_len())) {
+            return Err(Error::new(
+                ErrorKind::InvalidOperation,
+                "doc() takes one or two positional string arguments",
+            ));
+        }
+        let (arg1, arg2) = if self.strict {
+            // Both args are annotated `str`, so no coercion either.
+            let package_or_name = args.get::<Arc<str>>("")?.to_string();
+            let name = if args.positional_len() == 0 {
+                None
+            } else {
+                Some(args.get::<Arc<str>>("")?.to_string())
+            };
+            (package_or_name, name)
+        } else {
+            let arg1 = args.get::<String>("").map_err(|_| {
+                Error::new(
                     ErrorKind::InvalidOperation,
                     "Invalid arguments to doc macro",
-                ));
+                )
+            })?;
+            (arg1, args.get_optional::<String>(""))
+        };
+
+        let (doc, target_package, doc_name) = match &arg2 {
+            // Two arguments: explicit package and doc name
+            Some(doc_name) => (
+                self.lookup_doc(&arg1, doc_name),
+                arg1.clone(),
+                doc_name.clone(),
+            ),
+            // One argument: search the configured package precedence, then any package
+            None => {
+                let doc = self
+                    .package_search_order
+                    .iter()
+                    .find_map(|package_name| self.lookup_doc(package_name, &arg1))
+                    .or_else(|| self.lookup_doc_in_packages(&arg1));
+                (
+                    doc,
+                    self.package_search_order
+                        .first()
+                        .cloned()
+                        .unwrap_or_default(),
+                    arg1,
+                )
             }
         };
 
         match doc {
             Some(content) => Ok(Value::from_serialize(content)),
+            // `DocTargetNotFoundError`
+            None if self.strict => Err(Error::new(
+                ErrorKind::InvalidOperation,
+                format!("Documentation depends on doc '{doc_name}' which was not found"),
+            )),
             None => {
-                let status_reporter = get_status_reporter(state.env());
+                // TODO: return this warning to the caller as a diagnostic instead of emitting it
+                // here. Emitting inline ignores the caller's `show_errors_or_warnings`, so every
+                // render of the same YAML can warn. The empty-path check below only hides the
+                // renders without `CURRENT_PATH`: a value rendered twice with a path still warns
+                // twice, and which pass warns depends on which pass sets the path.
                 let current_span = state.current_span_of_context();
                 let current_file_path = state.current_path().clone();
-                let location = CodeLocationWithFile::new(
-                    current_span.start_line,
-                    current_span.start_col,
-                    current_span.start_offset,
-                    current_file_path,
-                );
-                self.warn_missing_doc(&target_package, &doc_name, location, status_reporter);
+                if !current_file_path.as_os_str().is_empty() {
+                    let location = CodeLocationWithFile::new(
+                        current_span.start_line,
+                        current_span.start_col,
+                        current_span.start_offset,
+                        current_file_path,
+                    );
+                    Self::warn_missing_doc(&target_package, &doc_name, location);
+                }
                 Ok(Value::from(Self::missing_doc_placeholder(
                     &target_package,
                     &doc_name,
@@ -267,20 +315,14 @@ impl Object for DocMacro {
 }
 
 impl DocMacro {
-    fn warn_missing_doc(
-        &self,
-        package_name: &str,
-        doc_name: &str,
-        location: CodeLocationWithFile,
-        status_reporter: Option<&Arc<dyn StatusReporter>>,
-    ) {
+    fn warn_missing_doc(package_name: &str, doc_name: &str, location: CodeLocationWithFile) {
         let code = ErrorCode::InvalidConfig;
         let message = format!(
             "doc macro reference '{}' not found for package '{}'",
             doc_name, package_name
         );
         let warning = fs_err!(code, "{}", message).with_location(location);
-        emit_warn_log_from_fs_error(&warning, status_reporter)
+        emit_warn_log_from_fs_error(warning)
     }
 
     fn missing_doc_placeholder(package_name: &str, doc_name: &str) -> String {
@@ -311,6 +353,46 @@ pub fn env_var(
     )
 }
 
+/// Builds the `otel_trace_id()` Jinja function. Must be a callable, not a
+/// plain global, to match how dbt Core v1 exposes it. Captures the trace id
+/// once (unlike `otel_span_id()`, which re-reads live since span id does
+/// change within an invocation).
+pub fn otel_trace_id_fn() -> impl Fn(&[Value], Kwargs) -> Result<Value, Error> {
+    let trace_id = dbt_common::tracing::span_info::read_current_span_start_info(|info| {
+        format!("{:032x}", info.trace_id)
+    });
+    let trace_id = Value::from(trace_id.unwrap_or_else(|| "0".repeat(32)));
+
+    move |args: &[Value], _kwargs: Kwargs| -> Result<Value, Error> {
+        if !args.is_empty() {
+            return Err(Error::new(
+                ErrorKind::InvalidOperation,
+                "otel_trace_id() takes no arguments",
+            ));
+        }
+        Ok(trace_id.clone())
+    }
+}
+
+/// Returns the current span's OTEL id (16-char hex).
+///
+/// Real code always runs inside a tracing dispatcher, so a missing span is a
+/// bug, not a supported state: debug builds assert, release builds fall back
+/// to the OTEL-standard invalid span id (all zeros).
+pub fn otel_span_id(_state: &State, args: &[Value]) -> Result<Value, Error> {
+    let iter = ArgsIter::nullary("otel_span_id", args);
+    iter.finish()?;
+
+    let span_id = dbt_common::tracing::span_info::read_current_span_start_info(|info| {
+        format!("{:016x}", info.span_id)
+    });
+    debug_assert!(
+        span_id.is_some(),
+        "otel_span_id() called with no active span"
+    );
+    Ok(Value::from(span_id.unwrap_or_else(|| "0".repeat(16))))
+}
+
 /// Deserialize a JSON string into a Python object primitive (e.g., a dict or list).
 ///
 /// ```python
@@ -335,22 +417,9 @@ pub fn fromjson(_state: &State, args: &[Value]) -> Result<Value, Error> {
     let default = iter.next_kwarg::<Option<Value>>("default")?;
     iter.finish()?;
 
-    // Try strict JSON first
     match serde_json::from_str::<serde_json::Value>(string) {
         Ok(value) => Ok(Value::from_serialize(value)),
-        Err(json_err) => {
-            // Fall back to YAML to support unquoted scalars or simple mappings
-            match dbt_yaml::from_str::<dbt_yaml::Value>(string) {
-                Ok(yaml_value) => Ok(Value::from_serialize(yaml_value)),
-                Err(_) => match default {
-                    Some(default_value) => Ok(default_value),
-                    None => Err(Error::new(
-                        ErrorKind::InvalidOperation,
-                        format!("Failed to parse JSON: {json_err}"),
-                    )),
-                },
-            }
-        }
+        Err(_) => Ok(default.unwrap_or_else(|| Value::from(()))),
     }
 }
 
@@ -453,16 +522,20 @@ pub fn fromyaml(_state: &State, args: &[Value]) -> Result<Value, Error> {
     let default = iter.next_kwarg::<Option<Value>>("default")?;
     iter.finish()?;
 
-    match dbt_yaml::from_str::<dbt_yaml::Value>(value) {
+    match parse_fromyaml_value(value) {
         Ok(serde_value) => Ok(Value::from_serialize(serde_value)),
-        Err(err) => match default {
+        Err(_) => match default {
             Some(default_value) => Ok(default_value),
-            None => Err(Error::new(
-                ErrorKind::InvalidOperation,
-                format!("Failed to parse YAML: {err}"),
-            )),
+            None => Ok(Value::from(())),
         },
     }
+}
+
+fn parse_fromyaml_value(value: &str) -> Result<dbt_yaml::Value, dbt_yaml::Error> {
+    let mut value =
+        dbt_yaml::Value::from_str(value, |_, _, _| dbt_yaml::mapping::DuplicateKey::Overwrite)?;
+    value.apply_merge()?;
+    Ok(value)
 }
 
 /// Serialize a Python object primitive to a YAML string.
@@ -1009,7 +1082,6 @@ fn parse_dict_of_lists(dict: &Value) -> Result<IndexMap<String, Vec<String>>, Er
 /// A struct that represents the 'exceptions' object, which makes exceptions.warn() and...
 #[derive(Debug)]
 pub struct Exceptions {
-    io_args: IoArgs,
     warn_error_options: WarnErrorOptions,
 }
 
@@ -1051,13 +1123,13 @@ impl Object for Exceptions {
 
                 // Emit through the warn path even when warn-error upgrades it because tracing
                 // handles the event level upgrade for dbt-facing outputs.
-                emit_warn_log_from_fs_error(&warning, self.io_args.status_reporter.as_ref());
-
-                if self
+                let warn_error_decision = self
                     .warn_error_options
                     .decision_for_error_code(warning.code)
-                    == WarnErrorDecision::UpgradeToError
-                {
+                    == WarnErrorDecision::UpgradeToError;
+                emit_warn_log_from_fs_error(*warning);
+
+                if warn_error_decision {
                     return Err(Error::new(ErrorKind::ExitWithStatus, warn_string));
                 }
 
@@ -1254,14 +1326,10 @@ impl Object for Exceptions {
                     .unwrap_or_default();
 
                 let warning = format!(
-                    "Data type of {name_part} timestamp columns ({snapshot_time_data_type}) does not match derived column 'updated_at' ({updated_at_data_type}). Please update snapshot config 'updated_at'.{location_hint}"
+                    "Data type of {name_part} hard-delete timestamps ({snapshot_time_data_type}) does not match its 'updated_at'-derived timestamp columns ({updated_at_data_type}). Values written when closing out deleted rows will be implicitly converted. Override the 'snapshot_get_time' macro in your project to emit a matching type.{location_hint}"
                 );
 
-                emit_warn_log_message(
-                    ErrorCode::SnapshotTimestampMismatch,
-                    warning,
-                    self.io_args.status_reporter.as_ref(),
-                );
+                emit_warn_log_message(ErrorCode::SnapshotTimestampMismatch, warning);
 
                 Ok(Value::UNDEFINED)
             }
@@ -1273,254 +1341,237 @@ impl Object for Exceptions {
     }
 }
 
-/// Insert `defer_relation` into a serialized graph node's mapping. When
-/// `defer_nodes` has a matching entry the value is the dbt-core-shaped
-/// `DeferRelation` dict; otherwise it's null. The key is always present so
-/// users can write `node.defer_relation is not none` without hitting an
-/// "undefined value" error. (#1366)
-///
-/// `to_value` is a closure that builds a serializable `DeferRelation` from
-/// the deferred node, allowing this helper to be reused across the three
-/// deferrable resource types without making the helper itself generic.
-fn inject_defer_relation<L>(
-    map: &mut dbt_yaml::Mapping,
-    unique_id: &str,
-    defer_nodes: Option<&Nodes>,
-    to_value: L,
-) where
-    L: FnOnce(&Nodes, &str) -> Option<YmlValue>,
-{
-    let defer_value = defer_nodes
-        .and_then(|dn| to_value(dn, unique_id))
-        .unwrap_or_else(YmlValue::null);
-    map.insert(YmlValue::string("defer_relation".to_string()), defer_value);
+/// Build the graph with node-backed entries; field values are serialized on access.
+/// Graph entries keyed by unique id, each a lazy context over its node.
+fn lazy_graph_entries<T: dbt_schemas::schemas::InternalDbtNode>(
+    nodes: &BTreeMap<String, Arc<T>>,
+    mode: dbt_schemas::schemas::serialization_utils::SerializationMode,
+) -> Value {
+    Value::from_serialize(
+        nodes
+            .iter()
+            .map(|(uid, node)| {
+                let context =
+                    dbt_schemas::jinja_node::LazyNodeContext::from_node(node.clone(), mode);
+                (uid.clone(), Value::from_object(context))
+            })
+            .collect::<BTreeMap<String, Value>>(),
+    )
 }
 
-/// Builds a flat graph for use in a compile context, using
-/// a serialized manifest and restricting to particular keys
 pub fn build_flat_graph(nodes: &Nodes, defer_nodes: Option<&Nodes>) -> MutableMap {
+    use dbt_schemas::jinja_node::LazyNodeContext;
+    use dbt_schemas::schemas::serialization_utils::SerializationMode::{KeepNone, OmitNone};
+
     let mut graph = ValueMap::new();
-    let nodes_insert: BTreeMap<String, Value> = nodes
-        .models
-        .iter()
-        .map(|(unique_id, model)| {
-            let mut serialized = (Arc::as_ref(model) as &dyn InternalDbtNode).serialize_keep_none();
-            if let YmlValue::Mapping(ref mut map, _) = serialized {
-                // Set description to empty string if null
-                let desc_key = YmlValue::string("description".to_string());
-                if let Some(desc_value) = map.get_mut(&desc_key) {
-                    if desc_value.as_str().is_none() {
-                        *desc_value = YmlValue::string("".to_string());
-                    }
-                }
-                // Strip "models/" prefix from path if present.
-                // dbt-core's manifest stores paths relative to the models folder (e.g., "3-data_vault/...")
-                // not including "models/" prefix. Customer macros like bfs_find_all_downstream_nodes
-                // rely on path.startswith() checks that assume this format.
-                // Normalize to forward slashes first so Windows paths (backslash separators) are handled
-                // consistently with Mac/Linux.
-                let path_key = YmlValue::string("path".to_string());
-                if let Some(path_value) = map.get(&path_key) {
-                    if let Some(path_str) = path_value.as_str() {
-                        let normalized = path_str.replace('\\', "/");
-                        let stripped = normalized.strip_prefix("models/").unwrap_or(&normalized);
-                        map.insert(path_key, YmlValue::string(stripped.to_string()));
-                    }
-                }
-                inject_defer_relation(map, unique_id, defer_nodes, |dn, uid| {
-                    dn.models
-                        .get(uid)
-                        .and_then(|m| dbt_yaml::to_value(defer_relation_for_model(m.as_ref())).ok())
-                });
+    let mut graph_nodes = BTreeMap::new();
+    let strip_path = |context: &mut LazyNodeContext, prefix: &'static str| {
+        context.transform("path", move |value| {
+            if let Some(path) = value.as_str() {
+                let normalized = path.replace('\\', "/");
+                let stripped = normalized.strip_prefix(prefix).unwrap_or(&normalized);
+                YmlValue::string(stripped.to_string())
+            } else {
+                value
             }
-            (unique_id.clone(), Value::from_serialize(serialized))
-        })
-        .chain(nodes.snapshots.iter().map(|(unique_id, snapshot)| {
-            let mut serialized =
-                (Arc::as_ref(snapshot) as &dyn InternalDbtNode).serialize_keep_none();
-            // Strip resource folder prefix from path for consistency with dbt-core manifest format
-            if let YmlValue::Mapping(ref mut map, _) = serialized {
-                let path_key = YmlValue::string("path".to_string());
-                if let Some(path_value) = map.get(&path_key) {
-                    if let Some(path_str) = path_value.as_str() {
-                        let normalized = path_str.replace('\\', "/");
-                        let stripped = normalized.strip_prefix("snapshots/").unwrap_or(&normalized);
-                        map.insert(path_key, YmlValue::string(stripped.to_string()));
-                    }
-                }
-                inject_defer_relation(map, unique_id, defer_nodes, |dn, uid| {
-                    dn.snapshots.get(uid).and_then(|s| {
-                        dbt_yaml::to_value(defer_relation_for_snapshot(s.as_ref())).ok()
-                    })
-                });
+        });
+    };
+    for (uid, model) in &nodes.models {
+        let mut context = LazyNodeContext::from_node(model.clone(), KeepNone);
+        context.transform("description", |value| {
+            if value.as_str().is_some() {
+                value
+            } else {
+                YmlValue::string(String::new())
             }
-            (unique_id.clone(), Value::from_serialize(serialized))
-        }))
-        .chain(nodes.tests.iter().map(|(unique_id, test)| {
-            // For tests, override original_file_path with manifest_original_file_path to match
-            // what the manifest serializes: schema.yml path for generic tests, generated SQL
-            // path for singular tests.
-            let mut serialized = (Arc::as_ref(test) as &dyn InternalDbtNode).serialize_keep_none();
-            if let YmlValue::Mapping(ref mut map, _) = serialized {
-                map.insert(
-                    YmlValue::string("original_file_path".to_string()),
-                    YmlValue::string(test.manifest_original_file_path.display().to_string()),
-                );
-                // For tests, use just the file name (not the full path) for consistency with dbt-core manifest format
-                // Generic tests have paths like "tests/generic_tests/not_null_foo_id.sql" but manifest expects "not_null_foo_id.sql"
-                let path_key = YmlValue::string("path".to_string());
-                if let Some(path_value) = map.get(&path_key) {
-                    if let Some(path_str) = path_value.as_str() {
-                        let file_name = std::path::Path::new(path_str)
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or(path_str);
-                        map.insert(path_key.clone(), YmlValue::string(file_name.to_string()));
-                    }
-                }
-                // Set severity to ERROR in config if not already set
-                let config_key = YmlValue::string("config".to_string());
-                if let Some(YmlValue::Mapping(config_map, _)) = map.get_mut(&config_key) {
-                    let severity_key = YmlValue::string("severity".to_string());
-                    let needs_default = match config_map.get(&severity_key) {
-                        None => true,
-                        Some(v) => v.as_str().is_none(),
-                    };
-                    if needs_default {
-                        config_map.insert(severity_key, YmlValue::string("ERROR".to_string()));
-                    }
+        });
+        strip_path(&mut context, "models/");
+        let relation = defer_nodes
+            .and_then(|nodes| nodes.models.get(uid))
+            .and_then(|node| dbt_yaml::to_value(defer_relation_for_model(node.as_ref())).ok())
+            .unwrap_or_else(YmlValue::null);
+        context.insert(
+            Value::from("defer_relation"),
+            Value::from_serialize(relation),
+        );
+        graph_nodes.insert(uid.clone(), Value::from_object(context));
+    }
+    for (uid, snapshot) in &nodes.snapshots {
+        let mut context = LazyNodeContext::from_node(snapshot.clone(), KeepNone);
+        strip_path(&mut context, "snapshots/");
+        let relation = defer_nodes
+            .and_then(|nodes| nodes.snapshots.get(uid))
+            .and_then(|node| dbt_yaml::to_value(defer_relation_for_snapshot(node.as_ref())).ok())
+            .unwrap_or_else(YmlValue::null);
+        context.insert(
+            Value::from("defer_relation"),
+            Value::from_serialize(relation),
+        );
+        graph_nodes.insert(uid.clone(), Value::from_object(context));
+    }
+    for (uid, test) in &nodes.tests {
+        let mut context = LazyNodeContext::from_node(test.clone(), KeepNone);
+        context.insert(
+            Value::from("original_file_path"),
+            Value::from(test.manifest_original_file_path.display().to_string()),
+        );
+        context.transform("path", |value| {
+            if let Some(path) = value.as_str() {
+                let name = std::path::Path::new(path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(path);
+                YmlValue::string(name.to_string())
+            } else {
+                value
+            }
+        });
+        context.transform("config", |mut config| {
+            if let YmlValue::Mapping(ref mut map, _) = config {
+                let key = YmlValue::string("severity".to_string());
+                if map.get(&key).and_then(YmlValue::as_str).is_none() {
+                    map.insert(key, YmlValue::string("ERROR".to_string()));
                 }
             }
-            (unique_id.clone(), Value::from_serialize(serialized))
-        }))
-        .chain(nodes.seeds.iter().map(|(unique_id, seed)| {
-            let mut serialized = (Arc::as_ref(seed) as &dyn InternalDbtNode).serialize_keep_none();
-            // Strip resource folder prefix from path for consistency with dbt-core manifest format
-            if let YmlValue::Mapping(ref mut map, _) = serialized {
-                let path_key = YmlValue::string("path".to_string());
-                if let Some(path_value) = map.get(&path_key) {
-                    if let Some(path_str) = path_value.as_str() {
-                        let normalized = path_str.replace('\\', "/");
-                        let stripped = normalized.strip_prefix("seeds/").unwrap_or(&normalized);
-                        map.insert(path_key, YmlValue::string(stripped.to_string()));
-                    }
-                }
-                inject_defer_relation(map, unique_id, defer_nodes, |dn, uid| {
-                    dn.seeds
-                        .get(uid)
-                        .and_then(|s| dbt_yaml::to_value(defer_relation_for_seed(s.as_ref())).ok())
-                });
-            }
-            (unique_id.clone(), Value::from_serialize(serialized))
-        }))
-        .collect();
-    graph.insert(Value::from("nodes"), Value::from_serialize(nodes_insert));
-
-    let sources_insert: BTreeMap<String, Value> = nodes
-        .sources
-        .iter()
-        .map(|(unique_id, source)| {
-            (
-                unique_id.clone(),
-                Value::from_serialize(
-                    (Arc::as_ref(source) as &dyn InternalDbtNode).serialize_keep_none(),
-                ),
-            )
-        })
-        .collect();
-
-    graph.insert(
-        Value::from("sources"),
-        Value::from_serialize(sources_insert),
-    );
-    let exposures_insert: BTreeMap<String, Value> = nodes
-        .exposures
-        .iter()
-        .map(|(unique_id, exposure)| {
-            (
-                unique_id.clone(),
-                Value::from_serialize((Arc::as_ref(exposure) as &dyn InternalDbtNode).serialize()),
-            )
-        })
-        .collect();
-    graph.insert(
-        Value::from("exposures"),
-        Value::from_serialize(exposures_insert),
-    );
+            config
+        });
+        graph_nodes.insert(uid.clone(), Value::from_object(context));
+    }
+    for (uid, seed) in &nodes.seeds {
+        let mut context = LazyNodeContext::from_node(seed.clone(), KeepNone);
+        strip_path(&mut context, "seeds/");
+        let relation = defer_nodes
+            .and_then(|nodes| nodes.seeds.get(uid))
+            .and_then(|node| dbt_yaml::to_value(defer_relation_for_seed(node.as_ref())).ok())
+            .unwrap_or_else(YmlValue::null);
+        context.insert(
+            Value::from("defer_relation"),
+            Value::from_serialize(relation),
+        );
+        graph_nodes.insert(uid.clone(), Value::from_object(context));
+    }
+    graph.insert(Value::from("nodes"), Value::from_serialize(graph_nodes));
+    for (key, entries) in [
+        ("sources", lazy_graph_entries(&nodes.sources, KeepNone)),
+        (
+            "unit_tests",
+            lazy_graph_entries(&nodes.unit_tests, KeepNone),
+        ),
+        ("exposures", lazy_graph_entries(&nodes.exposures, OmitNone)),
+        ("metrics", lazy_graph_entries(&nodes.metrics, OmitNone)),
+        (
+            "semantic_models",
+            lazy_graph_entries(&nodes.semantic_models, OmitNone),
+        ),
+        (
+            "saved_queries",
+            lazy_graph_entries(&nodes.saved_queries, OmitNone),
+        ),
+        ("functions", lazy_graph_entries(&nodes.functions, OmitNone)),
+    ] {
+        graph.insert(Value::from(key), entries);
+    }
+    // TODO(LazyNodeContext): This serializes the struct directly, so a group entry has the keys
+    // `__common_attr__`, `__base_attr__` and `__group_attr__`, which are read-only maps. In
+    // dbt-core it is a flat dict (`name`, `owner`, `unique_id`, ...), like other graph entries.
     let groups_insert: BTreeMap<String, Value> = nodes
         .groups
         .iter()
         .map(|(unique_id, group)| (unique_id.clone(), Value::from_serialize(Arc::as_ref(group))))
         .collect();
     graph.insert(Value::from("groups"), Value::from_serialize(groups_insert));
-    let metrics_insert: BTreeMap<String, Value> = nodes
-        .metrics
-        .iter()
-        .map(|(unique_id, metric)| {
-            (
-                unique_id.clone(),
-                Value::from_serialize((Arc::as_ref(metric) as &dyn InternalDbtNode).serialize()),
-            )
-        })
-        .collect();
-    graph.insert(
-        Value::from("metrics"),
-        Value::from_serialize(metrics_insert),
-    );
-    let semantic_models_insert: BTreeMap<String, Value> = nodes
-        .semantic_models
-        .iter()
-        .map(|(unique_id, semantic_model)| {
-            (
-                unique_id.clone(),
-                Value::from_serialize(
-                    (Arc::as_ref(semantic_model) as &dyn InternalDbtNode).serialize(),
-                ),
-            )
-        })
-        .collect();
-    graph.insert(
-        Value::from("semantic_models"),
-        Value::from_serialize(semantic_models_insert),
-    );
-    let saved_queries_insert: BTreeMap<String, Value> = nodes
-        .saved_queries
-        .iter()
-        .map(|(unique_id, saved_query)| {
-            (
-                unique_id.clone(),
-                Value::from_serialize(
-                    (Arc::as_ref(saved_query) as &dyn InternalDbtNode).serialize(),
-                ),
-            )
-        })
-        .collect();
-    graph.insert(
-        Value::from("saved_queries"),
-        Value::from_serialize(saved_queries_insert),
-    );
-    let functions_insert: BTreeMap<String, Value> = nodes
-        .functions
-        .iter()
-        .map(|(unique_id, function)| {
-            (
-                unique_id.clone(),
-                Value::from_serialize((Arc::as_ref(function) as &dyn InternalDbtNode).serialize()),
-            )
-        })
-        .collect();
-    graph.insert(
-        Value::from("functions"),
-        Value::from_serialize(functions_insert),
-    );
     MutableMap::from(graph)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dbt_common::path::DbtPath;
     use minijinja::{Environment, Value};
     use minijinja_contrib::pycompat::unknown_method_callback;
+
+    #[test]
+    fn otel_trace_id_and_span_id_are_callable_with_nothing_bound_in_scope() {
+        // Must work even with nothing bound in the render context at all
+        // (e.g. connection-level queries with no `node`).
+        use dbt_tracing::emit::create_debug_span;
+        use dbt_tracing::test_support::mocks::{MockDynSpanEvent, test_data_layer};
+        use tracing::level_filters::LevelFilter;
+
+        let trace_id: u128 = 0xabc;
+        let subscriber = dbt_tracing::init::create_tracing_subcriber_with_layer(
+            LevelFilter::TRACE,
+            test_data_layer(
+                trace_id,
+                None,
+                false,
+                std::iter::empty(),
+                std::iter::empty(),
+            ),
+            &[],
+        )
+        .expect("subscriber should build");
+
+        tracing::subscriber::with_default(subscriber, || {
+            let span = create_debug_span(MockDynSpanEvent::default());
+            let _guard = span.enter();
+
+            let mut env = Environment::new();
+            register_base_functions(&mut env, WarnErrorOptions::default());
+
+            let tmpl = env
+                .template_from_str("{{ otel_trace_id() }}|{{ otel_span_id()|length }}")
+                .unwrap();
+            let output = tmpl.render(Value::UNDEFINED, &[]).unwrap();
+            assert_eq!(output, format!("{trace_id:032x}|16"));
+        });
+    }
+
+    #[test]
+    fn otel_trace_id_is_captured_once_and_does_not_track_later_spans() {
+        use dbt_tracing::emit::create_debug_span;
+        use dbt_tracing::test_support::mocks::{MockDynSpanEvent, test_data_layer};
+        use tracing::level_filters::LevelFilter;
+
+        let registered_trace_id: u128 = 0x1111;
+        let subscriber = dbt_tracing::init::create_tracing_subcriber_with_layer(
+            LevelFilter::TRACE,
+            test_data_layer(
+                registered_trace_id,
+                None,
+                false,
+                std::iter::empty(),
+                std::iter::empty(),
+            ),
+            &[],
+        )
+        .expect("subscriber should build");
+
+        let mut env = Environment::new();
+        tracing::subscriber::with_default(subscriber, || {
+            let span = create_debug_span(MockDynSpanEvent::default());
+            let _guard = span.enter();
+            register_base_functions(&mut env, WarnErrorOptions::default());
+        });
+
+        // A later, unrelated trace is active now; otel_trace_id() must still
+        // report the one captured above, not this one.
+        let other_subscriber = dbt_tracing::init::create_tracing_subcriber_with_layer(
+            LevelFilter::TRACE,
+            test_data_layer(0x2222, None, false, std::iter::empty(), std::iter::empty()),
+            &[],
+        )
+        .expect("subscriber should build");
+
+        tracing::subscriber::with_default(other_subscriber, || {
+            let span = create_debug_span(MockDynSpanEvent::default());
+            let _guard = span.enter();
+
+            let tmpl = env.template_from_str("{{ otel_trace_id() }}").unwrap();
+            let output = tmpl.render(Value::UNDEFINED, &[]).unwrap();
+            assert_eq!(output, format!("{registered_trace_id:032x}"));
+        });
+    }
 
     #[test]
     fn test_set_union_integration() {
@@ -1670,6 +1721,43 @@ mod tests {
     }
 
     #[test]
+    fn test_fromyaml_allows_duplicate_keys() {
+        let mut env = Environment::new();
+        env.add_func_func("fromyaml", fromyaml);
+
+        let template_source = r#"
+            {% set parsed = fromyaml("HASHED_COLUMNS:\n  COMPANY_X_CONTACT_HASH_ID: old\n  COMPANY_X_CONTACT_HASH_ID: new") %}
+            {{ parsed.HASHED_COLUMNS.COMPANY_X_CONTACT_HASH_ID }}
+        "#;
+        let tmpl = env.template_from_str(template_source).unwrap();
+        let output = tmpl.render(Value::UNDEFINED, &[]).unwrap();
+        assert_eq!(output.trim(), "new");
+    }
+
+    #[test]
+    fn test_fromyaml_returns_default_on_parse_error() {
+        let mut env = Environment::new();
+        env.add_func_func("fromyaml", fromyaml);
+
+        let template_source = r#"{{ fromyaml("[", default="fallback") }}"#;
+        let tmpl = env.template_from_str(template_source).unwrap();
+        let output = tmpl.render(Value::UNDEFINED, &[]).unwrap();
+        assert_eq!(output.trim(), "fallback");
+    }
+
+    #[test]
+    fn test_fromyaml_returns_none_on_parse_error_without_default() {
+        let mut env = Environment::new();
+        env.add_func_func("fromyaml", fromyaml);
+
+        let tmpl = env
+            .template_from_str(r#"{{ fromyaml("[") is none }}"#)
+            .unwrap();
+        let output = tmpl.render(Value::UNDEFINED, &[]).unwrap();
+        assert_eq!(output.trim(), "True");
+    }
+
+    #[test]
     fn doc_macro_missing_doc_returns_placeholder() {
         let mut env = Environment::new();
         let docs = BTreeMap::<(String, String), String>::new();
@@ -1685,19 +1773,50 @@ mod tests {
             output.contains("<missing doc('unknown', package='pkg')>"),
             "expected placeholder, got {output}"
         );
+
+        // Only the documentation context is strict; model descriptions still tolerate these.
+        for (source, expected) in [
+            ("{{ doc(1) }}", "<missing doc('1', package='pkg')>"),
+            (
+                "{{ doc('a', 'b', 'extra') }}",
+                "<missing doc('b', package='a')>",
+            ),
+            (
+                "{{ doc('unknown', ignored='x') }}",
+                "<missing doc('unknown', package='pkg')>",
+            ),
+        ] {
+            let output = env
+                .template_from_str(source)
+                .unwrap()
+                .render(Value::UNDEFINED, &[])
+                .unwrap();
+            assert!(output.contains(expected), "{source} rendered {output}");
+        }
     }
 
     #[test]
-    fn test_fromjson_parses_plain_string_via_yaml_fallback() {
+    fn test_fromjson_returns_none_for_invalid_json() {
         let mut env = Environment::new();
         env.add_func_func("fromjson", fromjson);
 
-        // Should parse as a string via YAML fallback when JSON parsing fails
         let tmpl = env
-            .template_from_str("{{ fromjson('i_am_string') }}")
+            .template_from_str("{{ fromjson('plain: [tag') is none }}")
             .unwrap();
         let output = tmpl.render(Value::UNDEFINED, &[]).unwrap();
-        assert_eq!(output.trim(), "i_am_string");
+        assert_eq!(output.trim(), "True");
+    }
+
+    #[test]
+    fn test_fromjson_returns_default_for_invalid_json() {
+        let mut env = Environment::new();
+        env.add_func_func("fromjson", fromjson);
+
+        let tmpl = env
+            .template_from_str("{{ fromjson('plain: [tag', default={'fallback': 1}) }}")
+            .unwrap();
+        let output = tmpl.render(Value::UNDEFINED, &[]).unwrap();
+        assert_eq!(output.trim(), "{'fallback': 1}");
     }
 
     fn make_env_with_var() -> minijinja::Environment<'static> {
@@ -1769,9 +1888,9 @@ mod tests {
     }
 
     #[test]
-    fn build_flat_graph_populates_semantic_models_metrics_saved_queries_and_groups() {
+    fn build_flat_graph_populates_semantic_models_metrics_saved_queries_groups_and_unit_tests() {
         use dbt_schemas::schemas::manifest::{DbtMetric, DbtSavedQuery, DbtSemanticModel};
-        use dbt_schemas::schemas::nodes::DbtGroup;
+        use dbt_schemas::schemas::nodes::{DbtGroup, DbtUnitTest};
 
         let mut nodes = Nodes::default();
 
@@ -1779,6 +1898,10 @@ mod tests {
         nodes.semantic_models.insert(
             "semantic_model.pkg.sm1".to_string(),
             Arc::new(DbtSemanticModel::default()),
+        );
+        nodes.unit_tests.insert(
+            "unit_test.pkg.ut1".to_string(),
+            Arc::new(DbtUnitTest::default()),
         );
         nodes.metrics.insert(
             "metric.pkg.m1".to_string(),
@@ -1808,7 +1931,13 @@ mod tests {
         let graph_val = Value::from_object(graph);
 
         // Each key should contain exactly one entry
-        for key in &["semantic_models", "metrics", "saved_queries", "groups"] {
+        for key in &[
+            "semantic_models",
+            "metrics",
+            "saved_queries",
+            "groups",
+            "unit_tests",
+        ] {
             let collection = graph_val.get_attr(key).unwrap();
             assert_ne!(
                 collection.len(),
@@ -1825,7 +1954,6 @@ mod tests {
     fn build_flat_graph_populates_defer_relation_for_deferrable_nodes() {
         use dbt_schemas::schemas::nodes::{CommonAttributes, NodeBaseAttributes};
         use dbt_schemas::schemas::{DbtModel, DbtSeed, DbtSnapshot};
-        use std::path::PathBuf;
 
         fn make_model(unique_id: &str, name: &str, alias: &str, schema: &str) -> Arc<DbtModel> {
             Arc::new(DbtModel {
@@ -1834,8 +1962,8 @@ mod tests {
                     name: name.to_string(),
                     package_name: "pkg".to_string(),
                     fqn: vec!["pkg".to_string(), name.to_string()],
-                    path: PathBuf::from(format!("{name}.sql")),
-                    original_file_path: PathBuf::from(format!("models/{name}.sql")),
+                    path: DbtPath::from(format!("{name}.sql")),
+                    original_file_path: DbtPath::from(format!("models/{name}.sql")),
                     ..Default::default()
                 },
                 __base_attr__: NodeBaseAttributes {

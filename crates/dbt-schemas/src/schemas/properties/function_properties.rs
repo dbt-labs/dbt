@@ -35,7 +35,7 @@ pub enum Volatility {
 }
 
 #[skip_serializing_none]
-#[derive(Deserialize, Serialize, Debug, Clone, DbtSchema)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, DbtSchema)]
 pub struct FunctionArgument {
     pub name: Option<String>,
     pub data_type: Option<String>,
@@ -44,7 +44,7 @@ pub struct FunctionArgument {
 }
 
 #[skip_serializing_none]
-#[derive(Deserialize, Serialize, Debug, Clone, DbtSchema)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, DbtSchema)]
 pub struct FunctionReturnType {
     pub data_type: Option<String>,
     pub description: Option<String>,
@@ -58,6 +58,15 @@ pub const FUNCTION_LANGUAGE_SQL: &str = "sql";
 pub const FUNCTION_LANGUAGE_PYTHON: &str = "python";
 pub const FUNCTION_LANGUAGE_JAVASCRIPT: &str = "javascript";
 
+/// Whether an argument's `data_type` is the templated `ANY TYPE`, which takes
+/// its type from each call.
+pub fn is_any_type(data_type: &str) -> bool {
+    data_type
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .eq(["any", "type"])
+}
+
 fn default_language() -> Option<String> {
     Some(FUNCTION_LANGUAGE_SQL.to_string())
 }
@@ -66,7 +75,7 @@ fn default_language() -> Option<String> {
 /// Each overload references a separate SQL file (via `defined_in`) that
 /// contains the function body for this overload.
 #[skip_serializing_none]
-#[derive(Deserialize, Serialize, Debug, Clone, DbtSchema)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, DbtSchema)]
 pub struct FunctionOverload {
     pub defined_in: String,
     pub arguments: Option<Vec<FunctionArgument>>,

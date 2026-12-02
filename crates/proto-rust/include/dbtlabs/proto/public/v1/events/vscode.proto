@@ -6,6 +6,7 @@ option go_package = "github.com/dbt-labs/proto-golang/v1/public/events/vsce";
 import "dbtlabs/proto/public/v1/common/vortex_options.proto";
 import "dbtlabs/proto/public/v1/events/vortex.proto";
 import "dbtlabs/proto/public/v1/fields/vscode_types.proto";
+import "dbtlabs/proto/public/v1/common/vortex_telemetry_contexts.proto";
 
 
 message ExtensionActivated {
@@ -56,6 +57,12 @@ message ExtensionActivated {
     // Outcome of OAuth session file load at activation.
     v1.public.fields.vscode_types.OAuthSessionFileActionAtActivation oauth_session_file_action = 16;
 
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 17;
+
+    // True when this workspace is running in dbt v1 compatibility mode. The
+    // V1CompatPrompt* events only fire at detection time, so without this the
+    // in-mode population is uncountable after the first session.
+    bool v1_compat_active = 18;
 }
 
 message ExtensionLspCompileStart {
@@ -93,6 +100,7 @@ message ExtensionLspCompileStart {
 
     // UUID to uniquely identify the event
     string event_id = 12;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 13;
 }
 
 message ExtensionLspCompile {
@@ -138,6 +146,7 @@ message ExtensionLspCompile {
 
     // the anonymous user id stored at ~/.dbt/.user.yml
     string dbt_local_cookie_user_id = 15;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 16;
 }
 
 message ExtensionUserStateChange {
@@ -154,6 +163,7 @@ message ExtensionUserStateChange {
 
     // the anonymous user id stored at ~/.dbt/.user.yml
     string dbt_local_cookie_user_id = 5;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 6;
 }
 
 message ExtensionCtePreview {
@@ -167,6 +177,7 @@ message ExtensionCtePreview {
 
     // the anonymous user id stored at ~/.dbt/.user.yml
     string dbt_local_cookie_user_id = 4;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 5;
 }
 
 message ExtensionLineageTabClicked {
@@ -180,6 +191,10 @@ message ExtensionLineageTabClicked {
 
     // the anonymous user id stored at ~/.dbt/.user.yml
     string dbt_local_cookie_user_id = 4;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 5;
+
+    // which lineage UI became visible (graph panel vs. a launchpad tree view)
+    v1.public.fields.vscode_types.LineageSurface surface = 6;
 }
 
 message ExtensionColumnLineage {
@@ -193,6 +208,7 @@ message ExtensionColumnLineage {
 
     // the anonymous user id stored at ~/.dbt/.user.yml
     string dbt_local_cookie_user_id = 4;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 5;
 }
 
 // Emitted when the user interacts with the lineage panel (node click, context menu action,
@@ -226,6 +242,10 @@ message ExtensionLineageInteraction {
 
     // selected lens value; set only when interaction_type == LINEAGE_INTERACTION_TYPE_LENS_CHANGED
     string lens = 8;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 9;
+
+    // which lineage UI the interaction occurred in (graph panel vs. a launchpad tree view)
+    v1.public.fields.vscode_types.LineageSurface surface = 10;
 }
 
 message ExtensionShowCompiledFile {
@@ -239,6 +259,7 @@ message ExtensionShowCompiledFile {
 
     // the anonymous user id stored at ~/.dbt/.user.yml
     string dbt_local_cookie_user_id = 4;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 5;
 }
 
 message ExtensionModelRename {
@@ -252,6 +273,7 @@ message ExtensionModelRename {
 
     // the anonymous user id stored at ~/.dbt/.user.yml
     string dbt_local_cookie_user_id = 4;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 5;
 }
 
 message ExtensionColumnRename {
@@ -265,6 +287,7 @@ message ExtensionColumnRename {
 
     // the anonymous user id stored at ~/.dbt/.user.yml
     string dbt_local_cookie_user_id = 4;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 5;
 }
 
 message ExtensionUsedBuildMenu {
@@ -281,6 +304,7 @@ message ExtensionUsedBuildMenu {
 
     // the anonymous user id stored at ~/.dbt/.user.yml
     string dbt_local_cookie_user_id = 5;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 6;
 }
 
 message ExtensionGetSupportPopupShown {
@@ -297,6 +321,7 @@ message ExtensionGetSupportPopupShown {
 
     // the anonymous user id stored at ~/.dbt/.user.yml
     string dbt_local_cookie_user_id = 5;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 6;
 }
 
 message ExtensionGetSupportClicked {
@@ -313,6 +338,7 @@ message ExtensionGetSupportClicked {
 
     // the anonymous user id stored at ~/.dbt/.user.yml
     string dbt_local_cookie_user_id = 5;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 6;
 }
 
 message ExtensionGetSupportFormShown {
@@ -329,6 +355,7 @@ message ExtensionGetSupportFormShown {
 
     // the anonymous user id stored at ~/.dbt/.user.yml
     string dbt_local_cookie_user_id = 5;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 6;
 }
 
 message ExtensionGetSupportUnverifiedNoticeShown {
@@ -345,6 +372,7 @@ message ExtensionGetSupportUnverifiedNoticeShown {
 
     // the anonymous user id stored at ~/.dbt/.user.yml
     string dbt_local_cookie_user_id = 5;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 6;
 }
 
 message ExtensionGetSupportFormSubmitted {
@@ -364,6 +392,7 @@ message ExtensionGetSupportFormSubmitted {
 
     // the anonymous user id stored at ~/.dbt/.user.yml
     string dbt_local_cookie_user_id = 6;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 7;
 }
 
 message ExtensionGetSupportFormCancelled {
@@ -380,6 +409,7 @@ message ExtensionGetSupportFormCancelled {
 
     // the anonymous user id stored at ~/.dbt/.user.yml
     string dbt_local_cookie_user_id = 5;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 6;
 }
 
 message ExtensionGetSupportPanelClosed {
@@ -396,6 +426,7 @@ message ExtensionGetSupportPanelClosed {
 
     // the anonymous user id stored at ~/.dbt/.user.yml
     string dbt_local_cookie_user_id = 5;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 6;
 }
 
 message ExtensionCompareViewed {
@@ -412,6 +443,7 @@ message ExtensionCompareViewed {
 
     // UUID to uniquely identify the event
     string event_id = 5;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 6;
 }
 
 message ExtensionCompareStarted {
@@ -431,6 +463,7 @@ message ExtensionCompareStarted {
 
     // UUID to uniquely identify the event
     string event_id = 6;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 7;
 }
 
 message ExtensionCompareFinished {
@@ -477,6 +510,7 @@ message ExtensionCompareFinished {
 
     // invocation_id reported by the compare artifact (correlates to the dbt run that produced it)
     string artifact_invocation_id = 15;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 16;
 }
 
 // Emitted when the user opens (drills into) a single row in the Compare panel results table.
@@ -503,6 +537,7 @@ message ExtensionCompareRowOpened {
     // One of: 'value_diff' | 'added_record' | 'removed_record' | 'non_unique_record' | 'unknown'.
     // Kept as a string for forward-compat (no enum needed today).
     string diff_type = 7;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 8;
 }
 
 // Emited if the user dismiss a message prompting them to register the extension?
@@ -520,6 +555,7 @@ message ExtensionRegistrationMessageDismissed {
 
     // UUID to uniquely identify the event
     string event_id = 5;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 6;
 }
 
 // Emitted if the user starts the registration flow. There are several UI affordances to do this.
@@ -543,6 +579,7 @@ message ExtensionRegisterStarted {
 
     // identifier to correlate related registration events (matches RegisterClicked)
     string correlation_id = 7;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 8;
 }
 
 // In vscode, extensions cannot automatically open external URLs
@@ -574,6 +611,7 @@ message ExtensionRegistrationUrlAttempted {
 
     // identifier to correlate related registration events (matches RegisterClicked)
     string correlation_id = 8;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 9;
 }
 
 // Emitted when the user successfully completes registration
@@ -609,6 +647,7 @@ message ExtensionRegistrationCompleted {
 
     // dbt Cloud hostname (e.g., cloud.getdbt.com)
     string account_host = 11;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 12;
 }
 
 // Once a user starts registration, they must complete it within 10 minutes
@@ -636,6 +675,7 @@ message ExtensionRegistrationTimedOut {
 
     // identifier to correlate related registration events (matches RegisterClicked)
     string correlation_id = 8;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 9;
 }
 
 // Emitted when an error occurs during registration
@@ -669,6 +709,7 @@ message ExtensionRegistrationErrored {
 
     // identifier to correlate related registration events (matches RegisterClicked)
     string correlation_id = 10;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 11;
 }
 
 // Emitted when the user clicks a control to begin registration
@@ -693,6 +734,7 @@ message ExtensionRegisterClicked {
 
     // identifier to correlate related registration events
     string correlation_id = 7;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 8;
 }
 
 message ExtensionModelDocsPanelOpened {
@@ -715,6 +757,7 @@ message ExtensionModelDocsPanelOpened {
 
     // true if dbt Cloud credentials were available at panel-open time
     bool cloud_configured = 7;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 8;
 }
 
 message ExtensionModelDocsManifestLoaded {
@@ -734,6 +777,7 @@ message ExtensionModelDocsManifestLoaded {
 
     // md5 hash of the dbt project name (anonymized)
     string project_id = 6;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 7;
 }
 
 message ExtensionModelDocsEnrichmentCompleted {
@@ -762,6 +806,7 @@ message ExtensionModelDocsEnrichmentCompleted {
 
     // sanitized error message (error.name + ": " + error.message, max 512 chars); empty on success/skip
     string error_message = 9;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 10;
 }
 
 message ExtensionModelDocsViewInDbtClicked {
@@ -781,6 +826,7 @@ message ExtensionModelDocsViewInDbtClicked {
 
     // md5 hash of the dbt project name (anonymized)
     string project_id = 6;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 7;
 }
 
 // Emitted when the user interacts with the Get Started onboarding panel:
@@ -812,6 +858,7 @@ message ExtensionGetStartedInteraction {
 
     // count of steps with status=COMPLETED at the time of the event (0–4)
     int32 steps_completed_count = 9;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 10;
 }
 
 // Emitted when a query begins in the Query Results panel.
@@ -840,6 +887,7 @@ message ExtensionQueryStarted {
 
     // md5 hash of the dbt project name (anonymized); same md5(project_name) used by compile events
     string project_id = 8;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 9;
 }
 
 // Emitted when a query in the Query Results panel finishes (success, failure, cancellation,
@@ -879,6 +927,7 @@ message ExtensionQueryCompleted {
 
     // sanitized error message (max 512 chars, newlines stripped); empty on success/cancel/invalid
     string error_message = 12;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 13;
 }
 
 // Emitted when a user interacts with the Query Results panel after results render.
@@ -900,6 +949,7 @@ message ExtensionQueryResultInteracted {
 
     // which kind of interaction the user performed
     v1.public.fields.vscode_types.QueryResultInteractionType interaction_type = 6;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 7;
 }
 
 // Emitted every time a trial-light gate fires for a user (CTA impression or action denial).
@@ -927,6 +977,7 @@ message ExtensionTrialLightGateFired {
 
     // Whether this was a passive impression or an active block.
     v1.public.fields.vscode_types.TrialLightGateKind gate_kind = 8;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 9;
 }
 
 // Emitted when the extension adopts an OAuth session from the on-disk session file
@@ -947,6 +998,7 @@ message ExtensionOAuthSessionAdopted {
     string event_id = 5;
 
     v1.public.fields.vscode_types.OAuthSessionAdoptTrigger trigger = 6;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 7;
 }
 
 // Emitted when the extension persists its OAuth session to the on-disk session file.
@@ -969,4 +1021,433 @@ message ExtensionOAuthSessionPersisted {
 
     // True when this write created our slot for the first time (no prior slot existed).
     bool is_first_write = 7;
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 8;
+}
+
+// The server resolved a definition request to a non-empty result. The emit seam
+// is the provideDefinition middleware, which cannot observe navigation: Peek
+// Definition, the hover card's definition link and the ctrl/cmd-hover underline
+// preview all resolve a definition without the user going anywhere. So this
+// counts delivered definition resolutions, not F12 navigations.
+message ExtensionDefinitionResolved {
+    option (v1.public.common.vortex_enabled) = true;
+    option (v1.public.common.vortex_namespace) = VORTEX_ICEBERG_NAMESPACE_TELEMETRY;
+
+    v1.events.vortex.VortexMessageEnrichment enrichment = 1;
+
+    v1.public.fields.vscode_types.Editor editor = 2;
+    v1.public.fields.vscode_types.User user = 3;
+
+    // the anonymous user id stored at ~/.dbt/.user.yml
+    string dbt_local_cookie_user_id = 4;
+
+    // md5 hash of the dbt project name (anonymized); identifies which project in
+    // a multi-root workspace this event came from
+    string project_id = 5;
+
+    // the type of adapter used in the project (snowflake, bigquery, etc)
+    string adapter_type = 6;
+
+    v1.public.fields.vscode_types.LspResourceType target_resource_type = 7;
+
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 8;
+}
+
+// User ran Find References and got at least one result.
+message ExtensionReferencesViewed {
+    option (v1.public.common.vortex_enabled) = true;
+    option (v1.public.common.vortex_namespace) = VORTEX_ICEBERG_NAMESPACE_TELEMETRY;
+
+    v1.events.vortex.VortexMessageEnrichment enrichment = 1;
+
+    v1.public.fields.vscode_types.Editor editor = 2;
+    v1.public.fields.vscode_types.User user = 3;
+
+    // the anonymous user id stored at ~/.dbt/.user.yml
+    string dbt_local_cookie_user_id = 4;
+
+    // md5 hash of the dbt project name (anonymized); identifies which project in
+    // a multi-root workspace this event came from
+    string project_id = 5;
+
+    // the type of adapter used in the project (snowflake, bigquery, etc)
+    string adapter_type = 6;
+
+    v1.public.fields.vscode_types.LspResourceType target_resource_type = 7;
+    // How many references were returned. A count, never the reference targets.
+    uint32 reference_count = 8;
+
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 9;
+}
+
+// The server returned hover content and the user saw it. Throttled client-side
+// to at most one event per document per 60 seconds, so this measures hover
+// sessions rather than raw hover count and its rate is NOT comparable to the
+// unthrottled definition/references events.
+message ExtensionHoverShown {
+    option (v1.public.common.vortex_enabled) = true;
+    option (v1.public.common.vortex_namespace) = VORTEX_ICEBERG_NAMESPACE_TELEMETRY;
+
+    v1.events.vortex.VortexMessageEnrichment enrichment = 1;
+
+    v1.public.fields.vscode_types.Editor editor = 2;
+    v1.public.fields.vscode_types.User user = 3;
+
+    // the anonymous user id stored at ~/.dbt/.user.yml
+    string dbt_local_cookie_user_id = 4;
+
+    // md5 hash of the dbt project name (anonymized); identifies which project in
+    // a multi-root workspace this event came from
+    string project_id = 5;
+
+    // the type of adapter used in the project (snowflake, bigquery, etc)
+    string adapter_type = 6;
+
+    // The resource type of the DOCUMENT the user hovered in -- NOT of whatever
+    // they hovered over. A `Hover` response carries no target location, so the
+    // hovered symbol is unknowable at this seam. Deliberately named differently
+    // from `target_resource_type` on ExtensionDefinitionResolved and
+    // ExtensionReferencesViewed: those describe a navigation target, this
+    // describes the file the cursor was in. Charting them together would
+    // silently mix two meanings. Expect this to be dominated by MODEL.
+    v1.public.fields.vscode_types.LspResourceType document_resource_type = 7;
+
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 8;
+}
+
+// User accepted a completion item. Counted on acceptance, not on every
+// suggestion list, so this measures value delivered rather than keystrokes.
+message ExtensionCompletionAccepted {
+    option (v1.public.common.vortex_enabled) = true;
+    option (v1.public.common.vortex_namespace) = VORTEX_ICEBERG_NAMESPACE_TELEMETRY;
+
+    v1.events.vortex.VortexMessageEnrichment enrichment = 1;
+
+    v1.public.fields.vscode_types.Editor editor = 2;
+    v1.public.fields.vscode_types.User user = 3;
+
+    // the anonymous user id stored at ~/.dbt/.user.yml
+    string dbt_local_cookie_user_id = 4;
+
+    // md5 hash of the dbt project name (anonymized); identifies which project in
+    // a multi-root workspace this event came from
+    string project_id = 5;
+
+    // the type of adapter used in the project (snowflake, bigquery, etc)
+    string adapter_type = 6;
+
+    v1.public.fields.vscode_types.CompletionCategory completion_category = 7;
+
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 8;
+}
+
+// The set of diagnostics for a file changed. Emitted on a change of the count
+// signature, not once per publish and not once per diagnostic, and emitted on
+// clear as well as on appear so time-to-resolve is answerable. A row with all
+// four counts at zero means diagnostics were resolved for that file, so rows are
+// not a count of users hitting errors. Counts are bucketed from the numeric dbt
+// error code; no diagnostic message is ever sent. The four counts partition, so
+// each diagnostic increments exactly one and they can be summed without
+// double-counting.
+message ExtensionDiagnosticsChanged {
+    option (v1.public.common.vortex_enabled) = true;
+    option (v1.public.common.vortex_namespace) = VORTEX_ICEBERG_NAMESPACE_TELEMETRY;
+
+    v1.events.vortex.VortexMessageEnrichment enrichment = 1;
+
+    v1.public.fields.vscode_types.Editor editor = 2;
+    v1.public.fields.vscode_types.User user = 3;
+
+    // the anonymous user id stored at ~/.dbt/.user.yml
+    string dbt_local_cookie_user_id = 4;
+
+    // md5 hash of the dbt project name (anonymized); identifies which project in
+    // a multi-root workspace this event came from
+    string project_id = 5;
+
+    // the type of adapter used in the project (snowflake, bigquery, etc)
+    string adapter_type = 6;
+
+    // Error-severity diagnostics carrying dbt code 1302 (DbSyntaxInvalid) or
+    // 1070 (BaselineIntrospectionSyntaxInvalid).
+    uint32 sql_syntax_error_count = 7;
+    // Error-severity diagnostics carrying a Jinja dbt code: 1501 (JinjaError),
+    // 1502 (MacroSyntaxInvalid), 1507 (JinjaTypeCheckFailed), 1508
+    // (JinjaTopLevelReturn), 1074 (JinjaWarnUpgradedToError). Codes are consulted
+    // only at error severity, so a plain Jinja warning (1071 JinjaWarn) is
+    // counted in warning_count, not here.
+    uint32 jinja_error_count = 8;
+    // Error-severity diagnostics carrying any other dbt code.
+    uint32 other_error_count = 9;
+    // Warning-severity diagnostics whatever their code, including Jinja and SQL
+    // warnings.
+    uint32 warning_count = 10;
+
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 11;
+}
+
+// User restarted the dbt LSP for a specific project (dbt.restartLsp).
+message ExtensionRestartLsp {
+    option (v1.public.common.vortex_enabled) = true;
+    option (v1.public.common.vortex_namespace) = VORTEX_ICEBERG_NAMESPACE_TELEMETRY;
+
+    v1.events.vortex.VortexMessageEnrichment enrichment = 1;
+
+    v1.public.fields.vscode_types.Editor editor = 2;
+    v1.public.fields.vscode_types.User user = 3;
+
+    // the anonymous user id stored at ~/.dbt/.user.yml
+    string dbt_local_cookie_user_id = 4;
+
+    // md5 hash of the dbt project name (anonymized); identifies which project in
+    // a multi-root workspace this event came from
+    string project_id = 5;
+
+    // the type of adapter used in the project (snowflake, bigquery, etc)
+    string adapter_type = 6;
+
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 7;
+}
+
+// User restarted the dbt LSP for the active editor's project
+// (dbt.restartActiveLsp).
+message ExtensionRestartActiveLsp {
+    option (v1.public.common.vortex_enabled) = true;
+    option (v1.public.common.vortex_namespace) = VORTEX_ICEBERG_NAMESPACE_TELEMETRY;
+
+    v1.events.vortex.VortexMessageEnrichment enrichment = 1;
+
+    v1.public.fields.vscode_types.Editor editor = 2;
+    v1.public.fields.vscode_types.User user = 3;
+
+    // the anonymous user id stored at ~/.dbt/.user.yml
+    string dbt_local_cookie_user_id = 4;
+
+    // md5 hash of the dbt project name (anonymized); identifies which project in
+    // a multi-root workspace this event came from
+    string project_id = 5;
+
+    // the type of adapter used in the project (snowflake, bigquery, etc)
+    string adapter_type = 6;
+
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 7;
+}
+
+// User cleared the dbt target cache for the active editor's project
+// (dbt.clearTarget).
+message ExtensionClearTarget {
+    option (v1.public.common.vortex_enabled) = true;
+    option (v1.public.common.vortex_namespace) = VORTEX_ICEBERG_NAMESPACE_TELEMETRY;
+
+    v1.events.vortex.VortexMessageEnrichment enrichment = 1;
+
+    v1.public.fields.vscode_types.Editor editor = 2;
+    v1.public.fields.vscode_types.User user = 3;
+
+    // the anonymous user id stored at ~/.dbt/.user.yml
+    string dbt_local_cookie_user_id = 4;
+
+    // md5 hash of the dbt project name (anonymized); identifies which project in
+    // a multi-root workspace this event came from
+    string project_id = 5;
+
+    // the type of adapter used in the project (snowflake, bigquery, etc)
+    string adapter_type = 6;
+
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 7;
+}
+
+// User cleared the dbt target cache for a specific project
+// (dbt.clearTargetForProject).
+message ExtensionClearTargetForProject {
+    option (v1.public.common.vortex_enabled) = true;
+    option (v1.public.common.vortex_namespace) = VORTEX_ICEBERG_NAMESPACE_TELEMETRY;
+
+    v1.events.vortex.VortexMessageEnrichment enrichment = 1;
+
+    v1.public.fields.vscode_types.Editor editor = 2;
+    v1.public.fields.vscode_types.User user = 3;
+
+    // the anonymous user id stored at ~/.dbt/.user.yml
+    string dbt_local_cookie_user_id = 4;
+
+    // md5 hash of the dbt project name (anonymized); identifies which project in
+    // a multi-root workspace this event came from
+    string project_id = 5;
+
+    // the type of adapter used in the project (snowflake, bigquery, etc)
+    string adapter_type = 6;
+
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 7;
+}
+
+// The dbt v1 compatibility mode prompt was shown. The `evidence` prop carried
+// by the legacy Amplitude-only event is intentionally not reproduced here: it
+// is free text containing source names.
+message ExtensionV1CompatPromptShown {
+    option (v1.public.common.vortex_enabled) = true;
+    option (v1.public.common.vortex_namespace) = VORTEX_ICEBERG_NAMESPACE_TELEMETRY;
+
+    v1.events.vortex.VortexMessageEnrichment enrichment = 1;
+
+    v1.public.fields.vscode_types.Editor editor = 2;
+    v1.public.fields.vscode_types.User user = 3;
+
+    // the anonymous user id stored at ~/.dbt/.user.yml
+    string dbt_local_cookie_user_id = 4;
+
+    // md5 hash of the dbt project name (anonymized); identifies which project in
+    // a multi-root workspace this event came from
+    string project_id = 5;
+
+    // the type of adapter used in the project (snowflake, bigquery, etc)
+    string adapter_type = 6;
+
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 7;
+}
+
+// User accepted the dbt v1 compatibility mode prompt.
+message ExtensionV1CompatPromptAccepted {
+    option (v1.public.common.vortex_enabled) = true;
+    option (v1.public.common.vortex_namespace) = VORTEX_ICEBERG_NAMESPACE_TELEMETRY;
+
+    v1.events.vortex.VortexMessageEnrichment enrichment = 1;
+
+    v1.public.fields.vscode_types.Editor editor = 2;
+    v1.public.fields.vscode_types.User user = 3;
+
+    // the anonymous user id stored at ~/.dbt/.user.yml
+    string dbt_local_cookie_user_id = 4;
+
+    // md5 hash of the dbt project name (anonymized); identifies which project in
+    // a multi-root workspace this event came from
+    string project_id = 5;
+
+    // the type of adapter used in the project (snowflake, bigquery, etc)
+    string adapter_type = 6;
+
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 7;
+}
+
+// User declined the dbt v1 compatibility mode prompt.
+message ExtensionV1CompatPromptDeclined {
+    option (v1.public.common.vortex_enabled) = true;
+    option (v1.public.common.vortex_namespace) = VORTEX_ICEBERG_NAMESPACE_TELEMETRY;
+
+    v1.events.vortex.VortexMessageEnrichment enrichment = 1;
+
+    v1.public.fields.vscode_types.Editor editor = 2;
+    v1.public.fields.vscode_types.User user = 3;
+
+    // the anonymous user id stored at ~/.dbt/.user.yml
+    string dbt_local_cookie_user_id = 4;
+
+    // md5 hash of the dbt project name (anonymized); identifies which project in
+    // a multi-root workspace this event came from
+    string project_id = 5;
+
+    // the type of adapter used in the project (snowflake, bigquery, etc)
+    string adapter_type = 6;
+
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 7;
+}
+
+// User ran dbt.reinstallBinary, which clean-installs the dbt binary and
+// reloads the window. This is the only whole-extension restart; the Extension
+// Info "Restart" row is per-project and emits ExtensionRestartLsp instead.
+message ExtensionBinaryReinstalled {
+    option (v1.public.common.vortex_enabled) = true;
+    option (v1.public.common.vortex_namespace) = VORTEX_ICEBERG_NAMESPACE_TELEMETRY;
+
+    v1.events.vortex.VortexMessageEnrichment enrichment = 1;
+
+    v1.public.fields.vscode_types.Editor editor = 2;
+    v1.public.fields.vscode_types.User user = 3;
+
+    // the anonymous user id stored at ~/.dbt/.user.yml
+    string dbt_local_cookie_user_id = 4;
+
+    // md5 hash of the dbt project name (anonymized); identifies which project in
+    // a multi-root workspace this event came from
+    string project_id = 5;
+
+    // the type of adapter used in the project (snowflake, bigquery, etc)
+    string adapter_type = 6;
+
+    // False when cleanInstall() threw. The window still reloads either way.
+    bool succeeded = 7;
+
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 8;
+}
+
+// A dbt run/build/test/clean/deps invocation started. Pairs with
+// ExtensionDbtCommandFinished via command_id.
+//
+// The dbt selector is deliberately absent: it is a path relative to the project
+// root and therefore contains customer directory structure and model names. The
+// two boolean graph-operator flags capture the analytic question ("do people
+// use +model+") without transmitting any identifier.
+message ExtensionDbtCommandStarted {
+    option (v1.public.common.vortex_enabled) = true;
+    option (v1.public.common.vortex_namespace) = VORTEX_ICEBERG_NAMESPACE_TELEMETRY;
+
+    v1.events.vortex.VortexMessageEnrichment enrichment = 1;
+
+    v1.public.fields.vscode_types.Editor editor = 2;
+    v1.public.fields.vscode_types.User user = 3;
+
+    // the anonymous user id stored at ~/.dbt/.user.yml
+    string dbt_local_cookie_user_id = 4;
+
+    // md5 hash of the dbt project name (anonymized); identifies which project in
+    // a multi-root workspace this event came from
+    string project_id = 5;
+
+    // the type of adapter used in the project (snowflake, bigquery, etc)
+    string adapter_type = 6;
+
+    // Correlates with the matching ExtensionDbtCommandFinished.
+    string command_id = 7;
+    v1.public.fields.vscode_types.DbtCommandKind dbt_command = 8;
+    v1.public.fields.vscode_types.DbtCommandScope scope = 9;
+    // True when the selector was prefixed with '+' (include parents).
+    bool select_parents = 10;
+    // True when the selector was suffixed with '+' (include children).
+    bool select_children = 11;
+
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 12;
+}
+
+// A dbt run/build/test/clean/deps invocation ended.
+message ExtensionDbtCommandFinished {
+    option (v1.public.common.vortex_enabled) = true;
+    option (v1.public.common.vortex_namespace) = VORTEX_ICEBERG_NAMESPACE_TELEMETRY;
+
+    v1.events.vortex.VortexMessageEnrichment enrichment = 1;
+
+    v1.public.fields.vscode_types.Editor editor = 2;
+    v1.public.fields.vscode_types.User user = 3;
+
+    // the anonymous user id stored at ~/.dbt/.user.yml
+    string dbt_local_cookie_user_id = 4;
+
+    // md5 hash of the dbt project name (anonymized); identifies which project in
+    // a multi-root workspace this event came from
+    string project_id = 5;
+
+    // the type of adapter used in the project (snowflake, bigquery, etc)
+    string adapter_type = 6;
+
+    // Correlates with the matching ExtensionDbtCommandStarted.
+    string command_id = 7;
+    v1.public.fields.vscode_types.DbtCommandKind dbt_command = 8;
+    v1.public.fields.vscode_types.DbtCommandOutcome outcome = 9;
+    // ONLY MEANINGFUL WHEN outcome != DBT_COMMAND_OUTCOME_CANCELLED. The
+    // cancelled case is an undefined exit code, which has no int32
+    // representation and serialises as 0 -- indistinguishable from success.
+    // Filter on `outcome`, not on `exit_code == 0`.
+    int32 exit_code = 10;
+    int64 duration_ms = 11;
+
+    v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 12;
 }

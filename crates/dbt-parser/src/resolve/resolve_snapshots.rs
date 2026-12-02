@@ -1,39 +1,50 @@
-use super::resolve_properties::MinimalPropertiesEntry;
+use super::properties_index::PropertiesEntry;
 use crate::args::ResolveArgs;
 use crate::dbt_project_config::{
-    ProjectConfigResolver, RootProjectConfigs, init_project_config,
-    strip_resource_paths_from_ref_path,
+    ProjectConfigResolver, RootProjectConfigs, strip_resource_paths_from_ref_path,
 };
 use crate::renderer::{
     RenderCtx, RenderCtxInner, SqlFileRenderResult, collect_adapter_identifiers_detect_unsafe,
-    render_unresolved_sql_files,
+    render_unresolved_sql_files, strip_deprecated_warehouse_keys_from_properties,
 };
+use crate::resolve::injected_properties::{
+    self, InjectedPropertiesByKind, InjectedPropertiesReader, NoInjectedPropertiesByKind,
+    ReadInjectedProperties,
+};
+use crate::resolve::resolvable_node::{ResolvableNode, ResolveCtx};
 use crate::resolve::resolve_tests::persist_generic_data_tests::TestableNodeTrait;
+use crate::resolve::resolve_tests::persist_generic_data_tests::{
+    TestUnrenderedConfigs, extract_test_unrendered_configs,
+};
 use crate::resolve::resolve_utils::{
-    build_unrendered_config, err_resource_name_has_spaces, extract_config_map, validate_compute,
+    RawProjectConfigsByAdapter, err_resource_name_has_spaces, extract_config_map,
+    resolve_node_quoting, select_node_adapter, validate_compute,
 };
 use crate::resolve::yaml_field_utils;
 use crate::sql_file_info::SqlFileInfo;
 use crate::utils::{
-    RelationComponents, extract_resource_config_from_raw_project, get_node_fqn,
-    get_original_file_path, parse_unrendered_config, update_node_relation_components,
+    RelationComponents, get_original_file_path, get_snapshot_fqn, parse_unrendered_config,
+    update_node_relation_components,
 };
 use crate::validation::check_node_static_analysis;
+use async_trait::async_trait;
 use dbt_adapter_core::AdapterType;
 use dbt_common::cancellation::CancellationToken;
 use dbt_common::constants::DBT_SNAPSHOTS_DIR_NAME;
 use dbt_common::error::AbstractLocation;
 use dbt_common::io_args::{StaticAnalysisKind, StaticAnalysisOffReason};
+use dbt_common::path::{DbtPath, node_name_from_path};
 use dbt_common::tokiofs;
 use dbt_common::tracing::dbt_emit::{emit_error_log_from_fs_error, emit_warn_log_from_fs_error};
 use dbt_common::{ErrorCode, FsResult, fs_err, stdfs, unexpected_fs_err};
 use dbt_jinja_utils::jinja_environment::JinjaEnv;
 use dbt_jinja_utils::listener::DefaultJinjaTypeCheckEventListenerFactory;
 use dbt_jinja_utils::node_resolver::NodeResolver;
+use dbt_jinja_utils::phases::AdapterScopes;
 use dbt_jinja_utils::serde::into_typed_with_jinja;
 use dbt_schemas::schemas::common::{
-    DbtChecksum, DbtQuoting, NodeDependsOn, conform_normalized_snapshot_raw_code_to_mantle_format,
-    normalize_sql,
+    DbtChecksum, DbtQuoting, ModelFreshnessRules, NodeDependsOn,
+    conform_normalized_snapshot_raw_code_to_mantle_format, normalize_sql,
 };
 use dbt_schemas::schemas::dbt_column::process_columns;
 use dbt_schemas::schemas::macros::DbtMacro;
@@ -41,6 +52,7 @@ use dbt_schemas::schemas::nodes::AdapterAttr;
 use dbt_schemas::schemas::project::SnapshotConfig;
 use dbt_schemas::schemas::properties::SnapshotProperties;
 use dbt_schemas::schemas::ref_and_source::{DbtRef, DbtSourceWrapper};
+use dbt_schemas::schemas::telemetry::NodeType;
 use dbt_schemas::schemas::{
     CommonAttributes, DbtSnapshot, DbtSnapshotAttr, InternalDbtNode, IntrospectionKind,
     NodeBaseAttributes, NodePathKind,
@@ -48,12 +60,69 @@ use dbt_schemas::schemas::{
 use dbt_schemas::state::{
     DbtAsset, DbtPackage, DbtRuntimeConfig, GenericTestAsset, ModelStatus, NodeResolverTracker,
 };
+use indexmap::IndexMap;
 use minijinja::Value as MinijinjaValue;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::marker::PhantomData;
 use std::path::PathBuf;
 use std::sync::Arc;
+
+/// How a package's snapshots resolve. `P` names the properties that are injected into the
+/// entries of snapshots.
+pub(crate) struct Snapshots<P = NoInjectedPropertiesByKind>(PhantomData<P>);
+
+impl<P> Default for Snapshots<P> {
+    fn default() -> Self {
+        Snapshots(PhantomData)
+    }
+}
+
+#[async_trait]
+impl<P: InjectedPropertiesByKind> ResolvableNode for Snapshots<P> {
+    fn properties_keys(&self) -> &'static [&'static str] {
+        &["snapshots"]
+    }
+
+    async fn resolve(&self, ctx: &mut ResolveCtx<'_>) -> FsResult<()> {
+        // TODO: resolve_snapshots still creates its own local JinjaTypeCheckingEventListenerFactory
+        // instead of receiving the top-level one, so snapshot macro dependencies are populated
+        // locally rather than via update_manifest_with_macro_depends_on. Out of scope for now.
+        // Resolve snapshots based on the dbt_state, database, schema, and project name
+        let injected = InjectedPropertiesReader::of::<P::Snapshot>(ctx);
+        let (snapshots, disabled_snapshots, injected) = resolve_snapshots(
+            ctx.arg,
+            ctx.package,
+            ctx.package_quoting,
+            ctx.dbt_state.root_package(),
+            ctx.root_project_configs,
+            ctx.properties.take_entries("snapshots"),
+            &ctx.macros.macros,
+            ctx.database,
+            ctx.schema,
+            &ctx.parse_adapter_scopes,
+            ctx.adapter_type,
+            &ctx.root_project_configs.adapter_quoting,
+            ctx.jinja_env.clone(),
+            &ctx.base_ctx,
+            ctx.runtime_config.clone(),
+            ctx.root_runtime_config.clone(),
+            &mut ctx.node_resolver,
+            &mut ctx.collected_generic_tests,
+            ctx.test_name_truncations,
+            ctx.seen_generic_test_paths,
+            ctx.token,
+            &injected,
+        )
+        .await?;
+        ctx.nodes.snapshots.extend(snapshots);
+        ctx.disabled_nodes.snapshots.extend(disabled_snapshots);
+        injected_properties::give_back(ctx, injected, |ctx, unique_id| {
+            ctx.nodes.snapshots.get(unique_id).cloned()
+        })
+    }
+}
 
 #[allow(clippy::too_many_arguments, clippy::cognitive_complexity)]
 pub async fn resolve_snapshots(
@@ -62,22 +131,30 @@ pub async fn resolve_snapshots(
     package_quoting: DbtQuoting,
     root_package: &DbtPackage,
     root_project_configs: &RootProjectConfigs,
-    mut snapshot_properties: BTreeMap<String, MinimalPropertiesEntry>,
+    mut snapshot_properties: BTreeMap<String, PropertiesEntry>,
     macros: &BTreeMap<String, DbtMacro>,
     database: &str,
     schema: &str,
-    adapter_type: AdapterType,
+    parse_adapter_scopes: &Arc<AdapterScopes>,
+    default_adapter: AdapterType,
+    adapter_quoting: &IndexMap<AdapterType, DbtQuoting>,
     jinja_env: Arc<JinjaEnv>,
-    base_ctx: &BTreeMap<String, MinijinjaValue>,
+    base_ctx: &Arc<BTreeMap<String, MinijinjaValue>>,
     runtime_config: Arc<DbtRuntimeConfig>,
+    root_runtime_config: Arc<DbtRuntimeConfig>,
     node_resolver: &mut NodeResolver,
     collected_generic_tests: &mut Vec<GenericTestAsset>,
     test_name_truncations: &mut HashMap<String, String>,
+    seen_generic_test_paths: &mut HashMap<PathBuf, String>,
     token: &CancellationToken,
+    injected: &InjectedPropertiesReader,
 ) -> FsResult<(
     HashMap<String, Arc<DbtSnapshot>>,
     HashMap<String, Arc<DbtSnapshot>>,
+    Vec<(String, ReadInjectedProperties)>,
 )> {
+    // The injected properties of each snapshot whose entry has some, by the snapshot's unique id.
+    let mut read_injected: Vec<(String, ReadInjectedProperties)> = Vec::new();
     let mut snapshots: HashMap<String, Arc<DbtSnapshot>> = HashMap::new();
     let mut disabled_snapshots: HashMap<String, Arc<DbtSnapshot>> = HashMap::new();
     let jinja_type_checking_event_listener_factory =
@@ -91,16 +168,12 @@ pub async fn resolve_snapshots(
     };
 
     let is_dependency = dependency_package_name.is_some();
-    let raw_local_project_config =
-        extract_resource_config_from_raw_project(&package.raw_project_yml, "snapshots");
-    let raw_root_project_cfg = if is_dependency {
-        Some(extract_resource_config_from_raw_project(
-            &root_package.raw_project_yml,
-            "snapshots",
-        ))
-    } else {
-        None
-    };
+    let mut raw_project_configs_by_adapter = RawProjectConfigsByAdapter::new(
+        &package.raw_project_yml,
+        is_dependency.then_some(&root_package.raw_project_yml),
+        "snapshots",
+        default_adapter,
+    )?;
 
     let package_name = package.dbt_project.name.to_owned();
 
@@ -120,6 +193,11 @@ pub async fn resolve_snapshots(
     for (macro_uid, macro_node) in macros {
         if macro_node.package_name == package_name && macro_uid.starts_with("snapshot.") {
             synthetic_snapshot_macro_uids.insert(macro_uid.clone());
+            // Render listeners report template names for synthetic snapshot macros.
+            synthetic_snapshot_macro_uids.insert(format!(
+                "macro.{}.{}",
+                macro_node.package_name, macro_node.name
+            ));
             // Write the macro call to the `snapshots` directory
             let macro_call = format!("{{{{ {}() }}}}", macro_node.name);
             let macro_name = macro_node.name.clone();
@@ -179,6 +257,24 @@ pub async fn resolve_snapshots(
             })
             .collect();
 
+    // Raw (unrendered) schema.yml test config blocks, consumed by `persist` to populate
+    // generic tests' unrendered_config with their schema.yml config.
+    let raw_test_configs: BTreeMap<String, TestUnrenderedConfigs> = snapshot_properties
+        .iter()
+        .map(|(name, mpe)| {
+            (
+                name.clone(),
+                extract_test_unrendered_configs(&mpe.schema_value),
+            )
+        })
+        .collect();
+
+    strip_deprecated_warehouse_keys_from_properties(
+        &mut snapshot_properties,
+        NodeType::Snapshot,
+        dependency_package_name,
+    );
+
     // Save snapshot from yml to the `snapshots` directory
     for (snapshot_name, mpe) in snapshot_properties.iter_mut() {
         // if mpe.schema_value
@@ -194,12 +290,20 @@ pub async fn resolve_snapshots(
             // still go through Jinja as before.
             let raw_description =
                 yaml_field_utils::detach_field_from_mapping(&mut schema_value, "description");
+            // Read before the entry is typed as a snapshot's.
+            if let Some(read) = injected.read(
+                &mut schema_value,
+                &jinja_env,
+                base_ctx.as_ref(),
+                dependency_package_name,
+            )? {
+                read_injected.push((format!("snapshot.{package_name}.{snapshot_name}"), read));
+            }
             let mut snapshot: SnapshotProperties = into_typed_with_jinja(
-                &arg.io,
                 schema_value,
                 false,
                 &jinja_env,
-                base_ctx,
+                base_ctx.as_ref(),
                 &[],
                 dependency_package_name,
                 true,
@@ -211,6 +315,7 @@ pub async fn resolve_snapshots(
             }
 
             if let Some(relation) = &snapshot.relation {
+                let relation = relation.to_string();
                 // check if the relation matches the pattern of ref(...)
                 let relation = if relation.starts_with("ref(") || relation.starts_with("source(") {
                     format!("{{{{ {relation} }}}}")
@@ -246,7 +351,7 @@ pub async fn resolve_snapshots(
                 );
                 let asset = DbtAsset {
                     path: target_path.clone(),
-                    original_path,
+                    original_path: original_path.to_path_buf(),
                     package_name: package_name.clone(),
                     base_path: arg.io.out_dir.clone(),
                 };
@@ -262,43 +367,50 @@ pub async fn resolve_snapshots(
         }
     }
 
-    let config_resolver = ProjectConfigResolver::build(
+    let config_resolver = ProjectConfigResolver::per_adapter(
         root_project_configs.snapshots.clone(),
-        is_dependency,
-        || {
-            init_project_config(
-                &arg.io,
-                &package.dbt_project.snapshots,
-                package_quoting,
-                dependency_package_name,
-            )
-        },
-    )?
-    .with_resolve_defaults((
-        arg.static_analysis.unwrap_or_default(),
-        root_package.dbt_project.sync.clone(),
-    ));
+        |root| &root.snapshots,
+        root_project_configs,
+        &package.dbt_project.snapshots,
+        dependency_package_name,
+        (
+            arg.unconfigured_static_analysis(),
+            root_package.dbt_project.sync.clone(),
+        ),
+        default_adapter,
+        arg.adapter_override,
+    )?;
 
     let render_ctx = RenderCtx {
         inner: Arc::new(RenderCtxInner {
             args: arg.clone(),
             root_project_name: root_package.dbt_project.name.clone(),
             config_resolver,
+            adapter_hint: None,
+            adapter_layer: None,
+            parse_adapter_scopes: Some(parse_adapter_scopes.clone()),
+            adapter_quoting: root_project_configs.adapter_quoting.clone(),
             package_quoting,
-            base_ctx: base_ctx.clone(),
+            uses_snapshot_fqn: true,
+            defer_render_errors_to_compile: true,
+            base_ctx: Arc::clone(base_ctx),
             package_name: package_name.to_string(),
-            adapter_type,
+            adapter_type: default_adapter,
             database: database.to_string(),
             schema: schema.to_string(),
+            // Must match the resource paths used for the node's own fqn below,
+            // or the config the renderer resolves keys off a different path.
             resource_paths: package
                 .dbt_project
                 .snapshot_paths
                 .as_ref()
-                .unwrap_or(&vec![])
+                .unwrap_or(&default_snapshots_path)
                 .clone(),
+            resource_type: Some(NodeType::Snapshot),
         }),
         jinja_env: jinja_env.clone(),
         runtime_config: runtime_config.clone(),
+        root_runtime_config: root_runtime_config.clone(),
     };
 
     // Render the snapshots
@@ -328,18 +440,21 @@ pub async fn resolve_snapshots(
     for SqlFileRenderResult {
         asset: dbt_asset,
         sql_file_info,
-        config: snapshot_config,
+        config: mut snapshot_config,
+        adapter,
+        alias_adapter,
         raw_code,
-        macro_spans: _macro_spans,
+        macro_dependencies,
         properties: maybe_properties,
         status,
+        render_error_deferred,
         patch_path,
         ..
     } in snapshot_sql_resources_map.into_iter()
     {
         {
             let error_path = &dbt_asset.original_path;
-            let snapshot_name = dbt_asset.path.file_stem().unwrap().to_str().unwrap();
+            let snapshot_name = node_name_from_path(&dbt_asset.path).unwrap();
             if snapshot_name.contains(' ') {
                 return Err(err_resource_name_has_spaces(snapshot_name, error_path));
             }
@@ -377,59 +492,24 @@ pub async fn resolve_snapshots(
 
             let columns = process_columns(
                 properties.columns.as_ref(),
-                snapshot_config.meta.clone(),
-                snapshot_config.tags.clone().map(|tags| tags.into()),
+                snapshot_config.tags.inner().clone().map(|tags| tags.into()),
             )?;
 
-            // dbt-core builds snapshot fqns differently for the two definition
-            // styles, so mirror both to keep `state:modified` comparisons against
-            // a dbt-core-produced manifest from seeing a spurious fqn difference:
-            //
-            //   * Block-style (`{% snapshot %}` in a .sql file):
-            //     `SnapshotParser.get_fqn` keeps the original filename stem ->
-            //     `[pkg, ..dirs, file_stem, block_name]`.
-            //   * YAML-defined: the generic `get_fqn_prefix` drops the filename
-            //     entirely -> `[pkg, ..dirs, snapshot_name]`.
-            //
-            // For block-style we must consult the original file path, since fs
-            // rewrites the stub file to `{snapshot_name}.sql` and the source
-            // filename stem can differ from the block name. For YAML-defined
-            // snapshots the rewritten stub path (`dbt_asset.path`) already encodes
-            // the correct directory structure under the snapshots dir and carries
-            // no source filename to leak, so use it as-is.
+            // Mirror dbt-core's per-definition-style snapshot fqn so that
+            // `state:modified` comparisons against a dbt-core-produced manifest
+            // don't see a spurious fqn difference. See `get_snapshot_fqn`.
             let snapshot_paths = package
                 .dbt_project
                 .snapshot_paths
                 .as_ref()
                 .unwrap_or(&default_snapshots_path);
-            let is_yaml_defined = dbt_asset
-                .original_path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| {
-                    ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml")
-                });
-            let fqn = if is_yaml_defined {
-                get_node_fqn(
-                    &package_name,
-                    dbt_asset.path.clone(),
-                    vec![snapshot_name.to_string()],
-                    snapshot_paths,
-                )
-            } else {
-                let original_file_stem =
-                    strip_resource_paths_from_ref_path(&dbt_asset.original_path, snapshot_paths)
-                        .file_stem()
-                        .and_then(|stem| stem.to_str())
-                        .unwrap_or(snapshot_name)
-                        .to_string();
-                get_node_fqn(
-                    &package_name,
-                    dbt_asset.original_path.clone(),
-                    vec![original_file_stem, snapshot_name.to_string()],
-                    snapshot_paths,
-                )
-            };
+            let fqn = get_snapshot_fqn(
+                &package_name,
+                &dbt_asset.path,
+                &dbt_asset.original_path,
+                snapshot_name,
+                snapshot_paths,
+            );
 
             let static_analysis = snapshot_config.static_analysis.clone();
             check_node_static_analysis(
@@ -437,14 +517,49 @@ pub async fn resolve_snapshots(
                 arg.static_analysis,
                 &unique_id,
                 dependency_package_name,
-                arg.io.status_reporter.as_ref(),
             );
             validate_compute(snapshot_config.compute, error_path)?;
+            // See `resolve_models`: the flag overrides the config. A snapshot
+            // selects explicitly -- it has no attached node to inherit from.
+            let selected_adapter = select_node_adapter(
+                snapshot_config.adapter,
+                adapter,
+                default_adapter,
+                error_path,
+            )?;
 
-            let macro_depends_on = all_depends_on
+            // See `resolve_models`: both remaining quoting layers depend on which
+            // adapter the node runs on, which is only known after the config merge.
+            // `propagate` comes straight off the node's own config. Unlike
+            // `adapter` there is no target default to fall back to and nothing to
+            // inherit: an unset `+propagate` means "publish nowhere".
+            let selected_propagate: Vec<AdapterType> = snapshot_config
+                .propagate
+                .clone()
+                .map(Into::into)
+                .unwrap_or_default();
+            snapshot_config.quoting =
+                resolve_node_quoting(snapshot_config.quoting, adapter_quoting, selected_adapter);
+
+            if let Some(state) = &snapshot_config.state {
+                ModelFreshnessRules::validate(state.lag_tolerance.as_ref()).map_err(|e| {
+                    fs_err!(
+                        code => ErrorCode::InvalidConfig,
+                        loc => dbt_asset.path.clone(),
+                        "{}",
+                        e
+                    )
+                })?;
+            }
+
+            let mut macro_depends_on = all_depends_on
                 .get(&format!("{package_name}.{snapshot_name}"))
                 .cloned()
-                .unwrap_or_default()
+                .unwrap_or_default();
+            if selected_adapter != default_adapter {
+                macro_depends_on.extend(macro_dependencies);
+            }
+            let macro_depends_on = macro_depends_on
                 .into_iter()
                 .filter(|uid| !synthetic_snapshot_macro_uids.contains(uid.as_str()))
                 .collect();
@@ -469,41 +584,44 @@ pub async fn resolve_snapshots(
                     (None, None)
                 };
 
-            let unrendered_config = build_unrendered_config(
+            let unrendered_config = raw_project_configs_by_adapter.unrendered_config(
+                alias_adapter,
                 &fqn,
-                &raw_local_project_config,
-                raw_root_project_cfg.as_ref(),
                 raw_schema_yml_configs.get(snapshot_name),
                 raw_inline_config.as_ref(),
                 true,
-            );
+            )?;
 
             // Create initial snapshot with default values
             let mut dbt_snapshot = DbtSnapshot {
                 __common_attr__: CommonAttributes {
                     name: snapshot_name.to_string(),
                     package_name: package_name.clone(),
-                    path: dbt_asset.path.clone(),
+                    path: DbtPath::from(&dbt_asset.path),
                     name_span: snapshot_name_span,
                     raw_code: Some(snapshot_block_body.unwrap_or(raw_code)),
                     // The original file path where the snapshot was defined
                     // For package snapshots, this includes the package path (e.g., dbt_packages/my_pkg/snapshots/foo.sql)
-                    original_file_path: dbt_asset.original_path.clone(),
+                    original_file_path: DbtPath::from(&dbt_asset.original_path),
                     unique_id: unique_id.clone(),
                     fqn,
                     description: Some(properties.description.clone().unwrap_or_default()),
-                    patch_path: patch_path.clone(),
+                    patch_path: patch_path.as_ref().map(DbtPath::from),
                     checksum: recalculated_checksum,
                     language: Some("sql".to_string()),
                     tags: snapshot_config
                         .tags
+                        .inner()
                         .clone()
-                        .map(|tags| tags.into())
+                        .map(Into::into)
                         .unwrap_or_default(),
                     classifiers: Default::default(),
                     meta: snapshot_config.meta.clone().unwrap_or_default(),
                 },
                 __base_attr__: NodeBaseAttributes {
+                    adapter: selected_adapter,
+                    propagate: selected_propagate,
+                    effective_propagation_target: None,
                     database: "".to_owned(), // will be updated below
                     schema: "".to_owned(),   // will be updated below
                     alias: "".to_owned(),    // will be updated below
@@ -572,15 +690,35 @@ pub async fn resolve_snapshots(
                         IntrospectionKind::None
                     },
                     sync: snapshot_config.sync.clone(),
+                    state: snapshot_config.state.clone(),
+                    catalog_name: snapshot_config
+                        .__warehouse_specific_config__
+                        .catalog_name
+                        .clone(),
+                    table_format: snapshot_config.table_format.clone(),
                 },
-                __adapter_attr__: AdapterAttr::from_config_and_dialect(
+                __adapter_attr__: AdapterAttr::from_lazy_config_and_dialect(
                     &snapshot_config.__warehouse_specific_config__,
-                    adapter_type,
+                    selected_adapter,
                 ),
                 deprecated_config: snapshot_config.clone().into(),
                 compiled: None,
                 compiled_code: None,
-                __other__: BTreeMap::new(),
+                __other__: properties
+                    .relation
+                    .as_ref()
+                    .map(|relation| {
+                        let mut other = BTreeMap::new();
+                        other.insert(
+                            "raw_relation".to_string(),
+                            dbt_yaml::Value::String(
+                                relation.clone().into_inner(),
+                                relation.span().clone(),
+                            ),
+                        );
+                        other
+                    })
+                    .unwrap_or_default(),
             };
 
             let components = RelationComponents {
@@ -600,21 +738,21 @@ pub async fn resolve_snapshots(
             };
 
             // Update with relation components
-            update_node_relation_components(
-                &mut dbt_snapshot,
+            dbt_snapshot = update_node_relation_components(
+                dbt_snapshot,
                 &jinja_env,
                 &root_package.dbt_project.name,
                 &package_name,
                 base_ctx,
                 &components,
-                adapter_type,
+                Some(parse_adapter_scopes),
             )?;
 
-            match node_resolver.insert_ref(&dbt_snapshot, adapter_type, status, false) {
+            match node_resolver.insert_ref(&dbt_snapshot, status, false) {
                 Ok(_) => (),
                 Err(e) => {
                     let err_with_loc = e.with_location(error_path.clone());
-                    emit_error_log_from_fs_error(&err_with_loc, arg.io.status_reporter.as_ref());
+                    emit_error_log_from_fs_error(err_with_loc);
                 }
             }
 
@@ -627,7 +765,7 @@ pub async fn resolve_snapshots(
                             "Snapshot '{}' must be configured with a 'strategy' and 'unique_key'",
                             snapshot_name
                         );
-                        emit_error_log_from_fs_error(&e, arg.io.status_reporter.as_ref());
+                        emit_error_log_from_fs_error(*e);
                     }
                     if sql_file_info.execute && sql_defined_snapshots.contains(&dbt_asset.path) {
                         snapshots_with_execute.insert(unique_id.to_owned(), dbt_snapshot);
@@ -641,17 +779,44 @@ pub async fn resolve_snapshots(
                             &root_package.dbt_project.name,
                             collected_generic_tests,
                             test_name_truncations,
-                            adapter_type,
+                            seen_generic_test_paths,
+                            selected_adapter,
                             &arg.io,
                             patch_path.as_ref().unwrap_or(&dbt_asset.path),
                             false,
+                            &raw_test_configs
+                                .get(snapshot_name)
+                                .cloned()
+                                .unwrap_or_default(),
                         )?;
                     }
                 }
                 ModelStatus::Disabled => {
                     disabled_snapshots.insert(unique_id, Arc::new(dbt_snapshot));
                 }
-                ModelStatus::ParsingFailed => {}
+                ModelStatus::ParsingFailed => {
+                    if render_error_deferred {
+                        snapshots.insert(unique_id, Arc::new(dbt_snapshot));
+
+                        if !arg.skip_creating_generic_tests {
+                            properties.as_testable().persist(
+                                package_name.as_str(),
+                                &root_package.dbt_project.name,
+                                collected_generic_tests,
+                                test_name_truncations,
+                                seen_generic_test_paths,
+                                selected_adapter,
+                                &arg.io,
+                                patch_path.as_ref().unwrap_or(&dbt_asset.path),
+                                false,
+                                &raw_test_configs
+                                    .get(snapshot_name)
+                                    .cloned()
+                                    .unwrap_or_default(),
+                            )?;
+                        }
+                    }
+                }
             }
         }
     }
@@ -668,7 +833,7 @@ pub async fn resolve_snapshots(
                 "Unused schema.yml entry for snapshot '{}'",
                 snapshot_name,
             );
-            emit_warn_log_from_fs_error(&err, arg.io.status_reporter.as_ref());
+            emit_warn_log_from_fs_error(*err);
         }
     }
     // Second pass to capture all identifiers with the appropriate context
@@ -679,10 +844,10 @@ pub async fn resolve_snapshots(
         snapshots_with_execute,
         node_resolver,
         jinja_env,
-        adapter_type,
         package.dbt_project.name.as_str(),
         &root_package.dbt_project.name,
         runtime_config,
+        parse_adapter_scopes,
         token,
     )
     .await?;
@@ -693,7 +858,7 @@ pub async fn resolve_snapshots(
             .map(|(k, _)| (k.__common_attr__.unique_id.clone(), Arc::new(k))),
     );
 
-    Ok((snapshots, disabled_snapshots))
+    Ok((snapshots, disabled_snapshots, read_injected))
 }
 
 /// Extract the verbatim body between `{% snapshot ... %}` and `{% endsnapshot %}`
@@ -751,7 +916,7 @@ async fn recalculate_snapshot_checksum(
         }
         Err(e) => {
             // Fallback to sql_file_info checksum if original file can't be read
-            emit_warn_log_from_fs_error(&e, arg.io.status_reporter.as_ref());
+            emit_warn_log_from_fs_error(*e);
             sql_file_info.checksum.clone()
         }
     }

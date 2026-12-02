@@ -4,6 +4,7 @@ package v1.public.events.fusion;
 
 import "dbtlabs/proto/public/v1/common/vortex_options.proto";
 import "dbtlabs/proto/public/v1/events/vortex.proto";
+import "dbtlabs/proto/public/v1/common/vortex_telemetry_contexts.proto";
 
 option go_package = "github.com/dbt-labs/proto-golang/v1/public/events/fusion";
 
@@ -43,6 +44,7 @@ message AdapterInfo {
   // For supported warehouses, we create an MD5 hash of the connection string.
   // The specific string varies per adapter_type.
   string adapter_unique_id = 5;
+  v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 6;
 }
 
 // Adapter Info V2 Event was created when we needed to collect more information
@@ -80,6 +82,7 @@ message AdapterInfoV2 {
   // that specific model) and the model_adapter_table_format (Iceberg or
   // something else).
   map<string, string> model_adapter_details = 7;
+  v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 8;
 }
 
 // Invocation Event is emitted by dbt when a user runs a command and begins to
@@ -149,6 +152,13 @@ message Invocation {
 
   // The distribution of dbt that was used to run this command.
   string distribution = 11;
+  v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 12;
+
+  // The number of selected nodes that the invocation runs, not counting
+  // ephemeral models. This includes seeds, snapshots, data tests, unit tests
+  // and skipped nodes, the same as dbt Core's RunModel `total`. Set only on
+  // the end event. 0 when the command does not run nodes.
+  int32 node_count = 13;
 }
 
 // Invocation Environment Event is the primary way we are able to associate
@@ -174,6 +184,7 @@ message InvocationEnv {
   // dbt Cloud activity and account. Different cloud services have used different
   // string formats and IDs provided.
   string environment = 4;
+  v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 5;
 }
 
 // Package Install Event is emitted when dbt deps (or other commands that
@@ -204,6 +215,7 @@ message PackageInstall {
   // either a semantic version of the package (if installed through the hub) or
   // a git commit hash (if installed through git).
   string version = 6;
+  v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 7;
 }
 
 // Resource Counts Events fire after an invocation event to give a count of all
@@ -269,6 +281,13 @@ message ResourceCounts {
 
   // total count of catalogs in the project.
   int32 catalogs = 18;
+  v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 19;
+
+  // total count of checks (project quality checks under `checks/`) in the project.
+  int32 checks = 20;
+
+  // total count of enabled functions (user-defined functions) in the project.
+  int32 functions = 21;
 }
 
 // Run Model Event will be emitted when Fusion runs a model or skips a model because
@@ -288,11 +307,10 @@ message RunModel {
   // start of the fusion process.
   string invocation_id = 3;
 
-  // the numerical index of that model with respect to the total models being run
-  int32 index = 4;
-
-  // the total number of models being run in this invocation
-  int32 total = 5;
+  // Removed. Fusion only sent 0. The run's node count is now
+  // Invocation.node_count.
+  reserved 4, 5;
+  reserved "index", "total";
 
   // the time it took for a model to execute in seconds. This should mirror what
   // is displayed in the dbt output logs next to each model.
@@ -361,6 +379,27 @@ message RunModel {
   // this is the catalog backend kind, distinct from catalog_name (the user-chosen
   // catalog label). empty string when the model does not use catalogs.yml.
   string catalog_type = 23;
+  v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 24;
+
+  // where the node was executed. one of "remote", "local", or "lake_compute".
+  string compute_mode = 25;
+
+  // number of rows affected by the model's main statement. Unset when unknown
+  // (distinct from 0).
+  optional int64 rows_affected = 26;
+
+  // the snapshot config strategy (ex. "timestamp", "check"). empty string for
+  // non-snapshot nodes.
+  string snapshot_strategy = 27;
+
+  // bytes processed, per the BigQuery adapter response. Unset for other adapters.
+  optional int64 bytes_processed = 28;
+
+  // bytes billed, per the BigQuery adapter response. Unset for other adapters.
+  optional int64 bytes_billed = 29;
+
+  // slot milliseconds used, per the BigQuery adapter response. Unset for other adapters.
+  optional int64 slot_ms = 30;
 }
 
 message Onboarding {
@@ -387,6 +426,7 @@ message Onboarding {
   // or token in the user's local directory which we use to maintain user information
   // across sessions. This is usually found in ~/.dbt/.user.yml.
   string user_id = 7;
+  v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 8;
 }
 
 enum OnboardingScreen {
@@ -463,10 +503,131 @@ message Login {
   // Platform account identifier from the "https://dbt.com/account_identifier" JWT claim.
   // Absent if no JWT is available or the claim is absent.
   optional string platform_account_identifier = 10;
+
+  v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 11;
+
+  optional LoginErrorCode error_code = 12;
+  optional string error_message = 13;
 }
 
 enum LoginType {
   LOGIN_TYPE_UNSPECIFIED = 0;
   PLATFORM = 1;
   STATE = 2;
+}
+
+// LoginErrorCode should mirror dbt_platform_auth::AuthError in the fs codebase.
+// This enum need not track the internal "Aborted" variant of that error enum because
+// it is an internal variant that is only used to signal that either the platform or
+// dbt state login callback was aborted because the other callback completed.
+enum LoginErrorCode {
+    NOT_AUTHENTICATED = 0;
+    AUTHENTICATION_EXPIRED = 1;
+    INACCESSIBLE_SOURCE = 2;
+    MALFORMED_CONFIG = 3;
+    INTERACTIVE_FAILURE = 4;
+    INADEQUATE_SCOPES = 5;
+    REFRESH_FAILED = 6;
+}
+
+// StaticAnalysisInvocation is emitted once per invocation when static
+// analysis propagation completes, capturing the maximum SA level in use
+// and per-level node counts.
+message StaticAnalysisInvocation {
+  option (v1.public.common.vortex_namespace) = VORTEX_ICEBERG_NAMESPACE_TELEMETRY;
+  option (v1.public.common.vortex_enabled) = true;
+
+  // This field is a toggle to enable enrichment of the message by the Vortex service.
+  v1.events.vortex.VortexMessageEnrichment enrichment = 1;
+
+  // Unique identifier for this event (UUID). Required.
+  string event_id = 2;
+
+  // Globally unique identifier for the fusion invocation. Required.
+  string invocation_id = 3;
+
+  // MD5 hash of the project name from dbt_project.yml.
+  string project_id = 4;
+
+  // Maximum static analysis level used across all scheduled nodes:
+  // "strict", "baseline", "off", or "" when no nodes were scheduled.
+  string max_static_analysis_level = 5;
+
+  // Originating caller: "cli" or an extension name (e.g. "lsp").
+  string source = 6;
+
+  // Count of nodes running strict static analysis after propagation.
+  int32 strict_node_count = 7;
+
+  // Count of nodes running baseline static analysis after propagation.
+  int32 baseline_node_count = 8;
+
+  // Count of nodes with static analysis off after propagation.
+  int32 off_node_count = 9;
+  v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 10;
+}
+
+// RunCheck is emitted once per project quality check on `dbt check`, `dbt build` and
+// `dbt retry`, including checks that did not run (`--skip-checks`, or no project
+// metadata to read), which report status "skipped". Checks run before the task graph
+// is built, so they do not produce a RunModel event. The command, Account Identifier
+// and Project Identifier can be found by joining this message on the Invocation
+// message specified in the invocation_id field.
+message RunCheck {
+  option (v1.public.common.vortex_namespace) = VORTEX_ICEBERG_NAMESPACE_TELEMETRY;
+  option (v1.public.common.vortex_enabled) = true;
+
+  // This field is a toggle to enable enrichment of the message by the Vortex service.
+  v1.events.vortex.VortexMessageEnrichment enrichment = 1;
+
+  // Unique identifier for this event (UUID). Required.
+  string event_id = 2;
+
+  // A foreign key to the Invocation message that was emitted at the
+  // start of the fusion process. Required.
+  string invocation_id = 3;
+
+  // MD5 hash of the check's unique_id. Required.
+  string check_id = 4;
+
+  // The check's verdict: "pass", "fail", "warn", "error" or "skipped". Required.
+  string status = 5;
+
+  // The check's configured severity: "error" or "warn".
+  string severity = 6;
+
+  // Number of violation rows the check returned. Unset when the check was not
+  // evaluated (status "error" or "skipped").
+  optional int64 violations = 7;
+
+  // Wall time for the check's query and evaluation, in seconds. Zero when the
+  // check never ran.
+  double execution_time = 8;
+
+  // Why the check was skipped or could not be evaluated. Empty for "pass", "fail"
+  // and "warn". The valid values for this are:
+  //
+  //  skip_checks_flag          skipped: run with --skip-checks
+  //  metadata_unavailable      skipped or error: no project metadata to read
+  //  empty_selection           skipped: the selection held no nodes the check reports on
+  //  adapter_failed            error: the project metadata could not be opened
+  //  no_compiled_sql           error: the check has no rendered SQL
+  //  query_failed              error: the check's SQL failed
+  //  selection_filter_invalid  error: a selection_filter_on column is not in the check's output
+  //  evaluation_failed         error: the check's rows could not be evaluated
+  //
+  string reason = 9;
+
+  // How a node selection (--select / --exclude) bore on the check's rows. The valid
+  // values for this are:
+  //
+  //  none     no selection, or a retry (which never scopes checks)
+  //  applied  the selection scoped the check's rows
+  //  ignored  a selection was given, but the check reports on the whole project: it
+  //           sets selection_filter_on: none, or outputs no unique_id column
+  //  unknown  a selection was given, but the check never produced rows to scope
+  //
+  string selection = 10;
+
+  v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 11;
 }

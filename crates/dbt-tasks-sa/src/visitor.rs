@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
+    time::Duration,
 };
 
 use petgraph::algo::{Cycle, toposort};
@@ -9,19 +10,26 @@ use petgraph::{
     graph::{DiGraph, NodeIndex},
     visit::EdgeRef,
 };
-use tokio::sync::mpsc;
+use tokio::{
+    sync::mpsc,
+    task::JoinHandle,
+    time::{Instant, timeout_at},
+};
 use tracing::Instrument;
 
-use dbt_common::cancellation::CancellationToken;
+use dbt_common::cancellation::{CancellationToken, CancelledError};
 use dbt_common::io_args::StaticAnalysisKind;
 use dbt_common::stats::{NodeStatus, Stat};
 use dbt_common::tracing::dbt_emit::{emit_error_log_from_fs_error, emit_trace_log_message};
 use dbt_common::{ErrorCode, FsError, fs_err, status_reporter::report_completed};
 use dbt_common::{FsResult, io_args::IoArgs, unexpected_err};
-use dbt_schemas::schemas::{InternalDbtNodeAttributes, NodePathKind};
+use dbt_schemas::schemas::common::OnError;
+use dbt_schemas::schemas::{DbtModel, InternalDbtNodeAttributes, NodePathKind};
 use dbt_tasks_core::context::TaskRunnerCtx;
+use dbt_tasks_core::span_manager::SpanManager;
 use dbt_tasks_core::task::TP;
 use dbt_tasks_core::task::Task;
+use dbt_tasks_core::task_spans::create_task_span_for_node;
 use dbt_tasks_core::visitor::SkipReason;
 use dbt_telemetry::{ExecutionPhase, NodeOutcome, NodeType};
 use dbt_yaml::Span;
@@ -60,6 +68,49 @@ impl WorkerSlotPool {
 }
 
 type SkippedNodes = Vec<Arc<dyn InternalDbtNodeAttributes>>;
+
+/// After a cancel, how long the visit waits for running tasks to report their results. The whole
+/// command has `TIMEOUT_AFTER_CTRL_C` after the cancel, which must also cover writing the run's
+/// artifacts, so this stays well under it.
+const CANCELLED_TASKS_REPORT_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How often the visit checks the token while it waits for a task: the token can't be awaited,
+/// and the wait after a cancel must start when the cancel happens, not when a task next reports.
+const CANCEL_CHECK_INTERVAL: Duration = Duration::from_millis(50);
+
+/// The nodes of the tasks a cancelled visit gave up on: cancelled mid-query, or still running at
+/// `CANCELLED_TASKS_REPORT_TIMEOUT`. The visit can't stop such a task, and a task records its own
+/// stat if it still finishes, so [`Self::apply`] makes the run's stats match what the visit
+/// reported in telemetry.
+#[derive(Debug, Default)]
+pub struct AbandonedNodes {
+    unique_ids: HashSet<String>,
+    /// Under `--fail-fast` the nodes are skipped. After Ctrl+C they are left out.
+    fail_fast: bool,
+}
+
+impl AbandonedNodes {
+    pub fn contains(&self, unique_id: &str) -> bool {
+        self.unique_ids.contains(unique_id)
+    }
+
+    pub fn apply(&self, stats: &mut Vec<Stat>) {
+        if self.unique_ids.is_empty() {
+            return;
+        }
+        if !self.fail_fast {
+            stats.retain(|stat| !self.contains(&stat.unique_id));
+            return;
+        }
+        let now = chrono::Utc::now();
+        for stat in stats {
+            if self.contains(&stat.unique_id) && stat.status != NodeStatus::SkippedUpstreamFailed {
+                let unique_id = std::mem::take(&mut stat.unique_id);
+                *stat = skipped_stat(unique_id, &SkipReason::FailFast, now);
+            }
+        }
+    }
+}
 
 // Handle skipping of the task
 struct SkipSet {
@@ -223,8 +274,16 @@ impl SkipSet {
         task_idx: NodeIndex,
         dependents: &[HashSet<NodeIndex>],
         schedule: &DiGraph<Arc<dyn Task>, ()>,
+        fail_fast_flag: bool,
         reuse_downstream_tests: bool,
     ) -> (SkippedNodes, SkippedNodes) {
+        // `on_error: continue` — skip failure propagation so downstreams
+        // keep running. Handles both `Ok(Errored)` (normal run failure) and
+        // `Err(_)` (e.g. microbatch failures before normalization).
+        let is_failure = matches!(&result, Err(_) | Ok(NodeStatus::Errored));
+        if is_failure && !fail_fast_flag && model_should_continue_on_error(task_idx, schedule) {
+            return (Vec::new(), Vec::new());
+        }
         match result {
             Ok(node_status) => match node_status {
                 NodeStatus::Errored => (
@@ -249,6 +308,7 @@ impl SkipSet {
                 NodeStatus::Succeeded
                 | NodeStatus::SucceededWithWarning
                 | NodeStatus::TestPassed
+                | NodeStatus::StaticallyCheckedDataTest
                 | NodeStatus::TestWarned
                 | NodeStatus::NoOp => (Vec::new(), Vec::new()),
                 NodeStatus::SkippedUpstreamFailed => {
@@ -263,6 +323,37 @@ impl SkipSet {
     }
 }
 
+// Returns true when the failing task is a model with `on_error: continue`.
+//
+// Phase gating: honored for Render and Run failures, but **not** Analyze.
+// Analyze produces the type/binding facts that `--static-analysis strict`
+// downstreams consume, so upstream Analyze failures must still propagate.
+//
+// TODO: The correct rule is per-downstream — propagate Render/Analyze
+// failure only to downstreams whose `static_analysis` is `strict`. The
+// current phase-level guard is a pragmatic approximation.
+//
+// `--fail-fast` overrides this: callers gate with `!fail_fast_flag`.
+fn model_should_continue_on_error(
+    task_idx: NodeIndex,
+    schedule: &DiGraph<Arc<dyn Task>, ()>,
+) -> bool {
+    let Some(task) = schedule.node_weight(task_idx) else {
+        return false;
+    };
+    if !matches!(task.resource_type(), NodeType::Model) {
+        return false;
+    }
+    if matches!(task.task_phase(), Some(TP::Analyze)) {
+        return false;
+    }
+    task.dbt_nodes().iter().any(|node| {
+        node.as_any()
+            .downcast_ref::<DbtModel>()
+            .is_some_and(|m| matches!(m.deprecated_config.on_error, Some(OnError::Continue)))
+    })
+}
+
 fn record_skipped_stats(
     ctx: &TaskRunnerCtx,
     skipped_nodes: &[Arc<dyn InternalDbtNodeAttributes>],
@@ -271,29 +362,40 @@ fn record_skipped_stats(
     let now = chrono::Utc::now();
     for node in skipped_nodes {
         let unique_id = node.common().unique_id.clone();
-        let (status, message) = match skip_reason {
-            SkipReason::Reused => (
-                NodeStatus::ReusedNoChanges("Model reused".to_string()),
-                Some("Skipped due to model reuse".to_string()),
-            ),
-            SkipReason::FailedUpstream(_) | SkipReason::FailedPhase => (
-                NodeStatus::SkippedUpstreamFailed,
-                Some("Skipped due to upstream failure".to_string()),
-            ),
-        };
         // Insert stats for skipped nodes so they appear in run_results.json
-        ctx.inner.run_stats.insert(
-            unique_id.clone(),
-            Stat::new(
-                unique_id,
-                now.into(),
-                None,
-                status,
-                message,
-                0, // thread_id - use 0 as skipped nodes weren't actually executed
-            ),
-        );
+        ctx.inner
+            .run_stats
+            .upsert_sync(unique_id.clone(), skipped_stat(unique_id, skip_reason, now));
     }
+}
+
+fn skipped_stat(
+    unique_id: String,
+    skip_reason: &SkipReason,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Stat {
+    let (status, message) = match skip_reason {
+        SkipReason::Reused => (
+            NodeStatus::ReusedNoChanges("Model reused".to_string()),
+            Some("Skipped due to model reuse".to_string()),
+        ),
+        SkipReason::FailedUpstream(_) | SkipReason::FailedPhase => (
+            NodeStatus::SkippedUpstreamFailed,
+            Some("Skipped due to upstream failure".to_string()),
+        ),
+        SkipReason::FailFast => (
+            NodeStatus::SkippedUpstreamFailed,
+            Some("Skipping due to fail_fast".to_string()),
+        ),
+    };
+    Stat::new(
+        unique_id,
+        now.into(),
+        None,
+        status,
+        message,
+        0, // thread_id - use 0 as skipped nodes weren't actually executed
+    )
 }
 
 fn task_graph_cycle_error(
@@ -344,93 +446,14 @@ fn show_skip_summary(io: &IoArgs, skipped_nodes: &[Arc<dyn InternalDbtNodeAttrib
     }
 }
 
+#[allow(clippy::cognitive_complexity)]
 pub async fn visit_sequential(
     io: &IoArgs,
     schedule: &DiGraph<Arc<dyn Task>, ()>,
     ctx: &mut TaskRunnerCtx,
     token: &CancellationToken,
-) -> FsResult<()> {
-    // Drain connection on this thread left by inline metadata or hook work before this phase.
-    // TODO: This is just a stopgap to reduce the number of unrecycled connections.
-    // This call should be removed and instead all upstream connection bearing work should
-    // explictly clean up after itself.
-    dbt_adapter::connection::recycle_thread_local_connection();
-
-    let mut slot_pool = WorkerSlotPool::new();
-    let mut skip_set = SkipSet::new();
-    let mut dependents = vec![HashSet::<NodeIndex>::new(); schedule.node_count()];
-
-    // Used in span creation
-    let span_manager = ctx.inner.span_manager();
-
-    for edge in schedule.edge_references() {
-        dependents[edge.source().index()].insert(edge.target());
-    }
-
-    let sorted_nodes =
-        toposort(schedule, None).map_err(|cycle| task_graph_cycle_error(cycle, schedule))?;
-
-    for node_idx in sorted_nodes {
-        token.check_cancellation()?;
-        if let Some(node) = schedule.node_weight(node_idx) {
-            let skip_reason = skip_set.skip.get(&node_idx);
-            let task_span = span_manager.get_task_span(node.telemetry_request(
-                &io.in_dir,
-                &io.out_dir,
-                skip_reason,
-            ))?;
-
-            if let Some(skip_reason) = skip_reason {
-                // If node is skipped, record skipped result and close it immediately
-                span_manager.handle_task_skipped(task_span, skip_reason);
-                continue;
-            }
-            ctx.thread_id = slot_pool.acquire();
-
-            let result = node
-                .run_task(ctx)
-                // Instrument the task with the span and assign parent
-                .instrument(task_span.clone())
-                .await;
-
-            slot_pool.release(ctx.thread_id);
-
-            if let Err(ref e) = result {
-                // Ensure log message inherits NodeEvaluated context (e.g., unique_id).
-                task_span.in_scope(|| {
-                    emit_error_log_from_fs_error(e.as_ref(), io.status_reporter.as_ref());
-                });
-            }
-
-            report_node_evaluation(ctx, node.as_ref(), result.as_ref().ok());
-
-            // Record span result
-            span_manager.handle_task_finished(task_span, &result);
-
-            // Invalidate upstream model caches when a test fails
-            if matches!(result.as_ref(), Ok(NodeStatus::Errored)) {
-                ctx.on_test_failure(node).await;
-            }
-
-            let is_error = matches!(result, Err(_) | Ok(NodeStatus::Errored));
-            let (failed_nodes, reused_nodes) = skip_set.handle_task_result(
-                result,
-                node_idx,
-                &dependents,
-                schedule,
-                should_reuse_downstream_tests(ctx),
-            );
-            report_skipped_node_evaluations(ctx, node.as_ref(), &failed_nodes);
-            record_skipped_stats(ctx, &failed_nodes, &SkipReason::FailedPhase);
-            record_skipped_stats(ctx, &reused_nodes, &SkipReason::Reused);
-            show_skip_summary(io, &failed_nodes);
-            if is_error {
-                ctx.inner.arg.fail_fast.trigger();
-            }
-        }
-    }
-
-    Ok(())
+) -> FsResult<AbandonedNodes> {
+    visit(io, schedule, ctx, VisitStrategy::Sequential, token).await
 }
 
 #[allow(clippy::cognitive_complexity)]
@@ -439,21 +462,134 @@ pub async fn visit_parallel(
     schedule: &DiGraph<Arc<dyn Task>, ()>,
     ctx: &mut TaskRunnerCtx,
     token: &CancellationToken,
-) -> FsResult<()> {
-    // Drain connection on this thread left by inline metadata or hook work before this phase.
-    // TODO: This is just a stopgap to reduce the number of unrecycled connections.
-    // This call should be removed and instead all upstream connection bearing work should
-    // explictly clean up after itself.
-    dbt_adapter::connection::recycle_thread_local_connection();
+) -> FsResult<AbandonedNodes> {
+    visit(io, schedule, ctx, VisitStrategy::Parallel, token).await
+}
 
-    // Invariant check - task graph must be a DAG.
-    // We use `toposort` to check for cycles as it uses iterative algorithm,
-    // while pergraph::algo::is_cyclic_directed uses recursive which may cause stack overflow on large graphs.
-    let _ = toposort(schedule, None).map_err(|cycle| task_graph_cycle_error(cycle, schedule))?;
+fn get_indegree_and_dependents(
+    schedule: &DiGraph<Arc<dyn Task>, ()>,
+) -> (Vec<i32>, Vec<HashSet<NodeIndex>>) {
+    let mut indegree = vec![0; schedule.node_count()];
+    let mut dependents = vec![HashSet::<NodeIndex>::new(); schedule.node_count()];
 
+    for edge in schedule.edge_references() {
+        indegree[edge.target().index()] += 1;
+        dependents[edge.source().index()].insert(edge.target());
+    }
+
+    (indegree, dependents)
+}
+
+#[derive(Clone, Copy)]
+enum VisitStrategy {
+    Sequential,
+    Parallel,
+}
+
+impl VisitStrategy {
+    fn new_pending_nodes(self, schedule: &DiGraph<Arc<dyn Task>, ()>) -> FsResult<Vec<NodeIndex>> {
+        // Invariant check - task graph must be a DAG.
+        // We use `toposort` to check for cycles as it uses iterative algorithm,
+        // while pergraph::algo::is_cyclic_directed uses recursive which may cause stack overflow on large graphs.
+        let sorted_nodes =
+            toposort(schedule, None).map_err(|cycle| task_graph_cycle_error(cycle, schedule))?;
+
+        let mut pending = vec![];
+        if matches!(self, VisitStrategy::Parallel) {
+            // Initialize worklist with nodes that have an indegree of 0
+            pending.extend(schedule.externals(Direction::Incoming));
+        } else {
+            pending.extend(sorted_nodes.iter().rev().copied());
+        }
+        Ok(pending)
+    }
+
+    /// If not parallel, returns empty.
+    fn get_incomplete_tasks(
+        self,
+        schedule: &DiGraph<Arc<dyn Task>, ()>,
+        indegree: &[i32],
+    ) -> Vec<(String, String)> {
+        if !matches!(self, VisitStrategy::Parallel) {
+            return vec![];
+        }
+
+        let mut incomplete_tasks = Vec::new();
+        for (i, &degree) in indegree.iter().enumerate() {
+            if degree > 0
+                && let Some(task) = schedule.node_weight(NodeIndex::new(i))
+            {
+                incomplete_tasks.push((
+                    task.work_node_id().to_string(),
+                    task.task_type().to_string(),
+                ));
+            }
+        }
+        incomplete_tasks
+    }
+
+    /// If not parallel, will return [None] if there are nodes waiting.
+    fn try_pop_pending_node(
+        self,
+        waiting: &HashMap<NodeIndex, tracing::Span>,
+        pending: &mut Vec<NodeIndex>,
+    ) -> Option<NodeIndex> {
+        if !matches!(self, VisitStrategy::Parallel) && !waiting.is_empty() {
+            return None;
+        }
+        pending.pop()
+    }
+
+    /// Decrement the indegree of each dependent of `node_index`, pushing any that
+    /// reach zero onto `pending`. Only relevant in parallel mode, where indegree
+    /// gates when a node becomes ready.
+    fn release_dependents(
+        self,
+        node_index: NodeIndex,
+        dependents: &[HashSet<NodeIndex>],
+        indegree: &mut [i32],
+        pending: &mut Vec<NodeIndex>,
+    ) {
+        if matches!(self, VisitStrategy::Parallel) {
+            for &dependent in &dependents[node_index.index()] {
+                indegree[dependent.index()] -= 1;
+                if indegree[dependent.index()] == 0 {
+                    pending.push(dependent);
+                }
+            }
+        }
+    }
+
+    fn spawn_task(
+        self,
+        mut ctx: TaskRunnerCtx,
+        task_span: &tracing::Span,
+        node: Arc<dyn Task>,
+    ) -> JoinHandle<Result<NodeStatus, Box<FsError>>> {
+        tokio::spawn(
+            async move {
+                // Note: this send may fail if the main loop gets terminated
+                // by should_cancel_compilation, in which case we simply
+                // ignore the error
+                node.run_task(&mut ctx).await
+            }
+            // Instrument the task with the span and assign parent
+            .instrument(task_span.clone()),
+        )
+    }
+}
+
+#[allow(clippy::cognitive_complexity)]
+async fn visit(
+    io: &IoArgs,
+    schedule: &DiGraph<Arc<dyn Task>, ()>,
+    ctx: &mut TaskRunnerCtx,
+    strategy: VisitStrategy,
+    token: &CancellationToken,
+) -> FsResult<AbandonedNodes> {
     let mut slot_pool = WorkerSlotPool::new();
     // Work items yet to be started:
-    let mut pending = Vec::new();
+    let mut pending = strategy.new_pending_nodes(schedule)?;
     // Work items that are in progress:
     let mut waiting = HashMap::<NodeIndex, tracing::Span>::new();
     // Work items that need to be skipped
@@ -465,18 +601,18 @@ pub async fn visit_parallel(
     // Channel for completion events
     let (sender, mut receiver) = mpsc::unbounded_channel();
 
-    let mut indegree = vec![0; schedule.node_count()];
-    let mut dependents = vec![HashSet::<NodeIndex>::new(); schedule.node_count()];
+    let (mut indegree, dependents) = get_indegree_and_dependents(schedule);
 
-    for edge in schedule.edge_references() {
-        indegree[edge.target().index()] += 1;
-        dependents[edge.source().index()].insert(edge.target());
-    }
-
-    // Initialize worklist with nodes that have an indegree of 0
-    for node_index in schedule.externals(Direction::Incoming) {
-        pending.push(node_index);
-    }
+    // Work items that finished or were skipped
+    let mut settled = HashSet::<NodeIndex>::new();
+    // The task whose failure set off `--fail-fast`. Once set, every node that didn't run is
+    // skipped with `SkipReason::FailFast`, in run_results.json and in telemetry.
+    let mut fail_fast_trigger: Option<NodeIndex> = None;
+    // Used only after a cancel.
+    // `abandoned`: tasks that started and will never give the visit a result.
+    // `cancel_deadline`: when the visit stops waiting for the tasks still running.
+    let mut abandoned = HashMap::<NodeIndex, tracing::Span>::new();
+    let mut cancel_deadline: Option<Instant> = None;
 
     // Termination proof for the loop below
     // ======================================
@@ -512,12 +648,42 @@ pub async fn visit_parallel(
     // that were never produced — violating assumption (3) and causing the loop to
     // hang. This is why `propagate_reuse_to_downstream_tests` must mark ALL phases
     // of a reused test, not just the direct dependent. See #8439.
+    //
+    // The wait for a task times out every `CANCEL_CHECK_INTERVAL` to check the token. Such an
+    // iteration processes nothing but changes no state either, and by (3) a message still
+    // arrives, so the measure keeps decreasing.
+    //
+    // After Ctrl+C or `--fail-fast` cancels the token, the loop starts no new tasks. It keeps
+    // receiving until every running task has reported or `CANCELLED_TASKS_REPORT_TIMEOUT` has
+    // passed, then returns through `finish_cancelled_visit`.
     loop {
-        token.check_cancellation()?;
+        if token.is_cancelled() {
+            let deadline = *cancel_deadline
+                .get_or_insert_with(|| Instant::now() + CANCELLED_TASKS_REPORT_TIMEOUT);
+            if waiting.is_empty() || Instant::now() >= deadline {
+                abandoned.extend(waiting);
+                return finish_cancelled_visit(
+                    io,
+                    ctx,
+                    schedule,
+                    &skip_set,
+                    settled,
+                    abandoned,
+                    fail_fast_trigger,
+                );
+            }
+        }
 
-        while let Some(node_index) = pending.pop() {
+        while !token.is_cancelled()
+            && let Some(node_index) = strategy.try_pop_pending_node(&waiting, &mut pending)
+        {
             if let Some(node) = schedule.node_weight(node_index) {
-                let skip_reason = skip_set.skip.get(&node_index);
+                let skip_reason = skip_set.skip.get(&node_index).map(|reason| match reason {
+                    SkipReason::FailedUpstream(_) if fail_fast_trigger.is_some() => {
+                        &SkipReason::FailFast
+                    }
+                    _ => reason,
+                });
                 let task_span = span_manager.get_task_span(node.telemetry_request(
                     &io.in_dir,
                     &io.out_dir,
@@ -526,15 +692,17 @@ pub async fn visit_parallel(
 
                 if let Some(skip_reason) = skip_reason {
                     // If the node is skipped, we need to decrement the indegree of its dependents
-                    for dependent in dependents[node_index.index()].iter() {
-                        indegree[dependent.index()] -= 1;
-                        if indegree[dependent.index()] == 0 {
-                            pending.push(*dependent);
-                        }
-                    }
+                    strategy.release_dependents(
+                        node_index,
+                        &dependents,
+                        &mut indegree,
+                        &mut pending,
+                    );
 
                     // If node is skipped, record skipped result and close it immediately
                     span_manager.handle_task_skipped(task_span, skip_reason);
+                    skip_node_spans_for_fail_fast(io, &span_manager, node.as_ref(), skip_reason)?;
+                    settled.insert(node_index);
                     continue;
                 }
                 let sender = sender.clone();
@@ -551,16 +719,7 @@ pub async fn visit_parallel(
                 // dropping the sender. If the sender were dropped without a send, the main
                 // loop's `receiver.recv().await` would block forever because the original
                 // `sender` kept the channel open.
-                let task_handle = tokio::spawn(
-                    async move {
-                        // Note: this send may fail if the main loop gets terminated
-                        // by should_cancel_compilation, in which case we simply
-                        // ignore the error
-                        node_clone.run_task_with_backpressure(&mut ctx_clone).await
-                    }
-                    // Instrument the task with the span and assign parent
-                    .instrument(task_span.clone()),
-                );
+                let task_handle = strategy.spawn_task(ctx_clone, &task_span, node_clone);
 
                 // Spawn under current visitor span, not task span
                 dbt_common::tracing::spawn_traced(async move {
@@ -587,18 +746,39 @@ pub async fn visit_parallel(
 
         // Process the next completed task
         if !waiting.is_empty() {
-            token.check_cancellation()?;
-
-            let (result, node_idx, thread_id) = match receiver.recv().await {
+            let wait_until =
+                cancel_deadline.unwrap_or_else(|| Instant::now() + CANCEL_CHECK_INTERVAL);
+            let received = match timeout_at(wait_until, receiver.recv()).await {
+                Ok(received) => received,
+                // Back to the top of the loop, which checks the token and the deadline.
+                Err(_) => continue,
+            };
+            let (result, node_idx, thread_id) = match received {
                 Some((res, node_idx, thread_id)) => (res, node_idx, thread_id),
                 None => return unexpected_err!("Receiver channel closed"),
             };
 
             slot_pool.release(thread_id);
 
+            // Stopped by the cancel without a result
+            if token.is_cancelled() && matches!(&result, Err(e) if e.code.is_cancellation()) {
+                let task_span = waiting
+                    .remove(&node_idx)
+                    .expect("Completed node was not in waiting set");
+                abandoned.insert(node_idx, task_span);
+                continue;
+            }
+            settled.insert(node_idx);
+
             let maybe_node = schedule.node_weight(node_idx);
             if let Some(node) = maybe_node {
-                report_node_evaluation(ctx, node.as_ref(), result.as_ref().ok());
+                let node_outcome = match result.as_ref() {
+                    Ok(NodeStatus::Succeeded | NodeStatus::SucceededWithWarning) => {
+                        NodeOutcome::Success
+                    }
+                    _ => NodeOutcome::Error,
+                };
+                report_node_evaluation(ctx, node.as_ref(), node_outcome);
             }
 
             let task_span = waiting
@@ -607,9 +787,10 @@ pub async fn visit_parallel(
             if let Err(ref e) = result {
                 // Ensure log message inherits NodeEvaluated context (e.g., unique_id).
                 task_span.in_scope(|| {
-                    emit_error_log_from_fs_error(e.as_ref(), io.status_reporter.as_ref());
+                    emit_error_log_from_fs_error(e.clone_without_backtrace());
                 });
             }
+
             // Record span result
             span_manager.handle_task_finished(task_span, &result);
 
@@ -626,12 +807,22 @@ pub async fn visit_parallel(
                 node_idx,
                 &dependents,
                 schedule,
+                ctx.inner.arg.fail_fast_flag,
                 should_reuse_downstream_tests(ctx),
             );
             if let Some(node) = maybe_node {
                 report_skipped_node_evaluations(ctx, node.as_ref(), &failed_nodes);
             }
-            record_skipped_stats(ctx, &failed_nodes, &SkipReason::FailedPhase);
+            if is_error && ctx.inner.arg.fail_fast_flag && fail_fast_trigger.is_none() {
+                fail_fast_trigger = Some(node_idx);
+            }
+            // dbt-core: every node that didn't run gets the fail_fast skip.
+            let failed_reason = if fail_fast_trigger.is_some() {
+                &SkipReason::FailFast
+            } else {
+                &SkipReason::FailedPhase
+            };
+            record_skipped_stats(ctx, &failed_nodes, failed_reason);
             record_skipped_stats(ctx, &reused_nodes, &SkipReason::Reused);
             show_skip_summary(io, &failed_nodes);
             if is_error {
@@ -639,33 +830,18 @@ pub async fn visit_parallel(
             }
 
             // Decrement the indegree of its dependents
-            for dependent in dependents[node_idx.index()].iter() {
-                indegree[dependent.index()] -= 1;
-                if indegree[dependent.index()] == 0 {
-                    pending.push(*dependent);
-                }
-            }
+            strategy.release_dependents(node_idx, &dependents, &mut indegree, &mut pending);
         }
 
-        // All done if nothing is in the worklist and nothing is waiting
-        if pending.is_empty() && waiting.is_empty() {
+        // All done if nothing is in the worklist and nothing is waiting. An abandoned task
+        // leaves the visit to `finish_cancelled_visit` at the top of the loop.
+        if pending.is_empty() && waiting.is_empty() && abandoned.is_empty() {
             break;
         }
     }
 
     // Check if all tasks have been completed
-    let mut incomplete_tasks = Vec::new();
-    for (i, &degree) in indegree.iter().enumerate() {
-        if degree > 0
-            && let Some(task) = schedule.node_weight(NodeIndex::new(i))
-        {
-            incomplete_tasks.push((
-                task.work_node_id().to_string(),
-                task.task_type().to_string(),
-            ));
-        }
-    }
-
+    let incomplete_tasks = strategy.get_incomplete_tasks(schedule, &indegree);
     if !incomplete_tasks.is_empty() {
         let count = incomplete_tasks.len();
 
@@ -688,6 +864,133 @@ pub async fn visit_parallel(
         ));
     }
 
+    Ok(AbandonedNodes::default())
+}
+
+/// Closes a visit that Ctrl+C or `--fail-fast` cancelled, and decides what is recorded for the
+/// nodes without a result. `abandoned` holds the tasks that started but have no result.
+///
+/// - Ctrl+C (no `fail_fast_trigger`): the nodes are left out of the results, like dbt-core, and
+///   the spans of the abandoned tasks are cancelled.
+/// - `--fail-fast`: every selected node without a result is skipped, like dbt-core.
+fn finish_cancelled_visit(
+    io: &IoArgs,
+    ctx: &mut TaskRunnerCtx,
+    schedule: &DiGraph<Arc<dyn Task>, ()>,
+    skip_set: &SkipSet,
+    mut settled: HashSet<NodeIndex>,
+    abandoned: HashMap<NodeIndex, tracing::Span>,
+    fail_fast_trigger: Option<NodeIndex>,
+) -> FsResult<AbandonedNodes> {
+    let span_manager = ctx.inner.span_manager();
+    let mut unique_ids = HashSet::new();
+
+    // Ctrl+C: cancel the spans of the abandoned tasks and record no stat, which keeps their
+    // nodes out of run_results.json.
+    let Some(trigger_task) = fail_fast_trigger else {
+        for (node_idx, task_span) in abandoned {
+            if let Some(task) = schedule.node_weight(node_idx) {
+                report_node_evaluation(ctx, task.as_ref(), NodeOutcome::Canceled);
+                unique_ids.extend(
+                    task.dbt_nodes()
+                        .iter()
+                        .map(|n| n.common().unique_id.clone()),
+                );
+            }
+            span_manager.handle_task_finished(task_span, &Err(CancelledError.into()));
+        }
+        return Ok(AbandonedNodes {
+            unique_ids,
+            fail_fast: false,
+        });
+    };
+
+    // `--fail-fast` from here on. `candidates` collects the dbt nodes of every task that did not
+    // finish. The ones that get a skipped row are picked from it below.
+    let mut candidates: SkippedNodes = Vec::new();
+
+    // Tasks that started: their span is open, so close it as skipped.
+    for (node_idx, task_span) in abandoned {
+        if let Some(task) = schedule.node_weight(node_idx) {
+            let nodes = task.dbt_nodes();
+            unique_ids.extend(nodes.iter().map(|n| n.common().unique_id.clone()));
+            candidates.extend(nodes);
+        }
+        span_manager.handle_task_skipped(task_span, &SkipReason::FailFast);
+        settled.insert(node_idx);
+    }
+
+    // Tasks that never started: telemetry only knows a task through its span, so open one and
+    // close it as skipped, as the visit loop does for a task it skips.
+    for node_idx in schedule.node_indices() {
+        if settled.contains(&node_idx) {
+            continue;
+        }
+        let Some(task) = schedule.node_weight(node_idx) else {
+            return unexpected_err!("Node {:?} not found in schedule", node_idx);
+        };
+        // Keep a reason decided earlier for a later phase of the failed node or a reused test.
+        let reason = match skip_set.skip.get(&node_idx) {
+            Some(reason @ (SkipReason::FailedPhase | SkipReason::Reused)) => reason,
+            _ => &SkipReason::FailFast,
+        };
+        let task_span = span_manager.get_task_span(task.telemetry_request(
+            &io.in_dir,
+            &io.out_dir,
+            Some(reason),
+        ))?;
+        span_manager.handle_task_skipped(task_span, reason);
+        skip_node_spans_for_fail_fast(io, &span_manager, task.as_ref(), reason)?;
+        candidates.extend(task.dbt_nodes());
+    }
+
+    // A node has one task per phase, so it can be in `candidates` several times. It can also be
+    // unselected, or already have a result: it failed in an earlier phase, or was reused. Keep
+    // each selected node without a result once.
+    let mut seen = HashSet::new();
+    let skipped: SkippedNodes = candidates
+        .iter()
+        .filter(|node| {
+            let unique_id = &node.common().unique_id;
+            ctx.inner.schedule.selected_nodes.contains(unique_id)
+                && !ctx.inner.run_stats.contains_sync(unique_id)
+                && seen.insert(unique_id.as_str())
+        })
+        .cloned()
+        .collect();
+
+    // Record those nodes as skipped: for the status reporter, in the stats that become
+    // run_results.json, and on the terminal.
+    if let Some(trigger_task) = schedule.node_weight(trigger_task) {
+        report_skipped_node_evaluations(ctx, trigger_task.as_ref(), &skipped);
+    }
+    record_skipped_stats(ctx, &skipped, &SkipReason::FailFast);
+    show_skip_summary(io, &skipped);
+    Ok(AbandonedNodes {
+        unique_ids,
+        fail_fast: true,
+    })
+}
+
+/// A task for several nodes, such as batched tests, has no span of its own: it opens one per
+/// node when it runs. When `--fail-fast` skips such a task before it starts, its nodes are
+/// skipped in run_results.json, so this gives each of them a skipped span to match.
+fn skip_node_spans_for_fail_fast(
+    io: &IoArgs,
+    span_manager: &SpanManager<FsResult<NodeStatus>, SkipReason>,
+    task: &dyn Task,
+    reason: &SkipReason,
+) -> FsResult<()> {
+    let nodes = task.dbt_nodes();
+    if !matches!(reason, SkipReason::FailFast) || nodes.len() < 2 || task.task_phase().is_none() {
+        return Ok(());
+    }
+    let phase = get_execution_phase_from_task(task);
+    for node in &nodes {
+        let node_span =
+            create_task_span_for_node(node.as_ref(), phase, span_manager, &io.in_dir, &io.out_dir)?;
+        span_manager.handle_task_skipped(node_span, reason);
+    }
     Ok(())
 }
 
@@ -714,24 +1017,15 @@ fn get_execution_phase_from_task(node: &dyn Task) -> ExecutionPhase {
     }
 }
 
-fn report_node_evaluation(
-    ctx: &mut TaskRunnerCtx,
-    node: &dyn Task,
-    node_status: Option<&NodeStatus>,
-) {
+fn report_node_evaluation(ctx: &mut TaskRunnerCtx, node: &dyn Task, node_outcome: NodeOutcome) {
     if let Some(reporter) = &ctx.inner.arg.io.status_reporter {
-        // For successful status, emit a node evaluation event
-        let node_outcome = match node_status {
-            Some(NodeStatus::Succeeded | NodeStatus::SucceededWithWarning) => NodeOutcome::Success,
-            _ => NodeOutcome::Error,
-        };
         for dbt_node in node.dbt_nodes().iter() {
             reporter.collect_node_evaluation(
                 &dbt_node.common().unique_id,
                 get_execution_phase_from_task(node),
                 node_outcome,
                 None,
-                dbt_node.static_analysis().into_inner(),
+                **dbt_node.static_analysis(),
                 (None, Span::default()),
             );
         }
@@ -767,6 +1061,52 @@ mod tests {
     use dbt_schemas::schemas::nodes::{DbtModel, DbtTest};
     use std::future::Future;
     use std::pin::Pin;
+    use std::time::SystemTime;
+
+    fn succeeded(unique_id: &str) -> Stat {
+        Stat::new(
+            unique_id.to_string(),
+            SystemTime::now(),
+            Some(3),
+            NodeStatus::Succeeded,
+            None,
+            1,
+        )
+    }
+
+    fn abandoned(fail_fast: bool) -> AbandonedNodes {
+        AbandonedNodes {
+            unique_ids: HashSet::from(["model.p.late".to_string()]),
+            fail_fast,
+        }
+    }
+
+    /// A task still running when the visit gave up records its stat if it finishes. Under
+    /// `--fail-fast` the visit reported the node as skipped, so the stat becomes the skip.
+    #[test]
+    fn abandoned_node_finishing_late_is_skipped_under_fail_fast() {
+        let mut stats = vec![succeeded("model.p.done"), succeeded("model.p.late")];
+        abandoned(true).apply(&mut stats);
+
+        assert_eq!(stats[0].status, NodeStatus::Succeeded);
+        assert_eq!(stats[1].unique_id, "model.p.late");
+        assert_eq!(stats[1].status, NodeStatus::SkippedUpstreamFailed);
+        assert_eq!(
+            stats[1].message.as_deref(),
+            Some("Skipping due to fail_fast")
+        );
+        assert_eq!(stats[1].num_rows, None);
+    }
+
+    /// After Ctrl+C the visit reported the node as cancelled, so its late stat is dropped.
+    #[test]
+    fn abandoned_node_finishing_late_is_left_out_after_ctrl_c() {
+        let mut stats = vec![succeeded("model.p.done"), succeeded("model.p.late")];
+        abandoned(false).apply(&mut stats);
+
+        let unique_ids: Vec<&str> = stats.iter().map(|s| s.unique_id.as_str()).collect();
+        assert_eq!(unique_ids, ["model.p.done"]);
+    }
 
     struct TestTask {
         resource_type: NodeType,
@@ -860,6 +1200,7 @@ mod tests {
             &dependents,
             &schedule,
             false,
+            false,
         );
 
         assert!(reused_nodes.is_empty());
@@ -878,6 +1219,7 @@ mod tests {
             model_idx,
             &dependents,
             &schedule,
+            false,
             true,
         );
 

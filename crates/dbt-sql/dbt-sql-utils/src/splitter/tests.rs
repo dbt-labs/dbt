@@ -2,7 +2,7 @@ use super::*;
 
 use strum::IntoEnumIterator;
 
-use dbt_frontend_common::dialect::Dialect;
+use dbt_frontend_common::Dialect;
 
 use crate::SUPPORTED_DIALECTS;
 
@@ -42,6 +42,30 @@ fn is_empty(sql: &str, dialect: Dialect) -> bool {
         Dialect::Trino
     };
     is_empty_or_comment_only(sql, dialect)
+}
+
+#[test]
+fn test_snowflake_terminal_flow_statement() {
+    assert_eq!(
+        snowflake_terminal_flow_statement("SHOW TABLES"),
+        "SHOW TABLES"
+    );
+    assert_eq!(
+        snowflake_terminal_flow_statement(
+            "SHOW TABLES ->> SELECT 'first' ->> SELECT \"name\" FROM $1"
+        ),
+        " SELECT \"name\" FROM $1"
+    );
+    assert_eq!(
+        snowflake_terminal_flow_statement(
+            "SHOW TABLES LIKE '->>' /* ->> SELECT */ ->> SELECT $$->>$$, \"->>\" FROM $1"
+        ),
+        " SELECT $$->>$$, \"->>\" FROM $1"
+    );
+    assert_eq!(
+        snowflake_terminal_flow_statement("SHOW TABLES LIKE 'café' ->> SELECT \"naïve\" FROM $1"),
+        " SELECT \"naïve\" FROM $1"
+    );
 }
 
 #[test]

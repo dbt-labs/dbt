@@ -1,12 +1,19 @@
 use crate::args::ResolveArgs;
-use crate::dbt_project_config::{ProjectConfigResolver, RootProjectConfigs, init_project_config};
+use crate::dbt_project_config::{
+    ProjectConfigResolver, RootProjectConfigs, disallow_plus_prefix_from_flags, init_project_config,
+};
+use crate::resolve::properties_index::{IndexCtx, IndexedName, PackageProperties};
+use crate::resolve::resolvable_node::{ResolvableNode, ResolveCtx};
 use crate::resolve::resolve_utils::build_unrendered_config;
 use crate::utils::{
     extract_resource_config_from_raw_project, get_node_fqn, get_original_file_path, get_unique_id,
 };
+use async_trait::async_trait;
+use dbt_adapter_core::AdapterType;
 
 use dbt_common::io_args::{StaticAnalysisKind, StaticAnalysisOffReason};
-use dbt_common::tracing::dbt_emit::emit_error_log_message;
+use dbt_common::path::DbtPath;
+use dbt_common::tracing::dbt_emit::{emit_error_log_message, emit_warn_log_message};
 use dbt_common::{ErrorCode, FsResult};
 use dbt_jinja_utils::jinja_environment::JinjaEnv;
 use dbt_jinja_utils::utils::dependency_package_name_from_ctx;
@@ -20,6 +27,7 @@ use dbt_schemas::schemas::manifest::semantic_model::{
     SemanticModelDefaults,
 };
 use dbt_schemas::schemas::project::SemanticModelConfig;
+use dbt_schemas::schemas::project::Tags;
 use dbt_schemas::schemas::properties::ModelProperties;
 use dbt_schemas::schemas::properties::metrics_properties::{AggregationType, PercentileType};
 use dbt_schemas::schemas::ref_and_source::DbtRef;
@@ -32,7 +40,7 @@ use minijinja::value::Value as MinijinjaValue;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use super::resolve_properties::MinimalPropertiesEntry;
+use super::properties_index::PropertiesEntry;
 
 /// Convert `ModelPropertiesSemanticModelConfig` to `SemanticModelConfig` for use with
 /// `resolve_with_properties`. The original type stores `meta` nested inside `config` and
@@ -45,17 +53,112 @@ fn semantic_model_properties_config(model_props: &ModelProperties) -> Option<Sem
             enabled: Some(smc.enabled),
             group: smc.group.clone(),
             meta: smc.config.as_ref().and_then(|c| c.meta.clone()),
-            tags: None,
+            tags: Tags::default(),
         })
+}
+
+/// Whether `package` defines its semantic layer with the legacy YAML: one of its properties files
+/// has `semantic_models:` at the top level, and the root project doesn't disable the package's
+/// semantic models. Warns if it does.
+pub(crate) fn uses_legacy_semantic_layer_spec(
+    properties: &PackageProperties,
+    package: &DbtPackage,
+    root_package: &DbtPackage,
+    root_project_configs: &RootProjectConfigs,
+    adapter_type: AdapterType,
+) -> FsResult<bool> {
+    let is_dependency = package.dbt_project.name != root_package.dbt_project.name;
+    let semantic_model_config_resolver = ProjectConfigResolver::build(
+        root_project_configs.semantic_models.clone(),
+        is_dependency,
+        || {
+            init_project_config(
+                &package.dbt_project.semantic_models,
+                (),
+                Some(package.dbt_project.name.as_str()),
+                disallow_plus_prefix_from_flags(root_package.dbt_project.flags.as_ref()),
+                adapter_type,
+            )
+        },
+        adapter_type,
+    )?;
+    if !properties.has_key("semantic_models") {
+        return Ok(false);
+    }
+    // Check whether the root project has explicitly disabled this package's
+    // semantic models. If so, suppress the legacy warning and skip them.
+    let has_enabled_package_semantic_models = !semantic_model_config_resolver
+        .is_disabled_by_root_overlay(std::slice::from_ref(&package.dbt_project.name));
+    if has_enabled_package_semantic_models {
+        // Top level semantic models are not allowed anymore
+        // TODO: edit copy to encourage user to use auto-fix.
+        emit_warn_log_message(
+            ErrorCode::SemanticModelDeprecated,
+            format!(
+                "The package '{}' defines semantic models and metrics using the legacy YAML. Please migrate to the new YAML to use the semantic layer with dbt.",
+                &package.dbt_project.name,
+            ),
+        );
+    }
+    Ok(has_enabled_package_semantic_models)
+}
+
+/// How a package's semantic models resolve.
+pub(crate) struct SemanticModels;
+
+#[async_trait]
+impl ResolvableNode for SemanticModels {
+    /// The top-level key of the legacy semantic layer YAML.
+    fn properties_keys(&self) -> &'static [&'static str] {
+        &["semantic_models"]
+    }
+
+    /// The items of the legacy YAML define no names: only that a file has the key is read. See
+    /// [`uses_legacy_semantic_layer_spec`].
+    async fn index_item(
+        &self,
+        _key: &'static str,
+        _item: &dbt_yaml::Value,
+        _ctx: &IndexCtx<'_>,
+    ) -> FsResult<Vec<IndexedName>> {
+        Ok(Vec::new())
+    }
+
+    async fn resolve(&self, ctx: &mut ResolveCtx<'_>) -> FsResult<()> {
+        // A package on the legacy semantic layer YAML resolves none.
+        if ctx.semantic_layer_spec_is_legacy {
+            return Ok(());
+        }
+        let (semantic_models, disabled_semantic_models) = resolve_semantic_models(
+            ctx.adapter_type,
+            ctx.arg,
+            ctx.package,
+            ctx.dbt_state.root_package(),
+            ctx.root_project_configs,
+            &ctx.model_properties,
+            &ctx.typed_models_properties,
+            &ctx.nodes.models,
+            ctx.package_name,
+            &ctx.jinja_env,
+            &ctx.base_ctx,
+        )
+        .await?;
+        ctx.nodes.semantic_models.extend(semantic_models);
+        ctx.disabled_nodes
+            .semantic_models
+            .extend(disabled_semantic_models);
+        Ok(())
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::expect_fun_call)]
 pub async fn resolve_semantic_models(
+    adapter_type: AdapterType,
     args: &ResolveArgs,
     package: &DbtPackage,
     root_package: &DbtPackage,
     root_project_configs: &RootProjectConfigs,
-    minimal_model_properties: &BTreeMap<String, MinimalPropertiesEntry>,
+    minimal_model_properties: &BTreeMap<String, PropertiesEntry>,
     typed_models_properties: &BTreeMap<String, ModelProperties>,
     resolved_models: &BTreeMap<String, Arc<DbtModel>>,
     package_name: &str,
@@ -74,13 +177,17 @@ pub async fn resolve_semantic_models(
 
     let dependency_package_name = dependency_package_name_from_ctx(env, base_ctx);
     let is_dependency = dependency_package_name.is_some();
-    let raw_local_project_config =
-        extract_resource_config_from_raw_project(&package.raw_project_yml, "semantic-models");
+    let raw_local_project_config = extract_resource_config_from_raw_project(
+        &package.raw_project_yml,
+        "semantic-models",
+        adapter_type,
+    )?;
     let raw_root_project_cfg = if is_dependency {
         Some(extract_resource_config_from_raw_project(
             &root_package.raw_project_yml,
             "semantic-models",
-        ))
+            adapter_type,
+        )?)
     } else {
         None
     };
@@ -90,12 +197,14 @@ pub async fn resolve_semantic_models(
         is_dependency,
         || {
             init_project_config(
-                &args.io,
                 &package.dbt_project.semantic_models,
                 (),
                 dependency_package_name,
+                disallow_plus_prefix_from_flags(root_package.dbt_project.flags.as_ref()),
+                adapter_type,
             )
         },
+        adapter_type,
     )?;
 
     for (model_name, model_props) in typed_models_properties.iter() {
@@ -121,7 +230,7 @@ pub async fn resolve_semantic_models(
             continue;
         }
 
-        // TODO: These are reused from resolve_models, can probably refactor to implement methods in MinimalPropertiesEntry
+        // TODO: These are reused from resolve_models, can probably refactor to implement methods in PropertiesEntry
         let model_maybe_version = mpe.version_info.as_ref().map(|v| v.version.clone());
         let model_unique_id = get_unique_id(&mpe.name, package_name, model_maybe_version, "model");
 
@@ -134,7 +243,6 @@ pub async fn resolve_semantic_models(
                 format!(
                     "Cannot find resolved model '{model_unique_id}' referenced by semantic_model in package '{package_name}'"
                 ),
-                args.io.status_reporter.as_ref(),
             );
             continue;
         };
@@ -158,8 +266,16 @@ pub async fn resolve_semantic_models(
 
         // Get combined config from project config and semantic_model config
         let properties_config = semantic_model_properties_config(model_props);
-        let semantic_model_config = config_resolver
+        let mut semantic_model_config = config_resolver
             .resolve_with_properties(&semantic_model_fqn, properties_config.as_ref());
+        // Same round-trip canonicalization as `canonicalize_semantic_entity`
+        if semantic_model_config
+            .meta
+            .as_ref()
+            .is_some_and(|m| m.is_empty())
+        {
+            semantic_model_config.meta = None;
+        }
         let is_enabled = semantic_model_config.enabled;
 
         let measures: Vec<SemanticMeasure> = model_props
@@ -211,9 +327,9 @@ pub async fn resolve_semantic_models(
 
         let dimensions = model_props_to_dimensions(model_props.clone());
         let node_relation = NodeRelation {
-            database: Some(resolved_model.database()),
-            schema_name: resolved_model.schema(),
-            alias: resolved_model.alias(),
+            database: Some(resolved_model.database().to_string()),
+            schema_name: resolved_model.schema().to_string(),
+            alias: resolved_model.alias().to_string(),
             relation_name: resolved_model.__base_attr__.relation_name.clone(),
         };
 
@@ -251,13 +367,14 @@ pub async fn resolve_semantic_models(
             raw_properties_yml_config.as_ref(),
             None,
             false,
-        );
+            adapter_type,
+        )?;
 
         let dbt_semantic_model = DbtSemanticModel {
             __common_attr__: CommonAttributes {
                 name: semantic_model_name.clone(),
                 package_name: package_name.to_string(),
-                path: mpe.relative_path.clone(),
+                path: DbtPath::from(&mpe.relative_path),
                 original_file_path: get_original_file_path(
                     &package.package_root_path,
                     &args.io.in_dir,
@@ -267,7 +384,7 @@ pub async fn resolve_semantic_models(
                     mpe.name_span.clone(),
                     mpe.relative_path.clone(),
                 ),
-                patch_path: Some(mpe.relative_path.clone()),
+                patch_path: Some(DbtPath::from(&mpe.relative_path)),
                 unique_id: semantic_model_unique_id.clone(),
                 fqn: semantic_model_fqn.clone(),
                 description: Some(model_props.description.clone().unwrap_or_default()),
@@ -276,13 +393,19 @@ pub async fn resolve_semantic_models(
                 language: None,
                 tags: semantic_model_config
                     .tags
+                    .inner()
                     .clone()
-                    .map(|tags| tags.into())
+                    .map(Into::into)
                     .unwrap_or_default(),
                 classifiers: Default::default(),
                 meta: semantic_model_config.meta.clone().unwrap_or_default(),
             },
             __base_attr__: NodeBaseAttributes {
+                // Not executed against a warehouse; records the target it parsed under.
+                adapter: adapter_type,
+                // This node type has no `+propagate` config; nothing is published.
+                propagate: Vec::new(),
+                effective_propagation_target: None,
                 database: "".to_string(),
                 schema: "".to_string(),
                 alias: "".to_string(),
@@ -345,6 +468,15 @@ pub async fn resolve_semantic_models(
     Ok((semantic_models, disabled_semantic_models))
 }
 
+/// Canonicalize authored-empty entity fields to `None`.
+fn canonicalize_semantic_entity(mut entity: SemanticEntity) -> SemanticEntity {
+    entity.description = entity.description.filter(|d| !d.is_empty());
+    entity.config = entity
+        .config
+        .filter(|c| *c != SemanticLayerElementConfig::default());
+    entity
+}
+
 pub fn model_props_to_semantic_entities(model_props: ModelProperties) -> Vec<SemanticEntity> {
     let mut entities: Vec<SemanticEntity> = vec![];
 
@@ -378,7 +510,7 @@ pub fn model_props_to_semantic_entities(model_props: ModelProperties) -> Vec<Sem
                 role: None,
                 metadata: None,
             };
-            entities.push(semantic_entity);
+            entities.push(canonicalize_semantic_entity(semantic_entity));
         }
     }
 
@@ -399,7 +531,7 @@ pub fn model_props_to_semantic_entities(model_props: ModelProperties) -> Vec<Sem
             role: None,
             metadata: None,
         };
-        entities.push(semantic_entity);
+        entities.push(canonicalize_semantic_entity(semantic_entity));
     }
 
     entities

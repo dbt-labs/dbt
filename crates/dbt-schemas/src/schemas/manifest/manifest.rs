@@ -1,7 +1,8 @@
 use crate::schemas::project::ResolvableConfig;
 use chrono::{DateTime, Utc};
 use dbt_adapter_core::AdapterType;
-use dbt_common::Span;
+use dbt_common::{Span, path::DbtPath};
+use dbt_proc_macros::DebugNoInline;
 use dbt_yaml::{Spanned, UntaggedEnumDeserialize};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -32,35 +33,37 @@ use crate::{
         manifest::{
             ManifestExposure, ManifestGroup, ManifestSavedQuery, ManifestUnitTest,
             manifest_nodes::{
-                ManifestAnalysis, ManifestCommonAttributes, ManifestDataTest, ManifestFunction,
-                ManifestMaterializableCommonAttributes, ManifestMetric, ManifestModel,
-                ManifestOperation, ManifestSeed, ManifestSemanticModel, ManifestSnapshot,
-                ManifestSource,
+                ManifestAnalysis, ManifestCheck, ManifestCommonAttributes, ManifestDataTest,
+                ManifestFunction, ManifestMaterializableCommonAttributes, ManifestMetric,
+                ManifestModel, ManifestOperation, ManifestSeed, ManifestSemanticModel,
+                ManifestSnapshot, ManifestSource, canonical_relation_marker,
             },
             saved_query::DbtSavedQueryAttr,
             semantic_model::NodeRelation,
         },
         nodes::{
-            AdapterAttr, DbtAnalysis, DbtAnalysisAttr, DbtGroup, DbtGroupAttr, DbtSeedAttr,
-            DbtSnapshotAttr, DbtSourceAttr, DbtTestAttr,
+            AdapterAttr, DbtAnalysis, DbtAnalysisAttr, DbtCheck, DbtCheckAttr, DbtGroup,
+            DbtGroupAttr, DbtSeedAttr, DbtSnapshotAttr, DbtSourceAttr, DbtTestAttr,
         },
         relations::default_dbt_quoting_for,
     },
     state::{ManifestPathConfig, Operations, ResolverState},
 };
 
-#[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone, Serialize, UntaggedEnumDeserialize)]
+/// Variants are boxed so each manifest node takes only its own kind's size,
+/// not the size of the largest kind.
+#[derive(DebugNoInline, Clone, Serialize, UntaggedEnumDeserialize)]
 #[serde(tag = "resource_type")]
 #[serde(rename_all = "snake_case")]
 pub enum DbtNode {
-    Model(ManifestModel),
-    Test(ManifestDataTest),
-    Snapshot(ManifestSnapshot),
-    Seed(ManifestSeed),
-    Operation(ManifestOperation),
-    Analysis(ManifestAnalysis),
-    Function(ManifestFunction),
+    Model(Box<ManifestModel>),
+    Test(Box<ManifestDataTest>),
+    Snapshot(Box<ManifestSnapshot>),
+    Seed(Box<ManifestSeed>),
+    Operation(Box<ManifestOperation>),
+    Analysis(Box<ManifestAnalysis>),
+    Function(Box<ManifestFunction>),
+    Check(Box<ManifestCheck>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -134,7 +137,7 @@ pub fn build_manifest(invocation_id: &str, resolver_state: &ResolverState) -> Db
         metadata: ManifestMetadata {
             __base__: BaseMetadata {
                 dbt_schema_version: get_dbt_schema_version("manifest", 12),
-                dbt_version: env!("CARGO_PKG_VERSION").to_string(),
+                dbt_version: dbt_common::version::dbt_version().to_string(),
                 generated_at: Utc::now(),
                 invocation_id: Some(invocation_id.to_string()),
                 invocation_started_at: Some(resolver_state.run_started_at.with_timezone(&Utc)),
@@ -143,7 +146,7 @@ pub fn build_manifest(invocation_id: &str, resolver_state: &ResolverState) -> Db
             project_name: resolver_state.root_project_name.clone(),
             adapter_type: resolver_state
                 .dbt_profile
-                .db_config
+                .default_db_config()
                 .adapter_type()
                 .to_string(),
             project_id: Some(format!(
@@ -164,11 +167,11 @@ pub fn build_manifest(invocation_id: &str, resolver_state: &ResolverState) -> Db
             .iter()
             .map(|(id, node)| {
                 (id.clone(), {
-                    let mut model_node: ManifestModel = (**node).clone().into();
+                    let mut model_node: Box<ManifestModel> = Box::new((**node).clone().into());
 
                     if is_public_model_from_publication(resolver_state, &model_node) {
-                        model_node.__common_attr__.path = PathBuf::new();
-                        model_node.__common_attr__.original_file_path = PathBuf::new();
+                        model_node.__common_attr__.path = DbtPath::new();
+                        model_node.__common_attr__.original_file_path = DbtPath::new();
                     } else {
                         let path_config = path_config_for_package(
                             resolver_state,
@@ -185,7 +188,7 @@ pub fn build_manifest(invocation_id: &str, resolver_state: &ResolverState) -> Db
                 })
             })
             .chain(resolver_state.nodes.tests.iter().map(|(id, node)| {
-                let mut test_node: ManifestDataTest = (**node).clone().into();
+                let mut test_node: Box<ManifestDataTest> = Box::new((**node).clone().into());
                 let path_config = path_config_for_package(
                     resolver_state,
                     &test_node.__common_attr__.package_name,
@@ -194,7 +197,7 @@ pub fn build_manifest(invocation_id: &str, resolver_state: &ResolverState) -> Db
                 (id.clone(), DbtNode::Test(test_node))
             }))
             .chain(resolver_state.nodes.snapshots.iter().map(|(id, node)| {
-                let mut snapshot_node: ManifestSnapshot = (**node).clone().into();
+                let mut snapshot_node: Box<ManifestSnapshot> = Box::new((**node).clone().into());
                 let path_config = path_config_for_package(
                     resolver_state,
                     &snapshot_node.__common_attr__.package_name,
@@ -208,7 +211,7 @@ pub fn build_manifest(invocation_id: &str, resolver_state: &ResolverState) -> Db
                 (id.clone(), DbtNode::Snapshot(snapshot_node))
             }))
             .chain(resolver_state.nodes.seeds.iter().map(|(id, node)| {
-                let mut seed_node: ManifestSeed = (**node).clone().into();
+                let mut seed_node: Box<ManifestSeed> = Box::new((**node).clone().into());
                 let path_config = path_config_for_package(
                     resolver_state,
                     &seed_node.__common_attr__.package_name,
@@ -222,7 +225,7 @@ pub fn build_manifest(invocation_id: &str, resolver_state: &ResolverState) -> Db
                 (id.clone(), DbtNode::Seed(seed_node))
             }))
             .chain(resolver_state.nodes.analyses.iter().map(|(id, node)| {
-                let mut analysis_node: ManifestAnalysis = (**node).clone().into();
+                let mut analysis_node: Box<ManifestAnalysis> = Box::new((**node).clone().into());
                 let path_config = path_config_for_package(
                     resolver_state,
                     &analysis_node.__common_attr__.package_name,
@@ -231,17 +234,26 @@ pub fn build_manifest(invocation_id: &str, resolver_state: &ResolverState) -> Db
                 normalize_manifest_patch_path(&mut analysis_node.__common_attr__, path_config);
                 (id.clone(), DbtNode::Analysis(analysis_node))
             }))
+            .chain(resolver_state.nodes.checks.iter().map(|(id, node)| {
+                let mut check_node: Box<ManifestCheck> = Box::new((**node).clone().into());
+                let path_config = path_config_for_package(
+                    resolver_state,
+                    &check_node.__common_attr__.package_name,
+                );
+                normalize_manifest_patch_path(&mut check_node.__common_attr__, path_config);
+                (id.clone(), DbtNode::Check(check_node))
+            }))
             // Note: Functions are now handled separately in the functions field, not in nodes
             .chain(resolver_state.operations.on_run_start.iter().map(|node| {
                 (
                     node.__common_attr__.unique_id.clone(),
-                    DbtNode::Operation((*node).clone().into_inner().into()),
+                    DbtNode::Operation(Box::new((*node).clone().into_inner().into())),
                 )
             }))
             .chain(resolver_state.operations.on_run_end.iter().map(|node| {
                 (
                     node.__common_attr__.unique_id.clone(),
-                    DbtNode::Operation((*node).clone().into_inner().into()),
+                    DbtNode::Operation(Box::new((*node).clone().into_inner().into())),
                 )
             }))
             .collect(),
@@ -379,8 +391,10 @@ pub fn build_manifest(invocation_id: &str, resolver_state: &ResolverState) -> Db
                 let mut manifest_group: ManifestGroup = (**group).clone().into();
                 let path_config =
                     path_config_for_package(resolver_state, &manifest_group.package_name);
-                manifest_group.path =
-                    strip_resource_path(&manifest_group.path, &path_config.model_paths);
+                manifest_group.path = DbtPath::from(strip_resource_path(
+                    &manifest_group.path,
+                    &path_config.model_paths,
+                ));
                 (id.clone(), manifest_group)
             })
             .collect(),
@@ -448,8 +462,11 @@ fn normalize_manifest_common_path(
     resource_paths: &[String],
 ) {
     let package_relative_path = strip_package_root_path(&common.path, path_config);
-    common.path = strip_resource_path(&package_relative_path, resource_paths);
-    common.original_file_path = strip_package_root_path(&common.original_file_path, path_config);
+    common.path = DbtPath::from(strip_resource_path(&package_relative_path, resource_paths));
+    common.original_file_path = DbtPath::from(strip_package_root_path(
+        &common.original_file_path,
+        path_config,
+    ));
 }
 
 /// dbt-core property resources may live under several configured roots.
@@ -459,8 +476,14 @@ fn normalize_manifest_common_attrs_property_path(
     path_config: &ManifestPathConfig,
 ) {
     let package_relative_path = strip_package_root_path(&common.path, path_config);
-    common.path = strip_property_resource_path(&package_relative_path, path_config);
-    common.original_file_path = strip_package_root_path(&common.original_file_path, path_config);
+    common.path = DbtPath::from(strip_property_resource_path(
+        &package_relative_path,
+        path_config,
+    ));
+    common.original_file_path = DbtPath::from(strip_package_root_path(
+        &common.original_file_path,
+        path_config,
+    ));
 }
 
 /// Same path normalization as property resources, for manifest nodes that use
@@ -470,8 +493,14 @@ fn normalize_manifest_materializable_property_path(
     path_config: &ManifestPathConfig,
 ) {
     let package_relative_path = strip_package_root_path(&common.path, path_config);
-    common.path = strip_property_resource_path(&package_relative_path, path_config);
-    common.original_file_path = strip_package_root_path(&common.original_file_path, path_config);
+    common.path = DbtPath::from(strip_property_resource_path(
+        &package_relative_path,
+        path_config,
+    ));
+    common.original_file_path = DbtPath::from(strip_package_root_path(
+        &common.original_file_path,
+        path_config,
+    ));
 }
 
 /// Analyses are special in dbt-core manifests: strip the configured analysis
@@ -483,11 +512,14 @@ fn normalize_manifest_analysis_path(
     let package_relative_path = strip_package_root_path(&common.path, path_config);
     let stripped = strip_resource_path(&package_relative_path, &path_config.analysis_paths);
     common.path = if stripped == package_relative_path {
-        stripped
+        DbtPath::from(stripped)
     } else {
-        PathBuf::from("analysis").join(stripped)
+        DbtPath::from("analysis").join(stripped)
     };
-    common.original_file_path = strip_package_root_path(&common.original_file_path, path_config);
+    common.original_file_path = DbtPath::from(strip_package_root_path(
+        &common.original_file_path,
+        path_config,
+    ));
 }
 
 /// dbt-core emits patch paths as package URIs (`package://path`).
@@ -499,10 +531,10 @@ fn normalize_manifest_patch_path(
         return;
     };
     let package_relative_patch_path = strip_package_root_path(patch_path, path_config);
-    common.patch_path = Some(package_uri_path(
+    common.patch_path = Some(DbtPath::from(package_uri_path(
         &common.package_name,
         &package_relative_patch_path,
-    ));
+    )));
 }
 
 /// Prefix bare paths with a package URI; leave existing URI-like paths alone.
@@ -525,20 +557,32 @@ fn package_uri_path(package_name: &str, path: &Path) -> PathBuf {
 fn normalize_docs_macro_path(docs_macro: &mut DbtDocsMacro, path_config: &ManifestPathConfig) {
     let package_relative_path = strip_package_root_path(&docs_macro.path, path_config);
     docs_macro.path = if path_config.docs_paths.is_empty() {
-        strip_default_docs_resource_path(&package_relative_path, path_config)
+        DbtPath::from(strip_default_docs_resource_path(
+            &package_relative_path,
+            path_config,
+        ))
     } else {
-        strip_resource_path(&package_relative_path, &path_config.docs_paths)
+        DbtPath::from(strip_resource_path(
+            &package_relative_path,
+            &path_config.docs_paths,
+        ))
     };
-    docs_macro.original_file_path =
-        strip_package_root_path(&docs_macro.original_file_path, path_config);
+    docs_macro.original_file_path = DbtPath::from(strip_package_root_path(
+        &docs_macro.original_file_path,
+        path_config,
+    ));
 }
 
 /// Sources keep property-file paths project-relative in dbt-core manifests.
 fn normalize_manifest_source_path(source: &mut ManifestSource, path_config: &ManifestPathConfig) {
-    source.__common_attr__.path =
-        strip_package_root_path(&source.__common_attr__.path, path_config);
-    source.__common_attr__.original_file_path =
-        strip_package_root_path(&source.__common_attr__.original_file_path, path_config);
+    source.__common_attr__.path = DbtPath::from(strip_package_root_path(
+        &source.__common_attr__.path,
+        path_config,
+    ));
+    source.__common_attr__.original_file_path = DbtPath::from(strip_package_root_path(
+        &source.__common_attr__.original_file_path,
+        path_config,
+    ));
 }
 
 /// Apply dbt-core's implicit docs search roots when `docs-paths` is omitted.
@@ -591,7 +635,7 @@ fn strip_resource_path_from_slices(path: &Path, resource_path_slices: &[&[String
 fn normalize_manifest_test_path(test: &mut ManifestDataTest, path_config: &ManifestPathConfig) {
     if is_generic_manifest_test(test) {
         if let Some(file_name) = test.__common_attr__.path.file_name() {
-            test.__common_attr__.path = PathBuf::from(file_name.to_os_string());
+            test.__common_attr__.path = DbtPath::from(file_name.to_os_string());
         }
     } else {
         normalize_manifest_common_path(
@@ -600,8 +644,10 @@ fn normalize_manifest_test_path(test: &mut ManifestDataTest, path_config: &Manif
             &path_config.test_paths,
         );
     }
-    test.__common_attr__.original_file_path =
-        strip_package_root_path(&test.__common_attr__.original_file_path, path_config);
+    test.__common_attr__.original_file_path = DbtPath::from(strip_package_root_path(
+        &test.__common_attr__.original_file_path,
+        path_config,
+    ));
 }
 
 /// Detect generic data tests after conversion into the manifest shape.
@@ -886,8 +932,10 @@ fn build_disabled_map(resolver_state: &ResolverState) -> BTreeMap<String, Vec<Ym
                     let mut manifest_group = ManifestGroup::from((**group).clone());
                     let path_config =
                         path_config_for_package(resolver_state, &manifest_group.package_name);
-                    manifest_group.path =
-                        strip_resource_path(&manifest_group.path, &path_config.model_paths);
+                    manifest_group.path = DbtPath::from(strip_resource_path(
+                        &manifest_group.path,
+                        &path_config.model_paths,
+                    ));
                     (
                         id.clone(),
                         vec![serialize_with_resource_type(
@@ -1125,7 +1173,7 @@ fn build_parent_and_child_maps(
     (parent_map, child_map)
 }
 
-pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -> Nodes {
+pub fn nodes_from_dbt_manifest(mut manifest: DbtManifest, dbt_quoting: DbtQuoting) -> Nodes {
     let mut nodes = Nodes::default();
 
     let adapter_type =
@@ -1138,13 +1186,27 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
 
     let source_default_quoting = default_dbt_quoting_for(adapter_type);
 
+    // A previous manifest carries its own `adapter_type` (just parsed above), which is the
+    // spelling authority for the alias-authored keys in that file -- so canonicalize
+    // `unrendered_config` the same way the parser does on the write side, or a manifest written
+    // by pre-fix Fusion (authored spelling) looks like a `state:modified` false positive against
+    // freshly parsed (canonical) config. Suppress-only and idempotent (see the callee's doc
+    // comment); on a duplicate the canonical spelling wins rather than erroring, since this is
+    // data we did not write this run.
+    let canonicalize_unrendered_config = |cfg: BTreeMap<String, YmlValue>| {
+        dbt_adapter_core::config_aliases::canonicalize_previous_manifest_config_keys(
+            adapter_type,
+            cfg,
+        )
+    };
+
     // Do not put disabled nodes into the nodes, because all things in Nodes object should be enabled.
-    for (unique_id, node) in manifest.nodes.clone() {
+    for (unique_id, node) in std::mem::take(&mut manifest.nodes) {
         match node {
             DbtNode::Model(model) => {
                 nodes.models.insert(
                     unique_id,
-                    Arc::new(manifest_model_to_dbt_model(model, &manifest, dbt_quoting)),
+                    Arc::new(manifest_model_to_dbt_model(*model, &manifest, dbt_quoting)),
                 );
             }
             DbtNode::Test(test) => {
@@ -1152,7 +1214,9 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                     unique_id,
                     Arc::new(DbtTest {
                         // TODO: persist the line/column info through the manifest as well
-                        defined_at: Some(test.__common_attr__.original_file_path.clone().into()),
+                        defined_at: Some(
+                            test.__common_attr__.original_file_path.to_path_buf().into(),
+                        ),
 
                         manifest_original_file_path: test
                             .__common_attr__
@@ -1171,7 +1235,7 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                                 // `generated_sql_file` field should really never be
                                 // None (see [ManifestDataTest])
                                 || test.__common_attr__.original_file_path.clone(),
-                                PathBuf::from,
+                                DbtPath::from,
                             ),
                             patch_path: test.__common_attr__.patch_path,
 
@@ -1183,13 +1247,20 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                             tags: test
                                 .config
                                 .tags
+                                .inner()
                                 .clone()
-                                .map(|tags| tags.into())
+                                .map(Into::into)
                                 .unwrap_or_default(),
                             classifiers: Default::default(),
                             meta: test.config.meta.clone().unwrap_or_default(),
                         },
                         __base_attr__: NodeBaseAttributes {
+                            adapter: adapter_type,
+                            // `propagate`, like `adapter`, never reaches the manifest, so a node
+                            // read back from one has no selection to recover -- the same reason
+                            // `adapter` falls back to the manifest's global `adapter_type` here.
+                            propagate: Vec::new(),
+                            effective_propagation_target: None,
                             database: test.__common_attr__.database,
                             schema: test.__common_attr__.schema,
                             alias: test.__base_attr__.alias,
@@ -1218,18 +1289,22 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                             sources: test.__base_attr__.sources,
                             functions: test.__base_attr__.functions,
                             metrics: test.__base_attr__.metrics,
-                            unrendered_config: test.__base_attr__.unrendered_config,
+                            unrendered_config: canonicalize_unrendered_config(
+                                test.__base_attr__.unrendered_config,
+                            ),
                         },
                         __test_attr__: DbtTestAttr {
                             column_name: test.column_name,
                             attached_node: test.attached_node,
+                            test_subject_unique_id: None,
                             test_metadata: test.test_metadata,
                             file_key_name: test.file_key_name,
                             introspection: IntrospectionKind::None,
                             original_name: None,
                             group: None,
+                            state: test.config.state.clone(),
                         },
-                        __adapter_attr__: AdapterAttr::from_config_and_dialect(
+                        __adapter_attr__: AdapterAttr::from_lazy_config_and_dialect(
                             &test.config.__warehouse_specific_config__,
                             AdapterType::from_str(&manifest.metadata.adapter_type)
                                 .expect("Unknown or unsupported adapter type"),
@@ -1276,12 +1351,15 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                                 .config
                                 .tags
                                 .clone()
-                                .map(|tags| tags.into())
+                                .map(Into::into)
                                 .unwrap_or_default(),
                             classifiers: Default::default(),
                             meta: snapshot.config.meta.clone().unwrap_or_default(),
                         },
                         __base_attr__: NodeBaseAttributes {
+                            adapter: adapter_type,
+                            propagate: Vec::new(),
+                            effective_propagation_target: None,
                             database: snapshot.__common_attr__.database,
                             schema: snapshot.__common_attr__.schema,
                             alias: snapshot.__base_attr__.alias,
@@ -1314,7 +1392,9 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                             sources: snapshot.__base_attr__.sources,
                             functions: snapshot.__base_attr__.functions,
                             metrics: snapshot.__base_attr__.metrics,
-                            unrendered_config: snapshot.__base_attr__.unrendered_config,
+                            unrendered_config: canonicalize_unrendered_config(
+                                snapshot.__base_attr__.unrendered_config,
+                            ),
                         },
                         __snapshot_attr__: DbtSnapshotAttr {
                             snapshot_meta_column_names: snapshot
@@ -1324,8 +1404,15 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                                 .unwrap_or_default(),
                             introspection: IntrospectionKind::None,
                             sync: snapshot.config.sync.clone(),
+                            state: snapshot.config.state.clone(),
+                            catalog_name: snapshot
+                                .config
+                                .__warehouse_specific_config__
+                                .catalog_name
+                                .clone(),
+                            table_format: snapshot.config.table_format.clone(),
                         },
-                        __adapter_attr__: AdapterAttr::from_config_and_dialect(
+                        __adapter_attr__: AdapterAttr::from_lazy_config_and_dialect(
                             &snapshot.config.__warehouse_specific_config__,
                             AdapterType::from_str(&manifest.metadata.adapter_type)
                                 .expect("Unknown or unsupported adapter type"),
@@ -1338,6 +1425,11 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                 );
             }
             DbtNode::Seed(seed) => {
+                let canonical_relation_adapter =
+                    canonical_relation_marker(seed.__base_attr__.canonical_relation_adapter);
+                let adapter = canonical_relation_adapter
+                    .map(|_| AdapterType::LakeCompute)
+                    .unwrap_or(adapter_type);
                 nodes.seeds.insert(
                     unique_id,
                     Arc::new(DbtSeed {
@@ -1354,16 +1446,14 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                             raw_code: seed.__base_attr__.raw_code,
                             checksum: seed.__base_attr__.checksum,
                             language: seed.__base_attr__.language,
-                            tags: seed
-                                .config
-                                .tags
-                                .clone()
-                                .map(|tags| tags.into())
-                                .unwrap_or_default(),
+                            tags: seed.config.tags.clone().map(Into::into).unwrap_or_default(),
                             classifiers: Default::default(),
                             meta: seed.config.meta.clone().unwrap_or_default(),
                         },
                         __base_attr__: NodeBaseAttributes {
+                            adapter,
+                            propagate: Vec::new(),
+                            effective_propagation_target: canonical_relation_adapter,
                             database: seed.__common_attr__.database,
                             schema: seed.__common_attr__.schema,
                             alias: seed.__base_attr__.alias,
@@ -1373,16 +1463,13 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                             static_analysis_off_reason: None,
                             compute: None,
                             enabled: seed.config.enabled.unwrap_or(true),
-                            quoting: seed
-                                .config
-                                .quoting
-                                .map(|mut quoting| {
-                                    quoting.default_to(&dbt_quoting);
-                                    quoting
-                                })
-                                .unwrap_or(dbt_quoting)
-                                .try_into()
-                                .expect("DbtQuoting should be set"),
+                            quoting: {
+                                let mut quoting = seed.config.quoting.unwrap_or_default();
+                                quoting.default_to(&dbt_quoting);
+                                quoting
+                                    .try_into()
+                                    .expect("DbtQuoting -> ResolvedQuoting conversion")
+                            },
                             quoting_ignore_case: false,
                             extended_model: false,
                             persist_docs: seed.config.persist_docs.clone(),
@@ -1392,7 +1479,9 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                             sources: seed.__base_attr__.sources,
                             functions: seed.__base_attr__.functions,
                             metrics: seed.__base_attr__.metrics,
-                            unrendered_config: seed.__base_attr__.unrendered_config,
+                            unrendered_config: canonicalize_unrendered_config(
+                                seed.__base_attr__.unrendered_config,
+                            ),
                         },
                         __seed_attr__: DbtSeedAttr {
                             quote_columns: seed.config.quote_columns.unwrap_or_default(),
@@ -1410,15 +1499,20 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
             DbtNode::Function(function) => {
                 nodes.functions.insert(
                     unique_id,
-                    Arc::new(manifest_function_to_dbt_function(function, dbt_quoting)),
+                    Arc::new(manifest_function_to_dbt_function(
+                        *function,
+                        dbt_quoting,
+                        adapter_type,
+                    )),
                 );
             }
             DbtNode::Analysis(analysis) => {
                 let config = analysis.config;
                 let tags = config
                     .tags
+                    .inner()
                     .clone()
-                    .map(|tags| tags.into())
+                    .map(Into::into)
                     .unwrap_or_default();
                 let meta = config.meta.clone().unwrap_or_default();
 
@@ -1453,6 +1547,9 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                             meta,
                         },
                         __base_attr__: NodeBaseAttributes {
+                            adapter: adapter_type,
+                            propagate: Vec::new(),
+                            effective_propagation_target: None,
                             database: analysis.__common_attr__.database,
                             schema: analysis.__common_attr__.schema,
                             alias: analysis.__base_attr__.alias,
@@ -1488,6 +1585,85 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                     }),
                 );
             }
+            DbtNode::Check(check) => {
+                let config = check.config;
+                let tags = config
+                    .tags
+                    .inner()
+                    .clone()
+                    .map(Into::into)
+                    .unwrap_or_default();
+                let meta = config.meta.clone().unwrap_or_default();
+
+                let recalculated_checksum = match check.__base_attr__.raw_code.clone() {
+                    Some(raw_code) => {
+                        let normalized_raw_code = normalize_sql(&raw_code);
+                        recalculate_checksum(
+                            Some(normalized_raw_code.as_str()),
+                            check.__base_attr__.checksum.clone(),
+                        )
+                    }
+                    None => check.__base_attr__.checksum.clone(),
+                };
+                nodes.checks.insert(
+                    unique_id,
+                    Arc::new(DbtCheck {
+                        __common_attr__: CommonAttributes {
+                            unique_id: check.__common_attr__.unique_id,
+                            name: check.__common_attr__.name,
+                            package_name: check.__common_attr__.package_name,
+                            path: check.__common_attr__.path,
+                            name_span: Span::default(),
+                            original_file_path: check.__common_attr__.original_file_path,
+                            patch_path: check.__common_attr__.patch_path,
+                            fqn: check.__common_attr__.fqn,
+                            description: check.__common_attr__.description,
+                            raw_code: check.__base_attr__.raw_code,
+                            checksum: recalculated_checksum,
+                            language: check.__base_attr__.language,
+                            tags,
+                            classifiers: Default::default(),
+                            meta,
+                        },
+                        __base_attr__: NodeBaseAttributes {
+                            adapter: adapter_type,
+                            propagate: Vec::new(),
+                            effective_propagation_target: None,
+                            // A check has no relation, so these stay as written (empty) rather
+                            // than being defaulted from the target.
+                            database: check.__common_attr__.database,
+                            schema: check.__common_attr__.schema,
+                            alias: check.__base_attr__.alias,
+                            relation_name: check.__base_attr__.relation_name,
+                            materialized: DbtMaterialization::Analysis,
+                            static_analysis: Default::default(),
+                            enabled: check.enabled,
+                            static_analysis_off_reason: None,
+                            compute: None,
+                            extended_model: false,
+                            quoting: dbt_quoting.try_into().expect("DbtQuoting should be set"),
+                            quoting_ignore_case: false,
+                            persist_docs: None,
+                            columns: check.__base_attr__.columns,
+                            depends_on: check.__base_attr__.depends_on,
+                            refs: check.__base_attr__.refs,
+                            sources: check.__base_attr__.sources,
+                            metrics: check.__base_attr__.metrics,
+                            functions: check.__base_attr__.functions,
+                            unrendered_config: check.__base_attr__.unrendered_config,
+                        },
+                        __check_attr__: DbtCheckAttr {
+                            // Neither field is carried by `ManifestCheck`. A node reconstructed from
+                            // a manifest is only ever *compared* (`--state`), never executed or
+                            // scheduled — execution reads the rendered SQL and scheduling reads the
+                            // table list, and both of those paths come from a fresh resolve or the
+                            // parse cache, which do round-trip them.
+                            compiled_sql: None,
+                        },
+                        deprecated_config: config,
+                    }),
+                );
+            }
         }
     }
     for (unique_id, source) in manifest.sources {
@@ -1511,13 +1687,17 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                     tags: source
                         .config
                         .tags
+                        .inner()
                         .clone()
-                        .map(|tags| tags.into())
+                        .map(Into::into)
                         .unwrap_or_default(),
                     classifiers: Default::default(),
                     meta: source.config.meta.clone().unwrap_or_default(),
                 },
                 __base_attr__: NodeBaseAttributes {
+                    adapter: adapter_type,
+                    propagate: Vec::new(),
+                    effective_propagation_target: None,
                     database: source.__common_attr__.database,
                     schema: source.__common_attr__.schema,
                     alias: source.identifier.clone(),
@@ -1545,7 +1725,7 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                     sources: vec![],
                     functions: vec![],
                     metrics: vec![],
-                    unrendered_config: source.unrendered_config,
+                    unrendered_config: canonicalize_unrendered_config(source.unrendered_config),
                 },
                 __source_attr__: DbtSourceAttr {
                     identifier: source.identifier,
@@ -1561,6 +1741,11 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                     unrendered_database: source.unrendered_database,
                     unrendered_schema: source.unrendered_schema,
                     external: source.external,
+                    catalog_name: source
+                        .config
+                        .__warehouse_specific_config__
+                        .catalog_name
+                        .clone(),
                 },
                 deprecated_config: source.config,
                 __other__: source.__other__,
@@ -1589,6 +1774,9 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                     meta: IndexMap::new(),
                 },
                 __base_attr__: NodeBaseAttributes {
+                    adapter: adapter_type,
+                    propagate: Vec::new(),
+                    effective_propagation_target: None,
                     database: "".to_string(),
                     schema: "".to_string(),
                     alias: "".to_string(),
@@ -1616,7 +1804,9 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                     maturity: exposure.maturity,
                     type_: exposure.type_,
                     url: exposure.url,
-                    unrendered_config: exposure.__base_attr__.unrendered_config,
+                    unrendered_config: canonicalize_unrendered_config(
+                        exposure.__base_attr__.unrendered_config,
+                    ),
                     created_at: exposure.__base_attr__.created_at,
                 },
                 deprecated_config: exposure.config,
@@ -1643,13 +1833,17 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                     tags: unit_test
                         .config
                         .tags
+                        .inner()
                         .clone()
-                        .map(|tags| tags.into())
+                        .map(Into::into)
                         .unwrap_or_default(),
                     classifiers: Default::default(),
                     meta: unit_test.config.meta.clone().unwrap_or_default(),
                 },
                 __base_attr__: NodeBaseAttributes {
+                    adapter: adapter_type,
+                    propagate: Vec::new(),
+                    effective_propagation_target: None,
                     database: unit_test.__common_attr__.database,
                     schema: unit_test.__common_attr__.schema,
                     alias: unit_test.__base_attr__.alias,
@@ -1691,12 +1885,24 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
     for (unique_id, semantic_model) in manifest.semantic_models {
         // TODO: I don't like the inconsistency of using From trait here,
         // although it seems everything should be refactored to use that instead
+        let mut dbt_semantic_model: crate::schemas::manifest::DbtSemanticModel =
+            semantic_model.into();
+        dbt_semantic_model.__semantic_model_attr__.unrendered_config =
+            canonicalize_unrendered_config(
+                dbt_semantic_model.__semantic_model_attr__.unrendered_config,
+            );
         nodes
             .semantic_models
-            .insert(unique_id, Arc::new(semantic_model.into()));
+            .insert(unique_id, Arc::new(dbt_semantic_model));
     }
-    for (_unique_id, _metric) in manifest.metrics {
-        // TODO: insert DbtMetric into node.metrics
+    for (unique_id, metric) in manifest.metrics {
+        // Load previous-state metrics so `state:modified` can compare them. Without this,
+        // `previous_node_for` never finds a metric and every metric is unconditionally
+        // reported as modified (dbt-core#15513).
+        let mut dbt_metric: crate::schemas::manifest::DbtMetric = metric.into();
+        dbt_metric.__metric_attr__.unrendered_config =
+            canonicalize_unrendered_config(dbt_metric.__metric_attr__.unrendered_config);
+        nodes.metrics.insert(unique_id, Arc::new(dbt_metric));
     }
     for (unique_id, saved_query) in manifest.saved_queries {
         nodes.saved_queries.insert(
@@ -1718,13 +1924,17 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                     tags: saved_query
                         .config
                         .tags
+                        .inner()
                         .clone()
-                        .map(|tags| tags.into())
+                        .map(Into::into)
                         .unwrap_or_default(),
                     classifiers: Default::default(),
                     meta: saved_query.config.meta.clone().unwrap_or_default(),
                 },
                 __base_attr__: NodeBaseAttributes {
+                    adapter: adapter_type,
+                    propagate: Vec::new(),
+                    effective_propagation_target: None,
                     database: "".to_string(),
                     schema: "".to_string(),
                     alias: "".to_string(),
@@ -1751,7 +1961,9 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                     exports: saved_query.exports,
                     label: saved_query.label,
                     metadata: saved_query.metadata,
-                    unrendered_config: saved_query.__base_attr__.unrendered_config,
+                    unrendered_config: canonicalize_unrendered_config(
+                        saved_query.__base_attr__.unrendered_config,
+                    ),
                     created_at: saved_query.__base_attr__.created_at,
                     group: saved_query.group,
                     cache: saved_query.config.cache.clone(),
@@ -1783,6 +1995,9 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                     meta: IndexMap::new(),
                 },
                 __base_attr__: NodeBaseAttributes {
+                    adapter: adapter_type,
+                    propagate: Vec::new(),
+                    effective_propagation_target: None,
                     database: "".to_string(),
                     schema: "".to_string(),
                     alias: "".to_string(),
@@ -1813,7 +2028,11 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
     for (unique_id, function) in manifest.functions {
         nodes.functions.insert(
             unique_id,
-            Arc::new(manifest_function_to_dbt_function(function, dbt_quoting)),
+            Arc::new(manifest_function_to_dbt_function(
+                function,
+                dbt_quoting,
+                adapter_type,
+            )),
         );
     }
 
@@ -1831,6 +2050,22 @@ pub fn manifest_model_to_dbt_model(
     manifest: &DbtManifest,
     dbt_quoting: DbtQuoting,
 ) -> DbtModel {
+    // A manifest records no per-node adapter, so a loaded node runs where the run
+    // that produced the manifest ran. `canonical_relation_adapter` (a Databricks or BigQuery
+    // propagation target) is only written for Lake Compute nodes, so it restores that adapter
+    // explicitly.
+    let adapter_type =
+        AdapterType::from_str(&manifest.metadata.adapter_type).unwrap_or_else(|_| {
+            panic!(
+                "Invalid adapter_type in manifest {}",
+                &manifest.metadata.adapter_type
+            )
+        });
+    let canonical_relation_adapter =
+        canonical_relation_marker(model.__base_attr__.canonical_relation_adapter);
+    let adapter = canonical_relation_adapter
+        .map(|_| AdapterType::LakeCompute)
+        .unwrap_or(adapter_type);
     let database = model.__common_attr__.database;
     let schema = model.__common_attr__.schema;
     let alias = model.__base_attr__.alias;
@@ -1852,26 +2087,15 @@ pub fn manifest_model_to_dbt_model(
         custom_granularities: ts.custom_granularities.unwrap_or_default(),
     });
 
-    // Only SQL models should have whitespace/case normalization applied when recalculating checksums.
-    // Python models' checksums are based on the original file contents; applying SQL normalization
-    // would incorrectly mark them as modified under `state:*` selectors when deferring to a
-    // dbt-core-produced manifest.
-    let should_normalize_sql = model
-        .__base_attr__
-        .language
-        .as_deref()
-        .map(|l| l.eq_ignore_ascii_case("sql"))
-        .unwrap_or(true);
-
-    let recalculated_checksum = match (should_normalize_sql, model.__base_attr__.raw_code.clone()) {
-        (true, Some(raw_code)) => {
+    let recalculated_checksum = match model.__base_attr__.raw_code.clone() {
+        Some(raw_code) => {
             let normalized_raw_code = normalize_sql(&raw_code);
             recalculate_checksum(
                 Some(normalized_raw_code.as_str()),
                 model.__base_attr__.checksum.clone(),
             )
         }
-        _ => model.__base_attr__.checksum.clone(),
+        None => model.__base_attr__.checksum.clone(),
     };
 
     DbtModel {
@@ -1893,11 +2117,14 @@ pub fn manifest_model_to_dbt_model(
                 .config
                 .classifiers
                 .clone()
-                .map(|c| c.into())
+                .map(Into::into)
                 .unwrap_or_default(),
             meta: model.config.meta.clone().unwrap_or_default(),
         },
         __base_attr__: NodeBaseAttributes {
+            adapter,
+            propagate: Vec::new(),
+            effective_propagation_target: canonical_relation_adapter,
             database,
             schema,
             alias,
@@ -1915,7 +2142,9 @@ pub fn manifest_model_to_dbt_model(
             quoting: {
                 let mut quoting = model.config.quoting.unwrap_or_default();
                 quoting.default_to(&dbt_quoting);
-                quoting.try_into().expect("DbtQuoting should be set")
+                quoting
+                    .try_into()
+                    .expect("DbtQuoting -> ResolvedQuoting conversion")
             },
             quoting_ignore_case: false,
             persist_docs: model.config.persist_docs.clone(),
@@ -1925,15 +2154,31 @@ pub fn manifest_model_to_dbt_model(
             sources: model.__base_attr__.sources,
             functions: model.__base_attr__.functions,
             metrics: model.__base_attr__.metrics,
-            unrendered_config: model.__base_attr__.unrendered_config,
+            // See `nodes_from_dbt_manifest`'s `canonicalize_unrendered_config` for why: this
+            // model's own `adapter_type` (just computed above) is the spelling authority for the
+            // previous manifest's alias-authored keys.
+            unrendered_config:
+                dbt_adapter_core::config_aliases::canonicalize_previous_manifest_config_keys(
+                    adapter_type,
+                    model.__base_attr__.unrendered_config,
+                ),
         },
         __model_attr__: DbtModelAttr {
-            access: model.config.access.clone().unwrap_or_default(),
+            // `config.access` first, node-level `access` as a fallback: dbt-core mirrors the two
+            // on write but lets the config key win, and `same_ref_representation` compares this
+            // field against its `self.access` — the node attribute, which a manifest may carry
+            // alone.
+            access: model
+                .config
+                .access
+                .clone()
+                .or_else(|| model.access.clone())
+                .unwrap_or_default(),
             group: model.config.group.clone(),
             contract: model.config.contract.clone(),
             incremental_strategy: model.config.incremental_strategy.clone(),
-            freshness: model.config.freshness.clone(),
-            state: model.config.state.clone(),
+            freshness: model.config.__rare_freshness__.freshness.clone(),
+            state: model.config.__rare_freshness__.state.clone(),
             introspection: IntrospectionKind::None,
             version: model.version,
             latest_version: model.latest_version,
@@ -1944,9 +2189,10 @@ pub fn manifest_model_to_dbt_model(
             event_time: model.config.event_time.clone(),
             catalog_name: model.config.catalog_name.clone(),
             table_format: model.config.table_format.clone(),
-            sync: model.config.sync.clone(),
+            sync: model.config.__rare_python__.sync.clone(),
+            compiled_code: None,
         },
-        __adapter_attr__: AdapterAttr::from_config_and_dialect(
+        __adapter_attr__: AdapterAttr::from_lazy_config_and_dialect(
             &model.config.__warehouse_specific_config__,
             AdapterType::from_str(&manifest.metadata.adapter_type)
                 .expect("Unknown or unsupported adapter type"),
@@ -1961,6 +2207,7 @@ pub fn manifest_model_to_dbt_model(
 pub fn manifest_function_to_dbt_function(
     function: ManifestFunction,
     dbt_quoting: DbtQuoting,
+    adapter_type: AdapterType,
 ) -> DbtFunction {
     let recalculated_checksum = match function.__base_attr__.raw_code.clone() {
         Some(raw_code) => {
@@ -1991,13 +2238,17 @@ pub fn manifest_function_to_dbt_function(
             tags: function
                 .config
                 .tags
+                .inner()
                 .clone()
-                .map(|tags| tags.into())
+                .map(Into::into)
                 .unwrap_or_default(),
             classifiers: Default::default(),
             meta: function.config.meta.clone().unwrap_or_default(),
         },
         __base_attr__: NodeBaseAttributes {
+            adapter: adapter_type,
+            propagate: Vec::new(),
+            effective_propagation_target: None,
             database: function.__common_attr__.database,
             schema: function.__common_attr__.schema,
             alias: function.__base_attr__.alias,
@@ -2026,7 +2277,12 @@ pub fn manifest_function_to_dbt_function(
             sources: function.__base_attr__.sources,
             functions: function.__base_attr__.functions,
             metrics: function.__base_attr__.metrics,
-            unrendered_config: function.__base_attr__.unrendered_config,
+            // See `nodes_from_dbt_manifest`'s `canonicalize_unrendered_config` for why.
+            unrendered_config:
+                dbt_adapter_core::config_aliases::canonicalize_previous_manifest_config_keys(
+                    adapter_type,
+                    function.__base_attr__.unrendered_config,
+                ),
         },
         __function_attr__: DbtFunctionAttr {
             access: function.access,
@@ -2035,6 +2291,7 @@ pub fn manifest_function_to_dbt_function(
             on_configuration_change: function.on_configuration_change,
             returns: function.returns,
             arguments: function.arguments,
+            overloads: function.overloads,
         },
         deprecated_config: function.config,
         __other__: function.__other__,
@@ -2042,6 +2299,11 @@ pub fn manifest_function_to_dbt_function(
 }
 
 /// Recalculate checksum for a snapshot/model based on normalized raw code.
+///
+/// Callers normalize `raw_code` the same way for SQL and Python models
+/// (matching dbt-core 1.12+), so deferred-manifest checksums are comparable
+/// regardless of which dbt-core/Fusion version produced the manifest.
+///
 /// If the normalized code is missing, use the original checksum.
 /// If the normalized code is the legacy `--placeholder--` sentinel (older Fusion
 /// versions serialized this instead of the verbatim body, e.g. in deferred/
@@ -2062,6 +2324,8 @@ pub fn recalculate_checksum(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schemas::common::ResolvedQuoting;
+    use crate::schemas::manifest::ManifestModelConfig;
     use crate::schemas::manifest::operation::DbtOperation;
     use crate::schemas::{CommonAttributes, Nodes};
     use crate::state::Operations;
@@ -2084,7 +2348,9 @@ mod tests {
             saved_queries: BTreeMap::new(),
             groups: BTreeMap::new(),
             functions: BTreeMap::new(),
+            checks: BTreeMap::new(),
             macros: BTreeMap::new(),
+            injected: BTreeMap::new(),
             project_name: None,
         }
     }
@@ -2098,6 +2364,7 @@ mod tests {
                 ..Default::default()
             },
             __base_attr__: NodeBaseAttributes {
+                adapter: AdapterType::Snowflake,
                 database: "db".to_string(),
                 schema: "schema".to_string(),
                 depends_on: NodeDependsOn {
@@ -2127,6 +2394,168 @@ mod tests {
             },
             __other__: BTreeMap::new(),
         })
+    }
+
+    /// dbt-core's `ModelNode.same_ref_representation` (dbt-mantle
+    /// `core/dbt/contracts/graph/nodes.py:684-691`) compares `self.access` — the NODE attribute —
+    /// so a manifest carrying only that one must not read back as `Protected`, which
+    /// `DbtModel::same_ref_representation` would report as modified against an unchanged project.
+    #[test]
+    fn manifest_model_access_falls_back_to_node_attribute() {
+        let quoting = DbtQuoting {
+            database: Some(false),
+            identifier: Some(false),
+            schema: Some(false),
+            snowflake_ignore_case: Some(false),
+        };
+        let manifest = DbtManifest {
+            metadata: ManifestMetadata {
+                adapter_type: "snowflake".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let to_dbt_model = |model: ManifestModel| {
+            manifest_model_to_dbt_model(model, &manifest, quoting)
+                .__model_attr__
+                .access
+        };
+
+        // Node-level only: the fallback carries it through.
+        let node_only = ManifestModel {
+            access: Some(Access::Public),
+            ..Default::default()
+        };
+        assert_eq!(to_dbt_model(node_only), Access::Public);
+
+        // Both present: `config.access` wins, matching dbt-core, where
+        // `update_parsed_node_config` overwrites `node.access` from the config dict.
+        let both = ManifestModel {
+            access: Some(Access::Public),
+            config: ManifestModelConfig {
+                access: Some(Access::Private),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(to_dbt_model(both), Access::Private);
+
+        // Neither: dbt-core's `protected` default.
+        assert_eq!(to_dbt_model(ManifestModel::default()), Access::Protected);
+    }
+
+    #[test]
+    fn manifest_relation_target_restores_lake_compute_nodes() {
+        let manifest = DbtManifest {
+            metadata: ManifestMetadata {
+                adapter_type: "snowflake".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let quoting = DbtQuoting {
+            database: Some(false),
+            identifier: Some(false),
+            schema: Some(false),
+            snowflake_ignore_case: Some(false),
+        };
+
+        for target in [AdapterType::Bigquery, AdapterType::Databricks] {
+            let mut canonical = ManifestModel::default();
+            canonical.__base_attr__.canonical_relation_adapter = Some(target);
+            let rehydrated = manifest_model_to_dbt_model(canonical, &manifest, quoting);
+            assert_eq!(rehydrated.__base_attr__.adapter, AdapterType::LakeCompute);
+            assert_eq!(
+                rehydrated.__base_attr__.effective_propagation_target,
+                Some(target)
+            );
+
+            assert_eq!(rehydrated.__base_attr__.quoting, ResolvedQuoting::falses());
+
+            let mut seed = ManifestSeed {
+                __common_attr__: Default::default(),
+                __base_attr__: Default::default(),
+                config: Default::default(),
+                root_path: None,
+                __other__: Default::default(),
+            };
+            seed.__base_attr__.canonical_relation_adapter = Some(target);
+            let seed_manifest = DbtManifest {
+                metadata: ManifestMetadata {
+                    adapter_type: "snowflake".to_string(),
+                    ..Default::default()
+                },
+                nodes: [(
+                    "seed.root_project.orders".to_string(),
+                    DbtNode::Seed(Box::new(seed)),
+                )]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            };
+            let seed = nodes_from_dbt_manifest(seed_manifest, quoting)
+                .seeds
+                .into_iter()
+                .next()
+                .map(|(_, seed)| seed)
+                .expect("manifest seed should be rehydrated");
+            assert_eq!(seed.__base_attr__.adapter, AdapterType::LakeCompute);
+            assert_eq!(
+                seed.__base_attr__.effective_propagation_target,
+                Some(target)
+            );
+            assert_eq!(seed.__base_attr__.quoting, ResolvedQuoting::falses());
+        }
+
+        let legacy = ManifestModel::default();
+        let legacy = manifest_model_to_dbt_model(legacy, &manifest, quoting);
+        assert_eq!(legacy.__base_attr__.adapter, AdapterType::Snowflake);
+        assert_eq!(legacy.__base_attr__.effective_propagation_target, None);
+    }
+
+    /// A previous manifest is data this run did not write, so a node carrying both an alias and
+    /// its canonical spelling in `unrendered_config` (e.g. a hand-edited or foreign manifest) must
+    /// merge to exactly one key on read, deterministically, rather than erroring the way parsing a
+    /// project we control does (`canonicalize_config_keys`'s `DuplicateAliasKey`).
+    #[test]
+    fn manifest_model_unrendered_config_merges_duplicate_alias_deterministically() {
+        let quoting = DbtQuoting {
+            database: Some(false),
+            identifier: Some(false),
+            schema: Some(false),
+            snowflake_ignore_case: Some(false),
+        };
+        let manifest = DbtManifest {
+            metadata: ManifestMetadata {
+                adapter_type: "databricks".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut unrendered_config = BTreeMap::new();
+        unrendered_config.insert(
+            "catalog".to_string(),
+            YmlValue::string("alias_value".to_string()),
+        );
+        unrendered_config.insert(
+            "database".to_string(),
+            YmlValue::string("canonical_value".to_string()),
+        );
+        let model = ManifestModel {
+            __base_attr__: crate::schemas::manifest::manifest_nodes::ManifestNodeBaseAttributes {
+                unrendered_config,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let dbt_model = manifest_model_to_dbt_model(model, &manifest, quoting);
+
+        assert_eq!(dbt_model.__base_attr__.unrendered_config.len(), 1);
+        assert_eq!(
+            dbt_model.__base_attr__.unrendered_config.get("database"),
+            Some(&YmlValue::string("canonical_value".to_string()))
+        );
     }
 
     #[test]

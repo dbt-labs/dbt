@@ -1,7 +1,10 @@
 use crate::AdapterResponse;
 use crate::adapter::adapter_impl::AdapterImpl;
-use std::collections::HashMap;
+use crate::connection::ConnectionGuard;
+use crate::engine::Options;
+use adbc_core::options::OptionValue;
 
+use dbt_adbc::QueryCtx;
 use dbt_adbc::bigquery::{
     CREATE_BATCH_REQ_BATCH_ID, CREATE_BATCH_REQ_BATCH_YML, CREATE_BATCH_REQ_PARENT,
     CREATE_NOTEBOOK_EXECUTE_JOB_REQ_GSC_BUCKET, CREATE_NOTEBOOK_EXECUTE_JOB_REQ_GSC_PATH,
@@ -12,11 +15,11 @@ use dbt_adbc::bigquery::{
     DATAPROC_SUBMIT_JOB_REQ_CLUSTER_NAME, DATAPROC_SUBMIT_JOB_REQ_GCS_PATH, WRITE_GCS_BUCKET,
     WRITE_GCS_CONTENT, WRITE_GCS_OBJECT_NAME,
 };
-use dbt_adbc::{Connection, QueryCtx};
 use dbt_common::cancellation::CancellationToken;
 use dbt_common::{AdapterError, AdapterErrorKind, AdapterResult};
 use dbt_yaml::Value::Mapping;
 use dbt_yaml::{Error, Value as YmlValue};
+use minijinja::value::Object;
 use minijinja::{State, Value};
 use uuid::Uuid;
 
@@ -30,10 +33,10 @@ enum SubmissionMethod {
     BigFrames,
 }
 
-pub struct JobContext<'a> {
+pub struct JobContext<'a, 'c> {
     pub adapter: &'a AdapterImpl,
     pub ctx: &'a QueryCtx,
-    pub conn: &'a mut dyn Connection,
+    pub conn: &'a mut ConnectionGuard<'c>,
     pub config: &'a Value,
     pub token: CancellationToken,
 }
@@ -78,7 +81,7 @@ impl SubmissionMethod {
 pub fn submit_python_job(
     adapter: &AdapterImpl,
     ctx: &QueryCtx,
-    conn: &'_ mut dyn Connection,
+    conn: &mut ConnectionGuard<'_>,
     _state: &State,
     model: &Value,
     compiled_code: &str,
@@ -148,8 +151,21 @@ pub fn submit_python_job(
     )
     .ok_or_else(|| AdapterError::new(AdapterErrorKind::Internal, "Invalid submission method"))?;
 
-    let job_execution_timeout = adapter
+    let enforce_job_config = adapter
+        .behavior_object()
+        .get_value(&Value::from("bigquery_enforce_job_config"))
+        .is_some_and(|flag| flag.is_true());
+    let timeout_key = if adapter
         .get_db_config("job_execution_timeout_seconds")
+        .is_none()
+        && enforce_job_config
+    {
+        "timeout_seconds"
+    } else {
+        "job_execution_timeout_seconds"
+    };
+    let job_execution_timeout = adapter
+        .get_db_config(timeout_key)
         .map(|v| v.to_string())
         .map(|v| {
             v.parse::<i64>()
@@ -190,16 +206,20 @@ pub fn submit_python_job(
     let model_file_name = format!("{}/{}.py", schema, alias);
     let gcs_path = format!("gs://{}/{}", &gcs_bucket, model_file_name);
 
-    let options: HashMap<_, _> = vec![
-        (WRITE_GCS_BUCKET.to_string(), gcs_bucket.clone()),
+    let options: Options = vec![
+        (
+            WRITE_GCS_BUCKET.to_string(),
+            OptionValue::String(gcs_bucket.clone()),
+        ),
         (
             WRITE_GCS_OBJECT_NAME.to_string(),
-            model_file_name.to_string(),
+            OptionValue::String(model_file_name.to_string()),
         ),
-        (WRITE_GCS_CONTENT.to_string(), compiled_code),
-    ]
-    .into_iter()
-    .collect();
+        (
+            WRITE_GCS_CONTENT.to_string(),
+            OptionValue::String(compiled_code),
+        ),
+    ];
 
     adapter.execute(
         None,
@@ -290,24 +310,28 @@ fn submit_cluster_job(
             )
         })?;
 
-    let options: HashMap<_, _> = vec![
-        (DATAPROC_REGION.to_string(), params.region.to_string()),
-        (DATAPROC_PROJECT.to_string(), params.project.to_string()),
+    let options: Options = vec![
+        (
+            DATAPROC_REGION.to_string(),
+            OptionValue::String(params.region.to_string()),
+        ),
+        (
+            DATAPROC_PROJECT.to_string(),
+            OptionValue::String(params.project.to_string()),
+        ),
         (
             DATAPROC_POOLING_TIMEOUT.to_string(),
-            params.timeout.to_string(),
+            OptionValue::Int(params.timeout),
         ),
         (
             DATAPROC_SUBMIT_JOB_REQ_CLUSTER_NAME.to_string(),
-            dataproc_cluster_name,
+            OptionValue::String(dataproc_cluster_name),
         ),
         (
             DATAPROC_SUBMIT_JOB_REQ_GCS_PATH.to_string(),
-            params.gcs_path.to_string(),
+            OptionValue::String(params.gcs_path.to_string()),
         ),
-    ]
-    .into_iter()
-    .collect();
+    ];
 
     let response = job_ctx.adapter.execute(
         None,
@@ -342,24 +366,31 @@ fn submit_serverless_job(
         dataproc_batch_config,
     )?;
 
-    let options: HashMap<_, _> = vec![
-        (DATAPROC_REGION.to_string(), params.region.to_string()),
+    let options: Options = vec![
+        (
+            DATAPROC_REGION.to_string(),
+            OptionValue::String(params.region.to_string()),
+        ),
         (
             CREATE_BATCH_REQ_PARENT.to_string(),
-            format!("projects/{}/locations/{}", params.project, params.region),
+            OptionValue::String(format!(
+                "projects/{}/locations/{}",
+                params.project, params.region
+            )),
         ),
-        (CREATE_BATCH_REQ_BATCH_YML.to_string(), batch),
+        (
+            CREATE_BATCH_REQ_BATCH_YML.to_string(),
+            OptionValue::String(batch),
+        ),
         (
             CREATE_BATCH_REQ_BATCH_ID.to_string(),
-            params.batch_id.to_string(),
+            OptionValue::String(params.batch_id.to_string()),
         ),
         (
             DATAPROC_POOLING_TIMEOUT.to_string(),
-            params.timeout.to_string(),
+            OptionValue::Int(params.timeout),
         ),
-    ]
-    .into_iter()
-    .collect();
+    ];
 
     let response = job_ctx.adapter.execute(
         None,
@@ -441,52 +472,53 @@ fn submit_bigframes_job(
         .ok()
         .and_then(|v| v.as_i64().map(|u| u.to_string()));
 
-    let mut options: HashMap<_, _> = vec![
+    let mut options: Options = vec![
         (
             CREATE_NOTEBOOK_EXECUTE_JOB_REQ_GSC_PATH.to_string(),
-            params.gcs_path.to_string(),
+            OptionValue::String(params.gcs_path.to_string()),
         ),
         (
             CREATE_NOTEBOOK_EXECUTE_JOB_REQ_MODEL_FILE_NAME.to_string(),
-            params.model_file_name.to_string(),
+            OptionValue::String(params.model_file_name.to_string()),
         ),
         (
             CREATE_NOTEBOOK_EXECUTE_JOB_REQ_MODEL_NAME.to_string(),
-            params.model_name.to_string(),
+            OptionValue::String(params.model_name.to_string()),
         ),
         (
             CREATE_NOTEBOOK_EXECUTE_JOB_REQ_GSC_BUCKET.to_string(),
-            params.gsc_bucket.to_string(),
+            OptionValue::String(params.gsc_bucket.to_string()),
         ),
         (
             CREATE_NOTEBOOK_EXECUTE_JOB_REQ_PARENT.to_string(),
-            format!("projects/{}/locations/{}", params.project, params.region),
+            OptionValue::String(format!(
+                "projects/{}/locations/{}",
+                params.project, params.region
+            )),
         ),
         (
             CREATE_NOTEBOOK_EXECUTE_JOB_REQ_PROJECT.to_string(),
-            params.project.to_string(),
+            OptionValue::String(params.project.to_string()),
         ),
         (
             CREATE_NOTEBOOK_EXECUTE_JOB_REQ_REGION.to_string(),
-            params.region.to_string(),
+            OptionValue::String(params.region.to_string()),
         ),
         (
             CREATE_BATCH_REQ_BATCH_ID.to_string(),
-            params.batch_id.to_string(),
+            OptionValue::String(params.batch_id.to_string()),
         ),
         (
             DATAPROC_POOLING_TIMEOUT.to_string(),
-            params.timeout.to_string(),
+            OptionValue::Int(params.timeout),
         ),
-    ]
-    .into_iter()
-    .collect();
+    ];
 
     if let Some(notebook_template_id) = notebook_template_id {
-        options.insert(
+        options.push((
             CREATE_NOTEBOOK_EXECUTE_JOB_REQ_TEMPLATE_ID.to_string(),
-            notebook_template_id,
-        );
+            OptionValue::String(notebook_template_id),
+        ));
     }
 
     let response = job_ctx.adapter.execute(

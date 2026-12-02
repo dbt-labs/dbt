@@ -1,16 +1,21 @@
 use crate::adapter::adapter_impl::{AdapterImpl, get_bool_config, quote_ident};
-use crate::connection::AdapterConnectionFactory;
+use crate::connection::{AdapterConnectionFactory, ConnectionGuard};
 use crate::errors::*;
+use crate::metadata::freshness_overrides::{partition_override_relations, run_override_targets};
 use crate::metadata::*;
-use crate::record_batch::RecordBatchExt;
 use crate::relation::Relation;
 use crate::sql_types::make_arrow_field_v2;
+use crate::time_machine::{args_freshness_with_overrides, with_time_machine_metadata_wrapper};
 use crate::{AdapterEngine, AdapterResult};
 use arrow::array::*;
 use arrow::compute::concat_batches;
 use arrow::datatypes::GenericStringType;
 use arrow_schema::{DataType, Field, Schema};
 use dbt_adapter_core::{AdapterType, ExecutionPhase};
+use dbt_adapter_engine::MapReduce;
+use dbt_adapter_engine::cow::uppercase;
+use dbt_adapter_engine::record_batch::RecordBatchExt;
+use dbt_adapter_sql::literal::escape_string_literal;
 use dbt_adbc::*;
 use dbt_common::cancellation::Cancellable;
 use dbt_common::cancellation::CancellationToken;
@@ -28,11 +33,112 @@ use std::sync::Arc;
 
 use crate::metadata::list_objects::*;
 
+fn redshift_metadata_literal(value: &str) -> String {
+    escape_string_literal(value, AdapterType::Redshift)
+}
+
+/// Inline reproduction of the `redshift__get_relations` macro
+/// (`dbt-loader/src/dbt_macro_assets/dbt-redshift/macros/relations.sql`).
+/// Inlined because the async hydration path in `dbt-precompile` has no Jinja
+/// `&State` to drive `execute_macro`.
+const REDSHIFT_GET_RELATIONS_SQL: &str = r#"
+with relation as (
+    select
+        pg_class.oid as relation_id,
+        pg_class.relname as relation_name,
+        pg_class.relnamespace as schema_id,
+        pg_namespace.nspname as schema_name
+    from pg_class
+    join pg_namespace
+      on pg_class.relnamespace = pg_namespace.oid
+    where pg_namespace.nspname != 'information_schema'
+      and pg_namespace.nspname not like 'pg\_%'
+),
+dependency as (
+    select distinct
+        coalesce(pg_rewrite.ev_class, pg_depend.objid) as dep_relation_id,
+        pg_depend.refobjid as ref_relation_id
+    from pg_depend
+    left join pg_rewrite
+      on pg_depend.objid = pg_rewrite.oid
+    where coalesce(pg_rewrite.ev_class, pg_depend.objid) != pg_depend.refobjid
+)
+select distinct
+    dep.schema_name as dependent_schema,
+    dep.relation_name as dependent_name,
+    ref.schema_name as referenced_schema,
+    ref.relation_name as referenced_name
+from dependency
+join relation ref
+    on dependency.ref_relation_id = ref.relation_id
+join relation dep
+    on dependency.dep_relation_id = dep.relation_id
+"#;
+
+fn parse_relation_dependencies(
+    batch: &RecordBatch,
+    catalog: &str,
+    schema_matches: impl Fn(&str) -> bool,
+    quoting: ResolvedQuoting,
+) -> AdapterResult<Vec<ParentChildPair>> {
+    if batch.num_rows() == 0 {
+        return Ok(Vec::new());
+    }
+    let dep_schemas = batch.column_values::<StringArray>("dependent_schema")?;
+    let dep_names = batch.column_values::<StringArray>("dependent_name")?;
+    let ref_schemas = batch.column_values::<StringArray>("referenced_schema")?;
+    let ref_names = batch.column_values::<StringArray>("referenced_name")?;
+
+    let mut links: Vec<ParentChildPair> = Vec::new();
+    for i in 0..batch.num_rows() {
+        let ref_schema = ref_schemas.value(i).to_string();
+        if !schema_matches(&ref_schema) {
+            continue;
+        }
+        links.push((
+            build_redshift_relation(
+                catalog.to_string(),
+                ref_schema,
+                ref_names.value(i).to_string(),
+                RelationType::View,
+                quoting,
+            )?,
+            build_redshift_relation(
+                catalog.to_string(),
+                dep_schemas.value(i).to_string(),
+                dep_names.value(i).to_string(),
+                RelationType::View,
+                quoting,
+            )?,
+        ));
+    }
+    Ok(links)
+}
+
+/// Per-schema variant for the cache-miss path. Scans pg_depend and filters
+/// to rows whose referenced schema matches `db_schema`.
+pub fn list_relation_dependencies(
+    engine: &dyn AdapterEngine,
+    ctx: &QueryCtx,
+    conn: &mut ConnectionGuard<'_>,
+    db_schema: &CatalogAndSchema,
+    token: CancellationToken,
+) -> AdapterResult<Vec<ParentChildPair>> {
+    let batch = engine.execute(None, conn.as_mut(), ctx, REDSHIFT_GET_RELATIONS_SQL, token)?;
+    let want = db_schema.resolved_schema.to_lowercase();
+    parse_relation_dependencies(
+        &batch,
+        &db_schema.resolved_catalog,
+        |schema| schema.to_lowercase() == want,
+        engine.quoting(),
+    )
+}
+
 /// Reference: https://github.com/dbt-labs/dbt-adapters/blob/87e81a47baa11c312003377091a9efc0ab72d88e/dbt-redshift/src/dbt/include/redshift/macros/adapters.sql#L226
 pub fn list_relations(
     engine: &dyn AdapterEngine,
     ctx: &QueryCtx,
-    conn: &'_ mut dyn Connection,
+    conn: &mut ConnectionGuard<'_>,
     db_schema: &CatalogAndSchema,
     token: CancellationToken,
 ) -> AdapterResult<Vec<Arc<dyn BaseRelation>>> {
@@ -60,10 +166,11 @@ fn build_redshift_relation(
 fn list_relations_via_information_schema(
     engine: &dyn AdapterEngine,
     ctx: &QueryCtx,
-    conn: &'_ mut dyn Connection,
+    conn: &mut ConnectionGuard<'_>,
     db_schema: &CatalogAndSchema,
     token: CancellationToken,
 ) -> AdapterResult<Vec<Arc<dyn BaseRelation>>> {
+    let schema = redshift_metadata_literal(&db_schema.resolved_schema);
     let sql = format!(
         "select
     table_catalog as database,
@@ -85,10 +192,10 @@ select
     end as type
 from information_schema.views
 where table_schema ilike '{}'",
-        &db_schema.resolved_schema, &db_schema.resolved_schema
+        schema, schema
     );
 
-    let batch = engine.execute(None, conn, ctx, &sql, token)?;
+    let batch = engine.execute(None, conn.as_mut(), ctx, &sql, token)?;
 
     if batch.num_rows() == 0 {
         return Ok(Vec::new());
@@ -101,11 +208,14 @@ where table_schema ilike '{}'",
 
     let mut relations = Vec::with_capacity(batch.num_rows());
     for i in 0..batch.num_rows() {
+        let relation_type =
+            RelationType::from_adapter_type(AdapterType::Redshift, table_type.value(i))
+                .map_err(|e| AdapterError::new(AdapterErrorKind::Internal, e.to_string()))?;
         relations.push(build_redshift_relation(
             database_name.value(i).to_string(),
             schema_name.value(i).to_string(),
             table_name.value(i).to_string(),
-            RelationType::from(table_type.value(i)),
+            relation_type,
             engine.quoting(),
         )?);
     }
@@ -119,7 +229,7 @@ where table_schema ilike '{}'",
 fn list_relations_via_show_tables(
     engine: &dyn AdapterEngine,
     ctx: &QueryCtx,
-    conn: &'_ mut dyn Connection,
+    conn: &mut ConnectionGuard<'_>,
     db_schema: &CatalogAndSchema,
     token: CancellationToken,
 ) -> AdapterResult<Vec<Arc<dyn BaseRelation>>> {
@@ -128,7 +238,7 @@ fn list_relations_via_show_tables(
         db_schema.rendered_catalog, db_schema.rendered_schema
     );
 
-    let batch = engine.execute(None, conn, ctx, &sql, token)?;
+    let batch = engine.execute(None, conn.as_mut(), ctx, &sql, token)?;
     parse_show_tables_batch(&batch, engine.quoting())
 }
 
@@ -157,9 +267,9 @@ fn parse_show_tables_batch(
 
     let mut relations = Vec::with_capacity(batch.num_rows());
     for i in 0..batch.num_rows() {
-        let kind = table_type.value(i).trim().to_uppercase();
-        let subtype = table_subtype.map(|arr| arr.value(i).trim().to_uppercase());
-        let relation_type = match (kind.as_str(), subtype.as_deref()) {
+        let kind = uppercase(table_type.value(i).trim().into());
+        let subtype = table_subtype.map(|arr| uppercase(arr.value(i).trim().into()));
+        let relation_type = match (kind.as_ref(), subtype.as_deref()) {
             ("VIEW", Some("MATERIALIZED VIEW")) => RelationType::MaterializedView,
             ("VIEW", _) => RelationType::View,
             _ => RelationType::Table,
@@ -194,6 +304,16 @@ fn show_table_catalog_type(table_type: &str, table_subtype: Option<&str>) -> &'s
         .unwrap_or("BASE TABLE")
 }
 
+/// Converts a `Decimal128Array` cell to a `serde_json::Value`, dividing out the
+/// decimal's scale first (`Decimal128Array::value` returns the raw unscaled i128
+/// mantissa, e.g. `4550000000` for `45.5` at scale 8).
+fn decimal128_to_json_value(array: &Decimal128Array, i: usize) -> serde_json::Value {
+    let scaled = array.value(i) as f64 / 10f64.powi(array.scale() as i32);
+    serde_json::Number::from_f64(scaled)
+        .map(serde_json::Value::Number)
+        .unwrap_or(serde_json::Value::Null)
+}
+
 fn table_hash(database: &str, schema: &str, table: &str) -> u64 {
     const FIELD_SEPARATOR: &str = "|";
 
@@ -223,6 +343,7 @@ fn table_hash(database: &str, schema: &str, table: &str) -> u64 {
 /// Reference: <https://github.com/dbt-labs/dbt-adapters/pull/1718>
 /// SHOW TABLES: <https://docs.aws.amazon.com/redshift/latest/dg/r_SHOW_TABLES.html>
 /// SVV_REDSHIFT_COLUMNS: <https://docs.aws.amazon.com/redshift/latest/dg/r_SVV_REDSHIFT_COLUMNS.html>
+/// TODO (debrin-og): Refactor and move to `AgateTable.join`
 pub(crate) fn join_show_tables_and_svv_columns(
     show_tables_results: &[Arc<RecordBatch>],
     svv_columns: &RecordBatch,
@@ -376,23 +497,24 @@ impl ListRelationsSchemasStrategy for RedshiftListRelationsSchemasStrategy {
         relations: Arc<Vec<Arc<dyn BaseRelation>>>,
         unique_id: Option<String>,
         phase: Option<ExecutionPhase>,
+        item_span_operation_id: Option<&str>,
         token: CancellationToken,
     ) -> AsyncAdapterResult<'static, HashMap<String, AdapterResult<Arc<Schema>>>> {
         type Acc = HashMap<String, AdapterResult<Arc<Schema>>>;
 
-        let factory = Box::new(AdapterConnectionFactory::new(
-            self.adapter.engine().clone(),
-            self.adapter.engine().threads(),
-        ));
+        let factory = Box::new(AdapterConnectionFactory::new(self.adapter.engine().clone()));
 
         let adapter = self.adapter.clone();
         let token_clone = token.clone();
-        let map_f = move |conn: &'_ mut dyn Connection,
+        let map_f = move |conn: &mut ConnectionGuard<'_>,
                           relation: &Arc<dyn BaseRelation>|
               -> AdapterResult<Arc<Schema>> {
             let catalog = relation.database_as_str()?;
             let schema = relation.schema_as_str()?;
             let identifier = relation.identifier_as_str()?;
+            let catalog_literal = redshift_metadata_literal(&catalog);
+            let schema_literal = redshift_metadata_literal(&schema);
+            let identifier_literal = redshift_metadata_literal(&identifier);
 
             // Use EXISTS with r_SVV_EXTERNAL_TABLES (presumably small, only external tables compared to SVV_TABLES)
             // https://docs.aws.amazon.com/redshift/latest/dg/r_SVV_EXTERNAL_TABLES.html
@@ -404,13 +526,13 @@ impl ListRelationsSchemasStrategy for RedshiftListRelationsSchemasStrategy {
     is_nullable,
     remarks,
     EXISTS(SELECT 1 FROM SVV_EXTERNAL_TABLES
-           WHERE redshift_database_name = '{catalog}'
-           AND schemaname = '{schema}'
-           AND tablename = '{identifier}') AS is_external
+           WHERE redshift_database_name = '{catalog_literal}'
+           AND schemaname = '{schema_literal}'
+           AND tablename = '{identifier_literal}') AS is_external
 FROM SVV_ALL_COLUMNS
-WHERE database_name = '{catalog}'
-AND schema_name = '{schema}'
-AND table_name = '{identifier}'"
+WHERE database_name = '{catalog_literal}'
+AND schema_name = '{schema_literal}'
+AND table_name = '{identifier_literal}'"
             );
 
             let mut ctx = QueryCtx::new_metadata().with_desc("Get table schema");
@@ -495,8 +617,15 @@ AND table_name = '{identifier}'"
             acc.insert(relation.semantic_fqn(), schema);
             Ok(())
         };
-        let map_reduce = MapReduce::new(factory, Box::new(map_f), Box::new(reduce_f), None);
-        map_reduce.run(Arc::new(relations.to_vec()), token)
+        run_schema_cache_map_reduce(
+            factory,
+            relations.to_vec(),
+            item_span_operation_id,
+            map_f,
+            reduce_f,
+            None,
+            token,
+        )
     }
 
     fn run_by_patterns(
@@ -568,18 +697,16 @@ impl RedshiftFreshnessStrategy {
         // name → (epoch_ms, is_view)
         type MapResult = HashMap<String, (i64, bool)>;
 
-        let factory = Box::new(AdapterConnectionFactory::new(
-            self.adapter.engine().clone(),
-            self.adapter.engine().threads(),
-        ));
+        let factory = Box::new(AdapterConnectionFactory::new(self.adapter.engine().clone()));
 
         let adapter = self.adapter.clone();
         let token_clone = token.clone();
 
-        let map_f = move |conn: &'_ mut dyn Connection,
+        let map_f = move |conn: &mut ConnectionGuard<'_>,
                           group: &((String, String), Vec<Arc<dyn BaseRelation>>)|
               -> AdapterResult<MapResult> {
             let ((_, schema), _) = group;
+            let schema_literal = redshift_metadata_literal(schema);
 
             // Primary: stl_insert tracks INSERT/COPY/CTAS, batched by schema.
             // ~1s vs ~10s for sys_query_detail on this cluster.
@@ -590,7 +717,7 @@ impl RedshiftFreshnessStrategy {
                  FROM stl_insert i \
                  JOIN pg_class c ON c.oid = i.tbl \
                  JOIN pg_namespace ns ON ns.oid = c.relnamespace \
-                 WHERE upper(ns.nspname) = upper('{schema}') \
+                 WHERE upper(ns.nspname) = upper('{schema_literal}') \
                  GROUP BY c.relname"
             );
             let ctx = QueryCtx::default().with_desc("Extracting freshness via stl_insert");
@@ -629,7 +756,7 @@ impl RedshiftFreshnessStrategy {
                  FROM pg_class c \
                  JOIN pg_namespace ns ON ns.oid = c.relnamespace \
                  JOIN pg_class_info pci ON pci.reloid = c.oid \
-                 WHERE upper(ns.nspname) = upper('{schema}') \
+                 WHERE upper(ns.nspname) = upper('{schema_literal}') \
                  AND pci.relcreationtime IS NOT NULL"
             );
             let ctx2 =
@@ -718,14 +845,11 @@ impl RedshiftFreshnessStrategy {
         }
         let keys: Vec<(String, String)> = relations_by_schema.keys().cloned().collect();
 
-        let factory = Box::new(AdapterConnectionFactory::new(
-            self.adapter.engine().clone(),
-            self.adapter.engine().threads(),
-        ));
+        let factory = Box::new(AdapterConnectionFactory::new(self.adapter.engine().clone()));
         let adapter = self.adapter.clone();
         let token_clone = token.clone();
 
-        let map_f = move |conn: &'_ mut dyn Connection,
+        let map_f = move |conn: &mut ConnectionGuard<'_>,
                           (database, schema): &(String, String)|
               -> AdapterResult<Arc<RecordBatch>> {
             let sql = format!(
@@ -799,6 +923,36 @@ impl RedshiftMetadataAdapter {
         let adapter = AdapterImpl::new(engine, None);
         Self { adapter }
     }
+
+    /// Relations without an override use `freshness_inner`. Each override runs
+    /// one targeted query, in parallel.
+    fn freshness_with_overrides_impl<'a>(
+        &'a self,
+        relations: &'a [Arc<dyn BaseRelation>],
+        overrides: &'a BTreeMap<String, FreshnessOverride>,
+        token: CancellationToken,
+    ) -> AsyncAdapterResult<'a, BTreeMap<String, MetadataFreshness>> {
+        if overrides.is_empty() {
+            return self.freshness_inner(relations, token);
+        }
+
+        let (bulk_relations, override_targets) = partition_override_relations(relations, overrides);
+        let bulk = (!bulk_relations.is_empty())
+            .then(|| self.freshness_inner(&bulk_relations, token.clone()));
+        let override_freshness = run_override_targets(&self.adapter, override_targets, token);
+
+        // Run the bulk pass and then the override pass, not both with `join!`.
+        // Each MapReduce can open up to `max_parallelism` connections, so two
+        // passes at the same time could open twice as many on the cluster.
+        Box::pin(async move {
+            let mut freshness = match bulk {
+                Some(bulk) => bulk.await?,
+                None => BTreeMap::new(),
+            };
+            freshness.extend(override_freshness.await?);
+            Ok(freshness)
+        })
+    }
 }
 
 impl MetadataAdapter for RedshiftMetadataAdapter {
@@ -848,18 +1002,18 @@ impl MetadataAdapter for RedshiftMetadataAdapter {
             stats_sql_result.column_values::<BooleanArray>("stats:encoded:include")?;
 
         let diststyle_label =
-            stats_sql_result.column_values::<StringArray>("`stats:diststyle:label")?;
+            stats_sql_result.column_values::<StringArray>("stats:diststyle:label")?;
         let diststyle_value =
-            stats_sql_result.column_values::<Decimal128Array>("`stats:diststyle:value")?;
+            stats_sql_result.column_values::<StringArray>("stats:diststyle:value")?;
         let diststyle_description =
-            stats_sql_result.column_values::<StringArray>("`stats:diststyle:description")?;
+            stats_sql_result.column_values::<StringArray>("stats:diststyle:description")?;
         let diststyle_include =
-            stats_sql_result.column_values::<BooleanArray>("`stats:diststyle:include")?;
+            stats_sql_result.column_values::<BooleanArray>("stats:diststyle:include")?;
 
         let sortkey1_label =
             stats_sql_result.column_values::<StringArray>("stats:sortkey1:label")?;
         let sortkey1_value =
-            stats_sql_result.column_values::<Decimal128Array>("stats:sortkey1:value")?;
+            stats_sql_result.column_values::<StringArray>("stats:sortkey1:value")?;
         let sortkey1_description =
             stats_sql_result.column_values::<StringArray>("stats:sortkey1:description")?;
         let sortkey1_include =
@@ -998,32 +1152,26 @@ impl MetadataAdapter for RedshiftMetadataAdapter {
                 let size_include_i = size_include.value(i);
 
                 let pct_used_label_i = pct_used_label.value(i);
-                let pct_used_value_i = pct_used_value.value(i);
                 let pct_used_description_i = pct_used_description.value(i);
                 let pct_used_include_i = pct_used_include.value(i);
 
                 let unsorted_label_i = unsorted_label.value(i);
-                let unsorted_value_i = unsorted_value.value(i);
                 let unsorted_description_i = unsorted_description.value(i);
                 let unsorted_include_i = unsorted_include.value(i);
 
                 let stats_off_label_i = stats_off_label.value(i);
-                let stats_off_value_i = stats_off_value.value(i);
                 let stats_off_description_i = stats_off_description.value(i);
                 let stats_off_include_i = stats_off_include.value(i);
 
                 let rows_label_i = rows_label.value(i);
-                let rows_value_i = rows_value.value(i);
                 let rows_description_i = rows_description.value(i);
                 let rows_include_i = rows_include.value(i);
 
                 let skew_sortkey1_label_i = skew_sortkey1_label.value(i);
-                let skew_sortkey1_value_i = skew_sortkey1_value.value(i);
                 let skew_sortkey1_description_i = skew_sortkey1_description.value(i);
                 let skew_sortkey1_include_i = skew_sortkey1_include.value(i);
 
                 let skew_rows_label_i = skew_rows_label.value(i);
-                let skew_rows_value_i = skew_rows_value.value(i);
                 let skew_rows_description_i = skew_rows_description.value(i);
                 let skew_rows_include_i = skew_rows_include.value(i);
 
@@ -1048,7 +1196,7 @@ impl MetadataAdapter for RedshiftMetadataAdapter {
                         CatalogNodeStats {
                             id: "diststyle".to_string(),
                             label: diststyle_label_i.to_string(),
-                            value: serde_json::Number::from_i128(diststyle_value_i).into(),
+                            value: serde_json::Value::String(diststyle_value_i.to_string()),
                             description: Some(diststyle_description_i.to_string()),
                             include: diststyle_include_i,
                         },
@@ -1061,7 +1209,7 @@ impl MetadataAdapter for RedshiftMetadataAdapter {
                         CatalogNodeStats {
                             id: "sortkey1".to_string(),
                             label: sortkey1_label_i.to_string(),
-                            value: serde_json::Number::from_i128(sortkey1_value_i).into(),
+                            value: serde_json::Value::String(sortkey1_value_i.to_string()),
                             description: Some(sortkey1_description_i.to_string()),
                             include: sortkey1_include_i,
                         },
@@ -1126,7 +1274,7 @@ impl MetadataAdapter for RedshiftMetadataAdapter {
                         CatalogNodeStats {
                             id: "pct_used".to_string(),
                             label: pct_used_label_i.to_string(),
-                            value: serde_json::Number::from_i128(pct_used_value_i).into(),
+                            value: decimal128_to_json_value(&pct_used_value, i),
                             description: Some(pct_used_description_i.to_string()),
                             include: pct_used_include_i,
                         },
@@ -1139,7 +1287,7 @@ impl MetadataAdapter for RedshiftMetadataAdapter {
                         CatalogNodeStats {
                             id: "unsorted".to_string(),
                             label: unsorted_label_i.to_string(),
-                            value: serde_json::Number::from_i128(unsorted_value_i).into(),
+                            value: decimal128_to_json_value(&unsorted_value, i),
                             description: Some(unsorted_description_i.to_string()),
                             include: unsorted_include_i,
                         },
@@ -1152,7 +1300,7 @@ impl MetadataAdapter for RedshiftMetadataAdapter {
                         CatalogNodeStats {
                             id: "stats_off".to_string(),
                             label: stats_off_label_i.to_string(),
-                            value: serde_json::Number::from_i128(stats_off_value_i).into(),
+                            value: decimal128_to_json_value(&stats_off_value, i),
                             description: Some(stats_off_description_i.to_string()),
                             include: stats_off_include_i,
                         },
@@ -1165,7 +1313,7 @@ impl MetadataAdapter for RedshiftMetadataAdapter {
                         CatalogNodeStats {
                             id: "rows".to_string(),
                             label: rows_label_i.to_string(),
-                            value: serde_json::Number::from_i128(rows_value_i).into(),
+                            value: decimal128_to_json_value(&rows_value, i),
                             description: Some(rows_description_i.to_string()),
                             include: rows_include_i,
                         },
@@ -1178,7 +1326,7 @@ impl MetadataAdapter for RedshiftMetadataAdapter {
                         CatalogNodeStats {
                             id: "skew_sortkey1".to_string(),
                             label: skew_sortkey1_label_i.to_string(),
-                            value: serde_json::Number::from_i128(skew_sortkey1_value_i).into(),
+                            value: decimal128_to_json_value(&skew_sortkey1_value, i),
                             description: Some(skew_sortkey1_description_i.to_string()),
                             include: skew_sortkey1_include_i,
                         },
@@ -1191,7 +1339,7 @@ impl MetadataAdapter for RedshiftMetadataAdapter {
                         CatalogNodeStats {
                             id: "skew_rows".to_string(),
                             label: skew_rows_label_i.to_string(),
-                            value: serde_json::Number::from_i128(skew_rows_value_i).into(),
+                            value: decimal128_to_json_value(&skew_rows_value, i),
                             description: Some(skew_rows_description_i.to_string()),
                             include: skew_rows_include_i,
                         },
@@ -1203,7 +1351,7 @@ impl MetadataAdapter for RedshiftMetadataAdapter {
                     CatalogNodeStats {
                         id: "has_stats".to_string(),
                         label: "has_stats".to_string(),
-                        value: serde_json::Value::Bool(stats.is_empty()),
+                        value: serde_json::Value::Bool(!stats.is_empty()),
                         description: Some(
                             "Indicates whether there are any statistics for this table".to_string(),
                         ),
@@ -1290,11 +1438,12 @@ impl MetadataAdapter for RedshiftMetadataAdapter {
         unique_id: Option<String>,
         phase: Option<ExecutionPhase>,
         relations: &[Arc<dyn BaseRelation>], // TODO: change to an Arc<Vec<..>>
+        item_span_operation_id: Option<&str>,
         token: CancellationToken,
     ) -> AsyncAdapterResult<'_, HashMap<String, AdapterResult<Arc<Schema>>>> {
         let strategy = RedshiftListRelationsSchemasStrategy::new(self.adapter.clone());
         let relations = Arc::new(relations.to_vec());
-        strategy.run(relations, unique_id, phase, token)
+        strategy.run(relations, unique_id, phase, item_span_operation_id, token)
     }
 
     fn list_relations_schemas_by_patterns_inner(
@@ -1324,13 +1473,31 @@ impl MetadataAdapter for RedshiftMetadataAdapter {
         strategy.run(relations, token)
     }
 
+    fn freshness_with_overrides<'a>(
+        &'a self,
+        relations: &'a [Arc<dyn BaseRelation>],
+        overrides: &'a BTreeMap<String, FreshnessOverride>,
+        token: CancellationToken,
+    ) -> AsyncAdapterResult<'a, BTreeMap<String, MetadataFreshness>> {
+        with_time_machine_metadata_wrapper(
+            "global",
+            "freshness_with_overrides",
+            args_freshness_with_overrides(
+                relations.iter().map(|r| r.semantic_fqn()),
+                overrides,
+                None,
+            ),
+            self.freshness_with_overrides_impl(relations, overrides, token),
+        )
+    }
+
     fn fetch_view_definitions_inner<'a>(
         &'a self,
         relations: &'a [Arc<dyn BaseRelation>],
         token: CancellationToken,
-    ) -> AsyncAdapterResult<'a, Vec<ViewDefinition>> {
+    ) -> AsyncAdapterResult<'a, ViewDefinitionFetchResult> {
         if relations.is_empty() {
-            return Box::pin(async { Ok(vec![]) });
+            return Box::pin(async { Ok(ViewDefinitionFetchResult::default()) });
         }
 
         // Build a single WHERE clause covering all requested relations.
@@ -1339,6 +1506,8 @@ impl MetadataAdapter for RedshiftMetadataAdapter {
         for relation in relations {
             let schema = relation.schema_as_str().unwrap_or_default();
             let name = relation.identifier_as_str().unwrap_or_default();
+            let schema = redshift_metadata_literal(&schema);
+            let name = redshift_metadata_literal(&name);
             conditions.push(format!(
                 "(upper(table_schema) = upper('{schema}') AND upper(table_name) = upper('{name}'))"
             ));
@@ -1354,20 +1523,17 @@ impl MetadataAdapter for RedshiftMetadataAdapter {
         let relations_owned: Vec<Arc<dyn BaseRelation>> = relations.to_vec();
         let token_clone = token.clone();
 
-        let factory = Box::new(AdapterConnectionFactory::new(
-            self.adapter.engine().clone(),
-            self.adapter.engine().threads(),
-        ));
+        let factory = Box::new(AdapterConnectionFactory::new(self.adapter.engine().clone()));
 
         // Use MapReduce with a single item to get a managed connection.
         let map_f =
-            move |conn: &'_ mut dyn Connection, _key: &()| -> AdapterResult<Arc<RecordBatch>> {
+            move |conn: &mut ConnectionGuard<'_>, _key: &()| -> AdapterResult<Arc<RecordBatch>> {
                 let ctx = QueryCtx::default().with_desc("Fetch Redshift view definitions");
                 let (_, table) = adapter.query(&ctx, conn, &sql, None, token_clone.clone())?;
                 Ok(table.original_record_batch())
             };
 
-        let reduce_f = move |acc: &mut Vec<ViewDefinition>,
+        let reduce_f = move |acc: &mut ViewDefinitionFetchResult,
                              _key: (),
                              batch_res: AdapterResult<Arc<RecordBatch>>|
               -> Result<(), Cancellable<AdapterError>> {
@@ -1399,7 +1565,7 @@ impl MetadataAdapter for RedshiftMetadataAdapter {
                     continue;
                 };
 
-                acc.push(ViewDefinition {
+                acc.definitions.push(ViewDefinition {
                     fqn: rel.semantic_fqn(),
                     definition,
                     dialect: AdapterType::Redshift,
@@ -1419,21 +1585,23 @@ impl MetadataAdapter for RedshiftMetadataAdapter {
         &self,
         db_schemas: &[CatalogAndSchema],
         token: CancellationToken,
+        report_progress: bool,
     ) -> AsyncAdapterResult<'_, BTreeMap<CatalogAndSchema, AdapterResult<RelationVec>>> {
         type Acc = BTreeMap<CatalogAndSchema, AdapterResult<RelationVec>>;
-        let factory = Box::new(AdapterConnectionFactory::new(
-            self.adapter.engine().clone(),
-            self.adapter.engine().threads(),
-        ));
+        let factory = Box::new(AdapterConnectionFactory::new(self.adapter.engine().clone()));
 
         let adapter = self.adapter.clone();
         let token_clone = token.clone();
 
-        let map_f = move |conn: &'_ mut dyn Connection,
+        let map_f = move |conn: &mut ConnectionGuard<'_>,
                           db_schema: &CatalogAndSchema|
               -> AdapterResult<Vec<Arc<dyn BaseRelation>>> {
             let query_ctx = QueryCtx::default().with_desc("list_relations_in_parallel");
-            adapter.list_relations(&query_ctx, conn, db_schema, token_clone.clone())
+            with_relation_list_item_span(
+                report_progress.then_some(RELATION_CACHE_OP_ID),
+                &db_schema.to_string(),
+                || adapter.list_relations(None, &query_ctx, conn, db_schema, token_clone.clone()),
+            )
         };
 
         let reduce_f = move |acc: &mut Acc,
@@ -1446,6 +1614,68 @@ impl MetadataAdapter for RedshiftMetadataAdapter {
 
         let map_reduce = MapReduce::new(factory, Box::new(map_f), Box::new(reduce_f), None);
         map_reduce.run(Arc::new(db_schemas.to_vec()), token)
+    }
+
+    /// Groups schemas by catalog and runs the pg_depend query once per catalog
+    /// (not per schema) — the SQL is unfiltered, so per-schema runs would
+    /// re-scan the same pg_catalog tables N times.
+    fn fetch_relation_dependency_links_inner<'a>(
+        &'a self,
+        db_schemas: &'a [CatalogAndSchema],
+        token: CancellationToken,
+    ) -> AsyncAdapterResult<'a, Vec<ParentChildPair>> {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let mut jobs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for s in db_schemas {
+            jobs.entry(s.resolved_catalog.clone())
+                .or_default()
+                .insert(s.resolved_schema.to_lowercase());
+        }
+        let jobs: Vec<(String, BTreeSet<String>)> = jobs.into_iter().collect();
+
+        let factory = Box::new(AdapterConnectionFactory::new(self.adapter.engine().clone()));
+        let adapter = self.adapter.clone();
+        let token_clone = token.clone();
+
+        let map_f = move |conn: &mut ConnectionGuard<'_>,
+                          job: &(String, BTreeSet<String>)|
+              -> AdapterResult<Vec<ParentChildPair>> {
+            let (catalog, schemas) = job;
+            let ctx = QueryCtx::default().with_desc("redshift__get_relations");
+            let engine = adapter.engine();
+            let batch = engine.execute(
+                None,
+                conn.as_mut(),
+                &ctx,
+                REDSHIFT_GET_RELATIONS_SQL,
+                token_clone.clone(),
+            )?;
+            parse_relation_dependencies(
+                &batch,
+                catalog,
+                |schema| schemas.contains(&schema.to_lowercase()),
+                engine.quoting(),
+            )
+        };
+
+        let reduce_f = move |acc: &mut Vec<ParentChildPair>,
+                             _job: (String, BTreeSet<String>),
+                             res: AdapterResult<Vec<ParentChildPair>>|
+              -> Result<(), Cancellable<AdapterError>> {
+            match res {
+                Ok(links) => acc.extend(links),
+                Err(e) => {
+                    // Best-effort: cascade just won't evict cross-relation
+                    // dependents until the next hydration.
+                    tracing::warn!("fetch_relation_dependency_links: pg_depend query failed: {e}");
+                }
+            }
+            Ok(())
+        };
+
+        let map_reduce = MapReduce::new(factory, Box::new(map_f), Box::new(reduce_f), None);
+        map_reduce.run(Arc::new(jobs), token)
     }
 }
 
@@ -1513,6 +1743,14 @@ mod tests {
 
     fn quoting() -> ResolvedQuoting {
         ResolvedQuoting::default()
+    }
+
+    #[test]
+    fn redshift_metadata_literal_escapes_quotes_and_backslashes() {
+        assert_eq!(
+            redshift_metadata_literal(r"schema\'; SELECT 1; --"),
+            r"schema\\''; SELECT 1; --"
+        );
     }
 
     fn show_tables_batch_with_subtype(rows: &[(&str, &str, &str, &str, &str)]) -> Arc<RecordBatch> {

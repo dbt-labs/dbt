@@ -46,6 +46,9 @@ fn do_sql_find_statement_delimiters<'input, 'arena>(
         Dialect::Redshift => dialect_dispatch!(dbt_lexer_redshift, redshiftlexer),
         Dialect::Snowflake => dialect_dispatch!(dbt_lexer_snowflake, snowflakelexer),
         Dialect::Databricks => dialect_dispatch!(dbt_lexer_databricks, databrickslexer),
+        Dialect::Duckdb => dialect_dispatch!(dbt_lexer_duckdb, duckdblexer),
+        // Redshift is a Postgres offshoot, so this lexer is close enough.
+        Dialect::Postgresql => dialect_dispatch!(dbt_lexer_redshift, redshiftlexer),
         _ => dialect_dispatch!(dbt_lexer_trino, trinolexer),
     };
 
@@ -57,31 +60,36 @@ fn do_sql_find_statement_delimiters<'input, 'arena>(
         if start_token.is_none() {
             start_token = Some(token.clone());
         }
-        if token.get_channel() == 0 && token.get_token_type() == semi_colon {
-            let start_token_ = start_token.unwrap();
-            let span = Span::new(
-                CodeLocation::new(
-                    start_token_.get_line(),
-                    start_token_.get_char_position_in_line() as u32,
-                    start_token_.get_start_index() as u32,
-                ),
-                CodeLocation::new(
-                    token.get_line(),
-                    token.get_char_position_in_line() as u32,
-                    token.get_start_index() as u32,
-                ),
-            );
-            result.push(span);
-            start_token = None;
-        } else if token.get_token_type() == unpaired_token {
-            unpaired_token_found = true;
-            break;
+        if !unpaired_token_found {
+            if token.get_channel() == 0 && token.get_token_type() == semi_colon {
+                let start_token_ = start_token.unwrap();
+                let span = Span::new(
+                    CodeLocation::new(
+                        start_token_.get_line(),
+                        start_token_.get_char_position_in_line() as u32,
+                        start_token_.get_start_index() as u32,
+                    ),
+                    CodeLocation::new(
+                        token.get_line(),
+                        token.get_char_position_in_line() as u32,
+                        token.get_start_index() as u32,
+                    ),
+                );
+                result.push(span);
+                start_token = None;
+            } else if token.get_token_type() == unpaired_token {
+                // Unpaired token (unclosed quote, comment, etc.) found -- the
+                // current statement is malformed (as far as our grammar
+                // dictates) and thus we cannot trust any tokens after this
+                // point, just lump everything into the current statement and
+                // return it
+                unpaired_token_found = true;
+                continue;
+            }
         }
         last_token = Some(token);
     }
-    if let Some(last_token) = last_token
-        && !unpaired_token_found
-    {
+    if let Some(last_token) = last_token {
         let start_token = start_token.unwrap();
         if start_token.get_start_index() != last_token.get_start_index() {
             result.push(Span::new(
@@ -265,12 +273,63 @@ pub fn jinja_sql_find_statement_spans(input: &str, dialect: Option<Dialect>) -> 
 }
 
 /// Splits the input string into SQL statements using semicolons as delimiters.
-pub fn sql_split_statements(input: &str, dialect: Option<Dialect>) -> Vec<String> {
+pub fn sql_split_statements(input: &str, dialect: Option<Dialect>) -> Vec<&str> {
     let sql_buf = input.trim();
     do_sql_split_statements(sql_buf, dialect)
 }
 
-fn do_sql_split_statements(input: &str, dialect: Option<Dialect>) -> Vec<String> {
+/// Return the statement whose result is exposed by a Snowflake flow chain.
+///
+/// Snowflake's lexer keeps operators inside comments and quoted values in
+/// single tokens, so they cannot be mistaken for statement separators.
+pub fn snowflake_terminal_flow_statement(input: &str) -> &str {
+    if !input.contains("->>") {
+        return input;
+    }
+
+    #[derive(Clone, Copy)]
+    enum Match {
+        None,
+        Minus(isize),
+        Arrow(isize),
+    }
+
+    let input_stream = InputStream::new(input);
+    let result_start = Arena::with(|arena| {
+        let mut token_stream = UnbufferedTokenStream::new_unbuffered(
+            dbt_lexer_snowflake::Lexer::<_>::new(arena, input_stream),
+        );
+        let tokens = token_stream.token_iter();
+
+        let mut current_match = Match::None;
+        let mut result_start = 0;
+        for token in tokens.filter(|token| token.get_channel() == 0) {
+            if token.get_text() == "->>" {
+                result_start = token.get_stop_index() + 1;
+                current_match = Match::None;
+                continue;
+            }
+
+            current_match = match (current_match, token.get_text()) {
+                (Match::Minus(stop), ">") if token.get_start_index() == stop + 1 => {
+                    Match::Arrow(token.get_stop_index())
+                }
+                (Match::Arrow(stop), ">") if token.get_start_index() == stop + 1 => {
+                    result_start = token.get_stop_index() + 1;
+                    Match::None
+                }
+                (_, "-") => Match::Minus(token.get_stop_index()),
+                (_, "->") => Match::Arrow(token.get_stop_index()),
+                _ => Match::None,
+            };
+        }
+        result_start
+    });
+
+    &input[result_start as usize..]
+}
+
+fn do_sql_split_statements(input: &str, dialect: Option<Dialect>) -> Vec<&str> {
     let mut result = vec![];
     for span in sql_find_statement_spans(input, dialect) {
         let statement = span.slice(input);

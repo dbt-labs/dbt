@@ -1,26 +1,24 @@
 //! The dbt adapter layer.
 
 #![allow(clippy::let_and_return)]
-
-use std::sync::Arc;
+#![allow(clippy::single_match)]
 
 use dbt_common::ErrorCode;
-use dbt_common::io_utils::StatusReporter;
 
 mod macro_exec;
-mod value;
 
 pub mod adapter;
 pub mod cache;
 pub mod catalog_relation;
 pub mod column;
-/// Connection management, thread-local storage, and connection backpressure.
+/// Connection management: the per-worker-thread connection and its guard.
 pub mod connection;
 pub mod engine;
-pub mod errors;
+pub use dbt_adapter_engine::errors;
 pub mod format_ident;
 pub mod formatter;
-pub mod load_catalogs;
+pub mod introspective_taint;
+pub use dbt_adapter_engine::load_catalogs;
 pub mod metadata;
 pub mod need_quotes;
 pub(crate) mod python;
@@ -33,8 +31,10 @@ pub mod snapshots;
 /// Tokenizing and fuzzy diffing of SQL strings
 pub mod sql;
 pub mod sql_types;
-pub mod statement;
+pub use dbt_adapter_engine::statement;
 pub mod stmt_splitter;
+pub mod value;
+pub mod warn_once;
 
 /// Cross-Version Record/Replay System
 pub mod time_machine;
@@ -62,6 +62,7 @@ pub mod load_store;
 
 pub use adapter::Adapter;
 pub use adapter::AdapterImpl;
+pub use adapter::store::{AdapterBuilder, AdapterStore};
 pub use column::{Column, ColumnBuilder};
 pub use dbt_adapter_core::AdapterType;
 pub use errors::AdapterResult;
@@ -71,12 +72,21 @@ pub use macro_exec::{
 };
 pub use response::AdapterResponse;
 
+/// Suffix appended to a versioned model's `unique_id` to identify the un-versioned
+/// latest-version pointer view's own adapter calls.
+///
+/// A versioned model with an explicit `latest_version` gets a second relation — the
+/// un-versioned pointer view — materialized after the base model's own materialization
+/// completes. `materialize_latest_version_pointer` tags that view's adapter calls with
+/// `{base_unique_id}{LATEST_VERSION_POINTER_SUFFIX}` so replay can tell them apart from the
+/// base model's. Anything that resolves a node id back to recorded events has to know about
+/// this suffix; keep the single definition here so the producer and the consumers can't drift.
+pub const LATEST_VERSION_POINTER_SUFFIX: &str = "__latest_version_pointer";
+
 /// IMPORTANT: don't change this function to add a new adapter!!! Change the
 /// [NON_EXPERIMENTAL_ADAPTERS](dbt_adapter_core::NON_EXPERIMENTAL_ADAPTERS)
 /// instead.
-pub fn experimental_adapters_allowed(
-    status_reporter: Option<&Arc<dyn StatusReporter + 'static>>,
-) -> bool {
+pub fn experimental_adapters_allowed() -> bool {
     use dbt_common::tracing::dbt_emit::emit_warn_log_message;
 
     match dbt_env::env_var_bool("DBT_ALLOW_EXPERIMENTAL_ADAPTERS") {
@@ -87,7 +97,7 @@ pub fn experimental_adapters_allowed(
         }
         Ok(Some(allow)) => allow, // ...unless explicitly allowed.
         Err(msg) => {
-            emit_warn_log_message(ErrorCode::InvalidConfig, msg, status_reporter);
+            emit_warn_log_message(ErrorCode::InvalidConfig, msg);
             false // disable when variable value is malformed
         }
     }
@@ -109,7 +119,7 @@ pub fn enforce_adapter_gating(
     }
 
     let mut message = format!(
-        "The '{}' adapter is not yet supported by dbt Fusion. \
+        "The '{}' adapter is not yet supported by dbt. \
 Supported adapters: ",
         adapter_type
     );

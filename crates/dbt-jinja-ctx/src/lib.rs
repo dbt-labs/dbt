@@ -34,6 +34,7 @@
 
 pub mod compile;
 pub mod core;
+pub mod docs;
 pub mod jinja_object;
 pub mod load;
 pub mod objects;
@@ -41,14 +42,13 @@ pub mod register;
 pub mod resolve;
 pub mod run;
 
-pub use compile::{CompileBaseCtx, CompileNodeCtx};
+pub use compile::{CompileBaseCtx, CompileNodeCtx, CustomSqlRenderCtx, OperationCtx};
 pub use core::{GlobalCore, ResolveCore};
 pub use dbt_handles::AdapterHandle;
+pub use docs::DocsContext;
 pub use jinja_object::JinjaObject;
 pub use load::LoadCtx;
-pub use objects::{
-    DbtNamespace, DummyConfig, HookConfig, LazyModelWrapper, MacroLookupContext, ParseExecute,
-};
+pub use objects::{DbtNamespace, DummyConfig, HookConfig, MacroLookupContext, ParseExecute};
 pub use register::{register_globals_from_serialize, to_jinja_btreemap};
 pub use resolve::{ResolveBaseCtx, ResolveModelCtx};
 pub use run::RunNodeCtx;

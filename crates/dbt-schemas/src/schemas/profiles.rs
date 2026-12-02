@@ -1,19 +1,24 @@
 #![allow(unused_qualifications)]
 
 use crate::schemas::relations::DEFAULT_DATABRICKS_DATABASE;
-use crate::schemas::serde::{DuckDbExtension, QueryTag, StringOrInteger, StringOrMap};
+use crate::schemas::serde::{
+    DuckDbExtension, QueryTag, StringOrArrayOfStrings, StringOrInteger, StringOrMap,
+};
 
 use dbt_adapter_core::AdapterType;
+use dbt_common::ErrorCode;
+use dbt_common::tracing::dbt_emit::emit_warn_log_message;
 use dbt_yaml::DbtSchema;
 use dbt_yaml::UntaggedEnumDeserialize;
 use merge::Merge;
-use serde_derive::Deserialize;
-use serde_derive::Serialize;
+use serde::Deserialize;
+use serde::Serialize;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::TryFrom;
 use std::fmt::{self, Debug, Display};
 use std::path::PathBuf;
+use std::sync::{LazyLock, Once};
 
 type YmlValue = dbt_yaml::Value;
 
@@ -49,7 +54,8 @@ pub enum DbConfig {
     Databricks(Box<DatabricksDbConfig>),
     Salesforce(Box<SalesforceDbConfig>),
     DuckDB(Box<DuckDbConfig>),
-    Fdcs(Box<DuckDbConfig>),
+    /// The dbt lake compute engine.
+    LakeCompute(Box<LakeComputeConfig>),
     // Hive,
     Exasol(Box<ExasolDbConfig>),
     // Oracle,
@@ -57,6 +63,7 @@ pub enum DbConfig {
     Fabric(Box<FabricDbConfig>),
     // Dremio,
     ClickHouse(Box<ClickHouseDbConfig>),
+    MotherDuck(Box<MotherDuckDbConfig>),
     // Materialize,
     // Rockset,
     // Firebolt,
@@ -106,6 +113,56 @@ impl_from_db_config!(DuckDB, DuckDbConfig);
 impl_from_db_config!(Fabric, FabricDbConfig);
 impl_from_db_config!(Exasol, ExasolDbConfig);
 impl_from_db_config!(ClickHouse, ClickHouseDbConfig);
+impl_from_db_config!(MotherDuck, MotherDuckDbConfig);
+
+/// Resolves BigQuery's `compute_region` / legacy `dataproc_region` alias in a raw profiles.yml
+/// mapping, before it's parsed into a typed `DbConfig`.
+///
+/// The two are aliases (dbt-bigquery `Credentials._ALIASES`), but dbt Cloud can legitimately
+/// emit both in the same profile -- `dataproc_region` from the connection, `compute_region` from
+/// an environment override -- so this can't be a `#[serde(alias = ...)]` on the field: that
+/// treats two keys targeting one field as a duplicate and fails to parse. `compute_region` wins
+/// when both are present; if the two disagree, that's logged, since it's a plausible sign of a
+/// stale manual override silently beating a newer connection-supplied value. Call this on a
+/// target's raw credentials mapping before deserializing it.
+pub fn canonicalize_bigquery_region_alias(credentials: &mut dbt_yaml::Mapping) {
+    if credentials.get("type").and_then(|v| v.as_str()) != Some("bigquery") {
+        return;
+    }
+    let Some(dataproc_region) = credentials.remove("dataproc_region") else {
+        return;
+    };
+    match credentials.get("compute_region") {
+        None => {
+            credentials.insert("compute_region".into(), dataproc_region);
+        }
+        Some(compute_region) if compute_region != &dataproc_region => {
+            emit_warn_log_message(
+                ErrorCode::DuplicateConfigKey,
+                format!(
+                    "BigQuery profile sets both `compute_region` ({}) and the legacy \
+                     `dataproc_region` ({}); using `compute_region`.",
+                    compute_region.as_str().unwrap_or("<non-string>"),
+                    dataproc_region.as_str().unwrap_or("<non-string>"),
+                ),
+            );
+        }
+        Some(_) => {}
+    }
+}
+
+/// Trino's `connection_keys`. `password` is left out, as for every adapter.
+const TRINO_CONNECTION_KEYS: &[&str] = &[
+    "method",
+    "host",
+    "port",
+    "user",
+    "database",
+    "schema",
+    "http_scheme",
+    "client_tags",
+    "cert",
+];
 
 impl DbConfig {
     pub fn get_unique_field(&self) -> Option<&str> {
@@ -120,11 +177,15 @@ impl DbConfig {
             DbConfig::Salesforce(config) => config.client_id.as_deref(),
             // DuckDB `path` is optional — attach-only profiles default to `:memory:`.
             DbConfig::DuckDB(config) => Some(config.path.as_deref().unwrap_or(":memory:")),
-            DbConfig::Fdcs(config) => Some(config.path.as_deref().unwrap_or(":memory:")),
+            DbConfig::LakeCompute(config) => config.base_url.as_deref(),
+            DbConfig::Spark(config) if config.is_fabric_lakehouse() => {
+                config.lakehouseid.as_deref()
+            }
             DbConfig::Spark(config) => config.host.as_deref(),
             DbConfig::Fabric(config) => config.host.as_deref(),
             DbConfig::Exasol(config) => config.host.as_deref(),
             DbConfig::ClickHouse(config) => config.host.as_deref(),
+            DbConfig::MotherDuck(config) => config.host.as_deref().or(config.region.as_deref()),
         }
     }
 
@@ -136,9 +197,21 @@ impl DbConfig {
     }
 
     // XXX: this outdated and it affects the `dbt debug` command. A review is pending.
+    //
+    // These keys are what `dbt debug` prints as a connection's details, so a key
+    // naming a credential leaks it to stdout and to any log that captures it. Since
+    // `dbt debug` checks *every* declared adapter, that is now true of every entry
+    // in a multi-adapter target, not just the default one.
     pub fn get_connection_keys(&self) -> &'static [&'static str] {
-        match self {
-            DbConfig::Snowflake(_) => &[
+        Self::connection_keys_for(self.adapter_type())
+    }
+
+    /// The connection keys for an adapter type, independent of any config
+    /// instance, so the credential audit in the tests below can walk every
+    /// adapter without having to construct one.
+    pub fn connection_keys_for(adapter_type: AdapterType) -> &'static [&'static str] {
+        match adapter_type {
+            AdapterType::Snowflake => &[
                 "account",
                 "user",
                 "database",
@@ -160,8 +233,9 @@ impl DbConfig {
                 "retry_all",
                 "insecure_mode",
                 "reuse_connections",
+                "application_name",
             ],
-            DbConfig::Postgres(_) => &[
+            AdapterType::Postgres => &[
                 "host",
                 "port",
                 "user",
@@ -178,12 +252,13 @@ impl DbConfig {
                 "application_name",
                 "retries",
             ],
-            DbConfig::Bigquery(_) => &[
+            AdapterType::Bigquery => &[
                 "method",
                 "database",
                 "execution_project",
                 "schema",
                 "api_endpoint",
+                "storage_read_api_endpoint",
                 "location",
                 "priority",
                 "maximum_bytes_billed",
@@ -202,7 +277,7 @@ impl DbConfig {
                 "submission_method",
                 "dataproc_batch",
             ],
-            DbConfig::Redshift(_) => &[
+            AdapterType::Redshift => &[
                 "host",
                 "user",
                 "port",
@@ -229,35 +304,54 @@ impl DbConfig {
                 "serverless_work_group",
                 "serverless_acct_id",
             ],
-            DbConfig::Databricks(_) => &["host", "http_path", "schema"],
+            AdapterType::Databricks => &["host", "http_path", "schema"],
             // TODO: Salesforce connection keys
-            DbConfig::Salesforce(_) => &["login_url", "database", "data_transform_run_timeout"],
-            DbConfig::DuckDB(_) => &[
+            AdapterType::Salesforce => &["login_url", "database", "data_transform_run_timeout"],
+            // `secrets` and `motherduck_token` are deliberately absent: these keys
+            // reach `dbt debug`'s connection display, which must not print
+            // credentials. See `connection_keys_never_expose_a_credential`.
+            AdapterType::DuckDB => &[
                 "path",
                 "database",
                 "schema",
                 "extensions",
                 "settings",
-                "secrets",
                 "attach",
-                "motherduck_token",
             ],
-            DbConfig::Fdcs(_) => &[
+            // `token` and `fivetran_credential` are deliberately absent, for the
+            // same reason.
+            AdapterType::LakeCompute => &[
                 "path",
                 "database",
                 "schema",
-                "extensions",
-                "settings",
-                "secrets",
-                "attach",
-                "motherduck_token",
+                "base_url",
+                "method",
+                "organization",
+                "fivetran_auth_url",
             ],
-            // TODO(serramatutu): Spark connection keys
-            DbConfig::Spark(_) => &[],
-            // TODO: Trino and Datafusion connection keys
-            DbConfig::Trino(_) => &[],
-            DbConfig::Datafusion(_) => &[],
-            DbConfig::Fabric(_) => &[
+            // Adapter types with no `DbConfig` variant, so nothing to display.
+            AdapterType::Athena
+            | AdapterType::Starburst
+            | AdapterType::Dremio
+            | AdapterType::Oracle => &[],
+            AdapterType::Spark => &[
+                "method",
+                "host",
+                "port",
+                "schema",
+                "endpoint",
+                "workspaceid",
+                "lakehouse",
+                "lakehouseid",
+                "lakehouse_schemas",
+                "authentication",
+                "tenant_id",
+                "client_id",
+            ],
+            AdapterType::Trino => TRINO_CONNECTION_KEYS,
+            // TODO: Datafusion connection keys
+            AdapterType::Datafusion => &[],
+            AdapterType::Fabric => &[
                 "server",
                 "database",
                 "schema",
@@ -274,15 +368,19 @@ impl DbConfig {
                 "trust_cert",
                 "api_url",
             ],
-            DbConfig::Exasol(_) => &[
+            AdapterType::Exasol => &[
                 "host",
                 "port",
                 "user",
                 "schema",
                 "encryption",
                 "certificate_validation",
+                "certificate_fingerprint",
+                "connection_timeout",
+                "query_timeout",
+                "idle_timeout",
             ],
-            DbConfig::ClickHouse(_) => &[
+            AdapterType::ClickHouse => &[
                 "database",
                 "schema",
                 "driver",
@@ -309,6 +407,19 @@ impl DbConfig {
                 "threads",
                 "sync_request_timeout",
                 "compress_block_size",
+            ],
+            // `token` is deliberately absent: dbt debug prints these values.
+            // `user` is absent because a MotherDuck profile has no username.
+            AdapterType::MotherDuck => &[
+                "host",
+                "port",
+                "database",
+                "schema",
+                "sslrootcert",
+                "connect_timeout",
+                "region",
+                "session_name",
+                "attach_mode",
             ],
         }
     }
@@ -342,9 +453,10 @@ impl DbConfig {
             DbConfig::Spark(config) => dbt_yaml::to_value(config),
             DbConfig::Fabric(config) => dbt_yaml::to_value(config),
             DbConfig::DuckDB(config) => dbt_yaml::to_value(config),
-            DbConfig::Fdcs(config) => dbt_yaml::to_value(config),
+            DbConfig::LakeCompute(config) => dbt_yaml::to_value(config),
             DbConfig::Exasol(config) => dbt_yaml::to_value(config),
             DbConfig::ClickHouse(config) => dbt_yaml::to_value(config),
+            DbConfig::MotherDuck(config) => dbt_yaml::to_value(config),
         }
     }
 
@@ -363,7 +475,8 @@ impl DbConfig {
             DbConfig::Fabric(..) => AdapterType::Fabric,
             DbConfig::Exasol(..) => AdapterType::Exasol,
             DbConfig::ClickHouse(..) => AdapterType::ClickHouse,
-            DbConfig::Fdcs(..) => AdapterType::Fdcs,
+            DbConfig::LakeCompute(..) => AdapterType::LakeCompute,
+            DbConfig::MotherDuck(..) => AdapterType::MotherDuck,
         }
     }
 
@@ -378,17 +491,18 @@ impl DbConfig {
             DbConfig::Databricks(config) => config.database.as_ref(),
             DbConfig::Salesforce(config) => config.database.as_ref(),
             DbConfig::DuckDB(config) => config.database.as_ref(),
-            DbConfig::Spark(_) => None,
+            DbConfig::Spark(config) => config.database(),
             DbConfig::Fabric(config) => config.database.as_ref(),
             DbConfig::Exasol(config) => config.database.as_ref(),
             DbConfig::ClickHouse(config) => config.database.as_ref(),
-            DbConfig::Fdcs(config) => config.database.as_ref(),
+            DbConfig::LakeCompute(config) => config.database.as_ref(),
+            DbConfig::MotherDuck(config) => config.database.as_ref(),
         }
     }
 
     /// Returns the database name with adapter-specific defaults when not explicitly configured.
     /// - DuckDB: derived from file path stem (e.g., "jaffle_shop.duckdb" → "jaffle_shop"),
-    ///   or "main" for in-memory (":memory:") or when no path is specified
+    ///   or "memory" for in-memory (":memory:") or when no path is specified
     /// - Databricks: uses hive_metastore as default catalog
     /// - Others: "dbt" as generic fallback
     pub fn get_database_or_default(&self) -> String {
@@ -418,12 +532,25 @@ impl DbConfig {
             DbConfig::Databricks(config) => config.schema.as_ref(),
             DbConfig::Spark(config) => config.schema.as_ref(),
             DbConfig::DuckDB(config) => config.schema.as_ref(),
-            DbConfig::Fdcs(config) => config.schema.as_ref(),
+            DbConfig::LakeCompute(config) => config.schema.as_ref(),
             DbConfig::Salesforce(_) => None,
             DbConfig::Fabric(config) => config.schema.as_ref(),
             DbConfig::Exasol(config) => config.schema.as_ref(),
             DbConfig::ClickHouse(config) => config.schema.as_ref(),
+            DbConfig::MotherDuck(config) => config.schema.as_ref(),
         }
+    }
+
+    /// The database and schema a profile reports for this connection
+    /// (`DbtProfile.database` / `DbtProfile.schema`).
+    pub fn profile_database_and_schema(&self) -> (String, String) {
+        let database = self.get_database_or_default();
+        let schema = self
+            .get_schema()
+            .map(String::as_str)
+            .unwrap_or("public")
+            .to_string();
+        (database, schema)
     }
 
     pub fn get_threads(&self) -> Option<&StringOrInteger> {
@@ -437,11 +564,12 @@ impl DbConfig {
             DbConfig::DuckDB(config) => config.threads.as_ref(),
             DbConfig::Datafusion(_) => None,
             DbConfig::Salesforce(_) => None,
-            DbConfig::Spark(_) => None,
+            DbConfig::Spark(config) => config.threads.as_ref(),
             DbConfig::Fabric(_) => None,
             DbConfig::Exasol(config) => config.threads.as_ref(),
             DbConfig::ClickHouse(config) => config.threads.as_ref(),
-            DbConfig::Fdcs(config) => config.threads.as_ref(),
+            DbConfig::LakeCompute(config) => config.threads.as_ref(),
+            DbConfig::MotherDuck(config) => config.threads.as_ref(),
         }
     }
 
@@ -456,11 +584,84 @@ impl DbConfig {
             DbConfig::DuckDB(config) => config.threads = threads,
             DbConfig::Datafusion(_) => (),
             DbConfig::Salesforce(_) => (),
-            DbConfig::Spark(_) => (),
+            DbConfig::Spark(config) => config.threads = threads,
             DbConfig::Fabric(_) => (),
             DbConfig::Exasol(config) => config.threads = threads,
             DbConfig::ClickHouse(config) => config.threads = threads,
-            DbConfig::Fdcs(config) => config.threads = threads,
+            DbConfig::LakeCompute(config) => config.threads = threads,
+            DbConfig::MotherDuck(config) => config.threads = threads,
+        }
+    }
+
+    /// Redacts credentials nested inside a connection value, in place.
+    ///
+    /// Top-level secret keys never get here: `connection_keys_for` omits them.
+    /// This handles secrets inside keys at any depth, including
+    /// credential-looking query parameters from strings (e.g. DuckDB's
+    /// `md:my_db?motherduck_token=...`).
+    fn redact_nested_credentials(root: &mut dbt_yaml::Value) {
+        /// Key segments (split on `_`) marking a key as a credential, so
+        /// `motherduck_token` and `client_secret` are caught as well as bare `token` /
+        /// `secret`. `secrets` is DuckDB's credential block. `key` catches `private_key`,
+        /// `api_key` and the like.
+        static CREDENTIAL_SEGMENTS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+            HashSet::from([
+                "password",
+                "token",
+                "secret",
+                "secrets",
+                "passphrase",
+                "key",
+                "keyfile",
+                "credential",
+                "credentials",
+            ])
+        });
+
+        static NON_CREDENTIAL_KEYS: LazyLock<HashSet<&'static str>> =
+            LazyLock::new(|| HashSet::from(["token_uri", "access_key_id", "client_cert_key"]));
+
+        let mut stack = vec![root];
+        while let Some(value) = stack.pop() {
+            match value {
+                dbt_yaml::Value::Mapping(map, _) => {
+                    map.retain(|key, _| {
+                        let Some(key) = key.as_str() else {
+                            return true;
+                        };
+                        let key = key.to_ascii_lowercase();
+                        NON_CREDENTIAL_KEYS.contains(key.as_str())
+                            || !(key.split('_').any(|seg| CREDENTIAL_SEGMENTS.contains(seg)))
+                    });
+                    stack.extend(map.iter_mut().map(|(_, nested)| nested));
+                }
+                dbt_yaml::Value::Sequence(items, _) => stack.extend(items.iter_mut()),
+                dbt_yaml::Value::String(s, _) => {
+                    let redacted = s.split_once('?').and_then(|(base, query)| {
+                        let kept = query.split('&').filter(|param| {
+                            let name = param
+                                .split_once('=')
+                                .map_or(*param, |(name, _)| name)
+                                .to_ascii_lowercase();
+                            NON_CREDENTIAL_KEYS.contains(name.as_str())
+                                || !name.split('_').any(|seg| CREDENTIAL_SEGMENTS.contains(seg))
+                        });
+                        // Only collect and join when something was dropped.
+                        (kept.clone().count() != query.split('&').count()).then(|| {
+                            let kept: Vec<&str> = kept.collect();
+                            if kept.is_empty() {
+                                base.to_string()
+                            } else {
+                                format!("{base}?{}", kept.join("&"))
+                            }
+                        })
+                    });
+                    if let Some(redacted) = redacted {
+                        *s = redacted;
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -473,6 +674,12 @@ impl DbConfig {
                 key.as_str()
                     .map(|s| connection_keys.contains(&s))
                     .unwrap_or(false)
+            })
+            .map(|(key, mut value)| {
+                // A displayable key can still nest a credential, e.g. DuckDB's
+                // `settings: {motherduck_token: ...}` or `path: md:db?motherduck_token=...`.
+                Self::redact_nested_credentials(&mut value);
+                (key, value)
             })
             .collect();
         Ok(filtered)
@@ -623,6 +830,12 @@ pub struct RedshiftDbConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub region: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_serverless: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serverless_work_group: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serverless_acct_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub threads: Option<StringOrInteger>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[merge(strategy = merge_strategies_extend::overwrite_always)]
@@ -646,6 +859,10 @@ pub struct SnowflakeDbConfig {
     // Configuration Parameters
     #[serde(skip_serializing_if = "Option::is_none")]
     pub method: Option<String>,
+    /// Route auth through bridge-service using dbt Cloud credentials instead of
+    /// adapter-specific auth (see dbt-auth's `AdapterConfig::use_dbt_cloud_credentials`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub use_dbt_cloud_credentials: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_session_keep_alive: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -678,6 +895,8 @@ pub struct SnowflakeDbConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata_warehouse: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub adaptive_metadata_fetch: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>, // Setting as Option but required as of dbt 1.7.1
     #[serde(skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
@@ -700,6 +919,10 @@ pub struct SnowflakeDbConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub workload_identity_provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workload_identity_entra_resource: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub s3_stage_vpce_dns_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
@@ -709,6 +932,8 @@ pub struct SnowflakeDbConfig {
     pub protocol: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub driver_log_level: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub application_name: Option<String>,
     /// Removed field — kept only so that profiles containing it still parse.
     /// The value is ignored; a deprecation warning is emitted at startup.
     #[serde(default, skip_serializing)]
@@ -754,6 +979,13 @@ pub struct PostgresDbConfig {
     pub password: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, DbtSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BigqueryPriority {
+    Batch,
+    Interactive,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, DbtSchema, Merge)]
 #[merge(strategy = merge_strategies_extend::overwrite_option)]
 #[serde(rename_all = "snake_case")]
@@ -771,7 +1003,7 @@ pub struct BigqueryDbConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_seconds: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub priority: Option<String>,
+    pub priority: Option<BigqueryPriority>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quota_project: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -805,13 +1037,13 @@ pub struct BigqueryDbConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_endpoint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage_read_api_endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub compute_region: Option<String>,
     // TODO: support this https://docs.getdbt.com/docs/core/connect-data-platform/bigquery-setup
     pub dataproc_batch: Option<YmlValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dataproc_cluster_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub dataproc_region: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gcs_bucket: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -836,24 +1068,48 @@ pub struct BigqueryDbConfig {
     pub token_endpoint: Option<YmlValue>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, DbtSchema, Merge)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default, DbtSchema, Merge)]
 #[merge(strategy = merge_strategies_extend::overwrite_option)]
 #[serde(rename_all = "snake_case")]
 pub struct TrinoDbConfig {
-    // Configuration Parameters
-    pub port: Option<StringOrInteger>, // Setting as Option but required as of dbt 1.7.1
-    pub user: Option<String>,          // Setting as Option but required as of dbt 1.7.1
+    /// Authentication method (e.g. `none`, `ldap`, `oauth`, `jwt`, `certificate`, `kerberos`).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub database: Option<String>,
+    pub method: Option<String>,
     pub host: Option<String>, // Setting as Option but required as of dbt 1.7.1
+    pub port: Option<StringOrInteger>, // Setting as Option but required as of dbt 1.7.1
+    pub user: Option<String>, // Setting as Option but required as of dbt 1.7.1
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    /// The Trino catalog; `catalog` is accepted as the profile key (as in dbt-trino).
+    #[serde(skip_serializing_if = "Option::is_none", alias = "catalog")]
+    pub database: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub threads: Option<StringOrInteger>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub password: Option<String>,
+    pub http_scheme: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub role: Option<String>,
+    pub client_tags: Option<StringOrArrayOfStrings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_headers: Option<BTreeMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_properties: Option<BTreeMap<String, YmlValue>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub roles: Option<BTreeMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    /// CA bundle path, or a boolean toggling TLS verification.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cert: Option<YmlValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retries: Option<StringOrInteger>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub impersonation_user: Option<String>,
+    /// Whether connecting checks the credentials as well as reachability (default `true`).
+    /// Set to `false` for servers that cannot answer the credentials check.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub validate_connection: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, DbtSchema, Merge)]
@@ -890,9 +1146,17 @@ pub struct DatabricksDbConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_secret: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub azure_client_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub azure_client_secret: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub azure_tenant_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub oauth_redirect_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oauth_scopes: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query_tags: Option<YmlValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[merge(strategy = merge_strategies_extend::overwrite_always)]
     pub session_properties: Option<HashMap<String, YmlValue>>,
@@ -901,6 +1165,8 @@ pub struct DatabricksDbConfig {
     pub connection_parameters: Option<HashMap<String, YmlValue>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oidc_token_filepath: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[merge(strategy = merge_strategies_extend::overwrite_always)]
     pub compute: Option<HashMap<String, YmlValue>>,
@@ -1002,6 +1268,40 @@ pub struct DuckDbAttachment {
     pub is_ducklake: Option<bool>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default, DbtSchema, Merge)]
+#[merge(strategy = merge_strategies_extend::overwrite_option)]
+#[serde(rename_all = "snake_case")]
+pub struct LakeComputeConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    /// Long-lived Fivetran personal access token, for `method: fivetran`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fivetran_credential: Option<String>,
+    /// Fivetran public API base URL; only needed to reach a non-production one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fivetran_auth_url: Option<String>,
+    /// Days a minted Snowflake PAT stays valid before it needs re-minting.
+    /// Only applies when lake compute mints a PAT for Horizon catalog access
+    /// (i.e. non-keypair auth on the native Snowflake target). Default: 30.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snowflake_pat_duration_days: Option<i64>,
+    /// BigQuery connection, in `project.location.connection_id` form.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bigquery_connection: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threads: Option<StringOrInteger>,
+}
+
 /// DuckDB adapter configuration
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default, DbtSchema, Merge)]
 #[merge(strategy = merge_strategies_extend::overwrite_option)]
@@ -1010,7 +1310,7 @@ pub struct DuckDbConfig {
     /// Path to the DuckDB database file. Defaults to in-memory (:memory:)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    /// Database name (defaults to "main")
+    /// Database name (defaults to the name DuckDB derives from `path`)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub database: Option<String>,
     /// Schema name (defaults to "main")
@@ -1044,6 +1344,23 @@ pub struct DuckDbConfig {
     /// Root path for external materializations (defaults to ".")
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external_root: Option<String>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub okta_auth_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub okta_token_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub okta_client_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub organization: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, DbtSchema)]
@@ -1057,6 +1374,16 @@ pub enum SparkMethod {
     #[serde(rename = "spark-connect")]
     SparkConnect,
     // TODO: EMR StartJob (?)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, DbtSchema)]
+pub enum SparkPlatformHint {
+    #[serde(rename = "aws_emr_serverless")]
+    AwsEmrServerless,
+    #[serde(rename = "aws_emr_eks")]
+    AwsEmrEks,
+    #[serde(rename = "fabric_lakehouse")]
+    FabricLakehouse,
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Serialize, Deserialize, DbtSchema)]
@@ -1140,10 +1467,41 @@ pub struct SparkDbConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kerberos_service_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub platform_hint: Option<String>,
+    pub platform_hint: Option<SparkPlatformHint>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[merge(strategy = merge_strategies_extend::overwrite_always)]
     pub server_side_parameters: Option<HashMap<String, YmlValue>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threads: Option<StringOrInteger>,
+
+    /// Fabric API base endpoint. Defaults to `https://api.fabric.microsoft.com/v1`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// GUID of the Fabric workspace.
+    #[serde(skip_serializing_if = "Option::is_none", alias = "workspace_id")]
+    pub workspaceid: Option<String>,
+    /// Display name of the lakehouse.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lakehouse: Option<String>,
+    /// GUID of the lakehouse.
+    #[serde(skip_serializing_if = "Option::is_none", alias = "lakehouse_id")]
+    pub lakehouseid: Option<String>,
+    /// Schema-enabled lakehouse: the lakehouse becomes the database and
+    /// relations are 3-part `lakehouse.schema.table`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lakehouse_schemas: Option<bool>,
+    /// Entra ID credential selection: `CLI` (default) | `SPN` | `default` |
+    /// `environment` | `managed_identity`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authentication: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_scope: Option<String>,
     // TODO: python supports some extra properties:
     // - cluster
     // - connect_retries
@@ -1151,13 +1509,29 @@ pub struct SparkDbConfig {
     // - connection_string_suffix
     // - database (same as schema)
     // - driver
-    // - endpoint
     // - organization
     // - poll_interval
     // - query_retries
     // - query_timeout
     // - retry_all
     // - token
+}
+
+impl SparkDbConfig {
+    pub fn is_fabric_lakehouse(&self) -> bool {
+        self.method == Some(SparkMethod::Livy)
+            && self.platform_hint == Some(SparkPlatformHint::FabricLakehouse)
+    }
+
+    /// Schema-enabled lakehouses put the lakehouse in the database slot
+    /// (3-part naming); classic lakehouses and plain Spark have no database.
+    pub fn database(&self) -> Option<&String> {
+        if self.lakehouse_schemas == Some(true) {
+            self.lakehouse.as_ref()
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, DbtSchema, Merge)]
@@ -1248,6 +1622,12 @@ pub struct ExasolDbConfig {
     pub certificate_fingerprint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connection_timeout: Option<StringOrInteger>,
+    /// Per-statement execution timeout in seconds (0 = no limit)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query_timeout: Option<StringOrInteger>,
+    /// Idle connection timeout in seconds
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_timeout: Option<StringOrInteger>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub threads: Option<StringOrInteger>,
 }
@@ -1408,6 +1788,43 @@ pub struct ClickHouseDbConfig {
     pub compress_block_size: Option<i64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default, DbtSchema, Merge)]
+#[merge(strategy = merge_strategies_extend::overwrite_option)]
+#[serde(rename_all = "snake_case")]
+pub struct MotherDuckDbConfig {
+    /// Optional explicit endpoint. Without it the driver derives the hostname
+    /// from `region`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<StringOrInteger>,
+    /// Not a MotherDuck setting. Passed through so auth parse can reject it.
+    #[serde(alias = "username", skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    pub token: Option<String>,
+    /// Authentication method. Only `token` is supported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    pub database: Option<String>,
+    pub schema: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sslrootcert: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connect_timeout: Option<StringOrInteger>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threads: Option<StringOrInteger>,
+    /// MotherDuck region. Required even with `host`: tokens are keyed by
+    /// region, so the region must always be given.
+    pub region: Option<String>,
+    /// `single` attaches the named database. `workspace` attaches every
+    /// database in the account. Default `single`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attach_mode: Option<String>,
+    /// Passed to the driver as `adbc.motherduck.session_name`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_name: Option<String>,
+}
+
 fn default_clickhouse_schema() -> Option<String> {
     Some("default".to_string())
 }
@@ -1482,12 +1899,17 @@ pub enum TargetContext {
     Fabric(FabricTargetEnv),
     Exasol(ExasolTargetEnv),
     ClickHouse(ClickHouseTargetEnv),
+    MotherDuck(MotherDuckTargetEnv),
     // Add other variants as needed
 }
 
 #[derive(Serialize, DbtSchema)]
 #[serde(rename_all = "snake_case")]
 pub struct TrinoTargetEnv {
+    pub host: Option<String>,
+    pub user: Option<String>,
+    pub method: Option<String>,
+    pub client_tags: Option<Vec<String>>,
     pub __common__: CommonTargetContext,
 }
 
@@ -1514,9 +1936,12 @@ pub struct SnowflakeTargetEnv {
     pub user: Option<String>,
     pub warehouse: Option<String>,
     pub metadata_warehouse: Option<String>,
+    pub adaptive_metadata_fetch: Option<bool>,
     pub role: Option<String>,
     pub authenticator: Option<String>,
     pub oauth_client_id: Option<String>,
+    pub workload_identity_provider: Option<String>,
+    pub workload_identity_entra_resource: Option<String>,
     pub query_tag: Option<QueryTag>,
     pub client_session_keep_alive: bool, // Default: false
     pub host: Option<String>,
@@ -1556,7 +1981,7 @@ pub struct BigqueryTargetEnv {
     pub location: Option<String>,
     pub maximum_bytes_billed: Option<i64>,
     pub method: Option<String>,
-    pub priority: Option<String>,
+    pub priority: Option<BigqueryPriority>,
     pub quota_project: Option<String>,
     pub retries: Option<i64>,
     pub target_name: Option<String>,
@@ -1636,6 +2061,11 @@ pub struct DuckDbTargetEnv {
 }
 
 #[derive(Serialize, DbtSchema)]
+pub struct MotherDuckTargetEnv {
+    pub __common__: CommonTargetContext,
+}
+
+#[derive(Serialize, DbtSchema)]
 pub struct SparkTargetEnv {
     pub __common__: CommonTargetContext,
     pub method: SparkMethod,
@@ -1646,6 +2076,21 @@ pub struct SparkTargetEnv {
     pub auth: SparkAuth,
     pub use_ssl: bool,
     pub kerberos_service_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform_hint: Option<SparkPlatformHint>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspaceid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lakehouse: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lakehouseid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lakehouse_schemas: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authentication: Option<String>,
 }
 
 #[derive(Serialize, DbtSchema)]
@@ -1720,7 +2165,7 @@ impl<'a> DuckDBPathInfo<'a> {
         let Some(effective) = path else {
             return Self {
                 location: DuckDBLocation::Memory,
-                database: "main",
+                database: "memory",
                 is_ducklake: false,
             };
         };
@@ -1734,7 +2179,7 @@ impl<'a> DuckDBPathInfo<'a> {
         if effective == ":memory:" || effective.is_empty() {
             return Self {
                 location: DuckDBLocation::Memory,
-                database: "main",
+                database: "memory",
                 is_ducklake,
             };
         }
@@ -1773,6 +2218,49 @@ impl<'a> DuckDBPathInfo<'a> {
     }
 }
 
+/// Builds the target context for a `spark` profile. Microsoft Fabric Lakehouse
+/// targets default the host to the Fabric API endpoint, and a
+/// schema-enabled lakehouse occupies the database slot.
+fn spark_target_context(
+    config: SparkDbConfig,
+    adapter_type: String,
+) -> Result<TargetContext, String> {
+    let is_fabric_lakehouse = config.is_fabric_lakehouse();
+    let database = config.database().cloned().unwrap_or_default();
+    let method = config.method.ok_or_else(|| missing("method"))?;
+    let host = match config.host {
+        Some(host) => host,
+        None if is_fabric_lakehouse => "api.fabric.microsoft.com".to_string(),
+        None => return Err(missing("host")),
+    };
+    Ok(TargetContext::Spark(SparkTargetEnv {
+        method,
+        host,
+        port: config.port.unwrap_or(10000),
+        user: config.user.unwrap_or_default(),
+        password: config.password.unwrap_or_default(),
+
+        kerberos_service_name: config.kerberos_service_name.unwrap_or_default(),
+        use_ssl: config.use_ssl.unwrap_or(false),
+        auth: config.auth.unwrap_or_default(),
+        platform_hint: config.platform_hint,
+
+        endpoint: config.endpoint,
+        workspaceid: config.workspaceid,
+        lakehouse: config.lakehouse,
+        lakehouseid: config.lakehouseid,
+        lakehouse_schemas: config.lakehouse_schemas,
+        authentication: config.authentication,
+
+        __common__: CommonTargetContext {
+            database,
+            schema: config.schema.ok_or_else(|| missing("schema"))?,
+            type_: adapter_type,
+            threads: None,
+        },
+    }))
+}
+
 fn missing(field: &str) -> String {
     format!("In file `profiles.yml`, field `{field}` is required.")
 }
@@ -1793,9 +2281,12 @@ impl TryFrom<DbConfig> for TargetContext {
                     user: config.user,
                     warehouse: config.warehouse,
                     metadata_warehouse: config.metadata_warehouse,
+                    adaptive_metadata_fetch: config.adaptive_metadata_fetch,
                     role: config.role.clone(),
                     authenticator: config.authenticator,
                     oauth_client_id: config.oauth_client_id,
+                    workload_identity_provider: config.workload_identity_provider,
+                    workload_identity_entra_resource: config.workload_identity_entra_resource,
                     query_tag: config.query_tag,
                     client_session_keep_alive: config.client_session_keep_alive.unwrap_or(false),
                     host: config.host,
@@ -1832,6 +2323,10 @@ impl TryFrom<DbConfig> for TargetContext {
             DbConfig::Trino(config) => {
                 let database = config.database.ok_or_else(|| missing("database"))?;
                 Ok(TargetContext::Trino(TrinoTargetEnv {
+                    host: config.host.clone(),
+                    user: config.user.clone(),
+                    method: config.method.clone(),
+                    client_tags: config.client_tags.clone().map(Vec::from),
                     __common__: CommonTargetContext {
                         database,
                         schema: config.schema.ok_or_else(|| missing("schema"))?,
@@ -1883,6 +2378,40 @@ impl TryFrom<DbConfig> for TargetContext {
 
             // Bigquery case
             DbConfig::Bigquery(config) => {
+                // v1 rejects a profile that sets both a key and its legacy alias. v2 keeps loading
+                // it so existing projects don't break, uses the canonical key, and warns.
+                if let (Some(retries), Some(job_retries)) = (config.retries, config.job_retries) {
+                    static WARN_DUPLICATE_RETRIES: Once = Once::new();
+                    WARN_DUPLICATE_RETRIES.call_once(|| {
+                        emit_warn_log_message(
+                            ErrorCode::DuplicateConfigKey,
+                            format!(
+                                "BigQuery profile sets both `job_retries` ({job_retries}) and its \
+                                 legacy alias `retries` ({retries}); using `job_retries` \
+                                 ({job_retries}) and ignoring `retries`. Remove `retries` from \
+                                 profiles.yml."
+                            ),
+                        )
+                    });
+                }
+                if let (Some(timeout), Some(job_execution_timeout)) =
+                    (config.timeout_seconds, config.job_execution_timeout_seconds)
+                {
+                    static WARN_DUPLICATE_TIMEOUT: Once = Once::new();
+                    WARN_DUPLICATE_TIMEOUT.call_once(|| {
+                        emit_warn_log_message(
+                            ErrorCode::DuplicateConfigKey,
+                            format!(
+                                "BigQuery profile sets both `job_execution_timeout_seconds` \
+                                 ({job_execution_timeout}) and its legacy alias \
+                                 `timeout_seconds` ({timeout}); using \
+                                 `job_execution_timeout_seconds` ({job_execution_timeout}) and \
+                                 ignoring `timeout_seconds`. Remove `timeout_seconds` from \
+                                 profiles.yml."
+                            ),
+                        )
+                    });
+                }
                 let database = config
                     .database
                     .ok_or_else(|| missing("database or project"))?;
@@ -1900,7 +2429,7 @@ impl TryFrom<DbConfig> for TargetContext {
                     compute_region: config.compute_region.clone(),
                     dataproc_batch: config.dataproc_batch.clone(),
                     dataproc_cluster_name: config.dataproc_cluster_name.clone(),
-                    dataproc_region: config.dataproc_region.clone(),
+                    dataproc_region: config.compute_region.clone(),
                     execution_project: config.execution_project.clone(),
                     gcs_bucket: config.gcs_bucket.clone(),
                     impersonate_service_account: config.impersonate_service_account.clone(),
@@ -1912,7 +2441,7 @@ impl TryFrom<DbConfig> for TargetContext {
                     location: config.location.clone(),
                     maximum_bytes_billed: config.maximum_bytes_billed,
                     method: config.method.clone(),
-                    priority: config.priority.clone(),
+                    priority: config.priority,
                     quota_project: config.quota_project.clone(),
                     retries: config.retries,
                     target_name: config.target_name.clone(),
@@ -1969,9 +2498,9 @@ impl TryFrom<DbConfig> for TargetContext {
                     },
                     retry_all: false,
                     access_key_id: config.access_key_id,
-                    is_serverless: None,
-                    serverless_work_group: None,
-                    serverless_acct_id: None,
+                    is_serverless: config.is_serverless,
+                    serverless_work_group: config.serverless_work_group,
+                    serverless_acct_id: config.serverless_acct_id,
                     token_endpoint: config.token_endpoint,
                     idc_region: config.idc_region,
                     idc_client_display_name: config.idc_client_display_name,
@@ -2014,47 +2543,32 @@ impl TryFrom<DbConfig> for TargetContext {
                 },
             })),
 
-            DbConfig::Fdcs(config) => Ok(TargetContext::DuckDB(DuckDbTargetEnv {
-                path: config.path.clone(),
-                __common__: CommonTargetContext {
-                    // Derive database name from path if not explicitly set (same logic as get_database())
-                    database: config.database.clone().unwrap_or_else(|| {
-                        DuckDBPathInfo::parse_path(config.path.as_deref())
-                            .database
-                            .to_owned()
-                    }),
-                    schema: config.schema.unwrap_or_else(|| "main".to_string()),
-                    type_: adapter_type,
-                    threads: match config.threads {
-                        Some(StringOrInteger::String(threads)) => Some(
-                            threads
-                                .parse::<u16>()
-                                .map_err(|_| "threads must be a positive integer".to_string())?,
-                        ),
-                        Some(StringOrInteger::Integer(threads)) => Some(threads as u16),
-                        None => None,
+            DbConfig::LakeCompute(config) => {
+                Ok(TargetContext::DuckDB(DuckDbTargetEnv {
+                    path: config.path.clone(),
+                    __common__: CommonTargetContext {
+                        // Derive database name from path if not explicitly set (same logic as get_database())
+                        database: config.database.clone().unwrap_or_else(|| {
+                            DuckDBPathInfo::parse_path(config.path.as_deref())
+                                .database
+                                .to_owned()
+                        }),
+                        schema: config.schema.unwrap_or_else(|| "main".to_string()),
+                        type_: adapter_type,
+                        threads: match config.threads {
+                            Some(StringOrInteger::String(threads)) => {
+                                Some(threads.parse::<u16>().map_err(|_| {
+                                    "threads must be a positive integer".to_string()
+                                })?)
+                            }
+                            Some(StringOrInteger::Integer(threads)) => Some(threads as u16),
+                            None => None,
+                        },
                     },
-                },
-            })),
+                }))
+            }
 
-            DbConfig::Spark(config) => Ok(TargetContext::Spark(SparkTargetEnv {
-                method: config.method.ok_or_else(|| missing("method"))?,
-                host: config.host.ok_or_else(|| missing("host"))?,
-                port: config.port.unwrap_or(10000),
-                user: config.user.unwrap_or_default(),
-                password: config.password.unwrap_or_default(),
-
-                kerberos_service_name: config.kerberos_service_name.unwrap_or_default(),
-                use_ssl: config.use_ssl.unwrap_or(false),
-                auth: config.auth.unwrap_or_default(),
-
-                __common__: CommonTargetContext {
-                    database: "".to_string(),
-                    schema: config.schema.ok_or_else(|| missing("schema"))?,
-                    type_: adapter_type,
-                    threads: None,
-                },
-            })),
+            DbConfig::Spark(config) => spark_target_context(*config, adapter_type),
             DbConfig::Fabric(config) => {
                 let common = CommonTargetContext {
                     database: config.database.ok_or_else(|| missing("database"))?,
@@ -2121,13 +2635,200 @@ impl TryFrom<DbConfig> for TargetContext {
                     },
                 },
             })),
+
+            DbConfig::MotherDuck(config) => {
+                let database = config.database.ok_or_else(|| missing("database"))?;
+                Ok(TargetContext::MotherDuck(MotherDuckTargetEnv {
+                    __common__: CommonTargetContext {
+                        database,
+                        schema: config.schema.ok_or_else(|| missing("schema"))?,
+                        type_: adapter_type,
+                        threads: None,
+                    },
+                }))
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
+
+    /// `DbConfig` is `#[serde(tag = "type", rename_all = "lowercase")]`, so the
+    /// tag is the variant identifier lowercased. `dbt-profile` hard-codes the
+    /// resulting string (`LAKE_COMPUTE_TYPE`) because it deliberately does not
+    /// depend on this crate. Neither can notice a rename of the variant, so pin
+    /// the tag here and round trip through it.
+    #[test]
+    fn lake_compute_is_tagged_by_its_lowercased_identifier() {
+        let value = dbt_yaml::to_value(DbConfig::LakeCompute(Box::default()))
+            .expect("lake compute config should serialize");
+        assert_eq!(
+            value
+                .get(dbt_yaml::Value::from("type"))
+                .and_then(|v| v.as_str()),
+            Some("lakecompute"),
+            "`dbt_profile::adapters::LAKE_COMPUTE_TYPE` hard-codes this string"
+        );
+
+        let round_tripped: DbConfig =
+            dbt_yaml::from_value(value).expect("the tag it emits must be the tag it accepts");
+        assert!(matches!(round_tripped, DbConfig::LakeCompute(_)));
+
+        // The adapter's retired external name is not a tag this enum accepts
+        // either, same as any other unrecognized `type:`.
+        assert!(
+            dbt_yaml::from_str::<DbConfig>(
+                "type: lake_compute\nbase_url: https://example.invalid\n"
+            )
+            .is_err(),
+        );
+    }
+
+    #[test]
+    fn trino_profile_catalog_alias() {
+        let config: DbConfig =
+            dbt_yaml::from_str("type: trino\nhost: h\nuser: u\ncatalog: lk\nschema: s\n").unwrap();
+        let DbConfig::Trino(config) = config else {
+            panic!("Expected Trino config");
+        };
+        assert_eq!(config.database.as_deref(), Some("lk"));
+    }
+
+    #[test]
+    fn trino_profile_full() {
+        let yaml = r#"
+type: trino
+method: oauth
+host: trino.example.com
+port: 443
+user: me
+catalog: lk
+schema: s
+threads: 4
+http_scheme: https
+client_tags: [a, b]
+http_headers: {X-Foo: bar}
+session_properties: {query_max_run_time: 5m}
+roles: {system: x}
+timezone: UTC
+cert: true
+retries: 3
+impersonation_user: other
+validate_connection: false
+"#;
+        let config: DbConfig = dbt_yaml::from_str(yaml).unwrap();
+        let DbConfig::Trino(ref t) = config else {
+            panic!("Expected Trino config");
+        };
+        assert_eq!(t.method.as_deref(), Some("oauth"));
+        assert_eq!(
+            t.roles.as_ref().unwrap().get("system").map(String::as_str),
+            Some("x")
+        );
+        assert_eq!(t.cert.as_ref().and_then(YmlValue::as_bool), Some(true));
+        assert_eq!(t.validate_connection, Some(false));
+        let again: DbConfig = dbt_yaml::from_value(dbt_yaml::to_value(&config).unwrap()).unwrap();
+        assert_eq!(again, config);
+        let mapping = config.to_mapping().unwrap();
+        assert_eq!(
+            mapping.get("method").and_then(YmlValue::as_str),
+            Some("oauth")
+        );
+        assert!(mapping.get("roles").is_some());
+    }
+
+    #[test]
+    fn trino_profile_validate_connection() {
+        let DbConfig::Trino(config) = dbt_yaml::from_str("type: trino\nhost: h\n").unwrap() else {
+            panic!("Expected Trino config");
+        };
+        assert_eq!(config.validate_connection, None);
+        let DbConfig::Trino(config) =
+            dbt_yaml::from_str("type: trino\nhost: h\nvalidate_connection: true\n").unwrap()
+        else {
+            panic!("Expected Trino config");
+        };
+        assert_eq!(config.validate_connection, Some(true));
+    }
+
+    #[test]
+    fn trino_profile_client_tags_accepts_string() {
+        let config: DbConfig = dbt_yaml::from_str("type: trino\nclient_tags: abc\n").unwrap();
+        assert!(matches!(config, DbConfig::Trino(_)));
+    }
+
+    #[test]
+    fn trino_profile_unknown_key_matches_exasol() {
+        // DbConfig itself tolerates unknown keys for every adapter (strictness is
+        // applied by schema validation upstream), so parity with Exasol is the contract.
+        let trino = dbt_yaml::from_str::<DbConfig>("type: trino\nhost: h\nfoo: 1\n");
+        let exasol = dbt_yaml::from_str::<DbConfig>("type: exasol\nhost: h\nfoo: 1\n");
+        assert_eq!(trino.is_err(), exasol.is_err());
+    }
+
+    #[test]
+    fn trino_profile_connection_keys_exclude_password() {
+        let keys = DbConfig::connection_keys_for(AdapterType::Trino);
+        assert!(!keys.contains(&"password"));
+        for k in [
+            "method",
+            "host",
+            "port",
+            "user",
+            "database",
+            "schema",
+            "http_scheme",
+            "client_tags",
+            "cert",
+        ] {
+            assert!(keys.contains(&k), "missing {k}");
+        }
+    }
+
+    #[test]
+    fn test_databricks_profile_deserializes_query_tags_from_both_profile_shapes() {
+        let config: DbConfig = dbt_yaml::from_str(
+            r#"
+type: databricks
+query_tags: '{"team":"analytics"}'
+"#,
+        )
+        .unwrap();
+        let DbConfig::Databricks(config) = config else {
+            panic!("Expected Databricks config");
+        };
+
+        assert_eq!(
+            config.query_tags.as_ref().and_then(YmlValue::as_str),
+            Some(r#"{"team":"analytics"}"#)
+        );
+
+        let config: DbConfig = dbt_yaml::from_str(
+            r#"
+type: databricks
+query_tags:
+  team: analytics
+  cost_center: "3000"
+"#,
+        )
+        .unwrap();
+        let DbConfig::Databricks(config) = config else {
+            panic!("Expected Databricks config");
+        };
+
+        let query_tags = config.query_tags.as_ref().unwrap();
+        assert_eq!(
+            query_tags.get("team").and_then(YmlValue::as_str),
+            Some("analytics")
+        );
+        assert_eq!(
+            query_tags.get("cost_center").and_then(YmlValue::as_str),
+            Some("3000")
+        );
+    }
 
     #[test]
     fn test_snowflake_adapter_unique_id() {
@@ -2192,6 +2893,77 @@ mod tests {
         } else {
             panic!("Expected DbConfig::Bigquery, got {config:?}",);
         }
+    }
+
+    #[test]
+    fn test_bigquery_target_context_accepts_retries_and_job_retries() {
+        let bigquery = |retries: &str| -> DbConfig {
+            dbt_yaml::from_str(&format!(
+                "type: bigquery\ndatabase: project\nschema: dataset\n{retries}"
+            ))
+            .unwrap()
+        };
+        assert!(TargetContext::try_from(bigquery("retries: 3")).is_ok());
+        assert!(TargetContext::try_from(bigquery("job_retries: 3")).is_ok());
+        let Ok(TargetContext::Bigquery(target)) =
+            TargetContext::try_from(bigquery("retries: 3\njob_retries: 5"))
+        else {
+            panic!("expected both keys to load");
+        };
+        assert_eq!(target.job_retries, Some(5));
+    }
+
+    // Regression coverage: `compute_region` used to carry `#[serde(alias = "dataproc_region")]`,
+    // which made a profile supplying both keys fail to parse with "duplicate field
+    // `compute_region`" -- exactly what happens when dbt Cloud emits `dataproc_region` from the
+    // connection while an environment override also sets `compute_region`.
+    #[test]
+    fn test_canonicalize_bigquery_region_alias() {
+        let cases = [
+            // (input, expected `compute_region` after canonicalizing, description)
+            (
+                "compute_region: a\ndataproc_region: b",
+                Some("a"),
+                "both present: compute_region wins, parses instead of erroring",
+            ),
+            (
+                "dataproc_region: b",
+                Some("b"),
+                "dataproc_region alone canonicalizes to compute_region",
+            ),
+            (
+                "compute_region: a",
+                Some("a"),
+                "compute_region alone is unaffected",
+            ),
+        ];
+        for (fields, expected, description) in cases {
+            let mut mapping: dbt_yaml::Mapping =
+                dbt_yaml::from_str(&format!("type: bigquery\n{fields}")).unwrap();
+            canonicalize_bigquery_region_alias(&mut mapping);
+            assert!(!mapping.contains_key("dataproc_region"), "{description}");
+
+            let config: DbConfig =
+                dbt_yaml::from_value(dbt_yaml::Value::Mapping(mapping, dbt_yaml::Span::default()))
+                    .unwrap_or_else(|e| panic!("{description}: {e}"));
+            let DbConfig::Bigquery(bigquery_config) = config else {
+                panic!("expected DbConfig::Bigquery");
+            };
+            assert_eq!(
+                bigquery_config.compute_region.as_deref(),
+                expected,
+                "{description}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_canonicalize_bigquery_region_alias_ignores_other_adapters() {
+        let mut mapping: dbt_yaml::Mapping =
+            dbt_yaml::from_str("type: postgres\ndataproc_region: b").unwrap();
+        canonicalize_bigquery_region_alias(&mut mapping);
+        assert!(mapping.contains_key("dataproc_region"));
+        assert!(!mapping.contains_key("compute_region"));
     }
 
     #[test]
@@ -2295,16 +3067,57 @@ mod tests {
     }
 
     #[test]
+    fn test_snowflake_adaptive_metadata_fetch_parses_and_reaches_target_context() {
+        let config: DbConfig = dbt_yaml::from_str(
+            "type: snowflake\n\
+             account: acct\n\
+             database: db\n\
+             schema: schema\n\
+             warehouse: build_wh\n\
+             adaptive_metadata_fetch: false",
+        )
+        .unwrap();
+
+        let DbConfig::Snowflake(snowflake_config) = config.clone() else {
+            panic!("expected snowflake config");
+        };
+        assert_eq!(snowflake_config.adaptive_metadata_fetch, Some(false));
+
+        let target = TargetContext::try_from(config).expect("snowflake target context");
+        let TargetContext::Snowflake(target) = target else {
+            panic!("expected snowflake target context");
+        };
+        assert_eq!(target.adaptive_metadata_fetch, Some(false));
+    }
+
+    #[test]
+    fn test_snowflake_adaptive_metadata_fetch_defaults_to_unset() {
+        let config: DbConfig = dbt_yaml::from_str(
+            "type: snowflake\n\
+             account: acct\n\
+             database: db\n\
+             schema: schema\n\
+             warehouse: build_wh",
+        )
+        .unwrap();
+
+        let DbConfig::Snowflake(snowflake_config) = config else {
+            panic!("expected snowflake config");
+        };
+        assert_eq!(snowflake_config.adaptive_metadata_fetch, None);
+    }
+
+    #[test]
     fn test_duckdb_parse_path_variants() {
         // Memory
         let info = DuckDBPathInfo::parse_path(None);
         assert_eq!(info.location, DuckDBLocation::Memory);
-        assert_eq!(info.database, "main");
+        assert_eq!(info.database, "memory");
         assert!(!info.is_ducklake);
 
         let info = DuckDBPathInfo::parse_path(Some(":memory:"));
         assert_eq!(info.location, DuckDBLocation::Memory);
-        assert_eq!(info.database, "main");
+        assert_eq!(info.database, "memory");
 
         // MotherDuck
         let info = DuckDBPathInfo::parse_path(Some("md:my_db"));
@@ -2431,6 +3244,231 @@ extensions:
             .get(dbt_yaml::Value::from("drop_without_cascade"))
             .expect("drop_without_cascade should be present in connection mapping");
         assert_eq!(value.as_bool(), Some(true));
+    }
+
+    /// `get_connection_keys` decides what `dbt debug` prints as a connection's
+    /// details. Since `dbt debug` checks every declared adapter, a credential named
+    /// here leaks for every adapter in a multi-adapter target.
+    #[test]
+    fn connection_keys_never_expose_a_credential() {
+        // Driven off `AdapterType::iter()` so a newly supported adapter is audited
+        // the moment it exists, without this test needing a constructible config.
+        use strum::IntoEnumIterator;
+
+        for adapter_type in AdapterType::iter() {
+            for key in DbConfig::connection_keys_for(adapter_type) {
+                let mut value = dbt_yaml::Value::from(dbt_yaml::Mapping::from_iter([(
+                    dbt_yaml::Value::from(*key),
+                    dbt_yaml::Value::from("x"),
+                )]));
+                DbConfig::redact_nested_credentials(&mut value);
+                assert!(
+                    value.as_mapping().is_some_and(|m| m.len() == 1),
+                    "`{adapter_type}` lists connection key `{key}`, which looks like a \
+                     credential. `dbt debug` prints these, so remove it or add it to \
+                     NON_CREDENTIAL_KEYS if it is genuinely not secret."
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn motherduck_profile_defaults_target_context_and_redaction() {
+        let config: DbConfig = dbt_yaml::from_str(
+            r#"
+type: motherduck
+region: us-east-1
+token: super-secret
+database: analytics
+schema: main
+"#,
+        )
+        .unwrap();
+
+        let DbConfig::MotherDuck(motherduck) = &config else {
+            panic!("expected MotherDuck config");
+        };
+        assert_eq!(motherduck.port, None);
+        assert_eq!(motherduck.method, None);
+        assert_eq!(motherduck.sslrootcert, None);
+        assert_eq!(motherduck.attach_mode, None);
+        assert_eq!(motherduck.connect_timeout, None);
+
+        let connection = config.to_connection_mapping().unwrap();
+        let rendered = dbt_yaml::to_string(&connection).unwrap();
+        assert!(!rendered.contains("super-secret"), "{rendered}");
+        assert!(!connection.contains_key(dbt_yaml::Value::from("token")));
+
+        let target = TargetContext::try_from(config).expect("MotherDuck target context");
+        let TargetContext::MotherDuck(target) = target else {
+            panic!("expected MotherDuck target context");
+        };
+        assert_eq!(target.__common__.type_, "motherduck");
+        assert_eq!(target.__common__.database, "analytics");
+        assert_eq!(target.__common__.schema, "main");
+    }
+
+    #[test]
+    fn motherduck_profile_accepts_string_port_and_timeout() {
+        let config: DbConfig = dbt_yaml::from_str(
+            r#"
+type: motherduck
+region: us-east-1
+port: "6543"
+attach_mode: workspace
+token: super-secret
+database: analytics
+schema: main
+connect_timeout: "30"
+"#,
+        )
+        .unwrap();
+
+        let DbConfig::MotherDuck(motherduck) = config else {
+            panic!("expected MotherDuck config");
+        };
+        assert_eq!(
+            motherduck.port,
+            Some(StringOrInteger::String("6543".to_string()))
+        );
+        assert_eq!(
+            motherduck.connect_timeout,
+            Some(StringOrInteger::String("30".to_string()))
+        );
+        assert_eq!(motherduck.attach_mode.as_deref(), Some("workspace"));
+    }
+
+    /// A displayable key can nest a credential: DuckDB's `settings` carries
+    /// `motherduck_token`. Only the credential is dropped.
+    #[test]
+    fn connection_mapping_strips_nested_credentials() {
+        let config: DbConfig = dbt_yaml::from_str(
+            "type: duckdb\n\
+             path: md:my_db\n\
+             settings:\n  \
+               motherduck_token: super-secret\n  \
+               MOTHERDUCK_TOKEN: super-secret\n  \
+               s3_secret_access_key: super-secret\n  \
+               threads: 4\n\
+             attach:\n  \
+               - path: md:other_db\n    \
+                 alias: other",
+        )
+        .unwrap();
+        let mapping = config.to_connection_mapping().unwrap();
+
+        let rendered = dbt_yaml::to_string(&mapping).unwrap();
+        assert!(
+            !rendered.contains("super-secret"),
+            "nested credential leaked into connection mapping:\n{rendered}"
+        );
+
+        let settings = mapping
+            .get(dbt_yaml::Value::from("settings"))
+            .and_then(|v| v.as_mapping())
+            .expect("settings should survive with its non-secret keys");
+        assert_eq!(settings.len(), 1);
+        assert!(settings.contains_key(dbt_yaml::Value::from("threads")));
+        assert!(mapping.contains_key(dbt_yaml::Value::from("attach")));
+    }
+
+    /// A token can also ride in a path's query string, e.g. a MotherDuck
+    /// `md:` path. Only that parameter should be dropped.
+    #[test]
+    fn connection_mapping_strips_credential_query_params() {
+        let config: DbConfig = dbt_yaml::from_str(
+            "type: duckdb\n\
+             path: md:my_db?motherduck_token=super-secret&saas_mode=true\n\
+             attach:\n  \
+               - path: md:other_db?MOTHERDUCK_TOKEN=super-secret\n    \
+                 alias: other",
+        )
+        .unwrap();
+        let mapping = config.to_connection_mapping().unwrap();
+
+        let rendered = dbt_yaml::to_string(&mapping).unwrap();
+        assert!(
+            !rendered.contains("super-secret"),
+            "credential query param leaked into connection mapping:\n{rendered}"
+        );
+        assert_eq!(
+            mapping
+                .get(dbt_yaml::Value::from("path"))
+                .and_then(|v| v.as_str()),
+            Some("md:my_db?saas_mode=true")
+        );
+        assert!(rendered.contains("md:other_db"));
+        assert!(!rendered.contains("md:other_db?"));
+    }
+
+    /// The DFS must reach credentials at any depth, through both mappings and
+    /// sequences, and only drop the credential itself.
+    #[test]
+    fn redact_nested_credentials_reaches_three_levels_deep() {
+        let mut value: dbt_yaml::Value = dbt_yaml::from_str(
+            "level1:\n  \
+               level2:\n    \
+                 level3:\n      \
+                   api_key: super-secret\n      \
+                   keep: ok\n      \
+                   url: md:db?motherduck_token=super-secret&saas_mode=true\n  \
+               list:\n    \
+                 - inner:\n        \
+                     - client_secret: super-secret\n          \
+                       keep: ok\n",
+        )
+        .unwrap();
+        DbConfig::redact_nested_credentials(&mut value);
+
+        let rendered = dbt_yaml::to_string(&value).unwrap();
+        assert!(
+            !rendered.contains("super-secret"),
+            "nested credential leaked:\n{rendered}"
+        );
+        assert_eq!(rendered.matches("keep: ok").count(), 2, "{rendered}");
+        assert!(rendered.contains("md:db?saas_mode=true"), "{rendered}");
+    }
+
+    #[test]
+    fn test_redshift_serverless_fields_reach_connection_mapping() {
+        // #14621: is_serverless / serverless_work_group must survive into the
+        // connection mapping, since that is what the auth layer reads to select
+        // the serverless path. They used to be dropped on deserialization.
+        let config: DbConfig = dbt_yaml::from_str(
+            "type: redshift\n\
+             method: iam\n\
+             host: 127.0.0.1\n\
+             port: 5439\n\
+             database: mydb\n\
+             schema: public\n\
+             region: us-east-1\n\
+             is_serverless: true\n\
+             serverless_work_group: my-workgroup",
+        )
+        .unwrap();
+
+        let DbConfig::Redshift(ref redshift_config) = config else {
+            panic!("Expected DbConfig::Redshift, got {config:?}");
+        };
+        assert_eq!(redshift_config.is_serverless, Some(true));
+        assert_eq!(
+            redshift_config.serverless_work_group.as_deref(),
+            Some("my-workgroup")
+        );
+
+        let mapping = config.to_connection_mapping().unwrap();
+        assert_eq!(
+            mapping
+                .get(dbt_yaml::Value::from("is_serverless"))
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            mapping
+                .get(dbt_yaml::Value::from("serverless_work_group"))
+                .and_then(|v| v.as_str()),
+            Some("my-workgroup")
+        );
     }
 
     #[test]
@@ -2663,5 +3701,40 @@ threads: 8
 
         assert_eq!(config.get_database(), None);
         assert_eq!(config.get_database_or_default(), "");
+    }
+
+    #[test]
+    fn test_profile_database_and_schema() {
+        let pair = |database: &str, schema: &str| (database.to_string(), schema.to_string());
+        let snowflake: DbConfig = SnowflakeDbConfig {
+            database: Some("ANALYTICS".to_string()),
+            schema: Some("DBT_X".to_string()),
+            ..Default::default()
+        }
+        .into();
+        assert_eq!(
+            snowflake.profile_database_and_schema(),
+            pair("ANALYTICS", "DBT_X")
+        );
+
+        let no_schema: DbConfig = PostgresDbConfig {
+            database: Some("pg".to_string()),
+            ..Default::default()
+        }
+        .into();
+        assert_eq!(
+            no_schema.profile_database_and_schema(),
+            pair("pg", "public")
+        );
+
+        let duckdb_path_only: DbConfig = DuckDbConfig {
+            path: Some("/data/jaffle_shop.duckdb".to_string()),
+            ..Default::default()
+        }
+        .into();
+        assert_eq!(
+            duckdb_path_only.profile_database_and_schema(),
+            pair("jaffle_shop", "public")
+        );
     }
 }

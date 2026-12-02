@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use crate::compiler::tokens::{Span, Token};
 use crate::error::{Error, ErrorKind};
-use crate::listener::TokenizerEventListener;
+use crate::listener::{BlockNameKind, TokenizerEventListener};
 use crate::syntax::SyntaxConfig;
 use crate::utils::{memchr, memstr, unescape};
 
@@ -393,6 +393,21 @@ impl<'s> Tokenizer<'s> {
         }
     }
 
+    pub fn notify_malformed_block_name(&self, kind: BlockNameKind, name: &str, span: &Span) {
+        for listener in &self.source_listeners {
+            listener.on_malformed_block_name(kind, name, span);
+        }
+    }
+
+    fn notify_trimmed_whitespace(&self, span: &Span) {
+        if span.start_offset == span.end_offset {
+            return;
+        }
+        for listener in &self.source_listeners {
+            listener.on_trimmed_whitespace(span);
+        }
+    }
+
     // This is specifically because doc macros can have random
     // tokens, characters, spaces, etc. in the names
     // (i.e. {% doc package.doc_name %%% $$$$ hehehe %} is valid)
@@ -647,7 +662,9 @@ impl<'s> Tokenizer<'s> {
         }
         if self.trim_leading_whitespace {
             self.trim_leading_whitespace = false;
+            let trim_start = self.loc();
             self.skip_whitespace();
+            self.notify_trimmed_whitespace(&self.span(trim_start));
         }
         let old_loc = self.loc();
         let (lead, span) =
@@ -662,7 +679,9 @@ impl<'s> Tokenizer<'s> {
                             let trimmed = lstrip_block(peeked);
                             let lead = self.advance(trimmed.len());
                             let span = self.span(old_loc);
+                            let trim_start = self.loc();
                             self.advance(peeked.len() - trimmed.len());
+                            self.notify_trimmed_whitespace(&self.span(trim_start));
                             (lead, span)
                         }
                         Whitespace::Default | Whitespace::Preserve => {
@@ -673,7 +692,9 @@ impl<'s> Tokenizer<'s> {
                             let trimmed = peeked.trim_end();
                             let lead = self.advance(trimmed.len());
                             let span = self.span(old_loc);
+                            let trim_start = self.loc();
                             self.advance(peeked.len() - trimmed.len());
+                            self.notify_trimmed_whitespace(&self.span(trim_start));
                             (lead, span)
                         }
                     }
@@ -759,7 +780,6 @@ impl<'s> Tokenizer<'s> {
         &mut self,
         ws_start: Whitespace,
     ) -> Result<ControlFlow<(Token<'s>, Span)>, Error> {
-        let old_loc = self.loc();
         let mut ptr = 0;
         while let Some(block) = memstr(&self.rest_bytes()[ptr..], self.block_start().as_bytes()) {
             ptr += block + self.block_start().len();
@@ -769,9 +789,6 @@ impl<'s> Tokenizer<'s> {
                 let ws = Whitespace::from_byte(self.rest_bytes().get(ptr).copied());
                 let end = ptr - self.block_start().len();
                 let mut result = &self.rest()[..end];
-                self.advance(end);
-                let span = self.span(old_loc);
-                self.advance(self.block_start().len() + endraw);
                 match ws_start {
                     Whitespace::Default if self.ws_config.trim_blocks => {
                         if result.starts_with('\r') {
@@ -786,11 +803,19 @@ impl<'s> Tokenizer<'s> {
                     }
                     _ => {}
                 }
+                let leading_trim = end - result.len();
                 result = match ws {
                     Whitespace::Default if self.ws_config.lstrip_blocks => lstrip_block(result),
                     Whitespace::Remove => result.trim_end(),
                     _ => result,
                 };
+                // The literal span covers only the emitted payload, including
+                // correct line/column positions after whitespace control.
+                self.advance(leading_trim);
+                let payload_start = self.loc();
+                self.advance(result.len());
+                let span = self.span(payload_start);
+                self.advance(end - leading_trim - result.len() + self.block_start().len() + endraw);
                 self.handle_tail_ws(ws_next);
                 return Ok(ControlFlow::Break((Token::TemplateData(result), span)));
             }
@@ -1129,6 +1154,43 @@ mod tests {
         while let Ok(Some((token, span))) = token_stream.next() {
             if let Token::BlockEnd = token {
                 assert_eq!(span.end_line, 3)
+            }
+        }
+    }
+
+    fn assert_raw_payload_span(source: &str, ws_config: WhitespaceConfig) {
+        for token in tokenize(source, false, SyntaxConfig::default(), ws_config) {
+            let (token, span) = token.unwrap();
+            let Token::TemplateData(raw) = token else {
+                continue;
+            };
+            assert_eq!(
+                &source[span.start_offset as usize..span.end_offset as usize],
+                raw
+            );
+            if raw == "λ 😀" {
+                assert_eq!((span.start_line, span.start_col), (3, 3));
+                assert_eq!((span.end_line, span.end_col), (3, 6));
+            }
+        }
+    }
+
+    #[test]
+    fn raw_payload_spans_follow_whitespace_control() {
+        for ws_config in [
+            WhitespaceConfig::default(),
+            WhitespaceConfig {
+                trim_blocks: true,
+                lstrip_blocks: true,
+                keep_trailing_newline: true,
+            },
+        ] {
+            for source in [
+                "{% raw -%} select 1 {%- endraw %}",
+                "pre\n{% raw -%}\r\n  λ 😀 \n {%- endraw %}tail",
+                "{% raw %}\r\n  λ\n    {% endraw %}",
+            ] {
+                assert_raw_payload_span(source, ws_config);
             }
         }
     }

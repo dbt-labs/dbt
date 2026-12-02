@@ -1,49 +1,15 @@
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
-use once_cell::sync::Lazy;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use reqwest::{Client, StatusCode};
 use serde::Deserialize;
-use serde_json::Value;
-use std::sync::Arc;
 use thiserror::Error;
-use tokio::sync::{Mutex, RwLock};
-
-#[derive(Clone, Debug)]
-struct CachedToken {
-    value: String,
-    expires_at: Instant,
-}
-
-static TOKEN_CACHE: Lazy<Arc<RwLock<Option<CachedToken>>>> =
-    Lazy::new(|| Arc::new(RwLock::new(None)));
-
-static TOKEN_FETCH_LOCK: Lazy<Arc<Mutex<()>>> = Lazy::new(|| Arc::new(Mutex::new(())));
 
 #[derive(Debug, Error)]
 pub enum TokenServiceError {
     #[error("Missing required key in token_endpoint: {0}")]
     MissingKey(String),
 
-    #[error("Rate limit reached. Consider lowering concurrency or increasing IdP limits.")]
-    RateLimited,
-
-    #[error("HTTP request failed: {0}")]
-    Http(#[from] reqwest::Error),
-
-    #[error("Invalid header name: {0}")]
-    InvalidHeaderName(String),
-
-    #[error("Invalid header value for '{0}': {1}")]
-    InvalidHeaderValue(String, String),
-
     #[error("Unsupported identity provider type: {0}. Select 'okta' or 'entra'.")]
     UnsupportedProvider(String),
-
-    #[error("Token not found in response body")]
-    MissingToken,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -69,172 +35,155 @@ impl TokenEndpoint {
     }
 }
 
-#[async_trait]
-pub trait TokenService: Send + Sync {
-    async fn handle_request(&self) -> Result<String, TokenServiceError>;
-    fn build_headers(&self) -> Result<HashMap<String, String>, TokenServiceError>;
-}
-
-pub struct BaseTokenService {
-    client: Client,
-    endpoint: TokenEndpoint,
-}
-
-impl BaseTokenService {
-    pub fn new(endpoint: TokenEndpoint) -> Result<Self, TokenServiceError> {
-        endpoint.validate()?;
-        let client = Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .map_err(TokenServiceError::Http)?;
-        Ok(Self { client, endpoint })
-    }
-
-    pub fn header_map(headers: &HashMap<String, String>) -> Result<HeaderMap, TokenServiceError> {
-        let mut map = HeaderMap::new();
-        for (k, v) in headers {
-            let name = HeaderName::from_bytes(k.as_bytes())
-                .map_err(|_| TokenServiceError::InvalidHeaderName(k.clone()))?;
-            let value = HeaderValue::from_str(v)
-                .map_err(|_| TokenServiceError::InvalidHeaderValue(k.clone(), v.clone()))?;
-            map.insert(name, value);
-        }
-        Ok(map)
-    }
-
-    pub async fn post(
-        &self,
-        headers: HashMap<String, String>,
-    ) -> Result<String, TokenServiceError> {
-        // --- Check cache first ---
-        {
-            let cache = TOKEN_CACHE.read().await;
-            if let Some(ref token) = *cache
-                && Instant::now() < token.expires_at
-            {
-                return Ok(token.value.clone());
-            }
-        }
-
-        let _lock = TOKEN_FETCH_LOCK.lock().await;
-
-        {
-            let cache = TOKEN_CACHE.read().await;
-            if let Some(ref token) = *cache
-                && Instant::now() < token.expires_at
-            {
-                return Ok(token.value.clone());
-            }
-        }
-
-        // --- Perform the request ---
-        let header_map = Self::header_map(&headers)?;
-        let resp = self
-            .client
-            .post(&self.endpoint.request_url)
-            .headers(header_map)
-            .body(self.endpoint.request_data.clone())
-            .send()
-            .await?;
-
-        if resp.status() == StatusCode::TOO_MANY_REQUESTS {
-            return Err(TokenServiceError::RateLimited);
-        }
-
-        resp.error_for_status_ref()?;
-
-        let bytes = resp.bytes().await?;
-        let json: Value =
-            serde_json::from_slice(&bytes).map_err(|_| TokenServiceError::MissingToken)?;
-
-        let token = json
-            .get("access_token")
-            .and_then(|v| v.as_str())
-            .ok_or(TokenServiceError::MissingToken)?
-            .to_string();
-
-        let expires_in = json
-            .get("expires_in")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(3600);
-
-        let mut cache = TOKEN_CACHE.write().await;
-        *cache = Some(CachedToken {
-            value: token.clone(),
-            expires_at: Instant::now() + Duration::from_secs(expires_in),
-        });
-
-        Ok(token)
-    }
-}
-
-pub struct OktaIdpTokenService {
-    base: BaseTokenService,
-}
-
-#[async_trait]
-impl TokenService for OktaIdpTokenService {
-    async fn handle_request(&self) -> Result<String, TokenServiceError> {
-        let headers = self.build_headers()?;
-        self.base.post(headers).await
-    }
-
-    fn build_headers(&self) -> Result<HashMap<String, String>, TokenServiceError> {
-        let creds = self
-            .base
-            .endpoint
-            .other_params
-            .get("idp_auth_credentials")
-            .ok_or_else(|| {
-                TokenServiceError::MissingKey(
-                    "idp_auth_credentials (Base64 client_id:client_secret)".into(),
-                )
-            })?
-            .trim();
-
-        Ok(HashMap::from([
-            ("accept".into(), "application/json".into()),
-            ("authorization".into(), format!("Basic {}", creds)),
-            (
-                "content-type".into(),
-                "application/x-www-form-urlencoded".into(),
-            ),
-        ]))
-    }
-}
-
-pub struct EntraIdpTokenService {
-    base: BaseTokenService,
-}
-
-#[async_trait]
-impl TokenService for EntraIdpTokenService {
-    async fn handle_request(&self) -> Result<String, TokenServiceError> {
-        let headers = self.build_headers()?;
-        self.base.post(headers).await
-    }
-
-    fn build_headers(&self) -> Result<HashMap<String, String>, TokenServiceError> {
-        Ok(HashMap::from([
-            ("accept".into(), "application/json".into()),
-            (
-                "content-type".into(),
-                "application/x-www-form-urlencoded".into(),
-            ),
-        ]))
-    }
-}
-
-pub fn create_token_service_client(
-    endpoint: TokenEndpoint,
-) -> Result<Box<dyn TokenService + Send + Sync>, TokenServiceError> {
+/// Validates `endpoint` and returns the headers the driver should send when it
+/// calls the endpoint's token URL, for the identity providers we support today.
+pub fn token_endpoint_headers(
+    endpoint: &TokenEndpoint,
+) -> Result<HashMap<String, String>, TokenServiceError> {
+    endpoint.validate()?;
     match endpoint.r#type.to_lowercase().as_str() {
-        "okta" => Ok(Box::new(OktaIdpTokenService {
-            base: BaseTokenService::new(endpoint)?,
-        })),
-        "entra" => Ok(Box::new(EntraIdpTokenService {
-            base: BaseTokenService::new(endpoint)?,
-        })),
-        _ => Err(TokenServiceError::UnsupportedProvider(endpoint.r#type)),
+        "okta" => okta_headers(endpoint),
+        "entra" => Ok(entra_headers()),
+        other => Err(TokenServiceError::UnsupportedProvider(other.to_string())),
+    }
+}
+
+fn okta_headers(endpoint: &TokenEndpoint) -> Result<HashMap<String, String>, TokenServiceError> {
+    let creds = endpoint
+        .other_params
+        .get("idp_auth_credentials")
+        .ok_or_else(|| {
+            TokenServiceError::MissingKey(
+                "idp_auth_credentials (Base64 client_id:client_secret)".into(),
+            )
+        })?
+        .trim();
+
+    Ok(HashMap::from([
+        ("accept".into(), "application/json".into()),
+        ("authorization".into(), format!("Basic {}", creds)),
+        (
+            "content-type".into(),
+            "application/x-www-form-urlencoded".into(),
+        ),
+    ]))
+}
+
+fn entra_headers() -> HashMap<String, String> {
+    HashMap::from([
+        ("accept".into(), "application/json".into()),
+        (
+            "content-type".into(),
+            "application/x-www-form-urlencoded".into(),
+        ),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn endpoint(request_url: String) -> TokenEndpoint {
+        TokenEndpoint {
+            r#type: "okta".into(),
+            request_url,
+            request_data: "grant_type=refresh_token".into(),
+            other_params: HashMap::from([(
+                "idp_auth_credentials".into(),
+                "Q2xpZW50SWQ6Q2xpZW50U2VjcmV0".into(),
+            )]),
+        }
+    }
+
+    #[test]
+    fn token_endpoint_validate_requires_all_fields() {
+        for missing_key in ["type", "request_url", "request_data"] {
+            let mut endpoint = endpoint("http://127.0.0.1/token".into());
+            match missing_key {
+                "type" => endpoint.r#type.clear(),
+                "request_url" => endpoint.request_url.clear(),
+                "request_data" => endpoint.request_data.clear(),
+                _ => unreachable!(),
+            }
+
+            let err = endpoint.validate().expect_err("validation should fail");
+            assert!(matches!(err, TokenServiceError::MissingKey(ref key) if key == missing_key));
+        }
+    }
+
+    #[test]
+    fn token_endpoint_headers_rejects_unknown_provider() {
+        let err = token_endpoint_headers(&TokenEndpoint {
+            r#type: "github".into(),
+            request_url: "http://127.0.0.1/token".into(),
+            request_data: "grant_type=refresh_token".into(),
+            other_params: HashMap::new(),
+        })
+        .expect_err("unknown provider should fail");
+
+        assert!(matches!(err, TokenServiceError::UnsupportedProvider(ref ty) if ty == "github"));
+    }
+
+    #[test]
+    fn okta_headers_sets_basic_auth_and_trims_credentials() {
+        let headers = token_endpoint_headers(&TokenEndpoint {
+            r#type: "okta".into(),
+            request_url: "http://127.0.0.1/token".into(),
+            request_data: "grant_type=refresh_token".into(),
+            other_params: HashMap::from([(
+                "idp_auth_credentials".into(),
+                "  Q2xpZW50SWQ6Q2xpZW50U2VjcmV0  ".into(),
+            )]),
+        })
+        .expect("okta headers");
+
+        assert_eq!(
+            headers.get("accept").map(String::as_str),
+            Some("application/json")
+        );
+        assert_eq!(
+            headers.get("authorization").map(String::as_str),
+            Some("Basic Q2xpZW50SWQ6Q2xpZW50U2VjcmV0")
+        );
+        assert_eq!(
+            headers.get("content-type").map(String::as_str),
+            Some("application/x-www-form-urlencoded")
+        );
+    }
+
+    #[test]
+    fn okta_headers_requires_credentials() {
+        let err = token_endpoint_headers(&TokenEndpoint {
+            r#type: "okta".into(),
+            request_url: "http://127.0.0.1/token".into(),
+            request_data: "grant_type=refresh_token".into(),
+            other_params: HashMap::new(),
+        })
+        .expect_err("missing credentials should fail");
+
+        assert!(
+            matches!(err, TokenServiceError::MissingKey(ref key) if key.contains("idp_auth_credentials"))
+        );
+    }
+
+    #[test]
+    fn entra_headers_sets_form_headers() {
+        let headers = token_endpoint_headers(&TokenEndpoint {
+            r#type: "entra".into(),
+            request_url: "http://127.0.0.1/token".into(),
+            request_data: "grant_type=refresh_token".into(),
+            other_params: HashMap::new(),
+        })
+        .expect("entra headers");
+
+        assert_eq!(
+            headers.get("accept").map(String::as_str),
+            Some("application/json")
+        );
+        assert_eq!(
+            headers.get("content-type").map(String::as_str),
+            Some("application/x-www-form-urlencoded")
+        );
+        assert!(!headers.contains_key("authorization"));
     }
 }

@@ -25,6 +25,10 @@ pub struct AdapterInfo {
     /// The specific string varies per adapter_type.
     #[prost(string, tag = "5")]
     pub adapter_unique_id: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "6")]
+    pub common_context: ::core::option::Option<
+        super::super::common::vortex_telemetry_contexts::VortexTelemetryCommonContext,
+    >,
 }
 impl ::prost::Name for AdapterInfo {
     const NAME: &'static str = "AdapterInfo";
@@ -75,6 +79,10 @@ pub struct AdapterInfoV2 {
     pub model_adapter_details: ::std::collections::HashMap<
         ::prost::alloc::string::String,
         ::prost::alloc::string::String,
+    >,
+    #[prost(message, optional, tag = "8")]
+    pub common_context: ::core::option::Option<
+        super::super::common::vortex_telemetry_contexts::VortexTelemetryCommonContext,
     >,
 }
 impl ::prost::Name for AdapterInfoV2 {
@@ -156,6 +164,16 @@ pub struct Invocation {
     /// The distribution of dbt that was used to run this command.
     #[prost(string, tag = "11")]
     pub distribution: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "12")]
+    pub common_context: ::core::option::Option<
+        super::super::common::vortex_telemetry_contexts::VortexTelemetryCommonContext,
+    >,
+    /// The number of selected nodes that the invocation runs, not counting
+    /// ephemeral models. This includes seeds, snapshots, data tests, unit tests
+    /// and skipped nodes, the same as dbt Core's RunModel `total`. Set only on
+    /// the end event. 0 when the command does not run nodes.
+    #[prost(int32, tag = "13")]
+    pub node_count: i32,
 }
 impl ::prost::Name for Invocation {
     const NAME: &'static str = "Invocation";
@@ -192,6 +210,10 @@ pub struct InvocationEnv {
     /// string formats and IDs provided.
     #[prost(string, tag = "4")]
     pub environment: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "5")]
+    pub common_context: ::core::option::Option<
+        super::super::common::vortex_telemetry_contexts::VortexTelemetryCommonContext,
+    >,
 }
 impl ::prost::Name for InvocationEnv {
     const NAME: &'static str = "InvocationEnv";
@@ -233,6 +255,10 @@ pub struct PackageInstall {
     /// a git commit hash (if installed through git).
     #[prost(string, tag = "6")]
     pub version: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "7")]
+    pub common_context: ::core::option::Option<
+        super::super::common::vortex_telemetry_contexts::VortexTelemetryCommonContext,
+    >,
 }
 impl ::prost::Name for PackageInstall {
     const NAME: &'static str = "PackageInstall";
@@ -309,6 +335,16 @@ pub struct ResourceCounts {
     /// total count of catalogs in the project.
     #[prost(int32, tag = "18")]
     pub catalogs: i32,
+    #[prost(message, optional, tag = "19")]
+    pub common_context: ::core::option::Option<
+        super::super::common::vortex_telemetry_contexts::VortexTelemetryCommonContext,
+    >,
+    /// total count of checks (project quality checks under `checks/`) in the project.
+    #[prost(int32, tag = "20")]
+    pub checks: i32,
+    /// total count of enabled functions (user-defined functions) in the project.
+    #[prost(int32, tag = "21")]
+    pub functions: i32,
 }
 impl ::prost::Name for ResourceCounts {
     const NAME: &'static str = "ResourceCounts";
@@ -324,7 +360,7 @@ impl ::prost::Name for ResourceCounts {
 /// it determines it does not need to be run. The Account Identifier and Project Identifier
 /// can be found by joining this message on the Invocation message specified in the invocation_id
 /// field.
-#[derive(::serde::Serialize)]
+#[derive(::serde::Serialize, ::serde::Deserialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RunModel {
     /// This field is a toggle to enable enrichment of the message by the Vortex service.
@@ -339,12 +375,6 @@ pub struct RunModel {
     /// start of the fusion process.
     #[prost(string, tag = "3")]
     pub invocation_id: ::prost::alloc::string::String,
-    /// the numerical index of that model with respect to the total models being run
-    #[prost(int32, tag = "4")]
-    pub index: i32,
-    /// the total number of models being run in this invocation
-    #[prost(int32, tag = "5")]
-    pub total: i32,
     /// the time it took for a model to execute in seconds. This should mirror what
     /// is displayed in the dbt output logs next to each model.
     #[prost(double, tag = "6")]
@@ -413,6 +443,30 @@ pub struct RunModel {
     /// catalog label). empty string when the model does not use catalogs.yml.
     #[prost(string, tag = "23")]
     pub catalog_type: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "24")]
+    pub common_context: ::core::option::Option<
+        super::super::common::vortex_telemetry_contexts::VortexTelemetryCommonContext,
+    >,
+    /// where the node was executed. one of "remote", "local", or "lake_compute".
+    #[prost(string, tag = "25")]
+    pub compute_mode: ::prost::alloc::string::String,
+    /// number of rows affected by the model's main statement. Unset when unknown
+    /// (distinct from 0).
+    #[prost(int64, optional, tag = "26")]
+    pub rows_affected: ::core::option::Option<i64>,
+    /// the snapshot config strategy (ex. "timestamp", "check"). empty string for
+    /// non-snapshot nodes.
+    #[prost(string, tag = "27")]
+    pub snapshot_strategy: ::prost::alloc::string::String,
+    /// bytes processed, per the BigQuery adapter response. Unset for other adapters.
+    #[prost(int64, optional, tag = "28")]
+    pub bytes_processed: ::core::option::Option<i64>,
+    /// bytes billed, per the BigQuery adapter response. Unset for other adapters.
+    #[prost(int64, optional, tag = "29")]
+    pub bytes_billed: ::core::option::Option<i64>,
+    /// slot milliseconds used, per the BigQuery adapter response. Unset for other adapters.
+    #[prost(int64, optional, tag = "30")]
+    pub slot_ms: ::core::option::Option<i64>,
 }
 impl ::prost::Name for RunModel {
     const NAME: &'static str = "RunModel";
@@ -456,6 +510,10 @@ pub struct Onboarding {
     /// across sessions. This is usually found in ~/.dbt/.user.yml.
     #[prost(string, tag = "7")]
     pub user_id: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "8")]
+    pub common_context: ::core::option::Option<
+        super::super::common::vortex_telemetry_contexts::VortexTelemetryCommonContext,
+    >,
 }
 impl ::prost::Name for Onboarding {
     const NAME: &'static str = "Onboarding";
@@ -511,6 +569,14 @@ pub struct Login {
     pub platform_account_identifier: ::core::option::Option<
         ::prost::alloc::string::String,
     >,
+    #[prost(message, optional, tag = "11")]
+    pub common_context: ::core::option::Option<
+        super::super::common::vortex_telemetry_contexts::VortexTelemetryCommonContext,
+    >,
+    #[prost(enumeration = "LoginErrorCode", optional, tag = "12")]
+    pub error_code: ::core::option::Option<i32>,
+    #[prost(string, optional, tag = "13")]
+    pub error_message: ::core::option::Option<::prost::alloc::string::String>,
 }
 impl ::prost::Name for Login {
     const NAME: &'static str = "Login";
@@ -520,6 +586,135 @@ impl ::prost::Name for Login {
     }
     fn type_url() -> ::prost::alloc::string::String {
         "/v1.public.events.fusion.Login".into()
+    }
+}
+/// StaticAnalysisInvocation is emitted once per invocation when static
+/// analysis propagation completes, capturing the maximum SA level in use
+/// and per-level node counts.
+#[derive(::serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct StaticAnalysisInvocation {
+    /// This field is a toggle to enable enrichment of the message by the Vortex service.
+    #[prost(message, optional, tag = "1")]
+    pub enrichment: ::core::option::Option<
+        super::super::super::events::vortex::VortexMessageEnrichment,
+    >,
+    /// Unique identifier for this event (UUID). Required.
+    #[prost(string, tag = "2")]
+    pub event_id: ::prost::alloc::string::String,
+    /// Globally unique identifier for the fusion invocation. Required.
+    #[prost(string, tag = "3")]
+    pub invocation_id: ::prost::alloc::string::String,
+    /// MD5 hash of the project name from dbt_project.yml.
+    #[prost(string, tag = "4")]
+    pub project_id: ::prost::alloc::string::String,
+    /// Maximum static analysis level used across all scheduled nodes:
+    /// "strict", "baseline", "off", or "" when no nodes were scheduled.
+    #[prost(string, tag = "5")]
+    pub max_static_analysis_level: ::prost::alloc::string::String,
+    /// Originating caller: "cli" or an extension name (e.g. "lsp").
+    #[prost(string, tag = "6")]
+    pub source: ::prost::alloc::string::String,
+    /// Count of nodes running strict static analysis after propagation.
+    #[prost(int32, tag = "7")]
+    pub strict_node_count: i32,
+    /// Count of nodes running baseline static analysis after propagation.
+    #[prost(int32, tag = "8")]
+    pub baseline_node_count: i32,
+    /// Count of nodes with static analysis off after propagation.
+    #[prost(int32, tag = "9")]
+    pub off_node_count: i32,
+    #[prost(message, optional, tag = "10")]
+    pub common_context: ::core::option::Option<
+        super::super::common::vortex_telemetry_contexts::VortexTelemetryCommonContext,
+    >,
+}
+impl ::prost::Name for StaticAnalysisInvocation {
+    const NAME: &'static str = "StaticAnalysisInvocation";
+    const PACKAGE: &'static str = "v1.public.events.fusion";
+    fn full_name() -> ::prost::alloc::string::String {
+        "v1.public.events.fusion.StaticAnalysisInvocation".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/v1.public.events.fusion.StaticAnalysisInvocation".into()
+    }
+}
+/// RunCheck is emitted once per project quality check on `dbt check`, `dbt build` and
+/// `dbt retry`, including checks that did not run (`--skip-checks`, or no project
+/// metadata to read), which report status "skipped". Checks run before the task graph
+/// is built, so they do not produce a RunModel event. The command, Account Identifier
+/// and Project Identifier can be found by joining this message on the Invocation
+/// message specified in the invocation_id field.
+#[derive(::serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RunCheck {
+    /// This field is a toggle to enable enrichment of the message by the Vortex service.
+    #[prost(message, optional, tag = "1")]
+    pub enrichment: ::core::option::Option<
+        super::super::super::events::vortex::VortexMessageEnrichment,
+    >,
+    /// Unique identifier for this event (UUID). Required.
+    #[prost(string, tag = "2")]
+    pub event_id: ::prost::alloc::string::String,
+    /// A foreign key to the Invocation message that was emitted at the
+    /// start of the fusion process. Required.
+    #[prost(string, tag = "3")]
+    pub invocation_id: ::prost::alloc::string::String,
+    /// MD5 hash of the check's unique_id. Required.
+    #[prost(string, tag = "4")]
+    pub check_id: ::prost::alloc::string::String,
+    /// The check's verdict: "pass", "fail", "warn", "error" or "skipped". Required.
+    #[prost(string, tag = "5")]
+    pub status: ::prost::alloc::string::String,
+    /// The check's configured severity: "error" or "warn".
+    #[prost(string, tag = "6")]
+    pub severity: ::prost::alloc::string::String,
+    /// Number of violation rows the check returned. Unset when the check was not
+    /// evaluated (status "error" or "skipped").
+    #[prost(int64, optional, tag = "7")]
+    pub violations: ::core::option::Option<i64>,
+    /// Wall time for the check's query and evaluation, in seconds. Zero when the
+    /// check never ran.
+    #[prost(double, tag = "8")]
+    pub execution_time: f64,
+    /// Why the check was skipped or could not be evaluated. Empty for "pass", "fail"
+    /// and "warn". The valid values for this are:
+    ///
+    ///   skip_checks_flag          skipped: run with --skip-checks
+    ///   metadata_unavailable      skipped or error: no project metadata to read
+    ///   empty_selection           skipped: the selection held no nodes the check reports on
+    ///   adapter_failed            error: the project metadata could not be opened
+    ///   no_compiled_sql           error: the check has no rendered SQL
+    ///   query_failed              error: the check's SQL failed
+    ///   selection_filter_invalid  error: a selection_filter_on column is not in the check's output
+    ///   evaluation_failed         error: the check's rows could not be evaluated
+    ///
+    #[prost(string, tag = "9")]
+    pub reason: ::prost::alloc::string::String,
+    /// How a node selection (--select / --exclude) bore on the check's rows. The valid
+    /// values for this are:
+    ///
+    ///   none     no selection, or a retry (which never scopes checks)
+    ///   applied  the selection scoped the check's rows
+    ///   ignored  a selection was given, but the check reports on the whole project: it
+    ///            sets selection_filter_on: none, or outputs no unique_id column
+    ///   unknown  a selection was given, but the check never produced rows to scope
+    ///
+    #[prost(string, tag = "10")]
+    pub selection: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "11")]
+    pub common_context: ::core::option::Option<
+        super::super::common::vortex_telemetry_contexts::VortexTelemetryCommonContext,
+    >,
+}
+impl ::prost::Name for RunCheck {
+    const NAME: &'static str = "RunCheck";
+    const PACKAGE: &'static str = "v1.public.events.fusion";
+    fn full_name() -> ::prost::alloc::string::String {
+        "v1.public.events.fusion.RunCheck".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/v1.public.events.fusion.RunCheck".into()
     }
 }
 #[derive(::serde::Serialize, ::serde::Deserialize)]
@@ -680,6 +875,52 @@ impl LoginType {
             "LOGIN_TYPE_UNSPECIFIED" => Some(Self::Unspecified),
             "PLATFORM" => Some(Self::Platform),
             "STATE" => Some(Self::State),
+            _ => None,
+        }
+    }
+}
+/// LoginErrorCode should mirror dbt_platform_auth::AuthError in the fs codebase.
+/// This enum need not track the internal "Aborted" variant of that error enum because
+/// it is an internal variant that is only used to signal that either the platform or
+/// dbt state login callback was aborted because the other callback completed.
+#[derive(::serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum LoginErrorCode {
+    NotAuthenticated = 0,
+    AuthenticationExpired = 1,
+    InaccessibleSource = 2,
+    MalformedConfig = 3,
+    InteractiveFailure = 4,
+    InadequateScopes = 5,
+    RefreshFailed = 6,
+}
+impl LoginErrorCode {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::NotAuthenticated => "NOT_AUTHENTICATED",
+            Self::AuthenticationExpired => "AUTHENTICATION_EXPIRED",
+            Self::InaccessibleSource => "INACCESSIBLE_SOURCE",
+            Self::MalformedConfig => "MALFORMED_CONFIG",
+            Self::InteractiveFailure => "INTERACTIVE_FAILURE",
+            Self::InadequateScopes => "INADEQUATE_SCOPES",
+            Self::RefreshFailed => "REFRESH_FAILED",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "NOT_AUTHENTICATED" => Some(Self::NotAuthenticated),
+            "AUTHENTICATION_EXPIRED" => Some(Self::AuthenticationExpired),
+            "INACCESSIBLE_SOURCE" => Some(Self::InaccessibleSource),
+            "MALFORMED_CONFIG" => Some(Self::MalformedConfig),
+            "INTERACTIVE_FAILURE" => Some(Self::InteractiveFailure),
+            "INADEQUATE_SCOPES" => Some(Self::InadequateScopes),
+            "REFRESH_FAILED" => Some(Self::RefreshFailed),
             _ => None,
         }
     }

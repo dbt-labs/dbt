@@ -4,6 +4,9 @@
 /// Module for rendering event listener functionality
 pub mod listener;
 
+/// Execution provenance for an actual Jinja render.
+pub mod render_trace;
+
 /// Module for formatting Jinja macro arguments
 pub mod jinja_arg_format;
 
@@ -13,8 +16,16 @@ pub mod serde;
 /// Module containing utility functions and helpers
 pub mod utils;
 
+/// Text edits and how they move macro spans.
+pub mod edit_mapping;
+
+/// The `info_schema()` Jinja helper for project quality checks
+pub mod info_schema;
+
 /// Module for functions implementations for the dbt jinja context
 mod functions;
+pub use functions::ConfiguredVar;
+pub use functions::DocMacro;
 pub use functions::Var;
 pub use functions::env_var;
 pub use functions::register_base_functions;
@@ -37,6 +48,9 @@ pub use phases::parse::init::{DefaultJinjaFactory, JinjaFactory};
 /// Module for the Invocation Args
 pub mod invocation_args;
 
+/// Module for the invocation-scoped Jinja `graph` mapping
+pub mod invocation_graph;
+
 /// Module for the Refs and Sources
 pub mod node_resolver;
 
@@ -52,3 +66,6 @@ pub mod mangled_ref;
 /// Mock Jinja object
 #[cfg(any(test, feature = "testing"))]
 pub mod mock_object;
+
+/// Parse-time listener that warns on malformed snapshot/docs block names
+pub mod malformed_block_name;

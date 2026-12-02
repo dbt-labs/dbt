@@ -1,39 +1,16 @@
 //! Dbt-specific convenience helpers built on top of the generic tracing emit API.
 
-use std::{ffi::OsStr, sync::Arc};
-
-use dbt_error::{ErrorCode, FsError, fs_err};
+use dbt_error::{ErrorCode, FsError};
 use dbt_telemetry::{LogMessage, ProgressMessage};
 
-use crate::{io_args::IoArgs, io_utils::StatusReporter};
+use super::dbt_metrics::{CompatibilityProbe, FusionMetricKey};
+use super::fs_error_log::FsErrorLog;
+use super::future_incompatibility_log::FutureIncompatibilityLog;
 
 use dbt_tracing::emit::{
     emit_debug_event, emit_error_event, emit_info_event, emit_trace_event, emit_warn_event,
 };
-
-#[derive(Default)]
-struct LogMessageLocationFields {
-    relative_path: Option<String>,
-    line: Option<u32>,
-    column: Option<u32>,
-    expanded_relative_path: Option<String>,
-    expanded_line: Option<u32>,
-    expanded_column: Option<u32>,
-}
-
-fn log_message_location_fields(location: &crate::CodeLocationWithFile) -> LogMessageLocationFields {
-    let expanded = location.expanded();
-
-    LogMessageLocationFields {
-        relative_path: Some(location.relative_path().to_string_lossy().to_string()),
-        line: location.line_opt(),
-        column: location.col_opt(),
-        expanded_relative_path: expanded
-            .map(|loc| loc.relative_path().to_string_lossy().to_string()),
-        expanded_line: expanded.and_then(|loc| loc.line_opt()),
-        expanded_column: expanded.and_then(|loc| loc.col_opt()),
-    }
-}
+use dbt_tracing::metrics::increment_metric;
 
 // Convenience shorthand's for common telemetry attributes
 
@@ -69,64 +46,10 @@ pub fn emit_trace_log_message(message: impl FnOnce() -> String) {
     })
 }
 
-#[track_caller]
-fn emit_fs_error_log_message(
-    error: &FsError,
-    level: tracing::Level,
-    status_reporter: Option<&Arc<dyn StatusReporter + 'static>>,
-) {
-    if let Some(status_reporter) = status_reporter {
-        if matches!(level, tracing::Level::ERROR) && is_markdown_file(error.location.as_ref()) {
-            // CLI log severity is downgraded via middleware, but the status reporter still needs
-            // the same downgrade for LSP diagnostics.
-            status_reporter.collect_warning(error);
-        } else {
-            match level {
-                tracing::Level::WARN => status_reporter.collect_warning(error),
-                _ => status_reporter.collect_error(error),
-            };
-        }
-    };
-
-    let mut log_message =
-        LogMessage::new_from_level_and_code(error.code as u32, error.code.name(), level);
-    if let Some(location) = error.location.as_ref() {
-        let fields = log_message_location_fields(location);
-        log_message.relative_path = fields.relative_path;
-        log_message.code_line = fields.line;
-        log_message.code_column = fields.column;
-        log_message.expanded_relative_path = fields.expanded_relative_path;
-        log_message.expanded_line = fields.expanded_line;
-        log_message.expanded_column = fields.expanded_column;
-    }
-
-    match level {
-        tracing::Level::WARN => emit_warn_event(log_message, Some(error.message().as_str())),
-        _ => emit_error_event(log_message, Some(error.message().as_str())),
-    }
-}
-
-fn is_markdown_file(location: Option<&crate::CodeLocationWithFile>) -> bool {
-    location
-        .and_then(|loc| loc.file.extension())
-        .and_then(OsStr::to_str)
-        .map(|ext| ext.eq_ignore_ascii_case("md"))
-        .unwrap_or(false)
-}
-
 /// Emit a log message event at ERROR level with the given code and message.
-///
-/// This will also report the error to the provided status reporter, if any.
 #[track_caller]
-pub fn emit_error_log_message(
-    code: ErrorCode,
-    message: impl AsRef<str>,
-    status_reporter: Option<&Arc<dyn StatusReporter + 'static>>,
-) {
-    if let Some(status_reporter) = status_reporter {
-        status_reporter.collect_error(&fs_err!(code, "{}", message.as_ref()));
-    };
-
+pub fn emit_error_log_message(code: ErrorCode, message: impl AsRef<str>) {
+    debug_assert_stable_code(code);
     emit_error_event(
         LogMessage::new_from_level_and_code(code as u32, code.name(), tracing::Level::ERROR),
         Some(message.as_ref()),
@@ -139,12 +62,8 @@ pub fn emit_error_log_message_package_scoped(
     code: ErrorCode,
     message: impl AsRef<str>,
     package_name: &str,
-    status_reporter: Option<&Arc<dyn StatusReporter + 'static>>,
 ) {
-    if let Some(status_reporter) = status_reporter {
-        status_reporter.collect_error(&fs_err!(code, "{}", message.as_ref()));
-    };
-
+    debug_assert_stable_code(code);
     let mut log_message =
         LogMessage::new_from_level_and_code(code as u32, code.name(), tracing::Level::ERROR);
     log_message.package_name = Some(package_name.to_string());
@@ -152,29 +71,20 @@ pub fn emit_error_log_message_package_scoped(
 }
 
 /// Emit a log message event at ERROR level based on the given FsError.
-///
-/// This will also report the error to the provided status reporter, if any.
 #[track_caller]
-pub fn emit_error_log_from_fs_error(
-    error: &FsError,
-    status_reporter: Option<&Arc<dyn StatusReporter + 'static>>,
-) {
-    emit_fs_error_log_message(error, tracing::Level::ERROR, status_reporter);
+pub fn emit_error_log_from_fs_error(error: FsError) {
+    debug_assert_stable_code(error.code);
+    let message = error.message();
+    emit_error_event(
+        FsErrorLog::new(error, tracing::Level::ERROR),
+        Some(message.as_str()),
+    );
 }
 
 /// Emit a log message event at WARN level with the given code and message.
-///
-/// This will also report the warning to the provided status reporter, if any.
 #[track_caller]
-pub fn emit_warn_log_message(
-    code: ErrorCode,
-    message: impl AsRef<str>,
-    status_reporter: Option<&Arc<dyn StatusReporter + 'static>>,
-) {
-    if let Some(status_reporter) = status_reporter {
-        status_reporter.collect_warning(&fs_err!(code, "{}", message.as_ref()));
-    };
-
+pub fn emit_warn_log_message(code: ErrorCode, message: impl AsRef<str>) {
+    debug_assert_stable_code(code);
     emit_warn_event(
         LogMessage::new_from_level_and_code(code as u32, code.name(), tracing::Level::WARN),
         Some(message.as_ref()),
@@ -187,12 +97,8 @@ pub fn emit_warn_log_message_package_scoped(
     code: ErrorCode,
     message: impl AsRef<str>,
     package_name: &str,
-    status_reporter: Option<&Arc<dyn StatusReporter + 'static>>,
 ) {
-    if let Some(status_reporter) = status_reporter {
-        status_reporter.collect_warning(&fs_err!(code, "{}", message.as_ref()));
-    };
-
+    debug_assert_stable_code(code);
     let mut log_message =
         LogMessage::new_from_level_and_code(code as u32, code.name(), tracing::Level::WARN);
     log_message.package_name = Some(package_name.to_string());
@@ -200,158 +106,115 @@ pub fn emit_warn_log_message_package_scoped(
 }
 
 /// Emit a log message event at WARN level based on the given FsError.
-///
-/// This will also report the warning to the provided status reporter, if any.
 #[track_caller]
-pub fn emit_warn_log_from_fs_error(
-    warning: &FsError,
-    status_reporter: Option<&Arc<dyn StatusReporter + 'static>>,
-) {
-    emit_fs_error_log_message(warning, tracing::Level::WARN, status_reporter);
+pub fn emit_warn_log_from_fs_error(warning: FsError) {
+    debug_assert_stable_code(warning.code);
+    let message = warning.message();
+    emit_warn_event(
+        FsErrorLog::new(warning, tracing::Level::WARN),
+        Some(message.as_str()),
+    );
+}
+
+/// Warn about a behavior planned to change, and count it as `probe`.
+///
+/// For an [`ErrorCode`] registered in [`ErrorCode::future_error`], the warning carries that code
+/// and says it will become an error. For a [`NamedProbe`](super::dbt_metrics::NamedProbe), it
+/// carries [`ErrorCode::FutureIncompatibility`] and says the behavior may change. Either way the
+/// tracking issue link is appended, and the probe is counted even when warn-error options
+/// silence the warning.
+#[track_caller]
+pub fn emit_future_change(probe: impl Into<CompatibilityProbe>, message: impl AsRef<str>) {
+    match probe.into() {
+        CompatibilityProbe::ErrorCode(code) => {
+            emit_future_change_from_fs_error(FsError::new_no_backtrace(code, message.as_ref()))
+        }
+        probe @ CompatibilityProbe::Named(named) => {
+            increment_metric(FusionMetricKey::CompatibilityProbe(probe), 1);
+            let issue = named.tracking_issue();
+            debug_assert!(
+                issue.is_some(),
+                "register an issue for {} in NamedProbe::tracking_issue",
+                named.name()
+            );
+            let message = match issue {
+                Some(issue) => format!(
+                    "{} This behavior may change in a future release. See {issue}",
+                    message.as_ref()
+                ),
+                None => message.as_ref().to_string(),
+            };
+            let code = ErrorCode::FutureIncompatibility;
+            let log_message =
+                LogMessage::new_from_level_and_code(code as u32, code.name(), tracing::Level::WARN);
+            emit_warn_event(
+                FutureIncompatibilityLog::new(probe, log_message),
+                Some(message.as_str()),
+            )
+        }
+    }
+}
+
+/// [`emit_future_change`] for a warning that carries a location. Counted as its code.
+///
+/// Appends the notice to the warning's own message, so the LSP, which reads this error, shows it
+/// too.
+#[track_caller]
+pub fn emit_future_change_from_fs_error(warning: FsError) {
+    increment_metric(
+        FusionMetricKey::CompatibilityProbe(CompatibilityProbe::ErrorCode(warning.code)),
+        1,
+    );
+    debug_assert!(
+        warning.code.future_error().is_some(),
+        "register {} in ErrorCode::future_error",
+        warning.code.name()
+    );
+    let warning = warning.with_future_error_notice();
+    let message = warning.message();
+    emit_warn_event(
+        FsErrorLog::new(warning, tracing::Level::WARN),
+        Some(message.as_str()),
+    );
+}
+
+/// Codes planned to change are emitted with [`emit_future_change`].
+fn debug_assert_stable_code(code: ErrorCode) {
+    debug_assert!(
+        code.future_error().is_none(),
+        "emit {} with emit_future_change",
+        code.name()
+    );
+    debug_assert!(
+        code != ErrorCode::FutureIncompatibility,
+        "emit FutureIncompatibility with emit_future_change and a NamedProbe"
+    );
+}
+
+/// Count that execution reached a probed code path. Telemetry only; never shown to users.
+/// Counted only under an invocation span.
+#[track_caller]
+pub fn emit_compatibility_probe(probe: impl Into<CompatibilityProbe>) {
+    increment_metric(FusionMetricKey::CompatibilityProbe(probe.into()), 1);
 }
 
 /// Emit a log message related to parsing error based on the given FsError.
 ///
-/// This will also report the error/warning to the provided status reporter, if any.
-///
-/// TODO: This should be removed when `ParsingErrorMessage` is no longer needed,
-/// see `parse_error_filter` middleware docs why it is used currently.
 #[track_caller]
-pub fn emit_strict_parse_error(
-    error: &FsError,
-    package_name: Option<impl AsRef<str>>,
-    io: &IoArgs, // TODO: remove when lsp will switch to tracing layer instead of status_reporter
-) {
-    use super::middlewares::parse_error_filter::ParsingErrorMessage;
-
-    let mut log_message = LogMessage::new_from_level_and_code(
-        error.code as u32,
-        error.code.name(),
-        tracing::Level::ERROR,
-    );
-    log_message.package_name = package_name.as_ref().map(|s| s.as_ref().to_string());
-    if let Some(location) = error.location.as_ref() {
-        let fields = log_message_location_fields(location);
-        log_message.relative_path = fields.relative_path;
-        log_message.code_line = fields.line;
-        log_message.code_column = fields.column;
-        log_message.expanded_relative_path = fields.expanded_relative_path;
-        log_message.expanded_line = fields.expanded_line;
-        log_message.expanded_column = fields.expanded_column;
-    }
-    emit_error_event(
-        ParsingErrorMessage::new(log_message),
-        Some(error.message().as_str()),
-    );
-
-    // Unfortunately, the logic for downgrading parsing errors to warnings, as well as filtering
-    // repeated package compatibility diagnostics is fully replicated here.
-    //
-    // This is a consequence of LSP (status_reporter) not being a tracing layer and
-    // thus not being able to leverage the existing `parse_error_filter` middleware.
-    //
-    // TODO: It is ugly, and inefficient, but as of time of writing the agreement was to keep
-    // the existing architecture. This should be revisited in the future.
-    use crate::collections::HashSet;
-    use crate::dashmap::DashMap;
-    use once_cell::sync::Lazy;
-
-    static PACKAGE_WITH_ERRORS_OR_WARNING: Lazy<DashMap<String, HashSet<String>>> =
-        Lazy::new(DashMap::default);
-
-    /// Marks a package with an error or warning for the given key.
-    fn mark_package_with_error_or_warning(key: &str, package_name: &str) {
-        let mut package_set = PACKAGE_WITH_ERRORS_OR_WARNING
-            .entry(key.to_string())
-            .or_default();
-        package_set.insert(package_name.to_string());
-    }
-
-    /// Returns true if the given package has an error or warning for the given key (invocation id).
-    fn has_package_with_error_or_warning(key: &str, package_name: &str) -> bool {
-        PACKAGE_WITH_ERRORS_OR_WARNING
-            .get(key)
-            .map(|set| set.contains(package_name))
-            .unwrap_or(false)
-    }
-
-    static BETA_PARSING: Lazy<bool> = Lazy::new(|| {
-        match std::env::var("DBT_ENGINE_BETA_PARSING") {
-            Ok(val) => val == "1",
-            Err(_) => false, // default to false (strict mode on)
-        }
-    });
-    static BETA_PACKAGE_PARSING: Lazy<bool> = Lazy::new(|| {
-        match std::env::var("DBT_ENGINE_BETA_PACKAGE_PARSING") {
-            Ok(val) => val == "1",
-            Err(_) => true, // default to true (strict mode off for packages)
-        }
-    });
-
-    let Some(status_reporter) = io.status_reporter.as_ref() else {
-        // No status reporter, nothing more to do
-        return;
-    };
-
-    let downgrade_to_warn = if let Some(package_name) = package_name.as_ref() {
-        // If we are filtering repeated compatibility diagnostics from packages, check if this
-        // package has already emitted one.
-        if !io.show_all_deprecations {
-            let invocation_id = io.invocation_id.to_string();
-
-            if has_package_with_error_or_warning(invocation_id.as_str(), package_name.as_ref()) {
-                // We've seen this package compatibility diagnostic before, return
-                return;
-            }
-
-            // Mark the package with an error or warning
-            mark_package_with_error_or_warning(invocation_id.as_str(), package_name.as_ref());
-
-            // Create a new FsError instead of the original one
-            let err = fs_err!(
-                ErrorCode::PackageParsingCompatibility,
-                "Package `{}` issued one or more compatibility warnings. To display all warnings associated with this package, run with `--show-all-deprecations`.",
-                package_name.as_ref()
-            );
-
-            if *BETA_PARSING || *BETA_PACKAGE_PARSING {
-                status_reporter.collect_warning(&err);
-            } else {
-                status_reporter.collect_error(&err);
-            }
-
-            return;
-        }
-
-        // for package-related logs, two env vars control downgrading
-        *BETA_PARSING || *BETA_PACKAGE_PARSING
-    } else {
-        // for local logs, only the main env var controls downgrading
-        *BETA_PARSING
-    };
-
-    if downgrade_to_warn {
-        status_reporter.collect_warning(error);
-    } else {
-        status_reporter.collect_error(error);
-    }
+pub fn emit_strict_parse_error(error: FsError, package_name: Option<impl AsRef<str>>) {
+    debug_assert_stable_code(error.code);
+    let message = error.message();
+    let package_name = package_name.as_ref().map(|name| name.as_ref().to_string());
+    let event = FsErrorLog::new(error, tracing::Level::ERROR)
+        .with_package_name(package_name)
+        .with_parsing_error();
+    emit_error_event(event, Some(message.as_str()));
 }
 
 // Progress messages
 /// Emit a regular progress message at INFO level.
 #[track_caller]
-pub fn emit_info_progress_message(
-    message: ProgressMessage,
-    status_reporter: Option<&Arc<dyn StatusReporter + 'static>>,
-) {
-    if let Some(status_reporter) = status_reporter {
-        status_reporter.show_progress(
-            message.action.as_str(),
-            message.target.as_str(),
-            message.description.as_deref(),
-        );
-    };
-
+pub fn emit_info_progress_message(message: ProgressMessage) {
     emit_info_event(message, None)
 }
 

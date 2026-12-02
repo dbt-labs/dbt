@@ -1,28 +1,37 @@
 use core::fmt;
 use indexmap::IndexMap;
+use std::collections::HashMap;
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::LazyLock;
 use std::{any::Any, collections::BTreeMap, fmt::Display, path::PathBuf, sync::Arc};
 
 use chrono::Utc;
 use dbt_adapter_core::{AdapterType, MICROBATCH_SUPPORTED_ADAPTERS};
 use dbt_common::constants::{DBT_COMPILED_DIR_NAME, DBT_RUN_DIR_NAME};
 use dbt_common::io_args::{ComputeArg, StaticAnalysisKind, StaticAnalysisOffReason};
-use dbt_common::path::{get_snapshot_compiled_path, get_target_write_path};
+use dbt_common::path::{DbtPath, get_snapshot_write_path, get_target_write_path};
 use dbt_common::tracing::dbt_emit::{emit_error_log_message, emit_warn_log_message};
-use dbt_common::{ErrorCode, FsResult, err};
-use dbt_telemetry::{ExecutionPhase, NodeEvaluated, NodeProcessed, NodeType};
+use dbt_common::{ErrorCode, FsResult, Span, err};
+use dbt_telemetry::{
+    ExecutionPhase, NodeAccess, NodeEvaluated, NodeLanguage, NodeProcessed, NodeType,
+};
 use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
+use strum::IntoEnumIterator;
 type YmlValue = dbt_yaml::Value;
-use crate::schemas::common::{ExternalTable, PersistDocsConfig, hooks_equal, normalize_sql};
+use crate::schemas::common::{
+    Constraint, ConstraintSupport, ConstraintType, ExternalTable, PersistDocsConfig,
+    RowFilterConfig, constraint_support, hooks_equal, normalize_sql,
+};
+use crate::schemas::dbt_catalogs::TableFormat;
 use crate::schemas::dbt_column::{DbtColumnRef, deserialize_dbt_columns, serialize_dbt_columns};
 use crate::schemas::manifest::GrantAccessToTarget;
 use crate::schemas::project::configs::common::log_state_mod_diff;
 use crate::schemas::project::configs::common::{
-    grants_eq_with_unrendered, tags_eq, tags_eq_vec, unrendered_value_eq,
+    LazyWarehouseSpecificNodeConfig, grants_equal, tags_eq_vec,
 };
-use crate::schemas::project::{WarehouseSpecificNodeConfig, same_warehouse_config_with_unrendered};
+use crate::schemas::project::{TblProperties, WarehouseSpecificNodeConfig, same_warehouse_config};
 use crate::schemas::relations::default_dbt_quoting_for;
 use crate::schemas::serde::{PartitionsConfig, QueryTag, StringOrArrayOfStrings};
 use crate::schemas::{
@@ -37,10 +46,11 @@ use crate::schemas::{
     manifest::semantic_model::NodeRelation,
     manifest::{DbtMetric, DbtSavedQuery, DbtSemanticModel},
     project::{
-        DataTestConfig, ExposureConfig, FunctionConfig, ModelConfig, SeedConfig, SnapshotConfig,
-        SnapshotMetaColumnNames, SourceConfig, UnitTestConfig,
+        CheckConfig, DataTestConfig, ExposureConfig, FunctionConfig, ModelConfig, SeedConfig,
+        SnapshotConfig, SnapshotMetaColumnNames, SourceConfig, UnitTestConfig,
     },
     properties::{
+        FUNCTION_LANGUAGE_JAVASCRIPT, FUNCTION_LANGUAGE_PYTHON, FUNCTION_LANGUAGE_SQL,
         FunctionArgument, FunctionReturnType, ModelConstraint, ModelFreshness, UnitTestOverrides,
     },
     ref_and_source::{
@@ -210,7 +220,15 @@ impl From<ExecutionPhase> for NodePathKind {
     }
 }
 
-pub trait InternalDbtNode: Any + Send + Sync + fmt::Debug {
+pub trait InternalDbtNode:
+    Any + Send + Sync + fmt::Debug + crate::jinja_node::JinjaNodeFields
+{
+    /// Deep-copies this node behind the trait object.
+    ///
+    /// This copies every field, so use it sparingly and generally avoid it:
+    /// prefer passing an owned node or an existing `Arc` instead.
+    fn clone_node(&self) -> Box<dyn InternalDbtNode>;
+    fn into_jinja_fields(self: Arc<Self>) -> Arc<dyn crate::jinja_node::JinjaNodeFields>;
     fn common(&self) -> &CommonAttributes;
     fn base(&self) -> &NodeBaseAttributes;
     fn base_mut(&mut self) -> &mut NodeBaseAttributes;
@@ -230,6 +248,13 @@ pub trait InternalDbtNode: Any + Send + Sync + fmt::Debug {
     fn is_extended_model(&self) -> bool {
         false
     }
+    fn has_freshness(&self) -> bool {
+        false
+    }
+    /// The SLA this node is measured against. Empty for node types that carry none.
+    fn freshness_criteria(&self) -> FreshnessDefinition {
+        FreshnessDefinition::default()
+    }
     fn is_versioned(&self) -> bool {
         false
     }
@@ -237,6 +262,11 @@ pub trait InternalDbtNode: Any + Send + Sync + fmt::Debug {
         None
     }
     fn resource_type(&self) -> NodeType;
+    /// For a node of a kind that a feature adds, the kind ([`InjectedNodeType::kind`]). Its
+    /// [`resource_type`](Self::resource_type) is [`NodeType::Experimental`], whatever its kind.
+    fn injected_kind(&self) -> Option<&str> {
+        None
+    }
     fn as_any(&self) -> &dyn Any;
     fn serialize(&self) -> YmlValue {
         self.serialize_with_mode(crate::schemas::serialization_utils::SerializationMode::OmitNone)
@@ -348,6 +378,14 @@ pub trait InternalDbtNode: Any + Send + Sync + fmt::Debug {
         }
     }
 
+    /// The kind of path to cite when this node errors during `phase`.
+    ///
+    /// Defaults to the definition path for every phase. Node types whose reporting is
+    /// phase-accurate override this and opt in per phase.
+    fn error_path_kind(&self, _phase: ExecutionPhase) -> NodePathKind {
+        NodePathKind::Definition
+    }
+
     /// Constructs the absolute path for the requested kind.
     ///
     /// `get_node_path` applies node-kind fallback for display/reporting paths. This lower-level
@@ -355,8 +393,16 @@ pub trait InternalDbtNode: Any + Send + Sync + fmt::Debug {
     fn get_node_path_abs(&self, path_kind: NodePathKind, in_dir: &Path, out_dir: &Path) -> PathBuf {
         let common = self.common();
         let executable_filename = || {
-            // Mirror write_file's filename rule: alias if non-empty, else name. This avoids
-            // ENAMETOOLONG on Linux for generic tests with names exceeding 255 bytes.
+            // Generic test paths are synthesized and bounded before relation aliases are
+            // rendered. Keep the bounded path filename separate from the relation alias.
+            if self.resource_type() == NodeType::Test && self.defined_at().is_some() {
+                if let Some(file_stem) = common.path.file_stem() {
+                    return file_stem.to_string_lossy().into_owned();
+                }
+            }
+
+            // Mirror write_file's filename rule for other node types: alias if non-empty,
+            // else name.
             let alias = &self.base().alias;
             if alias.is_empty() {
                 common.name.clone()
@@ -367,8 +413,8 @@ pub trait InternalDbtNode: Any + Send + Sync + fmt::Debug {
         match path_kind {
             NodePathKind::Compiled => {
                 if self.resource_type() == NodeType::Snapshot {
-                    // Snapshots always use the many-to-one nested path — see get_snapshot_compiled_path.
-                    return get_snapshot_compiled_path(
+                    // Snapshots always use the many-to-one nested path — see get_snapshot_write_path.
+                    return get_snapshot_write_path(
                         &out_dir.join(DBT_COMPILED_DIR_NAME),
                         &common.package_name,
                         &common.original_file_path,
@@ -388,14 +434,28 @@ pub trait InternalDbtNode: Any + Send + Sync + fmt::Debug {
                 }
                 abs
             }
-            NodePathKind::Executable => get_target_write_path(
-                in_dir,
-                &out_dir.join(DBT_RUN_DIR_NAME),
-                &common.package_name,
-                &common.path,
-                &common.original_file_path,
-            )
-            .with_file_name(format!("{}.sql", executable_filename())),
+            NodePathKind::Executable => {
+                if self.resource_type() == NodeType::Snapshot {
+                    // Same nested layout as the compiled path — see get_snapshot_write_path.
+                    // Keeping target/run in step with target/compiled is what dbt-core does, and
+                    // it is what lets Fusion reuse a target/ directory left by dbt-core v1
+                    // instead of failing with EISDIR (dbt-core#15692).
+                    return get_snapshot_write_path(
+                        &out_dir.join(DBT_RUN_DIR_NAME),
+                        &common.package_name,
+                        &common.original_file_path,
+                        &common.name,
+                    );
+                }
+                get_target_write_path(
+                    in_dir,
+                    &out_dir.join(DBT_RUN_DIR_NAME),
+                    &common.package_name,
+                    &common.path,
+                    &common.original_file_path,
+                )
+                .with_file_name(format!("{}.sql", executable_filename()))
+            }
             NodePathKind::Definition => self.get_node_definition_path(in_dir, out_dir).into_owned(),
         }
     }
@@ -469,7 +529,7 @@ pub trait InternalDbtNode: Any + Send + Sync + fmt::Debug {
             (None, None)
         };
 
-        let node_checksum = common.checksum.as_checksum_string().to_string();
+        let node_checksum = common.checksum.to_checksum_string();
 
         // Use original_name for display if available (for truncated test names)
         NodeEvaluated::start(
@@ -551,9 +611,9 @@ pub trait InternalDbtNode: Any + Send + Sync + fmt::Debug {
             },
         );
 
-        let node_checksum = common.checksum.as_checksum_string().to_string();
+        let node_checksum = common.checksum.to_checksum_string();
 
-        NodeProcessed::start(
+        let mut event = NodeProcessed::start(
             common.unique_id.clone(),
             self.original_name().unwrap_or(&common.name).to_string(),
             Some(database),
@@ -569,58 +629,91 @@ pub trait InternalDbtNode: Any + Send + Sync + fmt::Debug {
             node_checksum,
             in_selection,
             self.get_group(),
-        )
+        );
+        event.adapter = Some(base.adapter.as_ref().to_string());
+        event.experimental_type = self.injected_kind().map(str::to_string);
+        if let Some(language) = &common.language {
+            event.set_language(node_language(language));
+        }
+        event
     }
 }
 
 pub trait InternalDbtNodeAttributes: InternalDbtNode {
+    /// The adapter this node runs on, fully resolved at parse. Reads
+    /// [`NodeBaseAttributes::adapter`], so every node type answers without the
+    /// caller reaching into its own attr struct or supplying a fallback.
+    fn node_adapter(&self) -> AdapterType {
+        self.base().adapter
+    }
+
+    /// The compute platforms this node is published to after it materializes.
+    /// Reads [`NodeBaseAttributes::propagate`], so every node type answers
+    /// without the caller reaching into its own attr struct. Empty for a node
+    /// that made no `+propagate` selection.
+    fn node_propagate(&self) -> &[AdapterType] {
+        &self.base().propagate
+    }
+
     // Required Fields
     fn skip_generate_database_name_macro(&self) -> bool {
         false
     }
 
-    fn database(&self) -> String {
-        self.base().database.clone()
+    fn database(&self) -> &str {
+        &self.base().database
     }
 
     fn skip_generate_schema_name_macro(&self) -> bool {
         false
     }
 
-    fn schema(&self) -> String {
-        self.base().schema.clone()
+    fn schema(&self) -> &str {
+        &self.base().schema
     }
 
-    fn unique_id(&self) -> String {
-        self.common().unique_id.clone()
+    fn unique_id(&self) -> &str {
+        &self.common().unique_id
     }
 
-    fn name(&self) -> String {
-        self.common().name.clone()
+    fn name(&self) -> &str {
+        &self.common().name
     }
 
-    fn description(&self) -> Option<String> {
-        self.common().description.clone()
+    fn name_span(&self) -> Span {
+        self.common().name_span.clone()
     }
 
-    fn columns(&self) -> Vec<DbtColumnRef> {
-        self.base().columns.clone()
+    fn description(&self) -> Option<&str> {
+        self.common().description.as_deref()
     }
 
-    fn alias(&self) -> String {
-        self.base().alias.clone()
+    fn columns(&self) -> &[DbtColumnRef] {
+        &self.base().columns
     }
 
-    fn path(&self) -> PathBuf {
-        self.common().path.clone()
+    /// The node's compiled SQL, when the caller has populated it.
+    ///
+    /// Not part of the serialized node: at run scope the Jinja `model` object loads compiled SQL
+    /// lazily from disk, so it only reaches a typed node when something copies it across.
+    fn compiled_code(&self) -> Option<&str> {
+        None
     }
 
-    fn original_file_path(&self) -> PathBuf {
-        self.common().original_file_path.clone()
+    fn alias(&self) -> &str {
+        &self.base().alias
     }
 
-    fn package_name(&self) -> String {
-        self.common().package_name.clone()
+    fn path(&self) -> &Path {
+        &self.common().path
+    }
+
+    fn original_file_path(&self) -> &Path {
+        &self.common().original_file_path
+    }
+
+    fn package_name(&self) -> &str {
+        &self.common().package_name
     }
 
     fn materialized(&self) -> DbtMaterialization {
@@ -631,30 +724,30 @@ pub trait InternalDbtNodeAttributes: InternalDbtNode {
         self.base().quoting
     }
 
-    fn tags(&self) -> Vec<String> {
-        self.common().tags.clone()
+    fn tags(&self) -> &[String] {
+        &self.common().tags
     }
 
-    fn meta(&self) -> IndexMap<String, YmlValue> {
-        self.common().meta.clone()
+    fn meta(&self) -> &IndexMap<String, YmlValue> {
+        &self.common().meta
     }
 
     fn compute(&self) -> Option<ComputeArg> {
         self.base().compute
     }
 
-    fn static_analysis(&self) -> Spanned<StaticAnalysisKind> {
-        self.base().static_analysis.clone()
+    fn static_analysis(&self) -> &Spanned<StaticAnalysisKind> {
+        &self.base().static_analysis
     }
 
     fn static_analysis_baseline(&self) -> Spanned<bool> {
-        self.static_analysis().map(|static_analysis| {
+        self.static_analysis().clone().map(|static_analysis| {
             dbt_common::static_analysis::is_baseline_static_analysis(static_analysis)
         })
     }
 
     fn static_analysis_enabled(&self) -> Spanned<bool> {
-        self.static_analysis().map(|static_analysis| {
+        self.static_analysis().clone().map(|static_analysis| {
             dbt_common::static_analysis::is_static_analysis_enabled(static_analysis)
         })
     }
@@ -727,11 +820,38 @@ pub trait InternalDbtNodeAttributes: InternalDbtNode {
     fn serialized_config(&self) -> YmlValue;
 }
 
+fn node_language(language: &str) -> NodeLanguage {
+    match language {
+        FUNCTION_LANGUAGE_SQL => NodeLanguage::Sql,
+        FUNCTION_LANGUAGE_PYTHON => NodeLanguage::Python,
+        FUNCTION_LANGUAGE_JAVASCRIPT => NodeLanguage::Javascript,
+        // Parse sets no other language: models and snapshots set their own, and
+        // `validate_function_config` rejects any other function language.
+        _ => NodeLanguage::Unspecified,
+    }
+}
+
 // Shared helper functions for has_same_content implementation across node types
 // These match the dbt-core same_contents method logic for ParsedNode
 
 fn same_body(self_common: &CommonAttributes, other_common: &CommonAttributes) -> bool {
     self_common.checksum == other_common.checksum
+}
+
+// Compare absorbed overloads for state:modified. Intentionally excludes
+// `compiled_body` — that is a rendering artifact (the Jinja-rendered SQL, which
+// can differ across runs even when the overload source is unchanged), so
+// comparing it would flag `state:modified` spuriously. The overload's source
+// (`raw_body`) and signature (`arguments`/`returns`) are what actually define it.
+fn overloads_have_same_content(a: &[AbsorbedOverload], b: &[AbsorbedOverload]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(x, y)| {
+            x.defined_in == y.defined_in
+                && x.arguments == y.arguments
+                && x.returns == y.returns
+                && x.description == y.description
+                && x.raw_body == y.raw_body
+        })
 }
 
 // Helper function to normalize descriptions: treat None and Some("") as equal
@@ -1041,6 +1161,55 @@ fn same_database_representation_model(
     self_config.same_database_representation(other_config)
 }
 
+/// `latest_version` equality, tolerant of the two ways one version can be spelled.
+///
+/// `StringOrInteger` derives `PartialEq` *structurally*, so `String("1") != Integer(1)`. Real
+/// dbt-core writes `latest_version` as a JSON **number** and Fusion's `From<String>` parses a
+/// numeric string into `Integer`, so a current run against a dbt-core manifest happens to match —
+/// but a manifest written by an older Fusion, or a hand-authored fixture using `"1"`, would not,
+/// and every versioned model in the project would read as modified. Compare the canonical
+/// (`Display`) spelling instead, which is also the spelling a pinned `ref()` uses.
+fn latest_version_eq(a: &Option<StringOrInteger>, b: &Option<StringOrInteger>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.to_string() == b.to_string(),
+        _ => false,
+    }
+}
+
+/// `deprecation_date` equality, compared as a **date** rather than as a string.
+///
+/// dbt-core compares `datetime` objects, so date semantics — not spelling — is the faithful
+/// transcription here. The two sides can legitimately disagree on spelling in two ways:
+///
+/// - Fusion normalizes an authored date to RFC 3339 on the parse side
+///   (`normalize_deprecation_date`), so an authored `2099-01-01` faces a manifest's
+///   `2099-01-01T00:00:00+00:00`.
+/// - The normalizations do not agree on the *offset* of a naive authored date: Fusion reads it as
+///   UTC, while dbt-core's `normalize_date` re-interprets it in the **system** time zone
+///   (dbt-mantle `core/dbt/contracts/graph/unparsed.py:1012-1024`). A Mantle-produced previous
+///   manifest can therefore carry `2020-01-01T00:00:00-05:00` where this run parses
+///   `2020-01-01T00:00:00+00:00` from the same authored `2020-01-01`.
+///
+/// So two parseable values are equal when they name the same instant *or* the same wall-clock
+/// time. String equality is the fast path, and the fallback when either side fails to parse.
+fn deprecation_date_eq(a: &Option<String>, b: &Option<String>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a == b
+                || match (
+                    crate::schemas::common::parse_deprecation_date(a),
+                    crate::schemas::common::parse_deprecation_date(b),
+                ) {
+                    (Some(a), Some(b)) => a == b || a.naive_local() == b.naive_local(),
+                    _ => false,
+                }
+        }
+        _ => false,
+    }
+}
+
 fn same_database_representation_seed(self_config: &SeedConfig, other_config: &SeedConfig) -> bool {
     // Compare database, schema, alias from the deprecated_config
     /*self_config.database == other_config.database
@@ -1115,6 +1284,41 @@ fn same_database_representation_snapshot(
 }
 
 impl InternalDbtNode for DbtModel {
+    fn get_node_processed_event(
+        &self,
+        last_phase: Option<ExecutionPhase>,
+        in_dir: &Path,
+        out_dir: &Path,
+        in_selection: bool,
+    ) -> NodeProcessed {
+        let mut event =
+            self.get_node_processed_event_base(last_phase, in_dir, out_dir, in_selection);
+        let model_attr = &self.__model_attr__;
+        event.incremental_strategy = model_attr
+            .incremental_strategy
+            .as_ref()
+            .map(|strategy| strategy.to_string());
+        // A model without a contract is not enforced.
+        event.contract_enforced = Some(
+            model_attr
+                .contract
+                .as_ref()
+                .is_some_and(|contract| contract.enforced),
+        );
+        event.set_access(NodeAccess::from(&model_attr.access));
+        event.versioned = Some(self.is_versioned());
+        event.table_format = model_attr.table_format.clone();
+        event.catalog_name = model_attr.catalog_name.clone();
+        event
+    }
+
+    fn into_jinja_fields(self: Arc<Self>) -> Arc<dyn crate::jinja_node::JinjaNodeFields> {
+        self
+    }
+    fn clone_node(&self) -> Box<dyn InternalDbtNode> {
+        Box::new(Clone::clone(self))
+    }
+
     fn common(&self) -> &CommonAttributes {
         &self.__common_attr__
     }
@@ -1143,6 +1347,28 @@ impl InternalDbtNode for DbtModel {
         self.__base_attr__.extended_model
     }
 
+    fn has_freshness(&self) -> bool {
+        self.__model_attr__
+            .freshness
+            .as_ref()
+            .is_some_and(ModelFreshness::has_sla)
+    }
+
+    /// Projects `ModelFreshness`'s SLA fields onto `FreshnessDefinition`.
+    /// `build_after` is a scheduling rule and is excluded.
+    fn freshness_criteria(&self) -> FreshnessDefinition {
+        let Some(freshness) = self.__model_attr__.freshness.as_ref() else {
+            return FreshnessDefinition::default();
+        };
+        FreshnessDefinition {
+            error_after: freshness.error_after.clone(),
+            warn_after: freshness.warn_after.clone(),
+            filter: freshness.filter.clone(),
+            loaded_at_field: freshness.loaded_at_field.clone(),
+            loaded_at_query: freshness.loaded_at_query.clone(),
+        }
+    }
+
     fn resource_type(&self) -> NodeType {
         NodeType::Model
     }
@@ -1167,11 +1393,9 @@ impl InternalDbtNode for DbtModel {
 
     fn has_same_config(&self, other: &dyn InternalDbtNode, _adapter_type: AdapterType) -> bool {
         if let Some(other_model) = other.as_any().downcast_ref::<DbtModel>() {
-            let deprecated_config_eq = self.deprecated_config.same_config(
-                &other_model.deprecated_config,
-                &self.__base_attr__.unrendered_config,
-                &other_model.__base_attr__.unrendered_config,
-            );
+            let deprecated_config_eq = self
+                .deprecated_config
+                .same_config(&other_model.deprecated_config);
 
             if !deprecated_config_eq {
                 log_state_mod_diff(
@@ -1196,7 +1420,8 @@ impl InternalDbtNode for DbtModel {
         if let Some(other_model) = other.as_any().downcast_ref::<DbtModel>() {
             // Equivalent to dbt-core's same_contents method for ParsedNode
             let same_body_result = same_body(&self.__common_attr__, &other_model.__common_attr__);
-            let same_config_result = self.has_same_config(other, adapter_type);
+            // Config is owned by `check_configs_modified`; calling `has_same_config` here would
+            // double-count it. This check is therefore restricted to non-config fields.
             let same_persisted_desc_result = same_persisted_description(
                 &self.__common_attr__,
                 &self.__base_attr__,
@@ -1210,14 +1435,15 @@ impl InternalDbtNode for DbtModel {
                 &self.deprecated_config,
                 &other_model.deprecated_config,
             );
-            let same_contract_result = self.same_contract(other_model);
+            let same_contract_result = self.same_contract(other_model, adapter_type);
+            let same_ref_repr_result = self.same_ref_representation(other_model);
 
             let result = same_body_result
-                && same_config_result
                 && same_persisted_desc_result
                 && same_fqn_result
                 && same_db_repr_result
-                && same_contract_result;
+                && same_contract_result
+                && same_ref_repr_result;
 
             if !result {
                 log_state_mod_diff(
@@ -1225,7 +1451,6 @@ impl InternalDbtNode for DbtModel {
                     "model",
                     [
                         ("same_body", same_body_result, None),
-                        ("same_config", same_config_result, None),
                         (
                             "same_persisted_description",
                             same_persisted_desc_result,
@@ -1241,6 +1466,7 @@ impl InternalDbtNode for DbtModel {
                         ),
                         ("same_database_representation", same_db_repr_result, None),
                         ("same_contract", same_contract_result, None),
+                        ("same_ref_representation", same_ref_repr_result, None),
                     ],
                 );
             }
@@ -1277,6 +1503,10 @@ impl InternalDbtNode for DbtModel {
 impl InternalDbtNodeAttributes for DbtModel {
     fn get_access(&self) -> Option<Access> {
         Some(self.__model_attr__.access.clone())
+    }
+
+    fn compiled_code(&self) -> Option<&str> {
+        self.__model_attr__.compiled_code.as_deref()
     }
 
     fn search_name(&self) -> String {
@@ -1321,94 +1551,33 @@ fn seed_materialized_eq(a: &Option<DbtMaterialization>, b: &Option<DbtMaterializ
     }
 }
 
-/// Unrendered-aware `quote_columns` comparison.
-///
-/// dbt-core/Mantle base `state:modified` config comparisons on the *configured* (unrendered)
-/// config rather than the rendered values, so an environment-aware Jinja `quote_columns` config in
-/// `dbt_project.yml` (e.g. `+quote_columns: "{{ true if target.name == 'prod' else false }}"`) that
-/// renders to a different boolean per target is not treated as a modification. This is the
-/// `quote_columns` sibling of the warehouse-specific fix in dbt-core#15263; see dbt-core#15286.
-///
-/// Semantics: `same = (quote_columns configured && unrendered_same) || rendered_same`.
-///   1. If `quote_columns` is configured (present in `unrendered_config`) on at least one side and
-///      the configured (unrendered) values are equal, the configs are the same.
-///   2. Otherwise fall back to the rendered comparison (`left == right`).
-///
-/// The "present on at least one side" guard mirrors [`grants_eq_with_unrendered`]: `quote_columns`
-/// is a single key, so an absent-on-both unrendered value must fall back to the rendered comparison
-/// rather than be treated as equal — otherwise a genuine rendered change (e.g. from a Mantle/core
-/// manifest that does not populate `unrendered_config.quote_columns`) would be masked.
-///
-/// This is strictly more lenient than the rendered equality alone (it can only turn a rendered
-/// "different" into "same"), preserving backward compatibility.
-fn quote_columns_eq_with_unrendered(
-    left: &Option<bool>,
-    right: &Option<bool>,
-    left_unrendered_config: &BTreeMap<String, YmlValue>,
-    right_unrendered_config: &BTreeMap<String, YmlValue>,
-) -> bool {
-    let left_qc = left_unrendered_config.get("quote_columns");
-    let right_qc = right_unrendered_config.get("quote_columns");
-    if (left_qc.is_some() || right_qc.is_some()) && unrendered_value_eq(left_qc, right_qc) {
-        return true;
-    }
-    left == right
-}
-
 /// Helper functions for smart comparison of SeedConfig fields that considers
 /// None vs Some(empty) representations as equivalent
-fn seed_configs_equal(
-    left: &SeedConfig,
-    right: &SeedConfig,
-    left_unrendered_config: &BTreeMap<String, YmlValue>,
-    right_unrendered_config: &BTreeMap<String, YmlValue>,
-) -> bool {
+fn seed_configs_equal(left: &SeedConfig, right: &SeedConfig) -> bool {
     // Compare each field with smart empty comparison
-    let column_types_eq = column_types_eq_with_unrendered(
-        &left.column_types,
-        &right.column_types,
-        left_unrendered_config,
-        right_unrendered_config,
-    );
+    let column_types_eq = btree_map_equal(&left.column_types, &right.column_types);
     let docs_eq = docs_config_equal(&left.docs, &right.docs);
     let enabled_eq = left.enabled == right.enabled;
-    let grants_eq_result = grants_eq_with_unrendered(
-        &left.grants,
-        &right.grants,
-        left_unrendered_config,
-        right_unrendered_config,
-    );
-    let quote_columns_eq = quote_columns_eq_with_unrendered(
-        &left.quote_columns,
-        &right.quote_columns,
-        left_unrendered_config,
-        right_unrendered_config,
-    );
+    let grants_eq = grants_equal(&left.grants, &right.grants);
+    let quote_columns_eq = left.quote_columns == right.quote_columns;
     // left.delimiter == right.delimiter && // TODO: re-enable when no longer using mantle/core manifests in IA
     let event_time_eq = left.event_time == right.event_time;
     let full_refresh_eq = left.full_refresh == right.full_refresh;
-    let meta_eq = meta_eq_with_unrendered(
-        &left.meta,
-        &right.meta,
-        left_unrendered_config,
-        right_unrendered_config,
-    );
+    let meta_eq = indexmap_yml_value_equal(&left.meta, &right.meta);
     let persist_docs_eq = persist_docs_configs_equal(&left.persist_docs, &right.persist_docs);
     let post_hook_eq = hooks_equal(&left.post_hook, &right.post_hook);
     let pre_hook_eq = hooks_equal(&left.pre_hook, &right.pre_hook);
     // quoting_equal(&left.quoting, &right.quoting) && // TODO: re-enable when no longer using mantle/core manifests in IA
     let materialized_eq = seed_materialized_eq(&left.materialized, &right.materialized);
-    let warehouse_config_eq = same_warehouse_config_with_unrendered(
+    let warehouse_config_eq = same_warehouse_config(
         &left.__warehouse_specific_config__,
         &right.__warehouse_specific_config__,
-        left_unrendered_config,
-        right_unrendered_config,
     );
 
     let result = column_types_eq
         && docs_eq
         && enabled_eq
-        && grants_eq_result
+        && grants_eq
         && quote_columns_eq
         && event_time_eq
         && full_refresh_eq
@@ -1447,7 +1616,7 @@ fn seed_configs_equal(
                 ),
                 (
                     "grants",
-                    grants_eq_result,
+                    grants_eq,
                     Some((
                         format!("{:?}", &left.grants),
                         format!("{:?}", &right.grants),
@@ -1539,41 +1708,6 @@ fn btree_map_equal(
     }
 }
 
-/// Unrendered-aware `column_types` comparison.
-///
-/// dbt-core/Mantle base `state:modified` config comparisons on the *configured* (unrendered)
-/// config rather than the rendered values, so environment-aware Jinja `column_types` configs in
-/// `dbt_project.yml` (e.g.
-/// `+column_types: {id: "{{ 'integer' if target.name == 'prod' else 'bigint' }}"}`) that render
-/// to different types per target are not treated as modifications. This is the `column_types`
-/// sibling of the warehouse-specific fix in dbt-core#15263; see dbt-core#15286.
-///
-/// Semantics: `same = (column_types configured && unrendered_same) || rendered_same`.
-///   1. If `column_types` is configured (present in `unrendered_config`) on at least one side and
-///      the configured (unrendered) values are equal, the column types are the same.
-///   2. Otherwise fall back to the rendered comparison ([`btree_map_equal`]).
-///
-/// The "present on at least one side" guard mirrors [`grants_eq_with_unrendered`]: `column_types`
-/// is a single key, so an absent-on-both unrendered `column_types` must fall back to the rendered
-/// comparison rather than be treated as equal — otherwise a genuine rendered change (e.g. from a
-/// Mantle/core manifest that does not populate `unrendered_config.column_types`) would be masked.
-///
-/// This is strictly more lenient than [`btree_map_equal`] alone (it can only turn a rendered
-/// "different" into "same"), preserving backward compatibility.
-fn column_types_eq_with_unrendered(
-    left: &Option<BTreeMap<Spanned<String>, String>>,
-    right: &Option<BTreeMap<Spanned<String>, String>>,
-    left_unrendered_config: &BTreeMap<String, YmlValue>,
-    right_unrendered_config: &BTreeMap<String, YmlValue>,
-) -> bool {
-    let left_ct = left_unrendered_config.get("column_types");
-    let right_ct = right_unrendered_config.get("column_types");
-    if (left_ct.is_some() || right_ct.is_some()) && unrendered_value_eq(left_ct, right_ct) {
-        return true;
-    }
-    btree_map_equal(left, right)
-}
-
 /// Compare IndexMap<String, YmlValue> considering None vs Some(empty) as equal
 fn indexmap_yml_value_equal(
     left: &Option<IndexMap<String, YmlValue>>,
@@ -1585,110 +1719,6 @@ fn indexmap_yml_value_equal(
         (None, Some(r)) => r.is_empty(),
         (Some(l), None) => l.is_empty(),
     }
-}
-
-/// Unrendered-aware `meta` comparison.
-///
-/// dbt-core/Mantle base `state:modified` config comparisons on the *configured* (unrendered)
-/// config rather than the rendered values, so an environment-aware Jinja `meta` config in
-/// `dbt_project.yml` (e.g. `+meta: {owner: "{{ 'prod_team' if target.name == 'prod' else 'dev_team' }}"}`)
-/// that renders to different values per target is not treated as a modification. This is the `meta`
-/// sibling of the warehouse-specific fix in dbt-core#15263; see dbt-core#15286.
-///
-/// Semantics: `same = (meta configured && unrendered_same) || rendered_same`.
-///   1. If `meta` is configured (present in `unrendered_config`) on at least one side and the
-///      configured (unrendered) values are equal, the meta is the same.
-///   2. Otherwise fall back to the rendered comparison ([`indexmap_yml_value_equal`]).
-///
-/// The "present on at least one side" guard mirrors [`grants_eq_with_unrendered`]: `meta` is a
-/// single key, so an absent-on-both unrendered `meta` must fall back to the rendered comparison
-/// rather than be treated as equal — otherwise a genuine rendered change (e.g. from a Mantle/core
-/// manifest that does not populate `unrendered_config.meta`) would be masked.
-///
-/// This is strictly more lenient than [`indexmap_yml_value_equal`] alone (it can only turn a
-/// rendered "different" into "same"), preserving backward compatibility.
-fn meta_eq_with_unrendered(
-    left: &Option<IndexMap<String, YmlValue>>,
-    right: &Option<IndexMap<String, YmlValue>>,
-    left_unrendered_config: &BTreeMap<String, YmlValue>,
-    right_unrendered_config: &BTreeMap<String, YmlValue>,
-) -> bool {
-    let left_meta = left_unrendered_config.get("meta");
-    let right_meta = right_unrendered_config.get("meta");
-    if (left_meta.is_some() || right_meta.is_some()) && unrendered_value_eq(left_meta, right_meta) {
-        return true;
-    }
-    indexmap_yml_value_equal(left, right)
-}
-
-/// Unrendered-aware `tags` comparison.
-///
-/// dbt-core/Mantle base `state:modified` config comparisons on the *configured* (unrendered)
-/// config rather than the rendered values, so an environment-aware Jinja `tags` config in
-/// `dbt_project.yml` (e.g. `+tags: "{{ 'prod_tag' if target.name == 'prod' else 'dev_tag' }}"`)
-/// that renders to a different tag set per target is not treated as a modification. This is the
-/// `tags` sibling of the warehouse-specific fix in dbt-core#15263; see dbt-core#15286.
-///
-/// Semantics: `same = (tags configured && unrendered_same) || rendered_same`.
-///   1. If `tags` is configured (present in `unrendered_config`) on at least one side and the
-///      configured (unrendered) values are equal, the tags are the same.
-///   2. Otherwise fall back to the rendered comparison ([`tags_eq`], which uses set semantics).
-///
-/// The "present on at least one side" guard mirrors [`grants_eq_with_unrendered`]: `tags` is a
-/// single key, so an absent-on-both unrendered `tags` must fall back to the rendered comparison
-/// rather than be treated as equal — otherwise a genuine rendered change (e.g. from a Mantle/core
-/// manifest that does not populate `unrendered_config.tags`) would be masked.
-///
-/// This is strictly more lenient than [`tags_eq`] alone (it can only turn a rendered "different"
-/// into "same"), preserving backward compatibility.
-fn tags_eq_with_unrendered(
-    left: &Option<StringOrArrayOfStrings>,
-    right: &Option<StringOrArrayOfStrings>,
-    left_unrendered_config: &BTreeMap<String, YmlValue>,
-    right_unrendered_config: &BTreeMap<String, YmlValue>,
-) -> bool {
-    let left_tags = left_unrendered_config.get("tags");
-    let right_tags = right_unrendered_config.get("tags");
-    if (left_tags.is_some() || right_tags.is_some()) && unrendered_value_eq(left_tags, right_tags) {
-        return true;
-    }
-    tags_eq(left, right)
-}
-
-/// Unrendered-aware comparison for a single string-valued config key (e.g. `alias`,
-/// `target_schema`, `target_database`).
-///
-/// dbt-core/Mantle base `state:modified` config comparisons on the *configured* (unrendered)
-/// config rather than the rendered values, so an environment-aware Jinja config in
-/// `dbt_project.yml` (e.g. `+target_schema: "{{ 'prod_snap' if target.name == 'prod' else 'dev_snap' }}"`)
-/// that renders to a different string per target is not treated as a modification. This is the
-/// string-config sibling of the warehouse-specific fix in dbt-core#15263; see dbt-core#15286.
-///
-/// Semantics: `same = (key configured && unrendered_same) || rendered_same`.
-///   1. If `key` is configured (present in `unrendered_config`) on at least one side and the
-///      configured (unrendered) values are equal, the values are the same.
-///   2. Otherwise fall back to the rendered comparison (`left == right`).
-///
-/// The "present on at least one side" guard mirrors [`grants_eq_with_unrendered`]: each key is a
-/// single key, so an absent-on-both unrendered value must fall back to the rendered comparison
-/// rather than be treated as equal — otherwise a genuine rendered change (e.g. from a Mantle/core
-/// manifest that does not populate the key in `unrendered_config`) would be masked.
-///
-/// This is strictly more lenient than the rendered equality alone (it can only turn a rendered
-/// "different" into "same"), preserving backward compatibility.
-fn string_config_eq_with_unrendered(
-    left: &Option<String>,
-    right: &Option<String>,
-    key: &str,
-    left_unrendered_config: &BTreeMap<String, YmlValue>,
-    right_unrendered_config: &BTreeMap<String, YmlValue>,
-) -> bool {
-    let left_v = left_unrendered_config.get(key);
-    let right_v = right_unrendered_config.get(key);
-    if (left_v.is_some() || right_v.is_some()) && unrendered_value_eq(left_v, right_v) {
-        return true;
-    }
-    left == right
 }
 
 /// Compare DocsConfig considering None vs Some(default) as equal
@@ -1715,6 +1745,90 @@ fn docs_config_equal(
         ) => true,
         _ => false,
     }
+}
+
+struct ColumnContractChanges {
+    columns_removed: Vec<String>,
+    column_type_changes: Vec<BTreeMap<String, String>>,
+    enforced_column_constraint_removed: Vec<BTreeMap<String, YmlValue>>,
+    column_constraints_exist: bool,
+}
+
+// Omitted warn flags default to true; manifests written before that default carry null.
+fn warn_flag(v: Option<bool>) -> bool {
+    v.unwrap_or(true)
+}
+
+// dbt-core rewrites a foreign key `to` into the compiled relation in run and build manifests,
+// so `to` can only be compared while both sides are still `ref()`/`source()` calls.
+fn foreign_key_to_equal(a: Option<&str>, b: Option<&str>) -> bool {
+    let is_rendered = |to: &str| !to.contains("ref(") && !to.contains("source(");
+    match (a, b) {
+        (Some(a), Some(b)) if is_rendered(a) || is_rendered(b) => true,
+        _ => a == b,
+    }
+}
+
+// Compares the fields `Constraint` and `ModelConstraint` share.
+// `to_columns: None` is serialized as `[]`, so a state manifest reads back `Some([])`.
+macro_rules! shared_constraint_fields_equal {
+    ($a:expr, $b:expr) => {
+        $a.type_ == $b.type_
+            && $a.expression == $b.expression
+            && $a.name == $b.name
+            && foreign_key_to_equal(
+                $a.to.as_ref().map(|to| to.as_str()),
+                $b.to.as_ref().map(|to| to.as_str()),
+            )
+            && $a.to_columns.as_deref().unwrap_or_default()
+                == $b.to_columns.as_deref().unwrap_or_default()
+            && warn_flag($a.warn_unsupported) == warn_flag($b.warn_unsupported)
+            && warn_flag($a.warn_unenforced) == warn_flag($b.warn_unenforced)
+    };
+}
+
+fn constraint_equal(a: &Constraint, b: &Constraint) -> bool {
+    shared_constraint_fields_equal!(a, b)
+}
+
+// dbt-core writes an omitted `columns` as `[]`, while Fusion parses it as `None`.
+fn model_constraint_equal(a: &ModelConstraint, b: &ModelConstraint) -> bool {
+    shared_constraint_fields_equal!(a, b)
+        && a.columns.as_deref().unwrap_or_default() == b.columns.as_deref().unwrap_or_default()
+}
+
+fn all_equal<T>(a: &[T], b: &[T], eq: impl Fn(&T, &T) -> bool) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| eq(x, y))
+}
+
+// Mirrors dbt-core, which only reports removed constraints the adapter enforces.
+fn is_enforced(adapter_type: AdapterType, constraint_type: ConstraintType) -> bool {
+    constraint_support(adapter_type, constraint_type) == Some(ConstraintSupport::Enforced)
+}
+
+// Mirrors dbt-core: `varchar(3)` -> `VARCHAR(10)` is not a breaking type change.
+fn normalize_data_type(data_type: &Option<String>) -> Option<String> {
+    data_type
+        .as_deref()
+        .map(|dt| dt.split('(').next().unwrap_or(dt).trim().to_lowercase())
+}
+
+fn removed_constraint(
+    name: &Option<String>,
+    constraint_type: ConstraintType,
+) -> BTreeMap<String, YmlValue> {
+    let mut removed = BTreeMap::new();
+    if let Some(name) = name {
+        removed.insert(
+            "constraint_name".to_string(),
+            YmlValue::string(name.clone()),
+        );
+    }
+    removed.insert(
+        "constraint_type".to_string(),
+        YmlValue::string(constraint_type.as_str().to_string()),
+    );
+    removed
 }
 
 /// Compare DbtQuoting structures with more nuanced logic
@@ -1755,7 +1869,33 @@ fn quoting_equal(
     resolve(left.as_ref()) == resolve(right.as_ref())
 }
 
+pub(crate) fn test_alias_config_equal(
+    left_config_alias: Option<&str>,
+    right_config_alias: Option<&str>,
+    left_resolved_alias: &str,
+    right_resolved_alias: &str,
+) -> bool {
+    if left_config_alias == right_config_alias {
+        return true;
+    }
+
+    let generated_alias_eq = match (left_config_alias, right_config_alias) {
+        (None, Some(right)) => right == right_resolved_alias,
+        (Some(left), None) => left == left_resolved_alias,
+        _ => false,
+    };
+
+    generated_alias_eq && left_resolved_alias == right_resolved_alias
+}
+
 impl InternalDbtNode for DbtSeed {
+    fn into_jinja_fields(self: Arc<Self>) -> Arc<dyn crate::jinja_node::JinjaNodeFields> {
+        self
+    }
+    fn clone_node(&self) -> Box<dyn InternalDbtNode> {
+        Box::new(Clone::clone(self))
+    }
+
     fn resource_type(&self) -> NodeType {
         NodeType::Seed
     }
@@ -1792,12 +1932,8 @@ impl InternalDbtNode for DbtSeed {
 
     fn has_same_config(&self, other: &dyn InternalDbtNode, _adapter_type: AdapterType) -> bool {
         if let Some(other_model) = other.as_any().downcast_ref::<DbtSeed>() {
-            let deprecated_config_eq = seed_configs_equal(
-                &self.deprecated_config,
-                &other_model.deprecated_config,
-                &self.__base_attr__.unrendered_config,
-                &other_model.__base_attr__.unrendered_config,
-            );
+            let deprecated_config_eq =
+                seed_configs_equal(&self.deprecated_config, &other_model.deprecated_config);
 
             if !deprecated_config_eq {
                 log_state_mod_diff(
@@ -1813,7 +1949,7 @@ impl InternalDbtNode for DbtSeed {
         }
     }
 
-    fn has_same_content(&self, other: &dyn InternalDbtNode, adapter_type: AdapterType) -> bool {
+    fn has_same_content(&self, other: &dyn InternalDbtNode, _adapter_type: AdapterType) -> bool {
         if let Some(other_seed) = other.as_any().downcast_ref::<DbtSeed>() {
             // Equivalent to dbt-core's same_contents method for ParsedNode
             // TODO: Seeds might have path based checksum. When they do,
@@ -1829,12 +1965,9 @@ impl InternalDbtNode for DbtSeed {
             // current seed with the legacy hash and compare to the previous checksum,
             // mirroring dbt-core's `same_seeds` fallback.
             if !same_body_result {
-                if let (DbtChecksum::Object(self_cs), Some(root_path)) = (
-                    &self.__common_attr__.checksum,
-                    self.__seed_attr__.root_path.as_ref(),
-                ) {
+                if let DbtChecksum::Object(self_cs) = &self.__common_attr__.checksum {
                     if self_cs.name == "sha256" {
-                        let seed_path = root_path.join(&self.__common_attr__.path);
+                        let seed_path = self.resolve_file_path(Path::new(""));
                         if let Ok(bytes) = std::fs::read(&seed_path) {
                             let legacy = DbtChecksum::seed_content_checksum_legacy(&bytes);
                             same_body_result = legacy == other_seed.__common_attr__.checksum;
@@ -1843,7 +1976,8 @@ impl InternalDbtNode for DbtSeed {
                 }
             }
 
-            let same_config_result = self.has_same_config(other, adapter_type);
+            // Config is owned by `check_configs_modified`; calling `has_same_config` here would
+            // double-count it. This check is therefore restricted to non-config fields.
             let same_persisted_desc_result = same_persisted_description(
                 &self.__common_attr__,
                 &self.__base_attr__,
@@ -1861,7 +1995,6 @@ impl InternalDbtNode for DbtSeed {
             // so we do not need to do a contract check for seeds.
 
             let result = same_body_result
-                && same_config_result
                 && same_persisted_desc_result
                 && same_fqn_result
                 && same_db_repr_result;
@@ -1872,7 +2005,6 @@ impl InternalDbtNode for DbtSeed {
                     "seed",
                     [
                         ("same_body", same_body_result, None),
-                        ("same_config", same_config_result, None),
                         (
                             "same_persisted_description",
                             same_persisted_desc_result,
@@ -1916,6 +2048,13 @@ impl InternalDbtNodeAttributes for DbtSeed {
 }
 
 impl InternalDbtNode for DbtTest {
+    fn into_jinja_fields(self: Arc<Self>) -> Arc<dyn crate::jinja_node::JinjaNodeFields> {
+        self
+    }
+    fn clone_node(&self) -> Box<dyn InternalDbtNode> {
+        Box::new(Clone::clone(self))
+    }
+
     fn common(&self) -> &CommonAttributes {
         &self.__common_attr__
     }
@@ -1955,35 +2094,34 @@ impl InternalDbtNode for DbtTest {
         crate::schemas::serialization_utils::serialize_with_mode(self, mode)
     }
 
-    fn has_same_config(&self, other: &dyn InternalDbtNode, adapter_type: AdapterType) -> bool {
+    fn has_same_config(&self, other: &dyn InternalDbtNode, _adapter_type: AdapterType) -> bool {
         if let Some(other) = other.as_any().downcast_ref::<DbtTest>() {
-            // these fields are what dbt compares for test nodes
-            // Some other configs were skipped
-            // The dbt-core method compares unrendered_config values for
-            // database as well, but we do not have unrendered_config values
-            // so we do not do that comparison
-            let enabled_eq = self.deprecated_config.enabled == other.deprecated_config.enabled;
-            let alias_eq = self.deprecated_config.alias == other.deprecated_config.alias;
-            let tags_eq = tags_eq_with_unrendered(
-                &self.deprecated_config.tags,
-                &other.deprecated_config.tags,
-                &self.__base_attr__.unrendered_config,
-                &other.__base_attr__.unrendered_config,
-            );
-            let meta_eq = meta_eq_with_unrendered(
-                &self.deprecated_config.meta,
-                &other.deprecated_config.meta,
-                &self.__base_attr__.unrendered_config,
-                &other.__base_attr__.unrendered_config,
-            );
-            let group_eq = self.deprecated_config.group == other.deprecated_config.group;
-            let quoting_eq = quoting_equal(
-                &self.deprecated_config.quoting,
-                &other.deprecated_config.quoting,
-                adapter_type,
-            );
+            // Rendered comparison of a data test node's config fields — the Stage-2 fallback of
+            // `check_configs_modified`.
+            // The checks here are meant to be for the same keys as in the Stage-1 unrendered checks
+            // directed by `DBTTEST_CONFIG_MODIFIERS`.
+            let c = &self.deprecated_config;
+            let o = &other.deprecated_config;
 
-            let result = enabled_eq && alias_eq && tags_eq && meta_eq && group_eq && quoting_eq;
+            let severity_eq = c.severity == o.severity;
+            let where_eq = c.where_ == o.where_;
+            let limit_eq = c.limit == o.limit;
+            let fail_calc_eq = c.fail_calc == o.fail_calc;
+            let warn_if_eq = c.warn_if == o.warn_if;
+            let error_if_eq = c.error_if == o.error_if;
+            let store_failures_eq = c.store_failures == o.store_failures;
+            let store_failures_as_eq = c.store_failures_as == o.store_failures_as;
+            let sql_header_eq = c.sql_header == o.sql_header;
+
+            let result = severity_eq
+                && where_eq
+                && limit_eq
+                && fail_calc_eq
+                && warn_if_eq
+                && error_if_eq
+                && store_failures_eq
+                && store_failures_as_eq
+                && sql_header_eq;
 
             if !result {
                 log_state_mod_diff(
@@ -1991,51 +2129,57 @@ impl InternalDbtNode for DbtTest {
                     "test_config",
                     [
                         (
-                            "enabled",
-                            enabled_eq,
+                            "severity",
+                            severity_eq,
+                            Some((format!("{:?}", &c.severity), format!("{:?}", &o.severity))),
+                        ),
+                        (
+                            "where",
+                            where_eq,
+                            Some((format!("{:?}", &c.where_), format!("{:?}", &o.where_))),
+                        ),
+                        (
+                            "limit",
+                            limit_eq,
+                            Some((format!("{:?}", &c.limit), format!("{:?}", &o.limit))),
+                        ),
+                        (
+                            "fail_calc",
+                            fail_calc_eq,
+                            Some((format!("{:?}", &c.fail_calc), format!("{:?}", &o.fail_calc))),
+                        ),
+                        (
+                            "warn_if",
+                            warn_if_eq,
+                            Some((format!("{:?}", &c.warn_if), format!("{:?}", &o.warn_if))),
+                        ),
+                        (
+                            "error_if",
+                            error_if_eq,
+                            Some((format!("{:?}", &c.error_if), format!("{:?}", &o.error_if))),
+                        ),
+                        (
+                            "store_failures",
+                            store_failures_eq,
                             Some((
-                                format!("{:?}", &self.deprecated_config.enabled),
-                                format!("{:?}", &other.deprecated_config.enabled),
+                                format!("{:?}", &c.store_failures),
+                                format!("{:?}", &o.store_failures),
                             )),
                         ),
                         (
-                            "alias",
-                            alias_eq,
+                            "store_failures_as",
+                            store_failures_as_eq,
                             Some((
-                                format!("{:?}", &self.deprecated_config.alias),
-                                format!("{:?}", &other.deprecated_config.alias),
+                                format!("{:?}", &c.store_failures_as),
+                                format!("{:?}", &o.store_failures_as),
                             )),
                         ),
                         (
-                            "tags",
-                            tags_eq,
+                            "sql_header",
+                            sql_header_eq,
                             Some((
-                                format!("{:?}", &self.deprecated_config.tags),
-                                format!("{:?}", &other.deprecated_config.tags),
-                            )),
-                        ),
-                        (
-                            "meta",
-                            meta_eq,
-                            Some((
-                                format!("{:?}", &self.deprecated_config.meta),
-                                format!("{:?}", &other.deprecated_config.meta),
-                            )),
-                        ),
-                        (
-                            "group",
-                            group_eq,
-                            Some((
-                                format!("{:?}", &self.deprecated_config.group),
-                                format!("{:?}", &other.deprecated_config.group),
-                            )),
-                        ),
-                        (
-                            "quoting",
-                            quoting_eq,
-                            Some((
-                                format!("{:?}", &self.deprecated_config.quoting),
-                                format!("{:?}", &other.deprecated_config.quoting),
+                                format!("{:?}", &c.sql_header),
+                                format!("{:?}", &o.sql_header),
                             )),
                         ),
                     ],
@@ -2048,32 +2192,70 @@ impl InternalDbtNode for DbtTest {
         }
     }
 
-    fn has_same_content(&self, other: &dyn InternalDbtNode, adapter_type: AdapterType) -> bool {
+    fn has_same_content(&self, other: &dyn InternalDbtNode, _adapter_type: AdapterType) -> bool {
         if let Some(other_test) = other.as_any().downcast_ref::<DbtTest>() {
-            let same_config_result = self.has_same_config(other, adapter_type);
             let same_fqn_result = self.common().fqn == other_test.common().fqn;
 
-            let result = same_config_result && same_fqn_result;
-
-            if !result {
-                log_state_mod_diff(
-                    &self.__common_attr__.unique_id,
-                    "test",
-                    [
-                        ("same_config", same_config_result, None),
-                        (
+            // dbt-core: `GenericTestNode.same_contents` overrides `ParsedNode`'s to
+            // `same_config and same_fqn` (nodes.py:1170-1174) -- a generic test's body is just
+            // the macro-call text, not authored content, so body is deliberately excluded.
+            // `SingularTestNode` has no such override, so it inherits `ParsedNode.same_contents`,
+            // which ANDs `same_body` (nodes.py:373-374,402-416). `test_metadata` is populated only
+            // for generic tests (see `DbtTestAttr`), so it's the same discriminator dbt-core's
+            // class split encodes.
+            if self.__test_attr__.test_metadata.is_some() {
+                // Generic test: unchanged, fqn only.
+                if !same_fqn_result {
+                    log_state_mod_diff(
+                        &self.__common_attr__.unique_id,
+                        "test",
+                        [(
                             "same_fqn",
                             same_fqn_result,
                             Some((
                                 format!("{:?}", &self.common().fqn),
                                 format!("{:?}", &other_test.common().fqn),
                             )),
-                        ),
-                    ],
-                );
-            }
+                        )],
+                    );
+                }
 
-            result
+                same_fqn_result
+            } else {
+                // Singular test: also consult body (checksum-based, like `DbtModel`'s).
+                //
+                // Deliberately stop at `same_fqn && same_body`. `ParsedNode.same_contents` also
+                // ANDs relation, persisted-description and contract, but do NOT add those checks
+                // here: `is_modified`'s `Any` case (`prev_state/mod.rs`) already ORs
+                // `check_relation_modified`, `check_persisted_descriptions_modified`,
+                // `check_modified_macros` and `check_contract_modified` for every node type,
+                // singular tests included. Re-adding them here would double-count -- the
+                // selection result would be unchanged, but the `[state_mod_diff]` trace would
+                // misattribute which sub-check actually caught the difference.
+                let same_body_result =
+                    same_body(&self.__common_attr__, &other_test.__common_attr__);
+                let result = same_fqn_result && same_body_result;
+
+                if !result {
+                    log_state_mod_diff(
+                        &self.__common_attr__.unique_id,
+                        "test",
+                        [
+                            (
+                                "same_fqn",
+                                same_fqn_result,
+                                Some((
+                                    format!("{:?}", &self.common().fqn),
+                                    format!("{:?}", &other_test.common().fqn),
+                                )),
+                            ),
+                            ("same_body", same_body_result, None),
+                        ],
+                    );
+                }
+
+                result
+            }
         } else {
             false
         }
@@ -2105,6 +2287,13 @@ impl InternalDbtNodeAttributes for DbtTest {
 }
 
 impl InternalDbtNode for DbtUnitTest {
+    fn into_jinja_fields(self: Arc<Self>) -> Arc<dyn crate::jinja_node::JinjaNodeFields> {
+        self
+    }
+    fn clone_node(&self) -> Box<dyn InternalDbtNode> {
+        Box::new(Clone::clone(self))
+    }
+
     fn common(&self) -> &CommonAttributes {
         &self.__common_attr__
     }
@@ -2140,54 +2329,33 @@ impl InternalDbtNode for DbtUnitTest {
         crate::schemas::serialization_utils::serialize_with_mode(self, mode)
     }
 
+    // Retained only for the `InternalDbtNode` trait; no longer consulted for state:modified
+    // selection, since config is a non-trigger for unit tests (see `check_configs_modified`).
     fn has_same_config(&self, other: &dyn InternalDbtNode, _adapter_type: AdapterType) -> bool {
         if let Some(other) = other.as_any().downcast_ref::<DbtUnitTest>() {
             let self_config = &self.deprecated_config;
             let other_config = &other.deprecated_config;
 
             let enabled_eq = self_config.enabled == other_config.enabled;
-            // Treat None as equivalent to Some(default) so that old manifests
-            // that serialized null (before apply_resolve_defaults ran for unit tests)
-            // do not produce false-positive state:modified detections.
-            let default_sa = StaticAnalysisKind::default();
-            let static_analysis_eq =
-                match (&self_config.static_analysis, &other_config.static_analysis) {
-                    (None, None) => true,
-                    (None, Some(v)) | (Some(v), None) => **v == default_sa,
-                    (Some(a), Some(b)) => a == b,
-                };
-            let warehouse_config_eq = same_warehouse_config_with_unrendered(
-                &self_config.__warehouse_specific_config__,
-                &other_config.__warehouse_specific_config__,
-                &self.__base_attr__.unrendered_config,
-                &other.__base_attr__.unrendered_config,
-            );
+            // `static_analysis` is a Fusion-only, invocation-driven value (e.g. set by
+            // `--static-analysis`) with no dbt-core equivalent, so it can never be a
+            // legitimate dbt-core `state:modified` trigger and is deliberately excluded
+            // from this comparison (see `base_config_excluded_keys`, parity-exclude).
 
-            let result = enabled_eq && static_analysis_eq && warehouse_config_eq;
+            let result = enabled_eq;
 
             if !result {
                 log_state_mod_diff(
                     &self.__common_attr__.unique_id,
                     "unit_test_config",
-                    [
-                        (
-                            "enabled",
-                            enabled_eq,
-                            Some((
-                                format!("{:?}", &self_config.enabled),
-                                format!("{:?}", &other_config.enabled),
-                            )),
-                        ),
-                        (
-                            "static_analysis",
-                            static_analysis_eq,
-                            Some((
-                                format!("{:?}", &self_config.static_analysis),
-                                format!("{:?}", &other_config.static_analysis),
-                            )),
-                        ),
-                        ("warehouse_config", warehouse_config_eq, None),
-                    ],
+                    [(
+                        "enabled",
+                        enabled_eq,
+                        Some((
+                            format!("{:?}", &self_config.enabled),
+                            format!("{:?}", &other_config.enabled),
+                        )),
+                    )],
                 );
             }
 
@@ -2200,8 +2368,10 @@ impl InternalDbtNode for DbtUnitTest {
     fn has_same_content(&self, other: &dyn InternalDbtNode, _adapter_type: AdapterType) -> bool {
         if let Some(other_unit_test) = other.as_any().downcast_ref::<DbtUnitTest>() {
             let same_fqn_result = self.common().fqn == other_unit_test.common().fqn;
+            // TODO: replace the dummy implementation of same_unit_test_definition with a real comparison
+            let same_definition_result = same_unit_test_definition(self, other_unit_test);
 
-            let result = same_fqn_result;
+            let result = same_fqn_result && same_definition_result;
 
             if !result {
                 log_state_mod_diff(
@@ -2228,6 +2398,18 @@ impl InternalDbtNode for DbtUnitTest {
     }
 }
 
+fn same_unit_test_definition(_self_ut: &DbtUnitTest, _other_ut: &DbtUnitTest) -> bool {
+    // This dummy implementation makes explicit Fusion's current unit-test content under-selection:
+    true
+    // TODO: Implement parity with dbt-core's flagging a unit test on a checksum over
+    // model/versions/given/expect/overrides (+ fixture rows) — build_unit_test_checksum,
+    // dbt-mantle core/dbt/contracts/graph/nodes.py:1226.
+    // HAZARD when fixing: do NOT naively compare `checksum`. dbt-core manifests carry a real
+    // unit-test checksum while Fusion emits DbtChecksum::default(); comparing them directly would
+    // over-select every unit test against a dbt-core state manifest. The fix must populate Fusion's
+    // unit-test checksum consistently first, then compare.
+}
+
 impl InternalDbtNodeAttributes for DbtUnitTest {
     fn search_name(&self) -> String {
         // Based on Python implementation, unit tests can have a versioned name
@@ -2252,6 +2434,13 @@ impl InternalDbtNodeAttributes for DbtUnitTest {
 }
 
 impl InternalDbtNode for DbtSource {
+    fn into_jinja_fields(self: Arc<Self>) -> Arc<dyn crate::jinja_node::JinjaNodeFields> {
+        self
+    }
+    fn clone_node(&self) -> Box<dyn InternalDbtNode> {
+        Box::new(Clone::clone(self))
+    }
+
     fn common(&self) -> &CommonAttributes {
         &self.__common_attr__
     }
@@ -2262,6 +2451,10 @@ impl InternalDbtNode for DbtSource {
 
     fn resource_type(&self) -> NodeType {
         NodeType::Source
+    }
+
+    fn freshness_criteria(&self) -> FreshnessDefinition {
+        self.__source_attr__.freshness.clone().unwrap_or_default()
     }
 
     fn event_time(&self) -> Option<String> {
@@ -2307,69 +2500,14 @@ impl InternalDbtNode for DbtSource {
             let self_config = &self.deprecated_config;
             let other_config = &other_source.deprecated_config;
 
-            // Helper function to compare loaded_at_query where None equals Some("")
-            let loaded_at_eq = |a: &Option<String>, b: &Option<String>| -> bool {
-                match (a, b) {
-                    (None, None) => true,
-                    (None, Some(b_val)) => b_val.is_empty(),
-                    (Some(a_val), None) => a_val.is_empty(),
-                    (Some(a_val), Some(b_val)) => a_val == b_val,
-                }
-            };
             // Compare each field individually
             let enabled_eq = self.__base_attr__.enabled == other_source.__base_attr__.enabled;
 
             let event_time_eq = self_config.event_time == other_config.event_time;
 
-            // Helper function to compare freshness where None equals FreshnessDefinition with empty rules
-            let freshness_eq = {
-                use crate::schemas::common::FreshnessDefinition;
-
-                // Check if a FreshnessDefinition is essentially empty (all fields are None)
-                let is_empty_freshness = |f: &FreshnessDefinition| -> bool {
-                    match (&f.error_after, &f.warn_after, &f.filter) {
-                        (Some(error), Some(warn), None) => {
-                            error.count.is_none()
-                                && error.period.is_none()
-                                && warn.count.is_none()
-                                && warn.period.is_none()
-                        }
-                        (None, None, None) => true,
-                        _ => false,
-                    }
-                };
-
-                match (
-                    &self.__source_attr__.freshness,
-                    &other_source.__source_attr__.freshness,
-                ) {
-                    (None, None) => true,
-                    (None, Some(b_val)) => is_empty_freshness(b_val),
-                    (Some(a_val), None) => is_empty_freshness(a_val),
-                    (Some(a_val), Some(b_val)) => {
-                        let error_after_eq = match (&a_val.error_after, &b_val.error_after) {
-                            (None, None) => true,
-                            (None, Some(b_val)) => b_val.is_empty(),
-                            (Some(a_val), None) => a_val.is_empty(),
-                            (Some(a_val), Some(b_val)) => a_val == b_val,
-                        };
-                        let warn_after_eq = match (&a_val.warn_after, &b_val.warn_after) {
-                            (None, None) => true,
-                            (None, Some(b_val)) => b_val.is_empty(),
-                            (Some(a_val), None) => a_val.is_empty(),
-                            (Some(a_val), Some(b_val)) => a_val == b_val,
-                        };
-                        let filter_eq = match (&a_val.filter, &b_val.filter) {
-                            (None, None) => true,
-                            (None, Some(b_val)) => b_val.is_empty(),
-                            (Some(a_val), None) => a_val.is_empty(),
-                            (Some(a_val), Some(b_val)) => a_val == b_val,
-                        };
-
-                        error_after_eq && warn_after_eq && filter_eq
-                    }
-                }
-            };
+            // Rendered freshness equality (None ≈ empty-FreshnessDefinition). Shared with the
+            // `check_source_freshness_modified` state:modified sub-check via `same_freshness_value`.
+            let freshness_eq = self.same_freshness_value(other_source);
 
             let quoting_eq = quoting_equal(
                 &self.__source_attr__.user_quoting,
@@ -2377,32 +2515,23 @@ impl InternalDbtNode for DbtSource {
                 adapter_type,
             );
 
-            let loaded_at_field_eq = loaded_at_eq(
+            let loaded_at_field_eq = Self::loaded_at_str_eq(
                 &self.__source_attr__.loaded_at_field,
                 &other_source.__source_attr__.loaded_at_field,
             );
 
-            let loaded_at_query_result = loaded_at_eq(
+            let loaded_at_query_result = Self::loaded_at_str_eq(
                 &self.__source_attr__.loaded_at_query,
                 &other_source.__source_attr__.loaded_at_query,
             );
 
-            // Treat None as equivalent to Some(default) so that old manifests
-            // that serialized null (before apply_resolve_defaults ran for sources)
-            // do not produce false-positive state:modified detections.
-            let default_sa = StaticAnalysisKind::default();
-            let static_analysis_eq =
-                match (&self_config.static_analysis, &other_config.static_analysis) {
-                    (None, None) => true,
-                    (None, Some(v)) | (Some(v), None) => **v == default_sa,
-                    (Some(a), Some(b)) => a == b,
-                };
-
-            let warehouse_config_eq = same_warehouse_config_with_unrendered(
+            // `static_analysis` is a Fusion-only, invocation-driven value (e.g. set by
+            // `--static-analysis`) with no dbt-core equivalent, so it can never be a
+            // legitimate dbt-core `state:modified` trigger and is deliberately excluded
+            // from this comparison (see `base_config_excluded_keys`, parity-exclude).
+            let warehouse_config_eq = same_warehouse_config(
                 &self_config.__warehouse_specific_config__,
                 &other_config.__warehouse_specific_config__,
-                &self.__base_attr__.unrendered_config,
-                &other_source.__base_attr__.unrendered_config,
             );
 
             let result = enabled_eq
@@ -2411,7 +2540,6 @@ impl InternalDbtNode for DbtSource {
                 && quoting_eq
                 && loaded_at_field_eq
                 && loaded_at_query_result
-                && static_analysis_eq
                 && warehouse_config_eq;
 
             if !result {
@@ -2467,14 +2595,6 @@ impl InternalDbtNode for DbtSource {
                                 format!("{:?}", &other_source.__source_attr__.loaded_at_query),
                             )),
                         ),
-                        (
-                            "static_analysis",
-                            static_analysis_eq,
-                            Some((
-                                format!("{:?}", &self_config.static_analysis),
-                                format!("{:?}", &other_config.static_analysis),
-                            )),
-                        ),
                         ("warehouse_config", warehouse_config_eq, None),
                     ],
                 );
@@ -2490,8 +2610,28 @@ impl InternalDbtNode for DbtSource {
         if let Some(other_source) = other.as_any().downcast_ref::<DbtSource>() {
             // Sources have no SQL body. Config is owned by `check_configs_modified` and relation
             // identity by `check_relation_modified`; calling `has_same_config` here would
-            // double-count both. This check is therefore restricted to fields without a dedicated
-            // owner: table identifier (last segment of `relation_name`), fqn, and loader.
+            // double-count both. This check is therefore restricted to fields WITHOUT a dedicated
+            // owner: table identifier (last segment of `relation_name`), fqn, loader, and the
+            // RENDERED `freshness` (+ `loaded_at_field`).
+            //
+            // FRESHNESS is compared here — RENDERED — to mirror dbt-core's
+            // `SourceDefinition.same_freshness` (dbt-mantle `core/dbt/contracts/graph/nodes.py:1444`),
+            // which is a distinct conjunct of `same_contents` alongside `same_config`. #11463 routed
+            // source config through a wholesale UNRENDERED comparison (`check_configs_modified`),
+            // faithful to dbt-core for every key it also compares unrendered via `same_config` — but
+            // freshness is the lone exception dbt-core ALSO compares rendered, so the unrendered-only
+            // path stopped selecting an env-aware `freshness`/`loaded_at_field` that renders
+            // differently per target (a change dbt-core still selects under full `state:modified`).
+            // Comparing it here restores that fidelity while keeping the logic node-local: dbt-core
+            // reaches `same_freshness` only through full `same_contents`, and Fusion reaches
+            // `has_same_content` only through `check_modified_content` (the full-`state:modified`
+            // arm) — never under `state:modified.configs`, which routes to `check_configs_modified`
+            // and keeps freshness compared unrendered there, matching dbt-core's `same_config`.
+            //
+            // (This mirrors a dbt-core inconsistency: #10675 migrated database/schema to unrendered
+            // behind `state_modified_compare_more_unrendered_values`, but the older `same_freshness`
+            // was never gated. If dbt-core gates it on that flag, this comparison could be dropped
+            // and freshness left entirely to the unrendered `check_configs_modified` path.)
             let same_relation_name_result = same_relation_name(
                 &self.__base_attr__.relation_name,
                 &other_source.__base_attr__.relation_name,
@@ -2499,8 +2639,12 @@ impl InternalDbtNode for DbtSource {
             let same_fqn_result = self.__common_attr__.fqn == other_source.__common_attr__.fqn;
             let same_loader_result =
                 self.__source_attr__.loader == other_source.__source_attr__.loader;
+            let same_freshness_result = self.same_rendered_freshness(other_source);
 
-            let result = same_relation_name_result && same_fqn_result && same_loader_result;
+            let result = same_relation_name_result
+                && same_fqn_result
+                && same_loader_result
+                && same_freshness_result;
 
             if !result {
                 log_state_mod_diff(
@@ -2522,6 +2666,22 @@ impl InternalDbtNode for DbtSource {
                             Some((
                                 format!("{:?}", &self.__source_attr__.loader),
                                 format!("{:?}", &other_source.__source_attr__.loader),
+                            )),
+                        ),
+                        (
+                            "same_freshness",
+                            same_freshness_result,
+                            Some((
+                                format!(
+                                    "{:?} / loaded_at_field={:?}",
+                                    &self.__source_attr__.freshness,
+                                    &self.__source_attr__.loaded_at_field
+                                ),
+                                format!(
+                                    "{:?} / loaded_at_field={:?}",
+                                    &other_source.__source_attr__.freshness,
+                                    &other_source.__source_attr__.loaded_at_field
+                                ),
                             )),
                         ),
                     ],
@@ -2572,6 +2732,26 @@ impl InternalDbtNodeAttributes for DbtSource {
 }
 
 impl InternalDbtNode for DbtSnapshot {
+    fn get_node_processed_event(
+        &self,
+        last_phase: Option<ExecutionPhase>,
+        in_dir: &Path,
+        out_dir: &Path,
+        in_selection: bool,
+    ) -> NodeProcessed {
+        let mut event =
+            self.get_node_processed_event_base(last_phase, in_dir, out_dir, in_selection);
+        event.snapshot_strategy = self.deprecated_config.strategy.clone();
+        event
+    }
+
+    fn into_jinja_fields(self: Arc<Self>) -> Arc<dyn crate::jinja_node::JinjaNodeFields> {
+        self
+    }
+    fn clone_node(&self) -> Box<dyn InternalDbtNode> {
+        Box::new(Clone::clone(self))
+    }
+
     fn common(&self) -> &CommonAttributes {
         &self.__common_attr__
     }
@@ -2621,25 +2801,14 @@ impl InternalDbtNode for DbtSnapshot {
             let other_config = &other_snapshot.deprecated_config;
 
             // Snapshot-specific Configuration
-            let alias_eq = string_config_eq_with_unrendered(
-                &self_config.alias,
-                &other_config.alias,
-                "alias",
-                &self.__base_attr__.unrendered_config,
-                &other_snapshot.__base_attr__.unrendered_config,
-            );
+            let alias_eq = self_config.alias == other_config.alias;
             let materialized_eq = self_config.materialized == other_config.materialized;
             let strategy_eq = self_config.strategy == other_config.strategy;
             let unique_key_eq = self_config.unique_key == other_config.unique_key;
             let check_cols_eq = self_config.check_cols == other_config.check_cols;
             let updated_at_eq = self_config.updated_at == other_config.updated_at;
-            let dbt_valid_to_current_eq = string_config_eq_with_unrendered(
-                &self_config.dbt_valid_to_current,
-                &other_config.dbt_valid_to_current,
-                "dbt_valid_to_current",
-                &self.__base_attr__.unrendered_config,
-                &other_snapshot.__base_attr__.unrendered_config,
-            );
+            let dbt_valid_to_current_eq =
+                self_config.dbt_valid_to_current == other_config.dbt_valid_to_current;
 
             let snapshot_meta_column_names_eq = {
                 use crate::schemas::project::configs::snapshot_config::SnapshotMetaColumnNames;
@@ -2665,20 +2834,8 @@ impl InternalDbtNode for DbtSnapshot {
             };
 
             let hard_deletes_eq = self_config.hard_deletes == other_config.hard_deletes;
-            let target_database_eq = string_config_eq_with_unrendered(
-                &self_config.target_database,
-                &other_config.target_database,
-                "target_database",
-                &self.__base_attr__.unrendered_config,
-                &other_snapshot.__base_attr__.unrendered_config,
-            );
-            let target_schema_eq = string_config_eq_with_unrendered(
-                &self_config.target_schema,
-                &other_config.target_schema,
-                "target_schema",
-                &self.__base_attr__.unrendered_config,
-                &other_snapshot.__base_attr__.unrendered_config,
-            );
+            let target_database_eq = self_config.target_database == other_config.target_database;
+            let target_schema_eq = self_config.target_schema == other_config.target_schema;
 
             // General Configuration
             let enabled_eq = self_config.enabled == other_config.enabled;
@@ -2686,36 +2843,26 @@ impl InternalDbtNode for DbtSnapshot {
             let post_hook_eq = hooks_equal(&self_config.post_hook, &other_config.post_hook);
             let persist_docs_eq =
                 persist_docs_configs_equal(&self_config.persist_docs, &other_config.persist_docs);
-            let grants_eq = grants_eq_with_unrendered(
-                &self_config.grants,
-                &other_config.grants,
-                &self.__base_attr__.unrendered_config,
-                &other_snapshot.__base_attr__.unrendered_config,
-            );
+            let meta_eq = indexmap_yml_value_equal(&self_config.meta, &other_config.meta);
+            let grants_eq = grants_equal(&self_config.grants, &other_config.grants);
             let event_time_eq = self_config.event_time == other_config.event_time;
             let quoting_eq =
                 quoting_equal(&self_config.quoting, &other_config.quoting, adapter_type);
-            // Treat None as equivalent to Some(default) so that old manifests
-            // that serialized null (before apply_resolve_defaults ran for snapshots)
-            // do not produce false-positive state:modified detections.
-            let default_sa = StaticAnalysisKind::default();
-            let static_analysis_eq =
-                match (&self_config.static_analysis, &other_config.static_analysis) {
-                    (None, None) => true,
-                    (None, Some(v)) | (Some(v), None) => **v == default_sa,
-                    (Some(a), Some(b)) => a == b,
-                };
-            let group_eq = self_config.group == other_config.group;
+            // `static_analysis` is a Fusion-only, invocation-driven value (e.g. set by
+            // `--static-analysis`) with no dbt-core equivalent, so it can never be a
+            // legitimate dbt-core `state:modified` trigger and is deliberately excluded
+            // from this comparison (see `base_config_excluded_keys`, parity-exclude).
             let quote_columns_eq = self_config.quote_columns == other_config.quote_columns;
             let invalidate_hard_deletes_eq =
                 self_config.invalidate_hard_deletes == other_config.invalidate_hard_deletes;
+            // dbt State configs (mirror `ModelConfig::same_config`).
+            let state_eq = self_config.state == other_config.state;
+            let table_format_eq = self_config.table_format == other_config.table_format;
 
             // Adapter specific configs
-            let warehouse_config_eq = same_warehouse_config_with_unrendered(
+            let warehouse_config_eq = same_warehouse_config(
                 &self_config.__warehouse_specific_config__,
                 &other_config.__warehouse_specific_config__,
-                &self.__base_attr__.unrendered_config,
-                &other_snapshot.__base_attr__.unrendered_config,
             );
 
             let result = alias_eq
@@ -2734,13 +2881,14 @@ impl InternalDbtNode for DbtSnapshot {
                 && pre_hook_eq
                 && post_hook_eq
                 && persist_docs_eq
+                && meta_eq
                 && grants_eq
                 && event_time_eq
                 && quoting_eq
-                && static_analysis_eq
-                && group_eq
                 && quote_columns_eq
                 && invalidate_hard_deletes_eq
+                && state_eq
+                && table_format_eq
                 // Adapter specific configs
                 && warehouse_config_eq;
 
@@ -2863,6 +3011,14 @@ impl InternalDbtNode for DbtSnapshot {
                         ),
                         ("persist_docs", persist_docs_eq, None),
                         (
+                            "meta",
+                            meta_eq,
+                            Some((
+                                format!("{:?}", &self_config.meta),
+                                format!("{:?}", &other_config.meta),
+                            )),
+                        ),
+                        (
                             "grants",
                             grants_eq,
                             Some((
@@ -2887,22 +3043,6 @@ impl InternalDbtNode for DbtSnapshot {
                             )),
                         ),
                         (
-                            "static_analysis",
-                            static_analysis_eq,
-                            Some((
-                                format!("{:?}", &self_config.static_analysis),
-                                format!("{:?}", &other_config.static_analysis),
-                            )),
-                        ),
-                        (
-                            "group",
-                            group_eq,
-                            Some((
-                                format!("{:?}", &self_config.group),
-                                format!("{:?}", &other_config.group),
-                            )),
-                        ),
-                        (
                             "quote_columns",
                             quote_columns_eq,
                             Some((
@@ -2918,6 +3058,22 @@ impl InternalDbtNode for DbtSnapshot {
                                 format!("{:?}", &other_config.invalidate_hard_deletes),
                             )),
                         ),
+                        (
+                            "state",
+                            state_eq,
+                            Some((
+                                format!("{:?}", &self_config.state),
+                                format!("{:?}", &other_config.state),
+                            )),
+                        ),
+                        (
+                            "table_format",
+                            table_format_eq,
+                            Some((
+                                format!("{:?}", &self_config.table_format),
+                                format!("{:?}", &other_config.table_format),
+                            )),
+                        ),
                         ("warehouse_config", warehouse_config_eq, None),
                     ],
                 );
@@ -2929,12 +3085,13 @@ impl InternalDbtNode for DbtSnapshot {
         }
     }
 
-    fn has_same_content(&self, other: &dyn InternalDbtNode, adapter_type: AdapterType) -> bool {
+    fn has_same_content(&self, other: &dyn InternalDbtNode, _adapter_type: AdapterType) -> bool {
         if let Some(other_snapshot) = other.as_any().downcast_ref::<DbtSnapshot>() {
             // Equivalent to dbt-core's same_contents method for ParsedNode
             let same_body_result =
                 same_body(&self.__common_attr__, &other_snapshot.__common_attr__);
-            let same_config_result = self.has_same_config(other, adapter_type);
+            // Config is owned by `check_configs_modified`; calling `has_same_config` here would
+            // double-count it. This check is therefore restricted to non-config fields.
             let same_persisted_desc_result = same_persisted_description(
                 &self.__common_attr__,
                 &self.__base_attr__,
@@ -2954,7 +3111,6 @@ impl InternalDbtNode for DbtSnapshot {
             // See: https://github.com/dbt-labs/dbt-core/blob/main/core/dbt/contracts/graph/nodes.py#L374
 
             let result = same_body_result
-                && same_config_result
                 && same_persisted_desc_result
                 && same_fqn_result
                 && same_db_repr_result;
@@ -2965,7 +3121,6 @@ impl InternalDbtNode for DbtSnapshot {
                     "snapshot",
                     [
                         ("same_body", same_body_result, None),
-                        ("same_config", same_config_result, None),
                         (
                             "same_persisted_description",
                             same_persisted_desc_result,
@@ -3004,32 +3159,32 @@ impl InternalDbtNodeAttributes for DbtSnapshot {
         self.deprecated_config.target_schema.is_some()
     }
 
-    fn schema(&self) -> String {
+    fn schema(&self) -> &str {
         // prefer legacy config
         self.deprecated_config
             .target_schema
-            .clone()
-            .unwrap_or_else(|| self.base().schema.clone())
+            .as_deref()
+            .unwrap_or(&self.base().schema)
     }
 
     fn skip_generate_database_name_macro(&self) -> bool {
         self.deprecated_config.target_database.is_some()
     }
 
-    fn database(&self) -> String {
+    fn database(&self) -> &str {
         // prefer legacy config
         self.deprecated_config
             .target_database
-            .clone()
-            .unwrap_or_else(|| self.base().database.clone())
+            .as_deref()
+            .unwrap_or(&self.base().database)
     }
 
-    fn tags(&self) -> Vec<String> {
-        self.__common_attr__.tags.clone()
+    fn tags(&self) -> &[String] {
+        &self.__common_attr__.tags
     }
 
-    fn meta(&self) -> IndexMap<String, YmlValue> {
-        self.__common_attr__.meta.clone()
+    fn meta(&self) -> &IndexMap<String, YmlValue> {
+        &self.__common_attr__.meta
     }
 
     fn search_name(&self) -> String {
@@ -3070,6 +3225,13 @@ impl InternalDbtNodeAttributes for DbtSnapshot {
 }
 
 impl InternalDbtNode for DbtExposure {
+    fn into_jinja_fields(self: Arc<Self>) -> Arc<dyn crate::jinja_node::JinjaNodeFields> {
+        self
+    }
+    fn clone_node(&self) -> Box<dyn InternalDbtNode> {
+        Box::new(Clone::clone(self))
+    }
+
     fn common(&self) -> &CommonAttributes {
         &self.__common_attr__
     }
@@ -3206,6 +3368,305 @@ impl InternalDbtNode for DbtExposure {
     }
 }
 
+impl InternalDbtNode for DbtCheck {
+    fn into_jinja_fields(self: Arc<Self>) -> Arc<dyn crate::jinja_node::JinjaNodeFields> {
+        self
+    }
+    fn clone_node(&self) -> Box<dyn InternalDbtNode> {
+        Box::new(Clone::clone(self))
+    }
+
+    fn common(&self) -> &CommonAttributes {
+        &self.__common_attr__
+    }
+    fn base(&self) -> &NodeBaseAttributes {
+        &self.__base_attr__
+    }
+    fn base_mut(&mut self) -> &mut NodeBaseAttributes {
+        &mut self.__base_attr__
+    }
+    fn common_mut(&mut self) -> &mut CommonAttributes {
+        &mut self.__common_attr__
+    }
+    fn resource_type(&self) -> NodeType {
+        NodeType::Check
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn serialize_inner(
+        &self,
+        mode: crate::schemas::serialization_utils::SerializationMode,
+    ) -> YmlValue {
+        crate::schemas::serialization_utils::serialize_with_mode(self, mode)
+    }
+    /// Rendered-config comparison for `state:modified`. Checks are on "Approach B" — see the
+    /// `NodeType::Check` arm in `prev_state::check_configs_modified` for why the Stage-1 unrendered
+    /// shortcut is not used.
+    fn has_same_config(&self, other: &dyn InternalDbtNode, _adapter_type: AdapterType) -> bool {
+        if let Some(other_check) = other.as_any().downcast_ref::<DbtCheck>() {
+            let enabled_eq =
+                self.deprecated_config.enabled == other_check.deprecated_config.enabled;
+            let severity_eq =
+                self.deprecated_config.severity == other_check.deprecated_config.severity;
+            let selection_filter_on_eq = self.deprecated_config.selection_filter_on
+                == other_check.deprecated_config.selection_filter_on;
+            // Resolved tags live on common_attr, not the config wrapper (cf. DbtSavedQuery).
+            let tags_eq = tags_eq_vec(
+                &self.__common_attr__.tags,
+                &other_check.__common_attr__.tags,
+            );
+            // `meta` is compared for the same reason models compare it: a user editing `meta:`
+            // expects the node to be selected, and this was the one key where a check behaved
+            // differently from a model. Read from common_attr, like tags: that field holds the
+            // resolved value and is not an `Option`, so plain equality is enough --
+            // `indexmap_yml_value_equal` exists to treat `None` and an empty map as equal, which
+            // only arises for the `Option` config wrappers.
+            let meta_eq = self.__common_attr__.meta == other_check.__common_attr__.meta;
+
+            let result = enabled_eq && severity_eq && selection_filter_on_eq && tags_eq && meta_eq;
+
+            if !result {
+                log_state_mod_diff(
+                    &self.__common_attr__.unique_id,
+                    "check_config",
+                    [
+                        (
+                            "enabled",
+                            enabled_eq,
+                            Some((
+                                format!("{:?}", &self.deprecated_config.enabled),
+                                format!("{:?}", &other_check.deprecated_config.enabled),
+                            )),
+                        ),
+                        (
+                            "severity",
+                            severity_eq,
+                            Some((
+                                format!("{:?}", &self.deprecated_config.severity),
+                                format!("{:?}", &other_check.deprecated_config.severity),
+                            )),
+                        ),
+                        (
+                            "selection_filter_on",
+                            selection_filter_on_eq,
+                            Some((
+                                format!("{:?}", &self.deprecated_config.selection_filter_on),
+                                format!("{:?}", &other_check.deprecated_config.selection_filter_on),
+                            )),
+                        ),
+                        (
+                            "tags",
+                            tags_eq,
+                            Some((
+                                format!("{:?}", &self.__common_attr__.tags),
+                                format!("{:?}", &other_check.__common_attr__.tags),
+                            )),
+                        ),
+                        (
+                            "meta",
+                            meta_eq,
+                            Some((
+                                format!("{:?}", &self.__common_attr__.meta),
+                                format!("{:?}", &other_check.__common_attr__.meta),
+                            )),
+                        ),
+                    ],
+                );
+            }
+
+            result
+        } else {
+            false
+        }
+    }
+    /// Content comparison for `state:modified`.
+    ///
+    /// Must include the checksum. `has_same_body` is NOT consulted by plain `state:modified`:
+    /// `is_modified`'s `Any` arm calls `check_modified_content` (and so this method), while
+    /// `check_body_modified` only runs for the explicit `state:modified.body` sub-selector. An
+    /// earlier version of this compared only identity and phase, on the assumption that
+    /// `has_same_body` covered the SQL — with the result that editing a check's SQL did not mark it
+    /// modified and `--select state:modified` reported "Nothing to do". `DbtAnalysis`, the closest
+    /// analogue, compares the checksum here for the same reason.
+    ///
+    /// Phase is also compared: a check whose inferred phase moved is materially different even if
+    /// its text is byte-identical, which can happen when the tables it references change.
+    fn has_same_content(&self, other: &dyn InternalDbtNode, _adapter_type: AdapterType) -> bool {
+        if let Some(other_check) = other.as_any().downcast_ref::<DbtCheck>() {
+            let same_checksum_result =
+                self.__common_attr__.checksum == other_check.__common_attr__.checksum;
+            let same_name_result = self.__common_attr__.name == other_check.__common_attr__.name;
+            let same_fqn_result = self.__common_attr__.fqn == other_check.__common_attr__.fqn;
+
+            let result = same_checksum_result && same_name_result && same_fqn_result;
+
+            if !result {
+                log_state_mod_diff(
+                    &self.__common_attr__.unique_id,
+                    "check",
+                    [
+                        (
+                            "same_checksum",
+                            same_checksum_result,
+                            Some((
+                                format!("{:?}", &self.__common_attr__.checksum),
+                                format!("{:?}", &other_check.__common_attr__.checksum),
+                            )),
+                        ),
+                        (
+                            "same_name",
+                            same_name_result,
+                            Some((
+                                format!("{:?}", &self.__common_attr__.name),
+                                format!("{:?}", &other_check.__common_attr__.name),
+                            )),
+                        ),
+                        (
+                            "same_fqn",
+                            same_fqn_result,
+                            Some((
+                                format!("{:?}", &self.__common_attr__.fqn),
+                                format!("{:?}", &other_check.__common_attr__.fqn),
+                            )),
+                        ),
+                    ],
+                );
+            }
+
+            result
+        } else {
+            false
+        }
+    }
+    fn set_detected_introspection(&mut self, _introspection: IntrospectionKind) {
+        panic!("DbtCheck does not support setting detected_unsafe");
+    }
+}
+
+impl InternalDbtNodeAttributes for DbtCheck {
+    fn materialized(&self) -> DbtMaterialization {
+        self.__base_attr__.materialized.clone()
+    }
+    fn quoting(&self) -> ResolvedQuoting {
+        self.__base_attr__.quoting
+    }
+    fn tags(&self) -> &[String] {
+        &self.__common_attr__.tags
+    }
+    fn meta(&self) -> &IndexMap<String, YmlValue> {
+        &self.__common_attr__.meta
+    }
+    fn serialized_config(&self) -> YmlValue {
+        dbt_yaml::to_value(&self.deprecated_config).expect("Failed to serialize to YAML")
+    }
+    fn search_name(&self) -> String {
+        self.__common_attr__.name.clone()
+    }
+    fn selector_string(&self) -> String {
+        self.__common_attr__.fqn.join(".")
+    }
+}
+
+impl<T: InjectedNodeType> InternalDbtNode for T {
+    fn into_jinja_fields(self: Arc<Self>) -> Arc<dyn crate::jinja_node::JinjaNodeFields> {
+        self
+    }
+    fn clone_node(&self) -> Box<dyn InternalDbtNode> {
+        Box::new(Clone::clone(self))
+    }
+    fn common(&self) -> &CommonAttributes {
+        self.common_attributes()
+    }
+    fn base(&self) -> &NodeBaseAttributes {
+        self.base_attributes()
+    }
+    fn base_mut(&mut self) -> &mut NodeBaseAttributes {
+        self.base_attributes_mut()
+    }
+    fn common_mut(&mut self) -> &mut CommonAttributes {
+        self.common_attributes_mut()
+    }
+    fn resource_type(&self) -> NodeType {
+        NodeType::Experimental
+    }
+    fn injected_kind(&self) -> Option<&str> {
+        Some(self.kind())
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn serialize_inner(
+        &self,
+        mode: crate::schemas::serialization_utils::SerializationMode,
+    ) -> YmlValue {
+        crate::schemas::serialization_utils::serialize_with_mode(self, mode)
+    }
+    fn has_same_config(&self, other: &dyn InternalDbtNode, _adapter_type: AdapterType) -> bool {
+        other.as_any().downcast_ref::<T>().is_some_and(|other| {
+            self.base_attributes().enabled == other.base_attributes().enabled
+                && tags_eq_vec(
+                    &self.common_attributes().tags,
+                    &other.common_attributes().tags,
+                )
+                && self.common_attributes().meta == other.common_attributes().meta
+        })
+    }
+    /// The checksum covers the file that defines the node.
+    fn has_same_content(&self, other: &dyn InternalDbtNode, _adapter_type: AdapterType) -> bool {
+        other.as_any().downcast_ref::<T>().is_some_and(|other| {
+            self.common_attributes().checksum == other.common_attributes().checksum
+        })
+    }
+    fn set_detected_introspection(&mut self, _introspection: IntrospectionKind) {
+        panic!(
+            "a node of the kind `{}` does not support setting detected_unsafe",
+            self.kind()
+        );
+    }
+}
+
+impl<T: InjectedNodeType> InternalDbtNodeAttributes for T {
+    fn materialized(&self) -> DbtMaterialization {
+        self.base_attributes().materialized.clone()
+    }
+    fn quoting(&self) -> ResolvedQuoting {
+        self.base_attributes().quoting
+    }
+    fn tags(&self) -> &[String] {
+        &self.common_attributes().tags
+    }
+    fn meta(&self) -> &IndexMap<String, YmlValue> {
+        &self.common_attributes().meta
+    }
+    fn serialized_config(&self) -> YmlValue {
+        #[derive(Serialize)]
+        struct Config<'a> {
+            enabled: bool,
+            tags: &'a [String],
+            meta: &'a IndexMap<String, YmlValue>,
+        }
+        dbt_yaml::to_value(Config {
+            enabled: self.base_attributes().enabled,
+            tags: &self.common_attributes().tags,
+            meta: &self.common_attributes().meta,
+        })
+        .expect("Failed to serialize to YAML")
+    }
+    fn search_name(&self) -> String {
+        self.common_attributes().name.clone()
+    }
+    fn selector_string(&self) -> String {
+        self.common_attributes().fqn.join(".")
+    }
+}
+
+impl<T: InjectedNodeType> InjectedNode for T {
+    fn clone_arc(&self) -> Arc<dyn InjectedNode> {
+        Arc::new(Clone::clone(self))
+    }
+}
+
 impl InternalDbtNodeAttributes for DbtExposure {
     fn materialized(&self) -> DbtMaterialization {
         self.__base_attr__.materialized.clone()
@@ -3213,11 +3674,11 @@ impl InternalDbtNodeAttributes for DbtExposure {
     fn quoting(&self) -> ResolvedQuoting {
         self.__base_attr__.quoting
     }
-    fn tags(&self) -> Vec<String> {
-        self.__common_attr__.tags.clone()
+    fn tags(&self) -> &[String] {
+        &self.__common_attr__.tags
     }
-    fn meta(&self) -> IndexMap<String, YmlValue> {
-        self.__common_attr__.meta.clone()
+    fn meta(&self) -> &IndexMap<String, YmlValue> {
+        &self.__common_attr__.meta
     }
     fn serialized_config(&self) -> YmlValue {
         dbt_yaml::to_value(&self.deprecated_config).expect("Failed to serialize to YAML")
@@ -3231,6 +3692,13 @@ impl InternalDbtNodeAttributes for DbtExposure {
 }
 
 impl InternalDbtNode for DbtSemanticModel {
+    fn into_jinja_fields(self: Arc<Self>) -> Arc<dyn crate::jinja_node::JinjaNodeFields> {
+        self
+    }
+    fn clone_node(&self) -> Box<dyn InternalDbtNode> {
+        Box::new(Clone::clone(self))
+    }
+
     fn common(&self) -> &CommonAttributes {
         &self.__common_attr__
     }
@@ -3267,9 +3735,12 @@ impl InternalDbtNode for DbtSemanticModel {
     // dbt-core does in SemanticModel.same_contents(). See:
     // https://github.com/dbt-labs/dbt-core/blob/906e07c1f2161aaf8873f17ba323221a3cf48c9f/core/dbt/contracts/graph/nodes.py#L1585-L1602
     // TODO: group is not compared while it is in dbt-core. SemanticModel group is not implemented in dbt-fusion.
-    fn has_same_content(&self, other: &dyn InternalDbtNode, adapter_type: AdapterType) -> bool {
+    fn has_same_content(&self, other: &dyn InternalDbtNode, _adapter_type: AdapterType) -> bool {
         if let Some(other_semantic_model) = other.as_any().downcast_ref::<DbtSemanticModel>() {
-            let same_config_result = self.has_same_config(other, adapter_type);
+            // NOTE: config is owned by `check_configs_modified` (a sibling sub-check OR'd into
+            // `is_modified`), so it must not be re-checked here. The wholesale
+            // `same_deprecated_config` comparison below still lives in content pending the
+            // follow-up that moves it into `has_same_config` (see the plan's deferrals).
             let same_model_result = self.__semantic_model_attr__.model
                 == other_semantic_model.__semantic_model_attr__.model;
             let same_description_result = self.__common_attr__.description
@@ -3285,8 +3756,7 @@ impl InternalDbtNode for DbtSemanticModel {
             let same_primary_entity_result = self.__semantic_model_attr__.primary_entity
                 == other_semantic_model.__semantic_model_attr__.primary_entity;
 
-            let result = same_config_result
-                && same_model_result
+            let result = same_model_result
                 && same_description_result
                 && same_entities_result
                 && same_dimensions_result
@@ -3299,7 +3769,6 @@ impl InternalDbtNode for DbtSemanticModel {
                     &self.__common_attr__.unique_id,
                     "semantic_model",
                     [
-                        ("same_config", same_config_result, None),
                         (
                             "same_model",
                             same_model_result,
@@ -3391,7 +3860,7 @@ impl InternalDbtNodeAttributes for DbtSemanticModel {
     }
     fn set_static_analysis(&mut self, _static_analysis: Spanned<StaticAnalysisKind>) {}
     fn search_name(&self) -> String {
-        self.name()
+        self.name().to_string()
     }
     fn selector_string(&self) -> String {
         format!(
@@ -3406,6 +3875,13 @@ impl InternalDbtNodeAttributes for DbtSemanticModel {
 }
 
 impl InternalDbtNode for DbtMetric {
+    fn into_jinja_fields(self: Arc<Self>) -> Arc<dyn crate::jinja_node::JinjaNodeFields> {
+        self
+    }
+    fn clone_node(&self) -> Box<dyn InternalDbtNode> {
+        Box::new(Clone::clone(self))
+    }
+
     fn common(&self) -> &CommonAttributes {
         &self.__common_attr__
     }
@@ -3470,60 +3946,40 @@ impl InternalDbtNode for DbtMetric {
             false
         }
     }
-    // This function only compares a subset of the DbMetric node, similar to what
-    // dbt-core does in Metric.same_contents(). See:
-    // https://github.com/dbt-labs/dbt-core/blob/906e07c1f2161aaf8873f17ba323221a3cf48c9f/core/dbt/contracts/graph/nodes.py#L1496-L1511
-    fn has_same_content(&self, other: &dyn InternalDbtNode, adapter_type: AdapterType) -> bool {
+    // This function only compares a subset of the DbMetric node, mirroring dbt-core's
+    // `Metric.same_contents` (`type`, `description`, `label`, `config`). See:
+    // https://github.com/dbt-labs/dbt-mantle/blob/0153865/core/dbt/contracts/graph/nodes.py#L1672-L1725
+    //
+    // dbt-core intentionally does NOT compare `filter`, `metadata`, or `type_params`
+    // (its `same_filter`/`same_metadata`/`same_type_params` all `return True` as TODOs), so we
+    // drop them here to match — comparing them over-selects on manifest round-trip noise
+    // (dbt-core#15513). `fqn` is not part of `same_contents` either (renames are caught by node
+    // presence). Revisit the dropped fields if dbt-core implements them.
+    fn has_same_content(&self, other: &dyn InternalDbtNode, _adapter_type: AdapterType) -> bool {
         if let Some(other_metric) = other.as_any().downcast_ref::<DbtMetric>() {
-            let same_config_result = self.has_same_config(other, adapter_type);
-            let same_filter_result =
-                self.__metric_attr__.filter == other_metric.__metric_attr__.filter;
-            let same_metadata_result =
-                self.__metric_attr__.metadata == other_metric.__metric_attr__.metadata;
-            let same_type_params_result =
-                self.__metric_attr__.type_params == other_metric.__metric_attr__.type_params;
+            // NOTE: config is owned by `check_configs_modified` (a sibling sub-check OR'd into
+            // `is_modified`, which for metrics compares `!has_same_config`), so it is not
+            // re-checked here — avoiding the double-count.
+            let same_type_result =
+                self.__metric_attr__.metric_type == other_metric.__metric_attr__.metric_type;
             let same_description_result =
                 self.__common_attr__.description == other_metric.__common_attr__.description;
-            let same_fqn_result = self.__common_attr__.fqn == other_metric.__common_attr__.fqn;
             let same_label_result =
                 self.__metric_attr__.label == other_metric.__metric_attr__.label;
 
-            let result = same_config_result
-                && same_filter_result
-                && same_metadata_result
-                && same_type_params_result
-                && same_description_result
-                && same_fqn_result
-                && same_label_result;
+            let result = same_type_result && same_description_result && same_label_result;
 
             if !result {
                 log_state_mod_diff(
                     &self.__common_attr__.unique_id,
                     "metric",
                     [
-                        ("same_config", same_config_result, None),
                         (
-                            "same_filter",
-                            same_filter_result,
+                            "same_type",
+                            same_type_result,
                             Some((
-                                format!("{:?}", &self.__metric_attr__.filter),
-                                format!("{:?}", &other_metric.__metric_attr__.filter),
-                            )),
-                        ),
-                        (
-                            "same_metadata",
-                            same_metadata_result,
-                            Some((
-                                format!("{:?}", &self.__metric_attr__.metadata),
-                                format!("{:?}", &other_metric.__metric_attr__.metadata),
-                            )),
-                        ),
-                        (
-                            "same_type_params",
-                            same_type_params_result,
-                            Some((
-                                format!("{:?}", &self.__metric_attr__.type_params),
-                                format!("{:?}", &other_metric.__metric_attr__.type_params),
+                                format!("{:?}", &self.__metric_attr__.metric_type),
+                                format!("{:?}", &other_metric.__metric_attr__.metric_type),
                             )),
                         ),
                         (
@@ -3532,14 +3988,6 @@ impl InternalDbtNode for DbtMetric {
                             Some((
                                 format!("{:?}", &self.__common_attr__.description),
                                 format!("{:?}", &other_metric.__common_attr__.description),
-                            )),
-                        ),
-                        (
-                            "same_fqn",
-                            same_fqn_result,
-                            Some((
-                                format!("{:?}", &self.__common_attr__.fqn),
-                                format!("{:?}", &other_metric.__common_attr__.fqn),
                             )),
                         ),
                         (
@@ -3570,7 +4018,7 @@ impl InternalDbtNodeAttributes for DbtMetric {
     }
     fn set_static_analysis(&mut self, _static_analysis: Spanned<StaticAnalysisKind>) {}
     fn search_name(&self) -> String {
-        self.name()
+        self.name().to_string()
     }
     fn selector_string(&self) -> String {
         format!("metric:{}.{}", self.package_name(), self.search_name())
@@ -3581,6 +4029,13 @@ impl InternalDbtNodeAttributes for DbtMetric {
 }
 
 impl InternalDbtNode for DbtSavedQuery {
+    fn into_jinja_fields(self: Arc<Self>) -> Arc<dyn crate::jinja_node::JinjaNodeFields> {
+        self
+    }
+    fn clone_node(&self) -> Box<dyn InternalDbtNode> {
+        Box::new(Clone::clone(self))
+    }
+
     fn common(&self) -> &CommonAttributes {
         &self.__common_attr__
     }
@@ -3788,7 +4243,7 @@ impl InternalDbtNodeAttributes for DbtSavedQuery {
     }
     fn set_static_analysis(&mut self, _static_analysis: Spanned<StaticAnalysisKind>) {}
     fn search_name(&self) -> String {
-        self.name()
+        self.name().to_string()
     }
     fn selector_string(&self) -> String {
         format!("saved_query:{}.{}", self.package_name(), self.search_name())
@@ -3799,6 +4254,26 @@ impl InternalDbtNodeAttributes for DbtSavedQuery {
 }
 
 impl InternalDbtNode for DbtFunction {
+    fn get_node_processed_event(
+        &self,
+        last_phase: Option<ExecutionPhase>,
+        in_dir: &Path,
+        out_dir: &Path,
+        in_selection: bool,
+    ) -> NodeProcessed {
+        let mut event =
+            self.get_node_processed_event_base(last_phase, in_dir, out_dir, in_selection);
+        event.set_access(NodeAccess::from(&self.__function_attr__.access));
+        event
+    }
+
+    fn into_jinja_fields(self: Arc<Self>) -> Arc<dyn crate::jinja_node::JinjaNodeFields> {
+        self
+    }
+    fn clone_node(&self) -> Box<dyn InternalDbtNode> {
+        Box::new(Clone::clone(self))
+    }
+
     fn common(&self) -> &CommonAttributes {
         &self.__common_attr__
     }
@@ -3832,11 +4307,9 @@ impl InternalDbtNode for DbtFunction {
 
     fn has_same_config(&self, other: &dyn InternalDbtNode, _adapter_type: AdapterType) -> bool {
         if let Some(other_function) = other.as_any().downcast_ref::<DbtFunction>() {
-            let deprecated_config_eq = self.deprecated_config.same_config(
-                &other_function.deprecated_config,
-                &self.__base_attr__.unrendered_config,
-                &other_function.__base_attr__.unrendered_config,
-            );
+            let deprecated_config_eq = self
+                .deprecated_config
+                .same_config(&other_function.deprecated_config);
 
             if !deprecated_config_eq {
                 log_state_mod_diff(
@@ -3854,23 +4327,48 @@ impl InternalDbtNode for DbtFunction {
 
     fn has_same_content(&self, other: &dyn InternalDbtNode, _adapter_type: AdapterType) -> bool {
         if let Some(other_function) = other.as_any().downcast_ref::<DbtFunction>() {
+            // TODO: checksum-only under-selects relative to dbt-core.
+            // `FunctionNode.same_contents` also ANDs `same_arguments`/`same_returns`/`same_overloads`
+            // (dbt-mantle core/dbt/contracts/graph/nodes.py:1764-1783), so a signature-only change
+            // in schema.yml (arguments/returns/overloads) that leaves the SQL body checksum
+            // unchanged is not selected. See the ignored marker test
+            // `test_function_signature_change_not_selected_content_gap`.
+            // HAZARD when fixing: compare arguments/returns/overloads *structurally* against what
+            // dbt-core manifests carry — do not just fold them into the checksum.
             let same_checksum_result =
                 self.__common_attr__.checksum == other_function.__common_attr__.checksum;
+            let same_overloads = overloads_have_same_content(
+                &self.__function_attr__.overloads,
+                &other_function.__function_attr__.overloads,
+            );
 
-            let result = same_checksum_result;
+            let result = same_checksum_result && same_overloads;
 
             if !result {
                 log_state_mod_diff(
                     &self.__common_attr__.unique_id,
                     "function",
-                    [(
-                        "same_checksum",
-                        same_checksum_result,
-                        Some((
-                            format!("{:?}", &self.__common_attr__.checksum),
-                            format!("{:?}", &other_function.__common_attr__.checksum),
-                        )),
-                    )],
+                    [
+                        (
+                            "same_checksum",
+                            same_checksum_result,
+                            Some((
+                                format!("{:?}", &self.__common_attr__.checksum),
+                                format!("{:?}", &other_function.__common_attr__.checksum),
+                            )),
+                        ),
+                        (
+                            "same_overloads",
+                            same_overloads,
+                            Some((
+                                format!("{} overloads", self.__function_attr__.overloads.len()),
+                                format!(
+                                    "{} overloads",
+                                    other_function.__function_attr__.overloads.len()
+                                ),
+                            )),
+                        ),
+                    ],
                 );
             }
 
@@ -3891,8 +4389,8 @@ impl InternalDbtNode for DbtFunction {
 }
 
 impl InternalDbtNodeAttributes for DbtFunction {
-    fn static_analysis(&self) -> Spanned<StaticAnalysisKind> {
-        self.__base_attr__.static_analysis.clone()
+    fn static_analysis(&self) -> &Spanned<StaticAnalysisKind> {
+        &self.__base_attr__.static_analysis
     }
 
     fn set_quoting(&mut self, quoting: ResolvedQuoting) {
@@ -3925,6 +4423,13 @@ impl InternalDbtNodeAttributes for DbtFunction {
 // macros live in a separate `Nodes.macros` map and are never iterated as
 // `&dyn InternalDbtNode` into the runnable/event APIs, so those paths are unreachable.
 impl InternalDbtNode for DbtMacro {
+    fn into_jinja_fields(self: Arc<Self>) -> Arc<dyn crate::jinja_node::JinjaNodeFields> {
+        self
+    }
+    fn clone_node(&self) -> Box<dyn InternalDbtNode> {
+        Box::new(Clone::clone(self))
+    }
+
     fn common(&self) -> &CommonAttributes {
         unimplemented!("macro common attributes access")
     }
@@ -3967,7 +4472,7 @@ impl InternalDbtNode for DbtMacro {
         _out_dir: &Path,
     ) -> PathBuf {
         if self.has_absolute_path() {
-            self.absolute_path.clone()
+            self.absolute_path.to_path_buf()
         } else {
             in_dir.join(&self.original_file_path)
         }
@@ -4015,7 +4520,7 @@ impl InternalDbtNode for DbtMacro {
     }
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone)]
 pub struct Nodes {
     pub models: BTreeMap<String, Arc<DbtModel>>,
     pub seeds: BTreeMap<String, Arc<DbtSeed>>,
@@ -4030,7 +4535,11 @@ pub struct Nodes {
     pub saved_queries: BTreeMap<String, Arc<DbtSavedQuery>>,
     pub groups: BTreeMap<String, Arc<DbtGroup>>,
     pub functions: BTreeMap<String, Arc<DbtFunction>>,
+    pub checks: BTreeMap<String, Arc<DbtCheck>>,
     pub macros: BTreeMap<String, Arc<DbtMacro>>,
+    /// The nodes of the kinds that features add, of any type. Not in
+    /// [`Nodes::materializable_keys`]: such a node runs only when it is selected directly.
+    pub injected: BTreeMap<String, Arc<dyn InjectedNode>>,
     /// The root project name. Used to resolve the `package:this` selector.
     pub project_name: Option<String>,
 }
@@ -4108,10 +4617,20 @@ impl Nodes {
             .iter()
             .map(|(id, node)| (id.clone(), Arc::new((**node).clone())))
             .collect();
+        let checks = self
+            .checks
+            .iter()
+            .map(|(id, node)| (id.clone(), Arc::new((**node).clone())))
+            .collect();
         let macros = self
             .macros
             .iter()
             .map(|(id, node)| (id.clone(), Arc::new((**node).clone())))
+            .collect();
+        let injected = self
+            .injected
+            .iter()
+            .map(|(id, node)| (id.clone(), node.clone_arc()))
             .collect();
         Nodes {
             models,
@@ -4127,12 +4646,19 @@ impl Nodes {
             saved_queries,
             groups,
             functions,
+            checks,
             macros,
+            injected,
             project_name: self.project_name.clone(),
         }
     }
 
-    /// Return only the keys of materializable nodes (this excludes exposures and semantic resources)
+    /// The default selection set: every node considered when no `--select` is given.
+    ///
+    /// NOTE: the name is a misnomer — this is not restricted to materializable nodes, and never has
+    /// been (exposures, semantic models, metrics and saved queries are all here and none of them
+    /// are materialized). Anything omitted here is invisible to a bare `dbt build`, which is why
+    /// checks belong in it.
     pub fn materializable_keys(&self) -> impl Iterator<Item = &String> {
         self.models
             .keys()
@@ -4144,6 +4670,7 @@ impl Nodes {
             .chain(self.analyses.keys())
             .chain(self.exposures.keys())
             .chain(self.functions.keys())
+            .chain(self.checks.keys())
             .chain(self.semantic_models.keys())
             .chain(self.metrics.keys())
             .chain(self.saved_queries.keys())
@@ -4194,6 +4721,11 @@ impl Nodes {
                     .map(|n| Arc::as_ref(n) as &dyn InternalDbtNodeAttributes)
             })
             .or_else(|| {
+                self.checks
+                    .get(unique_id)
+                    .map(|n| Arc::as_ref(n) as &dyn InternalDbtNodeAttributes)
+            })
+            .or_else(|| {
                 self.semantic_models
                     .get(unique_id)
                     .map(|n| Arc::as_ref(n) as &dyn InternalDbtNodeAttributes)
@@ -4205,6 +4737,11 @@ impl Nodes {
             })
             .or_else(|| {
                 self.saved_queries
+                    .get(unique_id)
+                    .map(|n| Arc::as_ref(n) as &dyn InternalDbtNodeAttributes)
+            })
+            .or_else(|| {
+                self.injected
                     .get(unique_id)
                     .map(|n| Arc::as_ref(n) as &dyn InternalDbtNodeAttributes)
             })
@@ -4255,6 +4792,11 @@ impl Nodes {
                     .map(|n| n.clone() as Arc<dyn InternalDbtNodeAttributes>)
             })
             .or_else(|| {
+                self.checks
+                    .get(unique_id)
+                    .map(|n| n.clone() as Arc<dyn InternalDbtNodeAttributes>)
+            })
+            .or_else(|| {
                 self.semantic_models
                     .get(unique_id)
                     .map(|n| n.clone() as Arc<dyn InternalDbtNodeAttributes>)
@@ -4266,6 +4808,11 @@ impl Nodes {
             })
             .or_else(|| {
                 self.saved_queries
+                    .get(unique_id)
+                    .map(|n| n.clone() as Arc<dyn InternalDbtNodeAttributes>)
+            })
+            .or_else(|| {
+                self.injected
                     .get(unique_id)
                     .map(|n| n.clone() as Arc<dyn InternalDbtNodeAttributes>)
             })
@@ -4286,11 +4833,35 @@ impl Nodes {
             || self.semantic_models.contains_key(unique_id)
             || self.metrics.contains_key(unique_id)
             || self.functions.contains_key(unique_id)
+            || self.checks.contains_key(unique_id)
             || self.saved_queries.contains_key(unique_id)
+            || self.injected.contains_key(unique_id)
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&String, &dyn InternalDbtNodeAttributes)> + '_ {
-        self.models
+    /// Number of nodes yielded by [`Self::iter`].
+    pub fn node_count(&self) -> usize {
+        self.models.len()
+            + self.seeds.len()
+            + self.tests.len()
+            + self.unit_tests.len()
+            + self.sources.len()
+            + self.snapshots.len()
+            + self.analyses.len()
+            + self.exposures.len()
+            + self.functions.len()
+            + self.checks.len()
+            + self.semantic_models.len()
+            + self.metrics.len()
+            + self.saved_queries.len()
+            + self.injected.len()
+    }
+
+    /// Every node with its unique id.
+    pub fn iter(
+        &self,
+    ) -> Box<dyn Iterator<Item = (&String, &dyn InternalDbtNodeAttributes)> + Send + '_> {
+        let iter = self
+            .models
             .iter()
             .map(|(id, node)| (id, Arc::as_ref(node) as &dyn InternalDbtNodeAttributes))
             .chain(
@@ -4334,6 +4905,11 @@ impl Nodes {
                     .map(|(id, node)| (id, Arc::as_ref(node) as &dyn InternalDbtNodeAttributes)),
             )
             .chain(
+                self.checks
+                    .iter()
+                    .map(|(id, node)| (id, Arc::as_ref(node) as &dyn InternalDbtNodeAttributes)),
+            )
+            .chain(
                 self.semantic_models
                     .iter()
                     .map(|(id, node)| (id, Arc::as_ref(node) as &dyn InternalDbtNodeAttributes)),
@@ -4348,61 +4924,46 @@ impl Nodes {
                     .iter()
                     .map(|(id, node)| (id, Arc::as_ref(node) as &dyn InternalDbtNodeAttributes)),
             )
+            .chain(
+                self.injected
+                    .iter()
+                    .map(|(id, node)| (id, Arc::as_ref(node) as &dyn InternalDbtNodeAttributes)),
+            );
+        Box::new(iter)
     }
+}
 
-    pub fn into_iter(
-        &self,
-    ) -> impl Iterator<Item = (String, Arc<dyn InternalDbtNodeAttributes>)> + '_ {
-        let models = self
-            .models
-            .iter()
-            .map(|(id, node)| (id.clone(), upcast(node.clone())));
-        let seeds = self
-            .seeds
-            .iter()
-            .map(|(id, node)| (id.clone(), upcast(node.clone())));
-        let tests = self
-            .tests
-            .iter()
-            .map(|(id, node)| (id.clone(), upcast(node.clone())));
-        let unit_tests = self
-            .unit_tests
-            .iter()
-            .map(|(id, node)| (id.clone(), upcast(node.clone())));
-        let sources = self
-            .sources
-            .iter()
-            .map(|(id, node)| (id.clone(), upcast(node.clone())));
-        let snapshots = self
-            .snapshots
-            .iter()
-            .map(|(id, node)| (id.clone(), upcast(node.clone())));
-        let analyses = self
-            .analyses
-            .iter()
-            .map(|(id, node)| (id.clone(), upcast(node.clone())));
-        let exposures = self
-            .exposures
-            .iter()
-            .map(|(id, node)| (id.clone(), upcast(node.clone())));
-        let functions = self
-            .functions
-            .iter()
-            .map(|(id, node)| (id.clone(), upcast(node.clone())));
-        let semantic_models = self
-            .semantic_models
-            .iter()
-            .map(|(id, node)| (id.clone(), upcast(node.clone())));
-        let metrics = self
-            .metrics
-            .iter()
-            .map(|(id, node)| (id.clone(), upcast(node.clone())));
-        let saved_queries = self
-            .saved_queries
-            .iter()
-            .map(|(id, node)| (id.clone(), upcast(node.clone())));
+impl IntoIterator for Nodes {
+    type Item = (String, Arc<dyn InternalDbtNodeAttributes>);
+    type IntoIter = Box<dyn Iterator<Item = Self::Item> + Send>;
 
-        models
+    /// Every node with its unique id, both owned.
+    fn into_iter(self) -> Self::IntoIter {
+        fn f<T: InternalDbtNodeAttributes + 'static>(
+            pair: (String, Arc<T>),
+        ) -> (String, Arc<dyn InternalDbtNodeAttributes>) {
+            (pair.0, pair.1 as Arc<dyn InternalDbtNodeAttributes>)
+        }
+
+        let models = self.models.into_iter().map(f);
+        let seeds = self.seeds.into_iter().map(f);
+        let tests = self.tests.into_iter().map(f);
+        let unit_tests = self.unit_tests.into_iter().map(f);
+        let sources = self.sources.into_iter().map(f);
+        let snapshots = self.snapshots.into_iter().map(f);
+        let analyses = self.analyses.into_iter().map(f);
+        let exposures = self.exposures.into_iter().map(f);
+        let functions = self.functions.into_iter().map(f);
+        let checks = self.checks.into_iter().map(f);
+        let semantic_models = self.semantic_models.into_iter().map(f);
+        let metrics = self.metrics.into_iter().map(f);
+        let saved_queries = self.saved_queries.into_iter().map(f);
+        let injected = self
+            .injected
+            .into_iter()
+            .map(|(id, node)| (id, node as Arc<dyn InternalDbtNodeAttributes>));
+
+        let iter = models
             .chain(seeds)
             .chain(tests)
             .chain(unit_tests)
@@ -4411,14 +4972,20 @@ impl Nodes {
             .chain(analyses)
             .chain(exposures)
             .chain(functions)
+            .chain(checks)
             .chain(semantic_models)
             .chain(metrics)
             .chain(saved_queries)
+            .chain(injected);
+        Box::new(iter)
     }
+}
 
+impl Nodes {
+    /// Every node, mutable.
     pub fn iter_values_mut(
         &mut self,
-    ) -> impl Iterator<Item = &mut dyn InternalDbtNodeAttributes> + '_ {
+    ) -> Box<dyn Iterator<Item = &mut dyn InternalDbtNodeAttributes> + Send + '_> {
         let map_models = self
             .models
             .values_mut()
@@ -4455,6 +5022,10 @@ impl Nodes {
             .functions
             .values_mut()
             .map(|arc| Arc::make_mut(arc) as &mut dyn InternalDbtNodeAttributes);
+        let map_checks = self
+            .checks
+            .values_mut()
+            .map(|arc| Arc::make_mut(arc) as &mut dyn InternalDbtNodeAttributes);
         let map_semantic_models = self
             .semantic_models
             .values_mut()
@@ -4467,8 +5038,12 @@ impl Nodes {
             .saved_queries
             .values_mut()
             .map(|arc| Arc::make_mut(arc) as &mut dyn InternalDbtNodeAttributes);
+        let map_injected = self
+            .injected
+            .values_mut()
+            .map(|arc| make_injected_mut(arc) as &mut dyn InternalDbtNodeAttributes);
 
-        map_models
+        let iter = map_models
             .chain(map_seeds)
             .chain(map_tests)
             .chain(map_unit_tests)
@@ -4477,9 +5052,12 @@ impl Nodes {
             .chain(map_analyses)
             .chain(map_exposures)
             .chain(map_functions)
+            .chain(map_checks)
             .chain(map_semantic_models)
             .chain(map_metrics)
             .chain(map_saved_queries)
+            .chain(map_injected);
+        Box::new(iter)
     }
 
     pub fn get_value_mut(&mut self, unique_id: &str) -> Option<&mut dyn InternalDbtNodeAttributes> {
@@ -4527,6 +5105,11 @@ impl Nodes {
                     .map(|arc| Arc::make_mut(arc) as &mut dyn InternalDbtNodeAttributes)
             })
             .or_else(|| {
+                self.checks
+                    .get_mut(unique_id)
+                    .map(|arc| Arc::make_mut(arc) as &mut dyn InternalDbtNodeAttributes)
+            })
+            .or_else(|| {
                 self.semantic_models
                     .get_mut(unique_id)
                     .map(|arc| Arc::make_mut(arc) as &mut dyn InternalDbtNodeAttributes)
@@ -4540,6 +5123,11 @@ impl Nodes {
                 self.saved_queries
                     .get_mut(unique_id)
                     .map(|arc| Arc::make_mut(arc) as &mut dyn InternalDbtNodeAttributes)
+            })
+            .or_else(|| {
+                self.injected
+                    .get_mut(unique_id)
+                    .map(|arc| make_injected_mut(arc) as &mut dyn InternalDbtNodeAttributes)
             })
     }
 
@@ -4646,6 +5234,8 @@ impl Nodes {
         self.saved_queries.extend(other.saved_queries);
         self.groups.extend(other.groups);
         self.functions.extend(other.functions);
+        self.checks.extend(other.checks);
+        self.injected.extend(other.injected);
     }
 
     pub fn warn_on_custom_materializations(&self) -> FsResult<()> {
@@ -4694,12 +5284,6 @@ impl Nodes {
     }
 }
 
-fn upcast<T: InternalDbtNodeAttributes + 'static>(
-    arc: Arc<T>,
-) -> Arc<dyn InternalDbtNodeAttributes> {
-    arc
-}
-
 /// Serialize Option<String> as empty string when None, otherwise as the string value.
 /// This ensures the field is always present in serialized output.
 pub fn serialize_none_as_empty_string<S>(
@@ -4715,41 +5299,20 @@ where
     }
 }
 
-/// Serialize Option<IndexMap<String, YmlValue>> as empty map when None, otherwise as the map value.
-/// This ensures the field is always present in serialized output, which is required for
-/// Jinja macros that access `node.config.meta.get(...)`.
-pub fn serialize_none_as_empty_map<S>(
-    value: &Option<IndexMap<String, YmlValue>>,
-    serializer: S,
-) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    use serde::ser::SerializeMap;
-    match value {
-        Some(map) => map.serialize(serializer),
-        None => {
-            let empty_map = serializer.serialize_map(Some(0))?;
-            empty_map.end()
-        }
-    }
-}
-
-/// Serialize Option<StringOrArrayOfStrings> as empty array when None, otherwise as an array.
-/// This ensures the field is always present as a list in serialized output, which is required for
-/// Jinja macros that call `obj.config.tags.extend(...)` or similar list operations.
+/// Serialize Option<StringOrArrayOfStrings> (or a newtype wrapping it, e.g. `Tags`/`Classifiers`)
+/// as empty array when None, otherwise as an array. This ensures the field is always present as a
+/// list in serialized output, which is required for Jinja macros that call
+/// `obj.config.tags.extend(...)` or similar list operations.
 /// See: https://github.com/dbt-labs/dbt-fusion/issues/1198
-pub fn serialize_none_as_empty_list<S>(
-    value: &Option<StringOrArrayOfStrings>,
-    serializer: S,
-) -> Result<S::Ok, S::Error>
+pub fn serialize_none_as_empty_list<S, T>(value: &T, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: serde::Serializer,
+    T: super::serde::AsStringOrArrayOfStrings,
 {
     use super::serde::StringOrArrayOfStrings::{ArrayOfStrings, String as SingleString};
     use serde::ser::SerializeSeq;
 
-    match value {
+    match value.as_string_or_array_of_strings() {
         Some(ArrayOfStrings(vec)) => vec.serialize(serializer),
         Some(SingleString(s)) => {
             let mut seq = serializer.serialize_seq(Some(1))?;
@@ -4777,6 +5340,7 @@ where
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+#[derive(dbt_proc_macros::JinjaNodeFields)]
 pub struct CommonAttributes {
     // Identifiers
     pub unique_id: String,
@@ -4785,29 +5349,34 @@ pub struct CommonAttributes {
     pub fqn: Vec<String>,
 
     // Paths
-    pub path: PathBuf,
+    #[jinja_node(disable_cache, allow_uncached_transform)]
+    pub path: DbtPath,
 
     /// The original file path where this node was defined
     ///
     /// **NOTE**: For [DbtTest] nodes, this is currently the path to the
     /// generated SQL file, *NOT* the path to the YAML file where the test was
     /// defined!
-    pub original_file_path: PathBuf,
+    #[jinja_node(disable_cache)]
+    pub original_file_path: DbtPath,
 
     #[serde(
         default,
         serialize_with = "serialize_none_as_empty_string",
         deserialize_with = "deserialize_empty_string_as_none"
     )]
+    #[jinja_node(disable_cache)]
     pub raw_code: Option<String>,
-    pub patch_path: Option<PathBuf>,
-    pub name_span: dbt_common::Span,
+    #[jinja_node(disable_cache)]
+    pub patch_path: Option<DbtPath>,
+    pub name_span: Span,
 
     // Checksum
     pub checksum: DbtChecksum,
     pub language: Option<String>,
 
     // Meta
+    #[jinja_node(allow_uncached_transform)]
     pub description: Option<String>,
 
     // Tags, Classifiers, and Meta
@@ -4821,8 +5390,9 @@ pub struct CommonAttributes {
 }
 
 #[skip_serializing_none]
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(dbt_proc_macros::JinjaNodeFields)]
 pub struct NodeBaseAttributes {
     // Identifiers
     #[serde(default)]
@@ -4836,6 +5406,35 @@ pub struct NodeBaseAttributes {
     // TODO: Potentially add ignore_case to ResolvedQuoting
     pub quoting_ignore_case: bool,
     pub materialized: DbtMaterialization,
+    /// The adapter this node runs on: its `+adapter` selection if it made one,
+    /// inherited from its subject if it is a test, and otherwise the target's
+    /// default. Resolved at parse like `quoting` and `materialized`, so nothing
+    /// downstream has to know the target default to answer "where does this run".
+    ///
+    /// Not part of `ManifestNodeBaseAttributes`, so it does not reach the manifest;
+    /// it is serialized only into the partial-parse cache, which a `dbt_version`
+    /// change invalidates.
+    pub adapter: AdapterType,
+    /// The compute platforms this node's output is pushed to after it
+    /// materializes, from `+propagate`. Empty unless the node asked for it.
+    ///
+    /// Distinct from [`Self::adapter`], which says where the node *runs*: a node
+    /// runs in exactly one place but can be published to several. Carried here
+    /// for the same reason `adapter` is -- the run layer has no profile and no
+    /// config, and reads placement off the node.
+    ///
+    /// Skipped when empty, unlike `adapter`. `adapter` always carries a value
+    /// worth recording; `propagate` is empty for almost every node in almost
+    /// every project, so serializing `[]` unconditionally would add a field to
+    /// every node in the partial-parse cache and in every dev-trace payload
+    /// that serializes a node, to say nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub propagate: Vec<AdapterType>,
+    /// The destination resolved during parsing, when this node's configuration and
+    /// active profile select one unambiguously. Execution consumes this value without needing
+    /// access to profile or project configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_propagation_target: Option<AdapterType>,
     pub static_analysis: Spanned<StaticAnalysisKind>,
     #[serde(skip_deserializing, default)]
     pub static_analysis_off_reason: Option<StaticAnalysisOffReason>,
@@ -4881,9 +5480,46 @@ pub struct NodeBaseAttributes {
     pub unrendered_config: BTreeMap<String, YmlValue>,
 }
 
+/// Hand-written rather than derived because [`AdapterType`] has no `Default`, and
+/// deliberately so: this PR removed the implicit adapter defaults that let a caller
+/// resolve against the wrong warehouse by omission. Picking one here is a
+/// construction convenience for tests and nothing more -- every node built by the
+/// resolvers has its adapter set explicitly. Adding a field to the struct breaks
+/// this impl, which is the point: the new field needs a deliberate default too.
+impl Default for NodeBaseAttributes {
+    fn default() -> Self {
+        Self {
+            database: String::default(),
+            schema: String::default(),
+            alias: String::default(),
+            relation_name: None,
+            quoting: ResolvedQuoting::default(),
+            quoting_ignore_case: false,
+            materialized: DbtMaterialization::default(),
+            adapter: AdapterType::Snowflake,
+            propagate: Vec::new(),
+            effective_propagation_target: None,
+            static_analysis: Spanned::default(),
+            static_analysis_off_reason: None,
+            compute: None,
+            enabled: false,
+            extended_model: false,
+            persist_docs: None,
+            columns: Vec::new(),
+            refs: Vec::new(),
+            sources: Vec::new(),
+            functions: Vec::new(),
+            metrics: Vec::new(),
+            depends_on: NodeDependsOn::default(),
+            unrendered_config: BTreeMap::default(),
+        }
+    }
+}
+
 #[skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+#[derive(dbt_proc_macros::JinjaNodeFields)]
 pub struct DbtSeed {
     pub __common_attr__: CommonAttributes,
 
@@ -4898,9 +5534,47 @@ pub struct DbtSeed {
     pub __other__: BTreeMap<String, YmlValue>,
 }
 
+impl DbtSeed {
+    /// Path of the seed file, when `root_path` is known.
+    ///
+    /// `root_path` is the seed's package root, so it is joined with the
+    /// package-relative `path`, not `original_file_path` (which is relative
+    /// to the root project).
+    fn file_path_from_root(&self) -> Option<PathBuf> {
+        self.__seed_attr__
+            .root_path
+            .as_ref()
+            .map(|root| root.join(&self.__common_attr__.path))
+    }
+
+    /// The single place that decides which file a seed's bytes come from.
+    ///
+    /// Hashing, ingestion, materialization and the `state:modified` checksum
+    /// fallback must all call this so they always read the same file.
+    ///
+    /// Order:
+    /// 1. `project_root.join(original_file_path)`, if it exists. `original_file_path`
+    ///    is project-relative, so it stays valid when the project is moved, whereas
+    ///    the absolute `root_path` is set at parse time and can be stale after a
+    ///    parse-cache restore.
+    /// 2. `root_path.join(path)`, when `root_path` is known.
+    /// 3. `project_root.join(original_file_path)` (may not exist; callers report the error).
+    ///
+    /// Callers without a project root in scope pass `Path::new("")`, which makes
+    /// step 1 resolve `original_file_path` against the current directory.
+    pub fn resolve_file_path(&self, project_root: &Path) -> PathBuf {
+        let project_relative = project_root.join(&self.__common_attr__.original_file_path);
+        if project_relative.exists() {
+            return project_relative;
+        }
+        self.file_path_from_root().unwrap_or(project_relative)
+    }
+}
+
 #[skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+#[derive(dbt_proc_macros::JinjaNodeFields)]
 pub struct DbtSeedAttr {
     #[serde(default, skip_serializing_if = "is_false")]
     pub quote_columns: bool,
@@ -4917,6 +5591,7 @@ fn is_false(b: &bool) -> bool {
 #[skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+#[derive(dbt_proc_macros::JinjaNodeFields)]
 pub struct DbtExposure {
     pub __common_attr__: CommonAttributes,
 
@@ -4944,6 +5619,7 @@ pub enum ExposureType {
 #[skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+#[derive(dbt_proc_macros::JinjaNodeFields)]
 pub struct DbtExposureAttr {
     pub owner: DbtOwner,
     pub label: Option<String>,
@@ -4954,6 +5630,91 @@ pub struct DbtExposureAttr {
     pub unrendered_config: BTreeMap<String, YmlValue>,
     #[serde(default)]
     pub created_at: f64,
+}
+
+/// A project quality check: user-authored SQL over the dbt metadata index.
+///
+/// A check is a node but not a relation — it is never materialized and has no `ref()`s, so its
+/// `__base_attr__` carries no meaningful database/schema/alias and its `depends_on` stays empty.
+#[skip_serializing_none]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+#[derive(dbt_proc_macros::JinjaNodeFields)]
+pub struct DbtCheck {
+    pub __common_attr__: CommonAttributes,
+
+    pub __base_attr__: NodeBaseAttributes,
+
+    pub __check_attr__: DbtCheckAttr,
+
+    // To be deprecated
+    #[serde(rename = "config")]
+    pub deprecated_config: CheckConfig,
+}
+
+#[skip_serializing_none]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+#[derive(dbt_proc_macros::JinjaNodeFields)]
+pub struct DbtCheckAttr {
+    /// The check's Jinja-rendered SQL, carried from parse to execution.
+    ///
+    /// A check is fully rendered during parse — that is what phase inference reads — so it has no
+    /// render task to produce compiled SQL later. Keeping the rendered text on the node means the
+    /// query executed is byte-identical to the one the phase was inferred from.
+    ///
+    /// Serialized: the incremental parse cache (`target/private/metadata/parse`) reconstructs check nodes
+    /// from this representation and then *executes* them, so dropping the rendered text here makes
+    /// every warm run report "no rendered SQL". (It does duplicate `raw_code` for checks that
+    /// contain no Jinja, which is the accepted cost of the round-trip.)
+    pub compiled_sql: Option<String>,
+}
+
+/// A node of a kind that a feature adds to dbt. [`Nodes`] holds these in one slot, whatever
+/// their type.
+///
+/// Such a node writes no relation. It is not part of the manifest, is never selected by default,
+/// and is only ever selected directly (not through graph operators or `state:`).
+///
+/// A feature doesn't implement this trait: it implements [`InjectedNodeType`] for its node type.
+pub trait InjectedNode: InternalDbtNodeAttributes {
+    /// A copy of the node behind a new `Arc`, for a caller that changes the node.
+    fn clone_arc(&self) -> Arc<dyn InjectedNode>;
+}
+
+/// The type of the nodes of a kind that a feature adds.
+///
+/// The type holds what dbt needs to select, schedule and report a node: its common and base
+/// attributes. Its other fields are the feature's own. A type that implements this trait is an
+/// [`InternalDbtNode`] and an [`InjectedNode`]. The feature gets its node back by type, with
+/// [`InternalDbtNode::as_any`].
+///
+/// Derive `Serialize` and [`JinjaNodeFields`](crate::jinja_node::JinjaNodeFields) for the type,
+/// with its attributes in fields named `__common_attr__` and `__base_attr__`, as dbt's own node
+/// types do, and skip the fields that dbt must not serialize.
+pub trait InjectedNodeType:
+    Any + Clone + fmt::Debug + Send + Sync + Serialize + crate::jinja_node::JinjaNodeFields
+{
+    /// The kind of node, e.g. `widget`: the prefix of its nodes' unique ids, and a value
+    /// `resource_type:` selects.
+    fn kind(&self) -> &str;
+
+    /// The node's common attributes.
+    fn common_attributes(&self) -> &CommonAttributes;
+    /// The node's common attributes, to change.
+    fn common_attributes_mut(&mut self) -> &mut CommonAttributes;
+    /// The node's base attributes.
+    fn base_attributes(&self) -> &NodeBaseAttributes;
+    /// The node's base attributes, to change.
+    fn base_attributes_mut(&mut self) -> &mut NodeBaseAttributes;
+}
+
+/// The node behind `node` to change: the node itself if nothing else holds it, or a copy of it.
+fn make_injected_mut(node: &mut Arc<dyn InjectedNode>) -> &mut dyn InjectedNode {
+    if Arc::get_mut(node).is_none() {
+        *node = node.clone_arc();
+    }
+    Arc::get_mut(node).expect("a new Arc has one owner")
 }
 
 #[skip_serializing_none]
@@ -4975,6 +5736,7 @@ pub struct DbtGroupAttr {
 #[skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+#[derive(dbt_proc_macros::JinjaNodeFields)]
 pub struct DbtUnitTest {
     pub __common_attr__: CommonAttributes,
 
@@ -5011,9 +5773,11 @@ impl DbtUnitTest {
 #[skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-#[derive(Default)]
+#[derive(Default, dbt_proc_macros::JinjaNodeFields)]
 pub struct DbtUnitTestAttr {
     pub model: String,
+    /// The adapter of the model under test, so the unit test runs where its
+    /// subject runs. Inherited only -- a unit test has no `+adapter` of its own.
     pub given: Vec<Given>,
     pub expect: Expect,
     pub versions: Option<IncludeExclude>,
@@ -5024,6 +5788,7 @@ pub struct DbtUnitTestAttr {
 #[skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+#[derive(dbt_proc_macros::JinjaNodeFields)]
 pub struct DbtTest {
     pub __common_attr__: CommonAttributes,
     pub __base_attr__: NodeBaseAttributes,
@@ -5032,7 +5797,7 @@ pub struct DbtTest {
     pub defined_at: Option<dbt_common::CodeLocationWithFile>,
 
     // not to be confused with __common_attr__.original_file_path, which is the path to the generated sql file
-    pub manifest_original_file_path: PathBuf,
+    pub manifest_original_file_path: DbtPath,
 
     // To be deprecated
     #[serde(rename = "config")]
@@ -5040,6 +5805,28 @@ pub struct DbtTest {
 
     pub __other__: BTreeMap<String, YmlValue>,
 }
+
+/// Keys in a data test that count as a change for `--select state:modified`.
+/// Based on dbt-core's `TestConfig.same_contents`, which fully overrides `BaseConfig.same_contents`
+/// used for other node types.
+/// This list is used directly in the Stage-1 check of unrendered configs in `check_configs_modified`
+/// and is coordinated with the Stage-2 check of rendered configs in `DbtTest::has_same_config`.
+pub(crate) const DBTTEST_CONFIG_MODIFIERS: &[&str] = &[
+    "severity",
+    "where",
+    "limit",
+    "fail_calc",
+    "warn_if",
+    "error_if",
+    "store_failures",
+    "store_failures_as",
+    "sql_header",
+    // The data-test `state` config is deliberately NOT a modifier: dbt-core's
+    // `TestConfig.same_contents` is a fixed allowlist that does not compare it, so treating it as a
+    // modifier would over-select against a dbt-core-produced state manifest. If dbt-core ever starts
+    // comparing it, add it here and in `DbtTest::has_same_config` together (see the ignored
+    // `data_test_state_not_promoted_to_modifier_conformance_marker`).
+];
 
 impl DbtTest {
     pub fn relation_name(&self) -> String {
@@ -5053,11 +5840,20 @@ impl DbtTest {
 #[skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+#[derive(dbt_proc_macros::JinjaNodeFields)]
 pub struct DbtTestAttr {
+    /// The column this test is attached to, from its position in the schema file. `None`
+    /// for a model-level test; a `column_name` macro kwarg lives in `test_metadata.kwargs`.
     pub column_name: Option<String>,
     pub attached_node: Option<String>,
+    /// The resource declared as a generic test's subject. Unlike `attached_node`, this is
+    /// populated for source tests and is not part of the dbt manifest contract.
+    #[serde(default, skip_serializing)]
+    pub test_subject_unique_id: Option<String>,
     pub test_metadata: Option<TestMetadata>,
     pub file_key_name: Option<String>,
+    /// dbt State configs (restricted subset), read by the run-cache at run time.
+    pub state: Option<crate::schemas::properties::DataTestState>,
     #[serde(skip_serializing, default = "default_introspection")]
     pub introspection: IntrospectionKind,
     /// The original (untruncated) test name, if truncation occurred.
@@ -5074,14 +5870,28 @@ pub struct DbtTestAttr {
 #[serde(rename_all = "snake_case")]
 pub struct TestMetadata {
     pub name: String,
-    #[serde(default)]
-    pub kwargs: BTreeMap<String, YmlValue>,
+    /// Kept sorted by key, so it serializes and iterates in key order.
+    #[serde(default, deserialize_with = "deserialize_sorted_kwargs")]
+    pub kwargs: IndexMap<String, YmlValue>,
     pub namespace: Option<String>,
+}
+
+/// Deserializes test kwargs in any key order and sorts them by key.
+fn deserialize_sorted_kwargs<'de, D>(
+    deserializer: D,
+) -> Result<IndexMap<String, YmlValue>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut kwargs = IndexMap::<String, YmlValue>::deserialize(deserializer)?;
+    kwargs.sort_unstable_keys();
+    Ok(kwargs)
 }
 
 #[skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+#[derive(dbt_proc_macros::JinjaNodeFields)]
 pub struct DbtSnapshot {
     pub __common_attr__: CommonAttributes,
     pub __base_attr__: NodeBaseAttributes,
@@ -5102,16 +5912,24 @@ pub struct DbtSnapshot {
 #[skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+#[derive(dbt_proc_macros::JinjaNodeFields)]
 pub struct DbtSnapshotAttr {
     pub snapshot_meta_column_names: SnapshotMetaColumnNames,
     #[serde(skip_serializing, default = "default_introspection")]
     pub introspection: IntrospectionKind,
     pub sync: Option<SyncConfig>,
+    /// dbt State configs, read by the run-cache at run time.
+    pub state: Option<crate::schemas::properties::ModelState>,
+    // Exposed top-level on the node (like DbtModelAttr) so catalog resolution
+    // can classify snapshot targets such as Snowflake-managed Iceberg.
+    pub catalog_name: Option<String>,
+    pub table_format: Option<String>,
 }
 
 #[skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+#[derive(dbt_proc_macros::JinjaNodeFields)]
 pub struct DbtSource {
     pub __common_attr__: CommonAttributes,
 
@@ -5142,6 +5960,7 @@ impl DbtSource {
 #[skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+#[derive(dbt_proc_macros::JinjaNodeFields)]
 pub struct DbtSourceAttr {
     pub identifier: String,
     pub source_name: String,
@@ -5165,33 +5984,98 @@ pub struct DbtSourceAttr {
     pub unrendered_schema: Option<String>,
     /// Reference: https://github.com/dbt-labs/dbt-mantle/blob/da5abca4f829b167bd1b1d5c6666c12cd8c719c0/core/dbt/artifacts/resources/v1/source_definition.py#L74-L75
     pub external: Option<ExternalTable>,
+    /// Names a `catalogs.yml` entry this source should be read through
+    /// (e.g. an AWS Glue catalog for dbt Compute). When set, it replaces
+    /// `database` as the leading identifier in the source's compiled
+    /// relation, so `database` can stay a purely descriptive label instead
+    /// of doubling as the catalog's alias. Same config as the existing
+    /// model/seed `catalog_name`, just not previously wired up for reads.
+    pub catalog_name: Option<String>,
 }
 
 impl DbtSource {
+    /// `None ≈ Some("")` normalized string equality, used for the freshness string attributes
+    /// (`loaded_at_field`, `loaded_at_query`): old manifests may serialize an unset value as
+    /// either `null` or `""`.
+    fn loaded_at_str_eq(a: &Option<String>, b: &Option<String>) -> bool {
+        match (a, b) {
+            (None, None) => true,
+            (None, Some(v)) | (Some(v), None) => v.is_empty(),
+            (Some(a), Some(b)) => a == b,
+        }
+    }
+
+    /// Rendered equality of the `freshness` attribute alone, treating `None` as equivalent to a
+    /// `FreshnessDefinition` whose rules are all empty (old manifests serialized either form).
+    fn same_freshness_value(&self, other: &DbtSource) -> bool {
+        use crate::schemas::common::FreshnessDefinition;
+
+        // A FreshnessDefinition is "empty" when it carries no rules (all fields None).
+        let is_empty_freshness = |f: &FreshnessDefinition| -> bool {
+            match (&f.error_after, &f.warn_after, &f.filter) {
+                (Some(error), Some(warn), None) => {
+                    error.count.is_none()
+                        && error.period.is_none()
+                        && warn.count.is_none()
+                        && warn.period.is_none()
+                }
+                (None, None, None) => true,
+                _ => false,
+            }
+        };
+
+        match (
+            &self.__source_attr__.freshness,
+            &other.__source_attr__.freshness,
+        ) {
+            (None, None) => true,
+            (None, Some(b_val)) => is_empty_freshness(b_val),
+            (Some(a_val), None) => is_empty_freshness(a_val),
+            (Some(a_val), Some(b_val)) => {
+                let error_after_eq = match (&a_val.error_after, &b_val.error_after) {
+                    (None, None) => true,
+                    (None, Some(v)) | (Some(v), None) => v.is_empty(),
+                    (Some(a), Some(b)) => a == b,
+                };
+                let warn_after_eq = match (&a_val.warn_after, &b_val.warn_after) {
+                    (None, None) => true,
+                    (None, Some(v)) | (Some(v), None) => v.is_empty(),
+                    (Some(a), Some(b)) => a == b,
+                };
+                let filter_eq = match (&a_val.filter, &b_val.filter) {
+                    (None, None) => true,
+                    (None, Some(v)) | (Some(v), None) => v.is_empty(),
+                    (Some(a), Some(b)) => a == b,
+                };
+
+                error_after_eq && warn_after_eq && filter_eq
+            }
+        }
+    }
+
+    /// Rendered `freshness` + `loaded_at_field` equality — mirrors dbt-core's
+    /// `SourceDefinition.same_freshness` (dbt-mantle `core/dbt/contracts/graph/nodes.py:1444`:
+    /// `self.freshness == other.freshness and self.loaded_at_field == other.loaded_at_field`).
+    ///
+    /// Consumed by `DbtSource::has_same_content`, the full-`state:modified` conjunct that restores
+    /// the rendered freshness comparison dropped for source freshness by #11463 (see its doc).
+    fn same_rendered_freshness(&self, other: &DbtSource) -> bool {
+        self.same_freshness_value(other)
+            && Self::loaded_at_str_eq(
+                &self.__source_attr__.loaded_at_field,
+                &other.__source_attr__.loaded_at_field,
+            )
+    }
+
     pub fn get_base_attr(&self) -> NodeBaseAttributes {
         self.__base_attr__.clone()
-    }
-
-    pub fn get_loaded_at_field(&self) -> &str {
-        self.__source_attr__
-            .loaded_at_field
-            .as_ref()
-            .map(AsRef::as_ref)
-            .unwrap_or("")
-    }
-
-    pub fn get_loaded_at_query(&self) -> &str {
-        self.__source_attr__
-            .loaded_at_query
-            .as_ref()
-            .map(AsRef::as_ref)
-            .unwrap_or("")
     }
 }
 
 #[skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+#[derive(dbt_proc_macros::JinjaNodeFields)]
 pub struct DbtModel {
     pub __common_attr__: CommonAttributes,
 
@@ -5209,10 +6093,123 @@ pub struct DbtModel {
 }
 
 impl DbtModel {
-    pub fn same_contract(&self, old: &DbtModel) -> bool {
+    pub fn is_bigquery_managed_iceberg_table(
+        &self,
+        catalogs: Option<&crate::schemas::dbt_catalogs::DbtCatalogs>,
+    ) -> FsResult<bool> {
+        if self.node_adapter() != AdapterType::Bigquery
+            || !matches!(
+                self.base().materialized,
+                DbtMaterialization::Table | DbtMaterialization::Incremental
+            )
+        {
+            return Ok(false);
+        }
+        let catalog_name = self
+            .__model_attr__
+            .catalog_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.eq_ignore_ascii_case("none"));
+        if catalog_name.is_none() {
+            if self.__common_attr__.language.as_deref() == Some("python") {
+                return Ok(false);
+            }
+            let table_format = TableFormat::parse(self.__model_attr__.table_format.as_deref())
+                .map_err(|err| {
+                    let message = format!("Model '{}': {err}", self.unique_id());
+                    Box::new(err.with_context(message))
+                })?;
+            return Ok(table_format.is_iceberg());
+        }
+        let Some(catalogs) = catalogs else {
+            return Ok(false);
+        };
+        // A malformed catalog is an error, not evidence that this table is
+        // unmanaged: the neighbouring parse checks propagate the same failure.
+        let view = catalogs.view()?;
+        Ok(view.catalogs.iter().any(|catalog| {
+            Some(catalog.name) == catalog_name && catalog.is_bigquery_managed_iceberg()
+        }))
+    }
+
+    /// Transcribes dbt-core's `ModelNode.same_ref_representation` (dbt-mantle
+    /// `core/dbt/contracts/graph/nodes.py:684-691`), which is ANDed into `ModelNode.same_contents`
+    /// at `:677-682`:
+    ///
+    /// ```python
+    /// def same_ref_representation(self, old: "ModelNode") -> bool:
+    ///     return (
+    ///         self.latest_version == old.latest_version   # changing it may break downstream unpinned refs
+    ///         and self.access == old.access               # changes may lead to ref-related parsing errors
+    ///         and self.deprecation_date == old.deprecation_date
+    ///     )
+    /// ```
+    ///
+    /// All three are node attributes (`__model_attr__`), compared rendered and ungated by
+    /// `state_modified_compare_more_unrendered_values` — a change to any of them changes what a
+    /// downstream `ref()` resolves to, independently of any config comparison.
+    ///
+    /// **This is not a double-count with `check_configs_modified`**, even though `access` is also
+    /// compared there (Stage 1 via `unrendered_config`, Stage 2 via `deprecated_config.access`), and
+    /// it must not be "fixed": here we compare `__model_attr__.access` — the **node attribute** —
+    /// while `check_configs_modified` compares `ModelConfig.access` — the **config key**. dbt-core
+    /// compares both too: `access` is a `ModelConfig` field with no `CompareBehavior.Exclude`, so
+    /// `BaseConfig.same_contents` sees it *and* `same_ref_representation` sees the node attribute.
+    /// The redundancy is transcribed deliberately.
+    pub fn same_ref_representation(&self, old: &DbtModel) -> bool {
+        let current = &self.__model_attr__;
+        let previous = &old.__model_attr__;
+
+        let same_latest_version =
+            latest_version_eq(&current.latest_version, &previous.latest_version);
+        // Non-`Option` on both sides: `manifest_model_to_dbt_model` already resolved
+        // config key / node attribute / `Protected` default, so no `access_eq`-style tolerance
+        // belongs here. `test_versioned_ref_representation_sparse_state_state_modified` and
+        // `manifest_model_access_falls_back_to_node_attribute` guard that.
+        let same_access = current.access == previous.access;
+        let same_deprecation_date =
+            deprecation_date_eq(&current.deprecation_date, &previous.deprecation_date);
+
+        let result = same_latest_version && same_access && same_deprecation_date;
+
+        if !result {
+            log_state_mod_diff(
+                &self.__common_attr__.unique_id,
+                "model_ref_representation",
+                [
+                    (
+                        "latest_version",
+                        same_latest_version,
+                        Some((
+                            format!("{:?}", &current.latest_version),
+                            format!("{:?}", &previous.latest_version),
+                        )),
+                    ),
+                    (
+                        "access",
+                        same_access,
+                        Some((current.access.to_string(), previous.access.to_string())),
+                    ),
+                    (
+                        "deprecation_date",
+                        same_deprecation_date,
+                        Some((
+                            format!("{:?}", &current.deprecation_date),
+                            format!("{:?}", &previous.deprecation_date),
+                        )),
+                    ),
+                ],
+            );
+        }
+
+        result
+    }
+
+    pub fn same_contract(&self, old: &DbtModel, adapter_type: AdapterType) -> bool {
         match (&self.__model_attr__.contract, &old.__model_attr__.contract) {
             (Some(current_contract), Some(old_contract)) => {
-                self.same_contract_both_present(old, old_contract, current_contract)
+                self.same_contract_both_present(old, old_contract, current_contract, adapter_type)
             }
             (Some(_self_contract), None) => false,
             (None, Some(old_contract)) => self.same_contract_removed(old, old_contract),
@@ -5227,6 +6224,7 @@ impl DbtModel {
         old: &DbtModel,
         old_contract: &DbtContract,
         current_contract: &DbtContract,
+        adapter_type: AdapterType,
     ) -> bool {
         // Contract was not previously enforced
         if !old_contract.enforced && !current_contract.enforced {
@@ -5240,18 +6238,23 @@ impl DbtModel {
 
         // Otherwise: The contract was previously enforced, and we need to check for changes.
         // Happy path: The contract is still being enforced, and the checksums are identical.
-        if current_contract.enforced && current_contract.checksum == old_contract.checksum {
-            // No change -- same_contract: True
-            return true;
+        if current_contract.enforced {
+            let unchanged = match (&current_contract.checksum, &old_contract.checksum) {
+                (Some(current), Some(previous)) => current == previous,
+                // Neither Fusion nor dbt-core writes a checksum into `config.contract`, so compare
+                // the fields dbt-core's contract checksum covers.
+                _ => self.same_contract_fields(old),
+            };
+            if unchanged {
+                // No change -- same_contract: True
+                return true;
+            }
         }
 
         // Otherwise: There has been a change.
         // We need to determine if it is a **breaking** change.
         // These are the categories of breaking changes:
         let mut contract_enforced_disabled: bool = false;
-        let mut columns_removed: Vec<String> = Vec::new();
-        let mut column_type_changes: Vec<BTreeMap<String, String>> = Vec::new();
-        let mut enforced_column_constraint_removed: Vec<BTreeMap<String, YmlValue>> = Vec::new(); // column_name, constraint_type
         let mut enforced_model_constraint_removed: Vec<BTreeMap<String, YmlValue>> = Vec::new(); // constraint_type, columns
         let mut materialization_changed: Vec<String> = Vec::new();
 
@@ -5259,117 +6262,50 @@ impl DbtModel {
             // Breaking change: the contract was previously enforced, and it no longer is
             contract_enforced_disabled = true;
         }
-        let mut column_constraints_exist: bool = false;
-
-        // Helper function to check if materialization enforces constraints
-        let materialization_enforces_constraints = |mat: &DbtMaterialization| -> bool {
-            matches!(
-                mat,
-                DbtMaterialization::Table | DbtMaterialization::Incremental
-            )
-        };
-
-        // Next, compare each column from the previous contract (old.columns)
-        for old_value in old.__base_attr__.columns.iter() {
-            // Has this column been removed?
-            if !self.__base_attr__.columns.contains(old_value) {
-                columns_removed.push(old_value.name.clone());
-            }
-            // Has this column's data type changed?
-            else if let Some(current_column) = self
-                .__base_attr__
-                .columns
-                .iter()
-                .find(|col| col == &old_value)
-            {
-                if old_value.data_type != current_column.data_type {
-                    let mut type_change = BTreeMap::new();
-                    type_change.insert("column_name".to_string(), old_value.name.clone());
-                    type_change.insert(
-                        "previous_column_type".to_string(),
-                        old_value
-                            .data_type
-                            .clone()
-                            .unwrap_or_else(|| "unknown".to_string()),
-                    );
-                    type_change.insert(
-                        "current_column_type".to_string(),
-                        current_column
-                            .data_type
-                            .clone()
-                            .unwrap_or_else(|| "unknown".to_string()),
-                    );
-                    column_type_changes.push(type_change);
-                }
-            }
-
-            // track if there are any column level constraints for the materialization check later
-            if !old_value.constraints.is_empty() {
-                column_constraints_exist = true;
-            }
-
-            // Have enforced columns level constraints changed?
-            // Constraints are only enforced for table and incremental materializations.
-            // We only really care if the old node was one of those materializations for breaking changes
-            if let Some(current_column) = self
-                .__base_attr__
-                .columns
-                .iter()
-                .find(|col| col == &old_value)
-            {
-                if old_value.constraints != current_column.constraints
-                    && materialization_enforces_constraints(&old.materialized())
-                {
-                    for old_constraint in &old_value.constraints {
-                        if !current_column.constraints.contains(old_constraint) {
-                            let mut constraint_removed = BTreeMap::new();
-                            constraint_removed.insert(
-                                "column_name".to_string(),
-                                YmlValue::string(old_value.name.clone()),
-                            );
-                            constraint_removed.insert(
-                                "constraint_name".to_string(),
-                                YmlValue::string(old_constraint.name.clone().unwrap_or_default()),
-                            );
-                            constraint_removed.insert(
-                                "constraint_type".to_string(),
-                                YmlValue::string(format!("{:?}", old_constraint.type_)),
-                            );
-                            enforced_column_constraint_removed.push(constraint_removed);
-                        }
-                    }
-                }
-            }
-        }
+        let ColumnContractChanges {
+            columns_removed,
+            column_type_changes,
+            enforced_column_constraint_removed,
+            column_constraints_exist,
+        } = self.column_contract_changes(old, adapter_type);
 
         // Now compare the model level constraints
-        if old.__model_attr__.constraints != self.__model_attr__.constraints
-            && materialization_enforces_constraints(&old.materialized())
-        {
+        if old.materialized().enforces_constraints() {
             for old_constraint in &old.__model_attr__.constraints {
-                if !self.__model_attr__.constraints.contains(old_constraint) {
-                    let mut constraint_removed = BTreeMap::new();
-                    constraint_removed.insert(
-                        "constraint_name".to_string(),
-                        YmlValue::string(old_constraint.name.clone().unwrap_or_default()),
+                if !self
+                    .__model_attr__
+                    .constraints
+                    .iter()
+                    .any(|c| model_constraint_equal(c, old_constraint))
+                    && is_enforced(adapter_type, old_constraint.type_)
+                {
+                    let mut removed =
+                        removed_constraint(&old_constraint.name, old_constraint.type_);
+                    removed.insert(
+                        "columns".to_string(),
+                        YmlValue::sequence(
+                            old_constraint
+                                .columns
+                                .as_deref()
+                                .unwrap_or_default()
+                                .iter()
+                                .map(|c| YmlValue::string(c.clone()))
+                                .collect(),
+                        ),
                     );
-                    constraint_removed.insert(
-                        "constraint_type".to_string(),
-                        YmlValue::string(format!("{:?}", old_constraint.type_)),
-                    );
-                    enforced_model_constraint_removed.push(constraint_removed);
+                    enforced_model_constraint_removed.push(removed);
                 }
             }
         }
 
         // Check for relevant materialization changes.
-        if materialization_enforces_constraints(&old.materialized())
-            && !materialization_enforces_constraints(&self.materialized())
+        if old.materialized().enforces_constraints()
+            && !self.materialized().enforces_constraints()
             && (!old.__model_attr__.constraints.is_empty() || column_constraints_exist)
         {
             materialization_changed = vec![
-                format!("{:?}", old.materialized()),
-                format!("{:?}", self.materialized()),
+                old.materialized().to_string(),
+                self.materialized().to_string(),
             ];
         }
 
@@ -5499,7 +6435,7 @@ impl DbtModel {
 
             // Generate warning or error depending on if the model is versioned
             let reasons = breaking_changes.join("\n  - ");
-            if old.is_versioned() {
+            if self.is_versioned() {
                 self.log_contract_breaking_change_error(&reasons, &old.__common_attr__.name);
             } else {
                 self.log_unversioned_breaking_change_warning(
@@ -5512,22 +6448,136 @@ impl DbtModel {
         // Otherwise, the contract has changed -- same_contract: False
         false
     }
+
+    // The fields dbt-core's `build_contract_checksum` hashes: each column's name, data_type and
+    // constraints, plus the materialization and model constraints when constraints are enforced.
+    fn same_contract_fields(&self, old: &DbtModel) -> bool {
+        fn sorted_columns(model: &DbtModel) -> Vec<&DbtColumnRef> {
+            let mut columns: Vec<_> = model.__base_attr__.columns.iter().collect();
+            columns.sort_by(|a, b| a.name.cmp(&b.name));
+            columns
+        }
+        let current_columns = sorted_columns(self);
+        let old_columns = sorted_columns(old);
+        let same_columns = all_equal(&current_columns, &old_columns, |a, b| {
+            a.name == b.name
+                && a.data_type == b.data_type
+                && all_equal(&a.constraints, &b.constraints, constraint_equal)
+        });
+        if !same_columns {
+            return false;
+        }
+
+        let current_materialized = self.materialized();
+        let old_materialized = old.materialized();
+        let enforces = current_materialized.enforces_constraints();
+        enforces == old_materialized.enforces_constraints()
+            && (!enforces
+                || (current_materialized == old_materialized
+                    && all_equal(
+                        &self.__model_attr__.constraints,
+                        &old.__model_attr__.constraints,
+                        model_constraint_equal,
+                    )))
+    }
+
+    fn column_contract_changes(
+        &self,
+        old: &DbtModel,
+        adapter_type: AdapterType,
+    ) -> ColumnContractChanges {
+        let mut columns_removed: Vec<String> = Vec::new();
+        let mut column_type_changes: Vec<BTreeMap<String, String>> = Vec::new();
+        let mut enforced_column_constraint_removed: Vec<BTreeMap<String, YmlValue>> = Vec::new();
+        let mut column_constraints_exist: bool = false;
+
+        // Constraints are only enforced for table and incremental materializations.
+        // We only really care if the old node was one of those materializations for breaking changes
+        let old_enforces_constraints = old.materialized().enforces_constraints();
+
+        // Next, compare each column from the previous contract (old.columns)
+        for old_value in old.__base_attr__.columns.iter() {
+            // track if there are any column level constraints for the materialization check later
+            if !old_value.constraints.is_empty() {
+                column_constraints_exist = true;
+            }
+
+            // Has this column been removed?
+            let Some(current_column) = self
+                .__base_attr__
+                .columns
+                .iter()
+                .find(|col| col.name == old_value.name)
+            else {
+                columns_removed.push(old_value.name.clone());
+                continue;
+            };
+
+            // Has this column's data type changed?
+            if normalize_data_type(&old_value.data_type)
+                != normalize_data_type(&current_column.data_type)
+            {
+                let mut type_change = BTreeMap::new();
+                type_change.insert("column_name".to_string(), old_value.name.clone());
+                type_change.insert(
+                    "previous_column_type".to_string(),
+                    old_value
+                        .data_type
+                        .clone()
+                        .unwrap_or_else(|| "unknown".to_string()),
+                );
+                type_change.insert(
+                    "current_column_type".to_string(),
+                    current_column
+                        .data_type
+                        .clone()
+                        .unwrap_or_else(|| "unknown".to_string()),
+                );
+                column_type_changes.push(type_change);
+            }
+
+            // Have enforced columns level constraints changed?
+            if !old_enforces_constraints {
+                continue;
+            }
+            for old_constraint in &old_value.constraints {
+                if !current_column
+                    .constraints
+                    .iter()
+                    .any(|c| constraint_equal(c, old_constraint))
+                    && is_enforced(adapter_type, old_constraint.type_)
+                {
+                    let mut constraint_removed =
+                        removed_constraint(&old_constraint.name, old_constraint.type_);
+                    constraint_removed.insert(
+                        "column_name".to_string(),
+                        YmlValue::string(old_value.name.clone()),
+                    );
+                    enforced_column_constraint_removed.push(constraint_removed);
+                }
+            }
+        }
+
+        ColumnContractChanges {
+            columns_removed,
+            column_type_changes,
+            enforced_column_constraint_removed,
+            column_constraints_exist,
+        }
+    }
+
     fn same_contract_removed(&self, old: &DbtModel, old_contract: &DbtContract) -> bool {
         // If the contract wasn't previously enforced, no contract change has occurred
         if !old_contract.enforced {
             return true;
         }
         // Removed node is past its deprecation_date, so deletion does not constitute a contract change
-        if let Some(deprecation_date_str) = &old.__model_attr__.deprecation_date {
-            // Parse the deprecation date string using common formats
-            if let Ok(deprecation_date) =
-                chrono::NaiveDate::parse_from_str(deprecation_date_str, "%Y-%m-%d")
-            {
-                let deprecation_datetime = deprecation_date.and_hms_opt(0, 0, 0).unwrap();
-                if deprecation_datetime < Utc::now().naive_utc() {
-                    return true;
-                }
-            }
+        if let Some(deprecation_date_str) = &old.__model_attr__.deprecation_date
+            && let Some(deprecation_date) =
+                crate::schemas::common::parse_deprecation_date(deprecation_date_str)
+            && deprecation_date < Utc::now()
+        {
+            return true;
         }
 
         // Disabled, deleted, or renamed node with previously enforced contract.
@@ -5558,7 +6608,7 @@ impl DbtModel {
 
         let breaking_change_message =
             format!("Breaking Change to Contract for model '{node_name}': {error_message}");
-        emit_error_log_message(ErrorCode::InvalidConfig, breaking_change_message, None);
+        emit_error_log_message(ErrorCode::InvalidConfig, breaking_change_message);
     }
 
     fn log_unversioned_breaking_change_warning(
@@ -5573,57 +6623,69 @@ impl DbtModel {
             \n  - {breaking_change}\n"
         );
 
-        emit_warn_log_message(ErrorCode::UnversionedBreakingChange, warning_message, None);
+        emit_warn_log_message(ErrorCode::UnversionedBreakingChange, warning_message);
     }
 }
 
 #[skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+#[derive(dbt_proc_macros::JinjaNodeFields)]
 pub struct AdapterAttr {
-    pub snowflake_attr: Option<Box<SnowflakeAttr>>,
-    pub databricks_attr: Option<Box<DatabricksAttr>>,
-    pub bigquery_attr: Option<Box<BigQueryAttr>>,
-    pub redshift_attr: Option<Box<RedshiftAttr>>,
+    pub snowflake_attr: Option<Arc<SnowflakeAttr>>,
+    pub databricks_attr: Option<Arc<DatabricksAttr>>,
+    pub bigquery_attr: Option<Arc<BigQueryAttr>>,
+    pub redshift_attr: Option<Arc<RedshiftAttr>>,
 }
 
 impl AdapterAttr {
-    pub fn with_snowflake_attr(mut self, snowflake_attr: Option<Box<SnowflakeAttr>>) -> Self {
+    pub fn with_snowflake_attr(mut self, snowflake_attr: Option<Arc<SnowflakeAttr>>) -> Self {
         self.snowflake_attr = snowflake_attr;
         self
     }
 
-    pub fn with_databricks_attr(mut self, databricks_attr: Option<Box<DatabricksAttr>>) -> Self {
+    pub fn with_databricks_attr(mut self, databricks_attr: Option<Arc<DatabricksAttr>>) -> Self {
         self.databricks_attr = databricks_attr;
         self
     }
 
-    pub fn with_bigquery_attr(mut self, bigquery_attr: Option<Box<BigQueryAttr>>) -> Self {
+    pub fn with_bigquery_attr(mut self, bigquery_attr: Option<Arc<BigQueryAttr>>) -> Self {
         self.bigquery_attr = bigquery_attr;
         self
     }
 
-    pub fn with_redshift_attr(mut self, redshift_attr: Option<Box<RedshiftAttr>>) -> Self {
+    pub fn with_redshift_attr(mut self, redshift_attr: Option<Arc<RedshiftAttr>>) -> Self {
         self.redshift_attr = redshift_attr;
         self
     }
 
-    /// Creates a new [AdapterAttr] from a given [&WarehouseSpecificNodeConfig] and adapter type string
-    pub fn from_config_and_dialect(
-        config: &WarehouseSpecificNodeConfig,
+    /// Creates a new [AdapterAttr] from a given [&LazyWarehouseSpecificNodeConfig] and adapter type
+    pub fn from_lazy_config_and_dialect(
+        config: &LazyWarehouseSpecificNodeConfig,
         adapter_type: AdapterType,
     ) -> Self {
-        // TODO: Make all None inputs result in a None for that attr
+        // Nodes with a default config share one value per adapter type instead of each
+        // allocating its own empty attribute structs.
+        static DEFAULT_CONFIG_ATTRS: LazyLock<HashMap<AdapterType, AdapterAttr>> =
+            LazyLock::new(|| {
+                let config = WarehouseSpecificNodeConfig::default();
+                AdapterType::iter()
+                    .map(|adapter_type| (adapter_type, AdapterAttr::build(&config, adapter_type)))
+                    .collect()
+            });
+        match config.get() {
+            Some(config) => Self::build(config, adapter_type),
+            None => DEFAULT_CONFIG_ATTRS[&adapter_type].clone(),
+        }
+    }
+
+    fn build(config: &WarehouseSpecificNodeConfig, adapter_type: AdapterType) -> Self {
         // TODO: Creation of configs should be delegated to the adapter specific attr struct
-        // Here we naively initialize the resolved adapter attributes.
-        // This allows propagation of configurations and switching on the adapter type
-        // allows us to save memory for unused configurations.
-        //
-        // A further optimization can be done by only setting inner fields of [AdapterAttr] if at least one field of the
-        // input is not None
+        // For a default config this runs once per adapter type, and `from_lazy_config_and_dialect`
+        // caches the result.
         match adapter_type {
             AdapterType::Snowflake => {
-                AdapterAttr::default().with_snowflake_attr(Some(Box::new(SnowflakeAttr {
+                AdapterAttr::default().with_snowflake_attr(Some(Arc::new(SnowflakeAttr {
                     table_tag: config.table_tag.clone(),
                     partition_by: config.partition_by.clone(),
                     cluster_by: config.cluster_by.clone(),
@@ -5659,7 +6721,7 @@ impl AdapterAttr {
             }
             AdapterType::Postgres => AdapterAttr::default(),
             AdapterType::Bigquery => {
-                AdapterAttr::default().with_bigquery_attr(Some(Box::new(BigQueryAttr {
+                AdapterAttr::default().with_bigquery_attr(Some(Arc::new(BigQueryAttr {
                     description: config.description.clone(),
                     adapter_properties: config.adapter_properties.clone(),
                     external_volume: config.external_volume.clone(),
@@ -5669,7 +6731,7 @@ impl AdapterAttr {
                     file_format: config.file_format.clone(),
                     partition_by: config.partition_by.clone(),
                     cluster_by: config.cluster_by.clone(),
-                    hours_to_expiration: config.hours_to_expiration,
+                    hours_to_expiration: config.hours_to_expiration.clone().into_inner().flatten(),
                     job_execution_timeout_seconds: config.job_execution_timeout_seconds,
                     reservation: config.reservation.clone(),
                     labels: config.labels.clone(),
@@ -5688,7 +6750,7 @@ impl AdapterAttr {
                 })))
             }
             AdapterType::Redshift => {
-                AdapterAttr::default().with_redshift_attr(Some(Box::new(RedshiftAttr {
+                AdapterAttr::default().with_redshift_attr(Some(Arc::new(RedshiftAttr {
                     auto_refresh: config.auto_refresh,
                     backup: config.backup,
                     bind: config.bind,
@@ -5698,7 +6760,7 @@ impl AdapterAttr {
                 })))
             }
             AdapterType::Databricks => {
-                AdapterAttr::default().with_databricks_attr(Some(Box::new(DatabricksAttr {
+                AdapterAttr::default().with_databricks_attr(Some(Arc::new(DatabricksAttr {
                     adapter_properties: config.adapter_properties.clone(),
                     partition_by: config.partition_by.clone(),
                     file_format: config.file_format.clone(),
@@ -5708,10 +6770,13 @@ impl AdapterAttr {
                     include_full_name_in_path: config.include_full_name_in_path,
                     liquid_clustered_by: config.liquid_clustered_by.clone(),
                     auto_liquid_cluster: config.auto_liquid_cluster,
+                    zorder: config.zorder.clone(),
+                    skip_optimize: config.skip_optimize,
                     clustered_by: config.clustered_by.clone(),
                     buckets: config.buckets,
                     catalog: config.catalog.clone(),
                     databricks_tags: config.databricks_tags.clone(),
+                    query_tags: config.query_tags.clone(),
                     compression: config.compression.clone(),
                     databricks_compute: config.databricks_compute.clone(),
                     target_alias: config.target_alias.clone(),
@@ -5719,17 +6784,20 @@ impl AdapterAttr {
                     matched_condition: config.matched_condition.clone(),
                     not_matched_condition: config.not_matched_condition.clone(),
                     not_matched_by_source_condition: config.not_matched_by_source_condition.clone(),
+                    merge_actions_explicit: config.merge_actions_explicit.clone(),
                     not_matched_by_source_action: config.not_matched_by_source_action.clone(),
                     merge_with_schema_evolution: config.merge_with_schema_evolution,
                     skip_matched_step: config.skip_matched_step,
                     skip_not_matched_step: config.skip_not_matched_step,
+                    unique_tmp_table_suffix: config.unique_tmp_table_suffix,
+                    row_filter: config.row_filter.clone(),
                     schedule: config.schedule.as_ref().map(|s| s.to_schedule_config()),
                 })))
             }
             _ => {
                 // Unknown input, populate ALL adapter attributes to maximize compatibility downstream
                 AdapterAttr::default()
-                    .with_snowflake_attr(Some(Box::new(SnowflakeAttr {
+                    .with_snowflake_attr(Some(Arc::new(SnowflakeAttr {
                         table_tag: config.table_tag.clone(),
                         partition_by: config.partition_by.clone(),
                         cluster_by: config.cluster_by.clone(),
@@ -5762,7 +6830,7 @@ impl AdapterAttr {
                         secure: config.secure,
                         transient: config.transient,
                     })))
-                    .with_bigquery_attr(Some(Box::new(BigQueryAttr {
+                    .with_bigquery_attr(Some(Arc::new(BigQueryAttr {
                         description: config.description.clone(),
                         adapter_properties: config.adapter_properties.clone(),
                         external_volume: config.external_volume.clone(),
@@ -5772,7 +6840,11 @@ impl AdapterAttr {
                         file_format: config.file_format.clone(),
                         partition_by: config.partition_by.clone(),
                         cluster_by: config.cluster_by.clone(),
-                        hours_to_expiration: config.hours_to_expiration,
+                        hours_to_expiration: config
+                            .hours_to_expiration
+                            .clone()
+                            .into_inner()
+                            .flatten(),
                         job_execution_timeout_seconds: config.job_execution_timeout_seconds,
                         reservation: config.reservation.clone(),
                         labels: config.labels.clone(),
@@ -5789,7 +6861,7 @@ impl AdapterAttr {
                         jar_file_uri: config.jar_file_uri.clone(),
                         timeout: config.timeout,
                     })))
-                    .with_redshift_attr(Some(Box::new(RedshiftAttr {
+                    .with_redshift_attr(Some(Arc::new(RedshiftAttr {
                         auto_refresh: config.auto_refresh,
                         backup: config.backup,
                         bind: config.bind,
@@ -5797,7 +6869,7 @@ impl AdapterAttr {
                         sort: config.sort.clone(),
                         sort_type: config.sort_type.clone(),
                     })))
-                    .with_databricks_attr(Some(Box::new(DatabricksAttr {
+                    .with_databricks_attr(Some(Arc::new(DatabricksAttr {
                         adapter_properties: config.adapter_properties.clone(),
                         partition_by: config.partition_by.clone(),
                         file_format: config.file_format.clone(),
@@ -5807,10 +6879,13 @@ impl AdapterAttr {
                         include_full_name_in_path: config.include_full_name_in_path,
                         liquid_clustered_by: config.liquid_clustered_by.clone(),
                         auto_liquid_cluster: config.auto_liquid_cluster,
+                        zorder: config.zorder.clone(),
+                        skip_optimize: config.skip_optimize,
                         clustered_by: config.clustered_by.clone(),
                         buckets: config.buckets,
                         catalog: config.catalog.clone(),
                         databricks_tags: config.databricks_tags.clone(),
+                        query_tags: config.query_tags.clone(),
                         compression: config.compression.clone(),
                         databricks_compute: config.databricks_compute.clone(),
                         target_alias: config.target_alias.clone(),
@@ -5820,10 +6895,13 @@ impl AdapterAttr {
                         not_matched_by_source_condition: config
                             .not_matched_by_source_condition
                             .clone(),
+                        merge_actions_explicit: config.merge_actions_explicit.clone(),
                         not_matched_by_source_action: config.not_matched_by_source_action.clone(),
                         merge_with_schema_evolution: config.merge_with_schema_evolution,
                         skip_matched_step: config.skip_matched_step,
                         skip_not_matched_step: config.skip_not_matched_step,
+                        unique_tmp_table_suffix: config.unique_tmp_table_suffix,
+                        row_filter: config.row_filter.clone(),
                         schedule: config.schedule.as_ref().map(|s| s.to_schedule_config()),
                     })))
             }
@@ -5833,7 +6911,7 @@ impl AdapterAttr {
 
 /// A resolved Snowflake configuration
 #[skip_serializing_none]
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, dbt_proc_macros::JinjaNodeFields)]
 pub struct SnowflakeAttr {
     pub adapter_properties: Option<BTreeMap<String, YmlValue>>,
     pub partition_by: Option<PartitionConfig>,
@@ -5868,21 +6946,24 @@ pub struct SnowflakeAttr {
 
 /// A resolved Databricks configuration
 #[skip_serializing_none]
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, dbt_proc_macros::JinjaNodeFields)]
 pub struct DatabricksAttr {
     pub adapter_properties: Option<BTreeMap<String, YmlValue>>,
     pub partition_by: Option<PartitionConfig>,
     pub file_format: Option<String>,
     pub location_root: Option<String>,
     pub use_uniform: Option<bool>,
-    pub tblproperties: Option<BTreeMap<String, YmlValue>>,
+    pub tblproperties: Option<TblProperties>,
     pub include_full_name_in_path: Option<bool>,
     pub liquid_clustered_by: Option<StringOrArrayOfStrings>,
     pub auto_liquid_cluster: Option<bool>,
+    pub zorder: Option<StringOrArrayOfStrings>,
+    pub skip_optimize: Option<bool>,
     pub clustered_by: Option<StringOrArrayOfStrings>,
     pub buckets: Option<i64>,
     pub catalog: Option<String>,
-    pub databricks_tags: Option<BTreeMap<String, YmlValue>>,
+    pub databricks_tags: Option<IndexMap<String, YmlValue>>,
+    pub query_tags: Option<String>,
     pub compression: Option<String>,
     pub databricks_compute: Option<String>,
     pub target_alias: Option<String>,
@@ -5890,16 +6971,19 @@ pub struct DatabricksAttr {
     pub matched_condition: Option<String>,
     pub not_matched_condition: Option<String>,
     pub not_matched_by_source_condition: Option<String>,
+    pub merge_actions_explicit: Option<String>,
     pub not_matched_by_source_action: Option<String>,
     pub merge_with_schema_evolution: Option<bool>,
     pub skip_matched_step: Option<bool>,
     pub skip_not_matched_step: Option<bool>,
+    pub row_filter: Option<RowFilterConfig>,
+    pub unique_tmp_table_suffix: Option<bool>,
     pub schedule: Option<ScheduleConfig>,
 }
 
 /// A resolved BigQuery configuration
 #[skip_serializing_none]
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, dbt_proc_macros::JinjaNodeFields)]
 pub struct BigQueryAttr {
     pub description: Option<String>,
     pub adapter_properties: Option<BTreeMap<String, YmlValue>>,
@@ -5910,7 +6994,7 @@ pub struct BigQueryAttr {
     pub storage_uri: Option<String>,
     pub partition_by: Option<PartitionConfig>,
     pub cluster_by: Option<ClusterConfig>,
-    pub hours_to_expiration: Option<u64>,
+    pub hours_to_expiration: Option<StringOrInteger>,
     pub job_execution_timeout_seconds: Option<u64>,
     pub reservation: Option<String>,
     pub labels: Option<IndexMap<String, String>>,
@@ -5930,17 +7014,17 @@ pub struct BigQueryAttr {
 
 /// A resolved Redshift configuration
 #[skip_serializing_none]
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, dbt_proc_macros::JinjaNodeFields)]
 pub struct RedshiftAttr {
     pub auto_refresh: Option<bool>,
     pub backup: Option<bool>,
     pub bind: Option<bool>,
-    pub dist: Option<String>,
+    pub dist: Option<StringOrArrayOfStrings>,
     pub sort: Option<StringOrArrayOfStrings>,
     pub sort_type: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, dbt_proc_macros::JinjaNodeFields)]
 pub struct DbtModelAttr {
     pub access: Access,
     pub group: Option<String>,
@@ -5962,11 +7046,17 @@ pub struct DbtModelAttr {
     pub catalog_name: Option<String>,
     pub table_format: Option<String>,
     pub sync: Option<SyncConfig>,
+    /// Compiled SQL, populated only by callers that need to diff it (see
+    /// [`InternalDbtNodeAttributes::compiled_code`]). Transient: never round-trips through the
+    /// manifest.
+    #[serde(skip)]
+    pub compiled_code: Option<String>,
 }
 
 #[skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+#[derive(dbt_proc_macros::JinjaNodeFields)]
 pub struct DbtFunction {
     pub __common_attr__: CommonAttributes,
 
@@ -5982,8 +7072,21 @@ pub struct DbtFunction {
 }
 
 #[skip_serializing_none]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct AbsorbedOverload {
+    pub defined_in: String,
+    pub arguments: Option<Vec<FunctionArgument>>,
+    pub returns: Option<FunctionReturnType>,
+    pub description: Option<String>,
+    pub raw_body: Option<String>,
+    pub compiled_body: Option<String>,
+}
+
+#[skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+#[derive(dbt_proc_macros::JinjaNodeFields)]
 pub struct DbtFunctionAttr {
     pub access: Access,
     pub group: Option<String>,
@@ -5991,6 +7094,8 @@ pub struct DbtFunctionAttr {
     pub on_configuration_change: Option<String>,
     pub returns: Option<FunctionReturnType>,
     pub arguments: Option<Vec<FunctionArgument>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overloads: Vec<AbsorbedOverload>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -6018,17 +7123,24 @@ mod tests {
     use serde::Deserialize;
 
     use super::{
-        DbtAnalysis, DbtExposure, DbtFunction, DbtMacro, DbtSeed, DbtSnapshot, DbtSource,
-        InternalDbtNode, InternalDbtNodeAttributes, ModelConfig, NodePathKind, hooks_equal,
-        normalize_description, persist_docs_configs_equal, quoting_equal,
+        AbsorbedOverload, DbtAnalysis, DbtExposure, DbtFunction, DbtMacro, DbtModel, DbtSeed,
+        DbtSnapshot, DbtSource, DbtTest, InternalDbtNode, InternalDbtNodeAttributes, ModelConfig,
+        ModelFreshness, NodePathKind, constraint_equal, hooks_equal, model_constraint_equal,
+        normalize_description, persist_docs_configs_equal, quoting_equal, test_alias_config_equal,
     };
-    use crate::schemas::common::{Hooks, PersistDocsConfig};
+    use crate::schemas::common::{
+        Access, FreshnessPeriod, FreshnessRules, Hooks, ModelFreshnessRules, PersistDocsConfig,
+    };
+    use crate::schemas::common::{Constraint, ConstraintType, DbtContract, DbtMaterialization};
+    use crate::schemas::dbt_column::DbtColumn;
     use crate::schemas::manifest::{DbtMetric, DbtOperation, DbtSavedQuery};
     use crate::schemas::project::SnapshotMetaColumnNames;
+    use crate::schemas::properties::ModelConstraint;
     use dbt_adapter_core::AdapterType;
-    use dbt_common::path::path_separator_eq;
-    use dbt_telemetry::ExecutionPhase;
+    use dbt_common::path::{DbtPath, path_separator_eq};
+    use dbt_telemetry::{ExecutionPhase, NodeAccess, NodeLanguage};
     use dbt_yaml::Verbatim;
+    use std::sync::Arc;
 
     type YmlValue = dbt_yaml::Value;
 
@@ -6036,8 +7148,8 @@ mod tests {
         let mut snapshot = DbtSnapshot::default();
         snapshot.__common_attr__.name = name.to_string();
         snapshot.__common_attr__.package_name = "pkg".to_string();
-        snapshot.__common_attr__.path = PathBuf::from(path);
-        snapshot.__common_attr__.original_file_path = PathBuf::from(original_file_path);
+        snapshot.__common_attr__.path = DbtPath::from(path);
+        snapshot.__common_attr__.original_file_path = DbtPath::from(original_file_path);
         snapshot.__base_attr__.alias = name.to_string();
         snapshot
     }
@@ -6068,7 +7180,7 @@ mod tests {
             snapshot
                 .get_node_path(NodePathKind::Executable, in_dir, out_dir)
                 .as_ref(),
-            Path::new("target/run/pkg/snapshots/snapshots.yml/snapshots/daily_orders.sql")
+            Path::new("target/run/pkg/snapshots/snapshots.yml/daily_orders.sql")
         );
     }
 
@@ -6076,10 +7188,44 @@ mod tests {
         let mut analysis = DbtAnalysis::default();
         analysis.__common_attr__.name = name.to_string();
         analysis.__common_attr__.package_name = "pkg".to_string();
-        analysis.__common_attr__.path = PathBuf::from(original_file_path);
-        analysis.__common_attr__.original_file_path = PathBuf::from(original_file_path);
+        analysis.__common_attr__.path = DbtPath::from(original_file_path);
+        analysis.__common_attr__.original_file_path = DbtPath::from(original_file_path);
         analysis.__base_attr__.alias = name.to_string();
         analysis
+    }
+
+    #[test]
+    fn generic_test_executable_path_uses_bounded_path_filename() {
+        let mut test = DbtTest::default();
+        test.__common_attr__.name = "full_generic_test_name".to_string();
+        test.__common_attr__.package_name = "pkg".to_string();
+        test.__common_attr__.path = DbtPath::from(
+            "generic_tests/not_null_model_column_4f8cc80baaff29183132758d312c335a.sql",
+        );
+        test.__common_attr__.original_file_path = DbtPath::from("models/schema.yml");
+        test.__base_attr__.alias = "full_generic_test_name_expanded_by_project_macro".to_string();
+        test.defined_at = Some(dbt_common::CodeLocationWithFile::new(
+            1,
+            1,
+            0,
+            "models/schema.yml",
+        ));
+
+        let actual = test.get_node_path_abs(
+            NodePathKind::Executable,
+            Path::new("/workspace"),
+            Path::new("/workspace/target"),
+        );
+
+        let expected = Path::new("/workspace")
+            .join("target")
+            .join("run")
+            .join("pkg")
+            .join("models")
+            .join("schema.yml")
+            .join("generic_tests")
+            .join("not_null_model_column_4f8cc80baaff29183132758d312c335a.sql");
+        assert_eq!(actual, expected);
     }
 
     #[test]
@@ -6118,8 +7264,8 @@ mod tests {
         let mut function = DbtFunction::default();
         function.__common_attr__.name = name.to_string();
         function.__common_attr__.package_name = "pkg".to_string();
-        function.__common_attr__.path = PathBuf::from(original_file_path);
-        function.__common_attr__.original_file_path = PathBuf::from(original_file_path);
+        function.__common_attr__.path = DbtPath::from(original_file_path);
+        function.__common_attr__.original_file_path = DbtPath::from(original_file_path);
         function.__base_attr__.alias = name.to_string();
         function
     }
@@ -6157,12 +7303,62 @@ mod tests {
         );
     }
 
+    #[test]
+    fn function_node_processed_has_access_and_language() {
+        let mut function = function_with_paths("my_function", "functions/my_function.py");
+        function.__function_attr__.access = Access::Public;
+        function.__common_attr__.language = Some("python".to_string());
+
+        let event = function.get_node_processed_event(
+            None,
+            Path::new("/workspace"),
+            Path::new("/workspace/target"),
+            true,
+        );
+        assert_eq!(event.access(), NodeAccess::Public);
+        assert_eq!(event.language(), NodeLanguage::Python);
+    }
+
+    #[test]
+    fn function_overload_state_modified_ignores_compiled_body() {
+        // Build two copies of the same function whose single overload differs only
+        // in `compiled_body` (the rendered artifact) — same source, same signature.
+        let make_function = |compiled_body: &str, raw_body: &str| {
+            let mut function = function_with_paths("null_if_empty", "functions/null_if_empty.sql");
+            function.__function_attr__.overloads = vec![AbsorbedOverload {
+                defined_in: "null_if_empty_int".to_string(),
+                arguments: None,
+                returns: None,
+                description: None,
+                raw_body: Some(raw_body.to_string()),
+                compiled_body: Some(compiled_body.to_string()),
+            }];
+            function
+        };
+
+        // compiled_body differs, everything else identical → NOT state:modified.
+        let a = make_function("SELECT 1 -- rendered A", "SELECT {{ x }}");
+        let b = make_function("SELECT 1 -- rendered B", "SELECT {{ x }}");
+        assert!(
+            a.has_same_content(&b, AdapterType::Snowflake),
+            "a compiled_body-only difference must not flag the function as state:modified"
+        );
+
+        // Overload source (raw_body) differs → state:modified.
+        let c = make_function("SELECT 1", "SELECT {{ x }}");
+        let d = make_function("SELECT 1", "SELECT {{ y }}");
+        assert!(
+            !c.has_same_content(&d, AdapterType::Snowflake),
+            "an overload raw_body change must flag the function as state:modified"
+        );
+    }
+
     fn seed_with_paths(name: &str, original_file_path: &str) -> DbtSeed {
         let mut seed = DbtSeed::default();
         seed.__common_attr__.name = name.to_string();
         seed.__common_attr__.package_name = "pkg".to_string();
-        seed.__common_attr__.path = PathBuf::from(original_file_path);
-        seed.__common_attr__.original_file_path = PathBuf::from(original_file_path);
+        seed.__common_attr__.path = DbtPath::from(original_file_path);
+        seed.__common_attr__.original_file_path = DbtPath::from(original_file_path);
         seed.__base_attr__.alias = name.to_string();
         seed
     }
@@ -6201,8 +7397,8 @@ mod tests {
         let mut source = DbtSource::default();
         source.__common_attr__.name = name.to_string();
         source.__common_attr__.package_name = "pkg".to_string();
-        source.__common_attr__.path = PathBuf::from(original_file_path);
-        source.__common_attr__.original_file_path = PathBuf::from(original_file_path);
+        source.__common_attr__.path = DbtPath::from(original_file_path);
+        source.__common_attr__.original_file_path = DbtPath::from(original_file_path);
         source.__base_attr__.alias = name.to_string();
         source
     }
@@ -6240,8 +7436,8 @@ mod tests {
         let mut exposure = DbtExposure::default();
         exposure.__common_attr__.name = name.to_string();
         exposure.__common_attr__.package_name = "pkg".to_string();
-        exposure.__common_attr__.path = PathBuf::from(original_file_path);
-        exposure.__common_attr__.original_file_path = PathBuf::from(original_file_path);
+        exposure.__common_attr__.path = DbtPath::from(original_file_path);
+        exposure.__common_attr__.original_file_path = DbtPath::from(original_file_path);
         exposure.__base_attr__.alias = name.to_string();
         exposure
     }
@@ -6276,8 +7472,8 @@ mod tests {
         let mut metric = DbtMetric::default();
         metric.__common_attr__.name = name.to_string();
         metric.__common_attr__.package_name = "pkg".to_string();
-        metric.__common_attr__.path = PathBuf::from(original_file_path);
-        metric.__common_attr__.original_file_path = PathBuf::from(original_file_path);
+        metric.__common_attr__.path = DbtPath::from(original_file_path);
+        metric.__common_attr__.original_file_path = DbtPath::from(original_file_path);
         metric.__base_attr__.alias = name.to_string();
         metric
     }
@@ -6312,8 +7508,8 @@ mod tests {
         let mut saved_query = DbtSavedQuery::default();
         saved_query.__common_attr__.name = name.to_string();
         saved_query.__common_attr__.package_name = "pkg".to_string();
-        saved_query.__common_attr__.path = PathBuf::from(original_file_path);
-        saved_query.__common_attr__.original_file_path = PathBuf::from(original_file_path);
+        saved_query.__common_attr__.path = DbtPath::from(original_file_path);
+        saved_query.__common_attr__.original_file_path = DbtPath::from(original_file_path);
         saved_query.__base_attr__.alias = name.to_string();
         saved_query
     }
@@ -6348,8 +7544,8 @@ mod tests {
         let mut operation = DbtOperation::default();
         operation.__common_attr__.name = name.to_string();
         operation.__common_attr__.package_name = "pkg".to_string();
-        operation.__common_attr__.path = PathBuf::from("hooks").join(format!("{name}.sql"));
-        operation.__common_attr__.original_file_path = PathBuf::from(original_file_path);
+        operation.__common_attr__.path = DbtPath::from("hooks").join(format!("{name}.sql"));
+        operation.__common_attr__.original_file_path = DbtPath::from(original_file_path);
         operation
     }
 
@@ -6387,8 +7583,8 @@ mod tests {
         DbtMacro {
             name: name.to_string(),
             package_name: "pkg".to_string(),
-            path: PathBuf::from(original_file_path),
-            original_file_path: PathBuf::from(original_file_path),
+            path: DbtPath::from(original_file_path),
+            original_file_path: DbtPath::from(original_file_path),
             ..Default::default()
         }
     }
@@ -6438,7 +7634,59 @@ mod tests {
             snapshot
                 .get_node_path(NodePathKind::Executable, in_dir, out_dir)
                 .as_ref(),
-            Path::new("target/run/pkg/snapshots/snap_collide.sql/snapshots/snap_non_matching.sql")
+            Path::new("target/run/pkg/snapshots/snap_collide.sql/snap_non_matching.sql")
+        );
+    }
+
+    /// Two `{% snapshot %}` blocks in one file: the one whose name matches the filename would
+    /// take the one-to-one branch of `get_target_write_path` and land on a flat file, while its
+    /// sibling needs that same path to be a directory. Both compiled and run paths must nest.
+    ///
+    /// The same nesting is what dbt-core v1 writes, so a `target/` directory left behind by v1
+    /// is reusable by Fusion instead of blowing up with EISDIR (dbt-core#15692).
+    #[test]
+    fn colliding_snapshots_in_one_file_both_nest_under_the_source_file() {
+        let in_dir = Path::new("/workspace");
+        let out_dir = Path::new("/workspace/target");
+
+        // Name matches the source filename — the case that used to produce a flat file.
+        let matching = snapshot_with_paths("snaps", "snapshots/snaps.sql", "snapshots/snaps.sql");
+        // Sibling block in the same file — always took the nested branch.
+        let sibling = snapshot_with_paths("other", "snapshots/other.sql", "snapshots/snaps.sql");
+
+        for (snapshot, name) in [(&matching, "snaps"), (&sibling, "other")] {
+            assert_eq!(
+                snapshot.get_node_path_abs(NodePathKind::Compiled, in_dir, out_dir),
+                PathBuf::from(format!(
+                    "/workspace/target/compiled/pkg/snapshots/snaps.sql/{name}.sql"
+                )),
+            );
+            assert_eq!(
+                snapshot
+                    .get_node_path(NodePathKind::Executable, in_dir, out_dir)
+                    .as_ref(),
+                Path::new(&format!("target/run/pkg/snapshots/snaps.sql/{name}.sql")),
+            );
+        }
+    }
+
+    /// An `alias` config must not move the run artifact: dbt-core derives snapshot write paths
+    /// from `name`, never the alias, and `target/run` has to mirror `target/compiled`.
+    #[test]
+    fn snapshot_run_path_ignores_alias() {
+        let mut snapshot =
+            snapshot_with_paths("my_snap", "snapshots/my_snap.sql", "snapshots/my_snap.sql");
+        snapshot.__base_attr__.alias = "aliased_elsewhere".to_string();
+
+        assert_eq!(
+            snapshot
+                .get_node_path(
+                    NodePathKind::Executable,
+                    Path::new("/workspace"),
+                    Path::new("/workspace/target")
+                )
+                .as_ref(),
+            Path::new("target/run/pkg/snapshots/my_snap.sql/my_snap.sql")
         );
     }
 
@@ -6458,7 +7706,7 @@ mod tests {
             out_dir,
             "snapshots/snapshots.yml",
             "target/compiled/pkg/snapshots/snapshots.yml/daily_orders.sql",
-            "target/run/pkg/snapshots/snapshots.yml/snapshots/daily_orders.sql",
+            "target/run/pkg/snapshots/snapshots.yml/daily_orders.sql",
         );
 
         let legacy_sql_snapshot = snapshot_with_paths(
@@ -6472,7 +7720,7 @@ mod tests {
             out_dir,
             "snapshots/snap_collide.sql",
             "target/compiled/pkg/snapshots/snap_collide.sql/snap_non_matching.sql",
-            "target/run/pkg/snapshots/snap_collide.sql/snapshots/snap_non_matching.sql",
+            "target/run/pkg/snapshots/snap_collide.sql/snap_non_matching.sql",
         );
     }
 
@@ -6751,6 +7999,81 @@ mod tests {
         ));
     }
 
+    /// The freshness path moved from passing `&source.deprecated_config` to
+    /// `&node.serialized_config()`, which runs the config through `to_value` one
+    /// extra time. A source's `config` dict is Jinja-visible while rendering
+    /// `loaded_at_query` and `collect_freshness`, and `SourceConfig` carries a
+    /// `Verbatim`, an `Omissible`, and a custom `serialize_with`, so the extra hop
+    /// has to be a no-op.
+    #[test]
+    fn source_serialized_config_matches_direct_config_serialization() {
+        use dbt_common::serde_utils::Omissible;
+
+        use crate::schemas::common::{FreshnessDefinition, FreshnessPeriod, FreshnessRules};
+        use dbt_yaml::Verbatim;
+
+        let cases = [
+            // `freshness` omitted entirely, `meta` unset (hits serialize_none_as_empty_map).
+            Omissible::Omitted,
+            // Explicit `freshness: null`, i.e. opted out.
+            Omissible::Present(None),
+            Omissible::Present(Some(FreshnessDefinition {
+                warn_after: Some(FreshnessRules {
+                    count: Some(12),
+                    period: Some(FreshnessPeriod::hour),
+                }),
+                filter: Some("id > 0".to_string()),
+                ..Default::default()
+            })),
+        ];
+
+        for freshness in cases {
+            let mut source = DbtSource::default();
+            source.deprecated_config.enabled = Some(true);
+            source.deprecated_config.meta = None;
+            source.deprecated_config.freshness = freshness;
+            source.deprecated_config.loaded_at_field = Some("updated_at".to_string());
+            source.deprecated_config.loaded_at_query =
+                Verbatim::from(Some("select max(updated_at) from {{ this }}".to_string()));
+
+            let direct = dbt_yaml::to_value(&source.deprecated_config).unwrap();
+            let via_trait = dbt_yaml::to_value(source.serialized_config()).unwrap();
+            assert_eq!(
+                direct, via_trait,
+                "serialized_config() is not a no-op; the Jinja-visible source config changed shape"
+            );
+        }
+    }
+
+    #[test]
+    fn test_alias_config_equal_treats_generated_alias_as_unchanged() {
+        let generated =
+            Some("dbt_utils_unique_combination_o_f03ffd6673790704c4a0250ea2d96410".to_string());
+
+        assert!(test_alias_config_equal(
+            None,
+            generated.as_deref(),
+            "dbt_utils_unique_combination_o_f03ffd6673790704c4a0250ea2d96410",
+            "dbt_utils_unique_combination_o_f03ffd6673790704c4a0250ea2d96410",
+        ));
+        assert!(test_alias_config_equal(
+            generated.as_deref(),
+            None,
+            "dbt_utils_unique_combination_o_f03ffd6673790704c4a0250ea2d96410",
+            "dbt_utils_unique_combination_o_f03ffd6673790704c4a0250ea2d96410",
+        ));
+    }
+
+    #[test]
+    fn test_alias_config_equal_detects_changed_resolved_alias() {
+        assert!(!test_alias_config_equal(
+            None,
+            Some("old_alias"),
+            "new_alias",
+            "old_alias",
+        ));
+    }
+
     #[test]
     fn test_deserialize_wo_meta() {
         let config: YmlValue = dbt_yaml::from_str(
@@ -6764,6 +8087,182 @@ mod tests {
         if let Err(err) = config {
             panic!("Could not deserialize and failed with the following error: {err}");
         }
+    }
+
+    /// Parse and run both consult this predicate, so its matrix lives here and nowhere else.
+    #[test]
+    fn bigquery_managed_iceberg_table_classification() {
+        use crate::schemas::common::DbtMaterialization;
+        use crate::schemas::dbt_catalogs::DbtCatalogs;
+        use dbt_common::ErrorCode;
+
+        let value: dbt_yaml::Value = dbt_yaml::from_str(
+            r#"
+catalogs:
+  - name: bq
+    type: biglake_metastore
+    table_format: iceberg
+    config:
+      bigquery:
+        external_volume: gs://example-bucket
+        file_format: parquet
+  - name: runtime
+    type: biglake_metastore
+    table_format: iceberg
+    config:
+      bigquery:
+        lakehouse_catalog: example-catalog
+        file_format: parquet
+"#,
+        )
+        .unwrap();
+        let catalogs = DbtCatalogs::new(value.as_mapping().unwrap().clone(), value.span().clone());
+
+        for (name, format, materialized, readable) in [
+            (Some("bq"), None, DbtMaterialization::Table, true),
+            (Some(" bq "), None, DbtMaterialization::Table, true),
+            (Some("bq"), None, DbtMaterialization::Incremental, true),
+            (
+                Some("bq"),
+                None,
+                DbtMaterialization::MaterializedView,
+                false,
+            ),
+            (Some("runtime"), None, DbtMaterialization::Table, false),
+            (None, None, DbtMaterialization::Table, false),
+            (None, Some("iceberg"), DbtMaterialization::Table, true),
+            (Some("unknown"), None, DbtMaterialization::Table, false),
+            (
+                Some("unknown"),
+                Some("iceberg"),
+                DbtMaterialization::Table,
+                false,
+            ),
+            (
+                Some("none"),
+                Some("iceberg"),
+                DbtMaterialization::Table,
+                true,
+            ),
+            (Some("bq"), Some("iceberg"), DbtMaterialization::View, false),
+            (
+                Some("bq"),
+                Some("iceberg"),
+                DbtMaterialization::Ephemeral,
+                false,
+            ),
+        ] {
+            let mut model = DbtModel::default();
+            model.__base_attr__.adapter = AdapterType::Bigquery;
+            model.__model_attr__.catalog_name = name.map(str::to_string);
+            model.__model_attr__.table_format = format.map(str::to_string);
+            model.__base_attr__.materialized = materialized.clone();
+            assert_eq!(
+                model
+                    .is_bigquery_managed_iceberg_table(Some(&catalogs))
+                    .unwrap(),
+                readable,
+                "{name:?} {format:?} {materialized:?}"
+            );
+        }
+
+        let mut bare = DbtModel::default();
+        bare.__base_attr__.adapter = AdapterType::Bigquery;
+        bare.__base_attr__.materialized = DbtMaterialization::Table;
+        bare.__model_attr__.table_format = Some("iceberg".into());
+        assert!(
+            bare.is_bigquery_managed_iceberg_table(None).unwrap(),
+            "a BigQuery Iceberg table does not need catalogs.yml"
+        );
+
+        let mut invalid = bare.clone();
+        invalid.__common_attr__.unique_id = "model.test.invalid_upstream".into();
+        invalid.__model_attr__.table_format = Some("invalid_format".into());
+        let err = invalid.is_bigquery_managed_iceberg_table(None).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidConfig);
+        let message = err.to_string();
+        assert!(message.contains("'invalid_format'"), "{message}");
+        assert!(message.contains("model.test.invalid_upstream"), "{message}");
+
+        bare.__common_attr__.language = Some("python".into());
+        assert!(
+            !bare
+                .is_bigquery_managed_iceberg_table(Some(&catalogs))
+                .unwrap(),
+            "a BigQuery Python model does not use table_format to write Iceberg"
+        );
+
+        // The adapter is part of the predicate: a Snowflake model declaring the same Iceberg
+        // catalog is not a BigQuery-managed table.
+        let mut snowflake = DbtModel::default();
+        snowflake.__base_attr__.adapter = AdapterType::Snowflake;
+        snowflake.__model_attr__.catalog_name = Some("bq".into());
+        snowflake.__base_attr__.materialized = DbtMaterialization::Table;
+        assert!(
+            !snowflake
+                .is_bigquery_managed_iceberg_table(Some(&catalogs))
+                .unwrap()
+        );
+    }
+
+    fn model_with_freshness(freshness: Option<ModelFreshness>) -> DbtModel {
+        let mut model = DbtModel::default();
+        model.__model_attr__.freshness = freshness;
+        model
+    }
+
+    #[test]
+    fn has_freshness_false_when_unset_or_build_after_only() {
+        assert!(!model_with_freshness(None).has_freshness());
+
+        let build_after_only = ModelFreshness {
+            build_after: Some(ModelFreshnessRules {
+                count: Some(1),
+                period: Some(FreshnessPeriod::day),
+                updates_on: None,
+            }),
+            ..Default::default()
+        };
+        assert!(!model_with_freshness(Some(build_after_only)).has_freshness());
+    }
+
+    #[test]
+    fn has_freshness_false_when_rule_object_is_empty() {
+        let empty_warn = ModelFreshness {
+            warn_after: Some(FreshnessRules::default()),
+            ..Default::default()
+        };
+        assert!(!model_with_freshness(Some(empty_warn)).has_freshness());
+
+        let empty_error = ModelFreshness {
+            error_after: Some(FreshnessRules::default()),
+            ..Default::default()
+        };
+        assert!(!model_with_freshness(Some(empty_error)).has_freshness());
+    }
+
+    #[test]
+    fn has_freshness_true_when_warn_after_set() {
+        let freshness = ModelFreshness {
+            warn_after: Some(FreshnessRules {
+                count: Some(24),
+                period: Some(FreshnessPeriod::hour),
+            }),
+            ..Default::default()
+        };
+        assert!(model_with_freshness(Some(freshness)).has_freshness());
+    }
+
+    #[test]
+    fn has_freshness_true_when_error_after_set() {
+        let freshness = ModelFreshness {
+            error_after: Some(FreshnessRules {
+                count: Some(48),
+                period: Some(FreshnessPeriod::hour),
+            }),
+            ..Default::default()
+        };
+        assert!(model_with_freshness(Some(freshness)).has_freshness());
     }
 
     mod optional_string_vecs_equal_tests {
@@ -7104,11 +8603,462 @@ mod tests {
             ));
         }
     }
+
+    fn not_null_constraint(flag: Option<bool>) -> Constraint {
+        Constraint {
+            type_: ConstraintType::NotNull,
+            warn_unsupported: flag,
+            warn_unenforced: flag,
+            ..Default::default()
+        }
+    }
+
+    fn col(name: &str, data_type: &str, description: &str, c: Vec<Constraint>) -> Arc<DbtColumn> {
+        Arc::new(DbtColumn {
+            name: name.to_string(),
+            data_type: Some(data_type.to_string()),
+            description: Some(description.to_string()),
+            constraints: c,
+            ..Default::default()
+        })
+    }
+
+    fn model_with_columns(columns: Vec<Arc<DbtColumn>>) -> DbtModel {
+        let mut m = DbtModel::default();
+        m.__base_attr__.materialized = DbtMaterialization::Table;
+        m.__base_attr__.columns = columns;
+        m
+    }
+
+    #[test]
+    fn contract_description_change_is_not_column_removed() {
+        let old = model_with_columns(vec![col("id", "int", "old", vec![])]);
+        let new = model_with_columns(vec![col("id", "int", "new", vec![])]);
+        let c = new.column_contract_changes(&old, AdapterType::DuckDB);
+        assert!(c.columns_removed.is_empty());
+        assert!(c.column_type_changes.is_empty());
+    }
+
+    #[test]
+    fn contract_removed_column_is_reported() {
+        let old = model_with_columns(vec![
+            col("id", "int", "", vec![]),
+            col("x", "int", "", vec![]),
+        ]);
+        let new = model_with_columns(vec![col("id", "int", "", vec![])]);
+        assert_eq!(
+            new.column_contract_changes(&old, AdapterType::DuckDB)
+                .columns_removed,
+            vec!["x"]
+        );
+    }
+
+    #[test]
+    fn contract_data_type_change_is_reported() {
+        let old = model_with_columns(vec![col("id", "int", "", vec![])]);
+        let new = model_with_columns(vec![col("id", "text", "", vec![])]);
+        let c = new.column_contract_changes(&old, AdapterType::DuckDB);
+        assert!(c.columns_removed.is_empty());
+        assert_eq!(c.column_type_changes.len(), 1);
+        assert_eq!(c.column_type_changes[0]["previous_column_type"], "int");
+        assert_eq!(c.column_type_changes[0]["current_column_type"], "text");
+    }
+
+    #[test]
+    fn contract_removed_column_constraint_is_reported() {
+        let old = model_with_columns(vec![col("id", "int", "", vec![not_null_constraint(None)])]);
+        let new = model_with_columns(vec![col("id", "int", "", vec![])]);
+        let c = new.column_contract_changes(&old, AdapterType::DuckDB);
+        assert!(c.columns_removed.is_empty());
+        assert_eq!(c.enforced_column_constraint_removed.len(), 1);
+        assert!(c.column_constraints_exist);
+    }
+
+    #[test]
+    fn contract_constraint_unset_flags_equal_default_true_flags() {
+        let old = model_with_columns(vec![col("id", "int", "", vec![not_null_constraint(None)])]);
+        let new = model_with_columns(vec![col(
+            "id",
+            "int",
+            "",
+            vec![not_null_constraint(Some(true))],
+        )]);
+        assert!(
+            new.column_contract_changes(&old, AdapterType::DuckDB)
+                .enforced_column_constraint_removed
+                .is_empty()
+        );
+    }
+
+    fn enforced(mut m: DbtModel) -> DbtModel {
+        m.__model_attr__.contract = Some(DbtContract {
+            enforced: true,
+            ..Default::default()
+        });
+        m
+    }
+
+    #[test]
+    fn same_contract_without_checksums_compares_contract_fields() {
+        let base = || vec![col("id", "int", "old", vec![not_null_constraint(None)])];
+        let old = enforced(model_with_columns(base()));
+        let same =
+            |cols| enforced(model_with_columns(cols)).same_contract(&old, AdapterType::DuckDB);
+
+        assert!(same(base()));
+        assert!(same(vec![col(
+            "id",
+            "int",
+            "new",
+            vec![not_null_constraint(None)]
+        )]));
+        assert!(same(vec![col(
+            "id",
+            "int",
+            "old",
+            vec![not_null_constraint(Some(true))]
+        )]));
+        assert!(!same(vec![col("id", "int", "old", vec![])]));
+        assert!(!same(vec![col(
+            "id",
+            "bigint",
+            "old",
+            vec![not_null_constraint(None)]
+        )]));
+        let mut added = base();
+        added.push(col("x", "int", "", vec![]));
+        assert!(!same(added));
+    }
+
+    #[test]
+    fn same_contract_uses_checksums_when_both_present() {
+        let with_checksum = |cols| {
+            let mut m = enforced(model_with_columns(cols));
+            m.__model_attr__.contract.as_mut().unwrap().checksum =
+                Some(Box::new(YmlValue::string("abc".to_string())));
+            m
+        };
+        let old = with_checksum(vec![col("id", "int", "", vec![])]);
+        let new = with_checksum(vec![col("id", "bigint", "", vec![])]);
+        assert!(new.same_contract(&old, AdapterType::DuckDB));
+    }
+
+    #[test]
+    fn contract_data_type_change_ignores_case_and_size() {
+        let old = model_with_columns(vec![
+            col("a", "INT", "", vec![]),
+            col("b", "varchar(3)", "", vec![]),
+        ]);
+        let new = model_with_columns(vec![
+            col("a", "int", "", vec![]),
+            col("b", "VARCHAR(10)", "", vec![]),
+        ]);
+        assert!(
+            new.column_contract_changes(&old, AdapterType::DuckDB)
+                .column_type_changes
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn contract_removed_constraint_reported_only_when_enforced_by_adapter() {
+        let pk = Constraint {
+            type_: ConstraintType::PrimaryKey,
+            ..Default::default()
+        };
+        let old = model_with_columns(vec![col("id", "int", "", vec![pk])]);
+        let new = model_with_columns(vec![col("id", "int", "", vec![])]);
+        assert!(
+            new.column_contract_changes(&old, AdapterType::DuckDB)
+                .enforced_column_constraint_removed
+                .is_empty()
+        );
+        assert!(
+            new.column_contract_changes(&old, AdapterType::Trino)
+                .enforced_column_constraint_removed
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn contract_removed_unnamed_constraint_has_no_name() {
+        let old = model_with_columns(vec![col("id", "int", "", vec![not_null_constraint(None)])]);
+        let new = model_with_columns(vec![col("id", "int", "", vec![])]);
+        let removed = &new
+            .column_contract_changes(&old, AdapterType::DuckDB)
+            .enforced_column_constraint_removed[0];
+        assert!(!removed.contains_key("constraint_name"));
+        assert_eq!(
+            removed["constraint_type"],
+            YmlValue::string("not_null".to_string())
+        );
+    }
+
+    #[test]
+    fn constraint_flags_none_equals_some_true_but_not_some_false() {
+        assert!(constraint_equal(
+            &not_null_constraint(None),
+            &not_null_constraint(Some(true))
+        ));
+        assert!(!constraint_equal(
+            &not_null_constraint(Some(false)),
+            &not_null_constraint(None)
+        ));
+        assert!(!constraint_equal(
+            &not_null_constraint(Some(false)),
+            &not_null_constraint(Some(true))
+        ));
+    }
+
+    #[test]
+    fn constraint_to_columns_none_equals_empty() {
+        let with_to_columns = |to_columns| Constraint {
+            to_columns,
+            ..not_null_constraint(None)
+        };
+        assert!(constraint_equal(
+            &with_to_columns(None),
+            &with_to_columns(Some(vec![]))
+        ));
+        assert!(!constraint_equal(
+            &with_to_columns(None),
+            &with_to_columns(Some(vec!["id".to_string()]))
+        ));
+    }
+
+    #[test]
+    fn constraint_foreign_key_to_ignored_when_rendered() {
+        let fk = |to: &str| Constraint {
+            type_: ConstraintType::ForeignKey,
+            to: Some(dbt_yaml::Spanned::new(to.to_string())),
+            ..Default::default()
+        };
+        assert!(constraint_equal(
+            &fk("ref('parent')"),
+            &fk("\"db\".\"schema\".\"parent\"")
+        ));
+        assert!(!constraint_equal(&fk("ref('parent')"), &fk("ref('other')")));
+        assert!(!constraint_equal(
+            &fk("ref('parent')"),
+            &Constraint {
+                to: None,
+                ..fk("ref('parent')")
+            }
+        ));
+    }
+
+    #[test]
+    fn model_constraint_columns_none_equals_empty() {
+        let mc = |columns| ModelConstraint {
+            type_: ConstraintType::Check,
+            expression: Some("id > 0".to_string()),
+            columns,
+            ..Default::default()
+        };
+        assert!(model_constraint_equal(&mc(None), &mc(Some(vec![]))));
+        assert!(!model_constraint_equal(
+            &mc(None),
+            &mc(Some(vec!["id".to_string()]))
+        ));
+    }
+
+    #[test]
+    fn model_constraint_flags_none_equals_some_true_but_not_some_false() {
+        let mc = |flag| ModelConstraint {
+            type_: ConstraintType::PrimaryKey,
+            columns: Some(vec!["id".to_string()]),
+            warn_unsupported: flag,
+            warn_unenforced: flag,
+            ..Default::default()
+        };
+        assert!(model_constraint_equal(&mc(None), &mc(Some(true))));
+        assert!(!model_constraint_equal(&mc(Some(false)), &mc(None)));
+    }
+
+    fn with_model_constraints(
+        mut m: DbtModel,
+        materialized: DbtMaterialization,
+        constraints: Vec<ModelConstraint>,
+    ) -> DbtModel {
+        m.__base_attr__.materialized = materialized;
+        m.__model_attr__.constraints = constraints;
+        m
+    }
+
+    fn check_constraint(expression: &str) -> ModelConstraint {
+        ModelConstraint {
+            type_: ConstraintType::Check,
+            expression: Some(expression.to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn same_contract_model_constraint_change_detected_only_when_enforced_by_materialization() {
+        let cols = || vec![col("id", "int", "", vec![])];
+        let build = |materialized, constraints| {
+            with_model_constraints(
+                enforced(model_with_columns(cols())),
+                materialized,
+                constraints,
+            )
+        };
+        for (materialized, expect_same) in [
+            (DbtMaterialization::Table, false),
+            (DbtMaterialization::Incremental, false),
+            (DbtMaterialization::View, true),
+        ] {
+            let old = build(materialized.clone(), vec![check_constraint("id > 0")]);
+            let changed = build(materialized.clone(), vec![check_constraint("id > 1")]);
+            let removed = build(materialized.clone(), vec![]);
+            assert_eq!(
+                changed.same_contract(&old, AdapterType::DuckDB),
+                expect_same,
+                "changed expression on {materialized}"
+            );
+            assert_eq!(
+                removed.same_contract(&old, AdapterType::DuckDB),
+                expect_same,
+                "removed constraint on {materialized}"
+            );
+            assert!(old.same_contract(&old, AdapterType::DuckDB));
+        }
+    }
+
+    #[test]
+    fn same_contract_materialization_change_detected() {
+        let build = |materialized, constraints| {
+            with_model_constraints(
+                enforced(model_with_columns(vec![col("id", "int", "", vec![])])),
+                materialized,
+                constraints,
+            )
+        };
+        let old_table = build(DbtMaterialization::Table, vec![check_constraint("id > 0")]);
+        let same = |new: &DbtModel, old: &DbtModel| new.same_contract(old, AdapterType::DuckDB);
+
+        assert!(same(&old_table, &old_table));
+        let incremental = build(
+            DbtMaterialization::Incremental,
+            vec![check_constraint("id > 0")],
+        );
+        assert!(!same(&incremental, &old_table));
+        let view = build(DbtMaterialization::View, vec![check_constraint("id > 0")]);
+        assert!(!same(&view, &old_table));
+    }
+
+    #[test]
+    fn same_contract_breaking_change_returns_false_for_versioned_and_unversioned() {
+        let mut new = enforced(model_with_columns(vec![col("id", "int", "", vec![])]));
+        let old = enforced(model_with_columns(vec![
+            col("id", "int", "", vec![]),
+            col("x", "int", "", vec![]),
+        ]));
+        assert!(!new.is_versioned());
+        assert!(!new.same_contract(&old, AdapterType::DuckDB));
+
+        new.__model_attr__.version = Some(crate::schemas::serde::StringOrInteger::Integer(1));
+        assert!(new.is_versioned());
+        assert!(!new.same_contract(&old, AdapterType::DuckDB));
+    }
+
+    #[test]
+    fn contract_removed_foreign_key_is_breaking_only_where_enforced() {
+        let fk = Constraint {
+            type_: ConstraintType::ForeignKey,
+            ..Default::default()
+        };
+        let old = enforced(model_with_columns(vec![col("id", "int", "", vec![fk])]));
+        let new = enforced(model_with_columns(vec![col("id", "int", "", vec![])]));
+
+        let snowflake = new.column_contract_changes(&old, AdapterType::Snowflake);
+        assert!(snowflake.enforced_column_constraint_removed.is_empty());
+        assert!(snowflake.column_constraints_exist);
+        assert!(!new.same_contract(&old, AdapterType::Snowflake));
+
+        let postgres = new.column_contract_changes(&old, AdapterType::Postgres);
+        assert_eq!(postgres.enforced_column_constraint_removed.len(), 1);
+    }
+
+    #[test]
+    fn contract_removed_not_null_is_breaking_on_snowflake() {
+        let old = enforced(model_with_columns(vec![col(
+            "id",
+            "int",
+            "",
+            vec![not_null_constraint(None)],
+        )]));
+        let new = enforced(model_with_columns(vec![col("id", "int", "", vec![])]));
+        let c = new.column_contract_changes(&old, AdapterType::Snowflake);
+        assert_eq!(c.enforced_column_constraint_removed.len(), 1);
+    }
+
+    #[test]
+    fn constraint_warn_flags_default_true_when_omitted() {
+        let c: Constraint = dbt_yaml::from_str("type: not_null").unwrap();
+        assert_eq!(c.warn_unsupported, Some(true));
+        assert_eq!(c.warn_unenforced, Some(true));
+        let c: Constraint =
+            dbt_yaml::from_str("type: not_null\nwarn_unsupported: false\nwarn_unenforced: false")
+                .unwrap();
+        assert_eq!(c.warn_unsupported, Some(false));
+        assert_eq!(c.warn_unenforced, Some(false));
+        let m: ModelConstraint = dbt_yaml::from_str("type: primary_key").unwrap();
+        assert_eq!(m.warn_unsupported, Some(true));
+        assert_eq!(m.warn_unenforced, Some(true));
+    }
+
+    #[test]
+    fn adapter_attr_from_lazy_config_matches_built_config() {
+        use super::AdapterAttr;
+        use crate::schemas::project::WarehouseSpecificNodeConfig;
+        use crate::schemas::project::configs::common::LazyWarehouseSpecificNodeConfig;
+        use strum::IntoEnumIterator;
+
+        let set = WarehouseSpecificNodeConfig {
+            transient: Some(true),
+            labels_from_meta: Some(true),
+            backup: Some(true),
+            use_uniform: Some(true),
+            ..Default::default()
+        };
+        for adapter_type in AdapterType::iter() {
+            for config in [WarehouseSpecificNodeConfig::default(), set.clone()] {
+                let built = AdapterAttr::build(&config, adapter_type);
+                let lazy = AdapterAttr::from_lazy_config_and_dialect(
+                    &LazyWarehouseSpecificNodeConfig::from(config),
+                    adapter_type,
+                );
+                assert_eq!(
+                    serde_json::to_value(&built).unwrap(),
+                    serde_json::to_value(&lazy).unwrap(),
+                    "{adapter_type}"
+                );
+            }
+
+            let unset = || {
+                AdapterAttr::from_lazy_config_and_dialect(
+                    &LazyWarehouseSpecificNodeConfig::default(),
+                    adapter_type,
+                )
+            };
+            let ptrs = |attr: &AdapterAttr| {
+                (
+                    attr.snowflake_attr.as_ref().map(Arc::as_ptr),
+                    attr.databricks_attr.as_ref().map(Arc::as_ptr),
+                    attr.bigquery_attr.as_ref().map(Arc::as_ptr),
+                    attr.redshift_attr.as_ref().map(Arc::as_ptr),
+                )
+            };
+            assert_eq!(ptrs(&unset()), ptrs(&unset()), "{adapter_type}");
+        }
+    }
 }
 
 #[skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+#[derive(dbt_proc_macros::JinjaNodeFields)]
 pub struct DbtAnalysis {
     pub __common_attr__: CommonAttributes,
 
@@ -7126,12 +9076,20 @@ pub struct DbtAnalysis {
 #[skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+#[derive(dbt_proc_macros::JinjaNodeFields)]
 pub struct DbtAnalysisAttr {
     // Analysis nodes have minimal attributes since they're for ad-hoc querying
     // Most functionality comes from the base attributes and config
 }
 
 impl InternalDbtNode for DbtAnalysis {
+    fn into_jinja_fields(self: Arc<Self>) -> Arc<dyn crate::jinja_node::JinjaNodeFields> {
+        self
+    }
+    fn clone_node(&self) -> Box<dyn InternalDbtNode> {
+        Box::new(Clone::clone(self))
+    }
+
     fn common(&self) -> &CommonAttributes {
         &self.__common_attr__
     }
@@ -7152,6 +9110,11 @@ impl InternalDbtNode for DbtAnalysis {
         NodeType::Analysis
     }
 
+    /// Analysis-phase errors on an analysis cite its compiled SQL under `target/compiled/`.
+    fn error_path_kind(&self, phase: ExecutionPhase) -> NodePathKind {
+        phase.into()
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -7169,41 +9132,25 @@ impl InternalDbtNode for DbtAnalysis {
             let other_config = &other_analysis.deprecated_config;
 
             let enabled_eq = self_config.enabled == other_config.enabled;
-            // Treat None as equivalent to Some(default) so that old manifests
-            // that serialized null (before apply_resolve_defaults ran for analyses)
-            // do not produce false-positive state:modified detections.
-            let default_sa = StaticAnalysisKind::default();
-            let static_analysis_eq =
-                match (&self_config.static_analysis, &other_config.static_analysis) {
-                    (None, None) => true,
-                    (None, Some(v)) | (Some(v), None) => **v == default_sa,
-                    (Some(a), Some(b)) => a == b,
-                };
+            // `static_analysis` is a Fusion-only, invocation-driven value (e.g. set by
+            // `--static-analysis`) with no dbt-core equivalent, so it can never be a
+            // legitimate dbt-core `state:modified` trigger and is deliberately excluded
+            // from this comparison (see `base_config_excluded_keys`, parity-exclude).
 
-            let result = enabled_eq && static_analysis_eq;
+            let result = enabled_eq;
 
             if !result {
                 log_state_mod_diff(
                     &self.__common_attr__.unique_id,
                     "analysis_config",
-                    [
-                        (
-                            "enabled",
-                            enabled_eq,
-                            Some((
-                                format!("{:?}", &self_config.enabled),
-                                format!("{:?}", &other_config.enabled),
-                            )),
-                        ),
-                        (
-                            "static_analysis",
-                            static_analysis_eq,
-                            Some((
-                                format!("{:?}", &self_config.static_analysis),
-                                format!("{:?}", &other_config.static_analysis),
-                            )),
-                        ),
-                    ],
+                    [(
+                        "enabled",
+                        enabled_eq,
+                        Some((
+                            format!("{:?}", &self_config.enabled),
+                            format!("{:?}", &other_config.enabled),
+                        )),
+                    )],
                 );
             }
 
@@ -7215,7 +9162,22 @@ impl InternalDbtNode for DbtAnalysis {
 
     fn has_same_content(&self, other: &dyn InternalDbtNode, _adapter_type: AdapterType) -> bool {
         if let Some(other_analysis) = other.as_any().downcast_ref::<DbtAnalysis>() {
-            self.__common_attr__.checksum == other_analysis.__common_attr__.checksum
+            let same = self.__common_attr__.checksum == other_analysis.__common_attr__.checksum;
+            if !same {
+                log_state_mod_diff(
+                    &self.__common_attr__.unique_id,
+                    "analysis_content",
+                    [(
+                        "content",
+                        false,
+                        Some((
+                            self.__common_attr__.checksum.to_checksum_string(),
+                            other_analysis.__common_attr__.checksum.to_checksum_string(),
+                        )),
+                    )],
+                );
+            }
+            same
         } else {
             false
         }
@@ -7227,8 +9189,8 @@ impl InternalDbtNode for DbtAnalysis {
 }
 
 impl InternalDbtNodeAttributes for DbtAnalysis {
-    fn static_analysis(&self) -> Spanned<StaticAnalysisKind> {
-        self.__base_attr__.static_analysis.clone()
+    fn static_analysis(&self) -> &Spanned<StaticAnalysisKind> {
+        &self.__base_attr__.static_analysis
     }
 
     fn set_quoting(&mut self, quoting: ResolvedQuoting) {
@@ -7265,6 +9227,7 @@ mod seed_has_same_content_tests {
     use std::path::PathBuf;
 
     use dbt_adapter_core::AdapterType;
+    use dbt_common::path::DbtPath;
 
     use crate::schemas::common::{DbtChecksum, DbtChecksumObject};
     use crate::schemas::nodes::{CommonAttributes, DbtSeed, DbtSeedAttr, InternalDbtNode};
@@ -7299,8 +9262,8 @@ mod seed_has_same_content_tests {
                 name: "demo_seed".to_string(),
                 package_name: "test".to_string(),
                 fqn: vec!["test".to_string(), "demo_seed".to_string()],
-                path: PathBuf::from("seeds/demo_seed.csv"),
-                original_file_path: PathBuf::from("seeds/demo_seed.csv"),
+                path: DbtPath::from("seeds/demo_seed.csv"),
+                original_file_path: DbtPath::from("seeds/demo_seed.csv"),
                 ..Default::default()
             },
             ..Default::default()
@@ -7317,8 +9280,8 @@ mod seed_has_same_content_tests {
                 name: "demo_seed".to_string(),
                 package_name: "test".to_string(),
                 fqn: vec!["test".to_string(), "demo_seed".to_string()],
-                path: PathBuf::from("seeds/demo_seed.csv"),
-                original_file_path: PathBuf::from("seeds/demo_seed.csv"),
+                path: DbtPath::from("seeds/demo_seed.csv"),
+                original_file_path: DbtPath::from("seeds/demo_seed.csv"),
                 ..Default::default()
             },
             __seed_attr__: DbtSeedAttr {
@@ -7327,6 +9290,39 @@ mod seed_has_same_content_tests {
             },
             ..Default::default()
         }
+    }
+
+    // ─────────────────────────────────────────────────────────────────
+    // DbtSeed::resolve_file_path
+    // ─────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn resolve_file_path_prefers_project_root_over_existing_stale_root_path() {
+        let base = std::env::temp_dir().join(format!(
+            "dbt_seed_resolve_both_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let (new_root, old_root) = (base.join("new"), base.join("old"));
+        std::fs::create_dir_all(new_root.join("seeds")).unwrap();
+        std::fs::create_dir_all(old_root.join("seeds")).unwrap();
+        std::fs::write(new_root.join("seeds/demo_seed.csv"), b"a\n1\n2\n").unwrap();
+        std::fs::write(old_root.join("seeds/demo_seed.csv"), b"a\n1\n").unwrap();
+
+        let seed = seed_with_checksum_and_root(sha256("x"), old_root.clone());
+        assert_eq!(
+            seed.resolve_file_path(&new_root),
+            new_root.join("seeds/demo_seed.csv")
+        );
+
+        // Project copy gone: fall back to root_path.
+        std::fs::remove_file(new_root.join("seeds/demo_seed.csv")).unwrap();
+        assert_eq!(
+            seed.resolve_file_path(&new_root),
+            old_root.join("seeds/demo_seed.csv")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     // ─────────────────────────────────────────────────────────────────
@@ -7454,5 +9450,529 @@ mod seed_has_same_content_tests {
         // Even if the fallback were to run, it cannot conjure a matching hash —
         // `root_path` is None so the filesystem code is skipped entirely.
         assert!(!current.has_same_content(&previous as &dyn InternalDbtNode, AdapterType::DuckDB));
+    }
+
+    /// Guards the coordination between the two data-test config comparisons in
+    /// `check_configs_modified`, which encode the SAME dbt-core `TestConfig` modifier set in two
+    /// different representations that can silently drift:
+    ///   * Stage 1 (unrendered) — `unrendered_configs_eq` iterates `DBTTEST_CONFIG_MODIFIERS`
+    ///     mechanically, so it stays in sync by construction.
+    ///   * Stage 2 (rendered)   — `DbtTest::has_same_config` compares typed config fields BY HAND;
+    ///     nothing links it back to the constant, so adding/removing a modifier in one place without
+    ///     the other is an easy mistake.
+    ///
+    /// For every data-test config key, assert that Stage 2 treats the key as a change IFF the key is
+    /// in `DBTTEST_CONFIG_MODIFIERS`. This is bidirectional: it fails on an add/remove in EITHER
+    /// representation (a modifier only in the constant, or a field compared only in Stage 2).
+    #[test]
+    #[allow(clippy::type_complexity)]
+    fn data_test_modifier_set_agrees_across_stage1_and_stage2() {
+        use super::{DBTTEST_CONFIG_MODIFIERS, DataTestConfig, DbtTest};
+        use crate::schemas::common::{
+            DbtMaterialization, DbtQuoting, Severity, StoreFailuresAs, UpdatesOn,
+        };
+        use crate::schemas::properties::DataTestState;
+        use crate::schemas::serde::StringOrArrayOfStrings;
+
+        // Each case mutates exactly one config field away from its default so that Stage 2's
+        // rendered comparison can observe it. `expected` is derived from the Stage-1 allowlist, so
+        // this table never hard-codes the modifier/non-modifier split — it only has to exercise the
+        // field. When you add a field to `DataTestConfig`, add a case here too; the coverage check
+        // below fails if any `DBTTEST_CONFIG_MODIFIERS` key is left unexercised.
+        let cases: Vec<(&str, Box<dyn Fn(&mut DataTestConfig)>)> = vec![
+            // --- dbt-core `TestConfig` modifiers: MUST count as a change ---
+            ("severity", Box::new(|c| c.severity = Some(Severity::Warn))),
+            ("where", Box::new(|c| c.where_ = Some("id > 0".to_string()))),
+            ("limit", Box::new(|c| c.limit = Some(10))),
+            (
+                "fail_calc",
+                Box::new(|c| c.fail_calc = Some("count(*)".to_string())),
+            ),
+            (
+                "warn_if",
+                Box::new(|c| c.warn_if = Some("!= 0".to_string())),
+            ),
+            (
+                "error_if",
+                Box::new(|c| c.error_if = Some("!= 0".to_string())),
+            ),
+            (
+                "store_failures",
+                Box::new(|c| c.store_failures = Some(true)),
+            ),
+            (
+                "store_failures_as",
+                Box::new(|c| c.store_failures_as = Some(StoreFailuresAs::Table)),
+            ),
+            (
+                "sql_header",
+                Box::new(|c| c.sql_header = Some("set x = 1".to_string())),
+            ),
+            // --- non-modifiers: dbt-core `TestConfig` ignores these, so they must NOT count ---
+            ("enabled", Box::new(|c| c.enabled = Some(false))),
+            (
+                "alias",
+                Box::new(|c| c.alias = Some("an_alias".to_string())),
+            ),
+            (
+                "database",
+                Box::new(|c| c.database = Some("a_db".to_string())),
+            ),
+            ("group", Box::new(|c| c.group = Some("a_group".to_string()))),
+            (
+                "tags",
+                Box::new(|c| {
+                    c.tags = crate::schemas::project::configs::config_merge::Tags(Some(
+                        StringOrArrayOfStrings::String("a_tag".to_string()),
+                    ))
+                }),
+            ),
+            ("full_refresh", Box::new(|c| c.full_refresh = Some(true))),
+            (
+                "materialized",
+                Box::new(|c| c.materialized = Some(DbtMaterialization::View)),
+            ),
+            (
+                "quoting",
+                Box::new(|c| c.quoting = Some(DbtQuoting::default())),
+            ),
+            (
+                "meta",
+                Box::new(|c| {
+                    let mut m = indexmap::IndexMap::new();
+                    m.insert("owner".to_string(), dbt_yaml::to_value("bob").unwrap());
+                    c.meta = Some(m);
+                }),
+            ),
+            // `state` is honored at run time but is deliberately not a `state:modified` modifier
+            // (see the note on `DBTTEST_CONFIG_MODIFIERS`); exercised here to pin it as a non-modifier.
+            (
+                "state",
+                Box::new(|c| {
+                    c.state = Some(DataTestState {
+                        require_fresh_data_from: Some(UpdatesOn::All),
+                        evaluate_volatile_sql: Some(true),
+                        compare_unrendered_code: None,
+                        compare_selected_columns: None,
+                    })
+                }),
+            ),
+        ];
+
+        // Coverage: every Stage-1 modifier must be exercised, else a modifier could drift untested.
+        for key in DBTTEST_CONFIG_MODIFIERS {
+            assert!(
+                cases.iter().any(|(k, _)| k == key),
+                "DBTTEST_CONFIG_MODIFIERS key `{key}` is not exercised by this test; add a case."
+            );
+        }
+
+        for (key, mutate) in &cases {
+            let base = DbtTest::default();
+            let mut mutated = base.clone();
+            mutate(&mut mutated.deprecated_config);
+
+            // `has_same_config` returns false when Stage 2 considers the config changed.
+            let stage2_is_modifier =
+                !base.has_same_config(&mutated as &dyn InternalDbtNode, AdapterType::DuckDB);
+            let stage1_is_modifier = DBTTEST_CONFIG_MODIFIERS.contains(key);
+
+            assert_eq!(
+                stage2_is_modifier, stage1_is_modifier,
+                "Data-test config key `{key}` disagrees between the two `state:modified` config \
+                 comparisons: Stage 1 (`DBTTEST_CONFIG_MODIFIERS`, unrendered) says \
+                 modifier={stage1_is_modifier}, but Stage 2 (`DbtTest::has_same_config`, rendered) \
+                 says modifier={stage2_is_modifier}. The two must agree. To reconcile: if `{key}` \
+                 should count as a data-test change, add it to BOTH `DBTTEST_CONFIG_MODIFIERS` and \
+                 the field comparisons in `DbtTest::has_same_config`; if it should not, remove it \
+                 from both (both live in nodes.rs)."
+            );
+        }
+    }
+
+    /// Ignored marker: data-test `state` is not a `state:modified` modifier today because dbt-core's
+    /// `TestConfig.same_contents` does not compare it. It asserts the promoted behavior (`state` in
+    /// `DBTTEST_CONFIG_MODIFIERS`), which does not hold yet. If dbt-core starts comparing these fields,
+    /// add `state` to the modifier set and `DbtTest::has_same_config`, then un-ignore this test.
+    #[test]
+    #[ignore = "conformance-gated: dbt-core TestConfig does not compare data-test state configs"]
+    fn data_test_state_not_promoted_to_modifier_conformance_marker() {
+        assert!(
+            super::DBTTEST_CONFIG_MODIFIERS.contains(&"state"),
+            "data-test `state` is not a `state:modified` modifier; see the note on \
+             DBTTEST_CONFIG_MODIFIERS for the conformance rationale."
+        );
+    }
+}
+
+/// Tolerance tests for the three comparators behind `DbtModel::same_ref_representation`
+/// (dbt-core's `ModelNode.same_ref_representation`, dbt-mantle
+/// `core/dbt/contracts/graph/nodes.py:684-691`). Each tolerance exists because the previous
+/// manifest can come from a producer we do not control (real dbt-core, an older Fusion), so naive
+/// `==` on the three fields would report phantom modifications.
+#[cfg(test)]
+mod model_same_ref_representation_tests {
+    use super::{
+        Access, DbtModel, InternalDbtNode, StringOrInteger, deprecation_date_eq, latest_version_eq,
+    };
+    use dbt_adapter_core::AdapterType;
+
+    fn model() -> DbtModel {
+        let mut model = DbtModel::default();
+        model.__common_attr__.unique_id = "model.test.table_model.v1".to_string();
+        model.__common_attr__.name = "table_model".to_string();
+        model.__common_attr__.package_name = "test".to_string();
+        model
+    }
+
+    fn same_content(a: &DbtModel, b: &DbtModel) -> bool {
+        a.has_same_content(b as &dyn InternalDbtNode, AdapterType::Snowflake)
+    }
+
+    // --- comparator 1: `latest_version` (StringOrInteger, structurally compared) ---
+
+    /// All four cross combinations of the two spellings of version `1`. Real dbt-core writes a JSON
+    /// number; a hand-authored fixture or an older Fusion manifest can carry a string.
+    #[test]
+    fn latest_version_eq_normalizes_across_string_and_integer() {
+        let int = || Some(StringOrInteger::Integer(1));
+        let str_ = || Some(StringOrInteger::String("1".to_string()));
+
+        assert!(latest_version_eq(&int(), &int()));
+        assert!(latest_version_eq(&str_(), &str_()));
+        assert!(
+            latest_version_eq(&int(), &str_()),
+            "`Integer(1)` and `String(\"1\")` are the same version; \
+             `StringOrInteger` only derives `PartialEq` structurally"
+        );
+        assert!(latest_version_eq(&str_(), &int()));
+    }
+
+    #[test]
+    fn latest_version_eq_still_sees_a_real_bump() {
+        assert!(!latest_version_eq(
+            &Some(StringOrInteger::Integer(2)),
+            &Some(StringOrInteger::Integer(1))
+        ));
+        assert!(
+            !latest_version_eq(
+                &Some(StringOrInteger::Integer(2)),
+                &Some(StringOrInteger::String("1".to_string()))
+            ),
+            "the normalization must not swallow a genuine version change"
+        );
+    }
+
+    #[test]
+    fn latest_version_eq_handles_absence() {
+        assert!(latest_version_eq(&None, &None));
+        assert!(!latest_version_eq(
+            &Some(StringOrInteger::Integer(1)),
+            &None
+        ));
+        assert!(!latest_version_eq(
+            &None,
+            &Some(StringOrInteger::Integer(1))
+        ));
+    }
+
+    // --- comparator 3: `deprecation_date` (date semantics, not string equality) ---
+
+    /// Fusion normalizes an authored date to RFC 3339 on the parse side, so the authored and
+    /// manifest spellings of one date routinely differ.
+    #[test]
+    fn deprecation_date_eq_tolerates_authored_vs_normalized_spelling() {
+        assert!(deprecation_date_eq(
+            &Some("2099-01-01".to_string()),
+            &Some("2099-01-01T00:00:00+00:00".to_string())
+        ));
+        assert!(deprecation_date_eq(
+            &Some("2099-01-01T00:00:00Z".to_string()),
+            &Some("2099-01-01T00:00:00+00:00".to_string())
+        ));
+    }
+
+    /// dbt-core's `normalize_date` re-interprets a naive authored date in the **system** time zone,
+    /// while Fusion reads it as UTC — so the same authored `2020-01-01` reaches this comparator as
+    /// two different offsets whenever the previous manifest was produced by dbt-core outside UTC.
+    #[test]
+    fn deprecation_date_eq_tolerates_a_mantle_local_offset() {
+        assert!(deprecation_date_eq(
+            &Some("2020-01-01T00:00:00+00:00".to_string()),
+            &Some("2020-01-01T00:00:00-05:00".to_string())
+        ));
+    }
+
+    /// dbt-core compares `datetime` objects, so two spellings of one instant are not a change.
+    #[test]
+    fn deprecation_date_eq_tolerates_equal_instants() {
+        assert!(deprecation_date_eq(
+            &Some("2020-01-01T05:00:00+00:00".to_string()),
+            &Some("2020-01-01T00:00:00-05:00".to_string())
+        ));
+    }
+
+    #[test]
+    fn deprecation_date_eq_still_sees_a_real_change() {
+        assert!(!deprecation_date_eq(
+            &Some("2099-01-01".to_string()),
+            &Some("2098-01-01".to_string())
+        ));
+        assert!(!deprecation_date_eq(&Some("2099-01-01".to_string()), &None));
+        assert!(!deprecation_date_eq(&None, &Some("2099-01-01".to_string())));
+        assert!(deprecation_date_eq(&None, &None));
+    }
+
+    /// Unparseable values fall back to string equality rather than comparing equal by accident.
+    #[test]
+    fn deprecation_date_eq_falls_back_to_string_equality() {
+        assert!(deprecation_date_eq(
+            &Some("not-a-date".to_string()),
+            &Some("not-a-date".to_string())
+        ));
+        assert!(!deprecation_date_eq(
+            &Some("not-a-date".to_string()),
+            &Some("2099-01-01".to_string())
+        ));
+    }
+
+    // --- the conjunct as wired into `has_same_content` ---
+
+    #[test]
+    fn latest_version_change_is_state_modified() {
+        let mut current = model();
+        current.__model_attr__.version = Some(StringOrInteger::Integer(1));
+        current.__model_attr__.latest_version = Some(StringOrInteger::Integer(2));
+        let mut previous = current.clone();
+        previous.__model_attr__.latest_version = Some(StringOrInteger::Integer(1));
+
+        assert!(
+            !same_content(&current, &previous),
+            "a `latest_version` bump changes what an unpinned `ref()` resolves to; \
+             dbt-core's `same_ref_representation` reports it as modified"
+        );
+    }
+
+    #[test]
+    fn access_change_is_state_modified() {
+        let current = model();
+        let mut previous = current.clone();
+        previous.__model_attr__.access = Access::Public;
+
+        assert!(
+            !same_content(&current, &previous),
+            "the `access` node attribute is compared by `same_ref_representation`, \
+             independently of the `access` config key owned by `check_configs_modified`"
+        );
+    }
+
+    #[test]
+    fn deprecation_date_change_is_state_modified() {
+        let mut current = model();
+        current.__model_attr__.deprecation_date = Some("2099-01-01T00:00:00+00:00".to_string());
+        let previous = model();
+
+        assert!(
+            !same_content(&current, &previous),
+            "adding a `deprecation_date` is a modification"
+        );
+    }
+
+    /// The migration-path shape: a previous manifest that omits `access`, `latest_version` and
+    /// `deprecation_date` deserializes to the same defaults the current node carries, so nothing
+    /// here may report modified. `manifest_model_to_dbt_model` applies dbt-core's `Protected`
+    /// default when neither `config.access` nor the node-level `access` is present, which is why
+    /// the node-attribute comparison needs no `access_eq`-style tolerance of its own.
+    #[test]
+    fn sparse_previous_manifest_is_not_state_modified() {
+        let current = model();
+        let previous = model();
+
+        assert_eq!(current.__model_attr__.access, Access::Protected);
+        assert!(current.__model_attr__.latest_version.is_none());
+        assert!(current.__model_attr__.deprecation_date.is_none());
+        assert!(same_content(&current, &previous));
+    }
+}
+
+#[cfg(test)]
+mod injected_node_tests {
+    use super::*;
+
+    /// The node type of a kind that a feature adds: `widget`.
+    #[derive(Debug, Clone, Default, Serialize, dbt_proc_macros::JinjaNodeFields)]
+    pub(super) struct Widget {
+        pub(super) __common_attr__: CommonAttributes,
+        pub(super) __base_attr__: NodeBaseAttributes,
+        /// The feature's own field.
+        #[serde(skip)]
+        pub(super) size: u64,
+    }
+
+    impl InjectedNodeType for Widget {
+        fn kind(&self) -> &str {
+            "widget"
+        }
+
+        fn common_attributes(&self) -> &CommonAttributes {
+            &self.__common_attr__
+        }
+        fn common_attributes_mut(&mut self) -> &mut CommonAttributes {
+            &mut self.__common_attr__
+        }
+        fn base_attributes(&self) -> &NodeBaseAttributes {
+            &self.__base_attr__
+        }
+        fn base_attributes_mut(&mut self) -> &mut NodeBaseAttributes {
+            &mut self.__base_attr__
+        }
+    }
+
+    fn nodes_with_a_widget() -> Nodes {
+        let mut node = Widget {
+            size: 3,
+            ..Default::default()
+        };
+        node.__common_attr__.unique_id = "widget.shop.orders_widget".to_string();
+        let mut nodes = Nodes::default();
+        nodes
+            .injected
+            .insert(node.__common_attr__.unique_id.clone(), Arc::new(node));
+        nodes
+    }
+
+    /// An injected node is found and iterated like any other node, but is not in the default
+    /// selection.
+    #[test]
+    fn injected_nodes_are_nodes_but_not_selected_by_default() {
+        let nodes = nodes_with_a_widget();
+        let id = "widget.shop.orders_widget";
+
+        assert!(nodes.contains(id));
+        assert_eq!(nodes.node_count(), 1);
+        assert_eq!(nodes.iter().count(), 1);
+        let node = nodes
+            .get_node(id)
+            .expect("an injected node is found by unique id");
+        assert_eq!(node.resource_type(), NodeType::Experimental);
+        assert_eq!(node.injected_kind(), Some("widget"));
+        assert!(nodes.get_node_owned(id).is_some());
+        assert_eq!(nodes.materializable_keys().count(), 0);
+    }
+
+    /// A feature gets its node back by type, with its own fields, which dbt doesn't serialize.
+    #[test]
+    fn a_feature_reads_its_node_by_type() {
+        let nodes = nodes_with_a_widget();
+        let node = nodes.get_node("widget.shop.orders_widget").unwrap();
+        assert_eq!(
+            node.as_any().downcast_ref::<Widget>().map(|w| w.size),
+            Some(3)
+        );
+        assert!(node.as_any().downcast_ref::<DbtModel>().is_none());
+        let serialized = dbt_yaml::to_string(&node.serialize()).unwrap();
+        assert!(!serialized.contains("size"), "{serialized}");
+        assert!(
+            serialized.contains("resource_type: experimental"),
+            "{serialized}"
+        );
+    }
+
+    /// Dependency resolution fills in an injected node's `depends_on` through `iter_values_mut`.
+    /// A node that something else holds is copied first.
+    #[test]
+    fn injected_nodes_are_mutable_in_place() {
+        let mut nodes = nodes_with_a_widget();
+        let shared = nodes.clone();
+        for node in nodes.iter_values_mut() {
+            node.base_mut()
+                .depends_on
+                .nodes
+                .push("model.shop.orders".to_string());
+        }
+        let depends_on = |nodes: &Nodes| {
+            nodes.injected["widget.shop.orders_widget"]
+                .base()
+                .depends_on
+                .nodes
+                .clone()
+        };
+        assert_eq!(depends_on(&nodes), ["model.shop.orders"]);
+        assert!(depends_on(&shared).is_empty());
+        // The copy is still the feature's type.
+        let node = nodes.get_value_mut("widget.shop.orders_widget").unwrap();
+        assert_eq!(
+            node.as_any().downcast_ref::<Widget>().map(|w| w.size),
+            Some(3)
+        );
+    }
+
+    /// A deep clone copies each injected node.
+    #[test]
+    fn a_deep_clone_copies_injected_nodes() {
+        let nodes = nodes_with_a_widget();
+        let clone = nodes.deep_clone();
+        let id = "widget.shop.orders_widget";
+        assert!(!Arc::ptr_eq(&nodes.injected[id], &clone.injected[id]));
+        assert_eq!(clone.injected[id].injected_kind(), Some("widget"));
+    }
+}
+
+#[cfg(test)]
+mod iter_tests {
+    use super::*;
+
+    /// Inserts two default nodes under `kind`, the larger key first, so that
+    /// insertion order and key order differ.
+    fn insert_two<T: Default>(map: &mut BTreeMap<String, Arc<T>>, kind: &str) {
+        for name in ["b", "a"] {
+            map.insert(format!("{kind}.p.{name}"), Arc::new(T::default()));
+        }
+    }
+
+    fn nodes_of_every_kind() -> Nodes {
+        let mut nodes = Nodes::default();
+        insert_two(&mut nodes.models, "model");
+        insert_two(&mut nodes.seeds, "seed");
+        insert_two(&mut nodes.tests, "test");
+        insert_two(&mut nodes.unit_tests, "unit_test");
+        insert_two(&mut nodes.sources, "source");
+        insert_two(&mut nodes.snapshots, "snapshot");
+        insert_two(&mut nodes.analyses, "analysis");
+        insert_two(&mut nodes.exposures, "exposure");
+        insert_two(&mut nodes.functions, "function");
+        insert_two(&mut nodes.checks, "check");
+        insert_two(&mut nodes.semantic_models, "semantic_model");
+        insert_two(&mut nodes.metrics, "metric");
+        insert_two(&mut nodes.saved_queries, "saved_query");
+        for name in ["b", "a"] {
+            nodes.injected.insert(
+                format!("widget.p.{name}"),
+                Arc::new(injected_node_tests::Widget::default()),
+            );
+        }
+        nodes
+    }
+
+    /// `iter` and `into_iter` yield the same nodes in the same order: same ids,
+    /// and the same node allocations.
+    #[test]
+    fn iter_and_into_iter_yield_the_same_sequence() {
+        let nodes = nodes_of_every_kind();
+
+        let borrowed: Vec<(String, *const ())> = nodes
+            .iter()
+            .map(|(id, node)| (id.clone(), std::ptr::from_ref(node).cast::<()>()))
+            .collect();
+        // The clone shares each node's `Arc` with `nodes`.
+        let owned: Vec<(String, *const ())> = nodes
+            .clone()
+            .into_iter()
+            .map(|(id, node)| (id, Arc::as_ptr(&node).cast::<()>()))
+            .collect();
+
+        assert_eq!(borrowed.len(), 28);
+        assert_eq!(borrowed.len(), nodes.node_count());
+        assert_eq!(owned, borrowed);
     }
 }

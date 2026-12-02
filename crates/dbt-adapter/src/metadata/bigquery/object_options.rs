@@ -1,9 +1,8 @@
-use std::collections::BTreeMap;
-
 use dbt_common::serde_utils::convert_yml_to_value_map;
 use dbt_common::{AdapterError, AdapterErrorKind, AdapterResult};
 use dbt_schemas::schemas::project::ModelConfig;
 use dbt_schemas::schemas::{CommonAttributes, InternalDbtNodeWrapper};
+use indexmap::IndexMap;
 use minijinja::Value;
 use minijinja::value::mutable_vec::MutableVec;
 
@@ -50,11 +49,18 @@ pub(crate) fn get_common_table_options_value(
     config: ModelConfig,
     common_attr: &CommonAttributes,
     temporary: bool,
-) -> BTreeMap<String, Value> {
+) -> IndexMap<String, Value> {
     let _ = state;
-    let mut result = BTreeMap::new();
+    // Insertion-ordered: BigQuery `OPTIONS(...)` are rendered in this order, and
+    // dbt-core emits them in insertion order (e.g. `expiration_timestamp` before
+    // `description`). A sorted map would reorder them and break parity.
+    let mut result = IndexMap::new();
 
-    if let Some(hours) = config.__warehouse_specific_config__.hours_to_expiration
+    if let Some(hours) = config
+        .__warehouse_specific_config__
+        .hours_to_expiration
+        .as_ref()
+        .and_then(|o| o.clone())
         && !temporary
     {
         let expiration = format!("TIMESTAMP_ADD(CURRENT_TIMESTAMP(), INTERVAL {hours} hour)");
@@ -110,6 +116,7 @@ pub(crate) fn get_common_table_options_value(
     let resource_tags = config
         .__warehouse_specific_config__
         .resource_tags
+        .clone()
         .unwrap_or_default()
         .into_iter()
         .map(|(key, value)| Value::from_iter(vec![Value::from(key), Value::from(value)]))
@@ -133,7 +140,7 @@ pub(crate) fn get_table_options_value(
     node: &InternalDbtNodeWrapper,
     temporary: bool,
     adapter_type: AdapterType,
-) -> AdapterResult<BTreeMap<String, Value>> {
+) -> AdapterResult<IndexMap<String, Value>> {
     // Common options
     let common_attr = node.as_internal_node().common();
     let mut opts = get_common_table_options_value(state, config.clone(), common_attr, temporary);
@@ -148,7 +155,7 @@ pub(crate) fn get_table_options_value(
     )?;
 
     // KMS key name if present
-    if let Some(kms_key_name) = config.__warehouse_specific_config__.kms_key_name {
+    if let Some(kms_key_name) = &config.__warehouse_specific_config__.kms_key_name {
         opts.insert(
             "kms_key_name".to_string(),
             Value::from(format!("'{kms_key_name}'")),
@@ -180,11 +187,43 @@ pub(crate) fn get_table_options_value(
         }
 
         if catalog_relation.table_format.is_iceberg() {
+            opts.extend(iceberg_table_options(&catalog_relation)?);
+        }
+    }
+
+    // Partition expiration applies only to the final table.
+    if !temporary
+        && let Some(days) = config
+            .__warehouse_specific_config__
+            .partition_expiration_days
+    {
+        opts.insert("partition_expiration_days".to_string(), Value::from(days));
+    }
+
+    if !temporary && let Some(enabled) = config.__warehouse_specific_config__.enable_change_history
+    {
+        opts.insert("enable_change_history".to_string(), Value::from(enabled));
+    }
+
+    Ok(opts)
+}
+
+/// Precondition: table format is iceberg. `lakehouse_catalog` is None-overloaded
+/// and can misrepresent mismatched adapter type as real semantics otherwise.
+fn iceberg_table_options(
+    catalog_relation: &CatalogRelation,
+) -> AdapterResult<IndexMap<String, Value>> {
+    let mut opts = IndexMap::new();
+
+    match catalog_relation.lakehouse_catalog() {
+        Some(_) => {}
+        None => {
             opts.insert(
                 "table_format".to_string(),
                 Value::from(format!("'{}'", catalog_relation.table_format.as_str())),
             );
-            let file_format = catalog_relation.file_format.ok_or_else(|| {
+
+            let file_format = catalog_relation.file_format.as_deref().ok_or_else(|| {
                 AdapterError::new(
                     AdapterErrorKind::Internal,
                     "file_format is not set in catalog",
@@ -192,8 +231,9 @@ pub(crate) fn get_table_options_value(
             })?;
             opts.insert(
                 "file_format".to_string(),
-                Value::from(format!("'{}'", file_format)),
+                Value::from(format!("'{file_format}'")),
             );
+
             let storage_uri = catalog_relation
                 .adapter_properties
                 .get("storage_uri")
@@ -205,17 +245,9 @@ pub(crate) fn get_table_options_value(
                 })?;
             opts.insert(
                 "storage_uri".to_string(),
-                Value::from(format!("'{}'", storage_uri)),
+                Value::from(format!("'{storage_uri}'")),
             );
         }
-    }
-
-    // Partition expiration if specified
-    if let Some(days) = config
-        .__warehouse_specific_config__
-        .partition_expiration_days
-    {
-        opts.insert("partition_expiration_days".to_string(), Value::from(days));
     }
 
     Ok(opts)
@@ -224,6 +256,150 @@ pub(crate) fn get_table_options_value(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dbt_schemas::schemas::dbt_catalogs::CatalogType;
+    use dbt_schemas::schemas::relations::base::TableFormat;
+    use dbt_schemas::schemas::serde::StringOrInteger;
+    use std::collections::BTreeMap;
+
+    fn expiration_for(hours: Option<StringOrInteger>, temporary: bool) -> Option<String> {
+        let env = minijinja::Environment::new();
+        let state = env.empty_state();
+        let mut config = ModelConfig::default();
+        config.__warehouse_specific_config__.hours_to_expiration =
+            dbt_common::serde_utils::Omissible::Present(hours);
+        let common = CommonAttributes::default();
+        let opts = get_common_table_options_value(&state, config, &common, temporary);
+        opts.get("expiration_timestamp").map(|v| v.to_string())
+    }
+
+    // dbt-labs/fs#11681: dbt-core emits `expiration_timestamp` whenever
+    // `hours_to_expiration` is present and not null (interpolating str(value)),
+    // even when it renders to the string "null". Fusion must match.
+    #[test]
+    fn expiration_timestamp_present_null_string_is_emitted() {
+        assert_eq!(
+            expiration_for(Some(StringOrInteger::String("null".to_string())), false),
+            Some("TIMESTAMP_ADD(CURRENT_TIMESTAMP(), INTERVAL null hour)".to_string())
+        );
+    }
+
+    #[test]
+    fn expiration_timestamp_integer_is_emitted() {
+        assert_eq!(
+            expiration_for(Some(StringOrInteger::Integer(12)), false),
+            Some("TIMESTAMP_ADD(CURRENT_TIMESTAMP(), INTERVAL 12 hour)".to_string())
+        );
+    }
+
+    #[test]
+    fn expiration_timestamp_absent_is_omitted() {
+        assert_eq!(expiration_for(None, false), None);
+    }
+
+    #[test]
+    fn expiration_timestamp_omitted_for_temporary() {
+        assert_eq!(
+            expiration_for(Some(StringOrInteger::Integer(12)), true),
+            None
+        );
+    }
+
+    fn biglake_catalog_relation() -> CatalogRelation {
+        CatalogRelation {
+            adapter_type: AdapterType::Bigquery,
+            catalog_name: Some("BQ".to_string()),
+            integration_name: None,
+            catalog_type: CatalogType::BiglakeMetastore,
+            table_format: TableFormat::Iceberg,
+            adapter_properties: BTreeMap::from([(
+                "storage_uri".to_string(),
+                "gs://my-bucket/_dbt/analytics/events".to_string(),
+            )]),
+            is_transient: None,
+            external_volume: Some("gs://my-bucket".to_string()),
+            catalog_database: None,
+            lakehouse_catalog: None,
+            base_location: None,
+            file_format: Some("parquet".to_string()),
+        }
+    }
+
+    fn lrc_catalog_relation() -> CatalogRelation {
+        CatalogRelation {
+            lakehouse_catalog: Some("sales_catalog".to_string()),
+            ..biglake_catalog_relation()
+        }
+    }
+
+    #[test]
+    fn iceberg_options_for_plain_biglake_metastore_catalog() {
+        let opts = iceberg_table_options(&biglake_catalog_relation()).unwrap();
+        insta::assert_debug_snapshot!(opts);
+    }
+
+    #[test]
+    fn iceberg_options_empty_for_lrc_catalog() {
+        assert!(
+            iceberg_table_options(&lrc_catalog_relation())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    fn table_options_with_partition_expiration(temporary: bool) -> IndexMap<String, Value> {
+        let env = minijinja::Environment::new();
+        let state = env.empty_state();
+        let mut config = ModelConfig::default();
+        config
+            .__warehouse_specific_config__
+            .partition_expiration_days = Some(90);
+        let node = InternalDbtNodeWrapper::Model(Box::default());
+        get_table_options_value(&state, config, &node, temporary, AdapterType::Bigquery).unwrap()
+    }
+
+    #[test]
+    fn partition_expiration_is_retained_for_final_tables() {
+        let options = table_options_with_partition_expiration(false);
+        assert_eq!(
+            options.get("partition_expiration_days"),
+            Some(&Value::from(90))
+        );
+    }
+
+    #[test]
+    fn partition_expiration_is_omitted_for_temporary_tables() {
+        let options = table_options_with_partition_expiration(true);
+        assert_eq!(options.get("partition_expiration_days"), None);
+        assert_eq!(
+            options.get("expiration_timestamp"),
+            Some(&Value::from(
+                "TIMESTAMP_ADD(CURRENT_TIMESTAMP(), INTERVAL 12 hour)"
+            ))
+        );
+    }
+
+    #[test]
+    fn enable_change_history_is_emitted_only_for_final_tables() {
+        let env = minijinja::Environment::new();
+        let state = env.empty_state();
+        let node = InternalDbtNodeWrapper::Model(Box::default());
+        let options = |enabled: bool, temporary: bool| {
+            let mut config = ModelConfig::default();
+            config.__warehouse_specific_config__.enable_change_history = Some(enabled);
+            get_table_options_value(&state, config, &node, temporary, AdapterType::Bigquery)
+                .unwrap()
+        };
+
+        assert_eq!(
+            options(true, false).get("enable_change_history"),
+            Some(&Value::from(true))
+        );
+        assert_eq!(
+            options(false, false).get("enable_change_history"),
+            Some(&Value::from(false))
+        );
+        assert_eq!(options(true, true).get("enable_change_history"), None);
+    }
 
     #[test]
     fn test_sql_escape_ascii() {

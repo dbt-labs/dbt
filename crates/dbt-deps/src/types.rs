@@ -3,7 +3,7 @@ use std::{collections::HashMap, str::FromStr};
 
 use dbt_common::{ErrorCode, FsError, FsResult, err, fs_err};
 use dbt_schemas::schemas::packages::{
-    GitPackage, HubPackage, PackageVersion, PrivatePackage, TarballPackage,
+    GitPackage, HubPackage, PackageVersion, PrivatePackage, PrivatePackageProvider, TarballPackage,
 };
 use dbt_yaml::Value as YmlValue;
 
@@ -262,26 +262,20 @@ pub struct LocalPinnedPackage {
     pub name: String,
 }
 
-impl TryFrom<LocalUnpinnedPackage> for LocalPinnedPackage {
-    type Error = Box<FsError>;
-
-    fn try_from(local_unpinned_package: LocalUnpinnedPackage) -> Result<Self, Self::Error> {
-        Ok(Self {
+impl From<LocalUnpinnedPackage> for LocalPinnedPackage {
+    fn from(local_unpinned_package: LocalUnpinnedPackage) -> Self {
+        Self {
             local: local_unpinned_package.local,
-            name: local_unpinned_package.name.ok_or_else(|| {
-                fs_err!(
-                    ErrorCode::InvalidConfig,
-                    "Local package name is required for pinned packages"
-                )
-            })?,
-        })
+            name: local_unpinned_package.name,
+        }
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct LocalUnpinnedPackage {
     pub local: PathBuf,
-    pub name: Option<String>,
+    /// Project name from the package's `dbt_project.yml`, read when the package is listed.
+    pub name: String,
 }
 
 // Private packages
@@ -289,7 +283,7 @@ pub struct LocalUnpinnedPackage {
 pub struct PrivatePinnedPackage {
     pub private: String,
     pub name: String,
-    pub provider: Option<String>,
+    pub provider: Option<PrivatePackageProvider>,
     pub revision: String,
     pub warn_unpinned: Option<bool>,
     pub subdirectory: Option<String>,
@@ -300,7 +294,7 @@ pub struct PrivatePinnedPackage {
 pub struct PrivateUnpinnedPackage {
     pub private: String,
     pub name: Option<String>,
-    pub provider: Option<String>,
+    pub provider: Option<PrivatePackageProvider>,
     pub warn_unpinned: Option<bool>,
     pub revisions: Vec<String>,
     pub subdirectory: Option<String>,
@@ -348,7 +342,7 @@ impl TryFrom<PrivatePackage> for PrivateUnpinnedPackage {
         Ok(Self {
             private: (*private_package.private).clone(),
             name: None,
-            provider: private_package.provider.clone(),
+            provider: private_package.provider,
             warn_unpinned: private_package.warn_unpinned,
             revisions: private_package
                 .revision

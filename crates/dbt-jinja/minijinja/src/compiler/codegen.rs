@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::Arc;
 
 use crate::compiler::ast::{self, Expr};
@@ -83,6 +82,8 @@ pub struct CodeGenerator<'source> {
     instructions: Instructions<'source>,
     blocks: BTreeMap<&'source str, Instructions<'source>>,
     pending_block: Vec<PendingBlock>,
+    // Source layout scopes, independent of synthetic bytecode branches/loops.
+    layout_scopes: Vec<(Span, bool)>,
     current_line: u32,
     span_stack: Vec<Span>,
     filter_local_ids: BTreeMap<&'source str, LocalId>,
@@ -102,6 +103,7 @@ impl<'source> CodeGenerator<'source> {
             instructions: Instructions::new(file, source, None),
             blocks: BTreeMap::new(),
             pending_block: Vec::with_capacity(32),
+            layout_scopes: Vec::new(),
             current_line: 0,
             span_stack: Vec::with_capacity(32),
             filter_local_ids: BTreeMap::new(),
@@ -121,6 +123,7 @@ impl<'source> CodeGenerator<'source> {
             instructions: Instructions::new(file, source, filename),
             blocks: BTreeMap::new(),
             pending_block: Vec::with_capacity(32),
+            layout_scopes: Vec::new(),
             current_line: 0,
             span_stack: Vec::with_capacity(32),
             filter_local_ids: BTreeMap::new(),
@@ -214,6 +217,11 @@ impl<'source> CodeGenerator<'source> {
             flags |= LOOP_FLAG_RECURSIVE;
         }
         self.add(Instruction::PushLoop(flags, span));
+        if recursive {
+            if let Some(start_tag_span) = repeat_start_tag_span {
+                self.add(Instruction::JinjaLayoutLoopRecursionStart(start_tag_span));
+            }
+        }
         let instr = self.add(Instruction::Iterate(!0, span));
         if let Some(start_tag_span) = repeat_start_tag_span {
             self.add(Instruction::JinjaLayoutLoopIterationStart(start_tag_span));
@@ -226,7 +234,7 @@ impl<'source> CodeGenerator<'source> {
 
     /// Ends the open for loop
     pub fn end_for_loop(&mut self, push_did_not_iterate: bool, span: Span) {
-        self.end_for_loop_with_layout(push_did_not_iterate, span, None);
+        self.end_for_loop_with_layout(push_did_not_iterate, span, None, None);
     }
 
     fn end_for_loop_with_layout(
@@ -234,6 +242,7 @@ impl<'source> CodeGenerator<'source> {
         push_did_not_iterate: bool,
         span: Span,
         skipped_end_tag_span: Option<Span>,
+        else_tag_span: Option<(Span, Span)>,
     ) {
         if let Some(PendingBlock::Loop {
             iter_instr,
@@ -243,12 +252,24 @@ impl<'source> CodeGenerator<'source> {
             self.add(Instruction::Jump(iter_instr, span));
             let loop_end = self.next_instruction();
             if let Some(end_tag_span) = skipped_end_tag_span {
-                self.add(Instruction::JinjaLayoutEventIfLoopDidNotIterate(
-                    JinjaLayoutEventKind::BlockEnd,
-                    end_tag_span,
-                ));
+                if push_did_not_iterate {
+                    self.add(Instruction::JinjaLayoutLoopRecursionSkippedEnd(
+                        end_tag_span,
+                    ));
+                } else {
+                    self.add(Instruction::JinjaLayoutEventIfLoopDidNotIterate(
+                        JinjaLayoutEventKind::BlockEnd,
+                        end_tag_span,
+                    ));
+                }
             }
             if push_did_not_iterate {
+                if let Some((start_tag_span, else_tag_span)) = else_tag_span {
+                    self.add(Instruction::JinjaLayoutLoopElseStart(
+                        start_tag_span,
+                        else_tag_span,
+                    ));
+                }
                 self.add(Instruction::PushDidNotIterate);
             };
             self.add(Instruction::PopFrame);
@@ -597,37 +618,9 @@ impl<'source> CodeGenerator<'source> {
                 self.compile_call_block(call_block)?;
             }
             #[cfg(feature = "loop_controls")]
-            ast::Stmt::Continue(cont) => {
-                self.set_line_from_span(cont.span());
-                for pending_block in self.pending_block.iter().rev() {
-                    if let PendingBlock::Loop { iter_instr, .. } = pending_block {
-                        self.add(Instruction::Jump(*iter_instr, cont.span));
-                        break;
-                    }
-                }
-            }
+            ast::Stmt::Continue(cont) => self.compile_continue(cont),
             #[cfg(feature = "loop_controls")]
-            ast::Stmt::Break(brk) => {
-                match &self.profile {
-                    CodeGenerationProfile::Render => {
-                        self.set_line_from_span(brk.span());
-                        let instr = self.add(Instruction::Jump(0, brk.span));
-                        for pending_block in self.pending_block.iter_mut().rev() {
-                            if let PendingBlock::Loop {
-                                ref mut jump_instrs,
-                                ..
-                            } = pending_block
-                            {
-                                jump_instrs.push(instr);
-                                break;
-                            }
-                        }
-                    }
-                    CodeGenerationProfile::TypeCheck(_, _) => {
-                        // do nothing
-                    }
-                }
-            }
+            ast::Stmt::Break(brk) => self.compile_break(brk),
             ast::Stmt::Do(do_tag) => {
                 let span = do_tag.span();
                 self.add(Instruction::JinjaLayoutEvent(
@@ -714,32 +707,52 @@ impl<'source> CodeGenerator<'source> {
                         typecheck_resolved_context,
                     ) => {
                         let mut attempts = Vec::new();
-                        if let Some(macro_qualified_name) = macro_namespace_template_resolver(
+                        let resolved_signature = macro_namespace_template_resolver(
                             typecheck_resolved_context,
                             function_registry.clone(),
                             macro_decl.name,
                             &mut attempts,
-                        ) {
-                            if let Some(signature) = function_registry.get(&macro_qualified_name) {
-                                if let Some(udf) =
-                                    signature.downcast_ref::<UserDefinedFunctionType>()
-                                {
-                                    let type_ = &udf.args[i].type_;
-                                    // the parameter has default value, so we need to exclude the none from arg type and check with the default
-                                    let type_ = type_.get_non_optional_type();
-                                    self.add(Instruction::LoadType(Value::from_object(type_)));
-                                    self.compile_expr(default)?;
-                                    self.add(Instruction::UnionType);
-                                } else {
-                                    self.add(Instruction::LoadType(Value::from_object(
-                                        Type::Any { hard: false },
-                                    )));
-                                }
-                            } else {
-                                panic!(
-                                    "Function signature not found for macro {}",
-                                    macro_decl.name
-                                );
+                        )
+                        .and_then(|macro_qualified_name| {
+                            function_registry.get(&macro_qualified_name).cloned()
+                        });
+                        match resolved_signature.as_ref().and_then(|signature| {
+                            signature.downcast_ref::<UserDefinedFunctionType>()
+                        }) {
+                            Some(udf) => {
+                                let type_ = udf
+                                    .args
+                                    .get(i)
+                                    .map(|arg| arg.type_.get_non_optional_type())
+                                    .unwrap_or(Type::Any { hard: false });
+                                // the parameter has default value, so we need to exclude the none from arg type and check with the default
+                                self.add(Instruction::LoadType(Value::from_object(type_)));
+                                self.compile_expr(default)?;
+                                self.add(Instruction::UnionType);
+                            }
+                            None => {
+                                // No statically-known signature for this macro
+                                // (e.g. it has no docstring `funcsign` -- the
+                                // common case for most macros -- or, until
+                                // recently, `macro_namespace_template_resolver`
+                                // couldn't resolve a package macro's own
+                                // qualified name at all when typechecking it in
+                                // isolation without a `target_package_name`).
+                                // Fall back to `Any` for the declared type, but
+                                // still compile the default expression and
+                                // union it in -- omitting either one leaves
+                                // this argument's assignment with nothing to
+                                // pop off the stack (a stack underflow once
+                                // typechecking reaches it), and skipping
+                                // `compile_expr(default)` would also silently
+                                // stop the type checker from ever visiting
+                                // calls made inside the default expression
+                                // itself.
+                                self.add(Instruction::LoadType(Value::from_object(Type::Any {
+                                    hard: false,
+                                })));
+                                self.compile_expr(default)?;
+                                self.add(Instruction::UnionType);
                             }
                         }
                     }
@@ -758,8 +771,12 @@ impl<'source> CodeGenerator<'source> {
                 ) {
                     if let Some(signature) = function_registry.get(&macro_qualified_name) {
                         if let Some(udf) = signature.downcast_ref::<UserDefinedFunctionType>() {
-                            let type_ = &udf.args[i].type_;
-                            self.add(Instruction::LoadType(Value::from_object(type_.clone())));
+                            let type_ = udf
+                                .args
+                                .get(i)
+                                .map(|a| a.type_.clone())
+                                .unwrap_or(Type::Any { hard: false });
+                            self.add(Instruction::LoadType(Value::from_object(type_)));
                         } else {
                             self.add(Instruction::LoadType(Value::from_object(Type::Any {
                                 hard: false,
@@ -781,7 +798,10 @@ impl<'source> CodeGenerator<'source> {
         for node in &macro_decl.body {
             self.compile_stmt(node)?;
         }
-        self.add(Instruction::Return { explicit: false });
+        self.add(Instruction::Return {
+            explicit: false,
+            arg_count: None,
+        });
         let mut undeclared = crate::compiler::meta::find_macro_closure(macro_decl);
         let caller_reference = undeclared.remove("caller");
         let macro_instr = self.next_instruction();
@@ -854,14 +874,10 @@ impl<'source> CodeGenerator<'source> {
             if let ast::CallType::Function(name) = call.identify_call() {
                 if name == "return" {
                     let arg_count = self.compile_call_args(&call.args, 0, None, do_tag.span())?;
-                    if arg_count != Some(1) {
-                        return Err(crate::Error::new(
-                            crate::error::ErrorKind::InvalidOperation,
-                            "Incorrect return argument count",
-                        )
-                        .with_span(Path::new(self.instructions.name()), &do_tag.span()));
-                    }
-                    self.add(Instruction::Return { explicit: true });
+                    self.add(Instruction::Return {
+                        explicit: true,
+                        arg_count: Some(arg_count),
+                    });
                     return Ok(());
                 }
             }
@@ -869,6 +885,72 @@ impl<'source> CodeGenerator<'source> {
         self.compile_expr(&do_tag.expr)?;
         self.add(Instruction::DiscardTop);
         Ok(())
+    }
+
+    #[cfg(feature = "loop_controls")]
+    fn compile_continue(&mut self, cont: &ast::Spanned<ast::Continue>) {
+        self.set_line_from_span(cont.span());
+        self.close_layout_for_loop_jump();
+        for pending_block in self.pending_block.iter().rev() {
+            if let PendingBlock::Loop { iter_instr, .. } = pending_block {
+                self.add(Instruction::Jump(*iter_instr, cont.span));
+                break;
+            }
+        }
+    }
+
+    #[cfg(feature = "loop_controls")]
+    fn compile_break(&mut self, brk: &ast::Spanned<ast::Break>) {
+        match &self.profile {
+            CodeGenerationProfile::Render => {
+                self.set_line_from_span(brk.span());
+                self.close_layout_for_loop_jump();
+                let instr = self.add(Instruction::Jump(0, brk.span));
+                for pending_block in self.pending_block.iter_mut().rev() {
+                    if let PendingBlock::Loop {
+                        ref mut jump_instrs,
+                        ..
+                    } = pending_block
+                    {
+                        jump_instrs.push(instr);
+                        break;
+                    }
+                }
+            }
+            CodeGenerationProfile::TypeCheck(_, _) => {
+                // do nothing
+            }
+        }
+    }
+
+    fn compile_layout_body(
+        &mut self,
+        body: &[ast::Stmt<'source>],
+        ending: (Span, bool),
+    ) -> Result<(), crate::Error> {
+        self.layout_scopes.push(ending);
+        for node in body {
+            self.compile_stmt(node)?;
+        }
+        self.layout_scopes.pop();
+        Ok(())
+    }
+
+    #[cfg(feature = "loop_controls")]
+    fn close_layout_for_loop_jump(&mut self) {
+        let mut endings = Vec::new();
+        for (span, is_loop) in self.layout_scopes.iter().rev() {
+            endings.push(*span);
+            if *is_loop {
+                break;
+            }
+        }
+        for span in endings {
+            self.add(Instruction::JinjaLayoutEvent(
+                JinjaLayoutEventKind::BlockEnd,
+                span,
+            ));
+        }
     }
 
     fn compile_if_stmt(
@@ -897,25 +979,17 @@ impl<'source> CodeGenerator<'source> {
                 span,
             ));
         }
+        let owns_layout = if_cond.start_tag_kind == JinjaLayoutEventKind::BlockStart;
+        if owns_layout {
+            self.layout_scopes.push((if_cond.end_tag_span, false));
+        }
         for node in &if_cond.true_body {
             self.compile_stmt(node)?;
         }
         if !if_cond.false_body.is_empty()
             || matches!(self.profile, CodeGenerationProfile::TypeCheck(_, _))
         {
-            if let Some(else_tag_span) = if_cond.else_tag_span {
-                self.add(Instruction::JinjaLayoutEvent(
-                    JinjaLayoutEventKind::BlockMid,
-                    else_tag_span,
-                ));
-            } else if let Some(ast::Stmt::IfCond(nested_if_cond)) = if_cond.false_body.first() {
-                if nested_if_cond.start_tag_kind == JinjaLayoutEventKind::BlockMid {
-                    self.add(Instruction::JinjaLayoutEvent(
-                        JinjaLayoutEventKind::BlockMid,
-                        nested_if_cond.start_tag_span,
-                    ));
-                }
-            }
+            self.emit_if_false_branch_boundary(if_cond);
             self.start_else(span);
             if let Some(else_tag_span) = if_cond.else_tag_span {
                 self.add(Instruction::JinjaLayoutEvent(
@@ -937,16 +1011,50 @@ impl<'source> CodeGenerator<'source> {
             }
         }
         self.end_if();
-        self.add(Instruction::JinjaLayoutEvent(
-            JinjaLayoutEventKind::BlockEnd,
-            if_cond.end_tag_span,
-        ));
+        // An elif is a synthetic nested IfCond sharing the outer endif. Only
+        // the source-level if owns that closing layout event.
+        if owns_layout {
+            self.layout_scopes.pop();
+            self.add(Instruction::JinjaLayoutEvent(
+                JinjaLayoutEventKind::BlockEnd,
+                if_cond.end_tag_span,
+            ));
+        }
         self.add(Instruction::MacroStop(
             span.end_line,
             span.end_col,
             span.end_offset,
         ));
         Ok(())
+    }
+
+    fn emit_if_false_branch_boundary(&mut self, if_cond: &ast::Spanned<ast::IfCond<'source>>) {
+        let boundary = if_cond
+            .else_tag_span
+            .or_else(|| match if_cond.false_body.first() {
+                Some(ast::Stmt::IfCond(nested))
+                    if nested.start_tag_kind == JinjaLayoutEventKind::BlockMid =>
+                {
+                    Some(nested.start_tag_span)
+                }
+                _ => None,
+            });
+        if let Some(span) = boundary {
+            self.add(Instruction::JinjaLayoutEvent(
+                JinjaLayoutEventKind::BlockMid,
+                span,
+            ));
+        }
+    }
+
+    fn compile_fast_super(&mut self, call_span: Span, emit_span: Span) {
+        self.add_with_span(Instruction::FastSuper(call_span), call_span);
+        // FastSuper bypasses Emit, but must still close its expression frame.
+        self.add(Instruction::MacroStop(
+            emit_span.end_line,
+            emit_span.end_col,
+            emit_span.end_offset,
+        ));
     }
 
     fn compile_emit_expr(
@@ -970,23 +1078,19 @@ impl<'source> CodeGenerator<'source> {
                 ast::CallType::Function(name) => {
                     if name == "return" {
                         let arg_count = self.compile_call_args(&call.args, 0, None, span)?;
-                        if arg_count != Some(1) {
-                            return Err(crate::Error::new(
-                                crate::error::ErrorKind::InvalidOperation,
-                                "Incorrect return argument count",
-                            )
-                            .with_span(Path::new(self.instructions.name()), &span));
-                        }
                         self.add(Instruction::MacroStop(
                             span.end_line,
                             span.end_col,
                             span.end_offset,
                         ));
 
-                        self.add(Instruction::Return { explicit: true });
+                        self.add(Instruction::Return {
+                            explicit: true,
+                            arg_count: Some(arg_count),
+                        });
                         return Ok(());
                     } else if name == "super" && call.args.is_empty() {
-                        self.add_with_span(Instruction::FastSuper(call.span()), call.span());
+                        self.compile_fast_super(call.span(), span);
                         return Ok(());
                     } else if name == "loop" && call.args.len() == 1 {
                         self.compile_call_args(
@@ -1040,7 +1144,7 @@ impl<'source> CodeGenerator<'source> {
         if let Some(ref filter_expr) = for_loop.filter_expr {
             self.add(Instruction::LoadConst(Value::from(0usize)));
             self.compile_expr(&for_loop.iter)?;
-            self.start_for_loop_with_layout(false, false, span, Some(for_loop.start_tag_span));
+            self.start_for_loop_with_layout(false, false, span, None);
             self.add(Instruction::DupTop);
             self.compile_assignment(&for_loop.target)?;
             self.compile_expr(filter_expr)?;
@@ -1051,7 +1155,7 @@ impl<'source> CodeGenerator<'source> {
             self.start_else(span);
             self.add(Instruction::DiscardTop);
             self.end_if();
-            self.end_for_loop_with_layout(false, span, None);
+            self.end_for_loop_with_layout(false, span, None, None);
             self.add(Instruction::BuildList(None, span));
         } else {
             self.compile_expr(&for_loop.iter)?;
@@ -1064,9 +1168,7 @@ impl<'source> CodeGenerator<'source> {
             Some(for_loop.start_tag_span),
         );
         self.compile_assignment(&for_loop.target)?;
-        for node in &for_loop.body {
-            self.compile_stmt(node)?;
-        }
+        self.compile_layout_body(&for_loop.body, (for_loop.end_tag_span, true))?;
         self.add(Instruction::JinjaLayoutEvent(
             JinjaLayoutEventKind::BlockEnd,
             for_loop.end_tag_span,
@@ -1074,27 +1176,19 @@ impl<'source> CodeGenerator<'source> {
         self.end_for_loop_with_layout(
             !for_loop.else_body.is_empty(),
             span,
+            Some(for_loop.end_tag_span),
             for_loop
-                .else_body
-                .is_empty()
-                .then_some(for_loop.end_tag_span),
+                .else_tag_span
+                .map(|else_span| (for_loop.start_tag_span, else_span)),
         );
         if !for_loop.else_body.is_empty() {
             self.start_if(span);
-            if let Some(else_tag_span) = for_loop.else_tag_span {
-                self.add(Instruction::JinjaLayoutEvent(
-                    JinjaLayoutEventKind::BlockMid,
-                    else_tag_span,
-                ));
-            }
-            for node in &for_loop.else_body {
-                self.compile_stmt(node)?;
-            }
-            self.end_if();
+            self.compile_layout_body(&for_loop.else_body, (for_loop.end_tag_span, false))?;
             self.add(Instruction::JinjaLayoutEvent(
                 JinjaLayoutEventKind::BlockEnd,
                 for_loop.end_tag_span,
             ));
+            self.end_if();
         };
         self.add(Instruction::MacroStop(
             span.end_line,
@@ -1311,15 +1405,23 @@ impl<'source> CodeGenerator<'source> {
             ast::CallType::Function(name) => {
                 let arg_count = self.compile_call_args(&c.args, 0, caller, span)?;
                 let ref_or_source_span = if name == "ref" || name == "source" {
+                    // Purely diagnostic: the span of the referenced literal, so errors can
+                    // point at the name rather than the whole call.
+                    //
+                    // A zero-argument `ref()` / `source()` is invalid, but raising that is the
+                    // function's job at call time (it already does — see `ResolveRefFunction`
+                    // in dbt-jinja-utils), not codegen's. There is simply no argument here to
+                    // take a span from, so don't index blindly: `&c.args[0]` and
+                    // `c.args.last().unwrap()` both panicked, taking down compilation of every
+                    // other node in the project along with the malformed one.
                     let arg = if name == "ref" {
-                        &c.args[0]
+                        c.args.first()
                     } else {
-                        c.args.last().unwrap()
+                        c.args.last()
                     };
-                    if let ast::CallArg::Pos(ast::Expr::Const(c)) = arg {
-                        Some(c.span().into())
-                    } else {
-                        None
+                    match arg {
+                        Some(ast::CallArg::Pos(ast::Expr::Const(c))) => Some(c.span().into()),
+                        _ => None,
                     }
                 } else {
                     None
@@ -1349,11 +1451,22 @@ impl<'source> CodeGenerator<'source> {
                     Some(identifier_span) => identifier_span,
                     _ => span, // fallback to span
                 };
+                // Remember the receiver's name for plain variable receivers, so that
+                // calling a method on an undefined receiver can report which variable
+                // was undefined rather than just the method name. Only `Var` is
+                // captured: it is the common case and the only receiver whose written
+                // form is a single identifier, so there is no risk of naming a
+                // sub-expression the author did not write.
+                let receiver_name = match expr {
+                    ast::Expr::Var(var) => Some(var.id),
+                    _ => None,
+                };
                 self.add(Instruction::CallMethod(
                     name,
                     arg_count,
                     identifier_span.into(),
                     span.into(),
+                    receiver_name,
                 ));
             }
             ast::CallType::Object(expr) => {

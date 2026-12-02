@@ -10,19 +10,20 @@ type YmlValue = dbt_yaml::Value;
 
 use dbt_proc_macros::Resolvable;
 
-use crate::{
-    default_to,
-    schemas::{
-        project::{ResolvableConfig, TypedRecursiveConfig, configs::common::default_meta_and_tags},
-        serde::{StringOrArrayOfStrings, bool_or_string_bool},
-    },
+use crate::schemas::project::configs::config_merge::Tags;
+use crate::schemas::{
+    project::{ResolvableConfig, TypedRecursiveConfig},
+    serde::{StringOrArrayOfStrings, bool_or_string_bool},
 };
+use dbt_proc_macros::DefaultTo;
 
 #[skip_serializing_none]
 #[derive(Deserialize, Serialize, Debug, Clone, DbtSchema)]
 pub struct ProjectSavedQueryConfig {
     #[serde(rename = "+cache")]
     pub cache: Option<SavedQueryCache>,
+    #[serde(rename = "+database")]
+    pub database: Option<String>,
     #[serde(default, rename = "+enabled", deserialize_with = "bool_or_string_bool")]
     pub enabled: Option<bool>,
     #[serde(rename = "+export_as")]
@@ -47,11 +48,23 @@ impl TypedRecursiveConfig for ProjectSavedQueryConfig {
     fn iter_children(&self) -> Iter<'_, String, ShouldBe<Self>> {
         self.__additional_properties__.iter()
     }
+
+    fn has_set_fields(&self) -> bool {
+        self.cache.is_some()
+            || self.database.is_some()
+            || self.enabled.is_some()
+            || self.export_as.is_some()
+            || self.schema.is_some()
+            || self.group.is_some()
+            || self.meta.is_some()
+            || self.tags.is_some()
+    }
 }
 
-#[derive(Resolvable, Deserialize, Serialize, Debug, Clone, PartialEq, DbtSchema)]
+#[derive(Resolvable, DefaultTo, Deserialize, Serialize, Debug, Clone, PartialEq, DbtSchema)]
 pub struct SavedQueryConfig {
     pub cache: Option<SavedQueryCache>,
+    pub database: Option<String>,
     #[resolved(promote, method = get_enabled_with_default)]
     #[serde(default, deserialize_with = "bool_or_string_bool")]
     pub enabled: Option<bool>,
@@ -59,11 +72,8 @@ pub struct SavedQueryConfig {
     pub schema: Option<String>,
     pub group: Option<String>,
     pub meta: Option<IndexMap<String, YmlValue>>,
-    #[serde(
-        default,
-        serialize_with = "crate::schemas::nodes::serialize_none_as_empty_list"
-    )]
-    pub tags: Option<StringOrArrayOfStrings>,
+    #[serde(default)]
+    pub tags: Tags,
 }
 
 #[skip_serializing_none]
@@ -88,12 +98,13 @@ impl Default for SavedQueryConfig {
             cache: Some(SavedQueryCache {
                 enabled: Some(false),
             }),
+            database: None,
             enabled: Some(true),
             export_as: None,
             schema: None,
             group: None,
             meta: Some(IndexMap::new()),
-            tags: Some(StringOrArrayOfStrings::ArrayOfStrings(vec![])),
+            tags: Tags(Some(StringOrArrayOfStrings::ArrayOfStrings(vec![]))),
         }
     }
 }
@@ -102,12 +113,13 @@ impl From<ProjectSavedQueryConfig> for SavedQueryConfig {
     fn from(config: ProjectSavedQueryConfig) -> Self {
         Self {
             cache: config.cache,
+            database: config.database,
             enabled: config.enabled,
             export_as: config.export_as,
             schema: config.schema,
             group: config.group,
             meta: config.meta,
-            tags: config.tags,
+            tags: Tags(config.tags),
         }
     }
 }
@@ -116,12 +128,13 @@ impl From<SavedQueryConfig> for ProjectSavedQueryConfig {
     fn from(config: SavedQueryConfig) -> Self {
         Self {
             cache: config.cache,
+            database: config.database,
             enabled: config.enabled,
             export_as: config.export_as,
             schema: config.schema,
             group: config.group,
             meta: config.meta,
-            tags: config.tags,
+            tags: config.tags.into_inner(),
             __additional_properties__: BTreeMap::new(),
         }
     }
@@ -147,21 +160,6 @@ impl ResolvableConfig<SavedQueryConfig> for SavedQueryConfig {
     }
 
     fn default_to(&mut self, parent: &SavedQueryConfig) {
-        let SavedQueryConfig {
-            cache,
-            enabled,
-            export_as,
-            schema,
-            group,
-            meta,
-            tags,
-        } = self;
-
-        #[allow(unused, clippy::let_unit_value)]
-        let meta = default_meta_and_tags(meta, &parent.meta, tags, &parent.tags);
-        #[allow(unused)]
-        let tags = ();
-
-        default_to!(parent, [cache, enabled, export_as, schema, group]);
+        self.default_to_fields(parent);
     }
 }

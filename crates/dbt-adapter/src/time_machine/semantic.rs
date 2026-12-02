@@ -52,7 +52,6 @@ impl SemanticCategory {
             | "get_relations_without_caching"
             | "valid_snapshot_target"
             | "describe_relation"
-            | "describe_dynamic_table"
             | "get_column_schema_from_query"
             | "get_columns_in_select_sql"
             | "get_partitions_metadata"
@@ -64,7 +63,10 @@ impl SemanticCategory {
             | "has_dbr_capability"
             | "get_missing_columns"
             | "is_replaceable"
-            | "location_exists" => SemanticCategory::MetadataRead,
+            | "location_exists"
+            | "can_exchange"
+            | "supports_atomic_exchange"
+            | "check_incremental_schema_changes" => SemanticCategory::MetadataRead,
 
             // Mutate database state (DDL/DML)
             "execute"
@@ -131,6 +133,8 @@ impl SemanticCategory {
             | "sync_struct_columns"
             | "resolve_file_format"
             | "get_seed_file_path"
+            | "convert_datetimes_to_strs"
+            | "get_binding_char"
             | "is_uniform"
             | "external_root"
             | "external_write_options"
@@ -141,8 +145,8 @@ impl SemanticCategory {
             | "get_clickhouse_local_db_prefix"
             | "clickhouse_db_engine_clause"
             | "is_before_version"
-            | "supports_atomic_exchange"
-            | "can_exchange"
+            | "is_at_or_after_version"
+            | "format_columns"
             | "should_on_cluster"
             | "calculate_incremental_strategy"
             | "validate_incremental_strategy"
@@ -151,8 +155,11 @@ impl SemanticCategory {
             | "filter_settings_by_engine"
             | "get_ch_database"
             | "get_credentials"
+            | "s3source_clause"
             | "get_csv_data"
-            | "table_format" => SemanticCategory::Pure,
+            | "table_format"
+            | "warn_once"
+            | "strip_trailing_statement_terminator" => SemanticCategory::Pure,
 
             _ => {
                 debug_assert!(
@@ -173,7 +180,11 @@ impl SemanticCategory {
             | "list_relations_sdf_schemas"
             | "list_relations_schemas_by_patterns"
             | "list_relations_in_parallel"
+            | "relations_exist"
             | "freshness"
+            | "freshness_with_overrides"
+            | "freshness_all_in_schema"
+            | "freshness_all_in_schemas"
             | "list_user_defined_functions"
             | "build_schemas_from_stats_sql"
             | "build_columns_from_get_columns"
@@ -195,12 +206,11 @@ impl SemanticCategory {
         }
     }
 
-    /// Returns true if this category represents an operation that mutates state.
     pub fn is_mutating(&self) -> bool {
         matches!(self, SemanticCategory::Write)
     }
 
-    /// Returns true if this category represents a database I/O operation.
+    /// True for both reads and writes, i.e. anything that talks to the database.
     pub fn is_db_io(&self) -> bool {
         matches!(
             self,
@@ -237,6 +247,12 @@ mod tests {
         );
         assert_eq!(
             SemanticCategory::from_adapter_method("list_schemas"),
+            SemanticCategory::MetadataRead
+        );
+        // `describe_*` issues a read-only SHOW. An unregistered method falls through to
+        // `Write`, which would record a read as mutating during replay.
+        assert_eq!(
+            SemanticCategory::from_adapter_method("describe_relation"),
             SemanticCategory::MetadataRead
         );
 
@@ -283,6 +299,14 @@ mod tests {
         );
         assert_eq!(
             SemanticCategory::from_metadata_method("freshness"),
+            SemanticCategory::MetadataRead
+        );
+        assert_eq!(
+            SemanticCategory::from_metadata_method("relations_exist"),
+            SemanticCategory::MetadataRead
+        );
+        assert_eq!(
+            SemanticCategory::from_metadata_method("freshness_all_in_schemas"),
             SemanticCategory::MetadataRead
         );
         assert_eq!(

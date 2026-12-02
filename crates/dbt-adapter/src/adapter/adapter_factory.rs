@@ -5,7 +5,7 @@ use dbt_adapter_core::AdapterType;
 use dbt_adbc::Backend;
 use dbt_auth::AdapterConfig;
 use dbt_auth::Auth;
-use dbt_auth::{NoopAuthWarningPrinter, auth_for_backend};
+use dbt_auth::auth_for_backend;
 use dbt_common::FsResult;
 use dbt_common::cancellation::CancellationToken;
 use dbt_common::io_args::ReplayMode;
@@ -22,6 +22,7 @@ use crate::Adapter;
 use crate::AdapterEngine;
 use crate::cache::RelationCache;
 use crate::engine::AdbcEngine;
+use crate::engine::RecordReplayEngine;
 use crate::engine::query_comment::QueryCommentConfig;
 use crate::relation::do_create_relation;
 use crate::sql_types::TypeOpsFactory;
@@ -39,16 +40,17 @@ pub fn backend_of(adapter_type: AdapterType) -> Backend {
         AdapterType::Salesforce => Backend::Salesforce,
         AdapterType::Spark => Backend::Spark,
         AdapterType::DuckDB => Backend::DuckDB,
-        AdapterType::Fdcs => Backend::Fdcs,
+        AdapterType::LakeCompute => Backend::LakeCompute,
         AdapterType::Fabric => Backend::SQLServer,
         AdapterType::ClickHouse => Backend::ClickHouse,
         AdapterType::Exasol => Backend::Exasol,
         AdapterType::Starburst => todo!("Starburst"),
         AdapterType::Athena => Backend::Athena,
-        AdapterType::Trino => todo!("Trino"),
+        AdapterType::Trino => Backend::Trino,
         AdapterType::Dremio => todo!("Dremio"),
         AdapterType::Oracle => todo!("Oracle"),
         AdapterType::Datafusion => todo!("Datafusion"),
+        AdapterType::MotherDuck => Backend::MotherDuck,
     }
 }
 
@@ -74,10 +76,8 @@ pub trait AdapterFactory: Send + Sync {
         threads: Option<usize>,
     ) -> FsResult<Arc<Adapter>>;
 
-    /// Return the statement splitter used by this factory.
     fn stmt_splitter(&self) -> Arc<dyn StmtSplitter>;
 
-    /// Create a relation from a InternalDbtNode
     fn create_relation_from_node(
         &self,
         node: &dyn InternalDbtNodeAttributes,
@@ -93,6 +93,7 @@ impl DefaultAdapterFactory {
         adapter_type: AdapterType,
         adapter_config: AdapterConfig,
         type_ops_factory: Arc<dyn TypeOpsFactory>,
+        replay_mode: Option<&ReplayMode>,
         quoting: ResolvedQuoting,
         query_comment: Option<QueryComment>,
         behavior_flag_overrides: BTreeMap<String, bool>,
@@ -100,16 +101,30 @@ impl DefaultAdapterFactory {
         threads: Option<usize>,
     ) -> FsResult<Arc<dyn AdapterEngine>> {
         let backend = backend_of(adapter_type);
-        let auth: Arc<dyn Auth> =
-            auth_for_backend(Box::new(NoopAuthWarningPrinter), backend).into();
+        let auth: Arc<dyn Auth> = auth_for_backend(backend).into();
         let stmt_splitter = self.stmt_splitter();
         let type_ops = type_ops_factory.create(adapter_type);
         let relation_cache = Arc::new(RelationCache::default());
+        let dbt_cloud_project_id = cloud_config.and_then(|c| c.project_id.clone());
 
-        let query_comment =
-            QueryCommentConfig::from_query_comment(query_comment, adapter_type, true, cloud_config);
+        let query_comment = match replay_mode {
+            Some(ReplayMode::FsReplay(_) | ReplayMode::FsRecord(_)) => {
+                QueryCommentConfig::from_query_comment(
+                    query_comment,
+                    adapter_type,
+                    false,
+                    cloud_config,
+                )
+            }
+            _ => QueryCommentConfig::from_query_comment(
+                query_comment,
+                adapter_type,
+                true,
+                cloud_config,
+            ),
+        };
 
-        let engine = Arc::new(AdbcEngine::new(
+        let inner = Arc::new(AdbcEngine::new(
             adapter_type,
             auth,
             adapter_config,
@@ -120,7 +135,18 @@ impl DefaultAdapterFactory {
             relation_cache,
             behavior_flag_overrides,
             threads,
+            dbt_cloud_project_id,
         ));
+
+        let engine: Arc<dyn AdapterEngine> = match replay_mode {
+            Some(ReplayMode::FsReplay(path)) => {
+                Arc::new(RecordReplayEngine::replay(inner, path.clone(), None))
+            }
+            Some(ReplayMode::FsRecord(path)) => {
+                Arc::new(RecordReplayEngine::record(inner, path.clone()))
+            }
+            _ => inner,
+        };
         Ok(engine)
     }
 }
@@ -131,7 +157,7 @@ impl AdapterFactory for DefaultAdapterFactory {
         adapter_type: AdapterType,
         config: dbt_yaml::Mapping,
         type_ops_factory: Arc<dyn TypeOpsFactory>,
-        _replay_mode: Option<ReplayMode>,
+        replay_mode: Option<ReplayMode>,
         flags: BTreeMap<String, Value>,
         schema_cache: Option<Arc<dyn SchemaStoreTrait>>,
         quoting: ResolvedQuoting,
@@ -160,6 +186,7 @@ impl AdapterFactory for DefaultAdapterFactory {
             adapter_type,
             AdapterConfig::new(adapter_config.repr().clone()),
             type_ops_factory,
+            replay_mode.as_ref(),
             quoting,
             query_comment,
             behavior_flag_overrides,
@@ -169,7 +196,6 @@ impl AdapterFactory for DefaultAdapterFactory {
 
         let adapter_impl = Arc::new(AdapterImpl::new(engine, schema_cache));
 
-        // Create adapter with appropriate time machine mode
         let adapter: Arc<Adapter> = Arc::new(Adapter::new(adapter_impl, None, token));
         Ok(adapter)
     }
@@ -178,14 +204,13 @@ impl AdapterFactory for DefaultAdapterFactory {
         Arc::new(crate::stmt_splitter::DefaultStmtSplitter {})
     }
 
-    /// create a relation from a InternalDbtNode
     fn create_relation_from_node(
         &self,
         node: &dyn InternalDbtNodeAttributes,
         adapter_type: AdapterType,
     ) -> Result<Box<dyn BaseRelation>, minijinja::Error> {
-        let database = node.database();
-        let schema = node.schema();
+        let database = node.database().to_string();
+        let schema = node.schema().to_string();
         let identifier = node.base().alias.clone();
         let relation_type = RelationType::from(node.materialized());
         let custom_quoting = node.quoting();

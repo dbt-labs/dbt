@@ -1,16 +1,16 @@
-use once_cell::sync::Lazy;
 use regex::Regex;
+use std::sync::LazyLock;
 
-static TIMESTAMP_REGEX: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}").unwrap());
+static TIMESTAMP_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}").unwrap());
 // Same as `TIMESTAMP_REGEX`, but for finding timestamps embedded in larger tokens
 // (e.g. when surrounded by quotes/parens).
-static TIMESTAMP_FIND_REGEX: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}").unwrap());
-static TIMESTAMP_REGEX_IGNORE_T: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^\d{4}-\d{2}-\d{2}\d{2}:\d{2}:\d{2}$").unwrap());
-static DATE_REGEX: Lazy<Regex> = Lazy::new(|| Regex::new(r"^\d{4}-\d{2}-\d{2}$").unwrap());
-static TIME_REGEX: Lazy<Regex> = Lazy::new(|| Regex::new(r"^\d{2}:\d{2}:\d{2}$").unwrap());
+static TIMESTAMP_FIND_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}").unwrap());
+static TIMESTAMP_REGEX_IGNORE_T: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\d{4}-\d{2}-\d{2}\d{2}:\d{2}:\d{2}$").unwrap());
+static DATE_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d{4}-\d{2}-\d{2}$").unwrap());
+static TIME_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d{2}:\d{2}:\d{2}$").unwrap());
 #[derive(Clone)]
 pub(crate) struct Token {
     pub value: String,
@@ -33,7 +33,6 @@ impl Token {
 
     pub fn append(&mut self, c: char) {
         self.value.push(c);
-        // check if c is 0-9 or a-f
         if !(c.is_ascii_digit() || ('a'..='f').contains(&c)) {
             self.maybe_hash = false;
         }
@@ -115,7 +114,6 @@ pub(crate) fn abstract_tokenize(tokens: Vec<Token>) -> Vec<AbstractToken> {
     while index < tokens.len() {
         let token = tokens.get(index).unwrap();
         if token.matches("_") {
-            // check if the next token is a hash
             if tokens
                 .get(index + 1)
                 .map(|t| t.is_very_likely_hash())
@@ -139,7 +137,6 @@ pub(crate) fn abstract_tokenize(tokens: Vec<Token>) -> Vec<AbstractToken> {
                     }
                 }
                 if prefix.len() >= 30 {
-                    // pop index - i tokens from abstract_tokens
                     abstract_tokens.truncate(abstract_tokens.len() - (index - i - 1));
                     if prefix.len() > 30 {
                         let token = AbstractToken::Token(Token {

@@ -1,7 +1,7 @@
 # dbt-common::tracing
 
 This module integrates the generic `dbt-tracing` library with dbt/Fusion
-runtime behavior. It owns `FsTraceConfig`, `init_tracing`, dbt fallback
+runtime behavior. It owns `FsTraceConfig`, dbt tracing initialization, dbt fallback
 attributes, process/root span attributes, CLI layer assembly, user-facing
 formatters, dbt-specific middlewares, and convenience emit helpers.
 
@@ -27,7 +27,7 @@ dbt code
         |
         v
 dbt-common::tracing
-  - FsTraceConfig and init_tracing
+  - FsTraceConfig and shared dbt tracing assembly
   - dbt_data_layer_config callbacks
   - dbt-specific middlewares and user-facing layers
   - formatter families for console, file, JSON compat, and query logs
@@ -56,9 +56,11 @@ dbt-telemetry / dbt-telemetry-private
 - Process span attributes come from `create_process_event_data` through
   `dbt_process_span_attributes`.
 
-`init_tracing` in `dbt_init.rs` builds `TelemetryDataLayer` with those callbacks,
-the configured middleware stack, and the configured consumer layers. It also
-opens the process span and returns a `TelemetryHandle` for graceful shutdown.
+`FsTraceConfig::init` assembles the CLI layers and passes their explicit inputs
+to the config-independent initializer in `dbt_init.rs`. The initializer builds
+`TelemetryDataLayer`, opens the process span, and returns a `TelemetryHandle`
+for graceful shutdown. Other applications can reuse the middleware and
+file-output assembly functions without constructing `FsTraceConfig`.
 
 ## Layer Assembly
 
@@ -84,15 +86,17 @@ writers accept that hook but do not know what a dbt `LogMessage` is.
 
 ## Middlewares
 
-Middleware order is intentional and is defined in `FsTraceConfig::build_layers`:
+Middleware order is intentional and is defined in `build_shared_middleware_layers`:
 
-1. `TelemetryMarkdownLogFilter` downgrades markdown file errors first.
-2. `TelemetryParsingErrorFilter` filters repeated parsing/deprecation errors.
-3. `TelemetryWarnErrorOptionsMiddleware` applies warn/error options, including
+1. `TelemetrySecretScrubber` masks `DBT_ENV_SECRET*` values first, so no later
+   middleware and no consumer sees them.
+2. `TelemetryMarkdownLogFilter` downgrades markdown file errors.
+3. `TelemetryParsingErrorFilter` filters repeated parsing/deprecation errors.
+4. `TelemetryWarnErrorOptionsMiddleware` applies warn/error options, including
    warning upgrades or silencing.
-4. `TelemetryNodeWarnOutcome` marks node spans with warning outcomes after warn
+5. `TelemetryNodeWarnOutcome` marks node spans with warning outcomes after warn
    transforms have settled.
-5. `TelemetryMetricAggregator` runs last so invocation metrics see the final
+6. `TelemetryMetricAggregator` runs last so invocation metrics see the final
    severity and outcome state.
 
 ## Formatters
@@ -105,6 +109,19 @@ and other dbt presentation details.
 Add formatting behavior here when the output is intended for dbt users. Add
 generic rendering behavior to `dbt-tracing` only when it can stay independent of
 dbt event schemas and CLI conventions.
+
+Formatters are `Display` types (for example `NodeProcessedEnd { node, duration,
+colorize }`), not functions returning `String`. Layers pass them to
+`SharedWriter::writeln` or `writeln!` on the locked stream, so a line is
+formatted straight into its destination. Compose new formatters from the
+existing `Display` building blocks (`MaybeColored`, `RightAligned`,
+`QualifierAlias`, `FixedWidthDuration`, ...). Call `.to_string()` only where a
+`String` is needed, e.g. to embed a message in a JSON value or to hold it until
+later.
+
+The exact terminal and `dbt.log` output is pinned by inline cases in
+`tests/output/`. Update a case's expected text when a formatting change is
+intended.
 
 ## Emitting From dbt Code
 
@@ -133,14 +150,16 @@ use dbt_common::tracing::dbt_emit::{
 };
 
 emit_info_log_message("Parsing project");
-emit_warn_log_message(code, "Deprecated config", status_reporter);
-emit_error_log_from_fs_error(&error, status_reporter);
+emit_warn_log_message(code, "Deprecated config");
+emit_error_log_from_fs_error(error);
 ```
 
 `dbt_emit.rs` also contains helpers for package-scoped messages, strict parse
-errors, progress messages, and stdout/stderr-oriented messages. Prefer these
-helpers when emitting user-facing dbt logs so status reporting, locations, error
-codes, and middleware expectations stay consistent.
+errors, progress messages, and stdout/stderr-oriented messages. Always use these
+helpers when emitting user-facing dbt logs so locations, error codes, and
+middleware expectations stay consistent. Error and warning helpers that receive
+an `FsError` retain a borrowed-only error view for in-process consumers while
+delegating serialized and user-facing output to the corresponding `LogMessage`.
 
 For direct structured events, use the generic helpers re-exported through
 `dbt_common::tracing::emit` only when there is no dbt-specific convenience

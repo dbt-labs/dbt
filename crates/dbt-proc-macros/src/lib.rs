@@ -1,7 +1,8 @@
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::quote;
+use std::collections::{HashMap, HashSet};
 use syn::{
-    Expr, Field, Fields, GenericArgument, Ident, LitStr, PathArguments, Type, Variant,
+    Expr, Field, Fields, GenericArgument, Ident, LitBool, LitStr, PathArguments, Type, Variant,
     spanned::Spanned,
 };
 
@@ -418,6 +419,223 @@ fn is_spanned_type(ty: &Type) -> bool {
     false
 }
 
+/// `#[derive(DefaultTo)]` generates `fn default_to_fields(&mut self, parent: &Self)` for a
+/// config struct.
+///
+/// For each named field in the struct, the generated method calls
+/// `dbt_schemas::schemas::project::configs::config_merge::DefaultTo::inherit_from` on the
+/// field with the corresponding parent field.
+///
+/// Fields annotated with `#[default_to(skip)]` are excluded from the generated body.
+#[proc_macro_derive(DefaultTo, attributes(default_to))]
+pub fn derive_default_to(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let input = syn::parse_macro_input!(input as syn::ItemStruct);
+
+    let struct_name = &input.ident;
+
+    let named_fields = match &input.fields {
+        Fields::Named(f) => &f.named,
+        _ => {
+            return syn::Error::new_spanned(
+                &input.ident,
+                "#[derive(DefaultTo)] requires a struct with named fields",
+            )
+            .to_compile_error()
+            .into();
+        }
+    };
+
+    let trait_path = quote! {
+        crate::schemas::project::configs::config_merge::DefaultTo
+    };
+
+    let inherit_calls: Vec<TokenStream2> = named_fields
+        .iter()
+        .filter_map(|field| {
+            let field_name = field.ident.as_ref()?;
+
+            let skip = field.attrs.iter().any(|attr| {
+                if !attr.path().is_ident("default_to") {
+                    return false;
+                }
+                let mut found_skip = false;
+                let _ = attr.parse_nested_meta(|meta| {
+                    if meta.path.is_ident("skip") {
+                        found_skip = true;
+                    }
+                    Ok(())
+                });
+                found_skip
+            });
+
+            if skip {
+                return None;
+            }
+
+            Some(quote! {
+                #trait_path::inherit_from(&mut self.#field_name, &parent.#field_name);
+            })
+        })
+        .collect();
+
+    let output = quote! {
+        impl #struct_name {
+            pub fn default_to_fields(&mut self, parent: &Self) {
+                #(#inherit_calls)*
+            }
+        }
+    };
+
+    output.into()
+}
+
+/// `#[derive(StringOrArrayNewtype)]` generates the boilerplate for a newtype wrapping
+/// `Option<StringOrArrayOfStrings>` that always serializes non-`None` values as an array,
+/// matching dbt-core's `listify` behavior (used for fields like `tags`/`classifiers`/
+/// `packages`/`primary_key`, which accept a bare string or array on input).
+///
+/// Requires `#[string_or_array(none_as_empty_list = <bool>)]` on the struct, which controls
+/// whether `None` serializes as `[]` (`true`) or `null` (`false`). `Deserialize` is identical
+/// in both cases.
+///
+/// Generates: `Serialize`/`Deserialize` impls, `is_some`/`inner`/`into_inner` inherent methods,
+/// and `impl AsStringOrArrayOfStrings`.
+///
+/// Does NOT add `#[serde(transparent)]` — callers that want the JSON schema inlined (rather
+/// than a standalone named definition) must add that attribute themselves.
+#[proc_macro_derive(StringOrArrayNewtype, attributes(string_or_array))]
+pub fn derive_string_or_array_newtype(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let input = syn::parse_macro_input!(input as syn::ItemStruct);
+    let struct_name = &input.ident;
+
+    let field = match &input.fields {
+        Fields::Unnamed(fields) if fields.unnamed.len() == 1 => &fields.unnamed[0],
+        _ => {
+            return syn::Error::new_spanned(
+                &input.ident,
+                "#[derive(StringOrArrayNewtype)] requires a single-field tuple struct wrapping Option<StringOrArrayOfStrings>",
+            )
+            .to_compile_error()
+            .into();
+        }
+    };
+
+    let wraps_string_or_array_of_strings = extract_generic_inner(&field.ty, "Option")
+        .map(is_string_or_array_of_strings_type)
+        .unwrap_or(false);
+    if !wraps_string_or_array_of_strings {
+        return syn::Error::new_spanned(
+            &field.ty,
+            "#[derive(StringOrArrayNewtype)] requires the field type to be Option<StringOrArrayOfStrings>",
+        )
+        .to_compile_error()
+        .into();
+    }
+
+    let Some(attr) = input
+        .attrs
+        .iter()
+        .find(|attr| attr.path().is_ident("string_or_array"))
+    else {
+        return syn::Error::new_spanned(
+            &input.ident,
+            "#[derive(StringOrArrayNewtype)] requires #[string_or_array(none_as_empty_list = <bool>)]",
+        )
+        .to_compile_error()
+        .into();
+    };
+
+    let mut none_as_empty_list: Option<bool> = None;
+    let parse_result = attr.parse_nested_meta(|meta| {
+        if meta.path.is_ident("none_as_empty_list") {
+            let value = meta.value()?;
+            let lit: LitBool = value.parse()?;
+            none_as_empty_list = Some(lit.value);
+            Ok(())
+        } else {
+            Err(meta.error("unsupported #[string_or_array(...)] key"))
+        }
+    });
+    if let Err(err) = parse_result {
+        return err.to_compile_error().into();
+    }
+
+    let Some(none_as_empty_list) = none_as_empty_list else {
+        return syn::Error::new_spanned(
+            attr,
+            "#[string_or_array(...)] requires `none_as_empty_list = <bool>`",
+        )
+        .to_compile_error()
+        .into();
+    };
+
+    let none_serialize = if none_as_empty_list {
+        quote! { ::serde::Serialize::serialize(&Vec::<String>::new(), serializer) }
+    } else {
+        quote! { serializer.serialize_none() }
+    };
+
+    let output = quote! {
+        impl #struct_name {
+            pub fn is_some(&self) -> bool {
+                self.0.is_some()
+            }
+
+            pub fn inner(&self) -> &Option<crate::schemas::serde::StringOrArrayOfStrings> {
+                &self.0
+            }
+
+            pub fn into_inner(self) -> Option<crate::schemas::serde::StringOrArrayOfStrings> {
+                self.0
+            }
+        }
+
+        impl crate::schemas::serde::AsStringOrArrayOfStrings for #struct_name {
+            fn as_string_or_array_of_strings(&self) -> &Option<crate::schemas::serde::StringOrArrayOfStrings> {
+                self.inner()
+            }
+        }
+
+        impl ::serde::Serialize for #struct_name {
+            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: ::serde::Serializer,
+            {
+                match &self.0 {
+                    Some(value) => ::serde::Serialize::serialize(
+                        &crate::schemas::serde::AsArray(value),
+                        serializer,
+                    ),
+                    None => #none_serialize,
+                }
+            }
+        }
+
+        impl<'de> ::serde::Deserialize<'de> for #struct_name {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: ::serde::Deserializer<'de>,
+            {
+                let value = <Option<crate::schemas::serde::StringOrArrayOfStrings> as ::serde::Deserialize>::deserialize(deserializer)?;
+                Ok(#struct_name(value))
+            }
+        }
+    };
+
+    output.into()
+}
+
+fn is_string_or_array_of_strings_type(ty: &Type) -> bool {
+    if let Type::Path(type_path) = ty {
+        if type_path.qself.is_none() {
+            if let Some(last) = type_path.path.segments.last() {
+                return last.ident == "StringOrArrayOfStrings";
+            }
+        }
+    }
+    false
+}
+
 fn extract_generic_inner<'a>(ty: &'a Type, wrapper: &str) -> Option<&'a Type> {
     if let Type::Path(type_path) = ty {
         if type_path.qself.is_none() {
@@ -433,4 +651,342 @@ fn extract_generic_inner<'a>(ty: &'a Type, wrapper: &str) -> Option<&'a Type> {
         }
     }
     None
+}
+
+/// Generates warehouse-key applicability from `#[warehouse(...)]` attributes.
+/// Container groups use `#[warehouse(group(name, Variant, ...))]`.
+/// Field: `#[warehouse(valid(...), stale(...), invalid(...))]`. Unlisted resource types are
+/// `ResolvedOnly`: accepted by the shared resolved config, but not by `dbt_project.yml`.
+#[proc_macro_derive(WarehouseScope, attributes(warehouse))]
+pub fn derive_warehouse_scope(item: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let input = syn::parse_macro_input!(item as syn::ItemStruct);
+    let struct_name = &input.ident;
+
+    if !input.generics.params.is_empty() {
+        return syn::Error::new_spanned(
+            &input.generics,
+            "#[derive(WarehouseScope)] does not support generic structs -- the generated \
+             `impl` has no way to fill in the parameters",
+        )
+        .to_compile_error()
+        .into();
+    }
+
+    let named_fields = match &input.fields {
+        Fields::Named(f) => &f.named,
+        _ => {
+            return syn::Error::new_spanned(
+                &input.ident,
+                "#[derive(WarehouseScope)] requires a struct with named fields",
+            )
+            .to_compile_error()
+            .into();
+        }
+    };
+
+    let mut errors: Vec<syn::Error> = Vec::new();
+    let mut groups: HashMap<String, Vec<Ident>> = HashMap::new();
+
+    for attr in &input.attrs {
+        if !attr.path().is_ident("warehouse") {
+            continue;
+        }
+        let res = attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("group") {
+                let content;
+                syn::parenthesized!(content in meta.input);
+                let items = syn::punctuated::Punctuated::<Ident, syn::Token![,]>::parse_terminated(
+                    &content,
+                )?;
+                let mut iter = items.into_iter();
+                let Some(name) = iter.next() else {
+                    return Err(
+                        meta.error("group(...) requires a name followed by one or more variants")
+                    );
+                };
+                let variants: Vec<Ident> = iter.collect();
+                if variants.is_empty() {
+                    return Err(meta.error("group(...) requires at least one variant"));
+                }
+                if name
+                    .to_string()
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_uppercase())
+                {
+                    return Err(syn::Error::new_spanned(
+                        &name,
+                        "group names must start with a lowercase letter to distinguish them from \
+                         NodeType variants",
+                    ));
+                }
+                if groups.contains_key(&name.to_string()) {
+                    return Err(syn::Error::new_spanned(
+                        &name,
+                        format!(
+                            "duplicate group `{name}`; the second definition would silently \
+                             replace the first instead of being an error"
+                        ),
+                    ));
+                }
+                groups.insert(name.to_string(), variants);
+                Ok(())
+            } else {
+                Err(meta
+                    .error("unknown #[warehouse(...)] container attribute; expected `group(...)`"))
+            }
+        });
+        if let Err(e) = res {
+            errors.push(e);
+        }
+    }
+
+    let mut key_arms: Vec<TokenStream2> = Vec::new();
+    let mut key_names: Vec<String> = Vec::new();
+
+    for field in named_fields {
+        let Some(field_name) = &field.ident else {
+            continue;
+        };
+        key_names.push(field_name.to_string());
+        match warehouse_scope_field_arm(field, field_name, &groups) {
+            Ok(arm) => key_arms.push(arm),
+            Err(field_errors) => errors.extend(field_errors),
+        }
+    }
+
+    if let Some(combined) = errors.into_iter().reduce(|mut acc, e| {
+        acc.combine(e);
+        acc
+    }) {
+        return combined.to_compile_error().into();
+    }
+
+    let output = quote! {
+        impl #struct_name {
+            /// Returns `Unknown` when `key` is not a warehouse key.
+            pub fn key_status(
+                resource: ::dbt_telemetry::NodeType,
+                key: &str,
+            ) -> crate::schemas::project::configs::warehouse_scope::KeyStatus {
+                match key {
+                    #(#key_arms)*
+                    _ => crate::schemas::project::configs::warehouse_scope::KeyStatus::Unknown,
+                }
+            }
+
+            /// Every warehouse key this struct declares, in declaration order.
+            pub fn all_keys() -> &'static [&'static str] {
+                &[#(#key_names),*]
+            }
+        }
+    };
+
+    output.into()
+}
+
+/// Builds the `key_status` match arm for one field.
+fn warehouse_scope_field_arm(
+    field: &Field,
+    field_name: &Ident,
+    groups: &HashMap<String, Vec<Ident>>,
+) -> Result<TokenStream2, Vec<syn::Error>> {
+    let key_str = field_name.to_string();
+    let mut errors: Vec<syn::Error> = Vec::new();
+
+    let mut valid_items: Vec<Ident> = Vec::new();
+    let mut stale_items: Vec<Ident> = Vec::new();
+    let mut invalid_items: Vec<Ident> = Vec::new();
+    let mut has_warehouse_attr = false;
+
+    for attr in &field.attrs {
+        if !attr.path().is_ident("warehouse") {
+            continue;
+        }
+        has_warehouse_attr = true;
+        let res = attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("valid") {
+                let content;
+                syn::parenthesized!(content in meta.input);
+                let items = syn::punctuated::Punctuated::<Ident, syn::Token![,]>::parse_terminated(
+                    &content,
+                )?;
+                valid_items.extend(items);
+                Ok(())
+            } else if meta.path.is_ident("stale") {
+                let content;
+                syn::parenthesized!(content in meta.input);
+                let items = syn::punctuated::Punctuated::<Ident, syn::Token![,]>::parse_terminated(
+                    &content,
+                )?;
+                stale_items.extend(items);
+                Ok(())
+            } else if meta.path.is_ident("invalid") {
+                let content;
+                syn::parenthesized!(content in meta.input);
+                let items = syn::punctuated::Punctuated::<Ident, syn::Token![,]>::parse_terminated(
+                    &content,
+                )?;
+                invalid_items.extend(items);
+                Ok(())
+            } else {
+                Err(meta.error(
+                    "unknown #[warehouse(...)] field attribute; expected `valid(...)`, \
+                     `stale(...)`, or `invalid(...)`",
+                ))
+            }
+        });
+        if let Err(e) = res {
+            errors.push(e);
+        }
+    }
+
+    // Field names are the user-facing keys.
+    match field_has_serde_rename_or_alias(field) {
+        Ok(true) => errors.push(syn::Error::new_spanned(
+            field_name,
+            "this field carries #[serde(rename)]/alias -- the key reported to users would not \
+             match this field's ident; this derive assumes ident == key, so a renamed key must \
+             be handled explicitly",
+        )),
+        Ok(false) => {}
+        Err(e) => errors.push(e),
+    }
+
+    if !has_warehouse_attr {
+        errors.push(syn::Error::new_spanned(
+            field_name,
+            "this field has no #[warehouse(valid(...), stale(...), invalid(...))] attribute -- there is no \
+             container-level default, so applicability must be declared explicitly for every \
+             field rather than silently inherited from another field's",
+        ));
+    }
+
+    let (valid_variants, stale_variants, invalid_variants) = (
+        resolve_warehouse_items(valid_items, groups),
+        resolve_warehouse_items(stale_items, groups),
+        resolve_warehouse_items(invalid_items, groups),
+    );
+
+    for (left_name, left, right_name, right) in [
+        ("valid", &valid_variants, "stale", &stale_variants),
+        ("valid", &valid_variants, "invalid", &invalid_variants),
+        ("stale", &stale_variants, "invalid", &invalid_variants),
+    ] {
+        for variant in left {
+            if right.iter().any(|other| other == variant) {
+                errors.push(syn::Error::new_spanned(
+                    variant,
+                    format!(
+                        "`{variant}` appears in both `{left_name}(...)` and \
+                         `{right_name}(...)` for `{key_str}`"
+                    ),
+                ));
+            }
+        }
+    }
+
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+
+    let valid_arm = if valid_variants.is_empty() {
+        quote! {}
+    } else {
+        quote! {
+            #(::dbt_telemetry::NodeType::#valid_variants)|* =>
+                crate::schemas::project::configs::warehouse_scope::KeyStatus::Valid,
+        }
+    };
+    let stale_arm = if stale_variants.is_empty() {
+        quote! {}
+    } else {
+        quote! {
+            #(::dbt_telemetry::NodeType::#stale_variants)|* =>
+                crate::schemas::project::configs::warehouse_scope::KeyStatus::Stale,
+        }
+    };
+    let invalid_arm = if invalid_variants.is_empty() {
+        quote! {}
+    } else {
+        quote! {
+            #(::dbt_telemetry::NodeType::#invalid_variants)|* =>
+                crate::schemas::project::configs::warehouse_scope::KeyStatus::Invalid,
+        }
+    };
+
+    Ok(quote! {
+        #key_str => match resource {
+            #valid_arm
+            #stale_arm
+            #invalid_arm
+            _ => crate::schemas::project::configs::warehouse_scope::KeyStatus::ResolvedOnly,
+        },
+    })
+}
+
+/// Returns whether serde changes the field's external name.
+fn field_has_serde_rename_or_alias(field: &Field) -> Result<bool, syn::Error> {
+    for attr in &field.attrs {
+        if !attr.path().is_ident("serde") {
+            continue;
+        }
+        let metas = attr.parse_args_with(
+            syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+        )?;
+        if metas
+            .iter()
+            .any(|meta| meta.path().is_ident("rename") || meta.path().is_ident("alias"))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Resolves groups and removes duplicate variants.
+fn resolve_warehouse_items(items: Vec<Ident>, groups: &HashMap<String, Vec<Ident>>) -> Vec<Ident> {
+    let mut out: Vec<Ident> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for item in items {
+        let expanded = match groups.get(&item.to_string()) {
+            Some(members) => members.clone(),
+            None => vec![item],
+        };
+        for variant in expanded {
+            if seen.insert(variant.to_string()) {
+                out.push(variant);
+            }
+        }
+    }
+    out
+}
+
+mod jinja_node_fields;
+
+/// Generate field-level YAML access using the node's serde field attributes.
+///
+/// Fields of a scalar type (strings, bools, chars, numbers, `PathBuf`, or an `Option` of one)
+/// without `serialize_with` are served uncached. `#[jinja_node(disable_cache)]` does the same for
+/// another type that always serializes to a string, number, bool or none.
+/// `#[jinja_node(allow_uncached_transform)]` allows a transform on an uncached field. See
+/// `dbt_schemas::jinja_node::FieldKind`.
+#[proc_macro_derive(JinjaNodeFields, attributes(serde, jinja_node))]
+pub fn derive_jinja_node_fields(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let input = syn::parse_macro_input!(input as syn::DeriveInput);
+    jinja_node_fields::derive(input)
+        .unwrap_or_else(|err| err.to_compile_error())
+        .into()
+}
+
+mod debug_no_inline;
+
+/// Derive structural [`Debug`](std::fmt::Debug) formatting for an enum, keeping
+/// the formatter out of line to avoid duplicating it at call sites.
+#[proc_macro_derive(DebugNoInline)]
+pub fn derive_debug_no_inline(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let input = syn::parse_macro_input!(input as syn::DeriveInput);
+    debug_no_inline::derive_impl(input)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
 }

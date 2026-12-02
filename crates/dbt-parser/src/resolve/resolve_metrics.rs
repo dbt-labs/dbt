@@ -1,15 +1,21 @@
 use crate::args::ResolveArgs;
-use crate::dbt_project_config::{ProjectConfigResolver, RootProjectConfigs, init_project_config};
+use crate::dbt_project_config::{
+    ProjectConfigResolver, RootProjectConfigs, disallow_plus_prefix_from_flags, init_project_config,
+};
+use crate::resolve::resolvable_node::{ResolvableNode, ResolveCtx};
 use crate::resolve::resolve_utils::build_unrendered_config;
 use crate::resolve::resolve_utils::extract_config_map;
 use crate::utils::{
     extract_resource_config_from_raw_project, get_node_fqn, get_original_file_path, get_unique_id,
 };
+use async_trait::async_trait;
+use dbt_adapter_core::AdapterType;
 use dbt_common::io_args::{StaticAnalysisKind, StaticAnalysisOffReason};
+use dbt_common::path::DbtPath;
 use dbt_common::tracing::dbt_emit::{emit_error_log_from_fs_error, emit_error_log_message};
 use dbt_common::{ErrorCode, FsResult};
 use dbt_jinja_utils::jinja_environment::JinjaEnv;
-use dbt_jinja_utils::serde::into_typed_with_error;
+use dbt_jinja_utils::serde::into_typed_with_jinja;
 use dbt_jinja_utils::utils::dependency_package_name_from_ctx;
 use dbt_schemas::schemas::common::{DbtChecksum, NodeDependsOn};
 use dbt_schemas::schemas::project::MetricConfig;
@@ -21,48 +27,63 @@ use minijinja::value::Value as MinijinjaValue;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use super::resolve_properties::MinimalPropertiesEntry;
+use super::properties_index::PropertiesEntry;
 use super::validate_metrics::validate_metric;
 
 use dbt_schemas::schemas::manifest::metric::{
     DbtMetric, DbtMetricAttr, MeasureAggregationParameters, MetricAggregationParameters,
     MetricTypeParams, NonAdditiveDimension,
 };
+use minijinja::constants::CURRENT_PATH;
 
 type ResolveMetricsResult = FsResult<(
     HashMap<String, Arc<DbtMetric>>,
     HashMap<String, Arc<DbtMetric>>,
 )>;
 
-/// Render Jinja expressions (e.g. `{{ doc("...") }}`) in a metric description.
-///
-/// Metrics are intentionally excluded from full Jinja rendering because fields
-/// like `filter` and `expr` contain MetricFlow DSL (e.g. `{{ Dimension('...') }}`)
-/// that must not be evaluated during parsing.  Description fields, however,
-/// legitimately use `{{ doc() }}` and need selective rendering.
-fn render_jinja_description(
-    description: &Option<String>,
-    env: &JinjaEnv,
-    base_ctx: &BTreeMap<String, MinijinjaValue>,
-) -> Option<String> {
-    description.as_ref().map(|desc| {
-        if desc.contains("{{") {
-            env.render_str(desc, base_ctx, &[])
-                .unwrap_or_else(|_| desc.clone())
-        } else {
-            desc.clone()
+/// How a package's metrics resolve.
+pub(crate) struct Metrics;
+
+#[async_trait]
+impl ResolvableNode for Metrics {
+    fn properties_keys(&self) -> &'static [&'static str] {
+        &["metrics"]
+    }
+
+    async fn resolve(&self, ctx: &mut ResolveCtx<'_>) -> FsResult<()> {
+        // A package on the legacy semantic layer YAML resolves none.
+        if ctx.semantic_layer_spec_is_legacy {
+            return Ok(());
         }
-    })
+        let (metrics, disabled_metrics) = resolve_metrics(
+            ctx.adapter_type,
+            ctx.arg,
+            ctx.package,
+            ctx.dbt_state.root_package(),
+            ctx.root_project_configs,
+            &ctx.model_properties,
+            &ctx.properties.take_entries("metrics"),
+            &ctx.typed_models_properties,
+            ctx.package_name,
+            &ctx.jinja_env,
+            &ctx.base_ctx,
+        )
+        .await?;
+        ctx.nodes.metrics.extend(metrics);
+        ctx.disabled_nodes.metrics.extend(disabled_metrics);
+        Ok(())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 pub async fn resolve_metrics(
+    adapter_type: AdapterType,
     arg: &ResolveArgs,
     package: &DbtPackage,
     root_package: &DbtPackage,
     root_project_configs: &RootProjectConfigs,
-    minimal_model_properties: &BTreeMap<String, MinimalPropertiesEntry>,
-    minimal_metric_properties: &BTreeMap<String, MinimalPropertiesEntry>,
+    minimal_model_properties: &BTreeMap<String, PropertiesEntry>,
+    minimal_metric_properties: &BTreeMap<String, PropertiesEntry>,
     typed_models_properties: &BTreeMap<String, ModelProperties>,
     package_name: &str,
     env: &JinjaEnv,
@@ -73,18 +94,25 @@ pub async fn resolve_metrics(
     let mut seen_metric_names = HashSet::new();
 
     let dependency_package_name = dependency_package_name_from_ctx(env, base_ctx);
-    let raw_local_project_config =
-        extract_resource_config_from_raw_project(&package.raw_project_yml, "metrics");
+    let raw_local_project_config = extract_resource_config_from_raw_project(
+        &package.raw_project_yml,
+        "metrics",
+        adapter_type,
+    )?;
     let raw_root_project_cfg = if dependency_package_name.is_some() {
         Some(extract_resource_config_from_raw_project(
             &root_package.raw_project_yml,
             "metrics",
-        ))
+            adapter_type,
+        )?)
     } else {
         None
     };
+    let disallow_plus_prefix =
+        disallow_plus_prefix_from_flags(root_package.dbt_project.flags.as_ref());
 
     let (nested_metrics, nested_disabled_metrics) = resolve_nested_model_metrics(
+        adapter_type,
         arg,
         package,
         root_project_configs,
@@ -96,11 +124,13 @@ pub async fn resolve_metrics(
         &mut seen_metric_names,
         &raw_local_project_config,
         raw_root_project_cfg.as_ref(),
+        disallow_plus_prefix,
     )?;
     metrics.extend(nested_metrics);
     disabled_metrics.extend(nested_disabled_metrics);
 
     let (top_level_metrics, top_level_disabled_metrics) = resolve_top_level_metrics(
+        adapter_type,
         arg,
         package,
         root_project_configs,
@@ -111,6 +141,7 @@ pub async fn resolve_metrics(
         &mut seen_metric_names,
         &raw_local_project_config,
         raw_root_project_cfg.as_ref(),
+        disallow_plus_prefix,
     )?;
     metrics.extend(top_level_metrics);
     disabled_metrics.extend(top_level_disabled_metrics);
@@ -120,10 +151,11 @@ pub async fn resolve_metrics(
 
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_nested_model_metrics(
+    adapter_type: AdapterType,
     arg: &ResolveArgs,
     package: &DbtPackage,
     root_project_configs: &RootProjectConfigs,
-    minimal_model_properties: &BTreeMap<String, MinimalPropertiesEntry>,
+    minimal_model_properties: &BTreeMap<String, PropertiesEntry>,
     typed_models_properties: &BTreeMap<String, ModelProperties>,
     package_name: &str,
     env: &JinjaEnv,
@@ -131,6 +163,7 @@ pub fn resolve_nested_model_metrics(
     seen_metric_names: &mut HashSet<String>,
     raw_local_project_config: &crate::utils::RawProjectConfig,
     raw_root_project_cfg: Option<&crate::utils::RawProjectConfig>,
+    disallow_plus_prefix: bool,
 ) -> ResolveMetricsResult {
     let mut metrics = HashMap::new();
     let mut disabled_metrics = HashMap::new();
@@ -146,12 +179,14 @@ pub fn resolve_nested_model_metrics(
         dependency_package_name.is_some(),
         || {
             init_project_config(
-                &arg.io,
                 &package.dbt_project.metrics,
                 (),
                 dependency_package_name,
+                disallow_plus_prefix,
+                adapter_type,
             )
         },
+        adapter_type,
     )?;
 
     for (model_name, model_props) in typed_models_properties.iter() {
@@ -186,7 +221,7 @@ pub fn resolve_nested_model_metrics(
 
                 // Validate metric (name and window)
                 if let Err(e) = validate_metric(metric_props) {
-                    emit_error_log_from_fs_error(&e, arg.io.status_reporter.as_ref());
+                    emit_error_log_from_fs_error(*e);
 
                     continue;
                 }
@@ -199,7 +234,6 @@ pub fn resolve_nested_model_metrics(
                             "Duplicate metric name '{}' found in package '{}'",
                             metric_name, package_name
                         ),
-                        arg.io.status_reporter.as_ref(),
                     );
                     continue;
                 }
@@ -246,13 +280,14 @@ pub fn resolve_nested_model_metrics(
                     raw_properties_yml_config.as_ref(),
                     None,
                     false,
-                );
+                    adapter_type,
+                )?;
 
                 let dbt_metric = DbtMetric {
                     __common_attr__: CommonAttributes {
                         name: metric_name.clone(),
                         package_name: package_name.to_string(),
-                        path: mpe.relative_path.clone(),
+                        path: DbtPath::from(&mpe.relative_path),
                         original_file_path: get_original_file_path(
                             &package.package_root_path,
                             &arg.io.in_dir,
@@ -262,26 +297,28 @@ pub fn resolve_nested_model_metrics(
                             mpe.name_span.clone(),
                             mpe.relative_path.clone(),
                         ),
-                        patch_path: Some(mpe.relative_path.clone()),
+                        patch_path: Some(DbtPath::from(&mpe.relative_path)),
                         unique_id: metric_unique_id.clone(),
                         fqn: metric_fqn.clone(),
-                        description: render_jinja_description(
-                            &metric_props.description,
-                            env,
-                            base_ctx,
-                        ),
+                        description: metric_props.description.clone(),
                         checksum: DbtChecksum::default(),
                         raw_code: None,
                         language: None,
                         tags: metric_config
                             .tags
+                            .inner()
                             .clone()
-                            .map(|tags| tags.into())
+                            .map(Into::into)
                             .unwrap_or_default(),
                         classifiers: Default::default(),
                         meta: metric_config.meta.clone().unwrap_or_default(),
                     },
                     __base_attr__: NodeBaseAttributes {
+                        // Not executed against a warehouse; records the target it parsed under.
+                        adapter: adapter_type,
+                        // This node type has no `+propagate` config; nothing is published.
+                        propagate: Vec::new(),
+                        effective_propagation_target: None,
                         database: "".to_string(),
                         schema: "".to_string(),
                         alias: "".to_string(),
@@ -323,7 +360,7 @@ pub fn resolve_nested_model_metrics(
                         ),
                         metric_type: metric_props.type_.clone().unwrap_or_default(),
                         type_params,
-                        filter: metric_props.filter.clone().map(|f| vec![f].into()),
+                        filter: metric_props.filter.0.clone().map(|f| vec![f].into()),
                         time_granularity: metric_props.time_granularity.clone(),
                         metrics: vec![], // always empty, hydrated in type_params.metrics
                     },
@@ -351,16 +388,18 @@ pub fn resolve_nested_model_metrics(
 
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_top_level_metrics(
+    adapter_type: AdapterType,
     arg: &ResolveArgs,
     package: &DbtPackage,
     root_project_configs: &RootProjectConfigs,
-    minimal_metric_properties: &BTreeMap<String, MinimalPropertiesEntry>,
+    minimal_metric_properties: &BTreeMap<String, PropertiesEntry>,
     package_name: &str,
     env: &JinjaEnv,
     base_ctx: &BTreeMap<String, MinijinjaValue>,
     seen_metric_names: &mut HashSet<String>,
     raw_local_project_config: &crate::utils::RawProjectConfig,
     raw_root_project_cfg: Option<&crate::utils::RawProjectConfig>,
+    disallow_plus_prefix: bool,
 ) -> ResolveMetricsResult {
     let mut metrics = HashMap::new();
     let mut disabled_metrics = HashMap::new();
@@ -375,12 +414,14 @@ pub fn resolve_top_level_metrics(
         dependency_package_name.is_some(),
         || {
             init_project_config(
-                &arg.io,
                 &package.dbt_project.metrics,
                 (),
                 dependency_package_name,
+                disallow_plus_prefix,
+                adapter_type,
             )
         },
+        adapter_type,
     )?;
 
     for (metric_name, mpe) in minimal_metric_properties.iter() {
@@ -390,14 +431,22 @@ pub fn resolve_top_level_metrics(
 
         let raw_properties_yml_config = extract_config_map(&mpe.schema_value);
 
+        let mut metric_ctx = base_ctx.clone();
+        metric_ctx.insert(
+            CURRENT_PATH.to_string(),
+            MinijinjaValue::from(mpe.relative_path.to_string_lossy().to_string()),
+        );
+
         // Parse the metric properties from YAML
-        let metric_props: MetricsProperties = into_typed_with_error(
-            &arg.io,
+        let metric_props: MetricsProperties = into_typed_with_jinja(
             mpe.schema_value.clone(),
+            false,
+            env,
+            &metric_ctx,
+            &[],
+            dependency_package_name,
             // Set show_errors_or_warnings to false for legacy top-level metrics to avoid strict validation errors, since these metrics use a different specification format than the current semantic layer spec.
             false,
-            None,
-            None,
         )?;
 
         let metric_fqn = get_node_fqn(
@@ -415,7 +464,7 @@ pub fn resolve_top_level_metrics(
 
         // Validate metric (name and window)
         if let Err(e) = validate_metric(&metric_props) {
-            emit_error_log_from_fs_error(&e, arg.io.status_reporter.as_ref());
+            emit_error_log_from_fs_error(*e);
 
             continue;
         }
@@ -428,7 +477,6 @@ pub fn resolve_top_level_metrics(
                     "Duplicate metric name '{}' found in package '{}'",
                     metric_name, package_name
                 ),
-                arg.io.status_reporter.as_ref(),
             );
             continue;
         }
@@ -525,13 +573,14 @@ pub fn resolve_top_level_metrics(
             raw_properties_yml_config.as_ref(),
             None,
             false,
-        );
+            adapter_type,
+        )?;
 
         let dbt_metric = DbtMetric {
             __common_attr__: CommonAttributes {
                 name: metric_name.clone(),
                 package_name: package_name.to_string(),
-                path: mpe.relative_path.clone(),
+                path: DbtPath::from(&mpe.relative_path),
                 original_file_path: get_original_file_path(
                     &package.package_root_path,
                     &arg.io.in_dir,
@@ -541,22 +590,28 @@ pub fn resolve_top_level_metrics(
                     mpe.name_span.clone(),
                     mpe.relative_path.clone(),
                 ),
-                patch_path: Some(mpe.relative_path.clone()),
+                patch_path: Some(DbtPath::from(&mpe.relative_path)),
                 unique_id: metric_unique_id.clone(),
                 fqn: metric_fqn.clone(),
-                description: render_jinja_description(&metric_props.description, env, base_ctx),
+                description: metric_props.description.clone(),
                 checksum: DbtChecksum::default(),
                 raw_code: None,
                 language: None,
                 tags: metric_metric_config
                     .tags
+                    .inner()
                     .clone()
-                    .map(|tags| tags.into())
+                    .map(Into::into)
                     .unwrap_or_default(),
                 classifiers: Default::default(),
                 meta: metric_metric_config.meta.clone().unwrap_or_default(),
             },
             __base_attr__: NodeBaseAttributes {
+                // Not executed against a warehouse; records the target it parsed under.
+                adapter: adapter_type,
+                // This node type has no `+propagate` config; nothing is published.
+                propagate: Vec::new(),
+                effective_propagation_target: None,
                 database: "".to_string(),
                 schema: "".to_string(),
                 alias: "".to_string(),
@@ -592,7 +647,7 @@ pub fn resolve_top_level_metrics(
                 ),
                 metric_type,
                 type_params,
-                filter: metric_props.filter.clone().map(|f| vec![f].into()),
+                filter: metric_props.filter.0.clone().map(|f| vec![f].into()),
                 time_granularity: metric_props.time_granularity.clone(),
                 metrics: vec![],
             },

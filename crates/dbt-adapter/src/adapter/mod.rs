@@ -1,17 +1,17 @@
 use crate::cache::RelationCache;
 use crate::cast_util::downcast_value_to_dyn_base_relation;
 use crate::catalog_relation::CatalogRelation;
-use crate::engine::AdbcEngine;
-use crate::engine::query_comment::QueryCommentConfig;
+use crate::engine::{AdbcEngine, Options};
 use crate::errors::into_fs_error;
 use crate::metadata::*;
 use crate::parse::adapter::ParseAdapterState;
 use crate::query_ctx::{node_id_from_state, query_ctx_from_state};
+use crate::relation::config_v2::RelationConfig;
 use crate::relation::databricks::DEFAULT_DATABRICKS_DATABASE;
 use crate::relation::factory::create_static_relation;
 use crate::relation::spark::DEFAULT_SPARK_DATABASE;
 use crate::relation::{Relation, RelationObject};
-use crate::render_constraint::render_model_constraint;
+use crate::render_constraint::{render_model_constraint, warn_constraint_support};
 use crate::snapshots::SnapshotStrategy;
 use crate::sql_types::TypeOps;
 use crate::stmt_splitter::DefaultStmtSplitter;
@@ -19,18 +19,17 @@ use crate::time_machine::TimeMachine;
 use crate::value::*;
 use crate::{AdapterResponse, AdapterResult};
 
-use crate::auth::DefaultAuthWarningPrinter;
+use adbc_core::options::OptionValue;
 use dbt_adapter_core::AdapterType;
 use dbt_adbc::QueryCtx;
 use dbt_agate::AgateTable;
-use dbt_auth::{AdapterConfig, Auth, AuthWarningPrinter, auth_for_backend};
+use dbt_auth::{AdapterConfig, Auth, auth_for_backend};
 use dbt_common::behavior_flags::Behavior;
 use dbt_common::cancellation::{CancellationToken, never_cancels};
-use dbt_common::io_utils::StatusReporter;
 use dbt_common::{AdapterError, AdapterErrorKind, FsResult};
 use dbt_schemas::schemas::InternalDbtNodeWrapper;
 use dbt_schemas::schemas::common::{ClusterConfig, DbtQuoting, PartitionConfig};
-use dbt_schemas::schemas::dbt_catalogs::DbtCatalogs;
+use dbt_schemas::schemas::dbt_catalogs_deprecated::DbtCatalogs;
 use dbt_schemas::schemas::dbt_column::DbtColumn;
 use dbt_schemas::schemas::manifest::{BigqueryPartitionConfig, GrantAccessToTarget};
 use dbt_schemas::schemas::project::ModelConfig;
@@ -55,8 +54,11 @@ use std::sync::Arc;
 
 pub mod adapter_factory;
 pub mod adapter_impl;
+pub mod fixture_columns;
+pub mod store;
 pub use adapter_factory::*;
-pub use adapter_impl::{AdapterImpl, quote_component, quote_ident};
+pub use adapter_impl::{AdapterImpl, alias_types_from_state, quote_component, quote_ident};
+pub use store::{AdapterBuilder, AdapterStore};
 #[cfg(test)]
 mod tests;
 
@@ -80,6 +82,9 @@ enum InnerAdapter {
 
 use InnerAdapter::*;
 
+/// Per-render column metadata for mocked unit-test relations.
+pub const UNIT_TEST_FIXTURE_COLUMNS: &str = "__dbt_unit_test_fixture_columns";
+
 /// Per-node connection state that must be reset after materialization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NodeOverride {
@@ -87,31 +92,17 @@ pub enum NodeOverride {
     Warehouse,
 }
 
-/// Type bridge adapter
+/// Converts untyped (Value-based) method calls to typed calls, validating argument count
+/// and types along the way, and reproduces what method annotations do in the dbt Core
+/// Python implementation (e.g. returning simple values during the parsing phase).
 ///
-/// This adapter converts untyped method calls (those that use Value)
-/// to typed method calls, which we expect most adapters to implement.
-/// As inseperable part of this process, this adapter also checks
-/// arguments of all methods, their numbers, and types.
+/// Caches the thread's database connection in a thread-local so Jinja code doesn't have to
+/// pass connections explicitly.
 ///
-/// This adapter also takes care of what method annotations would do
-/// in the dbt Core Python implementation. Things like returning
-/// simple values during the parsing phase.
+/// Use [ConcreateAdapter::borrow_tlocal_connection], whose guard returns the connection to
+/// the thread-local on drop.
 ///
-/// # Connection Management
-///
-/// This adapter caches the database connection used by the thread in a
-/// thread-local. This allows Jinja code to use the connection without
-/// explicitly referring to database connections.
-///
-/// Use the [ConcreateAdapter::borrow_tlocal_connection] function, which returns
-/// a guard that can be dereferenced into a mutable [Box<dyn Connection>]. When
-/// the guard instance is destroyed, the connection returns to the thread-local
-/// variable.
-///
-/// # Relation Cache
-///
-/// The relation cache is now managed by the engine. Access via `engine().relation_cache()`.
+/// The relation cache lives on the engine now — access via `engine().relation_cache()`.
 #[derive(Clone)]
 pub struct Adapter {
     inner: InnerAdapter,
@@ -163,13 +154,11 @@ impl Adapter {
         }
     }
 
-    /// Create an instance of [Adapter] that operates in parse phase mode.
     pub fn new_parse_phase_adapter(
         adapter_type: AdapterType,
         config: dbt_yaml::Mapping,
         package_quoting: DbtQuoting,
         type_ops: Arc<dyn TypeOps>,
-        status_reporter: Option<Arc<dyn StatusReporter>>,
         catalogs: Option<Arc<DbtCatalogs>>,
     ) -> Adapter {
         let state = Self::make_parse_adapter_state(
@@ -178,7 +167,6 @@ impl Adapter {
             package_quoting,
             type_ops,
             Arc::new(RelationCache::default()),
-            status_reporter,
             catalogs,
         );
         Adapter {
@@ -194,33 +182,30 @@ impl Adapter {
         package_quoting: DbtQuoting,
         type_ops: Arc<dyn TypeOps>,
         relation_cache: Arc<RelationCache>,
-        status_reporter: Option<Arc<dyn StatusReporter>>,
         catalogs: Option<Arc<DbtCatalogs>>,
     ) -> Box<ParseAdapterState> {
         let backend = backend_of(adapter_type);
 
-        let warning_printer = Box::new(DefaultAuthWarningPrinter::new(status_reporter))
-            as Box<dyn AuthWarningPrinter>;
-        let auth: Arc<dyn Auth> = auth_for_backend(warning_printer, backend).into();
+        let auth: Arc<dyn Auth> = auth_for_backend(backend).into();
         let adapter_config = AdapterConfig::new(config);
         let quoting = package_quoting
             .try_into()
             .expect("Failed to convert quoting to resolved quoting");
         let stmt_splitter = Arc::new(DefaultStmtSplitter {});
-        // No cloud config needed — bridge adapter is used for internal operations, not user-facing queries.
-        let query_comment = QueryCommentConfig::from_query_comment(None, adapter_type, false, None);
 
-        let engine = AdbcEngine::new(
+        // Parse adapters carry dependencies (quoting, type ops, relation
+        // creation) but never run SQL during parse — see the note on
+        // `ParseAdapterState::engine`. Build a mock engine so a parse adapter can
+        // never open a real warehouse connection.
+        let engine = AdbcEngine::new_mock(
             adapter_type,
             auth,
             adapter_config,
             quoting,
-            query_comment,
             type_ops,
             stmt_splitter,
             relation_cache,
             BTreeMap::new(),
-            None,
         );
 
         Box::new(ParseAdapterState::new(
@@ -234,7 +219,6 @@ impl Adapter {
         self.cancellation_token.clone()
     }
 
-    /// Get a reference to the time machine, if enabled.
     pub fn time_machine(&self) -> Option<&TimeMachine> {
         self.time_machine.as_ref()
     }
@@ -253,10 +237,17 @@ impl Adapter {
     /// ```python
     /// def commit(self) -> None
     /// ```
-    pub fn commit(&self) -> Result<Value, minijinja::Error> {
-        // No-op: Fusion connections are shared across nodes, so we never mutate
-        // their transaction state from this Jinja hook. DuckDB autocommits each
-        // statement; macros that need statement isolation use `auto_begin=False`.
+    pub fn commit(&self, state: &State) -> Result<Value, minijinja::Error> {
+        // No-op except for Redshift, which ends the transaction opened by `auto_begin`.
+        // Fusion connections are shared across nodes, so everywhere else we never mutate their
+        // transaction state from this Jinja hook. DuckDB autocommits each statement; macros that
+        // need statement isolation use `auto_begin=False`.
+        if let Typed { adapter, .. } = &self.inner
+            && adapter.manages_transactions()
+            && crate::connection::open_transaction().is_some()
+        {
+            self.exec_stmt(state, "commit", false)?;
+        }
         Ok(Value::from(true))
     }
 
@@ -296,6 +287,24 @@ impl Adapter {
         }
     }
 
+    /// The adapter type a node's macros should *behave* as.
+    ///
+    /// A node that selected a non-default adapter via `+adapter` has that
+    /// adapter's dialect in its render context, so type-sensitive macro helpers
+    /// answer for the adapter the node runs on rather than the target's default.
+    /// Falls back to this adapter's own type when the node selected nothing.
+    ///
+    /// A node render's context carries its adapter object and dialect; a state
+    /// built without a node context answers the env's dialect.
+    pub fn effective_adapter_type(&self, state: &State) -> AdapterType {
+        // `try_resolve_dialect`, not `resolve_dialect`: the latter defaults to
+        // "postgres", which parses successfully, so this adapter's own type would
+        // never be reached and every method would behave as Postgres.
+        minijinja::dispatch_object::try_resolve_dialect(state)
+            .and_then(|dialect| dialect.parse().ok())
+            .unwrap_or_else(|| self.adapter_type())
+    }
+
     pub fn engine(&self) -> &Arc<dyn crate::AdapterEngine> {
         match &self.inner {
             Typed { adapter, .. } => adapter.engine(),
@@ -327,21 +336,30 @@ impl Adapter {
         ctx: Option<&QueryCtx>,
         sql: &str,
         fetch: bool,
+        options: Option<Options>,
     ) -> AdapterResult<(AdapterResponse, AgateTable)> {
         match &self.inner {
             Typed { adapter, .. } => {
+                let t_borrow = std::time::Instant::now();
                 let mut conn = adapter.borrow_tlocal_connection(None, None)?;
-                adapter.execute(
+                tracing::debug!("borrow_tlocal_connection() took {:?}", t_borrow.elapsed());
+                let t_execute = std::time::Instant::now();
+                let result = adapter.execute(
                     None,
-                    conn.as_mut(),
+                    &mut conn,
                     ctx,
                     sql,
                     false,
                     fetch,
                     None,
-                    None,
+                    options,
                     self.cancellation_token.clone(),
-                )
+                );
+                tracing::debug!(
+                    "adapter.execute() (full call, incl. adbc_execute_with_options) took {:?}",
+                    t_execute.elapsed()
+                );
+                result
             }
             Parse(_) => Ok((AdapterResponse::default(), AgateTable::default())),
         }
@@ -356,31 +374,43 @@ impl Adapter {
     }
 
     pub async fn hydrate_relation_cache(&self, db_schemas: &[CatalogAndSchema]) -> FsResult<()> {
-        let collected_relations = if let Some(metadata_adapter) = self.metadata_adapter() {
-            metadata_adapter
-                .list_relations_in_parallel(db_schemas, self.cancellation_token())
-                .await
-                .map_err(into_fs_error)
-                .map(|r| {
-                    r.into_iter()
-                        .filter_map(|(k, v)| {
-                            if let Ok(relations) = v {
-                                Some((k, relations))
-                            } else {
-                                // XXX: Warnings are not shown right now since this is purely for performance
-                                None
-                            }
-                        })
-                        .collect::<BTreeMap<CatalogAndSchema, Vec<Arc<dyn BaseRelation>>>>()
-                })?
-        } else {
-            // No metadata adapter available
-            Default::default()
+        let Some(metadata_adapter) = self.metadata_adapter() else {
+            return Ok(());
         };
+        // report_progress: true — relation-cache hydration drives a progress bar.
+        let collected_relations = metadata_adapter
+            .list_relations_in_parallel(db_schemas, self.cancellation_token(), true)
+            .await
+            .map_err(into_fs_error)
+            .map(|r| {
+                r.into_iter()
+                    .filter_map(|(k, v)| match v {
+                        Ok(relations) => Some((k, relations)),
+                        Err(e) => {
+                            // Left uncached, so callers do a per-relation lookup instead.
+                            tracing::warn!("relation_cache: listing schema {k} failed: {e}");
+                            None
+                        }
+                    })
+                    .collect::<BTreeMap<CatalogAndSchema, Vec<Arc<dyn BaseRelation>>>>()
+            })?;
 
-        self.engine()
-            .relation_cache()
-            .insert_many(collected_relations);
+        let cache = self.engine().relation_cache();
+        cache.insert_many(collected_relations);
+
+        // Pull cross-relation dependency edges so cascade-drop can evict
+        // dependents (e.g. Redshift view rename-swap → `drop ... cascade`).
+        // Adapters without a pg_depend-style query return Ok(empty).
+        match metadata_adapter
+            .fetch_relation_dependency_links_inner(db_schemas, self.cancellation_token())
+            .await
+        {
+            Ok(links) => cache.add_links(links),
+            Err(e) => tracing::warn!(
+                "relation_cache: failed to fetch dependency links \
+                 (cascade evictions may miss dependents): {e:?}"
+            ),
+        }
         Ok(())
     }
 
@@ -576,12 +606,12 @@ impl Adapter {
     /// ) -> str
     /// ```
     #[tracing::instrument(skip_all, level = "trace")]
-    pub fn quote(&self, _state: &State, args: &[Value]) -> Result<Value, minijinja::Error> {
+    pub fn quote(&self, state: &State, args: &[Value]) -> Result<Value, minijinja::Error> {
         let iter = ArgsIter::new("quote", &["identifier"], args);
         let identifier = iter.next_arg::<&str>()?;
         iter.finish()?;
 
-        let quoted = quote_ident(self.adapter_type(), identifier);
+        let quoted = quote_ident(self.effective_adapter_type(state), identifier);
         Ok(Value::from(quoted))
     }
 
@@ -662,7 +692,7 @@ impl Adapter {
     /// When the flag is off (or in parse mode) a plain `(a = b)` is returned.
     pub fn render_equals(
         &self,
-        _state: &State,
+        state: &State,
         expr1: &str,
         expr2: &str,
     ) -> Result<Value, minijinja::Error> {
@@ -676,14 +706,16 @@ impl Adapter {
         let sql = if !flag_enabled {
             format!("({expr1} = {expr2})")
         } else {
-            match self.adapter_type() {
+            match self.effective_adapter_type(state) {
                 AdapterType::Snowflake
                 | AdapterType::Bigquery
                 | AdapterType::Postgres
                 | AdapterType::Redshift
                 | AdapterType::Spark
                 | AdapterType::Databricks
-                | AdapterType::DuckDB => {
+                | AdapterType::DuckDB
+                | AdapterType::LakeCompute
+                | AdapterType::MotherDuck => {
                     format!("({expr1} IS NOT DISTINCT FROM {expr2})")
                 }
                 _ => format!(
@@ -752,15 +784,14 @@ impl Adapter {
                 let iter =
                     ArgsIter::new("render_raw_model_constraints", &["raw_constraints"], args);
                 let raw_constraints_val = iter.next_arg::<&Value>()?;
-                let raw_constraints = minijinja_value_to_typed_struct::<Vec<ModelConstraint>>(
-                    raw_constraints_val.clone(),
-                )
-                .map_err(|e| {
-                    minijinja::Error::new(
-                        minijinja::ErrorKind::SerdeDeserializeError,
-                        e.to_string(),
-                    )
-                })?;
+                let raw_constraints =
+                    minijinja_value_to_typed_struct::<Vec<ModelConstraint>>(raw_constraints_val)
+                        .map_err(|e| {
+                            minijinja::Error::new(
+                                minijinja::ErrorKind::SerdeDeserializeError,
+                                e.to_string(),
+                            )
+                        })?;
                 iter.finish()?;
 
                 if let Some(replay_adapter) = adapter.as_replay() {
@@ -769,8 +800,15 @@ impl Adapter {
                 }
                 let mut result = vec![];
                 for constraint in &raw_constraints {
+                    warn_constraint_support(
+                        adapter.adapter_type(),
+                        constraint.type_,
+                        adapter.get_constraint_support(constraint.type_),
+                        constraint.warn_unsupported,
+                        constraint.warn_unenforced,
+                    );
                     let rendered =
-                        render_model_constraint(adapter.adapter_type(), constraint.clone());
+                        render_model_constraint(adapter.adapter_type(), constraint.clone())?;
                     if let Some(rendered) = rendered {
                         result.push(rendered)
                     }
@@ -796,15 +834,14 @@ impl Adapter {
                 let raw_columns = iter.next_arg::<&Value>()?;
                 iter.finish()?;
 
-                let columns = minijinja_value_to_typed_struct::<IndexMap<String, DbtColumn>>(
-                    raw_columns.clone(),
-                )
-                .map_err(|e| {
-                    minijinja::Error::new(
-                        minijinja::ErrorKind::SerdeDeserializeError,
-                        e.to_string(),
-                    )
-                })?;
+                let columns =
+                    minijinja_value_to_typed_struct::<IndexMap<String, DbtColumn>>(raw_columns)
+                        .map_err(|e| {
+                            minijinja::Error::new(
+                                minijinja::ErrorKind::SerdeDeserializeError,
+                                e.to_string(),
+                            )
+                        })?;
 
                 if let Some(replay_adapter) = adapter.as_replay() {
                     return Ok(Value::from(
@@ -851,7 +888,7 @@ impl Adapter {
         auto_begin: bool,
         fetch: bool,
         limit: Option<i64>,
-        options: Option<HashMap<String, String>>,
+        options: Option<Options>,
     ) -> AdapterResult<(AdapterResponse, AgateTable)> {
         match &self.inner {
             Typed { adapter, .. } => {
@@ -859,7 +896,7 @@ impl Adapter {
                     adapter.borrow_tlocal_connection(Some(state), node_id_from_state(state))?;
                 let (response, table) = adapter.execute(
                     Some(state),
-                    conn.as_mut(),
+                    &mut conn,
                     ctx,
                     sql,
                     auto_begin,
@@ -876,14 +913,15 @@ impl Adapter {
 
                 if state.is_execute() {
                     if let Some(unique_id) = state.lookup(TARGET_UNIQUE_ID, &[]) {
-                        parse_state.unsafe_nodes.insert(
+                        // Set insert: `Err` only means the node is already recorded.
+                        let _already_present = parse_state.unsafe_nodes.insert_sync(
                             unique_id
                                 .as_str()
                                 .expect("unique_id must be a string")
                                 .to_string(),
                         );
                     }
-                    parse_state.execute_sqls.insert(sql.to_string());
+                    let _already_present = parse_state.execute_sqls.insert_sync(sql.to_string());
                 }
 
                 Ok((response, table))
@@ -928,7 +966,7 @@ impl Adapter {
                     adapter.borrow_tlocal_connection(Some(state), node_id_from_state(state))?;
                 adapter.add_query(
                     state,
-                    conn.as_mut(),
+                    &mut conn,
                     sql,
                     auto_begin,
                     bindings,
@@ -969,7 +1007,7 @@ impl Adapter {
 
                 let response = adapter.submit_python_job(
                     &ctx,
-                    conn.as_mut(),
+                    &mut conn,
                     state,
                     model,
                     compiled_code,
@@ -1010,7 +1048,7 @@ impl Adapter {
                 adapter
                     .engine()
                     .relation_cache()
-                    .evict_relation(relation.as_ref() as &dyn BaseRelation);
+                    .drop_relation_cascade(relation.as_ref() as &dyn BaseRelation);
                 Ok(adapter.drop_relation(state, &relation)?)
             }
             Parse(_) => Ok(none_value()),
@@ -1189,7 +1227,7 @@ impl Adapter {
                 let iter = ArgsIter::new("valid_snapshot_target", &["relation"], args);
                 let relation_val = iter.next_arg::<&Value>()?;
                 let relation = downcast_value_to_dyn_base_relation(relation_val)?;
-                let column_names_val = iter.next_kwarg::<Option<Value>>("column_names")?;
+                let column_names_val = iter.next_kwarg::<Option<&Value>>("column_names")?;
                 let column_names = column_names_val
                     .map(minijinja_value_to_typed_struct::<BTreeMap<String, String>>)
                     .transpose()
@@ -1209,8 +1247,6 @@ impl Adapter {
         }
     }
 
-    /// Gets the macro for the given incremental strategy.
-    ///
     /// Additionally some validations are done:
     /// 1. Assert that if the given strategy is a "builtin" strategy, then it must
     ///    also be defined as a "valid" strategy for the associated adapter
@@ -1281,7 +1317,7 @@ impl Adapter {
                 } else {
                     Some(
                         minijinja_value_to_typed_struct::<BTreeMap<String, String>>(
-                            column_names_val.clone(),
+                            column_names_val,
                         )
                         .map_err(|e| {
                             minijinja::Error::new(
@@ -1292,14 +1328,13 @@ impl Adapter {
                     )
                 };
                 let strategy_val = iter.next_arg::<&Value>()?;
-                let strategy =
-                    minijinja_value_to_typed_struct::<SnapshotStrategy>(strategy_val.clone())
-                        .map_err(|e| {
-                            minijinja::Error::new(
-                                minijinja::ErrorKind::SerdeDeserializeError,
-                                e.to_string(),
-                            )
-                        })?;
+                let strategy = minijinja_value_to_typed_struct::<SnapshotStrategy>(strategy_val)
+                    .map_err(|e| {
+                        minijinja::Error::new(
+                            minijinja::ErrorKind::SerdeDeserializeError,
+                            e.to_string(),
+                        )
+                    })?;
                 iter.finish()?;
 
                 adapter.assert_valid_snapshot_target_given_strategy(
@@ -1314,8 +1349,6 @@ impl Adapter {
         }
     }
 
-    /// Get hard deletes behavior.
-    ///
     /// https://github.com/dbt-labs/dbt-adapters/blob/main/dbt-adapters/src/dbt/adapters/base/impl.py#L1964
     ///
     /// ```python
@@ -1365,8 +1398,6 @@ impl Adapter {
         }
     }
 
-    /// Get relation.
-    ///
     /// https://github.com/dbt-labs/dbt-adapters/blob/5fba80c621c3f0f732dba71aa6cf9055792b6495/dbt-adapters/src/dbt/adapters/base/impl.py#L1014
     ///
     /// ```python
@@ -1432,15 +1463,14 @@ impl Adapter {
                         // per-relation existence check falls back to a query over
                         // the unqualified `information_schema.tables`, which unions
                         // every attached database and fans out across all remote
-                        // catalogs on each call.
-                        let skip_schema_listing = match adapter.adapter_type() {
-                            AdapterType::DuckDB => {
-                                duckdb::is_duckdb_v2_external_iceberg_catalog_database(
-                                    &resolved_catalog,
-                                )
-                            }
-                            _ => false,
-                        };
+                        // catalogs on each call. Lake compute is skipped for a
+                        // different reason: its service folds table references but
+                        // not the `information_schema` filter literals, so the
+                        // listing would come back empty and be cached as "absent".
+                        let skip_schema_listing = duckdb::skips_schema_wide_listing(
+                            adapter.adapter_type(),
+                            &resolved_catalog,
+                        );
 
                         if has_schema && !skip_schema_listing {
                             let mut conn = adapter
@@ -1449,18 +1479,28 @@ impl Adapter {
                             let query_ctx = query_ctx_from_state(state)?
                                 .with_desc("get_relation > list_relations call");
                             let maybe_relations_list = adapter.list_relations(
+                                Some(state),
                                 &query_ctx,
-                                conn.as_mut(),
+                                &mut conn,
                                 &db_schema,
                                 self.cancellation_token.clone(),
                             );
 
                             if let Ok(relations_list) = maybe_relations_list {
-                                let to_insert = Vec::from([(db_schema, relations_list)]);
-                                adapter
-                                    .engine()
-                                    .relation_cache()
-                                    .insert_many(to_insert.into_iter());
+                                let to_insert = Vec::from([(db_schema.clone(), relations_list)]);
+                                let cache = adapter.engine().relation_cache();
+                                cache.insert_many(to_insert.into_iter());
+                                match adapter.list_relation_dependency_links(
+                                    &query_ctx,
+                                    &mut conn,
+                                    &db_schema,
+                                    self.cancellation_token.clone(),
+                                ) {
+                                    Ok(links) => cache.add_links(links),
+                                    Err(e) => tracing::warn!(
+                                        "relation_cache: list_relation_dependency_links failed: {e}"
+                                    ),
+                                }
 
                                 self.get_relation_value_from_cache(temp_relation.as_ref())
                                     .or(Some(none_value()))
@@ -1488,6 +1528,11 @@ impl Adapter {
                             return Ok(RelationObject::new(cached_entry.relation()).into_value());
                         }
                     } else {
+                        if let Some(routine) =
+                            self.cache_routines_and_get_relation(state, temp_relation.as_ref())?
+                        {
+                            return Ok(routine);
+                        }
                         return Ok(cache_result);
                     }
                 }
@@ -1499,7 +1544,7 @@ impl Adapter {
                 let relation = adapter.get_relation(
                     state,
                     &query_ctx,
-                    conn.as_mut(),
+                    &mut conn,
                     database,
                     schema,
                     identifier,
@@ -1530,8 +1575,6 @@ impl Adapter {
         }
     }
 
-    /// Get a catalog relation object.
-    ///
     /// https://github.com/dbt-labs/dbt-adapters/blob/c16cc7047e8678f8bb88ae294f43da2c68e9f5cc/dbt-adapters/src/dbt/adapters/base/impl.py#L338
     ///
     /// ```python
@@ -1544,16 +1587,21 @@ impl Adapter {
     /// In Core, there are numerous derived flavors of CatalogRelation.
     /// We handle this in Fusion as a piecemeal instantiated flat object
     /// and push down validation to the DDL level.
-    #[tracing::instrument(skip(self), level = "trace")]
-    pub fn build_catalog_relation(&self, model: &Value) -> Result<Value, minijinja::Error> {
+    #[tracing::instrument(skip(self, state), level = "trace")]
+    pub fn build_catalog_relation(
+        &self,
+        state: &State,
+        model: &Value,
+    ) -> Result<Value, minijinja::Error> {
         match &self.inner {
             Typed { adapter, .. } => {
                 let relation = adapter.build_catalog_relation(model)?;
                 Ok(Value::from_object(relation))
             }
             Parse(parse_adapter_state) => {
+                // Build for the node's own adapter, as `type` answers, not the default's.
                 let relation = CatalogRelation::from_model_config_and_catalogs(
-                    parse_adapter_state.adapter_type,
+                    self.effective_adapter_type(state),
                     model,
                     parse_adapter_state.catalogs.clone(),
                 )?;
@@ -1562,8 +1610,6 @@ impl Adapter {
         }
     }
 
-    /// Get missing columns.
-    ///
     /// https://github.com/dbt-labs/dbt-adapters/blob/main/dbt-adapters/src/dbt/adapters/base/impl.py#L852
     ///
     /// ```python
@@ -1591,15 +1637,13 @@ impl Adapter {
                 let to_relation = downcast_value_to_dyn_base_relation(to_relation_val)?;
                 iter.finish()?;
 
-                let result = adapter.get_missing_columns(state, &from_relation, &to_relation)?;
-                Ok(Value::from_object(result))
+                let columns = adapter.get_missing_columns(state, &from_relation, &to_relation)?;
+                Ok(columns_to_value_mut(columns))
             }
-            Parse(_) => Ok(empty_vec_value()),
+            Parse(_) => Ok(empty_mutable_vec_value()),
         }
     }
 
-    /// Get columns in relation.
-    ///
     /// https://github.com/dbt-labs/dbt-adapters/blob/main/dbt-adapters/src/dbt/adapters/base/impl.py#L741
     ///
     /// ```python
@@ -1616,6 +1660,15 @@ impl Adapter {
     ) -> Result<Value, minijinja::Error> {
         match &self.inner {
             Typed { adapter, .. } => {
+                if let Some(fixtures) = state.lookup(UNIT_TEST_FIXTURE_COLUMNS, &[]) {
+                    let lookup = fixtures.get_item(&Value::from(relation.semantic_fqn()))?;
+                    if !lookup.is_undefined() {
+                        let columns = lookup.call(state, &[], &[])?;
+                        if !columns.is_undefined() {
+                            return Ok(columns);
+                        }
+                    }
+                }
                 // Replay Mode: Re-use recordings and compare with cache result
                 if let Some(replay_adapter) = adapter.as_replay() {
                     let cached = adapter.get_columns_in_relation_via_cache(state, relation)?;
@@ -1625,14 +1678,13 @@ impl Adapter {
                         cached,
                     )
                 } else {
-                    Ok(Value::from(
-                        adapter.get_columns_in_relation(state, relation)?,
-                    ))
+                    let columns = adapter.get_columns_in_relation(state, relation)?;
+                    Ok(columns_to_value_mut(columns))
                 }
             }
             Parse(parse_adapter_state) => {
                 parse_adapter_state.record_get_columns_in_relation_call(state, relation)?;
-                Ok(empty_vec_value())
+                Ok(empty_mutable_vec_value())
             }
         }
     }
@@ -1657,7 +1709,7 @@ impl Adapter {
         match &self.inner {
             Typed { adapter, .. } => {
                 let iter = ArgsIter::new("check_schema_exists", &["database", "schema"], args);
-                let database = iter.next_arg::<&str>()?;
+                let database = iter.next_arg::<Option<&str>>()?.unwrap_or("");
                 let schema = iter.next_arg::<&str>()?;
                 iter.finish()?;
 
@@ -1667,8 +1719,6 @@ impl Adapter {
         }
     }
 
-    /// Get relations by pattern
-    ///
     /// https://github.com/dbt-labs/dbt-adapters/blob/main/dbt-adapters/src/dbt/adapters/base/impl.py#L858
     ///
     /// ```python
@@ -1716,7 +1766,6 @@ impl Adapter {
         }
     }
 
-    /// Get column schema from query
     #[tracing::instrument(skip(self, state), level = "trace")]
     pub fn get_column_schema_from_query(
         &self,
@@ -1727,27 +1776,29 @@ impl Adapter {
             Typed { adapter, .. } => {
                 let iter = ArgsIter::new("get_column_schema_from_query", &["sql"], args);
                 let sql = iter.next_arg::<&str>()?;
+                // dbt-clickhouse: column_spec_ddl.sql passes the model's
+                // query_settings so introspected types match runtime settings.
+                let query_settings = iter.next_kwarg::<Option<&Value>>("query_settings")?;
                 iter.finish()?;
 
                 let ctx = query_ctx_from_state(state)?
                     .with_desc("get_column_schema_from_query adapter call");
                 let mut conn =
                     adapter.borrow_tlocal_connection(Some(state), node_id_from_state(state))?;
-                let result = adapter.get_column_schema_from_query(
+                let columns = adapter.get_column_schema_from_query(
                     state,
-                    conn.as_mut(),
+                    &mut conn,
                     &ctx,
                     sql,
+                    query_settings,
                     self.cancellation_token.clone(),
                 )?;
-                Ok(Value::from(result))
+                Ok(columns_to_value(columns))
             }
             Parse(_) => Ok(empty_map_value()),
         }
     }
 
-    /// Get columns in select sql
-    ///
     /// reference: https://github.com/dbt-labs/dbt-adapters/blob/main/dbt-bigquery/src/dbt/adapters/bigquery/impl.py#L443-L444
     /// Shares the same input and output as get_column_schema_from_query.
     #[tracing::instrument(skip(self, state), level = "trace")]
@@ -1766,14 +1817,14 @@ impl Adapter {
                     .with_desc("get_column_schema_from_query adapter call");
                 let mut conn =
                     adapter.borrow_tlocal_connection(Some(state), node_id_from_state(state))?;
-                let result = adapter.get_columns_in_select_sql(
+                let columns = adapter.get_columns_in_select_sql(
                     state,
-                    conn.as_mut(),
+                    &mut conn,
                     &ctx,
                     sql,
                     self.cancellation_token.clone(),
                 )?;
-                Ok(Value::from(result))
+                Ok(columns_to_value(columns))
             }
             Parse(_) => Ok(empty_map_value()),
         }
@@ -1840,19 +1891,15 @@ impl Adapter {
     ///
     /// Converts flat column definitions into nested structures.
     /// Only available with BigQuery adapter.
-    #[tracing::instrument(skip(self, state), level = "trace")]
-    pub fn nest_column_data_types(
-        &self,
-        state: &State,
-        args: &[Value],
-    ) -> Result<Value, minijinja::Error> {
+    #[tracing::instrument(skip(self), level = "trace")]
+    pub fn nest_column_data_types(&self, args: &[Value]) -> Result<Value, minijinja::Error> {
         match &self.inner {
             Typed { adapter, .. } => {
                 let iter = ArgsIter::new("nest_column_data_types", &["columns"], args);
                 let columns = iter.next_arg::<&Value>()?;
                 iter.finish()?;
 
-                adapter.nest_column_data_types(state, columns)
+                adapter.nest_column_data_types(columns)
             }
             Parse(_) => Ok(empty_map_value()),
         }
@@ -1925,7 +1972,7 @@ impl Adapter {
                         None
                     } else {
                         Some(
-                            minijinja_value_to_typed_struct::<BigqueryPartitionConfig>(pb.clone())
+                            minijinja_value_to_typed_struct::<BigqueryPartitionConfig>(pb)
                                 .map_err(|e| {
                                     minijinja::Error::new(
                                         minijinja::ErrorKind::SerdeDeserializeError,
@@ -1943,19 +1990,51 @@ impl Adapter {
                         None
                     } else {
                         Some(
-                            minijinja_value_to_typed_struct::<ClusterConfig>(cb.clone()).map_err(
-                                |e| {
-                                    minijinja::Error::new(
-                                        minijinja::ErrorKind::SerdeDeserializeError,
-                                        e.to_string(),
-                                    )
-                                },
-                            )?,
+                            minijinja_value_to_typed_struct::<ClusterConfig>(cb).map_err(|e| {
+                                minijinja::Error::new(
+                                    minijinja::ErrorKind::SerdeDeserializeError,
+                                    e.to_string(),
+                                )
+                            })?,
                         )
                     }
                 } else {
                     None
                 };
+
+                if adapter.adapter_type() == AdapterType::Bigquery {
+                    if let Some(replay_adapter) = adapter.as_replay() {
+                        let is_replaceable_next = replay_adapter
+                            .replay_peek_is_replaceable_next(state)
+                            .map_err(|e| {
+                                minijinja::Error::new(
+                                    minijinja::ErrorKind::UndefinedError,
+                                    e.to_string(),
+                                )
+                            })?;
+                        if is_replaceable_next {
+                            let val = replay_adapter.replay_is_replaceable(state).map_err(|e| {
+                                minijinja::Error::new(
+                                    minijinja::ErrorKind::UndefinedError,
+                                    e.to_string(),
+                                )
+                            })?;
+                            return Ok(Value::from(val));
+                        } else if relation.is_some() {
+                            let execute_next = replay_adapter
+                                .replay_peek_execute_next(state)
+                                .map_err(|e| {
+                                    minijinja::Error::new(
+                                        minijinja::ErrorKind::UndefinedError,
+                                        e.to_string(),
+                                    )
+                                })?;
+                            if execute_next {
+                                return Ok(Value::from(true));
+                            }
+                        }
+                    }
+                }
 
                 let relation = match relation.as_ref() {
                     None => {
@@ -1964,29 +2043,6 @@ impl Adapter {
                         //
                         // Our typed adapter short-circuits relation=None to true, but in replay mode
                         // we must optionally consume a recorded is_replaceable to keep the stream aligned.
-                        if adapter.adapter_type() == AdapterType::Bigquery {
-                            if let Some(replay_adapter) = adapter.as_replay() {
-                                if replay_adapter
-                                    .replay_peek_is_replaceable_next(state)
-                                    .map_err(|e| {
-                                        minijinja::Error::new(
-                                            minijinja::ErrorKind::UndefinedError,
-                                            e.to_string(),
-                                        )
-                                    })?
-                                {
-                                    let val = replay_adapter.replay_is_replaceable(state).map_err(
-                                        |e| {
-                                            minijinja::Error::new(
-                                                minijinja::ErrorKind::UndefinedError,
-                                                e.to_string(),
-                                            )
-                                        },
-                                    )?;
-                                    return Ok(Value::from(val));
-                                }
-                            }
-                        }
                         return Ok(Value::from(true));
                     }
                     Some(r) => r,
@@ -1995,7 +2051,7 @@ impl Adapter {
                 let mut conn =
                     adapter.borrow_tlocal_connection(Some(state), node_id_from_state(state))?;
                 let result = adapter.is_replaceable(
-                    conn.as_mut(),
+                    &mut conn,
                     relation,
                     partition_by,
                     cluster_by,
@@ -2017,8 +2073,7 @@ impl Adapter {
 
     /// https://github.com/dbt-labs/dbt-adapters/blob/main/dbt-bigquery/src/dbt/adapters/bigquery/impl.py#L579-L586
     ///
-    /// # Panics
-    /// This method will panic if called on a non-BigQuery adapter
+    /// Panics if called on a non-BigQuery adapter.
     #[tracing::instrument(skip_all, level = "trace")]
     pub fn parse_partition_by(
         &self,
@@ -2039,8 +2094,6 @@ impl Adapter {
         }
     }
 
-    /// Get table options
-    ///
     /// https://github.com/dbt-labs/dbt-adapters/blob/57b131a11ea24b79cfebda003c15456972892427/dbt-bigquery/src/dbt/adapters/bigquery/impl.py#L793
     ///
     /// ```python
@@ -2064,15 +2117,15 @@ impl Adapter {
                     .unwrap_or_default();
                 iter.finish()?;
 
-                let config = minijinja_value_to_typed_struct::<ModelConfig>(config_val.clone())
-                    .map_err(|e| {
+                let config =
+                    minijinja_value_to_typed_struct::<ModelConfig>(config_val).map_err(|e| {
                         minijinja::Error::new(
                             minijinja::ErrorKind::SerdeDeserializeError,
                             format!("get_table_options: Failed to deserialize config: {e}"),
                         )
                     })?;
                 let node = minijinja_value_to_typed_struct::<InternalDbtNodeWrapper>(
-                    node_val.clone(),
+                    node_val,
                 )
                 .map_err(|e| {
                     minijinja::Error::new(
@@ -2103,15 +2156,15 @@ impl Adapter {
                 let node_val = iter.next_arg::<&Value>()?;
                 iter.finish()?;
 
-                let config = minijinja_value_to_typed_struct::<ModelConfig>(config_val.clone())
-                    .map_err(|e| {
+                let config =
+                    minijinja_value_to_typed_struct::<ModelConfig>(config_val).map_err(|e| {
                         minijinja::Error::new(
                             minijinja::ErrorKind::SerdeDeserializeError,
                             format!("get_view_options: Failed to deserialize config: {e}"),
                         )
                     })?;
                 let node = minijinja_value_to_typed_struct::<InternalDbtNodeWrapper>(
-                    node_val.clone(),
+                    node_val,
                 )
                 .map_err(|e| {
                     minijinja::Error::new(
@@ -2146,15 +2199,15 @@ impl Adapter {
                     .unwrap_or(false);
                 iter.finish()?;
 
-                let config = minijinja_value_to_typed_struct::<ModelConfig>(config_val.clone())
-                    .map_err(|e| {
+                let config =
+                    minijinja_value_to_typed_struct::<ModelConfig>(config_val).map_err(|e| {
                         minijinja::Error::new(
                             minijinja::ErrorKind::SerdeDeserializeError,
                             format!("get_common_options: Failed to deserialize config: {e}"),
                         )
                     })?;
                 let node = minijinja_value_to_typed_struct::<InternalDbtNodeWrapper>(
-                    node_val.clone(),
+                    node_val,
                 )
                 .map_err(|e| {
                     minijinja::Error::new(
@@ -2203,7 +2256,7 @@ impl Adapter {
 
                 // Match original behavior: try to deserialize directly, let deserialization handle errors
                 let partition_by =
-                    minijinja_value_to_typed_struct::<PartitionConfig>(partition_by.clone())
+                    minijinja_value_to_typed_struct::<PartitionConfig>(partition_by)
                         .map_err(|e| {
                             minijinja::Error::new(
                                 minijinja::ErrorKind::SerdeDeserializeError,
@@ -2246,15 +2299,14 @@ impl Adapter {
                 let entity_type = iter.next_arg::<&str>()?;
                 let role_val = iter.next_arg::<&Value>()?;
                 let grant_target_dict = iter.next_arg::<&Value>()?;
-                let grant_target = minijinja_value_to_typed_struct::<GrantAccessToTarget>(
-                    grant_target_dict.clone(),
-                )
-                .map_err(|e| {
-                    minijinja::Error::new(
-                        minijinja::ErrorKind::SerdeDeserializeError,
-                        e.to_string(),
-                    )
-                })?;
+                let grant_target =
+                    minijinja_value_to_typed_struct::<GrantAccessToTarget>(grant_target_dict)
+                        .map_err(|e| {
+                            minijinja::Error::new(
+                                minijinja::ErrorKind::SerdeDeserializeError,
+                                e.to_string(),
+                            )
+                        })?;
                 iter.finish()?;
 
                 let database = grant_target.project.as_deref().ok_or_else(|| {
@@ -2384,7 +2436,7 @@ impl Adapter {
                     state,
                     conn.as_mut(),
                     &relation,
-                    columns.clone(),
+                    columns,
                     self.cancellation_token.clone(),
                 )?;
                 Ok(result)
@@ -2401,15 +2453,14 @@ impl Adapter {
                 let relation_val = iter.next_arg::<&Value>()?;
                 let relation = downcast_value_to_dyn_base_relation(relation_val)?;
                 let columns_val = iter.next_arg::<&Value>()?;
-                let columns = minijinja_value_to_typed_struct::<IndexMap<String, DbtColumn>>(
-                    columns_val.clone(),
-                )
-                .map_err(|e| {
-                    minijinja::Error::new(
-                        minijinja::ErrorKind::SerdeDeserializeError,
-                        e.to_string(),
-                    )
-                })?;
+                let columns =
+                    minijinja_value_to_typed_struct::<IndexMap<String, DbtColumn>>(columns_val)
+                        .map_err(|e| {
+                            minijinja::Error::new(
+                                minijinja::ErrorKind::SerdeDeserializeError,
+                                e.to_string(),
+                            )
+                        })?;
                 iter.finish()?;
 
                 let mut conn =
@@ -2464,8 +2515,9 @@ impl Adapter {
                 let mut conn =
                     adapter.borrow_tlocal_connection(Some(state), node_id_from_state(state))?;
                 let result = adapter.list_relations(
+                    Some(state),
                     &query_ctx,
-                    conn.as_mut(),
+                    &mut conn,
                     &CatalogAndSchema::from(schema_relation.as_ref()),
                     self.cancellation_token.clone(),
                 )?;
@@ -2485,7 +2537,7 @@ impl Adapter {
     ///
     /// Accepts capability names as strings (e.g. 'replace_on', 'insert_by_name').
     ///
-    /// https://github.com/databricks/dbt-databricks/blob/main/dbt/adapters/databricks/impl.py#L336-L354
+    /// https://github.com/databricks/dbt-databricks/blob/main/dbt/adapters/databricks/impl.py#L298-L315
     ///
     /// DEPRECATED: in favor of [`AdapterImpl::has_feature`]
     /// Use `has_feature(capability_name)` instead.
@@ -2495,25 +2547,71 @@ impl Adapter {
         state: &State,
         args: &[Value],
     ) -> Result<Value, minijinja::Error> {
+        let iter = ArgsIter::new("has_dbr_capability", &["capability_name"], args);
+        let capability_name = iter.next_arg::<&str>()?;
+        iter.finish()?;
+
         match &self.inner {
             Typed { adapter, .. } => {
-                let iter = ArgsIter::new("has_dbr_capability", &["capability_name"], args);
-                let capability_name = iter.next_arg::<&str>()?;
-                iter.finish()?;
-
                 match adapter.adapter_type() {
                     AdapterType::Databricks => {
-                        let has_feature = adapter.has_feature(state, capability_name, self.cancellation_token.clone())?;
+                        let has_feature = adapter.has_feature(
+                            state,
+                            capability_name,
+                            self.cancellation_token.clone(),
+                        )?;
                         Ok(Value::from(has_feature.unwrap_or(false)))
                     }
-                    _ => Err(AdapterError::new(
+                    AdapterType::Snowflake
+                    | AdapterType::Bigquery
+                    | AdapterType::Redshift
+                    | AdapterType::Spark
+                    | AdapterType::DuckDB
+                    | AdapterType::Postgres
+                    | AdapterType::Salesforce
+                    | AdapterType::Fabric
+                    | AdapterType::ClickHouse
+                    | AdapterType::Exasol
+                    | AdapterType::Athena
+                    | AdapterType::Starburst
+                    | AdapterType::Trino
+                    | AdapterType::Datafusion
+                    | AdapterType::Dremio
+                    | AdapterType::Oracle
+                    | AdapterType::LakeCompute
+                    | AdapterType::MotherDuck => Err(AdapterError::new(
                         AdapterErrorKind::NotSupported,
                         format!("has_dbr_capability is only supported by the Databricks adapter. Use the portable adapter.has_feature(\"{}\") instead.", capability_name),
                     )
                     .into()),
                 }
             }
-            Parse(_) => Ok(Value::from(false)),
+            Parse(parse_state) => match parse_state.adapter_type {
+                AdapterType::Databricks => Ok(Value::from(
+                    AdapterImpl::parse_has_dbr_capability(
+                        parse_state.engine.get_config(),
+                        capability_name,
+                    ),
+                )),
+                AdapterType::Snowflake
+                | AdapterType::Bigquery
+                | AdapterType::Redshift
+                | AdapterType::Spark
+                | AdapterType::DuckDB
+                | AdapterType::Postgres
+                | AdapterType::Salesforce
+                | AdapterType::Fabric
+                | AdapterType::ClickHouse
+                | AdapterType::Exasol
+                | AdapterType::Athena
+                | AdapterType::Starburst
+                | AdapterType::Trino
+                | AdapterType::Datafusion
+                | AdapterType::Dremio
+                | AdapterType::Oracle
+                | AdapterType::LakeCompute
+                | AdapterType::MotherDuck => Ok(Value::from(false)),
+            },
         }
     }
 
@@ -2542,7 +2640,7 @@ impl Adapter {
                     adapter.borrow_tlocal_connection(Some(state), node_id_from_state(state))?;
                 let result = adapter.compare_dbr_version(
                     state,
-                    conn.as_mut(),
+                    &mut conn,
                     major,
                     minor,
                     self.cancellation_token.clone(),
@@ -2553,7 +2651,6 @@ impl Adapter {
         }
     }
 
-    /// Returns true if the adapter supports the given feature.
     #[tracing::instrument(skip(self, state), level = "trace")]
     pub fn has_feature(&self, state: &State, args: &[Value]) -> Result<Value, minijinja::Error> {
         match &self.inner {
@@ -2589,6 +2686,7 @@ impl Adapter {
     #[tracing::instrument(skip(self, state), level = "trace")]
     pub fn is_motherduck(&self, state: &State) -> AdapterResult<Value> {
         match self.adapter_type() {
+            AdapterType::MotherDuck => Ok(Value::from(true)),
             AdapterType::DuckDB => self
                 .has_feature(state, &[Value::from("motherduck")])
                 .map_err(|e| AdapterError::new(AdapterErrorKind::UnexpectedResult, e.to_string())),
@@ -2605,7 +2703,7 @@ impl Adapter {
     pub fn disable_transactions(&self, state: &State) -> AdapterResult<Value> {
         let result = match &self.inner {
             Typed { adapter, .. } => match adapter.adapter_type() {
-                AdapterType::DuckDB => {
+                AdapterType::DuckDB | AdapterType::MotherDuck => {
                     let transactions_enabled = adapter.has_feature(
                         state,
                         "transactions",
@@ -2737,8 +2835,8 @@ impl Adapter {
                     .unwrap_or(false);
                 iter.finish()?;
 
-                let config = minijinja_value_to_typed_struct::<ModelConfig>(config_val.clone())
-                    .map_err(|e| {
+                let config =
+                    minijinja_value_to_typed_struct::<ModelConfig>(config_val).map_err(|e| {
                         minijinja::Error::new(
                             minijinja::ErrorKind::SerdeDeserializeError,
                             format!("compute_external_path: Failed to deserialize config: {e}"),
@@ -2746,7 +2844,7 @@ impl Adapter {
                     })?;
 
                 let node = minijinja_value_to_typed_struct::<InternalDbtNodeWrapper>(
-                    model_val.clone(),
+                    model_val,
                 )
                 .map_err(|e| {
                     minijinja::Error::new(
@@ -2797,7 +2895,7 @@ impl Adapter {
                     args,
                 );
                 let config_val = iter.next_arg::<&Value>()?;
-                let tblproperties_val = iter.next_kwarg::<Option<Value>>("tblproperties")?;
+                let tblproperties_val = iter.next_kwarg::<Option<&Value>>("tblproperties")?;
                 iter.finish()?;
 
                 let model_val = config_val.get_attr("model").map_err(|e| {
@@ -2809,14 +2907,14 @@ impl Adapter {
                     )
                 })?;
 
-                let config = minijinja_value_to_typed_struct::<ModelConfig>(config_val.clone())
-                    .map_err(|e| {
+                let config =
+                    minijinja_value_to_typed_struct::<ModelConfig>(config_val).map_err(|e| {
                         minijinja::Error::new(
                             minijinja::ErrorKind::SerdeDeserializeError,
                             e.to_string(),
                         )
                     })?;
-                let node = minijinja_value_to_typed_struct::<InternalDbtNodeWrapper>(model_val)
+                let node = minijinja_value_to_typed_struct::<InternalDbtNodeWrapper>(&model_val)
                     .map_err(|e| {
                         minijinja::Error::new(
                             minijinja::ErrorKind::SerdeDeserializeError,
@@ -2826,7 +2924,7 @@ impl Adapter {
 
                 let mut tblproperties = match tblproperties_val {
                     Some(v) if !v.is_none() => minijinja_value_to_typed_struct::<
-                        BTreeMap<String, Value>,
+                        IndexMap<String, Value>,
                     >(v)
                     .map_err(|e| {
                         minijinja::Error::new(
@@ -2839,6 +2937,7 @@ impl Adapter {
                         .tblproperties
                         .clone()
                         .unwrap_or_default()
+                        .0
                         .into_iter()
                         .map(|(k, v)| (k, yml_value_to_minijinja(v)))
                         .collect(),
@@ -2848,7 +2947,7 @@ impl Adapter {
                     adapter.borrow_tlocal_connection(Some(state), node_id_from_state(state))?;
                 adapter.update_tblproperties_for_uniform_iceberg(
                     state,
-                    conn.as_mut(),
+                    &mut conn,
                     config,
                     &node,
                     &mut tblproperties,
@@ -2885,14 +2984,14 @@ impl Adapter {
                         format!("is_uniform: config.model is required: {e}"),
                     )
                 })?;
-                let config = minijinja_value_to_typed_struct::<ModelConfig>(config_val.clone())
-                    .map_err(|e| {
+                let config =
+                    minijinja_value_to_typed_struct::<ModelConfig>(config_val).map_err(|e| {
                         minijinja::Error::new(
                             minijinja::ErrorKind::SerdeDeserializeError,
                             e.to_string(),
                         )
                     })?;
-                let node = minijinja_value_to_typed_struct::<InternalDbtNodeWrapper>(model_val)
+                let node = minijinja_value_to_typed_struct::<InternalDbtNodeWrapper>(&model_val)
                     .map_err(|e| {
                         minijinja::Error::new(
                             minijinja::ErrorKind::SerdeDeserializeError,
@@ -2904,7 +3003,7 @@ impl Adapter {
                     adapter.borrow_tlocal_connection(Some(state), node_id_from_state(state))?;
                 let result = adapter.is_uniform(
                     state,
-                    conn.as_mut(),
+                    &mut conn,
                     config,
                     &node,
                     self.cancellation_token.clone(),
@@ -2915,10 +3014,8 @@ impl Adapter {
         }
     }
 
-    /// Resolve file format from model config.
-    ///
-    /// Returns the file_format from config, or adapter-specific default.
-    /// Databricks default: "delta". Used by clone materialization.
+    /// When config omits file_format, falls back to this adapter's default (Databricks
+    /// defaults to "delta"). Used by clone materialization.
     ///
     /// https://github.com/databricks/dbt-databricks/blob/main/dbt/adapters/databricks/impl.py
     /// DatabricksConfig has file_format: str = "delta"
@@ -2934,8 +3031,8 @@ impl Adapter {
                 let config_val = iter.next_arg::<&Value>()?;
                 iter.finish()?;
 
-                let config = minijinja_value_to_typed_struct::<ModelConfig>(config_val.clone())
-                    .map_err(|e| {
+                let config =
+                    minijinja_value_to_typed_struct::<ModelConfig>(config_val).map_err(|e| {
                         minijinja::Error::new(
                             minijinja::ErrorKind::SerdeDeserializeError,
                             e.to_string(),
@@ -3003,14 +3100,21 @@ impl Adapter {
                 let iter = ArgsIter::new("describe_relation", &["relation"], args);
                 let relation_val = iter.next_arg::<&Value>()?;
                 let relation = downcast_value_to_dyn_base_relation(relation_val)?;
+                let include_transient = iter
+                    .next_kwarg::<Option<bool>>("include_transient")?
+                    .unwrap_or(false);
                 iter.finish()?;
 
                 let mut conn =
                     adapter.borrow_tlocal_connection(Some(state), node_id_from_state(state))?;
-                Ok(adapter
-                    .describe_relation(conn.as_mut(), &relation, Some(state))?
-                    .map(Value::from_object)
-                    .unwrap_or_else(none_value))
+
+                adapter.describe_relation(
+                    state,
+                    &mut conn,
+                    &relation,
+                    include_transient,
+                    self.cancellation_token.clone(),
+                )
             }
             Parse(_) => Ok(none_value()),
         }
@@ -3041,7 +3145,6 @@ impl Adapter {
         }
     }
 
-    /// Get the list of valid incremental strategies for this adapter.
     #[tracing::instrument(skip(self, _state), level = "trace")]
     pub fn valid_incremental_strategies(&self, _state: &State) -> Result<Value, minijinja::Error> {
         match &self.inner {
@@ -3052,9 +3155,20 @@ impl Adapter {
         }
     }
 
-    pub fn is_cluster(&self) -> Result<Value, minijinja::Error> {
+    pub fn is_cluster(&self, state: &State) -> Result<Value, minijinja::Error> {
         let is_cluster = match &self.inner {
-            Typed { adapter, .. } => adapter.is_cluster().map_err(minijinja::Error::from)?,
+            Typed { adapter, .. } => {
+                let recorded = match adapter.as_replay() {
+                    Some(replay_adapter) => replay_adapter
+                        .replay_is_cluster(state)
+                        .map_err(minijinja::Error::from)?,
+                    None => None,
+                };
+                match recorded {
+                    Some(is_cluster) => is_cluster,
+                    None => adapter.is_cluster().map_err(minijinja::Error::from)?,
+                }
+            }
             Parse(_) => false,
         };
         Ok(Value::from(is_cluster))
@@ -3098,8 +3212,6 @@ impl Adapter {
         }
     }
 
-    /// Get columns to persist documentation for.
-    ///
     /// Given existing columns and columns from the model, determines which columns
     /// to update and persist docs for. Only supported by Databricks.
     #[tracing::instrument(skip(self, state), level = "trace")]
@@ -3136,14 +3248,13 @@ impl Adapter {
                 let model_val = iter.next_arg::<&Value>()?;
                 iter.finish()?;
 
-                let node =
-                    minijinja_value_to_typed_struct::<InternalDbtNodeWrapper>(model_val.clone())
-                        .map_err(|e| {
-                            minijinja::Error::new(
-                                minijinja::ErrorKind::SerdeDeserializeError,
-                                e.to_string(),
-                            )
-                        })?;
+                let node = minijinja_value_to_typed_struct::<InternalDbtNodeWrapper>(model_val)
+                    .map_err(|e| {
+                        minijinja::Error::new(
+                            minijinja::ErrorKind::SerdeDeserializeError,
+                            e.to_string(),
+                        )
+                    })?;
 
                 let result = adapter.get_column_tags_from_model(node.as_internal_node())?;
                 Ok(result)
@@ -3165,12 +3276,20 @@ impl Adapter {
             Typed { adapter, .. } => {
                 let iter = ArgsIter::new(
                     "parse_columns_and_constraints",
-                    &["existing_columns", "model_columns", "model_constraints"],
+                    &[
+                        "existing_columns",
+                        "model_columns",
+                        "model_constraints",
+                        "contract_enforced",
+                        "model_name",
+                    ],
                     args,
                 );
                 let existing_columns = iter.next_arg::<&Value>()?;
                 let model_columns = iter.next_arg::<&Value>()?;
                 let model_constraints = iter.next_arg::<&Value>()?;
+                let contract_enforced = iter.next_arg::<Option<bool>>()?.unwrap_or(false);
+                let model_name = iter.next_arg::<Option<&str>>()?.unwrap_or("");
                 iter.finish()?;
 
                 adapter.parse_columns_and_constraints(
@@ -3178,6 +3297,8 @@ impl Adapter {
                     existing_columns,
                     model_columns,
                     model_constraints,
+                    contract_enforced,
+                    model_name,
                 )
             }
             Parse(_) => Ok(Value::from(vec![
@@ -3189,7 +3310,7 @@ impl Adapter {
 
     /// Get the configuration of an existing relation from the remote data warehouse.
     ///
-    /// https://github.com/databricks/dbt-databricks/blob/13686739eb59566c7a90ee3c357d12fe52ec02ea/dbt/adapters/databricks/impl.py#L797
+    /// https://github.com/databricks/dbt-databricks/blob/7c282cabb518a5e1173222e7901896d31de8401f/dbt/adapters/databricks/impl.py#L1088
     #[tracing::instrument(skip_all, level = "trace")]
     pub fn get_relation_config(
         &self,
@@ -3198,17 +3319,31 @@ impl Adapter {
     ) -> Result<Value, minijinja::Error> {
         match &self.inner {
             Typed { adapter, .. } => {
-                let iter = ArgsIter::new("get_relation_config", &["relation"], args);
+                let iter =
+                    ArgsIter::new("get_relation_config", &["relation", "model_config"], args);
                 let relation_val = iter.next_arg::<&Value>()?;
                 let relation = downcast_value_to_dyn_base_relation(relation_val)?;
+                let model_config = iter
+                    .next_arg::<Option<&Value>>()?
+                    .filter(|value| !value.is_none() && !value.is_undefined())
+                    .map(|value| {
+                        value.downcast_object::<RelationConfig>().ok_or_else(|| {
+                            minijinja::Error::new(
+                                minijinja::ErrorKind::InvalidArgument,
+                                "model_config must be a RelationConfig",
+                            )
+                        })
+                    })
+                    .transpose()?;
                 iter.finish()?;
 
                 let mut conn =
                     adapter.borrow_tlocal_connection(Some(state), node_id_from_state(state))?;
                 let config = adapter.get_relation_config(
                     state,
-                    conn.as_mut(),
+                    &mut conn,
                     &relation,
+                    model_config.as_deref(),
                     self.cancellation_token.clone(),
                 )?;
                 Ok(Value::from_object(config))
@@ -3217,10 +3352,179 @@ impl Adapter {
         }
     }
 
+    /// ClickHouse: see [AdapterImpl::get_model_settings].
+    pub fn get_model_settings(
+        &self,
+        _state: &State,
+        args: &[Value],
+    ) -> Result<Value, minijinja::Error> {
+        let iter = ArgsIter::new("get_model_settings", &["model", "engine"], args);
+        let model = iter.next_arg::<&Value>()?;
+        let engine = iter.next_arg::<Option<&str>>()?.unwrap_or("MergeTree");
+        iter.finish()?;
+        match &self.inner {
+            Typed { adapter, .. } => Ok(Value::from(adapter.get_model_settings(model, engine))),
+            Parse(_) => Ok(empty_string_value()),
+        }
+    }
+
+    /// ClickHouse: see [AdapterImpl::get_model_query_settings].
+    pub fn get_model_query_settings(
+        &self,
+        _state: &State,
+        args: &[Value],
+    ) -> Result<Value, minijinja::Error> {
+        let iter = ArgsIter::new("get_model_query_settings", &["model"], args);
+        let model = iter.next_arg::<&Value>()?;
+        iter.finish()?;
+        match &self.inner {
+            Typed { adapter, .. } => Ok(Value::from(adapter.get_model_query_settings(model))),
+            Parse(_) => Ok(empty_string_value()),
+        }
+    }
+
+    /// ClickHouse: see [AdapterImpl::check_incremental_schema_changes].
+    pub fn check_incremental_schema_changes(
+        &self,
+        state: &State,
+        args: &[Value],
+    ) -> Result<Value, minijinja::Error> {
+        let iter = ArgsIter::new(
+            "check_incremental_schema_changes",
+            &["on_schema_change", "existing_relation", "target_sql"],
+            args,
+        );
+        let on_schema_change = iter.next_arg::<&str>()?;
+        let existing_relation = iter.next_arg::<&Value>()?;
+        let target_sql = iter.next_arg::<&str>()?;
+        let materialization = iter
+            .next_kwarg::<Option<&str>>("materialization")?
+            .unwrap_or("incremental");
+        let query_settings = iter.next_kwarg::<Option<&Value>>("query_settings")?;
+        iter.finish()?;
+        let existing = existing_relation
+            .downcast_object::<RelationObject>()
+            .map(|ro| ro.inner());
+        match &self.inner {
+            Typed { adapter, .. } => Ok(adapter.check_incremental_schema_changes(
+                state,
+                on_schema_change,
+                existing,
+                target_sql,
+                materialization,
+                query_settings,
+                self.cancellation_token.clone(),
+            )?),
+            Parse(_) => Ok(none_value()),
+        }
+    }
+
+    /// ClickHouse: see [AdapterImpl::is_before_version].
+    pub fn is_before_version(
+        &self,
+        state: &State,
+        args: &[Value],
+    ) -> Result<Value, minijinja::Error> {
+        let iter = ArgsIter::new("is_before_version", &["version"], args);
+        let version = iter.next_arg::<&str>()?;
+        iter.finish()?;
+        match &self.inner {
+            Typed { adapter, .. } => Ok(Value::from(adapter.is_before_version(
+                state,
+                version,
+                self.cancellation_token.clone(),
+            )?)),
+            Parse(_) => Ok(Value::from(false)),
+        }
+    }
+
+    /// ClickHouse: see [AdapterImpl::is_at_or_after_version].
+    pub fn is_at_or_after_version(
+        &self,
+        state: &State,
+        args: &[Value],
+    ) -> Result<Value, minijinja::Error> {
+        let iter = ArgsIter::new("is_at_or_after_version", &["version"], args);
+        let version = iter.next_arg::<&str>()?;
+        iter.finish()?;
+        match &self.inner {
+            Typed { adapter, .. } => Ok(Value::from(adapter.is_at_or_after_version(
+                state,
+                version,
+                self.cancellation_token.clone(),
+            )?)),
+            Parse(_) => Ok(Value::from(true)),
+        }
+    }
+
+    /// ClickHouse: see [AdapterImpl::s3source_clause].
+    pub fn s3source_clause(
+        &self,
+        state: &State,
+        args: &[Value],
+    ) -> Result<Value, minijinja::Error> {
+        let iter = ArgsIter::new(
+            "s3source_clause",
+            &[
+                "config_name",
+                "s3_model_config",
+                "bucket",
+                "path",
+                "fmt",
+                "structure",
+                "aws_access_key_id",
+                "aws_secret_access_key",
+                "role_arn",
+                "compression",
+                "external_id",
+            ],
+            args,
+        );
+        let config_name = iter.next_arg::<Option<&str>>()?.unwrap_or_default();
+        let s3_model_config = iter.next_arg::<Option<&Value>>()?;
+        let bucket = iter.next_arg::<Option<&str>>()?.unwrap_or_default();
+        let path = iter.next_arg::<Option<&str>>()?.unwrap_or_default();
+        let fmt = iter.next_arg::<Option<&str>>()?.unwrap_or_default();
+        let structure = iter.next_arg::<Option<&Value>>()?;
+        let aws_access_key_id = iter.next_arg::<Option<&str>>()?.unwrap_or_default();
+        let aws_secret_access_key = iter.next_arg::<Option<&str>>()?.unwrap_or_default();
+        let role_arn = iter.next_arg::<Option<&str>>()?.unwrap_or_default();
+        let compression = iter.next_arg::<Option<&str>>()?.unwrap_or_default();
+        let external_id = iter.next_arg::<Option<&str>>()?.unwrap_or_default();
+        iter.finish()?;
+
+        match &self.inner {
+            Typed { adapter, .. } => {
+                // impl.py's `self.config.vars` is the Jinja `var(...)` function here.
+                let vars_config = if config_name.is_empty() {
+                    None
+                } else {
+                    state
+                        .lookup("var", &[])
+                        .and_then(|f| f.call(state, &[Value::from(config_name)], &[]).ok())
+                };
+                Ok(Value::from(adapter.s3source_clause(
+                    vars_config.as_ref(),
+                    s3_model_config,
+                    structure.unwrap_or(&Value::UNDEFINED),
+                    bucket,
+                    path,
+                    fmt,
+                    aws_access_key_id,
+                    aws_secret_access_key,
+                    role_arn,
+                    compression,
+                    external_id,
+                )?))
+            }
+            Parse(_) => Ok(empty_string_value()),
+        }
+    }
+
     /// Get configuration from a model node.
     ///
     /// Given a model, parse and build its configurations.
-    /// https://github.com/databricks/dbt-databricks/blob/13686739eb59566c7a90ee3c357d12fe52ec02ea/dbt/adapters/databricks/impl.py#L810
+    /// https://github.com/databricks/dbt-databricks/blob/7c282cabb518a5e1173222e7901896d31de8401f/dbt/adapters/databricks/impl.py#L1107
     #[tracing::instrument(skip_all, level = "trace")]
     pub fn get_config_from_model(
         &self,
@@ -3233,14 +3537,23 @@ impl Adapter {
                 let model_val = iter.next_arg::<&Value>()?;
                 iter.finish()?;
 
-                let node =
-                    minijinja_value_to_typed_struct::<InternalDbtNodeWrapper>(model_val.clone())
-                        .map_err(|e| {
-                            minijinja::Error::new(
-                                minijinja::ErrorKind::SerdeDeserializeError,
-                                e.to_string(),
-                            )
-                        })?;
+                let mut node = minijinja_value_to_typed_struct::<InternalDbtNodeWrapper>(model_val)
+                    .map_err(|e| {
+                        minijinja::Error::new(
+                            minijinja::ErrorKind::SerdeDeserializeError,
+                            e.to_string(),
+                        )
+                    })?;
+
+                // The Jinja `model` object loads compiled SQL from disk on access and keeps it out
+                // of its enumeration, so it never survives the conversion above. Copy it over for
+                // the components that diff a relation's query against its applied definition.
+                if let InternalDbtNodeWrapper::Model(model) = &mut node
+                    && let Ok(compiled_code) = model_val.get_attr("compiled_code")
+                    && let Some(compiled_code) = compiled_code.as_str()
+                {
+                    model.__model_attr__.compiled_code = Some(compiled_code.to_string());
+                }
 
                 Ok(adapter.get_config_from_model(&node)?)
             }
@@ -3299,11 +3612,39 @@ impl Adapter {
         }
     }
 
+    /// Drop the trailing statement terminator from a node body so it can be
+    /// spliced into a wrapping query.
+    #[tracing::instrument(skip_all, level = "trace")]
+    pub fn strip_trailing_statement_terminator(
+        &self,
+        _state: &State,
+        args: &[Value],
+    ) -> Result<Value, minijinja::Error> {
+        let iter = ArgsIter::new("strip_trailing_statement_terminator", &["sql"], args);
+        let sql = iter.next_arg::<&str>()?;
+        iter.finish()?;
+
+        match &self.inner {
+            Typed { adapter, .. } => Ok(Value::from(
+                adapter.strip_trailing_statement_terminator(sql),
+            )),
+            // Parse-time rendering never executes SQL, so leave the body alone.
+            Parse(_) => Ok(Value::from(sql)),
+        }
+    }
+
+    /// Emit the once-only warning registered for the calling macro.
+    #[tracing::instrument(skip_all, level = "trace")]
+    pub fn warn_once(&self, state: &State, args: &[Value]) -> Result<Value, minijinja::Error> {
+        let iter = ArgsIter::new("warn_once", &["msg"], args);
+        let _msg = iter.next_arg::<&str>()?;
+        iter.finish()?;
+
+        crate::warn_once::warn_once_from_macro(state.name());
+        Ok(none_value())
+    }
+
     /// Used internally to attempt executing a Snowflake `use warehouse [name]` statement.
-    ///
-    /// # Returns
-    ///
-    /// Returns the required reset state if the warehouse was switched.
     #[tracing::instrument(skip(self), level = "trace")]
     pub fn use_warehouse(
         &self,
@@ -3325,13 +3666,13 @@ impl Adapter {
                 };
 
                 let mut conn = adapter.borrow_tlocal_connection(None, Some(node_id.to_string()))?;
-                adapter.use_warehouse(
-                    conn.as_mut(),
+                let warehouse_changed = adapter.use_warehouse(
+                    &mut conn,
                     warehouse,
                     node_id,
                     self.cancellation_token.clone(),
                 )?;
-                Ok(Some(NodeOverride::Warehouse))
+                Ok(warehouse_changed.then_some(NodeOverride::Warehouse))
             }
             Parse(_) => Ok(None),
         }
@@ -3353,11 +3694,7 @@ impl Adapter {
         match &self.inner {
             Typed { adapter, .. } => {
                 let mut conn = adapter.borrow_tlocal_connection(None, Some(node_id.to_string()))?;
-                adapter.restore_warehouse(
-                    conn.as_mut(),
-                    node_id,
-                    self.cancellation_token.clone(),
-                )?;
+                adapter.restore_warehouse(&mut conn, node_id, self.cancellation_token.clone())?;
                 Ok(())
             }
             Parse(_) => Ok(()),
@@ -3403,7 +3740,7 @@ impl Adapter {
                     let mut conn =
                         adapter.borrow_tlocal_connection(None, Some(node_id.to_string()))?;
                     adapter.use_database(
-                        conn.as_mut(),
+                        &mut conn,
                         database,
                         node_id,
                         self.cancellation_token.clone(),
@@ -3430,10 +3767,33 @@ impl Adapter {
         match &self.inner {
             Typed { adapter, .. } => {
                 let mut conn = adapter.borrow_tlocal_connection(None, Some(node_id.to_string()))?;
-                adapter.reset_database(conn.as_mut(), node_id, self.cancellation_token.clone())?;
+                adapter.reset_database(&mut conn, node_id, self.cancellation_token.clone())?;
                 Ok(())
             }
             Parse(_) => Ok(()),
+        }
+    }
+
+    /// Ends the transaction a node left open, if transactions are managed. Call it when the
+    /// node finishes, so its locks are not held until the next node on this thread.
+    #[tracing::instrument(skip(self), level = "trace")]
+    pub fn end_node_transaction(&self, node_id: &str) -> FsResult<()> {
+        if let Some(tm) = self.time_machine()
+            && tm.is_replaying()
+        {
+            return Ok(());
+        }
+
+        match &self.inner {
+            Typed { adapter, .. } if adapter.has_open_transaction() => {
+                let mut conn = adapter.borrow_tlocal_connection(None, Some(node_id.to_string()))?;
+                adapter.rollback_open_transaction(
+                    &mut conn,
+                    node_id,
+                    self.cancellation_token.clone(),
+                )
+            }
+            _ => Ok(()),
         }
     }
 
@@ -3468,7 +3828,7 @@ impl Adapter {
                             "agate_table must be an agate.Table",
                         )
                     })?;
-                let column_overrides_val = iter.next_arg::<Value>()?;
+                let column_overrides_val = iter.next_arg::<&Value>()?;
                 let column_overrides = minijinja_value_to_typed_struct::<IndexMap<String, String>>(
                     column_overrides_val,
                 )
@@ -3491,7 +3851,7 @@ impl Adapter {
                 let sql = "";
                 let result = adapter.load_dataframe(
                     &ctx,
-                    conn.as_mut(),
+                    &mut conn,
                     sql,
                     database,
                     schema,
@@ -3508,50 +3868,6 @@ impl Adapter {
         }
     }
 
-    /// Get all relevant metadata about a dynamic table to return as a dict to Agate Table row
-    ///
-    /// https://github.com/dbt-labs/dbt-adapters/blob/703180a871f2960cd0c91765ffc4b1dc111d615b/dbt-snowflake/src/dbt/adapters/snowflake/impl.py#L510
-    ///
-    /// ```python
-    /// def describe_dynamic_table(self, relation: SnowflakeRelation) -> Dict[str, Any]
-    /// ```
-    #[tracing::instrument(skip(self, state), level = "trace")]
-    pub fn describe_dynamic_table(
-        &self,
-        state: &State,
-        args: &[Value],
-    ) -> Result<Value, minijinja::Error> {
-        match &self.inner {
-            Typed { adapter, .. } => {
-                let iter = ArgsIter::new("describe_dynamic_table", &["relation"], args);
-                let relation_val = iter.next_arg::<&Value>()?;
-                let relation = downcast_value_to_dyn_base_relation(relation_val)?;
-                let include_transient = iter
-                    .next_kwarg::<Option<bool>>("include_transient")?
-                    .unwrap_or(false);
-                iter.finish()?;
-
-                let mut conn =
-                    adapter.borrow_tlocal_connection(Some(state), node_id_from_state(state))?;
-                adapter.describe_dynamic_table(
-                    state,
-                    conn.as_mut(),
-                    &relation,
-                    include_transient,
-                    self.cancellation_token.clone(),
-                )
-            }
-            Parse(_) => {
-                let map = [("dynamic_table", none_value())]
-                    .into_iter()
-                    .collect::<HashMap<_, _>>();
-                Ok(Value::from_serialize(map))
-            }
-        }
-    }
-
-    /// Get a catalog integration object.
-    ///
     /// https://github.com/dbt-labs/dbt-adapters/blob/c16cc7047e8678f8bb88ae294f43da2c68e9f5cc/dbt-adapters/src/dbt/adapters/base/impl.py#L334
     ///
     /// ```python
@@ -3566,7 +3882,7 @@ impl Adapter {
         _args: &[Value],
     ) -> Result<Value, minijinja::Error> {
         unimplemented!(
-            "get_catalog_integration is unavailable in Fusion. Access catalogs metadata directly from a catalog relation obtained using adapter.build_catalog_relation(model: RelationConfig)"
+            "get_catalog_integration is unavailable in dbt. Access catalogs metadata directly from a catalog relation obtained using adapter.build_catalog_relation(model: RelationConfig)"
         )
     }
 }
@@ -3592,25 +3908,38 @@ impl Adapter {
                 let mut fetch = iter.next_kwarg::<Option<bool>>("fetch")?.unwrap_or(false);
                 let limit = iter.next_kwarg::<Option<i64>>("limit")?;
                 let options = if let Some(value) = iter.next_kwarg::<Option<Value>>("options")? {
-                    Some(HashMap::<String, String>::deserialize(value).map_err(|e| {
+                    let options = HashMap::<String, String>::deserialize(value).map_err(|e| {
                         minijinja::Error::new(
                             minijinja::ErrorKind::SerdeDeserializeError,
                             e.to_string(),
                         )
-                    })?)
+                    })?;
+                    Some(
+                        options
+                            .into_iter()
+                            .map(|(k, v)| (k, OptionValue::String(v)))
+                            .collect::<Options>(),
+                    )
                 } else {
                     None
                 };
                 // TODO(harry): add iter.finish() and fix the tests
 
-                // NOTE(serramatutu): this is a hacky fix for: https://github.com/dbt-labs/dbt-fusion/issues/1332
-                // It is possible this still fails for other things that return large result sets
-                // unnecessarily. Without users explicitly running with `fetch=False`, we'd need full SQL
-                // parsing to determine whether to fetch or not.
-                if self.adapter_type() == AdapterType::Bigquery
-                    && sql.trim().to_lowercase().starts_with("alter table")
-                {
-                    fetch = false;
+                // dbt.run_query always passes fetch=true. We try to guess whether to actually
+                // fetch the resulting record batch based on the statement SQL contents.
+                if dbt_adapter_sql::statements::is_update_statement(sql, self.adapter_type()) {
+                    let splitter = self.engine().splitter();
+                    let statement_count = splitter
+                        .split(sql, self.adapter_type())
+                        .into_iter()
+                        .filter(|stmt| !splitter.is_empty(stmt, self.adapter_type()))
+                        .count();
+
+                    // we conservatively assume it's not an update statement if the executed SQL
+                    // has multiple statements
+                    if statement_count <= 1 {
+                        fetch = false;
+                    }
                 }
 
                 let (response, table) =
@@ -3667,13 +3996,22 @@ impl Adapter {
                 self.get_relation(state, database, schema, identifier, needs_information)
             }
             "get_columns_in_relation" => {
-                // relation: BaseRelation
                 let iter = ArgsIter::new(name, &["relation"], args);
-                let relation = iter.next_arg::<&Value>()?;
-                let relation = downcast_value_to_dyn_base_relation(relation)?;
-                iter.finish()?;
+                let relation = iter
+                    .next_arg::<&Value>()
+                    .and_then(downcast_value_to_dyn_base_relation)
+                    .and_then(|relation| {
+                        iter.finish()?;
+                        Ok(relation)
+                    });
 
-                self.get_columns_in_relation(state, relation.as_ref())
+                // Core's parse stub accepts arbitrary arguments, while valid relations must
+                // still use the existing recording path.
+                match relation {
+                    Ok(relation) => self.get_columns_in_relation(state, relation.as_ref()),
+                    Err(_) if self.is_parse() => Ok(empty_mutable_vec_value()),
+                    Err(err) => Err(err),
+                }
             }
             "build_catalog_from_show_tables_and_svv_columns" => {
                 self.build_catalog_from_show_tables_and_svv_columns(state, args)
@@ -3687,19 +4025,17 @@ impl Adapter {
                 // incremental polaris model. TODO: remove this when catalog_relation is
                 // fully engineered to no longer require runtime attribute shim-based solutions
                 if model.kind() == ValueKind::String {
-                    return self.build_catalog_relation(model);
+                    return self.build_catalog_relation(state, model);
                 }
 
                 // Case 2: caller passed a model object
                 // TODO: When we remove case 1, we can serialize this as an InternalDbtNode (and add the necessary attributes to their respective resource-type specific attribute structs)
                 // Ex: minijinja_value_to_typed_struct::<DbtModel>(model.clone()).is_ok();
 
-                self.build_catalog_relation(model)
+                self.build_catalog_relation(state, model)
             }
-            // relation: BaseRelation, include_transient: bool = False
-            "describe_dynamic_table" => self.describe_dynamic_table(state, args),
             "get_catalog_integration" => self.get_catalog_integration(state, args),
-            "type" => Ok(Value::from(self.adapter_type().to_string())),
+            "type" => Ok(Value::from(self.effective_adapter_type(state).to_string())),
             // config: dict
             "get_hard_deletes_behavior" => self.get_hard_deletes_behavior(state, args),
             "cache_added" => {
@@ -3759,7 +4095,7 @@ impl Adapter {
             "render_raw_columns_constraints" => self.render_raw_columns_constraints(state, args),
             // database: str
             "verify_database" => self.verify_database(state, args),
-            "commit" => self.commit(),
+            "commit" => self.commit(state),
             // context: dict, strategy: str
             "get_incremental_strategy_macro" => self.get_incremental_strategy_macro(state, args),
             // database: str, schema: str
@@ -3789,7 +4125,7 @@ impl Adapter {
             }
             // only available for BigQuery
             // columns: dict
-            "nest_column_data_types" => self.nest_column_data_types(state, args),
+            "nest_column_data_types" => self.nest_column_data_types(args),
             // partition_by: dict, columns: List[Column]
             // only available for BigQuery
             "get_struct_select_expression" => {
@@ -3824,8 +4160,11 @@ impl Adapter {
             "upload_file" => self.upload_file(state, args),
             // relation: BaseRelation
             "get_bq_table" => self.get_bq_table(state, args),
-            // relation: BaseRelation
+            // relation: BaseRelation, include_transient: Optional[bool] = False
             "describe_relation" => self.describe_relation(state, args),
+            // Backwards-compatible alias: "describe_dynamic_table" was shipped Jinja surface
+            // (changelogged in 2.0.0-preview.71) before it was consolidated into describe_relation.
+            "describe_dynamic_table" => self.describe_relation(state, args),
             // entity: BaseRelation, entity_type: str, role: Optional[str], grant_target_dict: GrantAccessToTarget
             "grant_access_to" => self.grant_access_to(state, args),
             // relation: BaseRelation
@@ -3848,11 +4187,10 @@ impl Adapter {
             "parse_index" => self.parse_index(state, args),
             // sql: str
             "redact_credentials" => self.redact_credentials(state, args),
-            "is_cluster" => self.is_cluster(),
+            "is_cluster" => self.is_cluster(state),
             // capability_name: str
             "has_dbr_capability" => self.has_dbr_capability(state, args),
             "table_format" => {
-                // Returns the table format for a relation's database (e.g. "ducklake", "iceberg", "default").
                 // relation: Relation
                 let iter = ArgsIter::new(name, &["relation"], args);
                 let relation_val = iter.next_arg::<&Value>()?;
@@ -3955,14 +4293,30 @@ impl Adapter {
             "parse_columns_and_constraints" => self.parse_columns_and_constraints(state, args),
             // sql: str
             "clean_sql" => self.clean_sql(state, args),
+            // sql: str
+            "strip_trailing_statement_terminator" => {
+                self.strip_trailing_statement_terminator(state, args)
+            }
+            "warn_once" => self.warn_once(state, args),
+            "convert_datetimes_to_strs" => {
+                let iter = ArgsIter::new(name, &["table"], args);
+                let table = iter.next_arg::<Value>()?;
+                iter.finish()?;
+                Ok(table)
+            }
+            "get_binding_char" => {
+                let iter = ArgsIter::new(name, &[], args);
+                iter.finish()?;
+                Ok(Value::from(crate::formatter::binding_char(
+                    self.adapter_type(),
+                )))
+            }
             "get_seed_file_path" => {
                 // model: dict (seed node)
                 let iter = ArgsIter::new(name, &["model"], args);
-                let model = iter.next_arg::<Value>()?;
+                let model = iter.next_arg::<&Value>()?;
                 iter.finish()?;
 
-                // Extract seed file path from the model
-                // The seed file path is root_path + original_file_path
                 let seed =
                     minijinja_value_to_typed_struct::<dbt_schemas::schemas::nodes::DbtSeed>(model)
                         .map_err(|e| {
@@ -3972,9 +4326,7 @@ impl Adapter {
                             )
                         })?;
 
-                let root_path = seed.__seed_attr__.root_path.unwrap_or_default();
-                let original_file_path = &seed.__common_attr__.original_file_path;
-                let full_path = root_path.join(original_file_path);
+                let full_path = seed.resolve_file_path(std::path::Path::new(""));
                 Ok(Value::from(full_path.display().to_string()))
             }
             "external_root" => {
@@ -3986,62 +4338,158 @@ impl Adapter {
             "external_write_options" => self.external_write_options(state, args),
             "external_read_location" => self.external_read_location(state, args),
             "location_exists" => self.location_exists(state, args),
-            // ---- ClickHouse adapter method stubs (MVP) ----
-            // These methods are called from ClickHouse Jinja macros. They are
-            // registered for all adapters (they only run when the dispatch
-            // hits a ClickHouse macro), but they return conservative defaults
-            // so behavior matches "no cluster, no special engine, current
-            // server version, cannot exchange tables atomically".
-            "clickhouse_db_engine_clause" => {
-                // (no args) -> "" (skip "ENGINE = ..." in CREATE DATABASE)
-                Ok(Value::from(""))
-            }
-            "get_clickhouse_cluster_name" => {
-                // (no args) -> None (no ON CLUSTER usage)
-                Ok(Value::from(()))
-            }
+            // ---- ClickHouse adapter methods ----
+            "clickhouse_db_engine_clause" => match &self.inner {
+                // (no args) -> "ENGINE <database_engine>" | "" (CREATE DATABASE clause)
+                Typed { adapter, .. } => Ok(Value::from(adapter.clickhouse_db_engine_clause())),
+                Parse(_) => Ok(empty_string_value()),
+            },
+            "get_clickhouse_cluster_name" => match &self.inner {
+                // (no args) -> '"<cluster>"' | None
+                Typed { adapter, .. } => Ok(adapter
+                    .get_clickhouse_cluster_name()
+                    .map(Value::from)
+                    .unwrap_or_else(none_value)),
+                Parse(_) => Ok(none_value()),
+            },
+            "get_clickhouse_local_suffix" => match &self.inner {
+                // (no args) -> str (default "_local")
+                Typed { adapter, .. } => Ok(Value::from(adapter.get_clickhouse_local_suffix())),
+                Parse(_) => Ok(empty_string_value()),
+            },
+            "get_clickhouse_local_db_prefix" => match &self.inner {
+                // (no args) -> str (default "")
+                Typed { adapter, .. } => Ok(Value::from(adapter.get_clickhouse_local_db_prefix())),
+                Parse(_) => Ok(empty_string_value()),
+            },
             "get_model_settings" => {
-                // model: dict, engine: str = "MergeTree"  -> "" (no settings)
-                Ok(Value::from(""))
+                // model: dict, engine: str = "MergeTree" -> SETTINGS section of CREATE DDL
+                self.get_model_settings(state, args)
             }
             "get_model_query_settings" => {
                 // model: dict -> SETTINGS clause appended to CREATE TABLE ... AS (SELECT ...)
-                // Default join_use_nulls=1 makes unmatched LEFT JOIN rows produce NULL
-                // instead of ClickHouse's default type-zero values (0 for Int64, etc.),
-                // restoring standard SQL semantics.
-                // Users can override via model config `query_settings`.
-                Ok(Value::from("SETTINGS join_use_nulls = 1"))
+                self.get_model_query_settings(state, args)
             }
             "is_before_version" => {
-                // version: str -> false (assume modern server)
-                Ok(Value::from(false))
+                // version: str -> bool (server version < given version)
+                self.is_before_version(state, args)
+            }
+            "is_at_or_after_version" => {
+                // version: str -> bool (server version >= given version)
+                self.is_at_or_after_version(state, args)
+            }
+            "s3source_clause" => {
+                // config_name: str, s3_model_config: dict, bucket: str, path: str, fmt: str,
+                // structure: str|list|dict, aws_access_key_id: str, aws_secret_access_key: str,
+                // role_arn: str, compression: str = '', external_id: str = ''
+                // -> s3(...) table function clause
+                self.s3source_clause(state, args)
+            }
+            "format_columns" => {
+                // columns: List[Column] -> List[dict] of {name, data_type}
+                let iter = ArgsIter::new("format_columns", &["columns"], args);
+                let columns = iter.next_arg::<&Value>()?;
+                iter.finish()?;
+                Ok(clickhouse::format_columns(columns))
             }
             "can_exchange" => {
-                // schema: str, type: str -> false (don't use EXCHANGE TABLES)
-                Ok(Value::from(false))
+                // schema: str, rel_type: str -> bool (EXCHANGE TABLES usable for this relation)
+                let iter = ArgsIter::new("can_exchange", &["schema", "rel_type"], args);
+                let schema = iter.next_arg::<&str>()?;
+                let rel_type = iter.next_arg::<&str>()?;
+                iter.finish()?;
+                match &self.inner {
+                    Typed { adapter, .. } => Ok(Value::from(adapter.can_exchange(
+                        state,
+                        schema,
+                        rel_type,
+                        self.cancellation_token.clone(),
+                    ))),
+                    Parse(_) => Ok(Value::from(false)),
+                }
+            }
+            "supports_atomic_exchange" => {
+                // (no args) -> bool (server passed the EXCHANGE TABLES probe)
+                ArgsIter::new("supports_atomic_exchange", &[], args).finish()?;
+                match &self.inner {
+                    Typed { adapter, .. } => Ok(Value::from(
+                        adapter.supports_atomic_exchange(state, self.cancellation_token.clone()),
+                    )),
+                    Parse(_) => Ok(Value::from(false)),
+                }
             }
             "should_on_cluster" => {
-                // materialized: str, engine_clause: str -> false
-                Ok(Value::from(false))
+                // materialized: str = '', engine: str = '', relation: BaseRelation = None -> bool
+                // (materialized/engine ignored, as in impl.py; `relation` is v2's on_cluster_clause
+                // asking for relation.py's `should_on_cluster` with the profile at hand)
+                let iter = ArgsIter::new(
+                    "should_on_cluster",
+                    &["materialized", "engine", "relation"],
+                    args,
+                );
+                iter.next_arg::<Option<&Value>>()?;
+                iter.next_arg::<Option<&Value>>()?;
+                let relation = iter.next_arg::<Option<&Value>>()?;
+                iter.finish()?;
+                let relation = relation
+                    .filter(|v| !v.is_none() && !v.is_undefined())
+                    .map(downcast_value_to_dyn_base_relation)
+                    .transpose()?;
+                match &self.inner {
+                    Typed { adapter, .. } => {
+                        Ok(Value::from(adapter.should_on_cluster(relation.as_deref())))
+                    }
+                    Parse(_) => Ok(Value::from(false)),
+                }
             }
             "calculate_incremental_strategy" => {
-                // strategy: Optional[str] -> str (default to "append" if not set)
-                let strategy = args
-                    .first()
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("append");
-                Ok(Value::from(strategy))
+                // strategy: str -> str (''/'default' resolves to delete_insert or legacy; '+' -> '_')
+                let iter = ArgsIter::new("calculate_incremental_strategy", &["strategy"], args);
+                let strategy = iter.next_arg::<Option<&str>>()?;
+                iter.finish()?;
+                match &self.inner {
+                    Typed { adapter, .. } => {
+                        Ok(Value::from(adapter.calculate_incremental_strategy(
+                            state,
+                            strategy,
+                            self.cancellation_token.clone(),
+                        )))
+                    }
+                    Parse(_) => Ok(Value::from(clickhouse::calculate_incremental_strategy(
+                        strategy, false,
+                    ))),
+                }
             }
             "validate_incremental_strategy" => {
-                // strategy: str, predicates: list, unique_key: ?, partition_by: ? -> None
-                // Stub: all strategies accepted for MVP
-                Ok(Value::from(()))
+                // strategy: str, predicates: list, unique_key: str, partition_by: str -> None (raises on invalid combos)
+                let iter = ArgsIter::new(
+                    "validate_incremental_strategy",
+                    &["strategy", "predicates", "unique_key", "partition_by"],
+                    args,
+                );
+                let strategy = iter.next_arg::<&str>()?;
+                let predicates = iter.next_arg::<&Value>()?;
+                let unique_key = iter.next_arg::<&Value>()?;
+                let partition_by = iter.next_arg::<&Value>()?;
+                iter.finish()?;
+                match &self.inner {
+                    Typed { adapter, .. } => {
+                        adapter.validate_incremental_strategy(
+                            state,
+                            strategy,
+                            predicates.is_true(),
+                            unique_key.is_true(),
+                            partition_by.is_true(),
+                            self.cancellation_token.clone(),
+                        )?;
+                        Ok(none_value())
+                    }
+                    Parse(_) => Ok(none_value()),
+                }
             }
             "check_incremental_schema_changes" => {
-                // on_schema_change: str, existing_relation: Relation, sql: str -> None
-                // Stub: return None (no schema changes tracked); only reached when on_schema_change != 'ignore'
-                Ok(Value::from(()))
+                // on_schema_change: str, existing: Relation, target_sql: str, materialization: str = 'incremental', query_settings: dict = None -> ClickHouseColumnChanges | none
+                self.check_incremental_schema_changes(state, args)
             }
             "filter_settings_by_engine" => {
                 // model: dict, settings: str -> str
@@ -4069,6 +4517,7 @@ impl Adapter {
                     })?;
                 self.get_csv_data(table)
             }
+            "get_credentials" => self.get_credentials(args),
             "render_equals" => {
                 let iter = ArgsIter::new(name, &["expr1", "expr2"], args);
                 let expr1 = iter.next_arg::<&str>()?;
@@ -4080,6 +4529,20 @@ impl Adapter {
                 minijinja::ErrorKind::UnknownMethod,
                 format!("Unknown method on adapter object: '{name}'"),
             )),
+        }
+    }
+
+    /// ClickHouse: `adapter.get_credentials(connection_overrides)` — connection
+    /// parameters for dictionary SOURCE clauses. See [AdapterImpl::get_credentials].
+    pub fn get_credentials(&self, args: &[Value]) -> Result<Value, minijinja::Error> {
+        let iter = ArgsIter::new("get_credentials", &["connection_overrides"], args);
+        let overrides = iter.next_arg::<Option<&Value>>()?;
+        iter.finish()?;
+        match &self.inner {
+            Typed { adapter, .. } => {
+                Ok(adapter.get_credentials(overrides.unwrap_or(&Value::UNDEFINED)))
+            }
+            Parse(_) => Ok(empty_map_value()),
         }
     }
 
@@ -4100,6 +4563,17 @@ impl Adapter {
     }
 }
 
+/// Adapter methods whose `Parse`-mode implementation independently
+/// fabricates relation/table/column/schema-shaped data (rather than
+/// returning a trivial `bool`/`none` placeholder) instead of ever calling
+/// `execute`. Each of these needs to be tainted individually at the
+/// dispatch point below -- there is no single shared call they all funnel
+/// through to taint once. This is the canonical list; minijinja's
+/// `INTROSPECTIVE_METHOD_NAMES` (used for the static "does this macro reach
+/// an introspective call" analysis) must be kept in sync with it, since
+/// minijinja cannot depend on this crate to reuse it directly.
+const INTROSPECTIVE_METHODS: &[&str] = minijinja::INTROSPECTIVE_METHOD_NAMES;
+
 impl Object for Adapter {
     fn call_method(
         self: &Arc<Self>,
@@ -4109,7 +4583,37 @@ impl Object for Adapter {
         listeners: &[Rc<dyn RenderingEventListener>],
     ) -> Result<Value, minijinja::Error> {
         if let Parse(_) = &self.inner {
-            return self.call_method_impl(state, name, args, listeners);
+            // A tainted argument (e.g. a column name drawn from a tainted
+            // `get_columns_in_relation()` result flowing into `quote()`)
+            // means `call_method_impl` can't be meaningfully evaluated: its
+            // native argument extraction expects a real `&str`/`i64`/etc.,
+            // not an `IntrospectiveValue` object, and would hard-fail with a
+            // type error instead of degrading gracefully. Skip the real impl
+            // entirely and hand back a tainted placeholder, mirroring
+            // `IntrospectiveValue::call`/`call_method`'s own "swallow, don't
+            // fail" rule for operations on fabricated stub data.
+            if args.iter().any(|v| v.is_introspective_stub()) {
+                return Ok(crate::introspective_taint::IntrospectiveValue::wrap(
+                    Value::UNDEFINED,
+                ));
+            }
+            let result = self.call_method_impl(state, name, args, listeners);
+            return result.map(|value| {
+                // Gated on a listener actually wanting introspective holes
+                // (only `JinjaRenderMode::Symbolic`'s listener does): wrapping
+                // unconditionally would change this value's `ValueRepr` from
+                // whatever primitive it really is (e.g. `None`) to `Object`
+                // for *every* render mode, silently breaking plain
+                // `{% if not adapter.get_relation(...) %}`/`is none`-style
+                // checks that never touch taint at all.
+                if INTROSPECTIVE_METHODS.contains(&name)
+                    && listeners.iter().any(|l| l.wants_introspective_holes())
+                {
+                    crate::introspective_taint::IntrospectiveValue::wrap(value)
+                } else {
+                    value
+                }
+            });
         }
         // NOTE(jason): This function uses the time machine - cross version Fusion snapshot tests
         // not to be confused with conformance ReplayAdapter or Adapter Record/Replay modes
@@ -4246,5 +4750,61 @@ impl Adapter {
         } else {
             None
         }
+    }
+    /// (state change) Lists the schema's routines and inserts each into
+    /// the relation cache. Returns `temp_relation` if it turns out to
+    /// be one of them
+    fn cache_routines_and_get_relation(
+        &self,
+        state: &State,
+        temp_relation: &dyn BaseRelation,
+    ) -> Result<Option<Value>, minijinja::Error> {
+        let Typed { adapter, .. } = &self.inner else {
+            return Ok(None);
+        };
+        if adapter.adapter_type() != AdapterType::Bigquery {
+            return Ok(None);
+        }
+        let relation_cache = adapter.engine().relation_cache();
+        if !relation_cache.project_has_functions() {
+            return Ok(None);
+        }
+        if temp_relation
+            .database_as_resolved_str()
+            .unwrap_or_default()
+            .is_empty()
+            && temp_relation
+                .schema_as_resolved_str()
+                .unwrap_or_default()
+                .is_empty()
+        {
+            return Ok(None);
+        }
+
+        let db_schema = CatalogAndSchema::from(temp_relation);
+        if !relation_cache.contains_routines(&db_schema) {
+            let mut conn =
+                adapter.borrow_tlocal_connection(Some(state), node_id_from_state(state))?;
+            let query_ctx =
+                query_ctx_from_state(state)?.with_desc("get_relation > list_routines call");
+            let routines = match bigquery::list_routines(
+                adapter.engine().as_ref(),
+                &query_ctx,
+                &mut conn,
+                &db_schema,
+                self.cancellation_token.clone(),
+            ) {
+                Ok(routines) => routines,
+                Err(e) => {
+                    tracing::warn!("relation_cache: list_routines failed: {e}");
+                    return Ok(None);
+                }
+            };
+            relation_cache.insert_routines(&db_schema, routines);
+        }
+
+        Ok(relation_cache
+            .get_relation(temp_relation)
+            .map(|entry| RelationObject::new(entry.relation()).into_value()))
     }
 }

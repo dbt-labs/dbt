@@ -5,7 +5,7 @@ use crate::cloud_http_client::{
 use dbt_cloud_config::ResolvedCloudConfig;
 use dbt_common::constants::{
     DBT_CATALOG_JSON, DBT_DEFAULT_LOG_FILE_NAME, DBT_LOG_DIR_NAME, DBT_MANIFEST_JSON,
-    DBT_SOURCES_JSON,
+    DBT_SEMANTIC_MANIFEST_JSON, DBT_SOURCES_JSON,
 };
 use dbt_common::io_args::IoArgs;
 use dbt_common::tracing::dbt_emit::{
@@ -45,6 +45,7 @@ impl UploadConfig {
 struct ArtifactPaths {
     manifest_path: PathBuf,
     run_results_path: PathBuf,
+    semantic_manifest_path: Option<PathBuf>,
     sources_path: Option<PathBuf>,
     catalog_path: Option<PathBuf>,
     publication_path: Option<PathBuf>,
@@ -60,12 +61,13 @@ pub async fn upload_artifacts_ingest_if_enabled(
     dbt_cloud_config: &Option<ResolvedCloudConfig>,
     io: &IoArgs,
     write_catalog: bool,
+    semantic_manifest_written: bool,
 ) -> FsResult<()> {
     if !should_upload_artifacts() {
         return Ok(());
     }
 
-    let Some(config) = resolve_upload_config(dbt_cloud_config, io) else {
+    let Some(config) = resolve_upload_config(dbt_cloud_config) else {
         return Ok(());
     };
     emit_debug_log_message(format!(
@@ -73,24 +75,16 @@ pub async fn upload_artifacts_ingest_if_enabled(
         config.tenant_hostname, config.account_id, config.environment_id
     ));
 
-    let Some(artifact_paths) = resolve_artifact_paths(io, write_catalog).await else {
+    let Some(artifact_paths) =
+        resolve_artifact_paths(io, write_catalog, semantic_manifest_written).await
+    else {
         return Ok(());
     };
 
-    let zip_bytes = match build_artifact_zip(
-        &artifact_paths.manifest_path,
-        &artifact_paths.run_results_path,
-        artifact_paths.sources_path.as_deref(),
-        artifact_paths.catalog_path.as_deref(),
-        artifact_paths.publication_path.as_deref(),
-        artifact_paths.log_path.as_deref(),
-    )
-    .await
-    {
+    let zip_bytes = match build_artifact_zip(&artifact_paths).await {
         Ok(bytes) => bytes,
         Err(err) => {
             emit_skip_warning(
-                io,
                 ErrorCode::IoError,
                 format!(
                     "Skipping artifact ingest upload: failed to build ZIP payload: {}",
@@ -101,44 +95,38 @@ pub async fn upload_artifacts_ingest_if_enabled(
         }
     };
 
-    emit_info_progress_message(
-        ProgressMessage::new_from_action_and_target(
-            "Uploading".to_string(),
-            format!(
-                "artifacts ingest bundle (environment {})",
-                config.environment_id
-            ),
+    emit_info_progress_message(ProgressMessage::new_from_action_and_target(
+        "Uploading".to_string(),
+        format!(
+            "artifacts ingest bundle (environment {})",
+            config.environment_id
         ),
-        io.status_reporter.as_ref(),
-    );
+    ));
 
     let Some(cloud_client) = build_cloud_api_client(&config, io) else {
         return Ok(());
     };
     let upload_client = build_retry_client(reqwest::Client::new());
 
-    let Some(create_result) = create_ingest_request(&cloud_client, &config, io).await else {
+    let Some(create_result) = create_ingest_request(&cloud_client, &config).await else {
         return Ok(());
     };
 
-    if !upload_ingest_zip(&upload_client, &create_result.upload_url, zip_bytes, io).await {
+    if !upload_ingest_zip(&upload_client, &create_result.upload_url, zip_bytes).await {
         return Ok(());
     }
 
-    if !complete_ingest_request(&cloud_client, &config, &create_result.ingest_id, io).await {
+    if !complete_ingest_request(&cloud_client, &config, &create_result.ingest_id).await {
         return Ok(());
     }
 
-    emit_info_progress_message(
-        ProgressMessage::new_from_action_and_target(
-            "Uploaded".to_string(),
-            format!(
-                "artifacts ingest bundle (environment {})",
-                config.environment_id
-            ),
+    emit_info_progress_message(ProgressMessage::new_from_action_and_target(
+        "Uploaded".to_string(),
+        format!(
+            "artifacts ingest bundle (environment {})",
+            config.environment_id
         ),
-        io.status_reporter.as_ref(),
-    );
+    ));
 
     Ok(())
 }
@@ -169,17 +157,13 @@ fn is_truthy_env_var(var_name: &str) -> bool {
         .is_some_and(|value| is_truthy_value(&value))
 }
 
-fn resolve_upload_config(
-    dbt_cloud_config: &Option<ResolvedCloudConfig>,
-    io: &IoArgs,
-) -> Option<UploadConfig> {
+fn resolve_upload_config(dbt_cloud_config: &Option<ResolvedCloudConfig>) -> Option<UploadConfig> {
     let creds = dbt_cloud_config
         .as_ref()
         .and_then(|c| c.credentials.as_ref());
 
     let tenant_hostname = required_value(
         creds.map(|c| c.host.clone()).filter(|h| !h.is_empty()),
-        io,
         ErrorCode::InvalidConfig,
         "Skipping artifact ingest upload: no dbt Cloud host configured",
     )?;
@@ -188,14 +172,12 @@ fn resolve_upload_config(
         creds
             .map(|c| c.account_id.clone())
             .filter(|id| !id.is_empty()),
-        io,
         ErrorCode::CredentialMissing,
         "Skipping artifact ingest upload: no dbt Cloud account ID configured",
     )?;
 
     let cloud_token = required_value(
         creds.map(|c| c.token.clone()).filter(|t| !t.is_empty()),
-        io,
         ErrorCode::CredentialMissing,
         "Skipping artifact ingest upload: no dbt Cloud token configured",
     )?;
@@ -204,7 +186,6 @@ fn resolve_upload_config(
         dbt_cloud_config
             .as_ref()
             .and_then(|c| c.environment_id.clone()),
-        io,
         ErrorCode::CredentialMissing,
         "Skipping artifact ingest upload: no dbt Cloud environment ID configured",
     )?;
@@ -216,7 +197,6 @@ fn resolve_upload_config(
             Ok(v) => Some(v),
             Err(_) => {
                 emit_skip_warning(
-                    io,
                     ErrorCode::InvalidConfig,
                     format!("DBT_CLOUD_JOB_ID '{}' is not a valid integer, ignoring", id),
                 );
@@ -235,24 +215,26 @@ fn resolve_upload_config(
 
 fn required_value(
     value: Option<String>,
-    io: &IoArgs,
     error_code: ErrorCode,
     message: impl Into<String>,
 ) -> Option<String> {
     if value.is_none() {
-        emit_skip_warning(io, error_code, message);
+        emit_skip_warning(error_code, message);
     }
     value
 }
 
-async fn resolve_artifact_paths(io: &IoArgs, write_catalog: bool) -> Option<ArtifactPaths> {
+async fn resolve_artifact_paths(
+    io: &IoArgs,
+    write_catalog: bool,
+    semantic_manifest_written: bool,
+) -> Option<ArtifactPaths> {
     let manifest_path = io.out_dir.join(DBT_MANIFEST_JSON);
     let run_results_path = io.out_dir.join(RUN_RESULTS_JSON);
     if tokiofs::metadata(&manifest_path).await.is_err()
         || tokiofs::metadata(&run_results_path).await.is_err()
     {
         emit_skip_warning(
-            io,
             ErrorCode::FileNotFound,
             format!(
                 "Skipping artifact ingest upload: required artifacts are missing ({} and/or {})",
@@ -266,6 +248,13 @@ async fn resolve_artifact_paths(io: &IoArgs, write_catalog: bool) -> Option<Arti
     Some(ArtifactPaths {
         manifest_path,
         run_results_path,
+        // Only include semantic_manifest.json if this invocation wrote it, so a stale
+        // copy left in the target directory is never uploaded
+        semantic_manifest_path: if semantic_manifest_written {
+            resolve_optional_artifact_path(io, DBT_SEMANTIC_MANIFEST_JSON).await
+        } else {
+            None
+        },
         sources_path: resolve_optional_artifact_path(io, DBT_SOURCES_JSON).await,
         // Only include catalog.json if the write-catalog arg was set
         catalog_path: if write_catalog {
@@ -288,7 +277,6 @@ fn build_cloud_api_client(config: &UploadConfig, io: &IoArgs) -> Option<ClientWi
         Ok(client) => Some(client),
         Err(err) => {
             emit_skip_warning(
-                io,
                 ErrorCode::NetworkError,
                 format!(
                     "Skipping artifact ingest upload: failed to build cloud HTTP client: {}",
@@ -303,7 +291,6 @@ fn build_cloud_api_client(config: &UploadConfig, io: &IoArgs) -> Option<ClientWi
 async fn create_ingest_request(
     client: &ClientWithMiddleware,
     config: &UploadConfig,
-    io: &IoArgs,
 ) -> Option<IngestCreateResult> {
     let mut body = serde_json::Map::new();
     if let Some(job_id) = config.job_id {
@@ -317,7 +304,6 @@ async fn create_ingest_request(
         Ok(response) => response,
         Err(err) => {
             emit_upload_failure_warning(
-                io,
                 ErrorCode::NetworkError,
                 format!("create step failed: {}", err),
             );
@@ -327,7 +313,6 @@ async fn create_ingest_request(
 
     if create_response.status().as_u16() != 200 {
         emit_upload_failure_warning(
-            io,
             error_code_from_status(create_response.status()),
             format!("create step returned HTTP {}", create_response.status()),
         );
@@ -338,7 +323,6 @@ async fn create_ingest_request(
         Ok(value) => value,
         Err(err) => {
             emit_upload_failure_warning(
-                io,
                 ErrorCode::SerializationError,
                 format!("failed to parse create response: {}", err),
             );
@@ -350,7 +334,6 @@ async fn create_ingest_request(
         Some(values) => values,
         None => {
             emit_upload_failure_warning(
-                io,
                 ErrorCode::SerializationError,
                 "create response did not include upload_url and id",
             );
@@ -368,13 +351,11 @@ async fn upload_ingest_zip(
     client: &ClientWithMiddleware,
     upload_url: &str,
     zip_bytes: Vec<u8>,
-    io: &IoArgs,
 ) -> bool {
     let upload_response = match client.put(upload_url).body(zip_bytes).send().await {
         Ok(response) => response,
         Err(err) => {
             emit_upload_failure_warning(
-                io,
                 ErrorCode::NetworkError,
                 format!("upload step failed: {}", err),
             );
@@ -387,7 +368,6 @@ async fn upload_ingest_zip(
     }
 
     emit_upload_failure_warning(
-        io,
         error_code_from_status(upload_response.status()),
         format!("upload step returned HTTP {}", upload_response.status()),
     );
@@ -398,7 +378,6 @@ async fn complete_ingest_request(
     client: &ClientWithMiddleware,
     config: &UploadConfig,
     ingest_id: &str,
-    io: &IoArgs,
 ) -> bool {
     let complete_response = match client
         .patch(format!("{}{}/", config.ingest_url(), ingest_id))
@@ -409,7 +388,6 @@ async fn complete_ingest_request(
         Ok(response) => response,
         Err(err) => {
             emit_upload_failure_warning(
-                io,
                 ErrorCode::NetworkError,
                 format!("complete step failed: {}", err),
             );
@@ -422,7 +400,6 @@ async fn complete_ingest_request(
     }
 
     emit_upload_failure_warning(
-        io,
         error_code_from_status(complete_response.status()),
         format!("complete step returned HTTP {}", complete_response.status()),
     );
@@ -484,7 +461,6 @@ async fn resolve_publication_path(io: &IoArgs) -> Option<PathBuf> {
                     "Artifact ingest upload will continue without publication artifact; file not found at {}",
                     path.display()
                 ),
-                io.status_reporter.as_ref(),
             );
             fallback
         }
@@ -492,14 +468,16 @@ async fn resolve_publication_path(io: &IoArgs) -> Option<PathBuf> {
     }
 }
 
-async fn build_artifact_zip(
-    manifest_path: &Path,
-    run_results_path: &Path,
-    sources_path: Option<&Path>,
-    catalog_path: Option<&Path>,
-    publication_path: Option<&Path>,
-    log_path: Option<&Path>,
-) -> FsResult<Vec<u8>> {
+async fn build_artifact_zip(paths: &ArtifactPaths) -> FsResult<Vec<u8>> {
+    let ArtifactPaths {
+        manifest_path,
+        run_results_path,
+        semantic_manifest_path,
+        sources_path,
+        catalog_path,
+        publication_path,
+        log_path,
+    } = paths;
     let options = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
         .unix_permissions(0o644);
@@ -509,6 +487,15 @@ async fn build_artifact_zip(
 
     add_file_to_zip(&mut zip, manifest_path, DBT_MANIFEST_JSON, options).await?;
     add_file_to_zip(&mut zip, run_results_path, RUN_RESULTS_JSON, options).await?;
+    if let Some(semantic_manifest_path) = semantic_manifest_path {
+        add_file_to_zip(
+            &mut zip,
+            semantic_manifest_path,
+            DBT_SEMANTIC_MANIFEST_JSON,
+            options,
+        )
+        .await?;
+    }
     if let Some(sources_path) = sources_path {
         add_file_to_zip(&mut zip, sources_path, DBT_SOURCES_JSON, options).await?;
     }
@@ -603,18 +590,17 @@ fn error_code_from_status(status: reqwest::StatusCode) -> ErrorCode {
     }
 }
 
-fn emit_skip_warning(io: &IoArgs, error_code: ErrorCode, message: impl Into<String>) {
-    emit_warn_log_message(error_code, message.into(), io.status_reporter.as_ref());
+fn emit_skip_warning(error_code: ErrorCode, message: impl Into<String>) {
+    emit_warn_log_message(error_code, message.into());
 }
 
-fn emit_upload_failure_warning(io: &IoArgs, error_code: ErrorCode, message: impl Into<String>) {
+fn emit_upload_failure_warning(error_code: ErrorCode, message: impl Into<String>) {
     emit_warn_log_message(
         error_code,
         format!(
             "Artifact ingest upload failed: {}. Continuing without upload.",
             message.into()
         ),
-        io.status_reporter.as_ref(),
     );
 }
 
@@ -625,6 +611,18 @@ mod tests {
     use tempfile::tempdir;
     use zip::ZipArchive;
 
+    fn artifact_paths(dir: &Path) -> ArtifactPaths {
+        ArtifactPaths {
+            manifest_path: dir.join(DBT_MANIFEST_JSON),
+            run_results_path: dir.join(RUN_RESULTS_JSON),
+            semantic_manifest_path: None,
+            sources_path: None,
+            catalog_path: None,
+            publication_path: None,
+            log_path: None,
+        }
+    }
+
     fn sample_upload_cloud_config() -> Option<ResolvedCloudConfig> {
         Some(ResolvedCloudConfig {
             credentials: Some(CloudCredentials {
@@ -633,11 +631,14 @@ mod tests {
                 token: "config-token".to_string(),
             }),
             project_id: Some("157".to_string()),
+            account_id: Some("123".to_string()),
             account_identifier: None,
             environment_id: Some("216".to_string()),
             defer_env_id: None,
             defer_job_id: None,
+            state_org_id: None,
             job_id: None,
+            git_credentials: false,
         })
     }
 
@@ -657,11 +658,12 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[dbt_runtime::test]
     async fn test_build_artifact_zip() {
         let temp_dir = tempdir().unwrap();
         let manifest_path = temp_dir.path().join(DBT_MANIFEST_JSON);
         let run_results_path = temp_dir.path().join(RUN_RESULTS_JSON);
+        let semantic_manifest_path = temp_dir.path().join(DBT_SEMANTIC_MANIFEST_JSON);
         let sources_path = temp_dir.path().join(DBT_SOURCES_JSON);
         let catalog_path = temp_dir.path().join(DBT_CATALOG_JSON);
         let publication_path = temp_dir.path().join(PUBLICATION_JSON);
@@ -669,32 +671,34 @@ mod tests {
 
         std::fs::write(&manifest_path, "{\"manifest\":true}").unwrap();
         std::fs::write(&run_results_path, "{\"run_results\":true}").unwrap();
+        std::fs::write(&semantic_manifest_path, "{\"semantic_manifest\":true}").unwrap();
         std::fs::write(&sources_path, "{\"sources\":true}").unwrap();
         std::fs::write(&catalog_path, "{\"catalog\":true}").unwrap();
         std::fs::write(&publication_path, "{\"publication\":true}").unwrap();
         std::fs::write(&log_path, "some log content").unwrap();
 
-        let zip_bytes = build_artifact_zip(
-            &manifest_path,
-            &run_results_path,
-            Some(sources_path.as_path()),
-            Some(catalog_path.as_path()),
-            Some(publication_path.as_path()),
-            Some(log_path.as_path()),
-        )
+        let zip_bytes = build_artifact_zip(&ArtifactPaths {
+            semantic_manifest_path: Some(semantic_manifest_path),
+            sources_path: Some(sources_path),
+            catalog_path: Some(catalog_path),
+            publication_path: Some(publication_path),
+            log_path: Some(log_path),
+            ..artifact_paths(temp_dir.path())
+        })
         .await
         .unwrap();
 
         let mut archive = ZipArchive::new(Cursor::new(zip_bytes)).unwrap();
         assert!(archive.by_name(DBT_MANIFEST_JSON).is_ok());
         assert!(archive.by_name(RUN_RESULTS_JSON).is_ok());
+        assert!(archive.by_name(DBT_SEMANTIC_MANIFEST_JSON).is_ok());
         assert!(archive.by_name(DBT_SOURCES_JSON).is_ok());
         assert!(archive.by_name(DBT_CATALOG_JSON).is_ok());
         assert!(archive.by_name(PUBLICATION_JSON).is_ok());
         assert!(archive.by_name(DBT_DEFAULT_LOG_FILE_NAME).is_ok());
     }
 
-    #[tokio::test]
+    #[dbt_runtime::test]
     async fn test_build_artifact_zip_includes_log_file() {
         let temp_dir = tempdir().unwrap();
         let manifest_path = temp_dir.path().join(DBT_MANIFEST_JSON);
@@ -705,14 +709,10 @@ mod tests {
         std::fs::write(&run_results_path, "{\"run_results\":true}").unwrap();
         std::fs::write(&log_path, "some log content").unwrap();
 
-        let zip_bytes = build_artifact_zip(
-            &manifest_path,
-            &run_results_path,
-            None,
-            None,
-            None,
-            Some(log_path.as_path()),
-        )
+        let zip_bytes = build_artifact_zip(&ArtifactPaths {
+            log_path: Some(log_path),
+            ..artifact_paths(temp_dir.path())
+        })
         .await
         .unwrap();
 
@@ -722,7 +722,7 @@ mod tests {
         assert!(archive.by_name(DBT_DEFAULT_LOG_FILE_NAME).is_ok());
     }
 
-    #[tokio::test]
+    #[dbt_runtime::test]
     async fn test_build_artifact_zip_succeeds_without_log_file() {
         let temp_dir = tempdir().unwrap();
         let manifest_path = temp_dir.path().join(DBT_MANIFEST_JSON);
@@ -731,10 +731,9 @@ mod tests {
         std::fs::write(&manifest_path, "{\"manifest\":true}").unwrap();
         std::fs::write(&run_results_path, "{\"run_results\":true}").unwrap();
 
-        let zip_bytes =
-            build_artifact_zip(&manifest_path, &run_results_path, None, None, None, None)
-                .await
-                .unwrap();
+        let zip_bytes = build_artifact_zip(&artifact_paths(temp_dir.path()))
+            .await
+            .unwrap();
 
         let mut archive = ZipArchive::new(Cursor::new(zip_bytes)).unwrap();
         assert!(archive.by_name(DBT_MANIFEST_JSON).is_ok());
@@ -742,7 +741,7 @@ mod tests {
         assert!(archive.by_name(DBT_DEFAULT_LOG_FILE_NAME).is_err());
     }
 
-    #[tokio::test]
+    #[dbt_runtime::test]
     async fn test_resolve_optional_artifact_path_returns_some_when_file_exists() {
         let temp_dir = tempdir().unwrap();
         let io = IoArgs {
@@ -757,7 +756,7 @@ mod tests {
         assert_eq!(result, Some(sources_path));
     }
 
-    #[tokio::test]
+    #[dbt_runtime::test]
     async fn test_resolve_optional_artifact_path_returns_none_when_missing() {
         let temp_dir = tempdir().unwrap();
         let io = IoArgs {
@@ -769,7 +768,7 @@ mod tests {
         assert!(result.is_none());
     }
 
-    #[tokio::test]
+    #[dbt_runtime::test]
     async fn test_resolve_optional_artifact_path_returns_none_for_empty_file() {
         let temp_dir = tempdir().unwrap();
         let io = IoArgs {
@@ -784,7 +783,7 @@ mod tests {
         assert!(result.is_none());
     }
 
-    #[tokio::test]
+    #[dbt_runtime::test]
     async fn test_resolve_artifact_paths_excludes_catalog_when_write_catalog_false() {
         let temp_dir = tempdir().unwrap();
         let io = IoArgs {
@@ -799,16 +798,36 @@ mod tests {
         std::fs::write(temp_dir.path().join(DBT_SOURCES_JSON), "{\"sources\":true}").unwrap();
 
         // With write_catalog=false, catalog should be excluded even though the file exists
-        let paths = resolve_artifact_paths(&io, false).await.unwrap();
+        let paths = resolve_artifact_paths(&io, false, false).await.unwrap();
         assert!(paths.catalog_path.is_none());
         assert!(paths.sources_path.is_some());
 
         // With write_catalog=true, catalog should be included
-        let paths = resolve_artifact_paths(&io, true).await.unwrap();
+        let paths = resolve_artifact_paths(&io, true, false).await.unwrap();
         assert!(paths.catalog_path.is_some());
     }
 
-    #[tokio::test]
+    #[dbt_runtime::test]
+    async fn test_resolve_artifact_paths_includes_semantic_manifest_only_when_written() {
+        let temp_dir = tempdir().unwrap();
+        let io = IoArgs {
+            out_dir: temp_dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        std::fs::write(temp_dir.path().join(DBT_MANIFEST_JSON), "{}").unwrap();
+        std::fs::write(temp_dir.path().join(RUN_RESULTS_JSON), "{}").unwrap();
+        let semantic_manifest_path = temp_dir.path().join(DBT_SEMANTIC_MANIFEST_JSON);
+        std::fs::write(&semantic_manifest_path, "{\"semantic_manifest\":true}").unwrap();
+
+        // A file this invocation did not write is stale and must not be uploaded
+        let paths = resolve_artifact_paths(&io, false, false).await.unwrap();
+        assert!(paths.semantic_manifest_path.is_none());
+
+        let paths = resolve_artifact_paths(&io, false, true).await.unwrap();
+        assert_eq!(paths.semantic_manifest_path, Some(semantic_manifest_path));
+    }
+
+    #[dbt_runtime::test]
     async fn test_build_artifact_zip_with_sources_but_no_catalog() {
         let temp_dir = tempdir().unwrap();
         let manifest_path = temp_dir.path().join(DBT_MANIFEST_JSON);
@@ -819,14 +838,10 @@ mod tests {
         std::fs::write(&run_results_path, "{\"run_results\":true}").unwrap();
         std::fs::write(&sources_path, "{\"sources\":true}").unwrap();
 
-        let zip_bytes = build_artifact_zip(
-            &manifest_path,
-            &run_results_path,
-            Some(sources_path.as_path()),
-            None,
-            None,
-            None,
-        )
+        let zip_bytes = build_artifact_zip(&ArtifactPaths {
+            sources_path: Some(sources_path),
+            ..artifact_paths(temp_dir.path())
+        })
         .await
         .unwrap();
 
@@ -837,7 +852,7 @@ mod tests {
         assert!(archive.by_name(DBT_CATALOG_JSON).is_err());
     }
 
-    #[tokio::test]
+    #[dbt_runtime::test]
     async fn test_resolve_log_path_prefers_otel_file() {
         let temp_dir = tempdir().unwrap();
         let log_dir = temp_dir.path();
@@ -857,7 +872,7 @@ mod tests {
         assert_eq!(result, Some(otel_file));
     }
 
-    #[tokio::test]
+    #[dbt_runtime::test]
     async fn test_resolve_log_path_falls_back_to_dbt_log() {
         let temp_dir = tempdir().unwrap();
         let log_dir = temp_dir.path();
@@ -874,7 +889,7 @@ mod tests {
         assert_eq!(result, Some(dbt_log));
     }
 
-    #[tokio::test]
+    #[dbt_runtime::test]
     async fn test_resolve_log_path_returns_none_when_no_files() {
         let temp_dir = tempdir().unwrap();
         let log_dir = temp_dir.path();
@@ -888,7 +903,7 @@ mod tests {
         assert!(result.is_none());
     }
 
-    #[tokio::test]
+    #[dbt_runtime::test]
     async fn test_resolve_log_path_skips_empty_files() {
         let temp_dir = tempdir().unwrap();
         let log_dir = temp_dir.path();
@@ -909,7 +924,7 @@ mod tests {
         assert!(result.is_none());
     }
 
-    #[tokio::test]
+    #[dbt_runtime::test]
     async fn test_build_artifact_zip_uses_source_filename_as_archive_name() {
         let temp_dir = tempdir().unwrap();
         let log_dir = temp_dir.path();
@@ -922,14 +937,10 @@ mod tests {
         std::fs::write(&manifest_path, "{\"manifest\":true}").unwrap();
         std::fs::write(&run_results_path, "{\"run_results\":true}").unwrap();
 
-        let zip_bytes = build_artifact_zip(
-            &manifest_path,
-            &run_results_path,
-            None,
-            None,
-            None,
-            Some(otel_file.as_path()),
-        )
+        let zip_bytes = build_artifact_zip(&ArtifactPaths {
+            log_path: Some(otel_file),
+            ..artifact_paths(temp_dir.path())
+        })
         .await
         .unwrap();
 
@@ -941,9 +952,8 @@ mod tests {
 
     #[test]
     fn test_resolve_upload_config_with_full_config() {
-        let io = IoArgs::default();
         let cloud_config = sample_upload_cloud_config();
-        let config = resolve_upload_config(&cloud_config, &io).unwrap();
+        let config = resolve_upload_config(&cloud_config).unwrap();
 
         assert_eq!(config.account_id, "123");
         assert_eq!(config.cloud_token, "config-token");
@@ -953,7 +963,6 @@ mod tests {
 
     #[test]
     fn test_resolve_upload_config_requires_environment_id() {
-        let io = IoArgs::default();
         let cloud_config = Some(ResolvedCloudConfig {
             credentials: Some(CloudCredentials {
                 account_id: "123".to_string(),
@@ -963,56 +972,51 @@ mod tests {
             environment_id: None,
             ..Default::default()
         });
-        let config = resolve_upload_config(&cloud_config, &io);
+        let config = resolve_upload_config(&cloud_config);
         assert!(config.is_none());
     }
 
     #[test]
     fn test_resolve_upload_config_requires_credentials() {
-        let io = IoArgs::default();
         let cloud_config = Some(ResolvedCloudConfig {
             credentials: None,
             environment_id: Some("216".to_string()),
             ..Default::default()
         });
-        let config = resolve_upload_config(&cloud_config, &io);
+        let config = resolve_upload_config(&cloud_config);
         assert!(config.is_none());
     }
 
     #[test]
     fn test_resolve_upload_config_none_config() {
-        let io = IoArgs::default();
-        let config = resolve_upload_config(&None, &io);
+        let config = resolve_upload_config(&None);
         assert!(config.is_none());
     }
 
     #[test]
     fn test_resolve_upload_config_with_job_id() {
-        let io = IoArgs::default();
         let cloud_config = Some(ResolvedCloudConfig {
             job_id: Some("42".to_string()),
             ..sample_upload_cloud_config().unwrap()
         });
-        let config = resolve_upload_config(&cloud_config, &io).unwrap();
+        let config = resolve_upload_config(&cloud_config).unwrap();
         assert_eq!(config.job_id, Some(42u64));
     }
 
     #[test]
     fn test_resolve_upload_config_ignores_invalid_job_id() {
-        let io = IoArgs::default();
         let cloud_config = Some(ResolvedCloudConfig {
             job_id: Some("not_a_number".to_string()),
             ..sample_upload_cloud_config().unwrap()
         });
-        let config = resolve_upload_config(&cloud_config, &io).unwrap();
+        let config = resolve_upload_config(&cloud_config).unwrap();
         assert_eq!(config.job_id, None);
     }
 
     #[test]
     fn test_resolve_upload_config_without_job_id() {
-        let io = IoArgs::default();
         let cloud_config = sample_upload_cloud_config();
-        let config = resolve_upload_config(&cloud_config, &io).unwrap();
+        let config = resolve_upload_config(&cloud_config).unwrap();
         assert_eq!(config.job_id, None);
     }
 

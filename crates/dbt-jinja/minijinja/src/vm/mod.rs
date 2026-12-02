@@ -18,6 +18,7 @@ use crate::listener::RenderingEventListener;
 use crate::machinery::Span;
 use crate::output::{CaptureMode, Output};
 use crate::utils::{untrusted_size_hint, AutoEscape};
+use crate::value::introspective::IntrospectiveValue;
 use crate::value::mutable_map::MutableMap;
 use crate::value::namespace_object::Namespace;
 use crate::value::Object;
@@ -56,6 +57,13 @@ pub(crate) const INCLUDE_RECURSION_COST: usize = 10;
 #[cfg(feature = "macros")]
 pub(crate) const MACRO_RECURSION_COST: usize = 4;
 
+// Marker text substituted in place of a value a listener overrode via
+// `RenderingEventListener::override_value` when it's emitted (see
+// `Instruction::Emit`). Keep in sync with `sdf_linter::skeleton::HOLE_MARKER`
+// (crates/sdf-linter/src/skeleton.rs) so Turbo and listener-driven overrides
+// produce visually identical hole markers.
+pub(crate) const VALUE_OVERRIDE_MARKER: &str = "{{}}";
+
 /// Helps to evaluate something.
 #[cfg_attr(feature = "internal_debug", derive(Debug))]
 pub struct Vm<'env> {
@@ -69,6 +77,178 @@ pub(crate) fn prepare_blocks<'env, 'template>(
         .iter()
         .map(|(name, instr)| (*name, BlockStack::new(instr)))
         .collect()
+}
+
+#[cfg(feature = "multi_template")]
+pub(crate) struct BlockRender<'a> {
+    pub name: &'a str,
+    pub emitted: bool,
+}
+
+#[cfg(feature = "multi_template")]
+impl<'a> BlockRender<'a> {
+    fn new(name: &'a str, out: &Output<'_>, macro_name: &Option<String>) -> Self {
+        Self {
+            name,
+            emitted: emits_to_current_output(out, macro_name),
+        }
+    }
+}
+
+#[cfg(feature = "multi_template")]
+struct IncludeRender {
+    name: Value,
+    ignore_missing: bool,
+    emitted: bool,
+}
+
+#[cfg(feature = "multi_template")]
+impl IncludeRender {
+    fn new(
+        name: Value,
+        ignore_missing: bool,
+        out: &Output<'_>,
+        macro_name: &Option<String>,
+    ) -> Self {
+        Self {
+            name,
+            ignore_missing,
+            emitted: emits_to_current_output(out, macro_name),
+        }
+    }
+}
+
+fn emits_to_current_output(out: &Output<'_>, macro_name: &Option<String>) -> bool {
+    macro_name.is_none() && !out.is_capturing()
+}
+
+#[derive(Clone, Copy)]
+enum OutputMode {
+    Final,
+    Buffered,
+    Macro,
+}
+
+// Buffered output is accounted for when appended, so rewind its shared tracker.
+struct OutputLocation {
+    location: Rc<crate::OutputTrackerLocation>,
+    checkpoint: Option<crate::OutputTrackerLocation>,
+}
+
+impl std::ops::Deref for OutputLocation {
+    type Target = crate::OutputTrackerLocation;
+
+    fn deref(&self) -> &Self::Target {
+        &self.location
+    }
+}
+
+impl Drop for OutputLocation {
+    fn drop(&mut self) {
+        if let Some(saved) = &self.checkpoint {
+            self.location.restore(saved);
+        }
+    }
+}
+
+// Share the render location with observers and the VM's value-override path.
+// Nested macro buffers must not replace the observers' top-level location.
+fn share_location(
+    tracker: &crate::OutputTracker<'_>,
+    listeners: &[Rc<dyn RenderingEventListener>],
+    mode: OutputMode,
+) -> OutputLocation {
+    let location = tracker.location.clone();
+    let checkpoint = matches!(mode, OutputMode::Buffered).then(|| location.as_ref().clone());
+    if !matches!(mode, OutputMode::Macro) {
+        for listener in listeners {
+            listener.on_output_tracker(location.clone());
+        }
+    }
+    OutputLocation {
+        location,
+        checkpoint,
+    }
+}
+
+fn explicit_return_value(
+    value: Value,
+    mode: OutputMode,
+    listeners: &[Rc<dyn RenderingEventListener>],
+) -> Value {
+    if !matches!(mode, OutputMode::Macro) {
+        for listener in listeners {
+            listener.on_output_replaced(&value);
+        }
+    }
+    value
+}
+
+fn notify_loop_iteration(
+    state: &mut State<'_, '_>,
+    listeners: &[Rc<dyn RenderingEventListener>],
+    source_span: &Span,
+    enabled: bool,
+) {
+    let is_repeated_iteration = state
+        .ctx
+        .current_loop()
+        .is_some_and(|loop_ctx| loop_ctx.object.idx.load(Ordering::Relaxed) > 0);
+    if is_repeated_iteration && enabled {
+        let source_span = span_with_current_offset(source_span, &state.ctx.current_span);
+        listeners
+            .iter()
+            .for_each(|listener| listener.on_jinja_loop_iteration_start(&source_span));
+    }
+}
+
+fn notify_loop_recursion(
+    state: &mut State<'_, '_>,
+    listeners: &[Rc<dyn RenderingEventListener>],
+    source_span: &Span,
+    enabled: bool,
+) {
+    let is_recursive_call = state
+        .ctx
+        .current_loop()
+        .is_some_and(|loop_ctx| loop_ctx.current_recursion_jump.is_some());
+    if is_recursive_call && enabled {
+        let span = span_with_current_offset(source_span, &state.ctx.current_span);
+        for listener in listeners {
+            listener.on_jinja_layout_event(crate::JinjaLayoutEventKind::BlockStart, &span);
+        }
+    }
+}
+
+fn notify_empty_loop_recursion(
+    state: &mut State<'_, '_>,
+    listeners: &[Rc<dyn RenderingEventListener>],
+    source_span: &Span,
+    enabled: bool,
+) {
+    let skipped_recursive_call = state
+        .ctx
+        .current_loop()
+        .is_some_and(|loop_ctx| loop_ctx.current_recursion_jump.is_some() && !loop_ctx.did_iterate);
+    if skipped_recursive_call && enabled {
+        let span = span_with_current_offset(source_span, &state.ctx.current_span);
+        for listener in listeners {
+            listener.on_jinja_loop_skipped_end(&span);
+        }
+    }
+}
+
+fn pop_frame_recursion(
+    state: &mut State<'_, '_>,
+    out: &mut Output<'_>,
+    stack: &mut Stack,
+) -> Option<usize> {
+    let mut loop_ctx = state.ctx.pop_frame().current_loop?;
+    let (target, end_capture) = loop_ctx.current_recursion_jump.take()?;
+    if end_capture {
+        stack.push(out.end_capture(state.auto_escape));
+    }
+    Some(target)
 }
 
 fn get_or_lookup_local<T, F>(vec: &mut [Option<T>], local_id: u8, f: F) -> Option<T>
@@ -169,6 +349,40 @@ fn call_wrapper(
     rv
 }
 
+/// Rewrites an "unknown method" error so it names the undefined receiver.
+///
+/// `Value::call_method` only has the receiver's *value*, so its fallback detail can
+/// say no more than `undefined has no method named meta_get` — which reads as though
+/// the method were unsupported, when the real problem is that the receiver was never
+/// defined.
+///
+/// Two sources for the name, preferred in this order:
+///
+/// 1. The value's own recorded origin ([`Value::undefined_name`]), set where the
+///    failed lookup happened. This is the identifier the author wrote, and it holds
+///    even when the value has since been passed into a macro and rebound to a
+///    parameter — which is the name dbt Core reports.
+/// 2. `receiver_name`, the identifier as written at this call site, when the receiver
+///    is a plain variable (see `Instruction::CallMethod`). Covers undefined values
+///    that did not come from a variable lookup.
+///
+/// Still best-effort: with neither available, the original detail is left unchanged.
+fn name_undefined_receiver(
+    mut err: Error,
+    receiver: &Value,
+    receiver_name: Option<&str>,
+    method: &str,
+) -> Error {
+    if err.kind() == ErrorKind::UnknownMethod && receiver.is_undefined() {
+        if let Some(name) = receiver.undefined_name().or(receiver_name) {
+            err.set_detail(format!(
+                "`{name}` is undefined, so it has no method named `{method}`"
+            ));
+        }
+    }
+    err
+}
+
 impl<'env> Vm<'env> {
     /// Creates a new VM.
     pub fn new(env: &'env Environment<'env>) -> Vm<'env> {
@@ -203,7 +417,7 @@ impl<'env> Vm<'env> {
     ) -> Result<(Value, State<'template, 'env>), Error> {
         let _guard = value_optimization();
 
-        let ctx = Context::new_with_frame_and_stack_depth(
+        let ctx = ok!(Context::new_with_frame_and_stack_depth(
             ok!(Frame::new_checked(root.clone())),
             self.env.recursion_limit(),
             root.get_attr_fast(CURRENT_PATH)
@@ -211,7 +425,7 @@ impl<'env> Vm<'env> {
             root.get_attr_fast(CURRENT_SPAN)
                 .map_or_else(Span::default, |value| deserialize_span(&value)),
             outer_stack_depth,
-        );
+        ));
 
         let mut state = State::new(
             self.env,
@@ -285,7 +499,7 @@ impl<'env> Vm<'env> {
             Stack::from(args),
             pc,
             listeners,
-            false,
+            OutputMode::Macro,
         )
     }
 
@@ -297,7 +511,23 @@ impl<'env> Vm<'env> {
         listeners: &[Rc<dyn RenderingEventListener>],
     ) -> Result<Value, Error> {
         // Top-level eval: use listener's location for macro span tracking
-        self.do_eval(state, Stack::default(), 0, listeners, true)
+        self.do_eval(state, Stack::default(), 0, listeners, OutputMode::Final)
+    }
+
+    fn eval_buffered_state(
+        &self,
+        state: &mut State<'_, 'env>,
+        listeners: &[Rc<dyn RenderingEventListener>],
+        emitted: bool,
+    ) -> Result<Value, Error> {
+        for listener in listeners {
+            listener.on_output_buffer_start();
+        }
+        let result = self.do_eval(state, Stack::default(), 0, listeners, OutputMode::Buffered);
+        for listener in listeners {
+            listener.on_output_buffer_end(emitted && result.is_ok());
+        }
+        result
     }
 
     /// Performs the actual evaluation, optionally with stack growth functionality.
@@ -308,18 +538,21 @@ impl<'env> Vm<'env> {
         stack: Stack,
         pc: usize,
         listeners: &[Rc<dyn RenderingEventListener>],
-        use_listener_location: bool,
+        output_mode: OutputMode,
     ) -> Result<Value, Error> {
+        for listener in listeners {
+            listener.on_template_execution_start(state.instructions.name());
+        }
         #[cfg(feature = "stacker")]
-        {
-            stacker::maybe_grow(32 * 1024, 1024 * 1024, || {
-                self.eval_impl(state, stack, pc, listeners, use_listener_location)
-            })
-        }
+        let result = stacker::maybe_grow(32 * 1024, 1024 * 1024, || {
+            self.eval_impl(state, stack, pc, listeners, output_mode)
+        });
         #[cfg(not(feature = "stacker"))]
-        {
-            self.eval_impl(state, stack, pc, listeners, use_listener_location)
+        let result = self.eval_impl(state, stack, pc, listeners, output_mode);
+        for listener in listeners {
+            listener.on_template_execution_end();
         }
+        result
     }
 
     #[inline]
@@ -330,14 +563,14 @@ impl<'env> Vm<'env> {
         mut stack: Stack,
         mut pc: usize,
         listeners: &[Rc<dyn RenderingEventListener>],
-        use_listener_location: bool,
+        output_mode: OutputMode,
     ) -> Result<Value, Error> {
         let mut rv = String::new();
 
         // Only use listener's output tracker for top-level render (macro span tracking).
         // Nested macro calls must use their own tracker to avoid sync issues.
         let mut output_tracker = 'tracker: {
-            if use_listener_location {
+            if !matches!(output_mode, OutputMode::Macro) {
                 for listener in listeners {
                     if let Some(tracker) = listener.create_output_tracker(&mut rv) {
                         break 'tracker tracker;
@@ -346,6 +579,10 @@ impl<'env> Vm<'env> {
             }
             crate::OutputTracker::new(&mut rv)
         };
+        // Cloned before `out` borrows `output_tracker` mutably so the current
+        // output position can still be read (via the shared `RefCell`s) when
+        // substituting a value-override marker (see `VALUE_OVERRIDE_MARKER`).
+        let output_location = share_location(&output_tracker, listeners, output_mode);
         let mut out = Output::with_write(&mut output_tracker);
 
         let initial_auto_escape = state.auto_escape;
@@ -357,6 +594,7 @@ impl<'env> Vm<'env> {
         let mut current_macro_name: Option<String> = None;
         let mut is_caller_return = false;
         let mut is_explicit_return = false;
+        let override_listener = crate::listener::find_override_listener(listeners);
 
         // If we are extending we are holding the instructions of the target parent
         // template here.  This is used to detect multiple extends and the evaluation
@@ -402,6 +640,9 @@ impl<'env> Vm<'env> {
                         Some(instr) => instr,
                         None => break,
                     };
+                    listeners.iter().for_each(|listener| {
+                        listener.on_template_execution_parent(state.instructions.name());
+                    });
                     out.end_capture(AutoEscape::None);
                     pc = 0;
                     // because we swap out the instructions we also need to unload all
@@ -414,24 +655,35 @@ impl<'env> Vm<'env> {
             };
             state.pc = pc;
 
+            // If a listener wants to override either operand of a
+            // binary/comparison operator (see
+            // `RenderingEventListener::override_value`), the real operator is
+            // never evaluated -- the overridden operand is propagated as the
+            // result unchanged, so an override survives arithmetic, string
+            // concatenation, and comparisons alike.
             macro_rules! func_binop {
                 ($method:ident, $obj_method:expr, $span:expr) => {{
                     let b = stack.pop();
                     let a = stack.pop();
-                    stack.push(match ops::$method(&a, &b) {
-                        Ok(rv) => rv,
-                        Err(e) if e.kind() == ErrorKind::InvalidOperation => {
-                            match call_wrapper(listeners, || {
-                                a.call_method(state, $obj_method, &[b], listeners)
-                            }) {
-                                Ok(rv) => rv,
-                                Err(e2) if e2.kind() == ErrorKind::UnknownMethod => {
-                                    return Err(state.with_span_error(e, &$span));
+                    let overridden = override_listener
+                        .and_then(|l| l.override_value(&a).or_else(|| l.override_value(&b)));
+                    stack.push(match overridden {
+                        Some(v) => v,
+                        None => match ops::$method(&a, &b) {
+                            Ok(rv) => rv,
+                            Err(e) if e.kind() == ErrorKind::InvalidOperation => {
+                                match call_wrapper(listeners, || {
+                                    a.call_method(state, $obj_method, &[b], listeners)
+                                }) {
+                                    Ok(rv) => rv,
+                                    Err(e2) if e2.kind() == ErrorKind::UnknownMethod => {
+                                        return Err(state.with_span_error(e, &$span));
+                                    }
+                                    Err(e2) => return Err(state.with_span_error(e2, &$span)),
                                 }
-                                Err(e2) => return Err(state.with_span_error(e2, &$span)),
                             }
-                        }
-                        Err(e) => return Err(state.with_span_error(e, &$span)),
+                            Err(e) => return Err(state.with_span_error(e, &$span)),
+                        },
                     });
                 }};
             }
@@ -440,13 +692,20 @@ impl<'env> Vm<'env> {
                 ($op:tt, $obj_method:expr, $span:expr) => {{
                     let b = stack.pop();
                     let a = stack.pop();
-                    let naive_result = Value::from(a $op b);
-                    let rv = match call_wrapper(listeners, || {
-                        a.call_method(state, $obj_method, &[b], listeners)
-                    }) {
-                        Ok(rv) => rv,
-                        Err(e) if e.kind() == ErrorKind::UnknownMethod => naive_result,
-                        Err(e) => return Err(state.with_span_error(e, &$span))
+                    let overridden = override_listener
+                        .and_then(|l| l.override_value(&a).or_else(|| l.override_value(&b)));
+                    let rv = match overridden {
+                        Some(v) => v,
+                        None => {
+                            let naive_result = Value::from(a $op b);
+                            match call_wrapper(listeners, || {
+                                a.call_method(state, $obj_method, &[b], listeners)
+                            }) {
+                                Ok(rv) => rv,
+                                Err(e) if e.kind() == ErrorKind::UnknownMethod => naive_result,
+                                Err(e) => return Err(state.with_span_error(e, &$span))
+                            }
+                        }
                     };
                     stack.push(rv);
                 }};
@@ -492,9 +751,38 @@ impl<'env> Vm<'env> {
                             .iter()
                             .for_each(|listener| listener.on_emit_start(source_span));
                     }
-                    self.env
-                        .format(&stack.pop(), state, &mut out)
-                        .map_err(|e| state.with_span_error(e, span))?;
+                    let value = stack.pop();
+                    if override_listener
+                        .and_then(|l| l.override_value(&value))
+                        .is_some()
+                    {
+                        let expanded_start = (
+                            output_location.line(),
+                            output_location.col(),
+                            output_location.index(),
+                        );
+                        out.write_str(VALUE_OVERRIDE_MARKER).map_err(|e| {
+                            let e: Error = e.into();
+                            state.with_span_error(e, span)
+                        })?;
+                        if let Some(source_span) = &source_span {
+                            let expanded_span = Span {
+                                start_line: expanded_start.0,
+                                start_col: expanded_start.1,
+                                start_offset: expanded_start.2,
+                                end_line: output_location.line(),
+                                end_col: output_location.col(),
+                                end_offset: output_location.index(),
+                            };
+                            listeners.iter().for_each(|listener| {
+                                listener.on_value_override(source_span, &expanded_span)
+                            });
+                        }
+                    } else {
+                        self.env
+                            .format(&value, state, &mut out)
+                            .map_err(|e| state.with_span_error(e, span))?;
+                    }
                     if let Some(source_span) = &source_span {
                         listeners
                             .iter()
@@ -508,12 +796,38 @@ impl<'env> Vm<'env> {
                     if let Some(value_map) = value.downcast_object_ref::<ValueMap>() {
                         let mutable_map = MutableMap::from(value_map.clone());
                         state.ctx.store(name, Value::from_object(mutable_map));
+                    } else if let Some(map) = value
+                        .downcast_object_ref::<MutableMap>()
+                        // TODO(LazyNodeContext): Remove with `MutableMap::set_copy_on_store`.
+                        .filter(|map| map.copies_on_store())
+                    {
+                        state.ctx.store(name, Value::from_object(map.clone()));
                     } else {
                         state.ctx.store(name, value);
                     }
                 }
-                Instruction::Lookup(name, _) => {
-                    stack.push(state.lookup(name, listeners).unwrap_or(Value::UNDEFINED))
+                Instruction::Lookup(name, span) => {
+                    if *name == "this" {
+                        listeners.iter().for_each(|listener| {
+                            listener.on_this_reference(
+                                span.start_line,
+                                span.start_col,
+                                span.start_offset,
+                                span.end_line,
+                                span.end_col,
+                                span.end_offset,
+                            );
+                        });
+                    }
+                    // Remember which identifier failed to resolve. The name travels
+                    // with the value, so an error raised after it has been passed
+                    // somewhere else — into a macro, say — can still report the
+                    // variable the author actually wrote.
+                    stack.push(
+                        state
+                            .lookup(name, listeners)
+                            .unwrap_or_else(|| Value::undefined_named(*name)),
+                    )
                 }
                 Instruction::GetAttr(name, span) => {
                     let a = stack.pop();
@@ -571,9 +885,23 @@ impl<'env> Vm<'env> {
                     let stop = stack.pop();
                     let b = stack.pop();
                     let a = stack.pop();
-                    stack.push(
-                        ops::slice(a, b, stop, step).map_err(|e| state.with_span_error(e, span))?,
-                    );
+                    // `ops::slice` only understands `ObjectRepr::Seq`/`Iterable`
+                    // (or scalars it knows how to index); a tainted value's
+                    // fabricated inner value is usually neither (most stub
+                    // methods return `ObjectRepr::Plain` placeholders), which
+                    // would otherwise fail with "cannot be sliced" instead of
+                    // propagating the taint like every other operator here.
+                    let overridden = override_listener.and_then(|l| {
+                        l.override_value(&a)
+                            .or_else(|| l.override_value(&b))
+                            .or_else(|| l.override_value(&stop))
+                            .or_else(|| l.override_value(&step))
+                    });
+                    stack.push(match overridden {
+                        Some(v) => v,
+                        None => ops::slice(a, b, stop, step)
+                            .map_err(|e| state.with_span_error(e, span))?,
+                    });
                 }
                 Instruction::LoadConst(value) => {
                     stack.push(value.clone());
@@ -713,28 +1041,55 @@ impl<'env> Vm<'env> {
                 }
                 Instruction::Not(_span) => {
                     let a = stack.pop();
-                    stack.push(Value::from(!a.is_true()));
+                    let overridden = override_listener.and_then(|l| l.override_value(&a));
+                    stack.push(match overridden {
+                        Some(v) => v,
+                        None => Value::from(!a.is_true()),
+                    });
                 }
                 Instruction::StringConcat(_span) => {
                     let a = stack.pop();
                     let b = stack.pop();
-                    stack.push(ops::string_concat(b, &a));
+                    let overridden = override_listener
+                        .and_then(|l| l.override_value(&a).or_else(|| l.override_value(&b)));
+                    stack.push(match overridden {
+                        Some(v) => v,
+                        None => ops::string_concat(b, &a),
+                    });
                 }
                 Instruction::In(span) => {
                     let a = stack.pop();
                     let b = stack.pop();
-                    // the in-operator can fail if the value is undefined and
-                    // we are in strict mode.
-                    state.undefined_behavior().assert_iterable(&a)?;
-                    stack.push(ops::contains(&a, &b).map_err(|e| state.with_span_error(e, span))?);
+                    let overridden = override_listener
+                        .and_then(|l| l.override_value(&a).or_else(|| l.override_value(&b)));
+                    match overridden {
+                        Some(v) => stack.push(v),
+                        None => {
+                            // the in-operator can fail if the value is undefined and
+                            // we are in strict mode.
+                            state.undefined_behavior().assert_iterable(&a)?;
+                            stack.push(
+                                ops::contains(&a, &b)
+                                    .map_err(|e| state.with_span_error(e, span))?,
+                            );
+                        }
+                    }
                 }
                 Instruction::Neg(span) => {
                     let a = stack.pop();
-                    stack.push(ops::neg(&a).map_err(|e| state.with_span_error(e, span))?);
+                    let overridden = override_listener.and_then(|l| l.override_value(&a));
+                    stack.push(match overridden {
+                        Some(v) => v,
+                        None => ops::neg(&a).map_err(|e| state.with_span_error(e, span))?,
+                    });
                 }
                 Instruction::Pos(span) => {
                     let a = stack.pop();
-                    stack.push(ops::pos(&a).map_err(|e| state.with_span_error(e, span))?);
+                    let overridden = override_listener.and_then(|l| l.override_value(&a));
+                    stack.push(match overridden {
+                        Some(v) => v,
+                        None => ops::pos(&a).map_err(|e| state.with_span_error(e, span))?,
+                    });
                 }
                 Instruction::PushWith(span) => {
                     state
@@ -743,15 +1098,9 @@ impl<'env> Vm<'env> {
                         .map_err(|e| state.with_span_error(e, span))?;
                 }
                 Instruction::PopFrame => {
-                    if let Some(mut loop_ctx) = state.ctx.pop_frame().current_loop {
-                        if let Some((target, end_capture)) = loop_ctx.current_recursion_jump.take()
-                        {
-                            pc = target;
-                            if end_capture {
-                                stack.push(out.end_capture(state.auto_escape));
-                            }
-                            continue;
-                        }
+                    if let Some(target) = pop_frame_recursion(state, &mut out, &mut stack) {
+                        pc = target;
+                        continue;
                     }
                 }
                 #[cfg(feature = "macros")]
@@ -784,6 +1133,7 @@ impl<'env> Vm<'env> {
                     };
                     match next {
                         Some(item) => {
+                            l.did_iterate = true;
                             // each iteration should start with clean local vars to match Python
                             state.ctx.current_locals_mut().clear();
                             stack.push(
@@ -799,6 +1149,7 @@ impl<'env> Vm<'env> {
                 }
                 Instruction::PushDidNotIterate => {
                     let l = state.ctx.current_loop().unwrap();
+                    // Preserve render semantics; did_iterate tracks observer boundaries only.
                     stack.push(Value::from(l.object.idx.load(Ordering::Relaxed) == 0));
                 }
                 Instruction::Jump(jump_target, _) => {
@@ -807,10 +1158,14 @@ impl<'env> Vm<'env> {
                 }
                 Instruction::JumpIfFalse(jump_target, span) => {
                     let a = stack.pop();
-                    if !undefined_behavior
-                        .is_true(&a)
-                        .map_err(|e| state.with_span_error(e, span))?
-                    {
+                    let take_then_branch =
+                        match override_listener.and_then(|l| l.override_branch(&a)) {
+                            Some(overridden) => overridden,
+                            None => undefined_behavior
+                                .is_true(&a)
+                                .map_err(|e| state.with_span_error(e, span))?,
+                        };
+                    if !take_then_branch {
                         pc = *jump_target;
                         continue;
                     }
@@ -826,10 +1181,25 @@ impl<'env> Vm<'env> {
                     }
                 }
                 Instruction::JumpIfFalseOrPop(jump_target, span) => {
-                    if !undefined_behavior
-                        .is_true(stack.peek())
-                        .map_err(|e| state.with_span_error(e, span))?
-                    {
+                    // `and`'s short-circuit point: on a tainted LHS, deciding
+                    // "truthy" purely from the fabricated fake value (as plain
+                    // `is_true` would) can short-circuit away a *real*,
+                    // non-tainted RHS that would have deterministically made
+                    // the whole expression false regardless of the LHS's real
+                    // value (e.g. `is_incremental() and flags.WHICH != "lint"`
+                    // during lint, where the RHS is always false). Consulting
+                    // `override_branch` here mirrors `JumpIfFalse` below: when
+                    // exploration wants to treat the tainted LHS as truthy, it
+                    // must actually continue on to evaluate the RHS for real
+                    // instead of blindly short-circuiting on the fake value.
+                    let treat_as_true =
+                        match override_listener.and_then(|l| l.override_branch(stack.peek())) {
+                            Some(overridden) => overridden,
+                            None => undefined_behavior
+                                .is_true(stack.peek())
+                                .map_err(|e| state.with_span_error(e, span))?,
+                        };
+                    if !treat_as_true {
                         pc = *jump_target;
                         continue;
                     } else {
@@ -837,10 +1207,16 @@ impl<'env> Vm<'env> {
                     }
                 }
                 Instruction::JumpIfTrueOrPop(jump_target, span) => {
-                    if undefined_behavior
-                        .is_true(stack.peek())
-                        .map_err(|e| state.with_span_error(e, span))?
-                    {
+                    // `or`'s short-circuit point; see `JumpIfFalseOrPop` above
+                    // for why this must also be taint/override-aware.
+                    let treat_as_true =
+                        match override_listener.and_then(|l| l.override_branch(stack.peek())) {
+                            Some(overridden) => overridden,
+                            None => undefined_behavior
+                                .is_true(stack.peek())
+                                .map_err(|e| state.with_span_error(e, span))?,
+                        };
+                    if treat_as_true {
                         pc = *jump_target;
                         continue;
                     } else {
@@ -850,8 +1226,9 @@ impl<'env> Vm<'env> {
                 #[cfg(feature = "multi_template")]
                 Instruction::CallBlock(name) => {
                     if parent_instructions.is_none() && !out.is_discarding() {
+                        let block = BlockRender::new(name, &out, &current_macro_name);
                         out.write_str(
-                            call_wrapper(listeners, || self.call_block(name, state, listeners))?
+                            call_wrapper(listeners, || self.call_block(block, state, listeners))?
                                 .as_str()
                                 .unwrap_or_default(),
                         )?;
@@ -886,9 +1263,17 @@ impl<'env> Vm<'env> {
                     .map_err(|e| state.with_span_error(e, span))?;
                     let args = stack.get_call_args(*arg_count);
                     let arg_count = args.len();
-                    let a = filter
-                        .apply_to(state, args)
-                        .map_err(|e| state.with_span_error(e, span))?;
+                    // An overridden argument (including the piped-in value)
+                    // short-circuits the real filter: the filter never sees
+                    // the original value, and the override is passed through.
+                    let overridden = override_listener
+                        .and_then(|l| args.iter().find_map(|v| l.override_value(v)));
+                    let a = match overridden {
+                        Some(v) => v,
+                        None => filter
+                            .apply_to(state, args)
+                            .map_err(|e| state.with_span_error(e, span))?,
+                    };
                     stack.drop_top(arg_count);
                     stack.push(a);
                 }
@@ -902,9 +1287,21 @@ impl<'env> Vm<'env> {
                     .map_err(|e| state.with_span_error(e, span))?;
                     let args = stack.get_call_args(*arg_count);
                     let arg_count = args.len();
-                    let rv = test.perform(state, args)?;
+                    // Same rule as filters: an overridden argument
+                    // short-circuits the real test, propagating the override
+                    // instead of a bool. `{% if %}` branching
+                    // (`RenderingEventListener::override_branch`) checks with
+                    // the listener before treating this as a real boolean, so
+                    // this is safe even though the pushed value isn't
+                    // actually a bool.
+                    let overridden = override_listener
+                        .and_then(|l| args.iter().find_map(|v| l.override_value(v)));
+                    let rv = match overridden {
+                        Some(v) => v,
+                        None => Value::from(test.perform(state, args)?),
+                    };
                     stack.drop_top(arg_count);
-                    stack.push(Value::from(rv));
+                    stack.push(rv);
                 }
                 Instruction::CallFunction(name, arg_count, _, this_span, _) => {
                     // reset_span is a special function that resets the current span
@@ -960,7 +1357,7 @@ impl<'env> Vm<'env> {
                                 this_span,
                             ));
                         }
-                        self.perform_super(state, listeners)
+                        self.perform_super(state, listeners, false)
                             .map_err(|e| state.with_span_error(e, this_span))?
                     // loop is a special name which when called recurses the current loop.
                     } else if *name == "loop" {
@@ -1052,8 +1449,29 @@ impl<'env> Vm<'env> {
                         });
 
                         state.record_pending_call_site(listeners, this_span);
-                        let rv = call_wrapper(listeners, || func.call(state, args, listeners))
-                            .map_err(|err| state.with_span_error(err, this_span))?;
+
+                        // An overridden argument short-circuits a plain (non-macro)
+                        // callable the same way `ApplyFilter`/`PerformTest`/`In` already
+                        // short-circuit filters/tests/membership tests: a native function
+                        // like `range()` expects a concretely-typed argument (e.g. `i32`)
+                        // and has no taint-awareness of its own, so calling it with a
+                        // fabricated stub value would otherwise raise a hard render error
+                        // (e.g. "cannot convert plain object to i32") instead of degrading
+                        // like every other operation on tainted values. Macro calls are
+                        // exempted -- their own call-boundary taint rule (`Macro::call`)
+                        // requires the macro body to actually execute so it can absorb
+                        // taint from real internal logic, not just re-push an argument.
+                        let overridden = if func.downcast_object::<Macro>().is_none() {
+                            override_listener
+                                .and_then(|l| args.iter().find_map(|v| l.override_value(v)))
+                        } else {
+                            None
+                        };
+                        let rv = match overridden {
+                            Some(v) => v,
+                            None => call_wrapper(listeners, || func.call(state, args, listeners))
+                                .map_err(|err| state.with_span_error(err, this_span))?,
+                        };
 
                         listeners.iter().for_each(|listener| {
                             listener.on_function_call_end(&function_name);
@@ -1074,7 +1492,23 @@ impl<'env> Vm<'env> {
                     } else if *name == "render" {
                         let raw = args[0].as_str().unwrap_or_default();
                         let template = state.env().template_from_str(raw)?;
-                        let rendered_sql = template.render(state.get_base_context(), listeners)?;
+                        // render() returns an intermediate string. Preserve listener
+                        // callbacks, but rewind any shared tracker and discard trace
+                        // events before the enclosing expression emits that value.
+                        let rendered_sql = {
+                            let _checkpoint = OutputLocation {
+                                location: output_location.location.clone(),
+                                checkpoint: Some(output_location.location.as_ref().clone()),
+                            };
+                            for listener in listeners {
+                                listener.on_output_buffer_start();
+                            }
+                            let result = template.render(state.get_base_context(), listeners);
+                            for listener in listeners {
+                                listener.on_output_buffer_end(false);
+                            }
+                            result?
+                        };
                         Value::from(rendered_sql)
                     } else {
                         return Err(state.with_span_error(
@@ -1100,11 +1534,24 @@ impl<'env> Vm<'env> {
                     } else {
                         rv
                     };
+                    // A function/macro's own body may lose track of an
+                    // overridden argument (e.g. absorbing it into a plain
+                    // list via `namespace()`/`.append()` before emitting the
+                    // joined result) -- same "any overridden input overrides
+                    // the output" rule as binary operators/filters/tests,
+                    // applied at the call boundary so it holds regardless of
+                    // what the callee does internally.
+                    let rv = override_listener
+                        .and_then(|l| {
+                            l.override_value(&rv)
+                                .or_else(|| args.iter().find_map(|v| l.override_value(v)))
+                        })
+                        .unwrap_or(rv);
                     let arg_count = args.len();
                     stack.drop_top(arg_count);
                     stack.push(rv);
                 }
-                Instruction::CallMethod(name, arg_count, _, this_span) => {
+                Instruction::CallMethod(name, arg_count, _, this_span, receiver_name) => {
                     let args = stack.get_call_args(*arg_count);
                     let arg_count = args.len();
 
@@ -1139,11 +1586,28 @@ impl<'env> Vm<'env> {
                                     })
                                     .map_err(|e| state.with_span_error(e, this_span))?
                                 } else {
-                                    return Err(state.with_span_error(err, this_span));
+                                    return Err(state.with_span_error(
+                                        name_undefined_receiver(
+                                            err,
+                                            &args[0],
+                                            *receiver_name,
+                                            name,
+                                        ),
+                                        this_span,
+                                    ));
                                 }
                             }
                         }
                     };
+                    // See the matching comment in `Instruction::CallFunction`:
+                    // an overridden argument overrides the result even if the
+                    // callee's own body loses track of it internally.
+                    let a = override_listener
+                        .and_then(|l| {
+                            l.override_value(&a)
+                                .or_else(|| args[1..].iter().find_map(|v| l.override_value(v)))
+                        })
+                        .unwrap_or(a);
                     stack.drop_top(arg_count);
                     stack.push(a);
                 }
@@ -1153,6 +1617,13 @@ impl<'env> Vm<'env> {
                     state.record_pending_call_site(listeners, span);
                     let a = call_wrapper(listeners, || args[0].call(state, &args[1..], listeners))
                         .map_err(|e| state.with_span_error(e, span))?;
+                    // See the matching comment in `Instruction::CallFunction`.
+                    let a = override_listener
+                        .and_then(|l| {
+                            l.override_value(&a)
+                                .or_else(|| args[1..].iter().find_map(|v| l.override_value(v)))
+                        })
+                        .unwrap_or(a);
                     stack.drop_top(arg_count);
                     stack.push(a);
                 }
@@ -1164,10 +1635,14 @@ impl<'env> Vm<'env> {
                 }
                 Instruction::FastSuper(span) => {
                     out.write_str(
-                        self.perform_super(state, listeners)
-                            .map_err(|e| state.with_span_error(e, span))?
-                            .as_str()
-                            .unwrap_or_default(),
+                        self.perform_super(
+                            state,
+                            listeners,
+                            emits_to_current_output(&out, &current_macro_name),
+                        )
+                        .map_err(|e| state.with_span_error(e, span))?
+                        .as_str()
+                        .unwrap_or_default(),
                     )?;
                 }
                 Instruction::FastRecurse(span) => {
@@ -1217,8 +1692,9 @@ impl<'env> Vm<'env> {
                 #[cfg(feature = "multi_template")]
                 Instruction::Include(ignore_missing, span) => {
                     let a = stack.pop();
+                    let include = IncludeRender::new(a, *ignore_missing, &out, &current_macro_name);
                     out.write_str(
-                        self.perform_include(a, state, *ignore_missing, listeners)
+                        self.perform_include(include, state, listeners)
                             .map_err(|e| state.with_span_error(e, span))?
                             .as_str(),
                     )?;
@@ -1237,7 +1713,20 @@ impl<'env> Vm<'env> {
                     self.build_macro(&mut stack, state, *offset, name, *flags);
                 }
                 #[cfg(feature = "macros")]
-                Instruction::Return { explicit } => {
+                Instruction::Return {
+                    explicit,
+                    arg_count,
+                } => {
+                    if let Some(arg_count) = arg_count {
+                        let args = stack.get_call_args(*arg_count);
+                        let arg_count = args.len();
+                        if arg_count != 1 {
+                            return Err(Error::new(
+                                crate::error::ErrorKind::InvalidOperation,
+                                "Incorrect return argument count",
+                            ));
+                        }
+                    }
                     is_explicit_return = *explicit;
                     if *explicit && current_macro_name == Some("caller".to_string()) {
                         is_caller_return = true;
@@ -1314,7 +1803,7 @@ impl<'env> Vm<'env> {
                     let did_not_iterate = state
                         .ctx
                         .current_loop()
-                        .is_some_and(|loop_ctx| loop_ctx.object.idx.load(Ordering::Relaxed) == 0);
+                        .is_some_and(|loop_ctx| !loop_ctx.did_iterate);
                     if did_not_iterate && current_macro_name.is_none() {
                         let source_span =
                             span_with_current_offset(source_span, &state.ctx.current_span);
@@ -1323,18 +1812,44 @@ impl<'env> Vm<'env> {
                             .for_each(|listener| listener.on_jinja_loop_skipped_end(&source_span));
                     }
                 }
-                Instruction::JinjaLayoutLoopIterationStart(source_span) => {
-                    let is_repeated_iteration = state
-                        .ctx
-                        .current_loop()
-                        .is_some_and(|loop_ctx| loop_ctx.object.idx.load(Ordering::Relaxed) > 0);
-                    if is_repeated_iteration && current_macro_name.is_none() {
-                        let source_span =
-                            span_with_current_offset(source_span, &state.ctx.current_span);
-                        listeners.iter().for_each(|listener| {
-                            listener.on_jinja_loop_iteration_start(&source_span)
-                        });
+                Instruction::JinjaLayoutLoopElseStart(start_span, else_span) => {
+                    let loop_ctx = state.ctx.current_loop().unwrap();
+                    if loop_ctx.object.idx.load(Ordering::Relaxed) == 0
+                        && current_macro_name.is_none()
+                    {
+                        // A first-item break closed the body; reopen its source scope for else.
+                        if loop_ctx.did_iterate {
+                            let span =
+                                span_with_current_offset(start_span, &state.ctx.current_span);
+                            for listener in listeners {
+                                listener.on_jinja_layout_event(
+                                    crate::JinjaLayoutEventKind::BlockStart,
+                                    &span,
+                                );
+                            }
+                        }
+                        let span = span_with_current_offset(else_span, &state.ctx.current_span);
+                        for listener in listeners {
+                            listener.on_jinja_layout_event(
+                                crate::JinjaLayoutEventKind::BlockMid,
+                                &span,
+                            );
+                        }
                     }
+                }
+                Instruction::JinjaLayoutLoopRecursionSkippedEnd(span) => {
+                    notify_empty_loop_recursion(
+                        state,
+                        listeners,
+                        span,
+                        current_macro_name.is_none(),
+                    );
+                }
+                Instruction::JinjaLayoutLoopRecursionStart(span) => {
+                    notify_loop_recursion(state, listeners, span, current_macro_name.is_none());
+                }
+                Instruction::JinjaLayoutLoopIterationStart(span) => {
+                    notify_loop_iteration(state, listeners, span, current_macro_name.is_none());
                 }
                 Instruction::MacroName(name, _) => {
                     current_macro_name = Some((*name).to_string());
@@ -1354,24 +1869,23 @@ impl<'env> Vm<'env> {
 
         // dbg!(&rv);
         if is_caller_return {
-            let rv = stack.pop();
+            let rv = explicit_return_value(stack.pop(), output_mode, listeners);
             Ok(Value::from_object(CallerReturn::new(rv)))
         } else if is_explicit_return {
-            Ok(stack.pop())
+            Ok(explicit_return_value(stack.pop(), output_mode, listeners))
         } else {
             Ok(Value::from(rv))
         }
     }
 
     #[cfg(feature = "multi_template")]
-    #[allow(clippy::too_many_arguments)]
     fn perform_include(
         &self,
-        name: Value,
+        include: IncludeRender,
         state: &mut State<'_, 'env>,
-        ignore_missing: bool,
         listeners: &[Rc<dyn RenderingEventListener>],
     ) -> Result<String, Error> {
+        let name = include.name;
         let obj = name.as_object();
         let choices = obj
             .as_ref()
@@ -1413,12 +1927,12 @@ impl<'env> Vm<'env> {
             #[cfg(feature = "macros")]
             {
                 let old_closure = state.ctx.take_closure();
-                rv = self.eval_state(state, listeners);
+                rv = self.eval_buffered_state(state, listeners, include.emitted);
                 state.ctx.reset_closure(old_closure);
             }
             #[cfg(not(feature = "macros"))]
             {
-                rv = self.eval_state(state, out);
+                rv = self.eval_buffered_state(state, listeners, include.emitted);
             }
             state.ctx.decr_depth(INCLUDE_RECURSION_COST);
             state.loaded_templates = old_loaded_templates;
@@ -1434,7 +1948,7 @@ impl<'env> Vm<'env> {
             }));
             return Ok(rv.as_str().unwrap().to_string());
         }
-        if !templates_tried.is_empty() && !ignore_missing {
+        if !templates_tried.is_empty() && !include.ignore_missing {
             Err(Error::new(
                 ErrorKind::TemplateNotFound,
                 if templates_tried.len() == 1 {
@@ -1458,6 +1972,7 @@ impl<'env> Vm<'env> {
         &self,
         state: &mut State<'_, 'env>,
         listeners: &[Rc<dyn RenderingEventListener>],
+        emitted: bool,
     ) -> Result<Value, Error> {
         let name = ok!(state.current_block.ok_or_else(|| {
             Error::new(ErrorKind::InvalidOperation, "cannot super outside of block")
@@ -1473,7 +1988,7 @@ impl<'env> Vm<'env> {
 
         let old_instructions = mem::replace(&mut state.instructions, block_stack.instructions());
         ok!(state.ctx.push_frame(Frame::default()));
-        let rv = self.eval_state(state, listeners);
+        let rv = self.eval_buffered_state(state, listeners, emitted);
         state.ctx.pop_frame();
         state.instructions = old_instructions;
         state.blocks.get_mut(name).unwrap().pop();
@@ -1536,16 +2051,17 @@ impl<'env> Vm<'env> {
     #[cfg(feature = "multi_template")]
     pub(crate) fn call_block(
         &self,
-        name: &str,
+        block: BlockRender<'_>,
         state: &mut State<'_, 'env>,
         listeners: &[Rc<dyn RenderingEventListener>],
     ) -> Result<Value, Error> {
+        let name = block.name;
         if let Some((name, block_stack)) = state.blocks.get_key_value(name) {
             let old_block = state.current_block.replace(name);
             let old_instructions =
                 mem::replace(&mut state.instructions, block_stack.instructions());
             state.ctx.push_frame(Frame::default())?;
-            let rv = self.eval_state(state, listeners);
+            let rv = self.eval_buffered_state(state, listeners, block.emitted);
             state.ctx.pop_frame();
             state.instructions = old_instructions;
             state.current_block = old_block;
@@ -1605,6 +2121,7 @@ impl<'env> Vm<'env> {
         let with_loop_var = flags & LOOP_FLAG_WITH_LOOP_VAR != 0;
         ok!(state.ctx.push_frame(Frame {
             current_loop: Some(LoopState {
+                did_iterate: false,
                 with_loop_var,
                 recurse_jump_target: if recursive { Some(pc) } else { None },
                 current_recursion_jump,
@@ -1625,6 +2142,30 @@ impl<'env> Vm<'env> {
 
     fn unpack_list(&self, stack: &mut Stack, count: usize) -> Result<(), Error> {
         let top = stack.pop();
+        if let Some(stub) = top.downcast_object::<IntrospectiveValue>() {
+            // Fixed-arity destructuring (`{% set a, b = call() %}`, and each
+            // item of a `{% for a, b in list %}`) also compiles to
+            // `UnpackList` and shares this VM path with for-loops, but
+            // `IntrospectiveValue::enumerate` always yields exactly one
+            // representative item regardless of arity (see its doc comment
+            // -- that invariant is specifically for loop bodies). Delegate
+            // to `IntrospectiveValue::unpack`, which hands back exactly
+            // `count` tainted items (preserving the fabricated inner
+            // value's real items when their count already matches) instead
+            // of forcing the value through that single-item iterator, which
+            // would otherwise fail every tainted tuple-unpack with
+            // "sequence of wrong length" (e.g. `{% set res, table =
+            // adapter.execute(...) %}` in dbt-adapters' `statement()`
+            // macro). Checking for the concrete wrapper type here (rather
+            // than the broader `is_introspective_stub()`) is deliberate: an
+            // ordinary container that merely *contains* a tainted item (see
+            // e.g. `appending_a_tainted_item_taints_the_list`) doesn't have
+            // this single-item invariant and unpacks fine below.
+            for item in stub.unpack(count) {
+                stack.push(item);
+            }
+            return Ok(());
+        }
         let iter = ok!(top
             .as_object()
             .and_then(|x| x.try_iter())

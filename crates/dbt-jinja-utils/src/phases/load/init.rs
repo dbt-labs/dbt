@@ -13,7 +13,7 @@ use dbt_common::{
 use dbt_jinja_ctx::{LoadCtx, to_jinja_btreemap};
 use dbt_schemas::{
     dbt_utils::resolve_package_quoting,
-    schemas::dbt_catalogs::DbtCatalogs,
+    schemas::dbt_catalogs_deprecated::DbtCatalogs,
     schemas::profiles::{DbConfig, TargetContext},
 };
 use minijinja::value::Value as MinijinjaValue;
@@ -55,7 +55,6 @@ pub fn initialize_load_jinja_environment(
         adapter_config_mapping,
         package_quoting,
         type_ops,
-        io_args.status_reporter.clone(),
         catalogs,
     );
 

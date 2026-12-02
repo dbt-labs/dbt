@@ -8,7 +8,8 @@ use crate::python_ast::{
     offset_to_line_col,
 };
 use crate::python_file_info::PythonFileInfo;
-use dbt_common::{ErrorCode, FsResult, err, io_args::IoArgs};
+use dbt_adapter_core::AdapterType;
+use dbt_common::{ErrorCode, FsResult, err};
 use dbt_frontend_common::error::CodeLocation;
 use dbt_jinja_utils::serde::into_typed_with_error;
 use dbt_schemas::schemas::project::ResolvableConfig;
@@ -122,14 +123,17 @@ pub struct DbtPythonVisitor<'a, T: ResolvableConfig<T>> {
     pub file_info: PythonFileInfo<T>,
     /// Errors encountered during parsing
     pub errors: Vec<String>,
-    /// IO args for emitting strict parse warnings/errors
-    io_args: &'a IoArgs,
     /// Dependency package name if analyzing a package asset
     dependency_package_name: Option<&'a str>,
     /// Display path used when reporting errors
     error_path: Option<PathBuf>,
     /// Precomputed line start offsets for translating ranges to positions
     line_starts: Vec<usize>,
+    /// The target's adapter type, used to canonicalize adapter config-key aliases in
+    /// `dbt.config(...)` calls. [dbt-core's `credentials.translate_aliases`]
+    adapter_type: AdapterType,
+    /// Leave typed-hook aliases (`catalog`) to the resolver: only with per-adapter trees.
+    defer_typed_aliases: bool,
 }
 
 impl<'a, T: ResolvableConfig<T>> DbtPythonVisitor<'a, T> {
@@ -137,20 +141,22 @@ impl<'a, T: ResolvableConfig<T>> DbtPythonVisitor<'a, T> {
     pub fn new(
         file_path: &'a PathBuf,
         file_info: PythonFileInfo<T>,
-        io_args: &'a IoArgs,
         dependency_package_name: Option<&'a str>,
         error_path: Option<PathBuf>,
         source: &str,
+        adapter_type: AdapterType,
+        defer_typed_aliases: bool,
     ) -> Self {
         let line_starts = compute_line_starts(source);
         Self {
             file_path,
             file_info,
             errors: Vec::new(),
-            io_args,
             dependency_package_name,
             error_path,
             line_starts,
+            adapter_type,
+            defer_typed_aliases,
         }
     }
 
@@ -340,10 +346,49 @@ impl<'a, T: ResolvableConfig<T>> DbtPythonVisitor<'a, T> {
             );
         }
 
+        // Canonicalize adapter config-key aliases before typing, mirroring the equivalent
+        // Jinja/SQL inline-config path (`ParseConfig::apply_config`,
+        // dbt-jinja-utils's resolve_model_context.rs) -- so an alias with no dedicated typed
+        // field (e.g. postgres/redshift `dbname` -> `database`) resolves instead of raising an
+        // unrecognized-key error. With per-adapter trees `catalog` is left to the resolver's typed
+        // hook; raw-only aliases use the default's table, as Python is analyzed before properties.
+        let raw_config: std::collections::BTreeMap<String, (dbt_yaml::Span, dbt_yaml::Value)> =
+            mapping
+                .into_iter()
+                .filter_map(|(key, value)| match key {
+                    dbt_yaml::Value::String(name, span) => Some((name, (span, value))),
+                    _ => None,
+                })
+                .collect();
+        let deferred_keys = if self.defer_typed_aliases {
+            T::typed_alias_keys()
+        } else {
+            &[]
+        };
+        let canonicalized = match dbt_adapter_core::config_aliases::canonicalize_config_keys_except(
+            self.adapter_type,
+            raw_config,
+            deferred_keys,
+        ) {
+            Ok(canonicalized) => canonicalized,
+            Err(dup) => {
+                self.errors.push(format!(
+                    "Config keys `{}` and `{}` both resolve to `{}` for adapter '{}'; a project \
+                     cannot set the same underlying config key two different ways in the same \
+                     place.",
+                    dup.key_a, dup.key_b, dup.canonical, self.adapter_type,
+                ));
+                return;
+            }
+        };
+        let mapping: dbt_yaml::Mapping = canonicalized
+            .into_iter()
+            .map(|(name, (span, value))| (dbt_yaml::Value::String(name, span), value))
+            .collect();
+
         // Deserialize the entire mapping into the config struct, emitting strict warnings on unused keys
         let yaml_value = dbt_yaml::Value::Mapping(mapping, call_span);
         match into_typed_with_error(
-            self.io_args,
             yaml_value,
             true,
             self.dependency_package_name,
@@ -495,18 +540,20 @@ pub fn analyze_python_file<T: ResolvableConfig<T>>(
     source: &str,
     stmts: &[Stmt],
     checksum: dbt_schemas::schemas::common::DbtChecksum,
-    io_args: &IoArgs,
     dependency_package_name: Option<&str>,
     error_path: Option<PathBuf>,
+    adapter_type: AdapterType,
+    defer_typed_aliases: bool,
 ) -> FsResult<PythonFileInfo<T>> {
     let file_info = PythonFileInfo::new(checksum);
     let mut visitor = DbtPythonVisitor::new(
         file_path,
         file_info,
-        io_args,
         dependency_package_name,
         error_path,
         source,
+        adapter_type,
+        defer_typed_aliases,
     );
 
     // Walk the AST
@@ -531,7 +578,6 @@ pub fn analyze_python_file<T: ResolvableConfig<T>>(
 mod tests {
     use super::*;
     use crate::python_ast::parse_python;
-    use dbt_common::io_args::IoArgs;
     use dbt_schemas::schemas::common::DbtChecksum;
     use std::path::PathBuf;
 
@@ -549,9 +595,10 @@ def model(dbt, session):
             source,
             &suite,
             DbtChecksum::default(),
-            &IoArgs::default(),
             None,
             Some(path.clone()),
+            AdapterType::Snowflake,
+            false,
         )
         .unwrap();
 
@@ -573,9 +620,10 @@ def model(dbt, session):
             source,
             &suite,
             DbtChecksum::default(),
-            &IoArgs::default(),
             None,
             Some(path.clone()),
+            AdapterType::Snowflake,
+            false,
         )
         .unwrap();
 
@@ -598,9 +646,10 @@ def model(dbt, session):
             source,
             &suite,
             DbtChecksum::default(),
-            &IoArgs::default(),
             None,
             Some(path.clone()),
+            AdapterType::Snowflake,
+            false,
         )
         .unwrap();
 
@@ -608,9 +657,148 @@ def model(dbt, session):
         // Only dbt.config.get() calls should be tracked in config_keys_used
         assert!(result.config_keys_used.is_empty());
         assert_eq!(
-            result.config.materialized,
+            result.config_calls[0].materialized,
             Some(dbt_schemas::schemas::common::DbtMaterialization::Table)
         );
+    }
+
+    /// With per-adapter trees, a Python model's `catalog` is left for the resolver's typed hook,
+    /// so it is translated with the node's final alias table.
+    #[test]
+    fn test_python_model_dbt_config_catalog_left_to_resolver_on_databricks() {
+        let source = r#"
+def model(dbt, session):
+    dbt.config(catalog='my_catalog')
+    return session.table('data')
+"#;
+        let path = PathBuf::from("test.py");
+        let suite = parse_python(source, &path).unwrap();
+        let result = analyze_python_file::<dbt_schemas::schemas::project::ModelConfig>(
+            &path,
+            source,
+            &suite,
+            DbtChecksum::default(),
+            None,
+            Some(path.clone()),
+            AdapterType::Databricks,
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(
+            result.config_calls[0].__warehouse_specific_config__.catalog,
+            Some("my_catalog".to_string())
+        );
+        assert_eq!(
+            result.config_calls[0]
+                .database
+                .clone()
+                .into_inner()
+                .flatten(),
+            None
+        );
+    }
+
+    /// Without per-adapter trees each `dbt.config()` call renames its own `catalog` raw.
+    #[test]
+    fn test_python_model_dbt_config_each_call_renames_catalog_on_databricks() {
+        let source = r#"
+def model(dbt, session):
+    dbt.config(database='d')
+    dbt.config(catalog='c')
+    return session.table('data')
+"#;
+        let path = PathBuf::from("test.py");
+        let suite = parse_python(source, &path).unwrap();
+        let result = analyze_python_file::<dbt_schemas::schemas::project::ModelConfig>(
+            &path,
+            source,
+            &suite,
+            DbtChecksum::default(),
+            None,
+            Some(path.clone()),
+            AdapterType::Databricks,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(
+            result.config_calls[1]
+                .database
+                .clone()
+                .into_inner()
+                .flatten(),
+            Some("c".to_string())
+        );
+        assert_eq!(
+            result.config_calls[1].__warehouse_specific_config__.catalog,
+            None
+        );
+    }
+
+    /// The same alias is inert on an adapter with no `_ALIASES` map (D1): `catalog` stays its
+    /// own field rather than being renamed to `database`.
+    #[test]
+    fn test_python_model_dbt_config_catalog_is_inert_on_snowflake() {
+        let source = r#"
+def model(dbt, session):
+    dbt.config(catalog='my_catalog')
+    return session.table('data')
+"#;
+        let path = PathBuf::from("test.py");
+        let suite = parse_python(source, &path).unwrap();
+        let result = analyze_python_file::<dbt_schemas::schemas::project::ModelConfig>(
+            &path,
+            source,
+            &suite,
+            DbtChecksum::default(),
+            None,
+            Some(path.clone()),
+            AdapterType::Snowflake,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(
+            result.config_calls[0].__warehouse_specific_config__.catalog,
+            Some("my_catalog".to_string())
+        );
+        assert_eq!(
+            result.config_calls[0]
+                .database
+                .clone()
+                .into_inner()
+                .flatten(),
+            None
+        );
+    }
+
+    /// Two keys in the same `dbt.config(...)` call that canonicalize to the same field is a
+    /// `DuplicateAliasError` in dbt-core (`Translator.translate_mapping`); Fusion must reject it
+    /// here too, mirroring `test_parse_config_inline_duplicate_alias_key_errors` for the
+    /// Jinja/SQL inline path.
+    #[test]
+    fn test_python_model_dbt_config_duplicate_alias_key_errors() {
+        let source = r#"
+def model(dbt, session):
+    dbt.config(catalog='a', database='b')
+    return session.table('data')
+"#;
+        let path = PathBuf::from("test.py");
+        let suite = parse_python(source, &path).unwrap();
+        let err = analyze_python_file::<dbt_schemas::schemas::project::ModelConfig>(
+            &path,
+            source,
+            &suite,
+            DbtChecksum::default(),
+            None,
+            Some(path.clone()),
+            AdapterType::Databricks,
+            false,
+        )
+        .unwrap_err();
+
+        assert!(format!("{err}").contains("both resolve to `database`"));
     }
 
     #[test]
@@ -629,9 +817,10 @@ def model(dbt, session):
             source,
             &suite,
             DbtChecksum::default(),
-            &IoArgs::default(),
             None,
             Some(path.clone()),
+            AdapterType::Snowflake,
+            false,
         )
         .unwrap();
 
@@ -654,9 +843,10 @@ def model(dbt, session):
             source,
             &suite,
             DbtChecksum::default(),
-            &IoArgs::default(),
             None,
             Some(path.clone()),
+            AdapterType::Snowflake,
+            false,
         )
         .unwrap();
 
@@ -678,9 +868,10 @@ def model(dbt, session):
             source,
             &suite,
             DbtChecksum::default(),
-            &IoArgs::default(),
             None,
             Some(path.clone()),
+            AdapterType::Snowflake,
+            false,
         )
         .unwrap();
 
@@ -710,9 +901,10 @@ def model(dbt, session):
             source,
             &suite,
             DbtChecksum::default(),
-            &IoArgs::default(),
             None,
             Some(path.clone()),
+            AdapterType::Snowflake,
+            false,
         )
         .unwrap();
 
@@ -743,17 +935,18 @@ def model(dbt, session):
             source,
             &suite,
             DbtChecksum::default(),
-            &IoArgs::default(),
             None,
             Some(path.clone()),
+            AdapterType::Snowflake,
+            false,
         )
         .unwrap();
 
         // dbt.config() sets config values but doesn't add them to config_keys_used
         assert!(result.config_keys_used.is_empty());
-        assert!(result.config.materialized.is_some());
-        assert!(result.config.tags.is_some());
-        assert!(result.config.meta.is_some());
+        assert!(result.config_calls[0].materialized.is_some());
+        assert!(result.config_calls[0].tags.is_some());
+        assert!(result.config_calls[0].meta.is_some());
     }
 
     #[test]
@@ -771,16 +964,17 @@ def model(dbt, session):
             source,
             &suite,
             DbtChecksum::default(),
-            &IoArgs::default(),
             None,
             Some(path.clone()),
+            AdapterType::Snowflake,
+            false,
         )
         .unwrap();
 
         // Both config calls should be processed but not added to config_keys_used
         assert!(result.config_keys_used.is_empty());
-        assert!(result.config.materialized.is_some());
-        assert!(result.config.tags.is_some());
+        assert!(result.config_calls[0].materialized.is_some());
+        assert!(result.config_calls[1].tags.is_some());
     }
 
     #[test]
@@ -797,9 +991,10 @@ def model(dbt, session):
             source,
             &suite,
             DbtChecksum::default(),
-            &IoArgs::default(),
             None,
             Some(path.clone()),
+            AdapterType::Snowflake,
+            false,
         );
 
         assert!(result.is_err());
@@ -825,9 +1020,10 @@ def model(dbt, session):
             source,
             &suite,
             DbtChecksum::default(),
-            &IoArgs::default(),
             None,
             Some(path.clone()),
+            AdapterType::Snowflake,
+            false,
         );
 
         assert!(result.is_err());
@@ -881,9 +1077,10 @@ def model(dbt, session):
             source,
             &suite,
             DbtChecksum::default(),
-            &IoArgs::default(),
             None,
             Some(path.clone()),
+            AdapterType::Snowflake,
+            false,
         )
         .unwrap();
 
@@ -918,8 +1115,8 @@ def model(dbt, session):
 
         // dbt.config() sets config values but doesn't add them to config_keys_used
         assert!(result.config_keys_used.is_empty());
-        assert!(result.config.materialized.is_some());
-        assert!(result.config.packages.is_some());
+        assert!(result.config_calls[0].materialized.is_some());
+        assert!(result.config_calls[0].packages.is_some());
     }
 
     /// Test config.get() extracts config keys
@@ -939,9 +1136,10 @@ def model(dbt, session):
             source,
             &suite,
             DbtChecksum::default(),
-            &IoArgs::default(),
             None,
             Some(path.clone()),
+            AdapterType::Snowflake,
+            false,
         )
         .unwrap();
 
@@ -968,9 +1166,10 @@ def model(dbt, session):
             source,
             &suite,
             DbtChecksum::default(),
-            &IoArgs::default(),
             None,
             Some(path.clone()),
+            AdapterType::Snowflake,
+            false,
         )
         .unwrap();
 
@@ -1022,9 +1221,10 @@ def model(dbt, fal):
             source,
             &suite,
             DbtChecksum::default(),
-            &IoArgs::default(),
             None,
             Some(path.clone()),
+            AdapterType::Snowflake,
+            false,
         )
         .unwrap();
 
@@ -1032,7 +1232,7 @@ def model(dbt, fal):
         assert_eq!(result.config_keys_used.len(), 1);
         assert!(result.config_keys_used.contains(&"my_var".to_string()));
         // dbt.config() sets the value in the config struct
-        assert!(result.config.materialized.is_some());
+        assert!(result.config_calls[0].materialized.is_some());
     }
 
     /// Test that ref() in variable names (not as a call) doesn't get extracted
@@ -1057,9 +1257,10 @@ def model(dbt, session):
             source,
             &suite,
             DbtChecksum::default(),
-            &IoArgs::default(),
             None,
             Some(path.clone()),
+            AdapterType::Snowflake,
+            false,
         );
 
         // Should fail because ref() is called with a variable, not a literal
@@ -1088,14 +1289,15 @@ def model(dbt, session):
             source,
             &suite,
             DbtChecksum::default(),
-            &IoArgs::default(),
             None,
             Some(path.clone()),
+            AdapterType::Snowflake,
+            false,
         )
         .unwrap();
 
         // No explicit materialization set, will use default (table)
-        assert!(result.config.materialized.is_none());
+        assert!(result.config_calls.is_empty());
     }
 
     /// Test custom materialization
@@ -1115,14 +1317,15 @@ def model(dbt, session):
             source,
             &suite,
             DbtChecksum::default(),
-            &IoArgs::default(),
             None,
             Some(path.clone()),
+            AdapterType::Snowflake,
+            false,
         )
         .unwrap();
 
         assert_eq!(
-            *result.config.materialized.as_ref().unwrap(),
+            *result.config_calls[0].materialized.as_ref().unwrap(),
             dbt_schemas::schemas::common::DbtMaterialization::Incremental
         );
     }
@@ -1153,9 +1356,10 @@ def model(dbt, session):
             source,
             &suite,
             DbtChecksum::default(),
-            &IoArgs::default(),
             None,
             Some(path.clone()),
+            AdapterType::Snowflake,
+            false,
         )
         .unwrap();
 
@@ -1191,16 +1395,17 @@ def model(dbt, session):
             source,
             &suite,
             DbtChecksum::default(),
-            &IoArgs::default(),
             None,
             Some(path.clone()),
+            AdapterType::Snowflake,
+            false,
         )
         .unwrap();
 
         // dbt.config() sets config values but doesn't add them to config_keys_used
         assert!(result.config_keys_used.is_empty());
         // The packages list should be in the config
-        assert!(result.config.packages.is_some());
+        assert!(result.config_calls[0].packages.is_some());
     }
 
     /// Test two-argument ref (package, model)
@@ -1218,9 +1423,10 @@ def model(dbt, session):
             source,
             &suite,
             DbtChecksum::default(),
-            &IoArgs::default(),
             None,
             Some(path.clone()),
+            AdapterType::Snowflake,
+            false,
         )
         .unwrap();
 
@@ -1245,15 +1451,16 @@ def model(dbt, session):
             source,
             &suite,
             DbtChecksum::default(),
-            &IoArgs::default(),
             None,
             Some(path.clone()),
+            AdapterType::Snowflake,
+            false,
         )
         .unwrap();
 
         // dbt.config() sets config values but doesn't add them to config_keys_used
         assert!(result.config_keys_used.is_empty());
-        assert!(result.config.tags.is_some());
+        assert!(result.config_calls[0].tags.is_some());
     }
 
     // =========================================================================
@@ -1276,9 +1483,10 @@ def model(dbt, session):
             source,
             &suite,
             DbtChecksum::default(),
-            &IoArgs::default(),
             None,
             Some(path.clone()),
+            AdapterType::Snowflake,
+            false,
         )
         .unwrap();
 
@@ -1303,9 +1511,10 @@ def model(dbt, session):
             source,
             &suite,
             DbtChecksum::default(),
-            &IoArgs::default(),
             None,
             Some(path.clone()),
+            AdapterType::Snowflake,
+            false,
         )
         .unwrap();
 
@@ -1330,9 +1539,10 @@ def model(dbt, session):
             source,
             &suite,
             DbtChecksum::default(),
-            &IoArgs::default(),
             None,
             Some(path.clone()),
+            AdapterType::Snowflake,
+            false,
         )
         .unwrap();
 
@@ -1359,9 +1569,10 @@ def model(dbt, session):
             source,
             &suite,
             DbtChecksum::default(),
-            &IoArgs::default(),
             None,
             Some(path.clone()),
+            AdapterType::Snowflake,
+            false,
         )
         .unwrap();
 
@@ -1386,9 +1597,10 @@ def model(dbt, session):
             source,
             &suite,
             DbtChecksum::default(),
-            &IoArgs::default(),
             None,
             Some(path.clone()),
+            AdapterType::Snowflake,
+            false,
         )
         .unwrap();
 
@@ -1420,9 +1632,10 @@ def model(dbt, _):
             source,
             &suite,
             DbtChecksum::default(),
-            &IoArgs::default(),
             None,
             Some(path.clone()),
+            AdapterType::Snowflake,
+            false,
         )
         .unwrap();
 
@@ -1476,9 +1689,10 @@ def model(dbt, session):
             source,
             &suite,
             DbtChecksum::default(),
-            &IoArgs::default(),
             None,
             Some(path.clone()),
+            AdapterType::Snowflake,
+            false,
         );
 
         assert!(result.is_err());
@@ -1504,9 +1718,10 @@ def model(dbt, session):
             source,
             &suite,
             DbtChecksum::default(),
-            &IoArgs::default(),
             None,
             Some(path.clone()),
+            AdapterType::Snowflake,
+            false,
         )
         .unwrap();
 
@@ -1531,9 +1746,10 @@ def model(dbt, session):
             source,
             &suite,
             DbtChecksum::default(),
-            &IoArgs::default(),
             None,
             Some(path.clone()),
+            AdapterType::Snowflake,
+            false,
         )
         .unwrap();
 
@@ -1559,9 +1775,10 @@ def model(dbt, session):
             source,
             &suite,
             DbtChecksum::default(),
-            &IoArgs::default(),
             None,
             Some(path.clone()),
+            AdapterType::Snowflake,
+            false,
         );
 
         assert!(result.is_err());

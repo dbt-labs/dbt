@@ -56,9 +56,9 @@
         {{ optional('with tag', dynamic_table.table_tag, quote_char='(', equals_char='') }}
         {{ optional('cluster by', dynamic_table.cluster_by, quote_char='(', equals_char='') }}
         {{ optional('immutable where', dynamic_table.immutable_where, quote_char='(', equals_char='') }}
-        as (
-            {{ sql }}
-        )
+    as (
+        {{ sql }}
+    )
 
 {%- endmacro %}
 
@@ -88,7 +88,7 @@
         {{ optional('initialization_warehouse', dynamic_table.snowflake_initialization_warehouse) }}
         {{ optional('external_volume', catalog_relation.external_volume, "'") }}
         catalog = 'SNOWFLAKE'  -- required, and always SNOWFLAKE for built-in Iceberg tables
-        base_location = '{{ catalog_relation.base_location }}'
+        {{ optional('base_location', catalog_relation.base_location, "'") }}
         {{ optional('iceberg_version', catalog_relation.iceberg_version) }}
         {{ optional('refresh_mode', dynamic_table.refresh_mode) }}
         {{ optional('initialize', dynamic_table.initialize) }}
@@ -101,8 +101,8 @@
         {{ optional('table_tag', dynamic_table.table_tag) }}
         {{ optional('cluster by', dynamic_table.cluster_by, quote_char='(', equals_char='') }}
         {{ optional('immutable where', dynamic_table.immutable_where, quote_char='(', equals_char='') }}
-        as (
-            {{ sql }}
-        )
+    as (
+        {{ sql }}
+    )
 
 {%- endmacro %}

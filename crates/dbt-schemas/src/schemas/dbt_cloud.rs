@@ -86,11 +86,18 @@ pub struct CloudCredentials {
 pub struct ResolvedCloudConfig {
     pub credentials: Option<CloudCredentials>,
     pub project_id: Option<String>,
+    /// dbt platform account id. Resolved independently of [`Self::credentials`],
+    /// which additionally requires a host and a token.
+    pub account_id: Option<String>,
     pub account_identifier: Option<String>,
     pub environment_id: Option<String>,
     pub defer_env_id: Option<String>,
     pub defer_job_id: Option<String>,
+    pub state_org_id: Option<String>,
     pub job_id: Option<String>,
+    /// `dbt-cloud.git-credentials` in dbt_project.yml: the project opted in to resolving
+    /// private packages with the user's own platform credentials.
+    pub git_credentials: bool,
 }
 
 #[cfg(test)]

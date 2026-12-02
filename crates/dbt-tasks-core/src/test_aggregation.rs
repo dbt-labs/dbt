@@ -1,12 +1,15 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use dbt_adapter_core::AdapterType;
 use dbt_common::constants::DBT_GENERIC_TESTS_DIR_NAME;
+use dbt_common::path::DbtPath;
 use dbt_common::string_utils::maybe_truncate_test_name;
 use dbt_common::{CodeLocationWithFile, ErrorCode, FsResult, fs_err, stdfs};
 use dbt_jinja_utils::jinja_arg_format::format_value_for_jinja;
 use dbt_schemas::schemas::InternalDbtNode;
+use dbt_schemas::schemas::InternalDbtNodeAttributes;
 use dbt_schemas::schemas::Nodes;
 use dbt_schemas::schemas::common::{DbtChecksum, Severity};
 use dbt_schemas::schemas::nodes::{DbtTest, TestMetadata};
@@ -33,6 +36,10 @@ pub struct GenericTest {
 pub struct GenericTestGroup {
     pub unique_id: String,
     pub name: String,
+    /// Generic test macro shared by every member of the group, e.g. `not_null`.
+    pub macro_name: String,
+    /// unique_id of the node the group's tests are attached to.
+    pub attached_node: String,
     pub aggregated_test: Arc<DbtTest>,
     pub member_tests: Vec<Arc<DbtTest>>,
     pub tests: Vec<GenericTest>,
@@ -50,7 +57,7 @@ pub struct GenericTestRelationships {
 
 #[derive(Debug, Default, Clone)]
 pub struct GenericTestAggregation {
-    pub groups: HashMap<String, Arc<GenericTestGroup>>,
+    pub groups: BTreeMap<String, Arc<GenericTestGroup>>,
     pub group_ids: HashMap<String, String>,
     pub relationships: GenericTestRelationships,
 }
@@ -65,14 +72,9 @@ impl GenericTestAggregation {
     }
 }
 
-fn is_aggregatable_test(test: &DbtTest) -> bool {
-    let Some(macro_name) = get_macro_name(test) else {
-        return false;
-    };
-
+fn has_safe_data_test_config(test: &DbtTest) -> bool {
     let config = &test.deprecated_config;
     let enabled = config.enabled.is_none_or(|enabled| enabled);
-    let eligible = matches!(macro_name.as_str(), "unique" | "not_null");
     let safe = config
         .fail_calc
         .as_deref()
@@ -94,17 +96,42 @@ fn is_aggregatable_test(test: &DbtTest) -> bool {
         && config.store_failures_as.is_none()
         && config.where_.is_none();
 
-    eligible && enabled && safe
+    enabled && safe
 }
 
-fn get_test_group_key(test: &DbtTest) -> Option<(String, String)> {
-    if !is_aggregatable_test(test) {
+fn is_data_test_aggregation_eligible(test: &DbtTest) -> bool {
+    get_macro_name(test)
+        .is_some_and(|macro_name| matches!(macro_name.as_str(), "unique" | "not_null"))
+        && has_safe_data_test_config(test)
+}
+
+/// True if the test resolves to dbt's built-in `test_<name>` macro (direct overrides only; dispatch targets not covered).
+fn depends_on_builtin_test_macro(test: &DbtTest, name: &str) -> bool {
+    // Built-in test macros are keyed `macro.dbt.test_<name>`.
+    let builtin = format!("macro.dbt.test_{name}");
+    test.__base_attr__.depends_on.macros.contains(&builtin)
+}
+
+pub fn is_data_test_static_analysis_eligible(test: &DbtTest) -> bool {
+    let Some(metadata) = test.__test_attr__.test_metadata.as_ref() else {
+        return false;
+    };
+    let eligible = matches!(
+        metadata.name.as_str(),
+        "unique" | "not_null" | "accepted_values"
+    ) && depends_on_builtin_test_macro(test, &metadata.name);
+
+    eligible && has_safe_data_test_config(test)
+}
+
+fn get_test_group_key(test: &DbtTest) -> Option<(String, String, AdapterType)> {
+    if !is_data_test_aggregation_eligible(test) {
         return None;
     }
 
     let resource_name = test.__test_attr__.attached_node.clone()?;
     let macro_name = get_macro_name(test)?;
-    Some((resource_name, macro_name))
+    Some((resource_name, macro_name, test.node_adapter()))
 }
 
 /// Generates test group name using the same conventions as persist_generic_data_tests.
@@ -158,7 +185,7 @@ pub fn normalize_column_name(column_name: &str) -> String {
 }
 
 fn create_generic_test_relationships(
-    test_groups: &HashMap<String, Arc<GenericTestGroup>>,
+    test_groups: &BTreeMap<String, Arc<GenericTestGroup>>,
 ) -> GenericTestRelationships {
     let mut relationships = GenericTestRelationships::default();
 
@@ -193,37 +220,47 @@ fn create_generic_test_relationships(
 
 /// Create test aggregation from resolved nodes and the current schedule.
 ///
-/// Only selected, enabled generic column tests are considered.
+/// Only selected, enabled generic column tests are considered. A lakecompute test is left out
+/// unless the default adapter is lakecompute.
 pub fn create_generic_test_aggregation(
     io: &dbt_common::io_args::IoArgs,
     schedule: &dbt_dag::schedule::Schedule<String>,
     nodes: &Nodes,
     execute: Execute,
+    default_adapter: AdapterType,
 ) -> FsResult<Option<GenericTestAggregation>> {
     if execute != Execute::Remote {
         return Ok(None);
     }
 
-    // Collect eligible tests keyed by (attached_node, macro_name)
-    let mut grouped_tests: HashMap<(String, String), Vec<Arc<DbtTest>>> = HashMap::new();
+    // Collect eligible tests keyed by (attached_node, macro_name, adapter)
+    let mut grouped_tests: HashMap<(String, String, AdapterType), Vec<Arc<DbtTest>>> =
+        HashMap::new();
 
     for unique_id in &schedule.selected_nodes {
         let Some(test) = nodes.tests.get(unique_id) else {
             continue;
         };
-        let Some((resource_name, macro_name)) = get_test_group_key(test) else {
+        // A lakecompute test runs only on the compute platform, which a batch never reaches;
+        // on a lakecompute default the batch keeps running Remote.
+        if test.node_adapter() == AdapterType::LakeCompute
+            && default_adapter != AdapterType::LakeCompute
+        {
+            continue;
+        }
+        let Some(group_key) = get_test_group_key(test) else {
             continue;
         };
         grouped_tests
-            .entry((resource_name, macro_name))
+            .entry(group_key)
             .or_default()
             .push(test.clone());
     }
 
-    let mut groups: HashMap<String, Arc<GenericTestGroup>> = HashMap::new();
+    let mut groups: BTreeMap<String, Arc<GenericTestGroup>> = BTreeMap::new();
     let mut group_ids = HashMap::new();
 
-    for ((resource_name, macro_name), member_tests) in grouped_tests {
+    for ((resource_name, macro_name, adapter), member_tests) in grouped_tests {
         // Too few to aggregate
         if member_tests.len() < 2 {
             continue;
@@ -247,9 +284,14 @@ pub fn create_generic_test_aggregation(
             tests.push(test);
         }
 
+        // A batch off the default adapter names it, so batches split by adapter keep distinct ids.
+        let mut resource_name_display = resource_name.replace('.', "_");
+        if adapter != default_adapter {
+            resource_name_display = format!("{resource_name_display}_{adapter}");
+        }
         let group_name = get_group_name(
             &format!("aggregated_{macro_name}"),
-            &resource_name.replace('.', "_"),
+            &resource_name_display,
             &column_names,
         );
         let group_id = format!(
@@ -265,6 +307,8 @@ pub fn create_generic_test_aggregation(
         let group = GenericTestGroup {
             unique_id: group_id.clone(),
             name: group_name.clone(),
+            macro_name,
+            attached_node: resource_name,
             aggregated_test: Arc::new(aggregated_test),
             tests: tests.clone(),
             member_tests: member_tests.clone(),
@@ -317,7 +361,7 @@ fn create_aggregated_test(
         )
     })?;
     let mut kwargs = template_metadata.kwargs.clone();
-    kwargs.insert(
+    kwargs.insert_sorted(
         "column_names".to_string(),
         dbt_yaml::Value::Sequence(
             columns
@@ -346,9 +390,9 @@ fn create_aggregated_test(
 
     test.__common_attr__.name = test_group_name.to_string();
     test.__common_attr__.unique_id = test_group_id.to_string();
-    test.__common_attr__.path = path;
-    test.__common_attr__.original_file_path = absolute_path.clone();
-    test.manifest_original_file_path = absolute_path;
+    test.__common_attr__.path = DbtPath::from(path);
+    test.__common_attr__.original_file_path = DbtPath::from(&absolute_path);
+    test.manifest_original_file_path = DbtPath::from(&absolute_path);
     test.__common_attr__.raw_code = Some(raw_code.clone());
     test.__common_attr__.checksum = DbtChecksum::hash(raw_code.trim().as_bytes());
     test.__common_attr__.fqn = vec![
@@ -395,7 +439,7 @@ fn build_aggregated_raw_code(
             e
         )
     })?;
-    let jinja_set_vars = std::collections::BTreeMap::new();
+    let jinja_set_vars = BTreeMap::new();
     let model_arg = format_value_for_jinja(&model_json, &jinja_set_vars);
     let column_names_arg = format_value_for_jinja(&column_names_json, &jinja_set_vars);
     let alias_arg = serde_json::to_string(alias).expect("string serialization should not fail");
@@ -408,7 +452,7 @@ fn build_aggregated_raw_code(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
+    use indexmap::IndexMap;
 
     use dbt_schemas::schemas::common::StoreFailuresAs;
     use dbt_schemas::schemas::nodes::{DbtTestAttr, Nodes};
@@ -420,12 +464,15 @@ mod tests {
         test.__common_attr__.package_name = "pkg".to_string();
         test.__base_attr__.schema = "dbt_test__audit".to_string();
         test.__base_attr__.alias = unique_id.replace('.', "_");
+        // Represent a built-in generic test: its resolved macro is dbt's `test_<name>`.
+        test.__base_attr__.depends_on.macros = vec![format!("macro.dbt.test_{macro_name}")];
         test.__test_attr__ = DbtTestAttr {
             column_name: Some(column_name.to_string()),
             attached_node: Some("model.pkg.orders".to_string()),
+            test_subject_unique_id: Some("model.pkg.orders".to_string()),
             test_metadata: Some(TestMetadata {
                 name: macro_name.to_string(),
-                kwargs: BTreeMap::from([
+                kwargs: IndexMap::from([
                     (
                         "column_name".to_string(),
                         dbt_yaml::Value::string(column_name.to_string()),
@@ -516,6 +563,55 @@ mod tests {
         );
     }
 
+    /// Group iteration order reaches `Schedule::sorted_nodes` and therefore the order of
+    /// console result lines, so it must not depend on how the groups were inserted.
+    #[test]
+    fn aggregation_groups_iterate_in_sorted_group_id_order() {
+        let mut tests = Vec::new();
+        for model in ["orders", "customers", "payments", "products"] {
+            for macro_name in ["not_null", "unique"] {
+                for column in ["id", "code"] {
+                    let mut test = test_node(
+                        &format!("test.pkg.{macro_name}_{model}_{column}"),
+                        macro_name,
+                        column,
+                    );
+                    test.__test_attr__.attached_node = Some(format!("model.pkg.{model}"));
+                    resolved_default_config(&mut test);
+                    tests.push(test);
+                }
+            }
+        }
+
+        let (schedule, nodes) = schedule_and_nodes(tests);
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let io = dbt_common::io_args::IoArgs {
+            out_dir: temp_dir.path().to_path_buf(),
+            ..Default::default()
+        };
+
+        let aggregation = create_generic_test_aggregation(
+            &io,
+            &schedule,
+            &nodes,
+            Execute::Remote,
+            AdapterType::Snowflake,
+        )
+        .expect("aggregation")
+        .expect("aggregated groups");
+
+        // 4 models x 2 macros, each with 2 member columns.
+        let group_ids: Vec<String> = aggregation.groups.keys().cloned().collect();
+        assert_eq!(group_ids.len(), 8);
+
+        let mut sorted_group_ids = group_ids.clone();
+        sorted_group_ids.sort();
+        assert_eq!(
+            group_ids, sorted_group_ids,
+            "groups must iterate in sorted group-id order"
+        );
+    }
+
     #[test]
     fn resolved_default_config_tests_aggregate() {
         for macro_name in ["not_null", "unique"] {
@@ -531,8 +627,8 @@ mod tests {
             );
             resolved_default_config(&mut test_a);
             resolved_default_config(&mut test_b);
-            assert!(is_aggregatable_test(&test_a));
-            assert!(is_aggregatable_test(&test_b));
+            assert!(is_data_test_aggregation_eligible(&test_a));
+            assert!(is_data_test_aggregation_eligible(&test_b));
 
             let (schedule, nodes) = schedule_and_nodes(vec![test_a, test_b]);
             let temp_dir = tempfile::tempdir().expect("temp dir");
@@ -541,10 +637,15 @@ mod tests {
                 ..Default::default()
             };
 
-            let aggregation =
-                create_generic_test_aggregation(&io, &schedule, &nodes, Execute::Remote)
-                    .expect("aggregation")
-                    .expect("aggregated group");
+            let aggregation = create_generic_test_aggregation(
+                &io,
+                &schedule,
+                &nodes,
+                Execute::Remote,
+                AdapterType::Snowflake,
+            )
+            .expect("aggregation")
+            .expect("aggregated group");
             assert_eq!(aggregation.groups.len(), 1);
 
             let group = aggregation.groups.values().next().expect("group");
@@ -557,6 +658,53 @@ mod tests {
                 .join(format!("{}.sql", group.name));
             assert!(aggregated_sql.exists());
         }
+    }
+
+    #[test]
+    fn lake_compute_tests_aggregate_only_on_a_lake_compute_default() {
+        let tests_on = |adapter: AdapterType| {
+            ["id", "email"]
+                .into_iter()
+                .map(|column| {
+                    let mut test = test_node(
+                        &format!("test.pkg.not_null_orders_{column}"),
+                        "not_null",
+                        column,
+                    );
+                    test.__base_attr__.adapter = adapter;
+                    resolved_default_config(&mut test);
+                    test
+                })
+                .collect::<Vec<_>>()
+        };
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let io = dbt_common::io_args::IoArgs {
+            out_dir: temp_dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let aggregate = |tests: Vec<DbtTest>, default_adapter: AdapterType| {
+            let (schedule, nodes) = schedule_and_nodes(tests);
+            create_generic_test_aggregation(
+                &io,
+                &schedule,
+                &nodes,
+                Execute::Remote,
+                default_adapter,
+            )
+            .expect("aggregation")
+        };
+
+        assert!(aggregate(tests_on(AdapterType::LakeCompute), AdapterType::DuckDB).is_none());
+
+        let aggregation = aggregate(tests_on(AdapterType::LakeCompute), AdapterType::LakeCompute)
+            .expect("aggregated group on a lakecompute default");
+        assert_eq!(aggregation.groups.len(), 1);
+        let group = aggregation.groups.values().next().expect("group");
+        assert_eq!(group.member_tests.len(), 2);
+
+        let aggregation = aggregate(tests_on(AdapterType::DuckDB), AdapterType::Snowflake)
+            .expect("aggregated group of non-lakecompute tests");
+        assert_eq!(aggregation.groups.len(), 1);
     }
 
     #[test]
@@ -595,10 +743,112 @@ mod tests {
             resolved_default_config(&mut test);
             mutate(&mut test);
             assert!(
-                !is_aggregatable_test(&test),
+                !is_data_test_aggregation_eligible(&test),
                 "{name} should make the test ineligible"
             );
         }
+    }
+
+    #[test]
+    fn accepted_values_is_only_eligible_for_static_analysis() {
+        let mut test = test_node(
+            "test.pkg.accepted_values_orders_status",
+            "accepted_values",
+            "status",
+        );
+        resolved_default_config(&mut test);
+
+        assert!(is_data_test_static_analysis_eligible(&test));
+        assert!(!is_data_test_aggregation_eligible(&test));
+        assert!(get_test_group_key(&test).is_none());
+    }
+
+    #[test]
+    fn custom_config_prevents_accepted_values_static_analysis() {
+        let cases: Vec<(&str, fn(&mut DbtTest))> = vec![
+            ("severity", |test| {
+                test.deprecated_config.severity = Some(Severity::Warn)
+            }),
+            ("fail_calc", |test| {
+                test.deprecated_config.fail_calc = Some("sum(failures)".to_string())
+            }),
+            ("error_if", |test| {
+                test.deprecated_config.error_if = Some("> 10".to_string())
+            }),
+            ("warn_if", |test| {
+                test.deprecated_config.warn_if = Some("> 0".to_string())
+            }),
+            ("limit", |test| test.deprecated_config.limit = Some(1)),
+            ("where", |test| {
+                test.deprecated_config.where_ = Some("status is not null".to_string())
+            }),
+            ("store_failures", |test| {
+                test.deprecated_config.store_failures = Some(false)
+            }),
+            ("store_failures_as", |test| {
+                test.deprecated_config.store_failures_as = Some(StoreFailuresAs::Table)
+            }),
+        ];
+
+        for (name, mutate) in cases {
+            let mut test = test_node(
+                &format!("test.pkg.accepted_values_orders_{name}"),
+                "accepted_values",
+                "status",
+            );
+            resolved_default_config(&mut test);
+            mutate(&mut test);
+            assert!(
+                !is_data_test_static_analysis_eligible(&test),
+                "{name} should make the test ineligible"
+            );
+        }
+    }
+
+    #[test]
+    fn static_analysis_eligibility_requires_builtin_test_macro() {
+        // Build a safe-config test node whose resolved macro dependency is `dep`.
+        // Note: namespace is no longer consulted; the depends_on id alone decides.
+        let make = |name: &str, dep: String| {
+            let mut test = test_node("test.pkg.orders_status", name, "status");
+            resolved_default_config(&mut test);
+            test.__base_attr__.depends_on.macros = vec![dep];
+            test
+        };
+
+        for name in ["accepted_values", "unique", "not_null"] {
+            // 1. Built-in macro (macro.dbt.test_<name>) is eligible.
+            let builtin = make(name, format!("macro.dbt.test_{name}"));
+            assert!(
+                is_data_test_static_analysis_eligible(&builtin),
+                "built-in {name} should be eligible"
+            );
+
+            // 2. Root-project override (no package prefix) is not eligible.
+            let overridden = make(name, format!("macro.my_project.test_{name}"));
+            assert!(
+                !is_data_test_static_analysis_eligible(&overridden),
+                "overridden {name} should not be eligible"
+            );
+        }
+
+        // 3. Namespaced package version (e.g. dbt_utils) is not eligible.
+        let namespaced = make(
+            "accepted_values",
+            "macro.dbt_utils.test_accepted_values".to_string(),
+        );
+        assert!(
+            !is_data_test_static_analysis_eligible(&namespaced),
+            "namespaced accepted_values should not be eligible"
+        );
+
+        // 4. Empty depends_on.macros: conservative fallback, not eligible.
+        let mut empty = make("accepted_values", String::new());
+        empty.__base_attr__.depends_on.macros = Vec::new();
+        assert!(
+            !is_data_test_static_analysis_eligible(&empty),
+            "unconfirmable built-in should not be eligible"
+        );
     }
 
     #[test]
@@ -616,8 +866,14 @@ mod tests {
             ..Default::default()
         };
 
-        let aggregation = create_generic_test_aggregation(&io, &schedule, &nodes, Execute::Remote)
-            .expect("aggregation");
+        let aggregation = create_generic_test_aggregation(
+            &io,
+            &schedule,
+            &nodes,
+            Execute::Remote,
+            AdapterType::Snowflake,
+        )
+        .expect("aggregation");
         assert!(aggregation.is_none());
     }
 }

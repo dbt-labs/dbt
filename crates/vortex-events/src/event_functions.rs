@@ -1,7 +1,9 @@
-use dbt_common::collections::DashMap;
+use dbt_common::collections::SccHashMap;
+use dbt_common::io_args::StaticAnalysisKind;
+use dbt_common::telemetry_command::TelemetryCommand;
 use dbt_common::{
     DiscreteEventEmitter, FsResult,
-    stats::{NodeStatus, Stat},
+    stats::{ExecutionMetrics, NodeStatus, Stat},
 };
 use dbt_env::env::InternalEnv;
 use dbt_jinja_utils::invocation_args::InvocationArgs;
@@ -9,11 +11,11 @@ use dbt_schemas::{
     schemas::{InternalDbtNodeAttributes, ResolvedCloudConfig},
     state::ResolverState,
 };
-pub use proto_rust::v1::public::events::fusion::LoginType;
 use proto_rust::v1::public::events::fusion::{
     AdapterInfo, AdapterInfoV2, Invocation, InvocationEnv, Login, PackageInstall, ResourceCounts,
-    RunModel,
+    RunCheck, RunModel, StaticAnalysisInvocation,
 };
+pub use proto_rust::v1::public::events::fusion::{LoginErrorCode, LoginType};
 use proto_rust::v1::public::fields::core_types::ObservabilityMetric;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -21,7 +23,7 @@ use std::fs;
 use std::path::Path;
 use uuid::Uuid;
 
-use vortex_client::client::{log_proto, log_proto_and_shutdown};
+use dbt_vortex::{log_proto, log_proto_and_shutdown};
 
 /// Structure for the .user.yml file format: {id: <uuid>}
 #[derive(Debug, Serialize, Deserialize)]
@@ -36,47 +38,70 @@ pub fn noop_event_emitter() -> Box<dyn DiscreteEventEmitter> {
 struct NoopEventEmitter;
 
 impl DiscreteEventEmitter for NoopEventEmitter {
-    fn invocation_start_event(
-        &self,
-        _invocation_id: &Uuid,
-        _root_project_name: &str,
-        _profile_path: Option<&Path>,
-        _command: String,
-    ) {
+    fn configure(&mut self, _send_anonymous_usage_stats: bool) {
         // No-op implementation
     }
 
     fn dbt_distribution(&self) -> &'static str {
         ""
     }
+
+    fn invocation_start_event(
+        &self,
+        _invocation_id: &Uuid,
+        _root_project_name: &str,
+        _profile_path: Option<&Path>,
+        _command: TelemetryCommand,
+    ) {
+        // No-op implementation
+    }
 }
 
-pub fn fusion_sa_event_emitter(
-    enabled: bool,
+pub fn default_event_emitter(
+    enabled: Option<bool>,
     dbt_distribution: &'static str,
 ) -> Box<dyn DiscreteEventEmitter> {
-    Box::new(FusionSaEventEmitter {
+    Box::new(DefaultEventEmitter {
         enabled,
         dbt_distribution,
     })
 }
 
 /// Source-available implementation of the DiscreteEventEmitter.
-struct FusionSaEventEmitter {
-    enabled: bool,
+struct DefaultEventEmitter {
+    enabled: Option<bool>,
     dbt_distribution: &'static str,
 }
 
-impl DiscreteEventEmitter for FusionSaEventEmitter {
+impl DiscreteEventEmitter for DefaultEventEmitter {
+    fn configure(&mut self, send_anonymous_usage_stats: bool) {
+        self.enabled = Some(send_anonymous_usage_stats);
+    }
+
+    fn dbt_distribution(&self) -> &'static str {
+        self.dbt_distribution
+    }
+
     fn invocation_start_event(
         &self,
         invocation_id: &Uuid,
         root_project_name: &str,
         profile_path: Option<&Path>,
-        command: String,
+        command: TelemetryCommand,
     ) {
-        if !self.enabled {
-            return;
+        match self.enabled {
+            Some(explicitly_enabled) => {
+                if !explicitly_enabled {
+                    return; // disabled, do nothing
+                }
+            }
+            None => {
+                debug_assert!(
+                    false,
+                    "DiscreteEventEmitter must be configured with `configure()` before use"
+                );
+                return; // not explicitly configured, do nothing on release builds
+            }
         }
         let env = InternalEnv::global();
         // Some commands don't load dbt_project
@@ -99,8 +124,9 @@ impl DiscreteEventEmitter for FusionSaEventEmitter {
             project_id,
             //  user_id - UUID generated to identify a unique user (~/.dbt/.user.yml)
             user_id: profile_path.map(get_user_id).unwrap_or_default(),
-            //  command - full string of the command that was run
-            command,
+            //  command - subcommand name (dbt-core: `flags.WHICH`). Extension commands
+            //  append their arguments, with path values hashed.
+            command: command.event_value().to_string(),
             //  result_type - ok/error.
             //  only provided on invocation_end
             result_type: "".to_string(),
@@ -110,6 +136,9 @@ impl DiscreteEventEmitter for FusionSaEventEmitter {
             distribution: self.dbt_distribution.to_string(),
             //  enrichment - toggle enrichment of message by vortex
             enrichment: None,
+            common_context: None,
+            //  node_count - only provided on invocation_end
+            node_count: 0,
         };
 
         let _ = log_proto(message);
@@ -125,13 +154,10 @@ impl DiscreteEventEmitter for FusionSaEventEmitter {
             environment,
             // This field is a toggle to enable enrichment of the message by the Vortex service.
             enrichment: None,
+            common_context: None,
         };
 
         let _ = log_proto(message);
-    }
-
-    fn dbt_distribution(&self) -> &'static str {
-        self.dbt_distribution
     }
 }
 
@@ -151,6 +177,7 @@ pub fn build_result_string(result: &FsResult<()>) -> String {
 pub fn invocation_end_event(
     invocation_id: String,
     result_string: String,
+    node_count: i32,
     dbt_distribution: &str,
     shutdown: bool,
 ) {
@@ -180,6 +207,9 @@ pub fn invocation_end_event(
         distribution: dbt_distribution.to_string(),
         //  enrichment - toggle enrichment of message by vortex
         enrichment: None,
+        common_context: None,
+        //  node_count - selected nodes the run executes, not counting ephemeral models
+        node_count,
     };
 
     if shutdown {
@@ -204,17 +234,20 @@ pub fn invocation_end_event(
 #[allow(clippy::too_many_arguments)]
 pub fn run_model_event(
     invocation_id: String,
-    run_stats: &DashMap<String, Stat>,
+    run_stats: &SccHashMap<String, Stat>,
     node: &dyn InternalDbtNodeAttributes,
     maybe_incremental_strategy: Option<String>,
+    snapshot_strategy: Option<String>,
     is_contract_enforced: bool,
     has_group: bool,
     table_format: Option<String>,
     catalog_name: Option<String>,
     catalog_type: Option<String>,
+    compute_mode: String,
+    execution_metrics: Option<ExecutionMetrics>,
 ) {
     let unique_id = node.unique_id();
-    if !run_stats.contains_key(&unique_id) {
+    let Some(stat) = run_stats.read_sync(unique_id, |_, stat| stat.clone()) else {
         // Seeds are expected to not have stats. Any other node type missing
         // stats indicates a bug (see PR #9146 regression).
         debug_assert!(
@@ -222,8 +255,7 @@ pub fn run_model_event(
             "run_stats missing for non-seed node {unique_id} — telemetry will be skipped"
         );
         return;
-    }
-    let stat = run_stats.get(&unique_id).unwrap();
+    };
     let access = node
         .get_access()
         .as_ref()
@@ -267,6 +299,10 @@ pub fn run_model_event(
             skipped = true;
             skipped_reason = "reused_cloned_from_cache_still_fresh".to_string();
         }
+        NodeStatus::StaticallyCheckedDataTest => {
+            skipped = true;
+            skipped_reason = "statically_checked_data_test".to_string();
+        }
         NodeStatus::NoOp => {
             skipped = true;
             skipped_reason = "no-op".to_string();
@@ -280,10 +316,6 @@ pub fn run_model_event(
         invocation_id,
         // REQUIRED  event_id - unique identifier for this event (uuid)
         event_id: Uuid::new_v4().to_string(),
-        // Numerical index of the model being run in this invocation
-        index: 0,
-        // Total number of models being run in this invocation
-        total: 0,
         // the time it took for a model to execute in seconds
         execution_time: stat.get_duration().as_secs_f64(),
         // success or failure status of that model's run
@@ -323,6 +355,13 @@ pub fn run_model_event(
         table_format: table_format.unwrap_or_default(),
         catalog_name: catalog_name.unwrap_or_default(),
         catalog_type: catalog_type.unwrap_or_default(),
+        common_context: None,
+        compute_mode,
+        rows_affected: execution_metrics.and_then(|m| m.rows_affected),
+        snapshot_strategy: snapshot_strategy.unwrap_or_default(),
+        bytes_processed: execution_metrics.and_then(|m| m.bytes_processed),
+        bytes_billed: execution_metrics.and_then(|m| m.bytes_billed),
+        slot_ms: execution_metrics.and_then(|m| m.slot_ms),
     };
 
     let _ = log_proto(message);
@@ -398,6 +437,7 @@ pub fn package_install_event(invocation_id: String, name: String, version: Strin
         version,
         // This field is a toggle to enable enrichment of the message by the Vortex service.
         enrichment: None,
+        common_context: None,
     };
 
     let _ = log_proto(message);
@@ -416,19 +456,24 @@ pub fn resource_counts_event(
     let operation_count = (resolved_state.operations.on_run_start.len()
         + resolved_state.operations.on_run_end.len()) as i32;
     let analysis_count = resolved_state.nodes.analyses.len() as i32;
-    // We need to add functions to ResourceCounts proto
-    let _function_count = resolved_state.nodes.functions.len() as i32;
+    // Disabled functions stay in `nodes.functions` (as in dbt-core's
+    // `manifest.functions`), so count only enabled ones, like the other counts.
+    let function_count = resolved_state
+        .nodes
+        .functions
+        .values()
+        .filter(|function| function.deprecated_config.enabled != Some(false))
+        .count() as i32;
 
     let source_count = resolved_state.nodes.sources.len() as i32;
     let macro_count = resolved_state.macros.macros.len() as i32;
     let group_count = resolved_state.nodes.groups.len() as i32;
     let unit_test_count = resolved_state.nodes.unit_tests.len() as i32;
     let exposure_count = resolved_state.nodes.exposures.len() as i32;
-
-    // to-be-implemented
-    let metric_count = 0;
-    let semantic_model_count = 0;
-    let saved_query_count = 0;
+    let check_count = resolved_state.nodes.checks.len() as i32;
+    let metric_count = resolved_state.nodes.metrics.len() as i32;
+    let semantic_model_count = resolved_state.nodes.semantic_models.len() as i32;
+    let saved_query_count = resolved_state.nodes.saved_queries.len() as i32;
 
     let message = ResourceCounts {
         // REQUIRED invocation_id - globally unique identifier
@@ -465,8 +510,13 @@ pub fn resource_counts_event(
         saved_queries: saved_query_count,
         // total count of catalogs in the project.
         catalogs: catalog_count,
+        // total count of checks in the project.
+        checks: check_count,
+        // total count of functions in the project.
+        functions: function_count,
         // This field is a toggle to enable enrichment of the message by the Vortex service.
         enrichment: None,
+        common_context: None,
     };
 
     let _ = log_proto(message);
@@ -487,6 +537,7 @@ pub fn adapter_info_event(invocation_id: String, adapter_type: String, adapter_u
         adapter_unique_id,
         // This field is a toggle to enable enrichment of the message by the Vortex service.
         enrichment: None,
+        common_context: None,
     };
 
     let _ = log_proto(message);
@@ -515,6 +566,7 @@ pub fn adapter_info_v2_event() {
         model_adapter_details: HashMap::new(),
         // This field is a toggle to enable enrichment of the message by the Vortex service.
         enrichment: None,
+        common_context: None,
     };
 
     let _ = log_proto(message);
@@ -611,11 +663,15 @@ fn discover_project_id() -> Option<String> {
 /// on success it comes directly from the new session; on failure it can be
 /// read from the cached session on disk so that expired-JWT identity fields
 /// are still populated.
+///
+/// `error_code`/`error_message` should be populated whenever `success` is `false`.
 pub fn login_event(
     invocation_id: &Uuid,
     success: bool,
     login_type: LoginType,
     access_token: Option<&str>,
+    error_code: Option<LoginErrorCode>,
+    error_message: Option<String>,
 ) {
     let claims = access_token.and_then(extract_login_jwt_claims);
     let c = claims.as_ref();
@@ -637,6 +693,81 @@ pub fn login_event(
         platform_user_id: c.and_then(|x| x.platform_user_id),
         platform_account_id: c.and_then(|x| x.platform_account_id),
         platform_account_identifier: c.and_then(|x| x.platform_account_identifier.clone()),
+        error_code: error_code.map(|c| c as i32),
+        error_message,
+        common_context: None,
+    };
+
+    let _ = log_proto(message);
+}
+
+pub fn static_analysis_propagation_event(
+    invocation_id: String,
+    project_id: String,
+    max_sa_level: Option<StaticAnalysisKind>,
+    source: &str,
+    strict_count: usize,
+    baseline_count: usize,
+    off_count: usize,
+) {
+    let max_static_analysis_level = match max_sa_level {
+        Some(StaticAnalysisKind::Strict | StaticAnalysisKind::On | StaticAnalysisKind::Unsafe) => {
+            "strict".to_string()
+        }
+        Some(StaticAnalysisKind::Baseline) => "baseline".to_string(),
+        Some(StaticAnalysisKind::Off) => "off".to_string(),
+        None => "".to_string(),
+    };
+
+    let message = StaticAnalysisInvocation {
+        enrichment: None,
+        event_id: Uuid::new_v4().to_string(),
+        invocation_id,
+        project_id,
+        max_static_analysis_level,
+        source: source.to_string(),
+        strict_node_count: strict_count as i32,
+        baseline_node_count: baseline_count as i32,
+        off_node_count: off_count as i32,
+        common_context: None,
+    };
+
+    let _ = log_proto(message);
+}
+
+/// One project check's result, as reported to telemetry by [`run_check_event`].
+pub struct RunCheckEventArgs<'a> {
+    pub invocation_id: String,
+    pub unique_id: &'a str,
+    /// `pass` | `fail` | `warn` | `error` | `skipped`.
+    pub status: &'a str,
+    /// `error` | `warn`.
+    pub severity: &'a str,
+    /// Why the check was skipped or errored; `None` for `pass` | `fail` | `warn`.
+    pub reason: Option<&'a str>,
+    /// How the node selection bore on the check's rows: `none` | `applied` | `ignored` | `unknown`.
+    pub selection: &'a str,
+    pub violations: Option<u64>,
+    pub execution_time: f64,
+}
+
+/// Emit one `RunCheck` event for a single project check, including one that did not run.
+pub fn run_check_event(args: RunCheckEventArgs<'_>) {
+    let message = RunCheck {
+        enrichment: None,
+        event_id: Uuid::new_v4().to_string(),
+        invocation_id: args.invocation_id,
+        // MD5 hash of the unique_id, matching RunModel's `model_id`.
+        check_id: format!("{:x}", md5::compute(args.unique_id)),
+        status: args.status.to_string(),
+        severity: args.severity.to_string(),
+        violations: args
+            .violations
+            .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
+        execution_time: args.execution_time,
+        reason: args.reason.unwrap_or_default().to_string(),
+        selection: args.selection.to_string(),
+        common_context: None,
     };
 
     let _ = log_proto(message);

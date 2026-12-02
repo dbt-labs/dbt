@@ -205,6 +205,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::hint;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -212,8 +213,6 @@ use serde::ser::{Serialize, Serializer};
 
 use crate::error::{Error, ErrorKind};
 use crate::listener::RenderingEventListener;
-use crate::utils::OnDrop;
-use crate::value::ops::as_f64;
 use crate::value::serialize::transform;
 use crate::vm::State;
 use crate::{functions, UndefinedBehavior};
@@ -230,10 +229,12 @@ pub(crate) mod argtypes;
 #[cfg(feature = "deserialization")]
 mod deserialize;
 pub mod function_object;
+pub mod introspective;
 pub(crate) mod merge_object;
 pub(crate) mod namespace_object;
 mod object;
 pub(crate) mod ops;
+mod overlay_map;
 mod serialize;
 #[cfg(feature = "key_interning")]
 mod string_interning;
@@ -241,6 +242,7 @@ mod string_interning;
 #[cfg(feature = "deserialization")]
 pub use self::deserialize::ViaDeserialize;
 use self::mutable_map::MutableMap;
+pub use self::overlay_map::OverlayMap;
 
 // We use in-band signalling to roundtrip some internal values.  This is
 // not ideal but unfortunately there is no better system in serde today.
@@ -321,21 +323,35 @@ pub(crate) fn value_optimization() -> impl Drop {
     }
     #[cfg(not(feature = "key_interning"))]
     {
-        OnDrop::new(|| {})
+        crate::utils::OnDrop::new(|| {})
     }
 }
 
-fn mark_internal_serialization() -> impl Drop {
+/// Restores the internal serialization flag on drop.
+///
+/// The guard and its drop are kept out of line so they are not copied into
+/// every `Value::from_serialize` instantiation.
+struct InternalSerializationGuard {
+    old: bool,
+}
+
+impl Drop for InternalSerializationGuard {
+    #[inline(never)]
+    fn drop(&mut self) {
+        if !self.old {
+            INTERNAL_SERIALIZATION.with(|flag| flag.set(false));
+        }
+    }
+}
+
+#[inline(never)]
+fn mark_internal_serialization() -> InternalSerializationGuard {
     let old = INTERNAL_SERIALIZATION.with(|flag| {
         let old = flag.get();
         flag.set(true);
         old
     });
-    OnDrop::new(move || {
-        if !old {
-            INTERNAL_SERIALIZATION.with(|flag| flag.set(false));
-        }
-    })
+    InternalSerializationGuard { old }
 }
 
 /// Describes the kind of value.
@@ -401,7 +417,7 @@ pub(crate) enum StringType {
 /// This is used for `i128`/`u128` in the value repr to avoid
 /// the excessive 16 byte alignment.
 #[derive(Copy)]
-#[repr(packed)]
+#[repr(C, packed)]
 pub(crate) struct Packed<T: Copy>(pub T);
 
 impl<T: Copy> Clone for Packed<T> {
@@ -414,7 +430,7 @@ impl<T: Copy> Clone for Packed<T> {
 ///
 /// Logic: Value is 24 bytes. 1 byte is for the discriminant. One byte is
 /// needed for the small str length.
-const SMALL_STR_CAP: usize = 22;
+pub(crate) const SMALL_STR_CAP: usize = 22;
 
 /// Helper to store string data inline.
 #[derive(Clone)]
@@ -427,20 +443,36 @@ impl SmallStr {
     pub fn try_new(s: &str) -> Option<SmallStr> {
         let len = s.len();
         if len <= SMALL_STR_CAP {
-            let mut buf = [0u8; SMALL_STR_CAP];
-            buf[..len].copy_from_slice(s.as_bytes());
-            Some(SmallStr {
-                len: len as u8,
-                buf,
-            })
+            // SAFETY: the length is checked above to be less than or equal to SMALL_STR_CAP
+            Some(unsafe { Self::new_unchecked(s) })
         } else {
             None
         }
     }
 
+    /// Builds a [SmallStr] from a previously validated small `&str`.
+    ///
+    /// # Safety
+    ///
+    /// The length of `s` must be less than or equal to `SMALL_STR_CAP`.
+    pub unsafe fn new_unchecked(s: &str) -> SmallStr {
+        let len = s.len();
+        let mut buf = [0u8; SMALL_STR_CAP];
+        hint::assert_unchecked(len <= SMALL_STR_CAP);
+        buf[..len].copy_from_slice(s.as_bytes());
+        SmallStr {
+            len: len as u8,
+            buf,
+        }
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len as usize]
+    }
+
     pub fn as_str(&self) -> &str {
         // SAFETY: This is safe because we only place well-formed utf-8 strings
-        unsafe { std::str::from_utf8_unchecked(&self.buf[..self.len as usize]) }
+        unsafe { std::str::from_utf8_unchecked(self.as_bytes()) }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -450,7 +482,14 @@ impl SmallStr {
 
 #[derive(Clone)]
 pub(crate) enum ValueRepr {
-    Undefined,
+    /// An undefined value, optionally remembering the identifier it came from.
+    ///
+    /// The payload exists purely so an error can say *which* variable was undefined
+    /// (see [`Value::undefined_named`]). It is **not** part of the value's identity:
+    /// every consumer other than error formatting must treat all undefined values as
+    /// interchangeable, so equality, hashing, ordering and serialization all ignore
+    /// it. Match with `Undefined(_)` unless you specifically want the name.
+    Undefined(Option<Arc<str>>),
     Bool(bool),
     U64(u64),
     I64(i64),
@@ -465,10 +504,36 @@ pub(crate) enum ValueRepr {
     Object(DynObject),
 }
 
+/// Formats a string like Python's `repr()`.
+fn write_py_repr_str(f: &mut fmt::Formatter<'_>, s: &str) -> fmt::Result {
+    // Prefer single quotes, but switch to double quotes if that avoids having
+    // to escape a quote character, matching Python's own preference.
+    let quote = if s.contains('\'') && !s.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    write!(f, "{quote}")?;
+    for c in s.chars() {
+        match c {
+            '\\' => write!(f, "\\\\")?,
+            '\n' => write!(f, "\\n")?,
+            '\r' => write!(f, "\\r")?,
+            '\t' => write!(f, "\\t")?,
+            c if c == quote => write!(f, "\\{c}")?,
+            // Other ASCII control characters render as \xHH, like Python's repr.
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => write!(f, "\\x{:02x}", c as u32)?,
+            c => write!(f, "{c}")?,
+        }
+    }
+    write!(f, "{quote}")
+}
+
 impl fmt::Debug for ValueRepr {
+    #[inline(never)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ValueRepr::Undefined => f.write_str("undefined"),
+            ValueRepr::Undefined(_) => f.write_str("undefined"),
             ValueRepr::Bool(val) => write!(f, "{}", if *val { "True" } else { "False" }),
             ValueRepr::U64(val) => fmt::Debug::fmt(val, f),
             ValueRepr::I64(val) => fmt::Debug::fmt(val, f),
@@ -477,22 +542,8 @@ impl fmt::Debug for ValueRepr {
             ValueRepr::Invalid(ref val) => write!(f, "<invalid value: {val}>"),
             ValueRepr::U128(val) => fmt::Debug::fmt(&{ val.0 }, f),
             ValueRepr::I128(val) => fmt::Debug::fmt(&{ val.0 }, f),
-            ValueRepr::String(val, _) => {
-                // Use double quotes if string contains single quotes, like Python
-                if val.contains('\'') {
-                    write!(f, "\"{val}\"")
-                } else {
-                    write!(f, "'{val}'")
-                }
-            }
-            ValueRepr::SmallStr(val) => {
-                let s = val.as_str();
-                if s.contains('\'') {
-                    write!(f, "\"{s}\"")
-                } else {
-                    write!(f, "'{s}'")
-                }
-            }
+            ValueRepr::String(val, _) => write_py_repr_str(f, val),
+            ValueRepr::SmallStr(val) => write_py_repr_str(f, val.as_str()),
             ValueRepr::Bytes(val) => {
                 write!(f, "b'")?;
                 for &b in val.iter() {
@@ -509,28 +560,51 @@ impl fmt::Debug for ValueRepr {
     }
 }
 
-impl Hash for Value {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        match &self.0 {
-            ValueRepr::None | ValueRepr::Undefined => 0u8.hash(state),
-            ValueRepr::String(ref s, _) => s.hash(state),
-            ValueRepr::SmallStr(s) => s.as_str().hash(state),
-            ValueRepr::Bool(b) => b.hash(state),
-            ValueRepr::Invalid(ref e) => (e.kind(), e.detail()).hash(state),
-            ValueRepr::Bytes(b) => b.hash(state),
-            ValueRepr::Object(d) => d.hash(state),
-            ValueRepr::U64(_)
-            | ValueRepr::I64(_)
-            | ValueRepr::F64(_)
-            | ValueRepr::U128(_)
-            | ValueRepr::I128(_) => {
-                if let Ok(val) = i64::try_from(self.clone()) {
-                    val.hash(state)
-                } else {
-                    as_f64(self, true).map(|x| x.to_bits()).hash(state)
-                }
-            }
+/// Hash the less common value types in a separate non-inlined function.
+///
+/// # Safety
+///
+/// `repr` MUST NOT be `String`, `SmallStr`, or `I64` when this function is called.
+#[inline(never)]
+unsafe fn hash_fallback_noinline<H: Hasher>(repr: &ValueRepr, state: &mut H) {
+    let (integer, floating) = match repr {
+        ValueRepr::None | ValueRepr::Undefined(_) => return 0u8.hash(state),
+        ValueRepr::Bool(b) => return b.hash(state),
+        ValueRepr::Invalid(ref e) => return (e.kind(), e.detail()).hash(state),
+        ValueRepr::Bytes(b) => return b.hash(state),
+        ValueRepr::Object(d) => return d.hash(state),
+        ValueRepr::String(_, _) | ValueRepr::SmallStr(_) | ValueRepr::I64(_) => {
+            // SAFETY: the pre-condition of this function guarantees that `repr`
+            // is not `String`, `SmallStr`, or `I64`.
+            unsafe { hint::unreachable_unchecked() }
         }
+        // All the integer types are hashed as i64 if possible, otherwise as f64 through
+        // a lossy conversion. This means very large integers values can produce more
+        // collisions by the way they are being mapped.
+        ValueRepr::U64(u) => (i64::try_from(*u).ok(), *u as f64),
+        ValueRepr::F64(f) => ((*f as i64 as f64 == *f).then_some(*f as i64), *f),
+        ValueRepr::U128(u) => (i64::try_from(u.0).ok(), u.0 as f64),
+        ValueRepr::I128(i) => (i64::try_from(i.0).ok(), i.0 as f64),
+    };
+    if let Some(val) = integer {
+        val.hash(state)
+    } else {
+        Some(floating.to_bits()).hash(state)
+    }
+}
+
+impl Hash for Value {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let s = match &self.0 {
+            ValueRepr::String(ref s, _) => s,
+            ValueRepr::SmallStr(s) => s.as_str(),
+            ValueRepr::I64(i) => return i.hash(state),
+            // SAFETY: `String`, `SmallStr`, and `I64` are handled above, so it's safe
+            // to call `hash_fallback_noinline` for all other variants.
+            repr => return unsafe { hash_fallback_noinline(repr, state) },
+        };
+        s.hash(state)
     }
 }
 
@@ -542,9 +616,9 @@ impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
             (ValueRepr::None, ValueRepr::None) => true,
-            (ValueRepr::None, ValueRepr::Undefined) => false,
-            (ValueRepr::Undefined, ValueRepr::None) => false,
-            (ValueRepr::Undefined, ValueRepr::Undefined) => true,
+            (ValueRepr::None, ValueRepr::Undefined(_)) => false,
+            (ValueRepr::Undefined(_), ValueRepr::None) => false,
+            (ValueRepr::Undefined(_), ValueRepr::Undefined(_)) => true,
             (ValueRepr::String(ref a, _), ValueRepr::String(ref b, _)) => a == b,
             (ValueRepr::SmallStr(a), ValueRepr::SmallStr(b)) => a.as_str() == b.as_str(),
             (ValueRepr::Bytes(a), ValueRepr::Bytes(b)) => a == b,
@@ -556,6 +630,12 @@ impl PartialEq for Value {
                     if let (Some(a), Some(b)) = (self.as_object(), other.as_object()) {
                         if a.is_same_object(b) {
                             return true;
+                        }
+                        if let Some(ordering) = a
+                            .custom_cmp(b)
+                            .or_else(|| b.custom_cmp(a).map(Ordering::reverse))
+                        {
+                            return ordering == Ordering::Equal;
                         }
                         match (a.repr(), b.repr()) {
                             (ObjectRepr::Map, ObjectRepr::Map) => {
@@ -634,7 +714,7 @@ impl Ord for Value {
         }
         match (&self.0, &other.0) {
             (ValueRepr::None, ValueRepr::None) => Ordering::Equal,
-            (ValueRepr::Undefined, ValueRepr::Undefined) => Ordering::Equal,
+            (ValueRepr::Undefined(_), ValueRepr::Undefined(_)) => Ordering::Equal,
             (ValueRepr::String(ref a, _), ValueRepr::String(ref b, _)) => a.cmp(b),
             (ValueRepr::SmallStr(a), ValueRepr::SmallStr(b)) => a.as_str().cmp(b.as_str()),
             (ValueRepr::Bytes(a), ValueRepr::Bytes(b)) => a.cmp(b),
@@ -646,8 +726,14 @@ impl Ord for Value {
                     if let (Some(a), Some(b)) = (self.as_object(), other.as_object()) {
                         if a.is_same_object(b) {
                             Ordering::Equal
+                        } else if let Some(ordering) = a
+                            .custom_cmp(b)
+                            .or_else(|| b.custom_cmp(a).map(Ordering::reverse))
+                        {
+                            ordering
                         } else {
                             match (a.repr(), b.repr()) {
+                                (ObjectRepr::Plain, ObjectRepr::Plain) => a.identity_cmp(b),
                                 (ObjectRepr::Map, ObjectRepr::Map) => {
                                     // This is not really correct.  Because the keys can be in arbitrary
                                     // order this could just sort really weirdly as a result.  However
@@ -678,6 +764,7 @@ impl Ord for Value {
 }
 
 impl fmt::Debug for Value {
+    #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> Result<(), std::fmt::Error> {
         fmt::Debug::fmt(&self.0, f)
     }
@@ -686,7 +773,7 @@ impl fmt::Debug for Value {
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.0 {
-            ValueRepr::Undefined => Ok(()),
+            ValueRepr::Undefined(_) => Ok(()),
             ValueRepr::Bool(val) => write!(f, "{}", if *val { "True" } else { "False" }),
             ValueRepr::U64(val) => val.fmt(f),
             ValueRepr::I64(val) => val.fmt(f),
@@ -717,7 +804,7 @@ impl fmt::Display for Value {
 
 impl Default for Value {
     fn default() -> Value {
-        ValueRepr::Undefined.into()
+        ValueRepr::Undefined(None).into()
     }
 }
 
@@ -762,12 +849,16 @@ pub(crate) fn intern_into_value(s: &str) -> Value {
 /// [`Value::get_attr`] API. The context variable-resolution path uses
 /// `get_attr_fast` directly and skips this so context variables named
 /// `items` / `keys` / etc. still resolve to their user values.
+/// [`namespace_object::Namespace`] stays exempt because its stored attributes
+/// take precedence over dictionary methods in Jinja.
 pub(crate) fn bound_dict_method_for_attr(receiver: &Value, key: &str) -> Option<Value> {
     let dy = match receiver.0 {
         ValueRepr::Object(ref dy) => dy,
         _ => return None,
     };
-    if !matches!(dy.repr(), ObjectRepr::Map) {
+    if !matches!(dy.repr(), ObjectRepr::Map)
+        || dy.downcast_ref::<namespace_object::Namespace>().is_some()
+    {
         return None;
     }
     let method = crate::value::object::reserved_dict_method_name(key)?;
@@ -783,7 +874,27 @@ impl Value {
     ///
     /// This constant exists because the undefined type does not exist in Rust
     /// and this is the only way to construct it.
-    pub const UNDEFINED: Value = Value(ValueRepr::Undefined);
+    pub const UNDEFINED: Value = Value(ValueRepr::Undefined(None));
+
+    /// An undefined value that remembers the identifier it came from.
+    ///
+    /// Behaves exactly like [`Value::UNDEFINED`] — the name is carried only so an
+    /// error can report *which* variable was undefined, and survives the value being
+    /// passed around (into a macro, say), which a name captured at the point of use
+    /// cannot do. Read it back with [`Value::undefined_name`].
+    pub fn undefined_named(name: impl Into<Arc<str>>) -> Value {
+        Value(ValueRepr::Undefined(Some(name.into())))
+    }
+
+    /// The identifier this undefined value came from, if it was recorded.
+    ///
+    /// `None` both for defined values and for undefined values minted without a name.
+    pub fn undefined_name(&self) -> Option<&str> {
+        match &self.0 {
+            ValueRepr::Undefined(name) => name.as_deref(),
+            _ => None,
+        }
+    }
 
     /// The none value.
     ///
@@ -1120,7 +1231,7 @@ impl Value {
     /// perform operations on it.
     pub fn kind(&self) -> ValueKind {
         match self.0 {
-            ValueRepr::Undefined => ValueKind::Undefined,
+            ValueRepr::Undefined(_) => ValueKind::Undefined,
             ValueRepr::Bool(_) => ValueKind::Bool,
             ValueRepr::U64(_) | ValueRepr::I64(_) | ValueRepr::F64(_) => ValueKind::Number,
             ValueRepr::None => ValueKind::None,
@@ -1210,7 +1321,7 @@ impl Value {
             ValueRepr::String(ref x, _) => !x.is_empty(),
             ValueRepr::SmallStr(ref x) => !x.is_empty(),
             ValueRepr::Bytes(ref x) => !x.is_empty(),
-            ValueRepr::None | ValueRepr::Undefined | ValueRepr::Invalid(_) => false,
+            ValueRepr::None | ValueRepr::Undefined(_) | ValueRepr::Invalid(_) => false,
             ValueRepr::Object(ref x) => x.is_true(),
         }
     }
@@ -1230,7 +1341,7 @@ impl Value {
 
     /// Returns `true` if this value is undefined.
     pub fn is_undefined(&self) -> bool {
-        matches!(&self.0, ValueRepr::Undefined)
+        matches!(&self.0, ValueRepr::Undefined(_))
     }
 
     /// Returns `true` if this value is none.
@@ -1294,6 +1405,13 @@ impl Value {
         }
     }
 
+    /// Returns `true` if this value is a stand-in for an unknowable value
+    /// produced by an introspective (warehouse-dependent) call evaluated
+    /// without a real connection. See [`Object::is_introspective_stub`].
+    pub fn is_introspective_stub(&self) -> bool {
+        self.as_object().is_some_and(|o| o.is_introspective_stub())
+    }
+
     /// Returns the length of the contained value.
     ///
     /// Values without a length will return `None`.
@@ -1330,7 +1448,7 @@ impl Value {
     /// # Ok(()) }
     /// ```
     pub fn get_attr(&self, key: &str) -> Result<Value, Error> {
-        if let ValueRepr::Undefined = self.0 {
+        if let ValueRepr::Undefined(_) = self.0 {
             return Err(Error::from(ErrorKind::UndefinedError));
         }
         if let Some(bound) = bound_dict_method_for_attr(self, key) {
@@ -1394,7 +1512,7 @@ impl Value {
     /// assert_eq!(value.to_string(), "Foo");
     /// ```
     pub fn get_item(&self, key: &Value) -> Result<Value, Error> {
-        if let ValueRepr::Undefined = self.0 {
+        if let ValueRepr::Undefined(_) = self.0 {
             Err(Error::from(ErrorKind::UndefinedError))
         } else {
             Ok(self.get_item_opt(key).unwrap_or(Value::UNDEFINED))
@@ -1428,7 +1546,7 @@ impl Value {
     /// ```
     pub fn try_iter(&self) -> Result<ValueIter, Error> {
         match self.0 {
-            ValueRepr::None | ValueRepr::Undefined => Some(ValueIterImpl::Empty),
+            ValueRepr::None | ValueRepr::Undefined(_) => Some(ValueIterImpl::Empty),
             ValueRepr::String(ref s, _) => {
                 Some(ValueIterImpl::Chars(0, s.chars().count(), Arc::clone(s)))
             }
@@ -1459,7 +1577,7 @@ impl Value {
     ///   reversible itself, it consumes it and then reverses it.
     pub fn reverse(&self) -> Result<Value, Error> {
         match self.0 {
-            ValueRepr::Undefined | ValueRepr::None => Some(self.clone()),
+            ValueRepr::Undefined(_) | ValueRepr::None => Some(self.clone()),
             ValueRepr::String(ref s, _) => Some(Value::from(s.chars().rev().collect::<String>())),
             ValueRepr::SmallStr(ref s) => {
                 // TODO: add small str optimization here
@@ -1572,9 +1690,9 @@ impl Value {
 
         match self.0 {
             ValueRepr::Object(ref dy) => match dy.repr() {
-                ObjectRepr::Map | ObjectRepr::Plain => dy.get_value(key),
+                ObjectRepr::Map | ObjectRepr::Plain => dy.get_item(key),
                 ObjectRepr::Iterable => {
-                    if let Some(rv) = dy.get_value(key) {
+                    if let Some(rv) = dy.get_item(key) {
                         return Some(rv);
                     }
                     // The default behavior is to try to index into the iterable
@@ -1591,7 +1709,7 @@ impl Value {
                 }
                 ObjectRepr::Seq => {
                     let idx = index(key, || dy.enumerator_len()).map(Value::from);
-                    dy.get_value(idx.as_ref().unwrap_or(key))
+                    dy.get_item(idx.as_ref().unwrap_or(key))
                 }
             },
             ValueRepr::String(ref s, _) => {
@@ -1759,15 +1877,6 @@ impl Value {
         Ok(rv)
     }
 
-    #[cfg(feature = "builtins")]
-    pub(crate) fn get_path_or_default(&self, path: &str, default: &Value) -> Value {
-        match self.get_path(path) {
-            Err(_) => default.clone(),
-            Ok(val) if val.is_undefined() => default.clone(),
-            Ok(val) => val,
-        }
-    }
-
     /// Creates a value from a tuple.
     ///
     /// This is the preferred way to create a tuple value. For single-element tuples,
@@ -1812,7 +1921,7 @@ impl Serialize for Value {
             ValueRepr::U64(u) => serializer.serialize_u64(u),
             ValueRepr::I64(i) => serializer.serialize_i64(i),
             ValueRepr::F64(f) => serializer.serialize_f64(f),
-            ValueRepr::None | ValueRepr::Undefined | ValueRepr::Invalid(_) => {
+            ValueRepr::None | ValueRepr::Undefined(_) | ValueRepr::Invalid(_) => {
                 serializer.serialize_unit()
             }
             ValueRepr::U128(u) => serializer.serialize_u128(u.0),

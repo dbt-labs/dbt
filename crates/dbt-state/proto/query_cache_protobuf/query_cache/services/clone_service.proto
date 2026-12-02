@@ -24,10 +24,16 @@ message CloneRequest {
   map<string, string> labels = 7;
   optional string clone_source_table_type = 8;
   optional TableProperties table_properties = 9;
+  optional int64 clone_chain_depth_limit = 10;
+  optional string table_namespace = 11;
+  /* set when the dev target already exists: skip the clone unless the clone source has changed since the target's
+     most recent clone */
+  optional bool skip_if_unchanged = 12;
 }
 
 message CloneResponse {
   ReadyToCloneResponse ready_to_clone = 3;
+  UnableToCloneResponse unable_to_clone = 4;
 
   oneof response {
     ReadyToCloneResponse ready_to_clone_v1 = 1 [deprecated = true];
@@ -59,4 +65,10 @@ message UntrackableCloneResponse {
   string clone_target = 3;
   ExplainedDecision explained_decision = 4;
   map<string, NodeFuncMapping> transformed_nodes_by_query = 5;
+}
+
+message UnableToCloneResponse {
+  string clone_source = 1;
+  string clone_target = 2;
+  ExplainedDecision explained_decision = 3;
 }

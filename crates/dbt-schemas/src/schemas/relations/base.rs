@@ -1,11 +1,14 @@
 //! Reference: dbt-adapters/src/dbt/adapters/contracts/relation.py
 use crate::dbt_types::RelationType;
-use crate::filter::RunFilter;
+use crate::filter::{EMPTY_TABLE_MARKER, RunFilter};
 use crate::schemas::common::ResolvedQuoting;
-pub use crate::schemas::dbt_catalogs_v2::TableFormat;
+pub use crate::schemas::dbt_catalogs::TableFormat;
 
 use chrono::format::SecondsFormat;
 use dbt_adapter_core::{AdapterType, quote_char};
+use dbt_adapter_sql::ident::Ident;
+use dbt_adapter_sql::join_dotted;
+use dbt_adapter_sql::tokenizer::QuotingStyle;
 use dbt_common::FsResult;
 use dbt_common::constants::DBT_CTE_PREFIX;
 use dbt_schema_store::CanonicalFqn;
@@ -16,6 +19,7 @@ use strum::{Display, EnumString};
 
 use core::fmt;
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::option::Option;
 use std::sync::Arc;
@@ -156,13 +160,13 @@ pub trait BaseRelation: BaseRelationProperties + Any + Send + Sync + fmt::Debug 
     /// Get the database name as a string literal
     /// the same as how a database provider resolves and stores a database component for a relation
     /// given how it's quoted
-    fn database_as_resolved_str(&self) -> Result<String, MinijinjaError> {
+    fn database_as_resolved_str(&self) -> Result<Cow<'_, str>, MinijinjaError> {
         match self.database() {
             Some(val) => {
                 if !self.quote_policy().database {
                     Ok(self.normalize_component(val))
                 } else {
-                    Ok(val.to_string())
+                    Ok(Cow::Borrowed(val))
                 }
             }
             None => jinja_err!(
@@ -172,7 +176,7 @@ pub trait BaseRelation: BaseRelationProperties + Any + Send + Sync + fmt::Debug 
         }
     }
 
-    fn database_as_quoted_str(&self) -> Result<String, MinijinjaError> {
+    fn database_as_quoted_str(&self) -> Result<Ident, MinijinjaError> {
         match self.database() {
             Some(val) => Ok(self.quoted(val)),
             None => jinja_err!(
@@ -196,7 +200,7 @@ pub trait BaseRelation: BaseRelationProperties + Any + Send + Sync + fmt::Debug 
         }
     }
 
-    fn schema_as_quoted_str(&self) -> Result<String, MinijinjaError> {
+    fn schema_as_quoted_str(&self) -> Result<Ident, MinijinjaError> {
         match self.schema() {
             Some(val) => Ok(self.quoted(val)),
             None => jinja_err!(
@@ -209,13 +213,13 @@ pub trait BaseRelation: BaseRelationProperties + Any + Send + Sync + fmt::Debug 
     /// Get the schema name as a string literal
     /// the same as how a database provider resolves and stores a schema component for a relation
     /// given how it's quoted
-    fn schema_as_resolved_str(&self) -> Result<String, MinijinjaError> {
+    fn schema_as_resolved_str<'a>(&'a self) -> Result<Cow<'a, str>, MinijinjaError> {
         match self.schema() {
             Some(val) => {
                 if !self.quote_policy().schema {
                     Ok(self.normalize_component(val))
                 } else {
-                    Ok(val.to_string())
+                    Ok(Cow::Borrowed(val))
                 }
             }
             None => jinja_err!(
@@ -242,13 +246,13 @@ pub trait BaseRelation: BaseRelationProperties + Any + Send + Sync + fmt::Debug 
     /// Get the identifier as a string literal
     /// the same as how a database provider resolves and stores an identifier component for a relation
     /// given how it's quoted
-    fn identifier_as_resolved_str(&self) -> Result<String, MinijinjaError> {
+    fn identifier_as_resolved_str<'a>(&'a self) -> Result<Cow<'a, str>, MinijinjaError> {
         match self.identifier() {
             Some(val) => {
                 if !self.quote_policy().identifier {
                     Ok(self.normalize_component(val))
                 } else {
-                    Ok(val.to_string())
+                    Ok(Cow::Borrowed(val))
                 }
             }
             None => jinja_err!(
@@ -266,13 +270,13 @@ pub trait BaseRelation: BaseRelationProperties + Any + Send + Sync + fmt::Debug 
         Ok(self.location().map(|s| s.to_string()))
     }
 
-    fn location_as_resolved_str(&self) -> Result<Option<String>, MinijinjaError> {
+    fn location_as_resolved_str<'a>(&'a self) -> Result<Option<Cow<'a, str>>, MinijinjaError> {
         match self.location() {
             Some(val) => {
                 if !self.quote_policy().database {
                     Ok(Some(self.normalize_component(val)))
                 } else {
-                    Ok(Some(val.to_string()))
+                    Ok(Some(Cow::Borrowed(val)))
                 }
             }
             None => Ok(None),
@@ -298,6 +302,16 @@ pub trait BaseRelation: BaseRelationProperties + Any + Send + Sync + fmt::Debug 
     }
 
     fn set_is_delta(&mut self, is_delta: Option<bool>);
+
+    /// Helper: check if the relation is a Databricks shallow clone
+    fn is_shallow_clone(&self) -> bool {
+        false
+    }
+
+    fn set_is_shallow_clone(&mut self, is_shallow_clone: Option<bool>);
+
+    /// Set the relation's table format, when the adapter tracks one.
+    fn set_table_format(&mut self, table_format: Option<TableFormat>);
 
     /// Helper: check if the relation is a CTE
     fn is_cte(&self) -> bool {
@@ -325,6 +339,16 @@ pub trait BaseRelation: BaseRelationProperties + Any + Send + Sync + fmt::Debug 
     /// Helper: check if the relation is a dynamic table
     fn is_dynamic_table(&self) -> bool {
         matches!(self.relation_type(), Some(RelationType::DynamicTable))
+    }
+
+    /// Helper: check if the relation is an interactive table
+    fn is_interactive_table(&self) -> bool {
+        matches!(self.relation_type(), Some(RelationType::InteractiveTable))
+    }
+
+    /// Helper: check if the relation is a metric view
+    fn is_metric_view(&self) -> bool {
+        matches!(self.relation_type(), Some(RelationType::MetricView))
     }
 
     /// Helper: check if the relation is for a pointer table
@@ -387,9 +411,50 @@ pub trait BaseRelation: BaseRelationProperties + Any + Send + Sync + fmt::Debug 
         quote_char(self.adapter_type())
     }
 
-    /// Quote a relation component (database, schema, or identifier)
-    fn quoted(&self, s: &str) -> String {
-        format!("{}{}{}", self.quote_character(), s, self.quote_character())
+    /// Quote a relation component (database, schema, or identifier) with
+    /// `dbt-adapter-sql`'s [Ident]. Render it with `.display(adapter_type)`.
+    ///
+    /// dbt-adapters v1 always quotes a component when its quote policy is on,
+    /// so `must_quote` is `true` here instead of leaving the decision to the
+    /// adapter's identifier rules.
+    fn quoted(&self, id: &str) -> Ident {
+        match self.adapter_type() {
+            // ClickHouse accepts both "..." and `...`. dbt-clickhouse renders
+            // relations with its `quote_character`, the backtick.
+            // https://github.com/ClickHouse/dbt-clickhouse/blob/main/dbt/adapters/clickhouse/relation.py
+            AdapterType::ClickHouse => Ident::unquoted(QuotingStyle::Backtick, id),
+            // Athena's DML runs on Trino, which quotes identifiers with "...".
+            // dbt-athena renders relations with its `quote_character`, the
+            // double quote. Backticks are only for Hive DDL.
+            // https://github.com/dbt-labs/dbt-adapters/blob/main/dbt-athena/src/dbt/adapters/athena/relation.py
+            AdapterType::Athena => Ident::unquoted(QuotingStyle::Double, id),
+            adapter_type => Ident::from_string(id, true, adapter_type),
+        }
+    }
+
+    /// The database, schema and identifier as [Ident]s that follow this relation's quote
+    /// policy.
+    ///
+    /// Display them with [adapter_type](Self::adapter_type) to render each part
+    /// quoted where the policy or the adapter's identifier rules require it.
+    ///
+    /// An empty database stays an empty, unquoted [Ident] whatever the policy says.
+    #[inline(never)]
+    fn fqn_pieces(&self) -> Result<(Ident, Ident, Ident), MinijinjaError> {
+        let adapter_type = self.adapter_type();
+        let policy = self.quote_policy();
+
+        let database = self.database_as_str()?;
+        let database = if database.is_empty() {
+            Ident::plain("")
+        } else {
+            Ident::from_string(database, policy.database, adapter_type)
+        };
+        let schema = Ident::from_string(self.schema_as_str()?, policy.schema, adapter_type);
+        let identifier =
+            Ident::from_string(self.identifier_as_str()?, policy.identifier, adapter_type);
+
+        Ok((database, schema, identifier))
     }
 
     /// Get the semantic name fully qualified for a Relation
@@ -428,7 +493,7 @@ pub trait BaseRelation: BaseRelationProperties + Any + Send + Sync + fmt::Debug 
             }
         }
 
-        parts.join(".")
+        join_dotted(parts.iter().map(|part| part.display(self.adapter_type()))).to_string()
     }
 
     /// Helper for
@@ -440,7 +505,14 @@ pub trait BaseRelation: BaseRelationProperties + Any + Send + Sync + fmt::Debug 
     ///
     /// This is how a specific database provider resolve and store an object's name if quoting is not used
     /// For example, they'll be upper case in Snowflake https://docs.snowflake.com/en/sql-reference/identifiers-syntax#unquoted-identifiers
-    fn normalize_component(&self, component: &str) -> String;
+    fn normalize_component<'a>(&self, component: &'a str) -> Cow<'a, str> {
+        use AdapterType::*;
+        match self.adapter_type() {
+            Salesforce | Bigquery | ClickHouse => Cow::Borrowed(component),
+            Snowflake => Cow::Owned(component.to_uppercase()),
+            _ => Cow::Owned(component.to_lowercase()),
+        }
+    }
 
     /// Render this relation as a string.
     fn render_self_as_str(&self) -> String {
@@ -454,13 +526,13 @@ pub trait BaseRelation: BaseRelationProperties + Any + Send + Sync + fmt::Debug 
 
         let include_policy = self.include_policy();
         let quote_policy = self.quote_policy();
-        let mut parts: Vec<String> = Vec::new();
+        let mut parts: Vec<Ident> = Vec::new();
 
         let quote_part = |val: &str, quote_policy: bool| {
             if quote_policy {
                 self.quoted(val)
             } else {
-                val.to_string()
+                Ident::plain(val)
             }
         };
 
@@ -483,7 +555,8 @@ pub trait BaseRelation: BaseRelationProperties + Any + Send + Sync + fmt::Debug 
             parts.push(quote_part(identifier, quote_policy.identifier));
         }
 
-        let rendered = parts.join(".");
+        let rendered =
+            join_dotted(parts.iter().map(|part| part.display(self.adapter_type()))).to_string();
 
         if matches!(self.adapter_type(), AdapterType::Databricks) {
             rendered.to_ascii_lowercase()
@@ -500,10 +573,12 @@ pub trait BaseRelation: BaseRelationProperties + Any + Send + Sync + fmt::Debug 
     ) -> String {
         let rendered = self.render_self_as_str();
 
-        let rendered = if run_filter.empty {
-            format!("(select * from {rendered} limit 0)")
-        } else {
+        let rendered = if !run_filter.empty {
             rendered
+        } else if run_filter.empty_marker {
+            format!("{EMPTY_TABLE_MARKER}{rendered}")
+        } else {
+            format!("(select * from {rendered} where false limit 0)")
         };
 
         // no event_time? no filter
@@ -545,8 +620,9 @@ pub trait BaseRelation: BaseRelationProperties + Any + Send + Sync + fmt::Debug 
             | AdapterType::Salesforce
             | AdapterType::Spark
             | AdapterType::DuckDB
-            | AdapterType::Fdcs
-            | AdapterType::Fabric => (
+            | AdapterType::LakeCompute
+            | AdapterType::Fabric
+            | AdapterType::MotherDuck => (
                 start.map(|start| format!("{event_time} >= '{start}'")),
                 end.map(|end| format!("{event_time} < '{end}'")),
             ),
@@ -558,7 +634,21 @@ pub trait BaseRelation: BaseRelationProperties + Any + Send + Sync + fmt::Debug 
                 }),
                 end.map(|end| format!("{event_time} < parseDateTime64BestEffort('{end}', 9)")),
             ),
-            AdapterType::Exasol => todo!("Exasol"),
+            // Exasol TIMESTAMP literals take no time-zone offset; strip the
+            // (always +00:00) offset and 'T' from the UTC rfc3339 boundary.
+            AdapterType::Exasol => {
+                let to_exasol_ts = |s: &str| {
+                    let s = s
+                        .trim_end_matches("+00:00")
+                        .trim_end_matches('Z')
+                        .replace('T', " ");
+                    format!("TIMESTAMP '{s}'")
+                };
+                (
+                    start.map(|start| format!("{event_time} >= {}", to_exasol_ts(&start))),
+                    end.map(|end| format!("{event_time} < {}", to_exasol_ts(&end))),
+                )
+            }
             AdapterType::Starburst => todo!("Starburst"),
             AdapterType::Athena => todo!("Athena"),
             AdapterType::Trino => todo!("Trino"),
@@ -730,6 +820,34 @@ pub trait BaseRelation: BaseRelationProperties + Any + Send + Sync + fmt::Debug 
         Ok(self.to_owned())
     }
 
+    /// Derive a new relation from this one by appending `suffix` to the identifier
+    /// (or, when `interpret_suffix_as_full_identifier` is set, using `suffix` as the
+    /// whole identifier), keeping the same schema and optionally overriding the type.
+    ///
+    /// Called from the ClickHouse materialized-view and snapshot macros, e.g.
+    /// `target_relation.derivative('_mv', 'materialized_view')`.
+    /// Ref: dbt-clickhouse `relation.py::ClickHouseRelation.derivative`.
+    fn derivative(
+        &self,
+        suffix: &str,
+        relation_type: Option<RelationType>,
+        interpret_suffix_as_full_identifier: bool,
+    ) -> Result<Arc<dyn BaseRelation>, MinijinjaError> {
+        let new_identifier = if interpret_suffix_as_full_identifier {
+            suffix.to_string()
+        } else {
+            format!("{}{}", self.identifier_as_str()?, suffix)
+        };
+        let relation_type = relation_type.or_else(|| self.relation_type());
+        self.create_relation(
+            self.database().map(|s| s.to_string()),
+            Some(self.schema_as_str()?),
+            Some(new_identifier),
+            relation_type,
+            self.quote_policy(),
+        )
+    }
+
     /// Create a new relation with the specified components and policies.
     ///
     /// This method is used to create a new relation instance with the given database, schema,
@@ -827,6 +945,33 @@ pub trait BaseRelation: BaseRelationProperties + Any + Send + Sync + fmt::Debug 
 
     /// Whether the relation is a temporary view (session-scoped).
     fn is_temporary(&self) -> bool {
+        false
+    }
+
+    /// ClickHouse relation state, stamped from the catalog (dbt-clickhouse
+    /// `ClickHouseRelation.can_exchange`).
+    fn can_exchange(&self) -> bool {
+        false
+    }
+
+    /// `ClickHouseRelation.can_on_cluster`: whether DDL for this relation carries `ON CLUSTER`.
+    fn can_on_cluster(&self) -> bool {
+        false
+    }
+
+    /// dbt-managed MVs writing into this relation, `{schema, name, sql}` entries
+    /// (`ClickHouseRelation.mvs_pointing_to_it`).
+    fn mvs_pointing_to_it(&self) -> &[BTreeMap<String, String>] {
+        &[]
+    }
+
+    /// `ClickHouseRelation.is_refreshable`
+    fn is_refreshable(&self) -> bool {
+        false
+    }
+
+    /// `ClickHouseRelation.refreshable_append`
+    fn refreshable_append(&self) -> bool {
         false
     }
 

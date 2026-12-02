@@ -1,18 +1,21 @@
 use std::collections::HashSet;
 
-use dbt_adapter_core::AdapterType;
-use once_cell::sync::Lazy;
+use dbt_adapter_core::{AdapterType, quote_char};
+use std::sync::LazyLock;
 
 pub fn format_ident(id: &str, adapter: AdapterType) -> String {
-    if need_quotes(id, adapter) {
-        match adapter {
-            AdapterType::Fabric => format!("[{}]", id),
-            AdapterType::ClickHouse => format!("`{id}`"),
-            _ => format!("\"{}\"", id),
-        }
-    } else {
-        id.to_string()
+    if !need_quotes(id, adapter) {
+        return id.to_string();
     }
+    // Fabric/T-SQL delimits identifiers with brackets, not a symmetric quote
+    // char. Everything else defers to `quote_char`, the single source of truth
+    // for the dialect's identifier delimiter (backtick for BigQuery/Databricks/
+    // Spark/ClickHouse, double quote otherwise).
+    if adapter == AdapterType::Fabric {
+        return format!("[{id}]");
+    }
+    let quote = quote_char(adapter);
+    format!("{quote}{id}{quote}")
 }
 
 pub fn need_quotes(id: &str, adapter: AdapterType) -> bool {
@@ -70,19 +73,29 @@ fn is_valid_identifier_char(adapter: AdapterType, c: char) -> bool {
     }
 }
 
-static EMPTY_KEYWORDS: Lazy<HashSet<&'static str>> = Lazy::new(HashSet::new);
+static EMPTY_KEYWORDS: LazyLock<HashSet<&'static str>> = LazyLock::new(HashSet::new);
 
 pub fn reserved_keywords(adapter: AdapterType) -> &'static HashSet<&'static str> {
     match adapter {
         AdapterType::Fabric => &FABRIC_KEYWORDS,
+        AdapterType::Exasol => &EXASOL_KEYWORDS,
         // For other adapters the proprietary TypeOpsImpl handles keyword checks via sdf-frontend;
         // the source-available fallback uses an empty set.
         _ => &EMPTY_KEYWORDS,
     }
 }
 
+// Unquoted identifiers matching an Exasol reserved word fail to parse, so they
+// force quoting.
+static EXASOL_KEYWORDS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+    dbt_sql_keywords::exasol::RESERVED_KEYWORDS
+        .iter()
+        .copied()
+        .collect()
+});
+
 //TODO: revisit after Dialect is added for TSQL
-static FABRIC_KEYWORDS: Lazy<HashSet<&'static str>> = Lazy::new(|| {
+static FABRIC_KEYWORDS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     HashSet::from([
         "ADD",
         "EXTERNAL",
@@ -516,6 +529,23 @@ mod tests {
         let id = "a`b";
         let formatted = format_ident(id, AdapterType::ClickHouse);
         assert_eq!(formatted, "`a`b`");
+    }
+
+    #[test]
+    fn test_format_ident_quoted_bigquery_uses_backticks() {
+        // Regression for dbt-core#15561: BigQuery project ids with dashes must be
+        // backtick-quoted, matching `quote_char`, not double-quoted.
+        assert_eq!(
+            format_ident("my-gcp-project", AdapterType::Bigquery),
+            "`my-gcp-project`"
+        );
+    }
+
+    #[test]
+    fn test_format_ident_quoted_backtick_dialects() {
+        for adapter in [AdapterType::Databricks, AdapterType::Spark] {
+            assert_eq!(format_ident("a-b", adapter), "`a-b`");
+        }
     }
 
     #[test]
