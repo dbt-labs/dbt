@@ -128,7 +128,7 @@ fn do_something() {
 
 Note that it is OK to do `panic!()` in other code if the other platform does not implement that feature, or `unimplemented!()` if we haven't done it for that platform yet.
 
-**Real example:** `adapter/mod.rs` used to register two Jinja-dispatched entrypoints, each hardcoded to one Snowflake relation type, sitting right next to `describe_relation` — a generic, adapter-agnostic name already used by BigQuery:
+**Real example:** `crates/dbt-adapter/src/adapter/mod.rs` used to register two Jinja-dispatched entrypoints, each hardcoded to one Snowflake relation type, sitting right next to `describe_relation` — a generic, adapter-agnostic name already used by BigQuery:
 
 ```rust
 "describe_dynamic_table" => self.describe_dynamic_table(state, args),
@@ -245,7 +245,7 @@ let db = match adapter_type {
 
 ### Code review - step 6: Adapter logic outside the adapter crates
 
-Run this step when the patch changes a crate that is not an adapter crate. The adapter crates are the crates in `fs/sa/.agents/adapters.md` § "Crate overview", plus `dbt-loader/src/dbt_macro_assets`. Other crates often need adapter behavior (quoting, literals, types, materialization SQL). They must call the adapter crates for it, not copy it.
+Run this step when the patch changes a crate that is not an adapter crate. The adapter crates are the crates in `.agents/adapters.md` § "Crate overview", plus `crates/dbt-loader/src/dbt_macro_assets`. Other crates often need adapter behavior (quoting, literals, types, materialization SQL). They must call the adapter crates for it, not copy it.
 
 Flag these patterns in a non-adapter crate:
 

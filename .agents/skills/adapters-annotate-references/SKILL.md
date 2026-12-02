@@ -1,5 +1,5 @@
 ---
-name: adapter-skills-annotate-references
+name: adapters-annotate-references
 description: Use when annotating fs adapter implementations with upstream dbt-adapters Python reference links. Triggers whenever you need to add or audit GitHub permalink comments in adapter_impl.rs, trace an fs adapter method back to its Python origin in dbt-adapters, or when working on adapter divergence and want to know where a method came from. Also use when asked to "annotate references", "add upstream links", or "link adapter methods".
 ---
 
@@ -45,7 +45,7 @@ The gap report defaults to `missing_adapter_methods.md` at the repo root.
 ## Step 1 — Run the reverse annotation script
 
 ```bash
-python3 .agents/adapter-skills-annotate-references/scripts/annotate.py \
+python3 .agents/skills/adapters-annotate-references/scripts/annotate.py \
     --adapter-impl <path/to/adapter_impl.rs> \
     --dbt-adapters <dbt-adapters-path> \
     --all-adapters \
@@ -123,7 +123,7 @@ cargo nextest run -p dbt-adapter
 To investigate a single method's upstream origin:
 
 ```bash
-python3 .agents/adapter-skills-annotate-references/scripts/find_upstream.py \
+python3 .agents/skills/adapters-annotate-references/scripts/find_upstream.py \
     <method_name> <dbt-adapters-path> \
     [--adapter-type <type>] \
     [--extra-repos <path>]

@@ -21,14 +21,14 @@ browser. Data comes from the **dbt information schema** at `<target>/info_schema
 files over HTTP.
 
 **The browser does not author view SQL.** It fetches `views.sql` and executes the
-statements it needs (`web/src/shared/data-sources/duckdb/viewsSql.ts`), so the
+statements it needs (`crates/dbt-docs-server/dbt-docs-lib/lib/data-sources/duckdb/viewsSql.ts`), so the
 relations the page queries are the ones generated for the parquet beside it. Writing
 `CREATE VIEW` client-side is what made this app a second definition of the schema —
 the cross-language half of fs#13788. Do not reintroduce it.
 
 **`dbt docs generate` compiles, every time.** It synthesizes a `compile --write-index`
 invocation and hands it to the ordinary phase pipeline (`build_index_for_docs`,
-`fs/sa/crates/dbt-main/src/dbt_lib.rs`), then builds the information schema from the
+`crates/dbt-main/src/dbt_lib.rs`), then builds the information schema from the
 metadata (`build_info_schema_for_docs`) — so a fresh checkout needs one command rather
 than two. The information schema is built *after* the compile and its metadata ingest
 rather than by the compile's own `--generate-info-schema`, because the invocation
@@ -146,7 +146,7 @@ Two things follow, and both have bitten:
   `dbt-docs-web` depends on the lib through `workspace:*` and bundles the lib's built
   `dist/`. Turborepo orders the tasks: run `pnpm` commands from the workspace root,
   and turbo builds the lib before any task that imports it.
-- Keep `dbt-docs-lib/package.json` self-contained, with no `workspace:` or `catalog:`
+- Keep `crates/dbt-docs-server/dbt-docs-lib/package.json` self-contained, with no `workspace:` or `catalog:`
   specifiers, so that a project outside this workspace can consume the lib as a
   `file:` dependency.
 - Lint: one ESLint config (`eslint.config.mjs`) and one Prettier config
@@ -154,7 +154,7 @@ Two things follow, and both have bitten:
   toolchain is a root devDependency. `pnpm lint` runs ESLint in each package, which
   finds the root config by walking up. Do not add a config inside a package: ESLint
   would use it instead. Prettier sorts Tailwind classes in both packages by
-  `web/tailwind.config.cjs`.
+  `crates/dbt-docs-server/web/tailwind.config.cjs`.
 - Routing: `react-router-dom` **`HashRouter`**, Vite `base: './'`, `LinkPrefixProvider
   prefix="/"` (the router owns the `#`). All three are required for subpath-agnostic
   static hosting: a plain file host rewrites nothing, so real paths would 404 on a
@@ -165,12 +165,12 @@ Two things follow, and both have bitten:
   implements the same contract the lib's providers consume. `createDuckDbDataSource`
   in `src/shared/data-sources/duckdb/` is the only production implementation.
 - Styling: Tailwind (configured in `tailwind.config.cjs`, with a vendored copy of
-  sourdough's preset in `src/styles/sourdough-preset.cjs`) **plus** hand-written CSS
-  in `src/app.css` keyed by BEM-style class prefixes (e.g. `locate-pane__`). Both are
+  sourdough's preset in `crates/dbt-docs-server/web/src/styles/sourdough-preset.cjs`) **plus** hand-written CSS
+  in `crates/dbt-docs-server/web/src/app.css` keyed by BEM-style class prefixes (e.g. `locate-pane__`). Both are
   in use — check `app.css` before adding a utility-class-only solution, and prefer
-  the CSS custom properties in `src/styles/tokens.css` (`var(--fgMain)`,
+  the CSS custom properties in `crates/dbt-docs-server/web/src/styles/tokens.css` (`var(--fgMain)`,
   `var(--bgMainHover)`, …) over literal colors.
-- Icons: `lucide-react`; `src/lib/resourceType.tsx` maps resource types to theirs.
+- Icons: `lucide-react`; `crates/dbt-docs-server/web/src/lib/resourceType.tsx` maps resource types to theirs.
 - `src/shared/` is a **fork** of the docs-v2 slice of `@dbt-labs/metadata-shared`
   (dbt-ui). It mirrors upstream's layout and barrel so the two can be diffed. Treat
   it as vendored: prefer additive local changes, and expect upstream drift.
@@ -182,7 +182,7 @@ Two things follow, and both have bitten:
   source-only commit silently ships a stale UI.
 - Every `web/` script that reads the lib builds it through turbo first, so they all
   work from `web/` as well as from the root. One-shot scripts start with
-  `node scripts/build-deps.mjs &&`. Long-running ones go through `scripts/watch.mjs`,
+  `node scripts/build-deps.mjs &&`. Long-running ones go through `crates/dbt-docs-server/web/scripts/watch.mjs`,
   which runs them under `turbo watch` so the lib is also rebuilt on change. Both skip
   the build under turbo, which sets `TURBO_HASH`. A new script that reads the lib
   needs one of the two, and a long-running one also needs a turbo task of its name.
@@ -193,8 +193,8 @@ Two things follow, and both have bitten:
 - Rust: `axum` + `tokio` + `arrow-array` + `rust-embed`
 - `src/export/` — the whole product: artifact selection, `COPY … TO`, bootstrap
   injection
-- `src/server.rs` — a router with **no routes**, only a static fallback
-- `src/state.rs` — `AppState`: index dir + provider trait objects
+- `crates/dbt-docs-server/src/server.rs` — a router with **no routes**, only a static fallback
+- `crates/dbt-docs-server/src/state.rs` — `AppState`: index dir + provider trait objects
 
 ## Key files
 
@@ -202,28 +202,28 @@ All paths relative to `crates/dbt-docs-server/`.
 
 | File | Role |
 |---|---|
-| `src/export/mod.rs` | The exporter. `data_dir()`, refuses to write a site with zero resources, decides lineage from rows rather than from the file |
-| `src/export/bootstrap.rs` | `window.__DBT_DOCS__` injection, with `<`/`>`/`&` escaped so the payload cannot steer the HTML tokenizer |
-| `src/server.rs` | Static host. No routes |
-| `src/state.rs` | AppState: data dir + providers |
-| `web/src/main.tsx` | The only production data-source construction site; throws if the bootstrap is missing |
-| `web/src/types.ts` | Shared wire vocabulary that outlived the API (`NodeSummary`, the telemetry event union) |
-| `web/src/lib/siteBootstrap.ts` | Reads and version-checks `window.__DBT_DOCS__`; resolves `data/` against `document.baseURI` |
-| `web/src/lib/vortexSink.ts` | Browser Vortex producer. `enabled: false` under denied consent, so no call site can leak through |
+| `crates/dbt-docs-server/src/export/mod.rs` | The exporter. `data_dir()`, refuses to write a site with zero resources, decides lineage from rows rather than from the file |
+| `crates/dbt-docs-server/src/export/bootstrap.rs` | `window.__DBT_DOCS__` injection, with `<`/`>`/`&` escaped so the payload cannot steer the HTML tokenizer |
+| `crates/dbt-docs-server/src/server.rs` | Static host. No routes |
+| `crates/dbt-docs-server/src/state.rs` | AppState: data dir + providers |
+| `crates/dbt-docs-server/web/src/main.tsx` | The only production data-source construction site; throws if the bootstrap is missing |
+| `crates/dbt-docs-server/web/src/types.ts` | Shared wire vocabulary that outlived the API (`NodeSummary`, the telemetry event union) |
+| `crates/dbt-docs-server/web/src/lib/siteBootstrap.ts` | Reads and version-checks `window.__DBT_DOCS__`; resolves `data/` against `document.baseURI` |
+| `crates/dbt-docs-server/web/src/lib/vortexSink.ts` | Browser Vortex producer. `enabled: false` under denied consent, so no call site can leak through |
 | `web/src/shared/data-sources/duckdb/` | `viewsSql.ts` (fetch + parse the shipped `views.sql`), `engine.ts` (CDN load, `registerFileBuffer`, on-demand registration), `bootstrap.ts` (hyparquet first paint), `sql.ts`, `lists.ts`, `details.ts`, `search.ts` |
-| `web/src/shared/data-sources/duckdb/realArtifacts.test.ts` | Every query in the app, bound against a real information schema. Opt-in: `DBT_DOCS_REAL_ARTIFACTS=<target>/info_schema/v1 pnpm test`. This is the mechanical form of the habit below, and it has caught column-name bugs no other test can |
-| `web/src/shared/data-sources/mappers/fromWire.ts` | The single mapping layer, 46 tests. Column names in every SQL projection match what these mappers read — that is the guard against drift |
-| `web/src/shared/data-sources/conformance.test.ts` | Protocol-agnostic suite over `MetadataDataSource`; holds the fake and the DuckDB source to one contract |
+| `crates/dbt-docs-server/web/src/shared/data-sources/duckdb/realArtifacts.test.ts` | Every query in the app, bound against a real information schema. Opt-in: `DBT_DOCS_REAL_ARTIFACTS=<target>/info_schema/v1 pnpm test`. This is the mechanical form of the habit below, and it has caught column-name bugs no other test can |
+| `crates/dbt-docs-server/web/src/shared/data-sources/mappers/fromWire.ts` | The single mapping layer, 46 tests. Column names in every SQL projection match what these mappers read — that is the guard against drift |
+| `crates/dbt-docs-server/web/src/shared/data-sources/conformance.test.ts` | Protocol-agnostic suite over `MetadataDataSource`; holds the fake and the DuckDB source to one contract |
 | `dbt-docs-lib/lib/shared/typings/domain/` | Domain types (`Asset`, `ModelSummary`, `Capabilities`, …). Import them from `dbt-docs-lib/domain`: the root entry's `ResourceType` is the lineage type, not the domain union |
-| `web/src/lib/resourceType.tsx` | Resource type order, labels, icons, badge colors — single source of truth |
-| `web/src/components/LocatePane.tsx` | Sidebar: AssetMode, TreeMode, FilterMode |
-| `web/src/app.css` | Hand-written CSS (alongside Tailwind utilities in the TSX) |
+| `crates/dbt-docs-server/web/src/lib/resourceType.tsx` | Resource type order, labels, icons, badge colors — single source of truth |
+| `crates/dbt-docs-server/web/src/components/LocatePane.tsx` | Sidebar: AssetMode, TreeMode, FilterMode |
+| `crates/dbt-docs-server/web/src/app.css` | Hand-written CSS (alongside Tailwind utilities in the TSX) |
 | `web/dist/` | Committed build embedded by `rust-embed`; regenerate with `pnpm build` |
 
 ## The artifact set
 
 The dbt information schema, defined in `crates/dbt-index-core/src/info_schema/schema.rs`
-and rendered as views by `info_schema/views.rs`. **There is no exported artifact set.**
+and rendered as views by `crates/dbt-index-core/src/info_schema/views.rs`. **There is no exported artifact set.**
 The site reads `<target>/info_schema/v<n>/` as it was written — no projection, no split,
 no copy. `window.__DBT_DOCS__.data_dir` carries the directory (version and all, because
 the version belongs to the writer), and `--output-dir` copies it verbatim, `views.sql`

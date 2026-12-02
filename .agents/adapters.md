@@ -52,7 +52,7 @@ Good: `GenericFoo` with `match adapter_type { ... }`
 
 - Similar logic already exists elsewhere? Add `AdapterType` check, rename to `GenericXYZ`.
 - Net-new? Add `AdapterType`, match on it. OK to add `unimplemented!()` for platforms not worked on.
-- See `src/column/types.rs` and `src/relation/relation_impl.rs` for shared-type example.
+- See `crates/dbt-adapter/src/column/types.rs` and `crates/dbt-adapter/src/relation/relation_impl.rs` for shared-type example.
 
 ## Jinja to Rust type conversion: two-layer rule
 
@@ -61,7 +61,7 @@ Good: `GenericFoo` with `match adapter_type { ... }`
 
 ## Jinja objects need tests
 
-If you `impl Object` or `DynJinjaObject`, add `jinja_assert()` unit tests. See `src/relation/config_v2.rs` for examples.
+If you `impl Object` or `DynJinjaObject`, add `jinja_assert()` unit tests. See `crates/dbt-adapter/src/relation/config_v2.rs` for examples.
 
 ## Annotate v1 conformance references in `adapter_impl.rs`
 
