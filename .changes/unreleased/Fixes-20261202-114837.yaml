@@ -1,0 +1,7 @@
+kind: Fixes
+body: '[ClickHouse] Seeds now fully match dbt-clickhouse 1.x: inferred column types, same data process step, uses `query_settings`'
+time: 2026-12-02T11:48:37.997758+01:00
+custom:
+    author: koletzilla
+    issue: ""
+    project: dbt-core
