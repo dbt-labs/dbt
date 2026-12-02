@@ -2806,9 +2806,8 @@ impl AdapterImpl {
 
         if self.adapter_type() == ClickHouse {
             // dbt-clickhouse impl.py `convert_*_type` and the inherited
-            // SQLAdapter `convert_integer_type`. Python never types a column
-            // with fractional seconds as a datetime, and `DateTime` rejects
-            // such values, so those keep the generic `DateTime64(6)`.
+            // SQLAdapter `convert_integer_type`. `DateTime` rejects values with
+            // fractional seconds, so those keep the generic `DateTime64(6)`.
             let has_subseconds = || {
                 batch
                     .column(col_idx as usize)
