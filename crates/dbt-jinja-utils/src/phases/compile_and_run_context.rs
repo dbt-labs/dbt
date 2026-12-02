@@ -1429,8 +1429,8 @@ mod tests {
         assert!(ctx.is_empty());
     }
 
-    /// A resolver built for `--empty` with one Snowflake model and one source.
-    fn empty_run_resolver() -> Arc<dyn NodeResolverTracker> {
+    /// A resolver built with `run_filter` and one Snowflake model and one source.
+    fn resolver_with(run_filter: RunFilter) -> Arc<dyn NodeResolverTracker> {
         use crate::node_resolver::NodeResolver;
         use dbt_schemas::schemas::common::DbtMaterialization;
         use dbt_schemas::schemas::relations::DEFAULT_RESOLVED_QUOTING;
@@ -1439,10 +1439,7 @@ mod tests {
 
         let mut resolver = NodeResolver {
             root_package_name: "pkg".to_string(),
-            run_filter: RunFilter {
-                empty: true,
-                sample: None,
-            },
+            run_filter,
             ..Default::default()
         };
 
@@ -1477,8 +1474,8 @@ mod tests {
         Arc::new(resolver)
     }
 
-    fn render_ref_and_source(node_type: NodeType) -> String {
-        let resolver = empty_run_resolver();
+    fn render_ref_and_source(node_type: NodeType, run_filter: RunFilter) -> String {
+        let resolver = resolver_with(run_filter);
         let runtime_config = Arc::new(DbtRuntimeConfig::default());
         let validation_config = DependencyValidationConfig {
             node_type,
@@ -1510,18 +1507,28 @@ mod tests {
             .unwrap()
     }
 
+    fn empty_run(empty_marker: bool) -> RunFilter {
+        RunFilter {
+            empty: true,
+            empty_marker,
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn unit_test_ref_and_source_ignore_empty() {
-        assert_eq!(
-            render_ref_and_source(NodeType::UnitTest),
-            r#""d"."s"."upstream" "d"."raw"."orders""#
-        );
+        for empty_marker in [false, true] {
+            assert_eq!(
+                render_ref_and_source(NodeType::UnitTest, empty_run(empty_marker)),
+                r#""d"."s"."upstream" "d"."raw"."orders""#
+            );
+        }
     }
 
     #[test]
     fn model_ref_and_source_keep_empty() {
         assert_eq!(
-            render_ref_and_source(NodeType::Model),
+            render_ref_and_source(NodeType::Model, empty_run(false)),
             r#"(select * from "d"."s"."upstream" where false limit 0) (select * from "d"."raw"."orders" where false limit 0)"#
         );
     }

@@ -1936,6 +1936,7 @@ mod tests {
                     start: Some(Utc.with_ymd_and_hms(2026, 7, 13, 0, 0, 0).unwrap()),
                     end: Some(Utc.with_ymd_and_hms(2026, 7, 14, 0, 0, 0).unwrap()),
                 }),
+                ..Default::default()
             },
             Some("event_date".to_string()),
         );

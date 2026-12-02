@@ -472,8 +472,9 @@ mod tests {
     use dbt_schemas::schemas::Nodes;
     use dbt_schemas::schemas::common::ResolvedQuoting;
     use dbt_schemas::schemas::nodes::{
-        CommonAttributes, DbtModel, DbtSnapshot, NodeBaseAttributes,
+        CommonAttributes, DbtModel, DbtSnapshot, DbtUnitTest, NodeBaseAttributes,
     };
+    use dbt_schemas::schemas::ref_and_source::DbtRef;
     use dbt_schemas::state::ModelStatus;
 
     const ADAPTER_TYPE: AdapterType = AdapterType::Snowflake;
@@ -759,5 +760,64 @@ mod tests {
             render_ref_to_up(up, None, lakecompute_caller),
             "__dbt__cte__MyEph"
         );
+    }
+
+    /// Renders `{{ this }}` for `node` in a build with `run_filter`, where `tested` is the only model.
+    fn render_this<T: InternalDbtNodeAttributes>(
+        node: T,
+        tested: &DbtModel,
+        run_filter: RunFilter,
+    ) -> String {
+        let mut node_resolver = NodeResolver {
+            run_filter,
+            ..Default::default()
+        };
+        node_resolver
+            .insert_ref(tested, ModelStatus::Enabled, false)
+            .expect("insert tested model");
+        let (ctx, _) = build_compile_node_context_inner(
+            Arc::new(node),
+            ADAPTER_TYPE,
+            &MinijinjaValue::from(BTreeMap::<String, MinijinjaValue>::new()),
+            "my_new_project",
+            Arc::new(node_resolver),
+            Arc::new(DbtRuntimeConfig::default()),
+            DependencyValidationConfig::new_unvalidated(),
+        )
+        .expect("build compile context");
+        minijinja::Environment::new()
+            .render_str("{{ this }}", ctx, &[])
+            .expect("render this")
+    }
+
+    // A unit test's `this` reads fixture rows, so `--empty` must not empty it.
+    #[test]
+    fn unit_test_this_ignores_empty() {
+        let tested = model_on(ADAPTER_TYPE, "down");
+        let unit_test = DbtUnitTest {
+            __common_attr__: common("unit_test.my_new_project.down.t"),
+            __base_attr__: NodeBaseAttributes {
+                adapter: ADAPTER_TYPE,
+                refs: vec![DbtRef {
+                    name: "down".to_string(),
+                    package: None,
+                    version: None,
+                    location: None,
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for empty_marker in [false, true] {
+            let run_filter = RunFilter {
+                empty: true,
+                empty_marker,
+                ..Default::default()
+            };
+            assert_eq!(
+                render_this(unit_test.clone(), &tested, run_filter),
+                r#""Cat"."Sch"."down""#
+            );
+        }
     }
 }
