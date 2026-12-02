@@ -12,7 +12,7 @@ use dbt_jinja_utils::edit_mapping::EditMapping;
 use dbt_jinja_utils::phases::compile::DependencyValidationConfig;
 use dbt_jinja_utils::render_trace::RenderTrace;
 use dbt_jinja_utils::utils::{
-    inject_and_persist_ephemeral_models, macro_spans_to_macro_span_vec, render_sql,
+    inject_and_persist_ephemeral_models_for_adapter, macro_spans_to_macro_span_vec, render_sql,
     render_sql_with_trace,
 };
 use dbt_scheduler::instructions::SqlInstruction;
@@ -124,12 +124,13 @@ fn render_default(
         .drain_macro_spans(&render_file_path);
     let rendered_sql = rewrite_sql(node, ctx, rendered_sql, &mut macro_spans)
         .map_err(|e| e.with_location(render_file_path.clone()))?;
-    let rendered_sql_maybe_with_cte = inject_and_persist_ephemeral_models(
+    let rendered_sql_maybe_with_cte = inject_and_persist_ephemeral_models_for_adapter(
         rendered_sql,
         &mut macro_spans,
         &node.base().alias,
         node.materialized() == DbtMaterialization::Ephemeral,
         &ctx.inner.arg.io.out_dir.join(DBT_EPHEMERAL_DIR_NAME),
+        Some(ctx.adapter_type_for(node.as_ref())),
     )
     .map_err(|e| e.with_location(render_file_path.clone()))?;
 

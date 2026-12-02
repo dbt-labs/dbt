@@ -392,7 +392,7 @@ pub fn max_identifier_length(adapter_type: AdapterType) -> Option<NonZero<usize>
         }
         Snowflake | Bigquery | Databricks | Spark | DuckDB | Salesforce | Fabric | ClickHouse
         | Exasol | Athena | Starburst | Trino | Datafusion | Dremio | Oracle | LakeCompute
-        | MotherDuck => None,
+        | MotherDuck | SingleStore => None,
     }
 }
 
@@ -414,7 +414,7 @@ pub fn max_identifier_length(adapter_type: AdapterType) -> Option<NonZero<usize>
 pub const fn canonical_quote(backend: AdapterType) -> QuotingStyle {
     use AdapterType::*;
     match backend {
-        Bigquery | Databricks | Spark | Athena => QuotingStyle::Backtick,
+        Bigquery | Databricks | Spark | Athena | SingleStore => QuotingStyle::Backtick,
         ClickHouse | Exasol | Snowflake | Redshift | Postgres | Salesforce | DuckDB
         | LakeCompute | MotherDuck => QuotingStyle::Double,
         // https://learn.microsoft.com/en-us/sql/t-sql/statements/set-quoted-identifier-transact-sql?view=sql-server-ver17
@@ -452,7 +452,8 @@ pub fn is_valid_ident_char(c: char, backend: AdapterType) -> bool {
             | Oracle
             | LakeCompute
             | MotherDuck
-            | Exasol => c.is_alphanumeric() || c == '_',
+            | Exasol
+            | SingleStore => c.is_alphanumeric() || c == '_',
     }
 }
 
@@ -893,6 +894,7 @@ mod quote_ident_tests {
         AdapterType::Datafusion,
         AdapterType::LakeCompute,
         AdapterType::MotherDuck,
+        AdapterType::SingleStore,
     ];
 
     #[test]
@@ -949,6 +951,7 @@ mod quote_ident_tests {
         quote_ident_matches_datafusion => AdapterType::Datafusion,
         quote_ident_matches_lakecompute => AdapterType::LakeCompute,
         quote_ident_matches_motherduck => AdapterType::MotherDuck,
+        quote_ident_matches_singlestore => AdapterType::SingleStore,
     }
 
     #[test]

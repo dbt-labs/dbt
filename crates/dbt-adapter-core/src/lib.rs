@@ -95,6 +95,8 @@ pub enum AdapterType {
     LakeCompute,
     /// MotherDuck
     MotherDuck,
+    /// SingleStore
+    SingleStore,
 }
 
 impl AdapterType {
@@ -138,7 +140,7 @@ pub fn quote_char(adapter_type: AdapterType) -> char {
         Athena | Trino | Starburst => '"',
         Datafusion => '"',
         // https://clickhouse.com/docs/sql-reference/syntax#identifiers
-        ClickHouse => '`',
+        ClickHouse | SingleStore => '`',
         // Exasol is PostgreSQL-compatible, so it uses double quotes for identifiers.
         Exasol => '"',
         Dremio => todo!("Dremio"),
@@ -197,6 +199,7 @@ mod tests {
             ("dAtafusion", AdapterType::Datafusion),
             ("lAkecompute", AdapterType::LakeCompute),
             ("mOtherduck", AdapterType::MotherDuck),
+            ("sInglestore", AdapterType::SingleStore),
         ];
         for (input, expected) in cases {
             let res = input.parse::<AdapterType>();
@@ -291,6 +294,7 @@ mod tests {
                 (AdapterType::Oracle, "oracle"),
                 (AdapterType::LakeCompute, "lakecompute"),
                 (AdapterType::MotherDuck, "motherduck"),
+                (AdapterType::SingleStore, "singlestore"),
             ]
         );
     }
@@ -326,6 +330,11 @@ mod tests {
             quote_char(AdapterType::ClickHouse),
             '`',
             "ClickHouse uses backtick quoting"
+        );
+        assert_eq!(
+            quote_char(AdapterType::SingleStore),
+            '`',
+            "SingleStore uses backtick quoting"
         );
     }
 

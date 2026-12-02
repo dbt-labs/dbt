@@ -21,6 +21,7 @@ mod motherduck;
 mod postgres;
 mod redshift;
 mod salesforce;
+mod singlestore;
 pub mod snowflake;
 mod spark;
 mod sqlserver;
@@ -90,6 +91,7 @@ pub fn auth_for_backend_with_warnings(
         Backend::Exasol => Box::new(exasol::ExasolAuth::new(warning_printer)),
         Backend::Trino => unimplemented!("trino backend authentication"),
         Backend::MotherDuck => Box::new(motherduck::MotherDuckAuth::new(warning_printer)),
+        Backend::SingleStore => Box::new(singlestore::SingleStoreAuth::new(warning_printer)),
         Backend::Generic { .. } => unimplemented!("generic backend authentication"),
     }
 }
