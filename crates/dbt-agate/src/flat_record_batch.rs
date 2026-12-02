@@ -16,7 +16,7 @@ use std::collections::HashSet;
 use std::ops::Deref;
 use std::sync::Arc;
 
-use crate::converters::{ArrayConverter, make_field_array_converter};
+use crate::converters::{ArrayConverter, make_array_converter};
 
 /// Metadata key used to store the Agate data type associated with an Arrow array.
 ///
@@ -553,7 +553,7 @@ impl FlatRecordBatch {
             .iter()
             .zip(flat.columns())
             .map(|(field, array)| {
-                make_field_array_converter(field.as_ref(), array.as_ref()).map_err(|e| {
+                make_array_converter(field.as_ref(), array.as_ref()).map_err(|e| {
                     // Name the column whose converter failed. See https://github.com/dbt-labs/fs/issues/15412
                     ArrowError::NotYetImplemented(format!(
                         "no agate converter for column '{}' (Arrow type {}): {e}",
