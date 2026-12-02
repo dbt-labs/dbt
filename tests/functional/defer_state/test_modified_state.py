@@ -1705,3 +1705,38 @@ class TestModifiedEnvVarModelLevelGrantsVersionWithoutConfig(BaseModifiedState):
         # only the rendered env_var differs, so the model is unchanged
         monkeypatch.setenv("DBT_TEST_GRANTS_ROLE", "role_dev")
         assert run_dbt(["ls", "--select", "state:modified", "--state", "./state"]) == []
+
+
+jinja_model_level_grants_versioned_schema_yml = """
+models:
+  - name: versioned_model
+    latest_version: 1
+    config:
+      grants: "{{ var('model_grants') }}"
+    versions:
+      - v: 1
+        config:
+          grants:
+            select: ["role_b"]
+"""
+
+
+class TestJinjaModelLevelGrantsUnderVersionGrants(BaseModifiedState):
+    @pytest.fixture(scope="class")
+    def models(self):
+        return {
+            "versioned_model_v1.sql": "select 1 as id",
+            "schema.yml": jinja_model_level_grants_versioned_schema_yml,
+        }
+
+    @pytest.fixture(scope="class")
+    def project_config_update(self):
+        return {"vars": {"model_grants": {"select": ["role_a"]}}}
+
+    def test_parses(self, project):
+        manifest = run_dbt(["parse"])
+        assert manifest.nodes["model.test.versioned_model.v1"].config.grants == {
+            "select": ["role_b", "role_a"]
+        }
+        self.copy_state()
+        assert run_dbt(["ls", "--select", "state:modified", "--state", "./state"]) == []

@@ -575,11 +575,14 @@ def _unrendered_patch_grants(
     patch_file: SchemaSourceFile, schema_key: str, name: str, version: Any
 ) -> Dict[str, Any]:
     """Unrendered schema YAML dict_key_append configs (grants). A versioned model's patch merges
-    the model's config with the version's, so their unrendered grants are merged the same way."""
+    the model's config with the version's, so their unrendered grants are merged the same way.
+    A Jinja string can't be merged, so grants that are not a dict at every level are left out."""
     levels = [patch_file.get_unrendered_config(schema_key, name)]
     if version is not None:
         levels.append(patch_file.get_unrendered_config(schema_key, name, version))
-    keys = BaseConfig.mergebehavior["dict_key_append"]
-    return deep_merge(
-        {}, *[{k: v for k, v in level.items() if k in keys} for level in levels if level]
-    )
+    grants = {}
+    for key in BaseConfig.mergebehavior["dict_key_append"]:
+        values = [level[key] for level in levels if level and key in level]
+        if values and all(isinstance(value, dict) for value in values):
+            grants[key] = deep_merge(*values)
+    return grants
