@@ -467,6 +467,34 @@ pub struct RunModel {
     /// slot milliseconds used, per the BigQuery adapter response. Unset for other adapters.
     #[prost(int64, optional, tag = "30")]
     pub slot_ms: ::core::option::Option<i64>,
+    /// the adapter type the node ran on (ex. "snowflake", "databricks"). this is
+    /// the node's +adapter config if it sets one, else the target's adapter type.
+    #[prost(string, tag = "31")]
+    pub adapter_type: ::prost::alloc::string::String,
+    /// whether the data test stores its failing rows (`store_failures`). false
+    /// for nodes that are not data tests.
+    #[prost(bool, tag = "32")]
+    pub store_failures: bool,
+    /// whether the model has at least one model-level or column-level constraint.
+    /// false for nodes that are not models.
+    #[prost(bool, tag = "33")]
+    pub has_constraints: bool,
+    /// whether the node has at least one `ref` to a public model in an upstream
+    /// project (a cross-project ref). a `ref` to a model in an installed package
+    /// does not count.
+    #[prost(bool, tag = "34")]
+    pub has_cross_project_ref: bool,
+    /// whether the node depends on at least one node that `--defer` resolved
+    /// from the state manifest and not from the current run.
+    #[prost(bool, tag = "35")]
+    pub has_deferred_ref: bool,
+    /// the static analysis level the node ran with: "strict", "baseline" or
+    /// "off". it can differ from the level the node configures because of its
+    /// upstream nodes. the same values as
+    /// StaticAnalysisInvocation.max_static_analysis_level. empty string when the
+    /// node had no static analysis level.
+    #[prost(string, tag = "36")]
+    pub static_analysis: ::prost::alloc::string::String,
 }
 impl ::prost::Name for RunModel {
     const NAME: &'static str = "RunModel";
@@ -715,6 +743,69 @@ impl ::prost::Name for RunCheck {
     }
     fn type_url() -> ::prost::alloc::string::String {
         "/v1.public.events.fusion.RunCheck".into()
+    }
+}
+/// InvocationUsage is emitted once per invocation that loads a project, after the
+/// project resolves. It reports the resolved flags of the run. The command and
+/// version can be found by joining this message on the Invocation message
+/// specified in the invocation_id field.
+///
+/// Values that can name a customer (selectors, paths, target and profile names,
+/// var values, SQL) are never sent. See FlagUsage.value.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct InvocationUsage {
+    /// Unique identifier for this event (UUID). Required.
+    #[prost(string, tag = "1")]
+    pub event_id: ::prost::alloc::string::String,
+    /// A foreign key to the Invocation message that was emitted at the
+    /// start of the fusion process. Required.
+    #[prost(string, tag = "2")]
+    pub invocation_id: ::prost::alloc::string::String,
+    /// CLI flags and dbt_project.yml `flags:` entries that have a value, with
+    /// defaults and behavior change flags included. One entry per flag.
+    #[prost(message, repeated, tag = "3")]
+    pub flags: ::prost::alloc::vec::Vec<FlagUsage>,
+    #[prost(message, optional, tag = "4")]
+    pub common_context: ::core::option::Option<
+        super::super::common::vortex_telemetry_contexts::VortexTelemetryCommonContext,
+    >,
+}
+impl ::prost::Name for InvocationUsage {
+    const NAME: &'static str = "InvocationUsage";
+    const PACKAGE: &'static str = "v1.public.events.fusion";
+    fn full_name() -> ::prost::alloc::string::String {
+        "v1.public.events.fusion.InvocationUsage".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/v1.public.events.fusion.InvocationUsage".into()
+    }
+}
+/// One resolved flag in an InvocationUsage event.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct FlagUsage {
+    /// The flag name: the CLI arg id (e.g. "fail_fast", "static_analysis") or the
+    /// dbt_project.yml `flags:` key. Required.
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    /// The resolved value as text, e.g. "true", "4" or "strict". For list and map
+    /// flags such as `--vars` and `--warn-error-options`, the number of entries.
+    /// Empty for free-form values such as selectors, paths, and target and
+    /// profile names, which are never sent.
+    #[prost(string, tag = "2")]
+    pub value: ::prost::alloc::string::String,
+    /// True when the flag was set on the command line, in an environment variable
+    /// or in dbt_project.yml. False when the default applies.
+    #[prost(bool, tag = "3")]
+    pub user_set: bool,
+}
+impl ::prost::Name for FlagUsage {
+    const NAME: &'static str = "FlagUsage";
+    const PACKAGE: &'static str = "v1.public.events.fusion";
+    fn full_name() -> ::prost::alloc::string::String {
+        "v1.public.events.fusion.FlagUsage".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/v1.public.events.fusion.FlagUsage".into()
     }
 }
 #[derive(::serde::Serialize, ::serde::Deserialize)]

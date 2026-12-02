@@ -362,6 +362,13 @@ pub fn run_model_event(
         bytes_processed: execution_metrics.and_then(|m| m.bytes_processed),
         bytes_billed: execution_metrics.and_then(|m| m.bytes_billed),
         slot_ms: execution_metrics.and_then(|m| m.slot_ms),
+        // Not reported from here.
+        adapter_type: String::new(),
+        store_failures: false,
+        has_constraints: false,
+        has_cross_project_ref: false,
+        has_deferred_ref: false,
+        static_analysis: String::new(),
     };
 
     let _ = log_proto(message);
