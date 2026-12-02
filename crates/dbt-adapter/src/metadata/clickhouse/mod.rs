@@ -17,8 +17,10 @@ use dbt_adapter_engine::MapReduce;
 use dbt_adapter_engine::clickhouse::ClickHouseCapabilities;
 use dbt_adapter_sql::ident::clickhouse::QualifiedRelationName;
 use dbt_adbc::{Connection, QueryCtx};
+use dbt_common::ErrorCode;
 use dbt_common::cancellation::Cancellable;
 use dbt_common::cancellation::CancellationToken;
+use dbt_common::tracing::dbt_emit::emit_warn_log_message;
 use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::{
     legacy_catalog::{CatalogNodeStats, CatalogTable, ColumnMetadata, TableMetadata},
@@ -468,7 +470,17 @@ impl MetadataAdapter for ClickHouseMetadataAdapter {
         _relations: &[Arc<dyn BaseRelation>],
         _token: CancellationToken,
     ) -> AsyncAdapterResult<'_, BTreeMap<String, MetadataFreshness>> {
-        todo!("ClickHouseAdapter::freshness")
+        // Metadata-based freshness is not implemented yet, here or in dbt-clickhouse (impl.py
+        // declares Capability.TableLastModifiedMetadata unsupported). It is tracked in
+        // https://github.com/ClickHouse/dbt-clickhouse/issues/814. Until then an empty result
+        // fails each such source on its own, where an error would fail the whole command.
+        emit_warn_log_message(
+            ErrorCode::FreshnessMetadataWarning,
+            "The clickhouse adapter does not support metadata-based freshness. \
+             Set 'loaded_at_field' or 'loaded_at_query' on the sources and models \
+             whose freshness could not be found.",
+        );
+        Box::pin(std::future::ready(Ok(BTreeMap::new())))
     }
 
     fn create_schemas_if_not_exists(

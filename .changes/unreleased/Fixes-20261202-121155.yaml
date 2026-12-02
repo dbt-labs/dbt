@@ -1,0 +1,7 @@
+kind: Fixes
+body: '[ClickHouse] `dbt source freshness` works with `loaded_at_field` and `loaded_at_query` (it failed with "should have a timestamp type, but got UInt32"), and a source with neither now fails on its own instead of aborting the command'
+time: 2026-12-02T14:11:55.646559+01:00
+custom:
+    author: koletzilla
+    issue: "16714"
+    project: dbt-core
