@@ -943,6 +943,7 @@ impl<'a> AllPhasesExecutor<'a> {
             let cli_for_retry = Cli {
                 command: Command::Core(command_for_retry),
                 common_args,
+                arg_usage: Default::default(),
             };
             self.cli = Cow::Owned(cli_for_retry);
             // `self.arg` was built from the *original* `retry` command, so nothing the
@@ -2584,6 +2585,7 @@ async fn build_index_for_docs(
             ..CompileArgs::default()
         })),
         common_args,
+        arg_usage: Default::default(),
     };
 
     // Built from the docs invocation rather than `from_main`, so an embedder is not

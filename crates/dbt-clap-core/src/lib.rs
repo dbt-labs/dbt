@@ -1,11 +1,12 @@
 use console::Style;
 use dbt_common::collections::HashSet;
 use dbt_common::io_utils::determine_project_dir;
+use dbt_common::telemetry_command::hash_telemetry_value;
 use dbt_common::{ErrorCode, FsResult, fs_err, stdfs};
 use dbt_yaml::Value as YValue;
 use serde::{Deserialize, Serialize};
 
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::env;
 use std::ffi::OsStr;
 use std::ffi::OsString;
@@ -50,6 +51,7 @@ use crate::time_machine::*;
 use crate::tracing::*;
 
 pub mod commands;
+pub mod telemetry;
 mod time_machine;
 mod tracing;
 
@@ -169,12 +171,14 @@ impl CliParser {
     fn try_parse_from_arg_matches_mut(
         &self,
         arg_matches: &mut clap::ArgMatches,
+        arg_usage: BTreeMap<&'static str, telemetry::ArgUsage>,
     ) -> Result<Cli, clap::Error> {
         let command = self.command_parser.from_arg_matches_mut(arg_matches)?;
         let common_args = <CommonArgs as clap::FromArgMatches>::from_arg_matches_mut(arg_matches)?;
         let cli = Cli {
             command,
             common_args,
+            arg_usage,
         };
         Ok(cli)
     }
@@ -332,9 +336,12 @@ impl CliParser {
             return Err(self.version_json_error());
         }
 
-        let mut matches = self.app().try_get_matches_from(args)?;
+        let mut app = self.app();
+        let mut matches = app.try_get_matches_from_mut(args)?;
+        // Before `from_arg_matches_mut`, which takes the values out of `matches`.
+        let arg_usage = self.arg_usage(&app, &matches);
         let cli = self
-            .try_parse_from_arg_matches_mut(&mut matches)
+            .try_parse_from_arg_matches_mut(&mut matches, arg_usage)
             .map_err(|err| self.format_error(err))?;
         Ok(Box::new(cli))
     }
@@ -343,6 +350,179 @@ impl CliParser {
     pub fn warn_error_options(&self, cli: &Cli) -> Option<WarnErrorOptions> {
         Some(cli.common_args.get_cli_warn_error_options())
     }
+
+    /// [telemetry::ArgUsage] for each arg in `matches` and the matched
+    /// subcommands below it, keyed by clap arg id. Args with no
+    /// [telemetry::ArgDescriptor] or with [telemetry::ArgDescriptor::Never] get
+    /// no entry.
+    ///
+    /// `cmd` must be the [clap::Command] that produced `matches`. A subcommand's
+    /// entry replaces its parent's, since [Cli::common_args] reads the
+    /// subcommand's args.
+    fn arg_usage(
+        &self,
+        cmd: &clap::Command,
+        matches: &clap::ArgMatches,
+    ) -> BTreeMap<&'static str, telemetry::ArgUsage> {
+        use clap::parser::ValueSource;
+        use telemetry::ArgDescriptor::*;
+
+        let descriptors = self.command_parser.arg_descriptors();
+        let mut usage = BTreeMap::new();
+        let mut level = Some((cmd, matches));
+        while let Some((cmd, matches)) = level {
+            for arg in cmd.get_arguments() {
+                let Some(source) = matches.value_source(arg.get_id().as_str()) else {
+                    continue;
+                };
+                let Some(&(id, descriptor)) = descriptors
+                    .iter()
+                    .find(|(id, _)| *id == arg.get_id().as_str())
+                else {
+                    continue;
+                };
+                let value = match descriptor {
+                    Never => continue,
+                    IsSet => String::new(),
+                    Hash => hashed_values(matches, id),
+                    Value => value_text(arg, matches),
+                    Count => value_count(matches, id).to_string(),
+                    Allowlist(allowed) => allowed_values(matches, id, allowed),
+                };
+                let user_set = source != ValueSource::DefaultValue;
+                usage.insert(id, telemetry::ArgUsage { value, user_set });
+            }
+            level = matches
+                .subcommand()
+                .and_then(|(name, matches)| Some((cmd.find_subcommand(name)?, matches)));
+        }
+        usage
+    }
+
+    /// Args in the command tree with no [telemetry::ArgDescriptor], ids listed
+    /// more than once, and [telemetry::ArgDescriptor::Value] on args that take
+    /// free-form strings.
+    ///
+    /// Each CLI's tests assert this is empty, so a new arg can't ship without
+    /// an entry.
+    pub fn arg_descriptor_errors(&self) -> Vec<String> {
+        use telemetry::ArgDescriptor::Value;
+
+        let descriptors = self.command_parser.arg_descriptors();
+        let mut listed = BTreeMap::<&str, usize>::new();
+        for (id, _) in &descriptors {
+            *listed.entry(id).or_default() += 1;
+        }
+        let mut errors: BTreeMap<String, String> = listed
+            .into_iter()
+            .filter(|(_, times)| *times > 1)
+            .map(|(id, times)| (id.to_string(), format!("`{id}` is listed {times} times")))
+            .collect();
+
+        walk_args(&self.app(), self.command_name, &mut |path, arg| {
+            let id = arg.get_id().as_str();
+            let problem = match descriptors.iter().find(|(entry, _)| *entry == id) {
+                None => "has no ArgDescriptor entry",
+                Some((_, Value)) if takes_free_form_string(arg) => {
+                    "is Value but takes a free-form string"
+                }
+                Some(_) => return,
+            };
+            errors
+                .entry(id.to_string())
+                .or_insert_with(|| format!("`{id}` {problem} (`{path}`)"));
+        });
+
+        errors.into_values().collect()
+    }
+}
+
+/// The text of an arg's value. See [telemetry::ArgUsage::value].
+fn value_text(arg: &clap::Arg, matches: &clap::ArgMatches) -> String {
+    let id = arg.get_id().as_str();
+    if let Ok(Some(flag)) = matches.try_get_one::<bool>(id) {
+        return flag.to_string();
+    }
+    // Parsed in any case, and clap has no list of choices to name it by.
+    if let Ok(Some(selection)) = matches.try_get_one::<IndirectSelection>(id) {
+        return selection.to_string();
+    }
+    let choices = arg.get_possible_values();
+    matches
+        .get_raw(id)
+        .into_iter()
+        .flatten()
+        .map(|raw| {
+            let raw = raw.to_string_lossy();
+            choices
+                .iter()
+                .find(|choice| choice.matches(&raw, arg.is_ignore_case_set()))
+                .map_or_else(|| raw.to_string(), |choice| choice.get_name().to_string())
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The values of an arg that are in `allowed`. See [telemetry::ArgUsage::value].
+fn allowed_values(matches: &clap::ArgMatches, id: &str, allowed: &[&'static str]) -> String {
+    matches
+        .get_raw(id)
+        .into_iter()
+        .flatten()
+        .filter_map(|raw| {
+            let raw = raw.to_string_lossy();
+            allowed
+                .iter()
+                .find(|listed| listed.eq_ignore_ascii_case(raw.trim()))
+        })
+        .copied()
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// A hash of each value of an arg. See [telemetry::ArgUsage::value].
+fn hashed_values(matches: &clap::ArgMatches, id: &str) -> String {
+    matches
+        .get_raw(id)
+        .into_iter()
+        .flatten()
+        .map(|raw| hash_telemetry_value(raw.to_string_lossy().as_bytes()))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The number of entries in an arg's value. See [telemetry::ArgUsage::value].
+fn value_count(matches: &clap::ArgMatches, id: &str) -> usize {
+    if let Ok(Some(map)) = matches.try_get_one::<BTreeMap<String, YValue>>(id) {
+        return map.len();
+    }
+    if let Ok(Some(options)) = matches.try_get_one::<WarnErrorOptions>(id) {
+        return options.error.len() + options.warn.len() + options.silence.len();
+    }
+    matches.get_raw(id).map_or(0, |raw| raw.len())
+}
+
+fn walk_args(cmd: &clap::Command, path: &str, f: &mut impl FnMut(&str, &clap::Arg)) {
+    for arg in cmd.get_arguments() {
+        f(path, arg);
+    }
+    for sub in cmd.get_subcommands() {
+        walk_args(sub, &format!("{path} {}", sub.get_name()), f);
+    }
+}
+
+/// Takes a value that clap keeps as a string and doesn't limit to a fixed set.
+fn takes_free_form_string(arg: &clap::Arg) -> bool {
+    let value_type = arg.get_value_parser().type_id();
+    arg.get_action().takes_values()
+        && arg.get_possible_values().is_empty()
+        && [
+            TypeId::of::<String>(),
+            TypeId::of::<OsString>(),
+            TypeId::of::<PathBuf>(),
+        ]
+        .into_iter()
+        .any(|string_type| value_type == string_type)
 }
 
 /// Lists `beta_features` in the long help of `--beta-features`, after the option's own help.
@@ -380,6 +560,9 @@ const BETA_FEATURES_ARG: &str = "beta_features";
 pub struct Cli {
     pub command: Command,
     pub common_args: CommonArgs,
+    /// What anonymous telemetry may record about each parsed arg, keyed by clap
+    /// arg id. Empty when the `Cli` was built in code rather than parsed.
+    pub arg_usage: BTreeMap<&'static str, telemetry::ArgUsage>,
 }
 
 /// Commands that write the information schema unless told not to.
@@ -3577,6 +3760,8 @@ pub fn from_lib(cli: &Cli) -> SystemArgs {
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
+
     use super::*;
 
     #[test]
@@ -3606,6 +3791,170 @@ mod tests {
         fn has_subcommand(&self, _name: &str) -> bool {
             false
         }
+
+        fn arg_descriptors(&self) -> Cow<'static, [(&'static str, telemetry::ArgDescriptor)]> {
+            Cow::Borrowed(&[])
+        }
+    }
+
+    fn parse_arg_usage(args: &[&str]) -> BTreeMap<&'static str, telemetry::ArgUsage> {
+        CliParser::new("dbt", "2.0.0", Box::new(NoopParser))
+            .try_parse_from(std::iter::once("dbt").chain(args.iter().copied()))
+            .expect("args should parse")
+            .arg_usage
+    }
+
+    fn usage(value: &str, user_set: bool) -> Option<telemetry::ArgUsage> {
+        Some(telemetry::ArgUsage {
+            value: value.to_string(),
+            user_set,
+        })
+    }
+
+    #[test]
+    fn every_core_arg_has_a_descriptor() {
+        let errors = CliParser::new("dbt", "2.0.0", Box::new(NoopParser)).arg_descriptor_errors();
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
+    }
+
+    #[test]
+    fn records_what_each_class_allows_and_whether_the_user_set_it() {
+        let parsed = parse_arg_usage(&[
+            "run",
+            "--threads",
+            "4",
+            "--select",
+            "my_model",
+            "--vars",
+            "{a: 1, b: 2}",
+        ]);
+
+        assert_eq!(parsed.get("threads").cloned(), usage("4", true));
+        assert_eq!(
+            parsed.get("select").cloned(),
+            usage(
+                "h:535d4cfe74afbb16ffb87af1ec3acb30a81ecf7653893ead40c9b0c1dd3754c7",
+                true
+            )
+        );
+        assert_eq!(parsed.get("vars").cloned(), usage("2", true));
+        // `SetTrue` flags always have a value.
+        assert_eq!(parsed.get("debug").cloned(), usage("false", false));
+        assert_eq!(parsed.get("exclude"), None);
+        assert!(!format!("{parsed:?}").contains("my_model"));
+    }
+
+    #[test]
+    fn records_hashed_selectors_names_and_paths() {
+        let parsed = parse_arg_usage(&[
+            "run",
+            "--target",
+            "prod",
+            "--select",
+            "my_model",
+            "orders",
+            "--invocation-id",
+            "0b6a4f4e-0000-4000-8000-000000000000",
+        ]);
+
+        assert_eq!(
+            parsed.get("target").cloned(),
+            usage(
+                "h:6754af9632a2745e85c293e5aac0863370d9bd3330b9938c00cadfd215227d77",
+                true
+            )
+        );
+        // Each value is hashed on its own, so distinct selectors can be counted.
+        assert_eq!(
+            parsed.get("select").cloned(),
+            usage(
+                "h:535d4cfe74afbb16ffb87af1ec3acb30a81ecf7653893ead40c9b0c1dd3754c7,\
+                 h:1c168adb00d208e42f93314529f1fa9c0427eb63233ceda95a5db52b7012a719",
+                true
+            )
+        );
+        // Ids stay set-only: a hash of a random id tells nothing.
+        assert_eq!(parsed.get("invocation_id").cloned(), usage("", true));
+        let text = format!("{parsed:?}");
+        assert!(!text.contains("prod") && !text.contains("my_model") && !text.contains("orders"));
+    }
+
+    #[test]
+    fn records_indirect_selection_by_its_canonical_name() {
+        for typed in ["eager", "EAGER", "Eager"] {
+            assert_eq!(
+                parse_arg_usage(&["run", "--indirect-selection", typed])
+                    .get("indirect_selection")
+                    .cloned(),
+                usage("eager", true),
+                "typed as `{typed}`"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn records_an_env_var_as_set_by_the_user() {
+        unsafe { env::set_var("DBT_SHOW_ALL_DEPRECATIONS", "1") };
+        let parsed = parse_arg_usage(&["run"]);
+        unsafe { env::remove_var("DBT_SHOW_ALL_DEPRECATIONS") };
+
+        assert_eq!(
+            parsed.get("show_all_deprecations").cloned(),
+            usage("true", true)
+        );
+    }
+
+    #[test]
+    fn drops_never_args_and_keeps_only_allowlisted_values() {
+        assert_eq!(
+            parse_arg_usage(&["compile", "--inline", "select 1"]).get("inline"),
+            None
+        );
+        assert_eq!(
+            parse_arg_usage(&["compile", "--with-sample", "default"])
+                .get("with_sample")
+                .cloned(),
+            usage("default", true)
+        );
+        assert_eq!(
+            parse_arg_usage(&["compile", "--with-sample", "samples.yml"])
+                .get("with_sample")
+                .cloned(),
+            usage("", true)
+        );
+    }
+
+    #[test]
+    fn checks_each_value_of_a_multi_valued_arg_against_the_allowlist() {
+        let ai_provider = |args: &[&str]| parse_arg_usage(args).get("ai_provider").cloned();
+
+        assert_eq!(
+            ai_provider(&["run", "--ai-provider", "claude,codex"]),
+            usage("claude,codex", true)
+        );
+        assert_eq!(
+            ai_provider(&[
+                "run",
+                "--ai-provider",
+                "Claude",
+                "--ai-provider",
+                "my-agent"
+            ]),
+            usage("claude", true)
+        );
+        assert_eq!(
+            ai_provider(&["run", "--ai-provider", "my-agent"]),
+            usage("", true)
+        );
+    }
+
+    #[test]
+    fn records_args_of_nested_subcommands() {
+        let parsed = parse_arg_usage(&["--debug", "source", "freshness", "--check-all"]);
+
+        assert_eq!(parsed.get("check_all").cloned(), usage("true", true));
+        assert_eq!(parsed.get("debug").cloned(), usage("true", true));
     }
 
     fn get_manage_state_with_env(
@@ -4146,6 +4495,7 @@ mod tests {
         Cli {
             command: Command::Core(command),
             common_args: CommonArgs::default(),
+            arg_usage: BTreeMap::new(),
         }
     }
 
@@ -4816,6 +5166,7 @@ mod tests {
                 ..Default::default()
             })),
             common_args: CommonArgs::default(),
+            arg_usage: BTreeMap::new(),
         };
 
         for (entrypoint, args) in [("from_main", from_main(&cli)), ("from_lib", from_lib(&cli))] {
