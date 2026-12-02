@@ -2359,6 +2359,14 @@ mod tests {
                     })
                 }),
             ),
+            (
+                "external_libraries",
+                ExcludeKind::Relevant,
+                Box::new(|n| {
+                    n.deprecated_config.external_libraries =
+                        Some(vec!["gs://bucket/lib.js".to_string()])
+                }),
+            ),
             // --- parity-excludes: dbt-core's `CompareBehavior.Exclude` on `NodeAndTestConfig` ---
             (
                 "tags",

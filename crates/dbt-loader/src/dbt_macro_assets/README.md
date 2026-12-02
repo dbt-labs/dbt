@@ -5,6 +5,9 @@ All adapter macros are currently maintained in:
 
 ## Changelog
 
+### [2026-12-02]
+  - dbt-adapters, dbt-bigquery: dispatchable `get_function_javascript_options` hook in the aggregate function signature; BigQuery renders `external_libraries` as `OPTIONS(library=[...])` for scalar and aggregate JavaScript functions (mirrored in dbt-adapters, PR pending)
+
 ### [2026-11-07]
   - dbt-bigquery: `bigquery__scalar_function_create_replace_signature_sql` omits `RETURNS` when a SQL function has no `returns`, so BigQuery infers the type from the body (Fusion-first; not yet upstream)
 

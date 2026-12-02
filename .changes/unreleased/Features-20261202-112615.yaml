@@ -1,0 +1,7 @@
+kind: Features
+body: '[BigQuery] Support `external_libraries` on JavaScript functions, rendered as `OPTIONS(library=[...])`'
+time: 2026-12-02T11:26:15.575004+01:00
+custom:
+    author: wouter
+    issue: "16945"
+    project: dbt-core

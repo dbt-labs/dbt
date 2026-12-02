@@ -15,7 +15,15 @@
     RETURNS {{ model.returns.data_type }}
     {{ scalar_function_volatility_javascript() }}
     LANGUAGE js
+    {{ get_function_javascript_options() }}
     AS
+{% endmacro %}
+
+{% macro bigquery__get_function_javascript_options() %}
+    {%- set libraries = model.config.get('external_libraries') -%}
+    {%- if libraries %}
+    OPTIONS(library = {{ libraries | tojson }})
+    {%- endif %}
 {% endmacro %}
 
 

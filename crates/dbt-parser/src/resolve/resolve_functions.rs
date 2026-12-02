@@ -535,6 +535,7 @@ pub async fn resolve_functions(
                 entry_point: model_config.entry_point.clone(),
                 packages: model_config.packages.clone(),
                 snowflake: model_config.snowflake.clone(),
+                external_libraries: model_config.external_libraries.clone(),
                 pre_hook: model_config.pre_hook.clone(),
                 post_hook: model_config.post_hook.clone(),
                 docs: model_config.docs.clone(),
