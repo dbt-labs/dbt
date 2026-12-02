@@ -1,14 +1,13 @@
 use std::{collections::BTreeMap, env};
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
-use chrono_tz::Tz;
 use dbt_common::io_args::EvalArgs;
 use dbt_common::io_args::LogLevel;
 use dbt_common::io_args::ReplayMode;
 use dbt_common::warn_error_options::WarnErrorOptions;
 use itertools::Itertools;
 use minijinja::Value;
-use minijinja_contrib::modules::{py_datetime::datetime::PyDateTime, pytz::PytzTimezone};
+use minijinja_contrib::modules::py_datetime::datetime::PyDateTime;
 
 /// Invocation args is the dictionary of arguments passed into the jinja environment.
 // TODO: this is not complete, we will add more as we go.
@@ -139,7 +138,11 @@ fn parse_event_time(value: &str) -> Option<DateTime<Utc>> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(value) {
         return Some(dt.with_timezone(&Utc));
     }
-    for fmt in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S%.f"] {
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S%.f",
+    ] {
         if let Ok(dt) = NaiveDateTime::parse_from_str(value, fmt) {
             return Some(dt.and_utc());
         }
@@ -150,12 +153,10 @@ fn parse_event_time(value: &str) -> Option<DateTime<Utc>> {
         .map(|dt| dt.and_utc())
 }
 
-/// Expose a datetime to Jinja as a Python-like aware datetime (supports `strftime`, timedelta math, ...).
+/// Expose a datetime to Jinja as a naive Python-like datetime, matching
+/// dbt Core's click.DateTime values.
 fn event_time_value(dt: DateTime<Utc>) -> Value {
-    Value::from_object(PyDateTime::new_aware(
-        dt.with_timezone(&Tz::UTC),
-        Some(PytzTimezone::new(Tz::UTC)),
-    ))
+    Value::from_object(PyDateTime::new_naive(dt.naive_utc()))
 }
 
 impl InvocationArgs {
@@ -402,7 +403,10 @@ mod tests {
         let dict = args.to_dict();
         for key in ["EVENT_TIME_START", "event_time_start"] {
             let value = dict.get(key).unwrap();
-            assert!(value.as_object().is_some(), "{key} should be a datetime object");
+            assert!(
+                value.as_object().is_some(),
+                "{key} should be a datetime object"
+            );
         }
         assert!(dict.contains_key("EVENT_TIME_END"));
         assert!(dict.contains_key("event_time_end"));

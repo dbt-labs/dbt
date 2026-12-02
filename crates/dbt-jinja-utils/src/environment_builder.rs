@@ -517,6 +517,7 @@ mod tests {
 
     use super::*;
     use crate::{flags::Flags, invocation_args::InvocationArgs};
+    use dbt_common::io_args::EvalArgs;
     use dbt_test_primitives::assert_contains;
     use insta::assert_snapshot;
 
@@ -590,6 +591,37 @@ mod tests {
             .unwrap();
 
         assert_eq!(rendered, "2026-09-01|2026-09-03|2026-09-01|2026-09-03");
+    }
+
+    fn render_with_event_time_start(template: &str) -> String {
+        let eval_args = EvalArgs {
+            event_time_start: Some("2026-09-01".to_string()),
+            ..EvalArgs::default()
+        };
+        let invocation_args = InvocationArgs::from_eval_args(&eval_args);
+        let env = JinjaEnvBuilder::new()
+            .with_globals(BTreeMap::from([(
+                "invocation_args_dict".to_string(),
+                Value::from_object(invocation_args.to_dict()),
+            )]))
+            .build();
+        env.render_str(template, context! {}, &[]).unwrap()
+    }
+
+    #[test]
+    fn renders_event_time_start_as_naive_datetime() {
+        let rendered = render_with_event_time_start(
+            "{{ invocation_args_dict.event_time_start }}|{{ invocation_args_dict.event_time_start.isoformat() }}|{{ invocation_args_dict.event_time_start < modules.datetime.datetime(2027, 1, 1) }}",
+        );
+        assert_eq!(rendered, "2026-09-01 00:00:00|2026-09-01T00:00:00|True");
+    }
+
+    #[test]
+    fn event_time_start_equals_naive_python_datetime() {
+        let rendered = render_with_event_time_start(
+            "{{ invocation_args_dict.event_time_start == modules.datetime.datetime(2026, 9, 1) }}",
+        );
+        assert_eq!(rendered, "True");
     }
 
     #[test]

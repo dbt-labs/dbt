@@ -396,7 +396,10 @@ mod tests {
 
         for key in ["EVENT_TIME_START", "EVENT_TIME_END"] {
             let value = flags.lookup(key).expect("event time flag should be set");
-            assert!(value.as_object().is_some(), "{key} should be a datetime object");
+            assert!(
+                value.as_object().is_some(),
+                "{key} should be a datetime object"
+            );
         }
     }
 }
