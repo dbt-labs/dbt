@@ -152,6 +152,12 @@ impl AdapterEngine for RecordReplayEngine {
         self.generation
     }
 
+    fn refresh_platform_credential(&self) {
+        if matches!(self.mode, Mode::Record) {
+            self.inner.refresh_platform_credential();
+        }
+    }
+
     fn new_connection(
         &self,
         state: Option<&State>,

@@ -207,6 +207,11 @@ pub trait AdapterEngine: Send + Sync {
         Ok(self.fingerprint())
     }
 
+    /// Pushes a fresh platform credential into this engine's configured
+    /// databases once the current one is close to expiry. Called at every
+    /// connection checkout, so it must be cheap when nothing is due.
+    fn refresh_platform_credential(&self) {}
+
     /// Get the physical execution backend for sidecar engines.
     ///
     /// Returns the actual database backend (DuckDB, Snowflake, etc.) that SQL
