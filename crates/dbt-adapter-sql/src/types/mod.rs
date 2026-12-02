@@ -11,6 +11,7 @@ use super::ident::Ident;
 use super::tokenizer::{Token, Tokenizer};
 
 pub mod snowflake;
+mod snowflake_declaration;
 
 #[cfg(test)]
 mod tests;
@@ -2868,6 +2869,8 @@ impl<'source> Parser<'source> {
                         "sf_period_bound_tz",
                         "sf_snowflake_value_v1",
                         "sf_snowflake_object_v1",
+                        "sf_snowflake_ipaddress_v1",
+                        "sf_snowflake_file_v1",
                     ]
                     .iter()
                     .any(|alias| eqi(w, alias))
@@ -2980,6 +2983,20 @@ impl<'source> Parser<'source> {
                     SqlType::Time {
                         precision: None,
                         time_zone_spec: TimeZoneSpec::With,
+                    }
+                } else if matches!(backend, DuckDB | LakeCompute | MotherDuck)
+                    && (eqi(w, "TIMESTAMP_S") || eqi(w, "TIMESTAMP_MS") || eqi(w, "TIMESTAMP_NS"))
+                {
+                    let precision = if eqi(w, "TIMESTAMP_S") {
+                        0
+                    } else if eqi(w, "TIMESTAMP_MS") {
+                        3
+                    } else {
+                        9
+                    };
+                    SqlType::Timestamp {
+                        precision: Some(precision),
+                        time_zone_spec: TimeZoneSpec::Without,
                     }
                 } else if eqi(w, "TIMESTAMP") {
                     let precision = self.precision()?;

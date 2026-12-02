@@ -1924,6 +1924,52 @@ fn duckdb_renders_arrow_timestamp_units_as_its_own_types() {
 }
 
 #[test]
+fn duckdb_timestamp_precision_names_parse_inside_containers() {
+    for (input, precision) in [("TIMESTAMP_S", 0), ("TIMESTAMP_MS", 3), ("TIMESTAMP_NS", 9)] {
+        let expected = Timestamp {
+            precision: Some(precision),
+            time_zone_spec: TimeZoneSpec::Without,
+        };
+        for backend in [DuckDB, LakeCompute, MotherDuck] {
+            assert_eq!(
+                SqlType::parse(backend, input)
+                    .unwrap()
+                    .0
+                    .pick_best_arrow_type(backend),
+                expected.pick_best_arrow_type(backend)
+            );
+            assert_eq!(
+                SqlType::parse(backend, &input.to_ascii_lowercase())
+                    .unwrap()
+                    .0
+                    .pick_best_arrow_type(backend),
+                expected.pick_best_arrow_type(backend)
+            );
+        }
+        for backend in [DuckDB, MotherDuck] {
+            for container in [
+                format!("STRUCT(\"n\" BIGINT, \"t\" {input})"),
+                format!("STRUCT(a {input}[], b BOOLEAN)"),
+                format!("MAP(VARCHAR, STRUCT(a {input}))[]"),
+            ] {
+                let (parsed, nullable) = SqlType::parse(backend, &container).unwrap();
+                assert!(nullable, "{container}");
+                assert!(parsed.is_complete(), "{container}");
+                let rendered = parsed.to_string(backend);
+                assert!(rendered.contains(input), "{rendered}");
+                assert_eq!(
+                    SqlType::parse(backend, &rendered)
+                        .unwrap()
+                        .0
+                        .pick_best_arrow_type(backend),
+                    parsed.pick_best_arrow_type(backend)
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn typed_container_backends_from_arrow_keep_the_list_element_type() {
     use arrow_schema::{DataType, Field};
     use std::sync::Arc;

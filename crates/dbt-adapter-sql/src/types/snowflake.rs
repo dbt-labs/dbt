@@ -6,6 +6,8 @@ pub mod decfloat;
 
 type Result<T> = std::result::Result<T, ArrowError>;
 
+pub use super::snowflake_declaration::type_declaration;
+
 pub const SNOWFLAKE_OBJECT_FIELD_PREFIX: &str = "__sdf_sfobj1_";
 
 /// Physical OBJECT member identity, including only this named member's nullable bit.
