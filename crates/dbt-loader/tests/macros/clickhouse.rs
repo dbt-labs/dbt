@@ -437,7 +437,11 @@ mod seed {
         let calls = harness.mock().observed_calls();
         calls
             .to("add_query")
-            .map(|call| normalize(&call.args[0].to_string()).replace(&this, "<this>"))
+            .map(|call| {
+                let sql = call.args[0].to_string();
+                assert!(sql.contains(csv_data), "CSV payload must remain verbatim");
+                normalize(&sql).replace(&this, "<this>")
+            })
             .collect()
     }
 
