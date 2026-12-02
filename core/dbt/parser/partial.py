@@ -1,6 +1,6 @@
 import os
 from copy import deepcopy
-from typing import Callable, Dict, List, MutableMapping, Union
+from typing import Any, Callable, Dict, List, MutableMapping, Union
 
 from dbt.constants import DEFAULT_ENV_PLACEHOLDER
 from dbt.contracts.files import (
@@ -67,6 +67,14 @@ special_override_macros = [
     "generate_alias_name",
     "function",
 ]
+
+
+def _declared_versions(patch) -> List[Any]:
+    return [
+        version["v"]
+        for version in patch.get("versions") or []
+        if isinstance(version, dict) and "v" in version
+    ]
 
 
 # Partial parsing. Create a diff of files from saved manifest and current
@@ -962,12 +970,7 @@ class PartialParsing:
                 pp_dict[key].append(patch)
 
         schema_file.delete_from_env_vars(key, patch["name"])
-        versions = [
-            version["v"]
-            for version in patch.get("versions") or []
-            if isinstance(version, dict) and "v" in version
-        ]
-        schema_file.delete_from_unrendered_configs(key, patch["name"], versions)
+        schema_file.delete_from_unrendered_configs(key, patch["name"], _declared_versions(patch))
         self.add_to_pp_files(schema_file)
 
     # For model, seed, snapshot, analysis schema dictionary keys,
