@@ -1,7 +1,7 @@
 import threading
 import time
 from dataclasses import replace
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from dbt.adapters.exceptions import MissingMaterializationError
 from dbt.artifacts.schemas.overload_results import OverloadResults
@@ -88,6 +88,12 @@ class FunctionRunner(CompileRunner[FunctionNode]):
             batch_results=None,
         )
 
+    def _cache_function_relations(self, result: Optional[Dict[str, Any]]) -> None:
+        # Cache the function so that later nodes in this invocation find it in the
+        # target and don't defer to the state version.
+        for relation in (result or {}).get("relations", []):
+            self.adapter.cache_added(relation.incorporate(dbt_created=True))
+
     def execute(self, compiled_node: FunctionNode, manifest: Manifest) -> RunResult:
         materialization_macro = self._get_materialization_macro(compiled_node, manifest)
         self._check_lang_supported(compiled_node, materialization_macro)
@@ -99,11 +105,7 @@ class FunctionRunner(CompileRunner[FunctionNode]):
         # Execute the root function
         context = generate_runtime_function_context(compiled_node, self.config, manifest)
         result = MacroGenerator(materialization_macro, context=context)()
-
-        # Cache the function so that later nodes in this invocation find it in the
-        # target and don't defer to the state version.
-        for relation in (result or {}).get("relations", []):
-            self.adapter.cache_added(relation.incorporate(dbt_created=True))
+        self._cache_function_relations(result)
 
         # Execute each overload with the same database name but different
         # arguments/returns/body. We attempt every overload regardless of
