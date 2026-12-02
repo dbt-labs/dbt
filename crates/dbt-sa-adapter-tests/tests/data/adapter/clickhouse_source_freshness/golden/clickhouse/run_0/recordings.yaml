@@ -1,0 +1,42 @@
+73b0d970:
+- sequence: 0
+  type: execute
+  sql: create or replace table `adapters_clickhouse_source_freshness_loaded_at`.events_datetime (id UInt32, loaded_at DateTime) engine = MergeTree order by id
+  options:
+    clickhouse.client.query_id: query_ldMPkfJBy4aEbgWA
+8bfb1044:
+- sequence: 0
+  type: execute
+  sql: create or replace table `adapters_clickhouse_source_freshness_loaded_at`.events_datetime64 (id UInt32, loaded_at DateTime64(3)) engine = MergeTree order by id
+  options:
+    clickhouse.client.query_id: query_mxNtCxMdsGGuuKZ4
+9467886f:
+- sequence: 0
+  type: execute
+  sql: insert into `adapters_clickhouse_source_freshness_loaded_at`.events_query values (1, now() - interval 30 minute)
+  options:
+    clickhouse.client.query_id: query_UyiTG7ueHpB6DRpL
+97a7a888:
+- sequence: 0
+  type: execute
+  sql: insert into `adapters_clickhouse_source_freshness_loaded_at`.events_datetime values (1, now() - interval 3 hour)
+  options:
+    clickhouse.client.query_id: query_7gyRY2Z9n207W8kd
+a5606359:
+- sequence: 0
+  type: execute
+  sql: insert into `adapters_clickhouse_source_freshness_loaded_at`.events_datetime64 values (1, now64(3) - interval 30 minute)
+  options:
+    clickhouse.client.query_id: query_wNk1tWsdWG5G6Vl7
+f723de12:
+- sequence: 0
+  type: execute
+  sql: create database if not exists `adapters_clickhouse_source_freshness_loaded_at`
+  options:
+    clickhouse.client.query_id: query_YyIsk1smEOnie0H5
+ff87b187:
+- sequence: 0
+  type: execute
+  sql: create or replace table `adapters_clickhouse_source_freshness_loaded_at`.events_query (id UInt32, loaded_at DateTime) engine = MergeTree order by id
+  options:
+    clickhouse.client.query_id: query_xfNVqqKCQbzYRgLj

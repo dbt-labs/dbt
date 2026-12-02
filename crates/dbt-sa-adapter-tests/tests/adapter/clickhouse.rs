@@ -294,6 +294,24 @@ async fn adapters_clickhouse_metadata_source_freshness() -> FsResult<()> {
     .await
 }
 
+/// `DateTime` and `DateTime64` inputs through `loaded_at_field` and `loaded_at_query`:
+/// both result columns must reach the freshness check as timestamps (dbt-labs/dbt#16714).
+#[dbt_runtime::test]
+async fn adapters_clickhouse_source_freshness_loaded_at() -> FsResult<()> {
+    run_fs_record_replay_task_seq(
+        env!("CARGO_MANIFEST_DIR"),
+        &FS_RUNNER,
+        current_function_name!(),
+        "tests/data/adapter/clickhouse_source_freshness",
+        AdapterType::ClickHouse.as_ref(),
+        None,
+        &["run-operation seed_clickhouse", "source freshness"],
+        None,
+        &[],
+    )
+    .await
+}
+
 #[dbt_runtime::test]
 #[ignore = "no recording: recording `build` stores the live service's full database list (select name from system.databases); needs a clean instance"]
 async fn test_clickhouse_basic_replay() -> FsResult<()> {
