@@ -263,7 +263,6 @@ pub struct FunctionConfig {
     pub entry_point: Option<String>,
     pub packages: Packages,
     pub snowflake: Option<FunctionSnowflakeConfig>,
-    /// Cloud Storage URIs of JavaScript libraries; BigQuery renders them as `OPTIONS(library=[...])`.
     pub external_libraries: Option<Vec<String>>,
 
     // Warehouse-specific configurations
