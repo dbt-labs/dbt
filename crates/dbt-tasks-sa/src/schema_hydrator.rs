@@ -173,9 +173,8 @@ impl SchemaHydrator for DefaultSchemaHydrator {
         }
 
         if should_hydrate_schemas(arg) {
-            let adapter = self.adapter_store.run_adapter()?;
             hydrate_selected_get_relations(
-                &adapter,
+                &self.adapter_store,
                 schedule,
                 resolved_state,
                 schema_hydration_state,

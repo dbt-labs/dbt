@@ -708,6 +708,27 @@ pub fn schema_warehouse_adapter_type(
     adapter_type_outside_compute_platform(node.node_adapter(), run_adapter)
 }
 
+/// `items` by adapter, in their order: the run adapter's group first, then the declared adapters
+/// in declaration order, then any adapter the target does not declare.
+pub fn group_by_fetch_adapter<T>(
+    items: Vec<(AdapterType, T)>,
+    run_adapter: AdapterType,
+    declared: &[AdapterType],
+) -> Vec<(AdapterType, Vec<T>)> {
+    let mut groups: Vec<(AdapterType, Vec<T>)> = std::iter::once(run_adapter)
+        .chain(declared.iter().copied().filter(|t| *t != run_adapter))
+        .map(|t| (t, Vec::new()))
+        .collect();
+    for (adapter_type, item) in items {
+        match groups.iter_mut().find(|(t, _)| *t == adapter_type) {
+            Some((_, group)) => group.push(item),
+            None => groups.push((adapter_type, vec![item])),
+        }
+    }
+    groups.retain(|(_, group)| !group.is_empty());
+    groups
+}
+
 /// Adds one batch's main-response metrics to the model's total; a batch with no response unsets it.
 pub fn record_microbatch_metrics(
     totals: &SccHashMap<String, ExecutionMetrics>,
@@ -878,5 +899,43 @@ mod adapter_routing_tests {
                 run_adapter
             );
         }
+    }
+
+    #[test]
+    fn fetch_groups_run_the_run_adapter_first_then_declaration_order() {
+        use AdapterType::{Bigquery, DuckDB, Snowflake};
+        // One adapter: one group, the list as it was.
+        assert_eq!(
+            group_by_fetch_adapter(
+                vec![(Snowflake, "a"), (Snowflake, "b"), (Snowflake, "c")],
+                Snowflake,
+                &[Snowflake],
+            ),
+            vec![(Snowflake, vec!["a", "b", "c"])]
+        );
+        // The run adapter's group is first whatever the declaration order; each group keeps
+        // the list's order; an undeclared adapter's group is last.
+        assert_eq!(
+            group_by_fetch_adapter(
+                vec![
+                    (Bigquery, "a"),
+                    (DuckDB, "b"),
+                    (Snowflake, "c"),
+                    (DuckDB, "d")
+                ],
+                Snowflake,
+                &[DuckDB, Snowflake],
+            ),
+            vec![
+                (Snowflake, vec!["c"]),
+                (DuckDB, vec!["b", "d"]),
+                (Bigquery, vec!["a"]),
+            ]
+        );
+        // No relation for the run adapter: no group for it.
+        assert_eq!(
+            group_by_fetch_adapter(vec![(DuckDB, "a")], Snowflake, &[Snowflake, DuckDB]),
+            vec![(DuckDB, vec!["a"])]
+        );
     }
 }

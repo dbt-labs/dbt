@@ -446,37 +446,59 @@ pub async fn hydrate_relation_cache_if_not_already_cached(
     adapter: &Arc<Adapter>,
     display_action: &str,
 ) -> FsResult<()> {
-    if adapter.metadata_adapter().is_none() {
-        return Ok(());
+    hydrate_relation_caches_if_not_already_cached(
+        &[(Arc::clone(adapter), dummy_relations.to_vec())],
+        display_action,
+    )
+    .await
+}
+
+/// Hydrates each group's relation cache as [hydrate_relation_cache_if_not_already_cached] does,
+/// under one progress indicator. A failed group does not stop later ones; returns the first error.
+#[allow(clippy::type_complexity)]
+pub async fn hydrate_relation_caches_if_not_already_cached(
+    groups: &[(Arc<Adapter>, Vec<Arc<dyn BaseRelation>>)],
+    display_action: &str,
+) -> FsResult<()> {
+    // Calculate each adapter's set of schemas to hydrate
+    let mut cache_misses_by_adapter = Vec::new();
+    for (adapter, dummy_relations) in groups {
+        let Some(metadata_adapter) = adapter.metadata_adapter() else {
+            continue;
+        };
+        let cache_misses: Vec<CatalogAndSchema> = {
+            let relation_cache = adapter.engine().relation_cache();
+            let mut seen: BTreeSet<_> = BTreeSet::new();
+            dummy_relations
+                .iter()
+                .filter_map(|r| {
+                    let schema = CatalogAndSchema::from(r);
+                    if seen.contains(&schema) || relation_cache.contains_full_schema(&schema) {
+                        None
+                    } else {
+                        seen.insert(schema.clone());
+                        Some(schema)
+                    }
+                })
+                .collect()
+        };
+        if !cache_misses.is_empty() {
+            let reports_progress = metadata_adapter.supports_relation_progress();
+            cache_misses_by_adapter.push((adapter, cache_misses, reports_progress));
+        }
     }
-    // Calculate the set of schemas to hydrate
-    let cache_misses: Vec<CatalogAndSchema> = {
-        let relation_cache = adapter.engine().relation_cache();
-        let mut seen: BTreeSet<_> = BTreeSet::new();
-        dummy_relations
-            .iter()
-            .filter_map(|r| {
-                let schema = CatalogAndSchema::from(r);
-                if seen.contains(&schema) || relation_cache.contains_full_schema(&schema) {
-                    None
-                } else {
-                    seen.insert(schema.clone());
-                    Some(schema)
-                }
-            })
-            .collect()
-    };
-    if cache_misses.is_empty() {
+    if cache_misses_by_adapter.is_empty() {
         return Ok(());
     }
 
     // Adapters whose `supports_relation_progress()` is `false` (unimplemented stubs)
     // never emit per-item spans; advertising a count for them would leave the bar
     // stuck at 0/N.
-    let item_count_total = adapter
-        .metadata_adapter()
-        .is_some_and(|m| m.supports_relation_progress())
-        .then_some(cache_misses.len() as u64);
+    let item_count_total = cache_misses_by_adapter
+        .iter()
+        .filter(|(_, _, reports_progress)| *reports_progress)
+        .map(|(_, cache_misses, _)| cache_misses.len() as u64)
+        .reduce(|total, count| total + count);
 
     let span = create_info_span(GenericOpExecuted::new(
         RELATION_CACHE_OP_ID.to_string(),
@@ -484,11 +506,15 @@ pub async fn hydrate_relation_cache_if_not_already_cached(
         item_count_total,
     ));
 
-    adapter
-        .hydrate_relation_cache(&cache_misses)
-        .instrument(span.clone())
-        .await
-        .record_status(&span)
+    let mut result = Ok(());
+    for (adapter, cache_misses, _) in &cache_misses_by_adapter {
+        let hydrated = adapter
+            .hydrate_relation_cache(cache_misses)
+            .instrument(span.clone())
+            .await;
+        result = result.and(hydrated);
+    }
+    result.record_status(&span)
 }
 
 #[inline]
