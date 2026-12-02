@@ -563,29 +563,14 @@ impl UuidArrayConverter {
 impl ArrayConverter for UuidArrayConverter {
     fn to_value(&self, idx: usize) -> Value {
         if self.array.is_valid(idx) {
-            let bytes: &[u8; 16] = self
-                .array
-                .value(idx)
-                .try_into()
+            let uuid = uuid::Uuid::from_slice(self.array.value(idx))
                 .expect("FixedSizeBinary(16) slice has 16 bytes");
-            let formatted = format_uuid_bytes(bytes);
-            let s = std::str::from_utf8(&formatted).expect("UUID hex digits and dashes are ASCII");
-            Value::from(s)
+            let mut buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
+            Value::from(&*uuid.hyphenated().encode_lower(&mut buf))
         } else {
             Value::from(())
         }
     }
-}
-
-fn format_uuid_bytes(bytes: &[u8; 16]) -> [u8; 36] {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    const POS: [usize; 16] = [0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 32, 34];
-    let mut out = [b'-'; 36];
-    for (i, &byte) in bytes.iter().enumerate() {
-        out[POS[i]] = HEX[(byte >> 4) as usize];
-        out[POS[i] + 1] = HEX[(byte & 0x0f) as usize];
-    }
-    out
 }
 // }}}
 
@@ -1681,14 +1666,9 @@ mod tests {
 
     #[test]
     fn test_fixed_size_binary_and_uuid_converters() {
-        use arrow_schema::extension::EXTENSION_TYPE_NAME_KEY;
         use minijinja::value::ValueKind;
-        use std::collections::HashMap;
 
-        let uuid_bytes = [
-            0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44,
-            0x00, 0x00,
-        ];
+        let uuid_bytes = *uuid::Uuid::from_u128(0x550e8400_e29b_41d4_a716_446655440000).as_bytes();
         let uuid_array = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
             [
                 Some(uuid_bytes.as_slice()),
@@ -1699,9 +1679,8 @@ mod tests {
             16,
         )
         .unwrap();
-        let uuid_field = Field::new("id", DataType::FixedSizeBinary(16), true).with_metadata(
-            HashMap::from([(EXTENSION_TYPE_NAME_KEY.to_string(), Uuid::NAME.to_string())]),
-        );
+        let uuid_field =
+            Field::new("id", DataType::FixedSizeBinary(16), true).with_extension_type(Uuid);
 
         let uuid_conv = make_array_converter(&uuid_field, &uuid_array).unwrap();
         assert_eq!(

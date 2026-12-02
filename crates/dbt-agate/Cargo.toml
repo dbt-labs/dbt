@@ -33,6 +33,7 @@ minijinja-contrib = { workspace = true, features = [
   "wordcount",
 ] }
 siphasher = { workspace = true }
+uuid = { workspace = true }
 
 [lib]
 name = "dbt_agate"

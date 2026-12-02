@@ -634,22 +634,17 @@ impl AgateTable {
     ///
     /// `row_names` is an optional array of strings with the same length as the number
     /// of rows in the `RecordBatch`.
-    pub fn try_new(
-        batch: Arc<RecordBatch>,
-        row_names: Option<Arc<StringViewArray>>,
-    ) -> Result<Self, ArrowError> {
-        Self::try_from_record_batch_impl(Arc::clone(&batch), Some(batch), row_names)
-    }
-
     pub fn new(batch: Arc<RecordBatch>, row_names: Option<Arc<StringViewArray>>) -> Self {
-        Self::try_new(batch, row_names).unwrap()
+        Self::from_record_batch_impl(Arc::clone(&batch), Some(batch), row_names)
     }
 
     /// Create an AgateTable from an Arrow RecordBatch.
     ///
     /// Returns an error when a column type cannot be converted, instead of panicking.
     pub fn try_from_record_batch(batch: Arc<RecordBatch>) -> Result<Self, ArrowError> {
-        Self::try_new(batch, None)
+        let flat = FlatRecordBatch::try_new_impl(Arc::clone(&batch), Some(batch))?;
+        let repr = TableRepr::new(Arc::new(flat), None, None);
+        Ok(Self::from_repr(Arc::new(repr)))
     }
 
     /// Create an AgateTable from an Arrow RecordBatch.
@@ -664,17 +659,9 @@ impl AgateTable {
         original: Option<Arc<RecordBatch>>,
         row_names: Option<Arc<StringViewArray>>,
     ) -> Self {
-        Self::try_from_record_batch_impl(batch, original, row_names).unwrap()
-    }
-
-    fn try_from_record_batch_impl(
-        batch: Arc<RecordBatch>,
-        original: Option<Arc<RecordBatch>>,
-        row_names: Option<Arc<StringViewArray>>,
-    ) -> Result<Self, ArrowError> {
-        let flat = FlatRecordBatch::try_new_impl(batch, original)?;
+        let flat = FlatRecordBatch::try_new_impl(batch, original).unwrap();
         let repr = TableRepr::new(Arc::new(flat), None, row_names);
-        Ok(Self::from_repr(Arc::new(repr)))
+        Self::from_repr(Arc::new(repr))
     }
 
     /// Create an [AgateTable] from an Arrow [RecordBatch] using a single row name for all rows.
@@ -1813,16 +1800,11 @@ mod tests {
     #[test]
     fn agate_table_reads_arrow_uuid_column() {
         use arrow::array::{FixedSizeBinaryArray, FixedSizeBinaryBuilder, ListBuilder};
-        use arrow_schema::extension::{EXTENSION_TYPE_NAME_KEY, ExtensionType as _, Uuid};
+        use arrow_schema::extension::Uuid;
         use minijinja::value::ValueKind;
-        use std::collections::HashMap;
 
-        let uuid_a = [
-            0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44,
-            0x00, 0x00,
-        ];
+        let uuid_a = *uuid::Uuid::from_u128(0x550e8400_e29b_41d4_a716_446655440000).as_bytes();
         let uuid_b = [0u8; 16];
-        let uuid_meta = HashMap::from([(EXTENSION_TYPE_NAME_KEY.to_string(), Uuid::NAME.into())]);
 
         let ids = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
             [Some(uuid_a.as_slice()), None, Some(uuid_a.as_slice())].into_iter(),
@@ -1830,8 +1812,7 @@ mod tests {
         )
         .unwrap();
         let mut list_builder = ListBuilder::new(FixedSizeBinaryBuilder::new(16)).with_field(
-            Field::new("item", DataType::FixedSizeBinary(16), true)
-                .with_metadata(uuid_meta.clone()),
+            Field::new("item", DataType::FixedSizeBinary(16), true).with_extension_type(Uuid),
         );
         list_builder.values().append_value(uuid_a).unwrap();
         list_builder.values().append_value(uuid_b).unwrap();
@@ -1842,12 +1823,12 @@ mod tests {
         let id_lists = list_builder.finish();
 
         let blobs = FixedSizeBinaryArray::try_from_iter(
-            vec![vec![0x0au8, 0x0b], vec![0x00, 0xff], vec![0x0a, 0x0b]].into_iter(),
+            [[0x0au8, 0x0b], [0x00, 0xff], [0x0a, 0x0b]].into_iter(),
         )
         .unwrap();
 
         let schema = Schema::new(vec![
-            Field::new("id", DataType::FixedSizeBinary(16), true).with_metadata(uuid_meta),
+            Field::new("id", DataType::FixedSizeBinary(16), true).with_extension_type(Uuid),
             Field::new("tags", id_lists.data_type().clone(), true),
             Field::new("blob", DataType::FixedSizeBinary(2), true),
         ]);
@@ -1859,7 +1840,7 @@ mod tests {
             .unwrap(),
         );
 
-        let table = AgateTable::from_record_batch(Arc::clone(&batch));
+        let table = AgateTable::from_record_batch(batch);
         assert_eq!(table.original_record_batch().num_columns(), 3);
         assert_eq!(
             table.to_record_batch().column(0).data_type(),
@@ -1871,8 +1852,6 @@ mod tests {
             Value::from("550e8400-e29b-41d4-a716-446655440000")
         );
         assert!(table.cell(1, 0).unwrap().is_none());
-        // Flattened `List<uuid>` becomes `Dictionary(Int64, FixedSizeBinary(16))` and still
-        // converts lazily to UUID strings.
         assert_eq!(
             table.cell(0, 1).unwrap(),
             Value::from("550e8400-e29b-41d4-a716-446655440000")
@@ -1882,12 +1861,10 @@ mod tests {
             Value::from("00000000-0000-0000-0000-000000000000")
         );
         assert!(table.cell(1, 1).unwrap().is_none());
-        // Non-UUID FixedSizeBinary stays bytes, matching Binary/LargeBinary/BinaryView.
         let blob = table.cell(0, 3).unwrap();
         assert_eq!(blob.kind(), ValueKind::Bytes);
         assert_eq!(blob.as_bytes(), Some([0x0au8, 0x0b].as_slice()));
 
-        // Hashing, sorting, and joining (including right-table projection) preserve `arrow.uuid`.
         let out = Environment::new()
             .render_str(
                 "{{ t.columns[0].values_distinct() | list }}|{{ t.columns[0].values_without_nulls_sorted() | list }}|{{ t.join(t, 'id', inner=true).rows[0]['tags.02'] }}",
@@ -1908,16 +1885,16 @@ mod tests {
         use arrow_buffer::ScalarBuffer;
         use arrow_schema::UnionFields;
 
-        let child = FixedSizeBinaryArray::try_from_iter(vec![vec![1u8, 2]].into_iter()).unwrap();
-        let fields = [(
+        let child = FixedSizeBinaryArray::try_from_iter([[1u8, 2]].into_iter()).unwrap();
+        let fields: UnionFields = [(
             0,
             Arc::new(Field::new("a", DataType::FixedSizeBinary(2), true)),
         )]
         .into_iter()
-        .collect::<UnionFields>();
+        .collect();
         let payload = UnionArray::try_new(
             fields,
-            [0_i8].into_iter().collect::<ScalarBuffer<i8>>(),
+            ScalarBuffer::from(vec![0_i8]),
             None,
             vec![Arc::new(child)],
         )

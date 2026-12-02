@@ -714,10 +714,6 @@ mod tests {
     use arrow::array::{FixedSizeBinaryArray, Int32Array, StringArray, UnionArray};
     use arrow_buffer::ScalarBuffer;
     use arrow_schema::UnionFields;
-    use arrow_schema::extension::{EXTENSION_TYPE_NAME_KEY, ExtensionType as _, Uuid};
-    use minijinja::Value;
-    use minijinja::value::ValueKind;
-    use std::collections::HashMap;
 
     /// The error must name the *offending* column, not merely the Arrow type.
     ///
@@ -726,20 +722,18 @@ mod tests {
     /// plausible-looking message naming the wrong column.
     #[test]
     fn converter_error_names_the_offending_column() {
-        // A union of fixed-size binary cannot be cast to Utf8. Arrow can cast most
-        // primitives, including intervals, so those are not a useful fixture here.
-        let child =
-            FixedSizeBinaryArray::try_from_iter(vec![vec![1u8, 2], vec![3u8, 4]].into_iter())
-                .unwrap();
-        let union_fields = [(
+        // Arrow casts a union to Utf8 by casting each variant, so a FixedSizeBinary
+        // variant is needed to make the fallback Utf8 cast fail.
+        let child = FixedSizeBinaryArray::try_from_iter([[1u8, 2], [3, 4]].into_iter()).unwrap();
+        let union_fields: UnionFields = [(
             0,
             Arc::new(Field::new("a", DataType::FixedSizeBinary(2), true)),
         )]
         .into_iter()
-        .collect::<UnionFields>();
+        .collect();
         let payload = UnionArray::try_new(
             union_fields,
-            [0_i8, 0].into_iter().collect::<ScalarBuffer<i8>>(),
+            ScalarBuffer::from(vec![0_i8, 0]),
             None,
             vec![Arc::new(child)],
         )
@@ -770,54 +764,6 @@ mod tests {
             !msg.contains("'id'") && !msg.contains("'name'"),
             "error must not name the supported columns, got: {msg}"
         );
-    }
-
-    /// `FixedSizeBinary` columns stay `FixedSizeBinary` in the flattened batch; `arrow.uuid`
-    /// converts lazily to UUID strings while plain `FixedSizeBinary` converts to bytes.
-    #[test]
-    fn arrow_uuid_and_fixed_size_binary_convert_lazily() {
-        let uuid = FixedSizeBinaryArray::try_from_iter(
-            vec![
-                vec![
-                    0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55,
-                    0x44, 0x00, 0x00,
-                ],
-                vec![0u8; 16],
-            ]
-            .into_iter(),
-        )
-        .unwrap();
-        let uuid_field = Field::new("id", DataType::FixedSizeBinary(16), true).with_metadata(
-            HashMap::from([(EXTENSION_TYPE_NAME_KEY.to_string(), Uuid::NAME.to_string())]),
-        );
-        let other = FixedSizeBinaryArray::try_from_iter(
-            vec![vec![0x0au8, 0x0b], vec![0x00, 0xff]].into_iter(),
-        )
-        .unwrap();
-        let schema = Schema::new(vec![
-            uuid_field,
-            Field::new("blob", other.data_type().clone(), true),
-        ]);
-        let batch =
-            RecordBatch::try_new(Arc::new(schema), vec![Arc::new(uuid), Arc::new(other)]).unwrap();
-
-        let flat = FlatRecordBatch::try_new(Arc::new(batch)).unwrap();
-        assert_eq!(flat.column(0).data_type(), &DataType::FixedSizeBinary(16));
-        assert_eq!(flat.column(1).data_type(), &DataType::FixedSizeBinary(2));
-        assert_eq!(
-            flat.column_converter(0).to_value(0),
-            Value::from("550e8400-e29b-41d4-a716-446655440000")
-        );
-        assert_eq!(
-            flat.column_converter(0).to_value(1),
-            Value::from("00000000-0000-0000-0000-000000000000")
-        );
-        let blob0 = flat.column_converter(1).to_value(0);
-        assert_eq!(blob0.kind(), ValueKind::Bytes);
-        assert_eq!(blob0.as_bytes(), Some([0x0au8, 0x0b].as_slice()));
-        let blob1 = flat.column_converter(1).to_value(1);
-        assert_eq!(blob1.kind(), ValueKind::Bytes);
-        assert_eq!(blob1.as_bytes(), Some([0x00u8, 0xff].as_slice()));
     }
 
     /// Columns that all have converters must still build cleanly.
