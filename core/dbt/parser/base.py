@@ -425,16 +425,18 @@ class ConfiguredParser(
                             patch_config_dict = deep_merge(
                                 patch_config_dict, unrendered_patch_config
                             )
-                            # deep_merge concatenates the rendered and unrendered lists in
-                            # grants; keep only the unrendered ones
-                            patch_config_dict.update(
-                                _unrendered_patch_grants(
-                                    patch_file,
-                                    schema_key,
-                                    parsed_node.name,
-                                    getattr(parsed_node, "version", None),
-                                )
-                            )
+                        # The patch's grants are rendered (and deep_merge concatenates them with
+                        # the unrendered ones); keep only the unrendered ones, also when a
+                        # versioned model's version has no config
+                        patch_config_dict = {
+                            **patch_config_dict,
+                            **_unrendered_patch_grants(
+                                patch_file,
+                                schema_key,
+                                parsed_node.name,
+                                getattr(parsed_node, "version", None),
+                            ),
+                        }
 
         # unrendered_config is used to compare the original database/schema/alias
         # values and to handle 'same_config' and 'same_contents' calls

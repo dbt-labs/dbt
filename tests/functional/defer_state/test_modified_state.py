@@ -1675,3 +1675,33 @@ class TestModifiedVersionLevelGrantsPartialParse(BaseModifiedState):
         write_file(version_only_grants_schema_yml.format(role="role_b"), "models", "schema.yml")
         results = run_dbt(["ls", "--select", "state:modified", "--state", "./state"])
         assert results == ["test.versioned_model.v1"]
+
+
+env_var_model_level_grants_versioned_schema_yml = """
+models:
+  - name: versioned_model
+    latest_version: 1
+    config:
+      grants:
+        +select: ["{{ env_var('DBT_TEST_GRANTS_ROLE') }}"]
+    versions:
+      - v: 1
+"""
+
+
+class TestModifiedEnvVarModelLevelGrantsVersionWithoutConfig(BaseModifiedState):
+    @pytest.fixture(scope="class")
+    def models(self):
+        return {
+            "versioned_model_v1.sql": inline_grants_static_model_sql,
+            "schema.yml": env_var_model_level_grants_versioned_schema_yml,
+        }
+
+    def test_env_var_grants(self, project, monkeypatch):
+        monkeypatch.setenv("DBT_TEST_GRANTS_ROLE", "role_prod")
+        run_dbt(["parse"])
+        self.copy_state()
+
+        # only the rendered env_var differs, so the model is unchanged
+        monkeypatch.setenv("DBT_TEST_GRANTS_ROLE", "role_dev")
+        assert run_dbt(["ls", "--select", "state:modified", "--state", "./state"]) == []

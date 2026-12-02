@@ -388,3 +388,19 @@ def test_delete_schema_data_test_patch_removes_disabled_singular_test(partial_pa
     )
 
     assert disabled_test.unique_id not in partial_parsing.saved_manifest.disabled
+
+
+def test_merge_patch_deletes_only_declared_version_unrendered_configs(partial_parsing):
+    schema_file_id = "my_test://" + normalize("models/schema.yml")
+    schema_file = partial_parsing.saved_manifest.files[schema_file_id]
+    schema_file.unrendered_configs = {
+        "models": {
+            "orders": {"materialized": "view"},
+            "orders_v1": {"materialized": "table"},
+            "orders_view": {"materialized": "view"},
+        }
+    }
+
+    partial_parsing.merge_patch(schema_file, "models", {"name": "orders", "versions": [{"v": 1}]})
+
+    assert schema_file.unrendered_configs == {"models": {"orders_view": {"materialized": "view"}}}
