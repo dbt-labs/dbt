@@ -25,7 +25,8 @@ use dbt_common::AdapterResult;
 use dbt_common::behavior_flags::Behavior;
 use dbt_common::cancellation::CancellationToken;
 use dbt_common::tracing::dbt_emit::emit_debug_log_message;
-use dbt_common::tracing::emit::emit_trace_event;
+use dbt_common::tracing::emit::{create_info_span, emit_trace_event};
+use dbt_common::tracing::layers::tui_layer::TuiSuspendProgressBars;
 use dbt_schemas::schemas::common::ResolvedQuoting;
 use dbt_telemetry::AdapterConnectionOpen;
 
@@ -780,6 +781,12 @@ impl AdapterEngine for AdbcEngine {
             });
             return Ok(Box::new(NoopConnection));
         }
+        // A browser login prints a link and waits for a pasted reply. Keep progress bars off
+        // the terminal until this connection is open, or they redraw over the prompt.
+        let _suspend_progress_bars = self
+            .auth
+            .is_interactive_auth(config)
+            .then(|| create_info_span(TuiSuspendProgressBars));
         let (mut database, fingerprint) = self.load_driver_and_configure_database(config)?;
         let connect = || {
             let mut builder = connection::Builder::default();
