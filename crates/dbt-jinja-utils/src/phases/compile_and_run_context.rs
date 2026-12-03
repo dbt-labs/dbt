@@ -561,7 +561,9 @@ fn for_caller(
 }
 
 /// Unit tests replace their inputs with fixture rows, so `--empty` and `--sample` must not
-/// filter them (dbt-core ignores both for unit tests too).
+/// filter them. dbt-core ignores both for unit tests too:
+/// - `--empty`: https://github.com/dbt-labs/dbt/pull/10764
+/// - `--sample` only filters inputs of models and snapshots: https://github.com/dbt-labs/dbt/blob/8105a72b84400c09f3aef77009e56071589379a2/core/dbt/context/providers.py#L313-L317
 pub(crate) fn without_run_filter(relation: MinijinjaValue) -> MinijinjaValue {
     let unfiltered = relation
         .downcast_object_ref::<RelationObject>()

@@ -790,7 +790,6 @@ mod tests {
             .expect("render this")
     }
 
-    // A unit test's `this` reads fixture rows, so `--empty` must not empty it.
     #[test]
     fn unit_test_this_ignores_empty() {
         let tested = model_on(ADAPTER_TYPE, "down");
