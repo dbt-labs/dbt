@@ -1,0 +1,7 @@
+kind: Security
+body: 'The value of every `DBT_ENV_SECRET_*` environment variable is now shown as `*****` in the output of every command, not only `dbt deps`: log messages, errors shown in the IDE, and exported telemetry (span names, status messages and attributes). As in dbt Core, a secret with a short or common value such as `dev` masks that text where it appears in log messages and string fields.'
+time: 2026-12-03T10:36:48.41844+05:30
+custom:
+    author: itsannbat aiguofer
+    issue: ""
+    project: dbt-core

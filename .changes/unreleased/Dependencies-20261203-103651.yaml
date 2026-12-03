@@ -1,0 +1,7 @@
+kind: Dependencies
+body: Bump Snowflake ADBC driver to 0.21.0.dev+dbt0.21.26.
+time: 2026-12-03T10:36:51.896564+05:30
+custom:
+    author: ""
+    issue: ""
+    project: dbt-core

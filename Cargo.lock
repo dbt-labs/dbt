@@ -4,7 +4,7 @@ version = 3
 
 [[package]]
 name = "adbc-record-replay"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "adbc_core",
  "arrow",
@@ -43,7 +43,7 @@ dependencies = [
  "libloading",
  "toml",
  "windows-registry 0.100.0",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -83,6 +83,7 @@ dependencies = [
  "cipher 0.5.2",
  "cpubits",
  "cpufeatures 0.3.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -846,23 +847,17 @@ dependencies = [
  "aws-smithy-async",
  "aws-smithy-runtime-api",
  "aws-smithy-types",
- "h2 0.3.27",
- "h2 0.4.19",
- "http 0.2.12",
+ "h2",
  "http 1.5.0",
- "http-body 0.4.6",
- "hyper 0.14.32",
- "hyper 1.11.1",
- "hyper-rustls 0.24.2",
- "hyper-rustls 0.27.9",
+ "hyper",
+ "hyper-rustls",
  "hyper-util",
  "pin-project-lite",
- "rustls 0.21.12",
- "rustls 0.23.45",
+ "rustls",
  "rustls-native-certs",
  "rustls-pki-types",
  "tokio",
- "tokio-rustls 0.26.5",
+ "tokio-rustls",
  "tower",
  "tracing",
 ]
@@ -1032,7 +1027,7 @@ dependencies = [
  "http 1.5.0",
  "http-body 1.1.0",
  "http-body-util",
- "hyper 1.11.1",
+ "hyper",
  "hyper-util",
  "itoa",
  "matchit",
@@ -1169,7 +1164,7 @@ dependencies = [
  "arrayvec",
  "cc",
  "cfg-if",
- "constant_time_eq",
+ "constant_time_eq 0.4.2",
  "cpufeatures 0.3.1",
 ]
 
@@ -1215,7 +1210,7 @@ dependencies = [
  "hex",
  "http 1.5.0",
  "http-body-util",
- "hyper 1.11.1",
+ "hyper",
  "hyper-named-pipe",
  "hyper-util",
  "hyperlocal",
@@ -1676,6 +1671,15 @@ name = "constant_time_eq"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
+
+[[package]]
+name = "constant_time_eq"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
+dependencies = [
+ "rustversion",
+]
 
 [[package]]
 name = "cookie"
@@ -2592,7 +2596,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-adapter"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "adbc-record-replay",
  "adbc_core",
@@ -2653,7 +2657,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-adapter-core"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-fusion-workspace-hack",
  "serde",
@@ -2663,7 +2667,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-adapter-engine"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "adbc_core",
  "dbt-adbc",
@@ -2678,7 +2682,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-adapter-sql"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "arrow-schema",
  "dbt-adapter-core",
@@ -2688,7 +2692,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-adbc"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "adbc_core",
  "adbc_driver_manager",
@@ -2720,12 +2724,12 @@ dependencies = [
  "tracy-client",
  "ureq",
  "url",
- "zstd-safe",
+ "zstd-safe 7.3.0",
 ]
 
 [[package]]
 name = "dbt-agate"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -2758,12 +2762,15 @@ dependencies = [
 
 [[package]]
 name = "dbt-artifact-download"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "aws-config",
  "aws-sdk-s3",
+ "aws-smithy-checksums",
+ "dbt-common",
  "dbt-fusion-workspace-hack",
  "percent-encoding",
+ "rand 0.9.5",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2776,7 +2783,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-auth"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "adbc_core",
  "arrow-array",
@@ -2802,14 +2809,14 @@ dependencies = [
 
 [[package]]
 name = "dbt-base"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-fusion-workspace-hack",
 ]
 
 [[package]]
 name = "dbt-ci"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "anyhow",
  "aws-config",
@@ -2836,7 +2843,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-clap-core"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "clap",
  "clap_complete",
@@ -2854,7 +2861,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-classification-types"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-fusion-workspace-hack",
  "im",
@@ -2864,7 +2871,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-cloud-api"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-fusion-workspace-hack",
  "reqwest 0.12.28",
@@ -2876,7 +2883,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-cloud-config"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-fusion-workspace-hack",
  "dbt-schemas",
@@ -2886,7 +2893,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-common"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "arc-swap",
  "blake3",
@@ -2901,6 +2908,7 @@ dependencies = [
  "dbt-flags",
  "dbt-frontend-common",
  "dbt-fusion-workspace-hack",
+ "dbt-jinja-vars",
  "dbt-runtime",
  "dbt-telemetry",
  "dbt-test-primitives",
@@ -2940,7 +2948,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-compilation"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "arrow-schema",
  "async-trait",
@@ -2968,7 +2976,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-csv"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -2985,7 +2993,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-dag"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-common",
  "dbt-fusion-workspace-hack",
@@ -2997,7 +3005,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-defer"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-adapter",
  "dbt-adapter-core",
@@ -3017,7 +3025,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-deps"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "astral-tokio-tar",
  "async-compression",
@@ -3053,7 +3061,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-df-providers"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -3077,7 +3085,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-dist"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "async-trait",
  "console 0.16.6",
@@ -3100,7 +3108,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-dist-classify"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-fusion-workspace-hack",
  "serde",
@@ -3110,7 +3118,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-docs-core"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-fusion-workspace-hack",
  "dbt-index-core",
@@ -3119,7 +3127,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-docs-server"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -3142,7 +3150,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-env"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-fusion-workspace-hack",
  "dbt-schemas",
@@ -3150,7 +3158,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-error"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -3180,7 +3188,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-features"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3218,7 +3226,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-file-security"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-fusion-workspace-hack",
  "tempfile",
@@ -3227,14 +3235,14 @@ dependencies = [
 
 [[package]]
 name = "dbt-flags"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-fusion-workspace-hack",
 ]
 
 [[package]]
 name = "dbt-freshness"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "arrow",
  "chrono",
@@ -3264,7 +3272,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-frontend-common"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -3295,7 +3303,7 @@ checksum = "a8430f049d5c7bbc7a95ae1bd10e769c4008cc6df873faab785eedbbae3ad902"
 
 [[package]]
 name = "dbt-goldie"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "anyhow",
  "dbt-fusion-workspace-hack",
@@ -3307,14 +3315,14 @@ dependencies = [
 
 [[package]]
 name = "dbt-handles"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-fusion-workspace-hack",
 ]
 
 [[package]]
 name = "dbt-ident"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-fusion-workspace-hack",
  "serde",
@@ -3323,7 +3331,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-index-core"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "adbc_core",
  "arrow-array",
@@ -3345,7 +3353,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-init"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-adapter-core",
  "dbt-cloud-api",
@@ -3369,7 +3377,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-jinja-ctx"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -3387,7 +3395,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-jinja-filters"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-fusion-workspace-hack",
  "minijinja",
@@ -3395,7 +3403,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-jinja-utils"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "arrow",
  "chrono",
@@ -3435,7 +3443,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-jinja-vars"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "chrono",
  "dbt-fusion-workspace-hack",
@@ -3449,7 +3457,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-lease"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "base64 0.22.1",
  "dbt-fusion-workspace-hack",
@@ -3461,7 +3469,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-lexer-bigquery"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-antlr4",
  "dbt-fusion-workspace-hack",
@@ -3469,7 +3477,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-lexer-databricks"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-antlr4",
  "dbt-fusion-workspace-hack",
@@ -3477,7 +3485,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-lexer-duckdb"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-antlr4",
  "dbt-fusion-workspace-hack",
@@ -3485,7 +3493,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-lexer-redshift"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-antlr4",
  "dbt-fusion-workspace-hack",
@@ -3493,7 +3501,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-lexer-snowflake"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-antlr4",
  "dbt-fusion-workspace-hack",
@@ -3501,7 +3509,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-lexer-trino"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-antlr4",
  "dbt-fusion-workspace-hack",
@@ -3509,7 +3517,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-lineage-core"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-fusion-workspace-hack",
  "dbt-scheduler",
@@ -3517,7 +3525,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-loader"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -3563,7 +3571,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-login"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3589,7 +3597,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-main"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "arrow",
  "astral-tokio-tar",
@@ -3641,7 +3649,7 @@ dependencies = [
  "rand 0.9.5",
  "reqwest 0.12.28",
  "run_script",
- "rustls 0.23.45",
+ "rustls",
  "serde_json",
  "tar",
  "tempfile",
@@ -3655,7 +3663,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-metadata"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "arrow",
  "blake3",
@@ -3686,7 +3694,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-metadata-parquet"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "arrow",
  "dbt-common",
@@ -3700,7 +3708,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-metricflow"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "arrow-array",
  "arrow-ipc",
@@ -3719,7 +3727,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-parser"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -3757,7 +3765,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-platform"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-cloud-api",
  "dbt-fusion-workspace-hack",
@@ -3773,7 +3781,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-platform-auth"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "base64 0.22.1",
  "dbt-file-security",
@@ -3797,7 +3805,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-pretty-table"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -3810,7 +3818,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-proc-macros"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-fusion-workspace-hack",
  "proc-macro2",
@@ -3820,7 +3828,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-profile"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-fusion-workspace-hack",
  "dbt-jinja-filters",
@@ -3837,7 +3845,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-profile-schemas"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-adapter-core",
  "dbt-common",
@@ -3849,7 +3857,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-python-core"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-base",
  "dbt-clap-core",
@@ -3871,7 +3879,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-runtime"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-fusion-workspace-hack",
  "dbt-runtime-macros",
@@ -3882,7 +3890,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-runtime-macros"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-fusion-workspace-hack",
  "proc-macro2",
@@ -3892,7 +3900,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-sa-cli"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-clap-core",
  "dbt-common",
@@ -3907,7 +3915,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-sa-python"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-clap-core",
  "dbt-common",
@@ -3919,7 +3927,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-scheduler"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "chrono",
  "clean-path",
@@ -3942,7 +3950,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-schema-store"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -3963,7 +3971,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-schemas"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "blake3",
  "chrono",
@@ -4000,7 +4008,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-selector-parser"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-common",
  "dbt-fusion-workspace-hack",
@@ -4011,7 +4019,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-skills"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "chrono",
  "dbt-adapter-core",
@@ -4029,14 +4037,14 @@ dependencies = [
 
 [[package]]
 name = "dbt-sql-keywords"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-fusion-workspace-hack",
 ]
 
 [[package]]
 name = "dbt-sql-utils"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-antlr4",
  "dbt-frontend-common",
@@ -4052,7 +4060,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-state"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -4108,7 +4116,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-tasks-core"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -4157,7 +4165,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-tasks-sa"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "adbc_core",
  "arrow",
@@ -4210,7 +4218,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-telemetry"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -4236,7 +4244,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-test-containers"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "bollard",
  "clap",
@@ -4255,14 +4263,14 @@ dependencies = [
 
 [[package]]
 name = "dbt-test-primitives"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-fusion-workspace-hack",
 ]
 
 [[package]]
 name = "dbt-test-utils"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "arrow",
  "async-trait",
@@ -4309,7 +4317,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-tracing"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -4343,7 +4351,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-tracked-stmt"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "adbc_core",
  "arrow-array",
@@ -4356,7 +4364,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-tui-progress"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "console 0.16.6",
  "counter",
@@ -4369,7 +4377,7 @@ dependencies = [
 
 [[package]]
 name = "dbt-vortex"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-fusion-workspace-hack",
  "prost 0.14.4",
@@ -4590,7 +4598,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4748,7 +4756,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5059,7 +5067,7 @@ dependencies = [
  "libc",
  "log",
  "rustversion",
- "windows-link 0.2.1",
+ "windows-link 0.1.3",
  "windows-result 0.4.1",
 ]
 
@@ -5807,25 +5815,6 @@ dependencies = [
 
 [[package]]
 name = "h2"
-version = "0.3.27"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0beca50380b1fc32983fc1cb4587bfa4bb9e78fc259aad4a0032d2080309222d"
-dependencies = [
- "bytes",
- "fnv",
- "futures-core",
- "futures-sink",
- "futures-util",
- "http 0.2.12",
- "indexmap 2.14.2",
- "slab",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
-name = "h2"
 version = "0.4.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ef8e5e5a340588f4452631496976cf8636d4a7ecf600239fdc27615d2530bc16"
@@ -6072,30 +6061,6 @@ dependencies = [
 
 [[package]]
 name = "hyper"
-version = "0.14.32"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41dfc780fdec9373c01bae43289ea34c972e40ee3c9f6b3c8801a35f35586ce7"
-dependencies = [
- "bytes",
- "futures-channel",
- "futures-core",
- "futures-util",
- "h2 0.3.27",
- "http 0.2.12",
- "http-body 0.4.6",
- "httparse",
- "httpdate",
- "itoa",
- "pin-project-lite",
- "socket2 0.5.10",
- "tokio",
- "tower-service",
- "tracing",
- "want",
-]
-
-[[package]]
-name = "hyper"
 version = "1.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27b501faa50e7a26c3d3560ca625132f4078a17771f4810baf70475ae48cbe43"
@@ -6104,7 +6069,7 @@ dependencies = [
  "bytes",
  "futures-channel",
  "futures-core",
- "h2 0.4.19",
+ "h2",
  "http 1.5.0",
  "http-body 1.1.0",
  "httparse",
@@ -6123,26 +6088,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fab3637d6b04a8037af8a266fdf6cf92ea957e8c53981a2bf6136572531025bf"
 dependencies = [
  "hex",
- "hyper 1.11.1",
+ "hyper",
  "hyper-util",
  "pin-project-lite",
  "tokio",
  "tower-service",
-]
-
-[[package]]
-name = "hyper-rustls"
-version = "0.24.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec3efd23720e2049821a693cbc7e65ea87c72f1c58ff2f9522ff332b1491e590"
-dependencies = [
- "futures-util",
- "http 0.2.12",
- "hyper 0.14.32",
- "log",
- "rustls 0.21.12",
- "tokio",
- "tokio-rustls 0.24.1",
 ]
 
 [[package]]
@@ -6152,12 +6102,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "33ca68d021ef39cf6463ab54c1d0f5daf03377b70561305bb89a8f83aab66e0f"
 dependencies = [
  "http 1.5.0",
- "hyper 1.11.1",
+ "hyper",
  "hyper-util",
- "rustls 0.23.45",
+ "rustls",
  "rustls-native-certs",
  "tokio",
- "tokio-rustls 0.26.5",
+ "tokio-rustls",
  "tower-service",
 ]
 
@@ -6167,7 +6117,7 @@ version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2b90d566bffbce6a75bd8b09a05aa8c2cb1fabb6cb348f8840c9e4c90a0d83b0"
 dependencies = [
- "hyper 1.11.1",
+ "hyper",
  "hyper-util",
  "pin-project-lite",
  "tokio",
@@ -6186,7 +6136,7 @@ dependencies = [
  "futures-util",
  "http 1.5.0",
  "http-body 1.1.0",
- "hyper 1.11.1",
+ "hyper",
  "ipnet",
  "libc",
  "percent-encoding",
@@ -6207,7 +6157,7 @@ checksum = "986c5ce3b994526b3cd75578e62554abd09f0899d6206de48b3e96ab34ccc8c7"
 dependencies = [
  "hex",
  "http-body-util",
- "hyper 1.11.1",
+ "hyper",
  "hyper-util",
  "pin-project-lite",
  "tokio",
@@ -6969,18 +6919,18 @@ dependencies = [
 
 [[package]]
 name = "lzma-rust2"
-version = "0.16.5"
+version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca93e534d1142d1d0dcca6d25fe302508a5dfb40b302802904577725ea0b695b"
+checksum = "ef1d73c59a56771343712b22ea5615092c612c16ba291c0979e3105dfeec4890"
 dependencies = [
  "sha2 0.11.0",
 ]
 
 [[package]]
 name = "mailparse"
-version = "0.16.1"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "60819a97ddcb831a5614eb3b0174f3620e793e97e09195a395bfa948fd68ed2f"
+checksum = "068d4f5d1083883b9e626051dc5bdaa321f5be01093e61ade3ee3ab44dafeadd"
 dependencies = [
  "charset",
  "data-encoding",
@@ -7224,6 +7174,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
+name = "nix"
+version = "0.31.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf20d2fde8ff38632c426f1165ed7436270b44f199fc55284c38276f9db47c3d"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+]
+
+[[package]]
 name = "nonempty"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7241,7 +7203,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -7603,7 +7565,7 @@ dependencies = [
  "thrift",
  "tokio",
  "twox-hash",
- "zstd",
+ "zstd 0.13.3",
 ]
 
 [[package]]
@@ -8066,7 +8028,7 @@ dependencies = [
 
 [[package]]
 name = "proto-rust"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "chrono",
  "dbt-fusion-workspace-hack",
@@ -8077,7 +8039,7 @@ dependencies = [
 
 [[package]]
 name = "proto-rust-macros"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-fusion-workspace-hack",
  "proc-macro2",
@@ -8174,9 +8136,9 @@ dependencies = [
 
 [[package]]
 name = "python-pkginfo"
-version = "0.6.8"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "229fe47647d6602b9b0934b21fab8aece1c5a5aeb0a934196a14355fec656623"
+checksum = "ad0f01c29e3af9f28f5cfee9bcd599d8031b8cba40eced8a9ae7aa2d2e5b735c"
 dependencies = [
  "flate2",
  "fs-err",
@@ -8199,7 +8161,7 @@ dependencies = [
  "quinn-proto",
  "quinn-udp",
  "rustc-hash",
- "rustls 0.23.45",
+ "rustls",
  "socket2 0.6.5",
  "thiserror 2.0.20",
  "tokio",
@@ -8221,7 +8183,7 @@ dependencies = [
  "rand_pcg",
  "ring",
  "rustc-hash",
- "rustls 0.23.45",
+ "rustls",
  "rustls-pki-types",
  "slab",
  "thiserror 2.0.20",
@@ -8241,7 +8203,7 @@ dependencies = [
  "once_cell",
  "socket2 0.6.5",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -8403,13 +8365,13 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "rand 0.9.5",
- "rustls 0.23.45",
+ "rustls",
  "rustls-native-certs",
  "ryu",
  "sha1_smol",
  "socket2 0.5.10",
  "tokio",
- "tokio-rustls 0.26.5",
+ "tokio-rustls",
  "tokio-util",
  "url",
 ]
@@ -8510,12 +8472,12 @@ dependencies = [
  "futures-channel",
  "futures-core",
  "futures-util",
- "h2 0.4.19",
+ "h2",
  "http 1.5.0",
  "http-body 1.1.0",
  "http-body-util",
- "hyper 1.11.1",
- "hyper-rustls 0.27.9",
+ "hyper",
+ "hyper-rustls",
  "hyper-util",
  "js-sys",
  "log",
@@ -8524,7 +8486,7 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "quinn",
- "rustls 0.23.45",
+ "rustls",
  "rustls-native-certs",
  "rustls-pki-types",
  "serde",
@@ -8532,7 +8494,7 @@ dependencies = [
  "serde_urlencoded",
  "sync_wrapper",
  "tokio",
- "tokio-rustls 0.26.5",
+ "tokio-rustls",
  "tokio-util",
  "tower",
  "tower-http",
@@ -8557,8 +8519,8 @@ dependencies = [
  "http 1.5.0",
  "http-body 1.1.0",
  "http-body-util",
- "hyper 1.11.1",
- "hyper-rustls 0.27.9",
+ "hyper",
+ "hyper-rustls",
  "hyper-util",
  "js-sys",
  "log",
@@ -8566,7 +8528,7 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "quinn",
- "rustls 0.23.45",
+ "rustls",
  "rustls-pki-types",
  "rustls-platform-verifier",
  "serde",
@@ -8574,7 +8536,7 @@ dependencies = [
  "serde_urlencoded",
  "sync_wrapper",
  "tokio",
- "tokio-rustls 0.26.5",
+ "tokio-rustls",
  "tower",
  "tower-http",
  "tower-service",
@@ -8610,7 +8572,7 @@ dependencies = [
  "futures",
  "getrandom 0.2.17",
  "http 1.5.0",
- "hyper 1.11.1",
+ "hyper",
  "parking_lot 0.11.2",
  "reqwest 0.12.28",
  "reqwest-middleware",
@@ -8862,19 +8824,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "rustls"
-version = "0.21.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f56a14d1f48b391359b22f731fd4bd7e43c97f3c50eee276f3aa09c94784d3e"
-dependencies = [
- "log",
- "ring",
- "rustls-webpki 0.101.7",
- "sct",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -8888,7 +8838,7 @@ dependencies = [
  "once_cell",
  "ring",
  "rustls-pki-types",
- "rustls-webpki 0.103.16",
+ "rustls-webpki",
  "subtle",
  "zeroize",
 ]
@@ -8926,14 +8876,14 @@ dependencies = [
  "jni",
  "log",
  "once_cell",
- "rustls 0.23.45",
+ "rustls",
  "rustls-native-certs",
  "rustls-platform-verifier-android",
- "rustls-webpki 0.103.16",
+ "rustls-webpki",
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -8941,16 +8891,6 @@ name = "rustls-platform-verifier-android"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f87165f0995f63a9fbeea62b64d10b4d9d8e78ec6d7d51fb2125fda7bb36788f"
-
-[[package]]
-name = "rustls-webpki"
-version = "0.101.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b6275d1ee7a1cd780b64aca7726599a1dbc893b1e64144529e55c3c2f745765"
-dependencies = [
- "ring",
- "untrusted 0.9.0",
-]
 
 [[package]]
 name = "rustls-webpki"
@@ -9089,16 +9029,6 @@ dependencies = [
  "pbkdf2 0.12.2",
  "salsa20",
  "sha2 0.10.9",
-]
-
-[[package]]
-name = "sct"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da046153aa2352493d6cb7da4b6e5c0c057d8a1d0a9aa8560baffdd945acd414"
-dependencies = [
- "ring",
- "untrusted 0.9.0",
 ]
 
 [[package]]
@@ -9778,7 +9708,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -9987,21 +9917,11 @@ dependencies = [
 
 [[package]]
 name = "tokio-rustls"
-version = "0.24.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c28327cf380ac148141087fbfb9de9d7bd4e84ab5d2c28fbc911d753de8a7081"
-dependencies = [
- "rustls 0.21.12",
- "tokio",
-]
-
-[[package]]
-name = "tokio-rustls"
 version = "0.26.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b0c85f2c3ef0b1cd58b36682f4b17aaa995f0e5db534d85692b4903abce21f67"
 dependencies = [
- "rustls 0.23.45",
+ "rustls",
  "tokio",
 ]
 
@@ -10123,11 +10043,11 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bytes",
- "h2 0.4.19",
+ "h2",
  "http 1.5.0",
  "http-body 1.1.0",
  "http-body-util",
- "hyper 1.11.1",
+ "hyper",
  "hyper-timeout",
  "hyper-util",
  "percent-encoding",
@@ -10136,7 +10056,7 @@ dependencies = [
  "socket2 0.6.5",
  "sync_wrapper",
  "tokio",
- "tokio-rustls 0.26.5",
+ "tokio-rustls",
  "tokio-stream",
  "tower",
  "tower-layer",
@@ -10347,9 +10267,9 @@ checksum = "5283634e518fe9e82c7b20520bb4bc209009fd16c82077c802f8111ecbb0117a"
 
 [[package]]
 name = "typed-path"
-version = "0.12.3"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e28f89b80c87b8fb0cf04ab448d5dd0dd0ade2f8891bae878de66a75a28600e"
+checksum = "9ce898823d8cd0f028662d2f349694b1af0a5cc9be83f1d213a00d3147445e1e"
 
 [[package]]
 name = "typeid"
@@ -10465,7 +10385,7 @@ dependencies = [
  "flate2",
  "log",
  "percent-encoding",
- "rustls 0.23.45",
+ "rustls",
  "rustls-pki-types",
  "rustls-platform-verifier",
  "serde",
@@ -10597,7 +10517,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vortex-client"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "dbt-fusion-workspace-hack",
  "http 1.5.0",
@@ -10614,7 +10534,7 @@ dependencies = [
 
 [[package]]
 name = "vortex-events"
-version = "2.0.8"
+version = "2.0.11"
 dependencies = [
  "base64 0.22.1",
  "dbt-common",
@@ -10807,7 +10727,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -11185,7 +11105,7 @@ dependencies = [
  "futures",
  "http 1.5.0",
  "http-body-util",
- "hyper 1.11.1",
+ "hyper",
  "hyper-util",
  "log",
  "once_cell",
@@ -11357,29 +11277,32 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "8.6.0"
+version = "9.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d04a6b5381502aa6087c94c669499eb1602eb9c5e8198e534de571f7154809b"
+checksum = "2d8dbe089cf6b0448b78f5fc50139ab5aaa40d08ac07cdc1baf2c13add35fcce"
 dependencies = [
  "aes 0.9.3",
  "bzip2",
- "constant_time_eq",
+ "constant_time_eq 0.6.2",
  "crc32fast",
  "deflate64",
  "flate2",
  "getrandom 0.4.3",
  "hmac 0.13.0",
  "indexmap 2.14.2",
+ "libc",
  "lzma-rust2",
  "memchr",
+ "nix",
  "pbkdf2 0.13.0",
  "ppmd-rust",
  "sha1 0.11.0",
  "time",
  "typed-path",
+ "windows-sys 0.61.2",
  "zeroize",
  "zopfli",
- "zstd",
+ "zstd 0.14.5",
 ]
 
 [[package]]
@@ -11412,7 +11335,16 @@ version = "0.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e91ee311a569c327171651566e07972200e76fcfe2242a4fa446149a3881c08a"
 dependencies = [
- "zstd-safe",
+ "zstd-safe 7.3.0",
+]
+
+[[package]]
+name = "zstd"
+version = "0.14.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "465cb081cac3a28a84ef547702dba1fe0f4a9f22e4e57a0b675ceee028c2af80"
+dependencies = [
+ "zstd-safe 8.4.0",
 ]
 
 [[package]]
@@ -11425,10 +11357,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "zstd-sys"
-version = "2.1.0+zstd.1.5.7"
+name = "zstd-safe"
+version = "8.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ef0a8027ec3ee71300ab3bcbcd0393f434aa72b91ca6d635a39941deae8eea0"
+checksum = "9b09bddd92c53b91833f4df03e0ea07e02d8367cfcd15a3b9acda94fc273f793"
+dependencies = [
+ "zstd-sys",
+]
+
+[[package]]
+name = "zstd-sys"
+version = "2.2.0+zstd.1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
 dependencies = [
  "cc",
  "pkg-config",

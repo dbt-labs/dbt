@@ -1,0 +1,7 @@
+kind: Security
+body: Bump the zip crate to 9.8.2 to fix CVE-2026-115905, CVE-2026-115906, CVE-2026-115907, CVE-2026-115908 and CVE-2026-115909
+time: 2026-12-03T10:36:53.050489+05:30
+custom:
+    author: kczimm
+    issue: ""
+    project: dbt-core
