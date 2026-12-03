@@ -4,17 +4,14 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use arrow_array::RecordBatch;
 use minijinja::State;
 
 use adbc_record_replay::{RecordConnection, RecordingContext, ReplayConnection};
 use dbt_adapter_core::AdapterType;
-use dbt_adapter_engine::Options;
 use dbt_adapter_engine::clickhouse::ClickHouseCapabilities;
-use dbt_adbc::{Backend, Connection, QueryCtx};
+use dbt_adbc::{Backend, Connection};
 use dbt_auth::AdapterConfig;
 use dbt_common::behavior_flags::Behavior;
-use dbt_common::cancellation::CancellationToken;
 use dbt_common::tracing::emit::emit_trace_event;
 use dbt_schemas::schemas::common::ResolvedQuoting;
 use dbt_telemetry::AdapterConnectionOpen;
@@ -234,21 +231,6 @@ impl AdapterEngine for RecordReplayEngine {
             }
             Mode::Record => self.inner.new_connection_with_config(config),
         }
-    }
-
-    fn execute_with_options(
-        &self,
-        state: Option<&State>,
-        ctx: &QueryCtx,
-        conn: &'_ mut dyn Connection,
-        sql: &str,
-        options: Options,
-        fetch: bool,
-        token: CancellationToken,
-    ) -> dbt_common::AdapterResult<RecordBatch> {
-        super::adapter_engine::adbc_execute_with_options(
-            self, state, ctx, conn, sql, options, fetch, token,
-        )
     }
 }
 
