@@ -34,6 +34,7 @@ use crate::cache::RelationCache;
 use crate::engine::adapter_engine::*;
 use crate::engine::query_comment::QueryCommentConfig;
 use crate::engine::retry::{ConnectionRetryPolicy, QueryRetryPolicy};
+use crate::engine::session_reuse::{ReattachFailure, SessionReuse};
 use crate::errors::{
     AdapterError, AdapterErrorKind, adbc_error_to_adapter_error, arrow_error_to_adapter_error,
     is_bridge_adbc_error,
@@ -298,9 +299,14 @@ impl AdbcEngine {
         &self.mode
     }
 
+    /// `session_id` attaches the database's connections to an existing server
+    /// session (`reuse_session`). It selects its own cached database but does
+    /// not change the returned fingerprint, so pooled connections are reused
+    /// exactly as without it.
     fn load_driver_and_configure_database(
         &self,
         config: &AdapterConfig,
+        session_id: Option<&str>,
     ) -> AdapterResult<(Box<dyn Database>, database::Fingerprint)> {
         assert!(
             self.mode.has_real_connections(),
@@ -331,17 +337,45 @@ impl AdbcEngine {
 
         // The database is configured only once even if this runs multiple times,
         // unless a different configuration is provided.
-        let opts = database_builder.into_iter().collect::<Vec<_>>();
+        let mut opts = database_builder.into_iter().collect::<Vec<_>>();
         let fingerprint = config_fingerprint(&opts);
         let token = platform_token(&opts)
             .filter(|_| use_cloud_credentials)
             .map(str::to_owned);
-        let database = self.get_or_create_database(&mut driver, opts, fingerprint, config)?;
+        let database_fingerprint = match session_id {
+            Some(session_id) => {
+                let (key, value) = SessionReuse::session_option(session_id);
+                opts.push((OptionDatabase::Other(key), OptionValue::String(value)));
+                config_fingerprint(&opts)
+            }
+            None => fingerprint,
+        };
+        let database =
+            self.get_or_create_database(&mut driver, opts, database_fingerprint, config)?;
         if let Some(token) = token {
             // A cached database still holds the token it was created with.
             self.push_platform_token(&token, platform_token_expires_at)?;
         }
         Ok((database, fingerprint))
+    }
+
+    fn connect_to_database(
+        &self,
+        database: &mut Box<dyn Database>,
+        config: &AdapterConfig,
+    ) -> adbc_core::error::Result<Box<dyn Connection>> {
+        let mut builder = connection::Builder::default();
+        // dbclient.py `_set_client_database` parity; ensure_database
+        // guarantees it exists.
+        if self.adapter_type == AdapterType::ClickHouse
+            && let Some(schema) = dbt_adapter_engine::clickhouse::bootstrap::target_schema(config)
+        {
+            builder.with_option(
+                adbc_core::options::OptionConnection::CurrentSchema,
+                schema.as_ref(),
+            )?;
+        }
+        builder.build(database)
     }
 
     fn get_or_create_database(
@@ -787,26 +821,45 @@ impl AdapterEngine for AdbcEngine {
             .auth
             .is_interactive_auth(config)
             .then(|| create_info_span(TuiSuspendProgressBars));
-        let (mut database, fingerprint) = self.load_driver_and_configure_database(config)?;
-        let connect = || {
-            let mut builder = connection::Builder::default();
-            // dbclient.py `_set_client_database` parity; ensure_database
-            // guarantees it exists.
-            if self.adapter_type == AdapterType::ClickHouse
-                && let Some(schema) =
-                    dbt_adapter_engine::clickhouse::bootstrap::target_schema(config)
-            {
-                builder.with_option(
-                    adbc_core::options::OptionConnection::CurrentSchema,
-                    schema.as_ref(),
-                )?;
+        // `reuse_session`: reattach to a session recorded by an earlier run.
+        let session_reuse = SessionReuse::for_config(self.adapter_type, config);
+        let reused_session = session_reuse.as_ref().and_then(SessionReuse::claim);
+        let (mut database, fingerprint) =
+            self.load_driver_and_configure_database(config, reused_session.as_deref())?;
+        let mut reattached = None;
+        if let (Some(session_reuse), Some(session_id)) = (&session_reuse, &reused_session) {
+            match self.connect_to_database(&mut database, config) {
+                Ok(conn) => reattached = Some(conn),
+                Err(err) => match SessionReuse::reattach_failure(&err) {
+                    Some(failure) => {
+                        emit_debug_log_message(format!(
+                            "reuse_session: can't reattach to session {session_id}, \
+                             starting a new one: {}",
+                            err.message
+                        ));
+                        // A busy session is still alive; keep it for a later connection.
+                        if failure == ReattachFailure::Gone {
+                            session_reuse.forget(session_id);
+                        }
+                        database = self.load_driver_and_configure_database(config, None)?.0;
+                    }
+                    // Anything else is retried below like any other connection error.
+                    None => {}
+                },
             }
-            builder.build(&mut database)
+        }
+        let mut conn = match reattached {
+            Some(conn) => conn,
+            None => {
+                let retry_policy = ConnectionRetryPolicy::new(self.adapter_type(), config);
+                retry_policy
+                    .execute(config, || self.connect_to_database(&mut database, config))
+                    .map_err(|e| enrich_connection_error(self.adapter_type(), e, config))?
+            }
         };
-        let retry_policy = ConnectionRetryPolicy::new(self.adapter_type(), config);
-        let mut conn = retry_policy
-            .execute(config, connect)
-            .map_err(|e| enrich_connection_error(self.adapter_type(), e, config))?;
+        if let Some(session_reuse) = &session_reuse {
+            session_reuse.record(conn.as_ref());
+        }
         // Relation listing only needs table names and types. We're also not using
         // wildcards.
         if self.adapter_type == AdapterType::Bigquery && !config.use_dbt_cloud_credentials() {
