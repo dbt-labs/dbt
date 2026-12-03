@@ -99,6 +99,21 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         "aa13ce25f918f165714c4926bc5661943360f5e54c5136b4e7c9b76bfae6f97b",
     ),
     (
+        ("bigquery", "apple-darwin", "aarch64", "0.21.0.dev+dbt0.21.27"),
+        "2e34406896cfceec56c0b6c11a843bcf14d689918d6d0168a60d6701f15ce358",
+        "3bbeded8ade36f764df56c57825c0eef8ca747420b6da4bc896a23941f2aecb1",
+    ),
+    (
+        ("bigquery", "apple-darwin", "aarch64", "0.21.0.dev+dbt0.21.28"),
+        "a30623877cd0915f1271a07297ec983366acd98224b2a84ad8f11b5cdd76a64c",
+        "f9376fca8f533bdfe83ff93fd289cffc8fabb6b089d1e8c0799f2307f803ae25",
+    ),
+    (
+        ("bigquery", "apple-darwin", "aarch64", "0.21.0.dev+dbt0.21.29"),
+        "110f812a4779db96abdcd7f89fe622f728988ed922b73fe1ba15a8d099e8afd7",
+        "7a64ca9802d6222c5415b5b2ef55ac64fc371c78f3c42f0a4dee5359dfdec3da",
+    ),
+    (
         ("bigquery", "apple-darwin", "aarch64", "0.21.0.dev+dbt0.21.8"),
         "b52f005523f09db5df8e59818f1775364d59086d96f42e0fe79b5a2d13f4d99b",
         "a154a3471b33042a8d052d6722cf0958d455b36ea97468fe8d4abb2a83a16bcc",
@@ -192,6 +207,21 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         ("bigquery", "apple-darwin", "x86_64", "0.21.0.dev+dbt0.21.26"),
         "18d75d5808a8f5d5ba922d97354ab04273b7c4c79100ea33b74b7b77fafc854f",
         "373524aa908d30ab38def1acd2c69f5ca60bd51f8b4c2fb923dd64dc0483532f",
+    ),
+    (
+        ("bigquery", "apple-darwin", "x86_64", "0.21.0.dev+dbt0.21.27"),
+        "c6bb4db4322f6a8fd7daf3710e715c8f6231641b6e5be8dc7990c314d9d9a12a",
+        "79e6a3cadc73188f40dcc27967bee9b108bcc028a695ea6961dbdd28ffcf1991",
+    ),
+    (
+        ("bigquery", "apple-darwin", "x86_64", "0.21.0.dev+dbt0.21.28"),
+        "72bc2977e19226dd41a6e71cc10bbb59b04bf9725323a44148990024b61817b9",
+        "442d3cdf069464364b7ca25dcdcadece2e116ca7de87d73fbdfaeff9b13ea511",
+    ),
+    (
+        ("bigquery", "apple-darwin", "x86_64", "0.21.0.dev+dbt0.21.29"),
+        "94b1da6ce90fd2c5034ad279cd82eb7a5b7886c606ff39ffcb76c5a156d390a9",
+        "e7ea7a3dd39776a9f199c484a2a1ed9b8cd3126c7538de62709977222023f884",
     ),
     (
         ("bigquery", "apple-darwin", "x86_64", "0.21.0.dev+dbt0.21.8"),
@@ -289,6 +319,21 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         "b08a85ea82341ce58744991347ff1a1895741370b7a84720dd55ceaa354b963b",
     ),
     (
+        ("bigquery", "manylinux_2_17-linux-gnu", "aarch64", "0.21.0.dev+dbt0.21.27"),
+        "58ddb50cda05a389a0ec15de3696b97767013b067a67fa4be65788d1ac75b2c7",
+        "c21e9f0dc0865c1e73830cc8e3aad01bd861dfb3dfadaa3c658b6d39f4b79369",
+    ),
+    (
+        ("bigquery", "manylinux_2_17-linux-gnu", "aarch64", "0.21.0.dev+dbt0.21.28"),
+        "9a5c28100290ff6ab757a080f112983d347fa934971a1f740f084ead551d3249",
+        "76af98f2c11e66d92eb5e2d9e610a4ff66723bbd3bca8b4c220fa9c82addd053",
+    ),
+    (
+        ("bigquery", "manylinux_2_17-linux-gnu", "aarch64", "0.21.0.dev+dbt0.21.29"),
+        "810fd9859b74aa9061db100da176c24b44970cd9c43e5405782da7627476273c",
+        "30276743ea1ad52a17c2222f879b8ba0c3cdbd711b4b208c8b708ea6e284330b",
+    ),
+    (
         ("bigquery", "manylinux_2_17-linux-gnu", "aarch64", "0.21.0.dev+dbt0.21.8"),
         "06723a3dc1ff519e952fb9844fd00ee75d414ca79da135207b96bbfd842cfabb",
         "bb857d4743eec8e7dc20d0f1ccdc4d6f1525e09e201b5f1f3b24899874409693",
@@ -382,6 +427,21 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         ("bigquery", "manylinux_2_17-linux-gnu", "x86_64", "0.21.0.dev+dbt0.21.26"),
         "274314cb9a9d84fb3e0f26d7a8a5f94232ed06d5e6c1fe9d306383ad21b0b39d",
         "4681b494dbc22736eab9c7e6c3dcfc2e0ff970c949e8d8043bc4284199a5df89",
+    ),
+    (
+        ("bigquery", "manylinux_2_17-linux-gnu", "x86_64", "0.21.0.dev+dbt0.21.27"),
+        "9fd9ed4550874bd31c18282dea52e31170424647cf7982ecac487eefde27b038",
+        "14a4d1cd950332f0c9377353195814f1d82524a55091e5e6d096212c22bcb817",
+    ),
+    (
+        ("bigquery", "manylinux_2_17-linux-gnu", "x86_64", "0.21.0.dev+dbt0.21.28"),
+        "98ce2b30ffc8711615de851429fdb263ecddb26071e6140256a8de44f58f55bb",
+        "e70ec6c0bae526708fed7ce383daa5e312ba80120b82dff710ac0baac8f85db7",
+    ),
+    (
+        ("bigquery", "manylinux_2_17-linux-gnu", "x86_64", "0.21.0.dev+dbt0.21.29"),
+        "56d566caa0d5f551a4aa5e2d5e88dcaced3fff1bfd30f443be17c4bf8000bd22",
+        "8117e6f7070395e9089015aae1667e35a5d6468cbf7c8838274cd1260bc6cdda",
     ),
     (
         ("bigquery", "manylinux_2_17-linux-gnu", "x86_64", "0.21.0.dev+dbt0.21.8"),
@@ -479,6 +539,21 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         "95ea9de35ea5c7549c23a19790327c8b04e0b42d565efe65b1e13a3dd20fe20e",
     ),
     (
+        ("bigquery", "pc-windows-msvc", "x86_64", "0.21.0.dev+dbt0.21.27"),
+        "ac4649b8ed4a3af3d7a8a76f34522a375f6c9f4e72e4ac6969d04e56f0ce28a1",
+        "c0a0ffd640f132ede9fc7575d3bf67c67e0ce178d25efc23b5a62a843150c3eb",
+    ),
+    (
+        ("bigquery", "pc-windows-msvc", "x86_64", "0.21.0.dev+dbt0.21.28"),
+        "3fac53c506ac9822bfecdc380129794c3e2590c9230e87ef88b870abecf452ed",
+        "153597260bb96c7c8f024851cb2feeab1c9f60e0c395f05d2e4ed5c5e845264c",
+    ),
+    (
+        ("bigquery", "pc-windows-msvc", "x86_64", "0.21.0.dev+dbt0.21.29"),
+        "724a3e8fd7cba37f0de1fc84f146968bb7e9ffa9846536fe652acd4351009e16",
+        "c6128f5389a0a2b4f03306eb579d428d56092e7f76446748090465c565fb06ef",
+    ),
+    (
         ("bigquery", "pc-windows-msvc", "x86_64", "0.21.0.dev+dbt0.21.8"),
         "ecf0127dfcc50f2917fbff4de9022f370b2f1caf44ab75ea01846d4a81990e60",
         "727eed2fee7525aa4fcce5592fdd5725f765c5f5a94f0ea3d8e9d33482ba98f9",
@@ -522,6 +597,16 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         ("bigquery_foundry", "apple-darwin", "aarch64", "0.21.0.dev+dbt0.1.14"),
         "19575a8375fb20d6599dc464c8bad2a603513443147fd1fbb062d8d664270b1a",
         "cc8953d596344aff1eff2b5d5cd9438d47613f3e24043bd4ba8d460e89ae6e27",
+    ),
+    (
+        ("bigquery_foundry", "apple-darwin", "aarch64", "0.21.0.dev+dbt0.1.15"),
+        "abcc7ef32b80c92ebaf96e4db1289c1dabe96581b6e21f8df17a9ce1de28d2c4",
+        "09a099b8b98e13455df02450631eedbd4098b3c8d2ea9639d04a122f4caa15ed",
+    ),
+    (
+        ("bigquery_foundry", "apple-darwin", "aarch64", "0.21.0.dev+dbt0.1.16"),
+        "0a3463c75ee772df8b29b5aeb4771ace1a478e1fb100ad94b5c0e0a4f8fee218",
+        "91af61e82d5120e97f41a71196d7f07dd16b2481697f7604049b97dc236e9965",
     ),
     (
         ("bigquery_foundry", "apple-darwin", "aarch64", "0.21.0.dev+dbt0.1.2"),
@@ -594,6 +679,16 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         "0480c4b52d9402409f063819df39118997580d9097184df1a3e717484b0d58dc",
     ),
     (
+        ("bigquery_foundry", "apple-darwin", "x86_64", "0.21.0.dev+dbt0.1.15"),
+        "8031031c4ed377de121eb324e3bbd085d99db9639c8df35861034032684c05d2",
+        "f2e6d516947abf75253ebfa8ddba2f746c8239485960b5e1579749cebdf0e7de",
+    ),
+    (
+        ("bigquery_foundry", "apple-darwin", "x86_64", "0.21.0.dev+dbt0.1.16"),
+        "331283e37b305aeccd091eb4e48e4cad3707e0a231c865de0f01b7c746be60c0",
+        "8bc6d9f6c21d73c607c9a214174cb574657b96c6ffe817c2e748edaff257d49b",
+    ),
+    (
         ("bigquery_foundry", "apple-darwin", "x86_64", "0.21.0.dev+dbt0.1.2"),
         "97daa176420cfef4d9a806eea42e503054235811d09f7195e5a3939948a27709",
         "b0d7e268c15c2779c06493b547bd2e48223fd28f0d7928bf5cfa6b9f17fdbc52",
@@ -662,6 +757,16 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         ("bigquery_foundry", "manylinux_2_17-linux-gnu", "aarch64", "0.21.0.dev+dbt0.1.14"),
         "112717bbc949cb76dad69fb4739cf0a9d120794a19822ef98e8b6a676779cab5",
         "1385312904ffa6e7292484ccf9a39eeec8b7792171b7bbf346342b281591ea8c",
+    ),
+    (
+        ("bigquery_foundry", "manylinux_2_17-linux-gnu", "aarch64", "0.21.0.dev+dbt0.1.15"),
+        "9fbe8907059e362ef7f60342b172eb062c1a0ec645f1551e04ecba4219054111",
+        "39b6821114c43611a75ffadc09d3142f772710225015a5d80849a579cede1a12",
+    ),
+    (
+        ("bigquery_foundry", "manylinux_2_17-linux-gnu", "aarch64", "0.21.0.dev+dbt0.1.16"),
+        "cdf9cea4e222cea9dfea1663af02ce8c117f44d17d5f64b1bdb960d67a8ca958",
+        "bf38bcffdb54d75a38c4d39c0d01f5d0bb32fe8be3b478cf0718baad62b0e305",
     ),
     (
         ("bigquery_foundry", "manylinux_2_17-linux-gnu", "aarch64", "0.21.0.dev+dbt0.1.2"),
@@ -734,6 +839,16 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         "4b6fe03247ce99ebb9ab925251aa58fcc9611caf2990452038c9e6aae7b40a8c",
     ),
     (
+        ("bigquery_foundry", "manylinux_2_17-linux-gnu", "x86_64", "0.21.0.dev+dbt0.1.15"),
+        "0632e5495e8d239210fee48035b925643418599faa0516bf20a04acdbff22882",
+        "cecef6f1982fa3b7742b2babb8194c37f9589405c8c97a8f502a948b083d363c",
+    ),
+    (
+        ("bigquery_foundry", "manylinux_2_17-linux-gnu", "x86_64", "0.21.0.dev+dbt0.1.16"),
+        "6855c667ae1c0c4dcf478eec538fd3a94c9530a78b65c86679b7b509d6708411",
+        "97551560166d716d038526827295b021a765c2205cdadbc174c4540d74f43827",
+    ),
+    (
         ("bigquery_foundry", "manylinux_2_17-linux-gnu", "x86_64", "0.21.0.dev+dbt0.1.2"),
         "2fef98ce41f955153ac8bcca27c647e2d241150facfdd5e59952286c6d6ee6fe",
         "eddf16d96d57fe364c738b89903d0a9433780c2d05da794659aa1e9c5dc7ecd8",
@@ -804,6 +919,16 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         "7dffcfe95cd1c437d015e3e503abdda2788fa55141b56a3b5f8b33e3c91db2bc",
     ),
     (
+        ("bigquery_foundry", "pc-windows-msvc", "x86_64", "0.21.0.dev+dbt0.1.15"),
+        "8f77186fad4274e84e0104d8834afdbb85664f13ce7777e0d7039e939dd1517c",
+        "f33ee1af59797a462fa9eb9a1fd8103f63da2399ec1b78af04f06355d9c55183",
+    ),
+    (
+        ("bigquery_foundry", "pc-windows-msvc", "x86_64", "0.21.0.dev+dbt0.1.16"),
+        "0f2e38f6a0022f7f55eb4c3342137be7211b763048c4d8fe0e284a6a15ddff81",
+        "4af1e2e1b1f583580ad5a4e4394d94cde20ad5e12cc3190a040bdd34dcc4dd10",
+    ),
+    (
         ("bigquery_foundry", "pc-windows-msvc", "x86_64", "0.21.0.dev+dbt0.1.2"),
         "45dbdd6966be431f3fdf6cdc38f3b15899ea58c98a03f802c3c10776c2c2d7bb",
         "bb8f90451dee46b5340d60474c3b2b2071a7e336ccefc15aa7b579c6a3acc609",
@@ -859,6 +984,11 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         "ae18004b82ff08b6d3ec8f1218ea18a0f87ac50adbe42f917d8e1ac4fa6006b7",
     ),
     (
+        ("clickhouse", "apple-darwin", "aarch64", "0.1.2"),
+        "79704b20ceb57974817eec0001f2d8acc342530b1e73d69ebf8efd15a7da6e96",
+        "b03fed1cd69f02f003b3c682c2afdd030b1d27c8b05f29c3706ff980fd735463",
+    ),
+    (
         ("clickhouse", "manylinux_2_17-linux-gnu", "aarch64", "0.1.0"),
         "66050b3e1e945cdc9a8c6980e99396aea0592daf37d7e3d28f0ae4eeec2c8f2d",
         "f60f19c120dfed9185e182614e582da00b77e1de7b89d706ec419b9874ef10be",
@@ -877,6 +1007,11 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         ("clickhouse", "manylinux_2_17-linux-gnu", "aarch64", "0.1.1"),
         "509cf895f7ae0c87e70118417798dcb2ef2568eb37293ad7a271aa503bd86b30",
         "43888169deb813ac67bd51794df3258c2d12ffd16436386c550e7b5d8d7e72df",
+    ),
+    (
+        ("clickhouse", "manylinux_2_17-linux-gnu", "aarch64", "0.1.2"),
+        "450727ff6d26980c1af33677065aa7f0e91d28515b2f475b9b57e04117947b25",
+        "ccc5081ca94c5f314eac9ea82f60de08a20fa58deadb100693b29cfd26477417",
     ),
     (
         ("clickhouse", "manylinux_2_17-linux-gnu", "x86_64", "0.1.0"),
@@ -899,6 +1034,11 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         "a77e803d2ea6e0ce0b7ff8b59fc72d00c577c9a39b6e38b383cbe68e7f8bb142",
     ),
     (
+        ("clickhouse", "manylinux_2_17-linux-gnu", "x86_64", "0.1.2"),
+        "55f0ded3ccf1dc8707e3c65f5ab40136c75cad1ca61fc57ad7280edf1a9cf8b2",
+        "eeff77d90c8038f90e6423936dd830918a4230a83d09173696740e6ff78bde7b",
+    ),
+    (
         ("clickhouse", "pc-windows-msvc", "x86_64", "0.1.0"),
         "1f92179cc7f154de97edace0c5f1bad016f3dbd4b4b0c4a037401f84114309a7",
         "cd1f9256b0835cd86e0eb1e792f3a13457fde347f2cdfc8866715c573391c5e0",
@@ -917,6 +1057,11 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         ("clickhouse", "pc-windows-msvc", "x86_64", "0.1.1"),
         "d47397683f6eb486d809d6f29df47e3d3fbbd58d3a377dfba32665bedc353bb1",
         "19748f5a039dd968420b8d66677ec41e76f42d892b4327697fd9d22cda01051d",
+    ),
+    (
+        ("clickhouse", "pc-windows-msvc", "x86_64", "0.1.2"),
+        "b18d68bd37d7c2f77fc18e1f10b69d66f592db473d50d2e93e6452664cad01c9",
+        "e6227d282f425eae67141eed9942d18450f2204d63bf60fe7bbe903fbffcd856",
     ),
     (
         ("databricks", "apple-darwin", "aarch64", "0.21.0+dbt0.21.6"),
@@ -1539,6 +1684,11 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         "4890e5b4a340aae7d5fc207d267b9ac78a1578abbc6eec9061a56d086fee93de",
     ),
     (
+        ("duckdb", "apple-darwin", "aarch64", "2.0.1"),
+        "8bceb5898109de0dbbe958ac44afccac2719bb2e68f013d2ce27ed2c68bf1960",
+        "3a6cdbca6264639ac578f0a7ec34cc5548f4fe2094e6270c8292ca8c8e86a57f",
+    ),
+    (
         ("duckdb", "apple-darwin", "x86_64", "0.21.0.dev+dbt0.0.20"),
         "ba1edff2728f0bd3b81b886baa8841af94a0186954bde69feab3138062f274b7",
         "5ea7a767aeda4ba98f0d4e5d2e2676a860472f79ee8277c969612f3cada53765",
@@ -1557,6 +1707,11 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         ("duckdb", "apple-darwin", "x86_64", "1.5.4"),
         "0094c4c34218fad716c6d88409d78c90b10a1cbcdb16675989a5ba4db550c95d",
         "4890e5b4a340aae7d5fc207d267b9ac78a1578abbc6eec9061a56d086fee93de",
+    ),
+    (
+        ("duckdb", "apple-darwin", "x86_64", "2.0.1"),
+        "b65b88415fff88bcaa0cdf70a4dde4f3af47757cd7d78320e47d30bad0d8d281",
+        "00992b37eba5c068b57b8355d2c0a2eae8ca6601f686cff7ccbaab68a3e464ab",
     ),
     (
         ("duckdb", "manylinux_2_17-linux-gnu", "aarch64", "0.21.0.dev+dbt0.0.20"),
@@ -1579,6 +1734,11 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         "e8cb8c234ade5e6ccd722d727725cb38582ebe4554630dbec66f874155db246a",
     ),
     (
+        ("duckdb", "manylinux_2_17-linux-gnu", "aarch64", "2.0.1"),
+        "72ff9b4e5d0935b00497be8f92f0345a54d68bd2e984e3bc46129058c625b3d8",
+        "dd5376a6a9b7c3ea3e1bcbddc8b7a112f96dc98d2ad8ce99f8dcffa8b1a71529",
+    ),
+    (
         ("duckdb", "manylinux_2_17-linux-gnu", "x86_64", "0.21.0.dev+dbt0.0.20"),
         "8aad95227a05ecec119f76579625cc61eec52796a4a2e0be877e13b1a7933996",
         "091aedf1c5552fe2ee871973fc5402203be0e2db1eeece376abe420927e61c3b",
@@ -1599,6 +1759,11 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         "d7f30ef2ef4b813edb94ce82906329cc689672624a4161617ea33431040ce174",
     ),
     (
+        ("duckdb", "manylinux_2_17-linux-gnu", "x86_64", "2.0.1"),
+        "206433ac9162e775e16b80e87294c00c2687add351505e535ca9d27eb8f728f5",
+        "8c21ed8e6016bda56658332f00cc3c36c9fe37950a18ce5fd25d963d848e2b8b",
+    ),
+    (
         ("duckdb", "pc-windows-msvc", "x86_64", "0.21.0.dev+dbt0.0.20"),
         "bb36c1f5aeeeb676b722f7c7f5257998b53f113254c20e24937b102caafff658",
         "7f3d24e9e0ead5eec2285f7a7da40f8560ba0e0f47adecb3874fa38ddc448d49",
@@ -1617,6 +1782,11 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         ("duckdb", "pc-windows-msvc", "x86_64", "1.5.4"),
         "dd6a975796f513f1a52c0f99a0beecea227e3a4a546724ae63328cb58152aad9",
         "16c1ea3802c81ebfe68778e65bf7742222487c8d6f8f1f2e5dd86857ea75c6ee",
+    ),
+    (
+        ("duckdb", "pc-windows-msvc", "x86_64", "2.0.1"),
+        "74b4990f0f0b842eef5720e346abbe3912c9953d2366daa0ab42f7262ce8f9ad",
+        "b20c708edfa245f313701d2a97be5c04d4c8fa1a12ae685d0db5f354fcff665d",
     ),
     (
         ("duckdb_extended", "apple-darwin", "aarch64", "0.21.0.dev+dbt0.0.26"),
@@ -1694,6 +1864,41 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         "44d4f041fbfb996d2867158cc8a61a2128183b918224a47fe6b9b84330173c5d",
     ),
     (
+        ("duckdb_extended", "apple-darwin", "aarch64", "0.21.0.dev+dbt0.0.42"),
+        "6ad26b3c22a50d18a0fd9a4cef6065b7aed4f41eb060d18ac5e49e2474360609",
+        "b324173f204989e156ad783d442f12e8ac76029d342448ea3e2606256f02f848",
+    ),
+    (
+        ("duckdb_extended", "apple-darwin", "aarch64", "0.21.0.dev+dbt0.0.43"),
+        "ad15f20b31d66c8ad7a561aad66248f62b7368a373dff31e2f09b59117f4415b",
+        "d950f15194959bfbee2780210f72a1b598a25b412e0020a5fc71c3551e664744",
+    ),
+    (
+        ("duckdb_extended", "apple-darwin", "aarch64", "0.21.0.dev+dbt0.0.44"),
+        "b6ad576ed080db7424c2d1f40339affce1524a7206a3f8a1767a095bb608c06c",
+        "41381bb8cf45bd4e072ca373acb393324182505e6b16f0edf62a591c1c798901",
+    ),
+    (
+        ("duckdb_extended", "apple-darwin", "aarch64", "0.21.0.dev+dbt0.0.45"),
+        "b4963a9e28b6aeabc03ac5a36b8ff44fb645d88369b368b221fe188d1da8e864",
+        "8308ee73f949f7eab6effe3998b241427fefd3784fdd17d2ccb85d3ece78796b",
+    ),
+    (
+        ("duckdb_extended", "apple-darwin", "aarch64", "0.21.0.dev+dbt0.0.46"),
+        "f7edeea27b9aed3a72edf654f12cb6917ebfc3d9573672268d2b93a046c75d6c",
+        "8941a03e7e5cf6d3c4fcbe9d12632ad863c1ac21ac9a64c5762f2b86c39458b9",
+    ),
+    (
+        ("duckdb_extended", "apple-darwin", "aarch64", "0.21.0.dev+dbt0.0.47"),
+        "f745fd803bded5022f17d06cdf79082529a7edff57a9e7baf89367f4e67685d6",
+        "ab413447cc0d46923c6db5548ecc0016e42dc4194af8514552df35e00ddd7616",
+    ),
+    (
+        ("duckdb_extended", "apple-darwin", "aarch64", "0.21.0.dev+dbt0.0.48"),
+        "c6288c7cb86e5fe8baab93be1e2c654ab994c265ad6b086b1d2d2d3f14de0670",
+        "89bbac11c80301167b0d3b62724d73dabedf5359e6e7f673eb8829d9ba4a0da8",
+    ),
+    (
         ("duckdb_extended", "apple-darwin", "x86_64", "0.21.0.dev+dbt0.0.26"),
         "795c1625f8736cc9cb9122857b44bc8800436800835a64f1a1e7207e614e3806",
         "cfa89d736a4bbdae6df9e3f7c1cc8a121413cbaedab873f33b75d2c42ac600a8",
@@ -1767,6 +1972,41 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         ("duckdb_extended", "apple-darwin", "x86_64", "0.21.0.dev+dbt0.0.40"),
         "6c0e1797d383f16b32d6a3a9f134fe619912f11e8279368c39c82d7e0ac8176f",
         "491d2faea6b092f5e451d57a435d1ae3325aeb8116143006bf2d6abc19fcf9d3",
+    ),
+    (
+        ("duckdb_extended", "apple-darwin", "x86_64", "0.21.0.dev+dbt0.0.42"),
+        "c3de41960d265e7e2be1294b385a957c4302c1e09f99c20738c3b05bb3a50256",
+        "59f57f22185f5acd79c22409e6377b4a7023a2eb3a39e322fd029167f46c347a",
+    ),
+    (
+        ("duckdb_extended", "apple-darwin", "x86_64", "0.21.0.dev+dbt0.0.43"),
+        "c3f6b61d46563d1ccf3c21464cdb2159af0396912de1f001d48b0e90250a330a",
+        "1b65f10ea1203fb5c89160d1cd2b3e37293d7ef13c9ca951523285e30bc53080",
+    ),
+    (
+        ("duckdb_extended", "apple-darwin", "x86_64", "0.21.0.dev+dbt0.0.44"),
+        "dde05734d3e18636a55f3d78496e25e2dc0bc09bfb6d916fa4ef84be72218b0b",
+        "b0b1acd99f7714c9b04327bd413fb391a4340db28ec89ae737376a1bebe93cbb",
+    ),
+    (
+        ("duckdb_extended", "apple-darwin", "x86_64", "0.21.0.dev+dbt0.0.45"),
+        "326fef9077aed2e03ddff8e7146665c49c3e82c494c922309d51abe4889d6707",
+        "16448ab9ed8a97d74d51fc9ff304eedf6707bab6ee7a8e8e3f1c08f43fc40daf",
+    ),
+    (
+        ("duckdb_extended", "apple-darwin", "x86_64", "0.21.0.dev+dbt0.0.46"),
+        "d08313c093fe607da9906ebf6206777dc7d463bf3b4688e062afa62812003124",
+        "1c08762848847e6ce40aaf87c5dad8c4da610307a94d71c76ea454faa5eb1493",
+    ),
+    (
+        ("duckdb_extended", "apple-darwin", "x86_64", "0.21.0.dev+dbt0.0.47"),
+        "95c02a4f9e3fe032494f063d497ba3cfad871604e77ab78832418e454618bbb4",
+        "24da6c0c799a551819d3e593949697e3eb341e0e2cfb2780e3a148348de8e773",
+    ),
+    (
+        ("duckdb_extended", "apple-darwin", "x86_64", "0.21.0.dev+dbt0.0.48"),
+        "8bd8568bd307e592d365f245326947efeccc8c18dd88193d88718f41d6faf056",
+        "f70fbf8f6b998483949a867b8aee096abbfe27bd7554271cc43eb2895c8f70e7",
     ),
     (
         ("duckdb_extended", "manylinux_2_17-linux-gnu", "aarch64", "0.21.0.dev+dbt0.0.26"),
@@ -1844,6 +2084,41 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         "ae62a38dbcb6ee85bd1e4c99ab225933628304e6b6dc120cb7348b7bd158053e",
     ),
     (
+        ("duckdb_extended", "manylinux_2_17-linux-gnu", "aarch64", "0.21.0.dev+dbt0.0.42"),
+        "f02c18ca84abf6fd6c8c88b4564231cdaf37d67998c265fd86b8bcfea59a2c60",
+        "c6dec1d1f190948ac72b680b24d429af9a8c244f66a2fbfb3aff359e93cd330e",
+    ),
+    (
+        ("duckdb_extended", "manylinux_2_17-linux-gnu", "aarch64", "0.21.0.dev+dbt0.0.43"),
+        "8f7ef295f22697aa73a8fe24dde7251422dda14dc3e4c7ee4053f734717eee84",
+        "d951b9e9d3937f5de30ac28d91b1b4333ddf816a7bb5addc8b5579cf8affcf6b",
+    ),
+    (
+        ("duckdb_extended", "manylinux_2_17-linux-gnu", "aarch64", "0.21.0.dev+dbt0.0.44"),
+        "6bdae6081c0e669a89c7bc3f5a1a7a46cf5d2d7dd5748ab73885594a827d5735",
+        "92e8ad756716c84a93723430fac108ebebec2e9cc85da251bd04a149433c3a15",
+    ),
+    (
+        ("duckdb_extended", "manylinux_2_17-linux-gnu", "aarch64", "0.21.0.dev+dbt0.0.45"),
+        "498bcca779e73ffea2313f5ef62239be563db20662dc1ccc498f03adec75c14c",
+        "29abc279efd67e8daee21d94a0b112581b5e75f2633f67c1fb196443bb02dfcf",
+    ),
+    (
+        ("duckdb_extended", "manylinux_2_17-linux-gnu", "aarch64", "0.21.0.dev+dbt0.0.46"),
+        "d0ca5c611f973cc3be12e77d8dc0bbc10cb0ea38297b9cd2cebf5ef21c405a1a",
+        "92e44af6cdcd29ba1dfd414192381236c305938ea69e8e2cd604d6968400bcb7",
+    ),
+    (
+        ("duckdb_extended", "manylinux_2_17-linux-gnu", "aarch64", "0.21.0.dev+dbt0.0.47"),
+        "8f9b8b11265a2f834926afce2e136a4b296b9ce410a04b744c0fcf749db09fa6",
+        "d7681ecf165bcfe56ef6d2544ff19da6d4ede6a9f9cf9a5e7007e2b460762da5",
+    ),
+    (
+        ("duckdb_extended", "manylinux_2_17-linux-gnu", "aarch64", "0.21.0.dev+dbt0.0.48"),
+        "20e6c523a64756db05227e8ada285a6d0b381f03f89377b8823c99bfcb00ebfc",
+        "457a699990c3d68f6736c51bda1b608c5d01c686a0e5b86d55e52ac790244f5f",
+    ),
+    (
         ("duckdb_extended", "manylinux_2_17-linux-gnu", "x86_64", "0.21.0.dev+dbt0.0.26"),
         "5bd6e93cb9a783b5412bcec9b0e0289c1403377a7442ee553ad514654e2fc278",
         "2b24b0b3d0ecf90da46a6f961a6e79bc44b0c3c43c390a2661f13ac09ce6bbc1",
@@ -1919,6 +2194,41 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         "53c28108d702204bd17b18f44ec669977ae6ec87b3806c40de2bae717c644474",
     ),
     (
+        ("duckdb_extended", "manylinux_2_17-linux-gnu", "x86_64", "0.21.0.dev+dbt0.0.42"),
+        "d676a7abae052034bdd72d55d4c3c9dcea5851e320f40ac53abbd1902c3e0426",
+        "7cee8b0b84480b87ad9cba12b55ea1181d0174e14c2fd031f9feccb9e3d56a4a",
+    ),
+    (
+        ("duckdb_extended", "manylinux_2_17-linux-gnu", "x86_64", "0.21.0.dev+dbt0.0.43"),
+        "fc198499572308984b926e15fbc8ba11e2c80fd4bdd39a0f96b91a92669c2af1",
+        "bdd80a98a96251c1901302a9019213f8e6babe7158fae1e69b94f51723ecc89a",
+    ),
+    (
+        ("duckdb_extended", "manylinux_2_17-linux-gnu", "x86_64", "0.21.0.dev+dbt0.0.44"),
+        "b99ae646457a0be8930b5140c05f3542bdcd3d2b7cc54e7f0e2d35631d09d0af",
+        "18aef8eb377375eab041b70ebc932e54293a30ecc069a4511175a76f665e9041",
+    ),
+    (
+        ("duckdb_extended", "manylinux_2_17-linux-gnu", "x86_64", "0.21.0.dev+dbt0.0.45"),
+        "422d1eb67360dc0c3c276aa74d911b9077fa22fca75c08729b58e5a1380a8aab",
+        "2f51762fcf2ea0384c039bdd116b5d6b9621123539674ab4f9c838ba20b40e92",
+    ),
+    (
+        ("duckdb_extended", "manylinux_2_17-linux-gnu", "x86_64", "0.21.0.dev+dbt0.0.46"),
+        "887f95420e51d0448a6754bf6a586862c8d5b7c1ac7a98adcb3d8d183c2de93d",
+        "b290153722e83185af5410d70e681379e1b63098386d45d97d1f6ffa787b96d0",
+    ),
+    (
+        ("duckdb_extended", "manylinux_2_17-linux-gnu", "x86_64", "0.21.0.dev+dbt0.0.47"),
+        "25d9a1628f7dbf906b7fb297f2228c9152b059de849ff9f4717ebdb9d35d4625",
+        "9a9ac3143a7b602f97baafb2f26a101b1d7e26f0fed9fe5446490bf9e681da87",
+    ),
+    (
+        ("duckdb_extended", "manylinux_2_17-linux-gnu", "x86_64", "0.21.0.dev+dbt0.0.48"),
+        "23319ba9090ee3d4cccb0f26455aab6db7443689446e248d9203b6b666d6bd4e",
+        "1b7f7005cac8b1793179796eca2132b447fe20860934346f81036b4eddb6f01c",
+    ),
+    (
         ("duckdb_extended", "pc-windows-msvc", "x86_64", "0.21.0.dev+dbt0.0.26"),
         "4dd8c879aabdc03949c24206e232dddf6ef0dcffce3d11a5b8a1fe32fdd8637f",
         "ce747e9d2ed86001ab97b09606e8dab8cdaeea494a32430c3166ae3f480f1aab",
@@ -1992,6 +2302,41 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         ("duckdb_extended", "pc-windows-msvc", "x86_64", "0.21.0.dev+dbt0.0.40"),
         "f868ec4bcc003f6889433a34e40c245f652c82b738d0c2cd74ab07ac7e017465",
         "bba5fa811de3280055c79cd15f58f558771c74bdb285a8d7ab971454258afd0a",
+    ),
+    (
+        ("duckdb_extended", "pc-windows-msvc", "x86_64", "0.21.0.dev+dbt0.0.42"),
+        "6bde48c4079d56b0203dc9dcb28756955a2f95161215bf55f29793e35dadb42d",
+        "fab310911feafeb35717851c6cd160936fdf33a0a71a78d1d3ca74d308bf6bd3",
+    ),
+    (
+        ("duckdb_extended", "pc-windows-msvc", "x86_64", "0.21.0.dev+dbt0.0.43"),
+        "99daa1de6d5a61a9289cfb698e7e52e85511d995363af6331789795514a86b11",
+        "5d7c9124c8e56ba9a2975e8c1872fcdc0cd7b262d67349f43313a1f6364f6017",
+    ),
+    (
+        ("duckdb_extended", "pc-windows-msvc", "x86_64", "0.21.0.dev+dbt0.0.44"),
+        "7b627d1df34c049c236aa9038f4e29847e5368edae16eb27d6be53657d60dc74",
+        "b3c58ca644f73c6e6b79773f539ed6e7b902253249f3a8c2a4c886c887f08bf1",
+    ),
+    (
+        ("duckdb_extended", "pc-windows-msvc", "x86_64", "0.21.0.dev+dbt0.0.45"),
+        "7324cddf69d3546a4b98f62641f43fd59a6bb1701b5449dc256053021facb13c",
+        "a6ce8b102ea8db1a3aadf6b24522f7fe589d4cf3981b1506be1fdf02623e2847",
+    ),
+    (
+        ("duckdb_extended", "pc-windows-msvc", "x86_64", "0.21.0.dev+dbt0.0.46"),
+        "93497671bd9e479b9384487843419959b536fe479e62855473088ede4d8cddca",
+        "0068fdde9994583209ce1dedf71544a9b6b79717f04fba13a530777395deac38",
+    ),
+    (
+        ("duckdb_extended", "pc-windows-msvc", "x86_64", "0.21.0.dev+dbt0.0.47"),
+        "cd612a1f6a89fce66c5c6e6668d83201a95eeb69e9e86dcf91eb75ff08b5061b",
+        "4607cc19776aa2fb3370eadc02b9c7c8b1173a862bf30030dfe309d970f5030e",
+    ),
+    (
+        ("duckdb_extended", "pc-windows-msvc", "x86_64", "0.21.0.dev+dbt0.0.48"),
+        "4630d023516fcca85a6d700658ae2989cb496bc5418b3a39e2ee77efabf20d98",
+        "4709e7386a6ded2c4625a634d6a89df7d87b014e8eae14b3475c441195169889",
     ),
     (
         ("mssql", "apple-darwin", "aarch64", "1.3.1"),
@@ -2519,6 +2864,26 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         "9de6b6a6e4b9eb490717f60cb50e6ec24bffcd65691b97117adc1be5af93b6e7",
     ),
     (
+        ("snowflake", "apple-darwin", "aarch64", "0.21.0.dev+dbt0.21.23"),
+        "c9ef033bae060793eb48cb09c963aee2fcfecf70997942052304d00b217ac2fb",
+        "1c5e55dbb81155674e05dfd9c6e4fc7aeb9d1623ee2f5f1ea0ed86271fd6a42f",
+    ),
+    (
+        ("snowflake", "apple-darwin", "aarch64", "0.21.0.dev+dbt0.21.24"),
+        "be9c95d1692522835e6d580e425a374d52b8c4636d31bbd3ee9bf2b01283c144",
+        "5e6324e93ef8fe3092ff6b1a2d97b63720e700e0ac603da43eee478cb79c9dfb",
+    ),
+    (
+        ("snowflake", "apple-darwin", "aarch64", "0.21.0.dev+dbt0.21.25"),
+        "dee988ef76f083c6c053b22d92c76f5680ebd40ff58b753fa3e4ffaeec93f723",
+        "f53c35fa0fd82115f40cd710bbe6e4a121efe18e8cdced9f2bb312d11d953590",
+    ),
+    (
+        ("snowflake", "apple-darwin", "aarch64", "0.21.0.dev+dbt0.21.26"),
+        "6ce59e89fdd15c97b12c29e0d941ad082e4b4d7624872555e02ad2473bb3a4af",
+        "ea8299da989ed2db4f3ae6323e351dcb799eaf16fdd6ec968f3cc8fa2243a261",
+    ),
+    (
         ("snowflake", "apple-darwin", "x86_64", "0.21.0.dev+dbt0.21.10"),
         "2373e633158e743e3df33ec7b79816f25c252be936e834a8e49400dd51c9f19e",
         "cd9189a874cb4a664ecbe8dca7ed7b6f86e46ad163427f73a3db8cd668455680",
@@ -2577,6 +2942,26 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         ("snowflake", "apple-darwin", "x86_64", "0.21.0.dev+dbt0.21.21"),
         "ae22e90589bf43f8df719c7e6b4f5041278882cfe4084aff7ee34b0731f892e9",
         "483f99c6c2300b643acd4454baaa78cbbd9e1d03711b3f4c604a48085e968baf",
+    ),
+    (
+        ("snowflake", "apple-darwin", "x86_64", "0.21.0.dev+dbt0.21.23"),
+        "e76242848e4eb587826400dda7c0abbf589445d1f800ac4819ff0e540b628be9",
+        "78a835cad3aad4a2a7ac4261a31e3a6ae1ae0c4b8235a1d2dd0e442813891a4f",
+    ),
+    (
+        ("snowflake", "apple-darwin", "x86_64", "0.21.0.dev+dbt0.21.24"),
+        "2726285d2219da92c4444d9f454cd33ef5d7d4cf03feadcd64fa5f70737e453d",
+        "25cb693eaf5355f1bba570fe02e3f37da65a50efdad568ad7422c953c6b53d9a",
+    ),
+    (
+        ("snowflake", "apple-darwin", "x86_64", "0.21.0.dev+dbt0.21.25"),
+        "b1024056ff013094ae4ad156f8c448412902ab513cd20eaeaf1e4822008f8847",
+        "4d61dd0124c1883d547430e411cf3c30cf65a50175bf5d22355e3b659806052b",
+    ),
+    (
+        ("snowflake", "apple-darwin", "x86_64", "0.21.0.dev+dbt0.21.26"),
+        "417952a97dc29e371a4d6332b4383c57b1941f836bcc59e402b7efdf9806cb9a",
+        "bad6f1aeff81662246ab8e6e13567e99c87be5ac7046f83d2895dc6357ebe4a9",
     ),
     (
         ("snowflake", "manylinux_2_17-linux-gnu", "aarch64", "0.21.0.dev+dbt0.21.10"),
@@ -2639,6 +3024,26 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         "5ddd16997be80af37412f4e212fb89ba1f664e2142f56716f89a37ac50e5781f",
     ),
     (
+        ("snowflake", "manylinux_2_17-linux-gnu", "aarch64", "0.21.0.dev+dbt0.21.23"),
+        "75fe2f8639e3c21e2f9af9cae5c09bad4d20ab052b77a12762fb6ee70e4b9e9b",
+        "88c0aecb636b26ff5b91caac4161aced54d3143cdd0395dacb9b0f9a00e487e8",
+    ),
+    (
+        ("snowflake", "manylinux_2_17-linux-gnu", "aarch64", "0.21.0.dev+dbt0.21.24"),
+        "cda2bf76a4a551f4dd5479b2e051faff6bce7ad5fcb07549293fe53a158b2da6",
+        "99ab934e0dc9da93c445589af8233553f1e47e43287ef2d85951283888ca61e3",
+    ),
+    (
+        ("snowflake", "manylinux_2_17-linux-gnu", "aarch64", "0.21.0.dev+dbt0.21.25"),
+        "2b515095d0e4ef825aab65f3e3af81f9355f04981e88130d3c97a8e511b97e4d",
+        "d1b33cbfdd61a97cce3c3c5949e4cadf3cd0cab4e33b76730b4c170c1163eda2",
+    ),
+    (
+        ("snowflake", "manylinux_2_17-linux-gnu", "aarch64", "0.21.0.dev+dbt0.21.26"),
+        "db4e65adfbb8d97fcd47dd5c7562927e030e38e0f4bb1209853a887dc53e6477",
+        "9a8bdc87d225f0061f45bb325c1af2f0a41700718c6866272d900e10c94ecd6d",
+    ),
+    (
         ("snowflake", "manylinux_2_17-linux-gnu", "x86_64", "0.21.0.dev+dbt0.21.10"),
         "60212a57ec83687b8db4e5aeddda59b4f472b97518ba34322c4d3e8e64d14172",
         "a09aea43c2d241fd41dfd18573fff8964b95ac97943a3e9600957b85677a70ec",
@@ -2699,6 +3104,26 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         "2e71d820312456b1759a50285d01cd07c2156709aa15f26bb769417ff7ebfed5",
     ),
     (
+        ("snowflake", "manylinux_2_17-linux-gnu", "x86_64", "0.21.0.dev+dbt0.21.23"),
+        "6223e0fd643c265f8f322ac690260c21cc16c292053470698b2fe07ee3453363",
+        "2f51ebc7dc7ff9abc7166637348bb72a8a1ac086a9c07d54a80653bcc6e7f13d",
+    ),
+    (
+        ("snowflake", "manylinux_2_17-linux-gnu", "x86_64", "0.21.0.dev+dbt0.21.24"),
+        "d77d04679df50dfa2f0345b2904afa864e3f1c416882297d72d54a360a24532f",
+        "3bf1c87d3246cd74838487e5a496c8150fae5832b1af2cfad957973e1dcbc15a",
+    ),
+    (
+        ("snowflake", "manylinux_2_17-linux-gnu", "x86_64", "0.21.0.dev+dbt0.21.25"),
+        "f1226c9844cfe8129ce6b71789641ae07052c12a9fb22a85d5e7884c8576d507",
+        "51620fbd9c356182bdc450455cdb0207236e38526a8fbe0f9aa3e967b11913c1",
+    ),
+    (
+        ("snowflake", "manylinux_2_17-linux-gnu", "x86_64", "0.21.0.dev+dbt0.21.26"),
+        "eb14f44283aead2aeda3569f45f3487e94f437c672fd579f924d128b16456487",
+        "18a334d12a0ad3a4aac0314dd50c774b763fdfd850be3fde106b7de5c2a19531",
+    ),
+    (
         ("snowflake", "pc-windows-msvc", "x86_64", "0.21.0.dev+dbt0.21.10"),
         "896042c7f2d8ffc82093a79239a1adaa938e436952088fe369b86ccfdd04a79a",
         "b117e21b093e17bc93160aa56e53749e9c2f181e963860eae4f8019fb694e326",
@@ -2757,6 +3182,26 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         ("snowflake", "pc-windows-msvc", "x86_64", "0.21.0.dev+dbt0.21.21"),
         "abc65cc7ffbb8a9c91d5153018d35832ef43ab84f65a83a0498d2ec7bb674071",
         "6c733b9da1abff4e54630828638859d02cb8bb04ee61566f5662bd86553e9408",
+    ),
+    (
+        ("snowflake", "pc-windows-msvc", "x86_64", "0.21.0.dev+dbt0.21.23"),
+        "4da078e35c8eb103ca73746b54dc72a4a2c8ad9084b9b1f7dbfd56c1615dadda",
+        "863fd0c211dd1f121586e26a7f4fc1e44f1be09b549ff968a28abef4ec85d99b",
+    ),
+    (
+        ("snowflake", "pc-windows-msvc", "x86_64", "0.21.0.dev+dbt0.21.24"),
+        "63d1f29547081d138d3a94aa8a5eee237aa00891d33ad2ff30b4b232c2eb3ddf",
+        "4e2b83f98e12f6e9739f056e61e9e8a61c7fb837aadcae07c2d630510a39555c",
+    ),
+    (
+        ("snowflake", "pc-windows-msvc", "x86_64", "0.21.0.dev+dbt0.21.25"),
+        "a84c14ea324f2e6f765948cfe7b5f99c793f2caee74a04b9b6be750e423670bf",
+        "4991310d9364cb4663ab360074e2cbcdfe61c24210665bd20f7ec2019864ef64",
+    ),
+    (
+        ("snowflake", "pc-windows-msvc", "x86_64", "0.21.0.dev+dbt0.21.26"),
+        "a1c9bb086593afab24ca1adc0a2d055c11b1a2ad5ff0b28f5025ea4dd586b801",
+        "b247111694023e9fb2bb94c4d9528978571cd8bc7bf09730501bcb2023a61a30",
     ),
     (
         ("spark", "apple-darwin", "aarch64", "0.21.0.dev+dbt0.1.0"),

@@ -179,7 +179,7 @@ async fn finish_dev_clone(
     ctx.inner
         .run_cache_ctx
         .run_cache_dev_cloned_nodes
-        .upsert_async(node.unique_id(), explain_dev_clone)
+        .upsert_async(node.unique_id().to_string(), explain_dev_clone)
         .await;
     confirm_run_cache_service_execution(ctx, node, clone.success_confirmation(), None).await;
 }
@@ -238,6 +238,7 @@ fn state_pre_clone_to_policy(pre_clone: StatePreClone) -> CloneIncrementalInDev 
     match pre_clone {
         StatePreClone::Never => CloneIncrementalInDev::Never,
         StatePreClone::IfMissing => CloneIncrementalInDev::IfTableMissing,
+        StatePreClone::IfChanged => CloneIncrementalInDev::IfChanged,
         StatePreClone::Always => CloneIncrementalInDev::Always,
     }
 }
@@ -397,7 +398,14 @@ async fn prepare_dev_clone_request(
     }
     let target_table = target_relation.semantic_fqn();
 
-    if policy == CloneIncrementalInDev::IfTableMissing {
+    let mut skip_if_unchanged = false;
+    if policy == CloneIncrementalInDev::IfChanged {
+        // Only a known-missing target is cloned unconditionally. For an existing target, or
+        // one whose existence is unknown, the service clones only if the clone source changed
+        // since the target's most recent clone, so an unchanged target is never replaced.
+        skip_if_unchanged =
+            relation_exists(ctx, &target_table, target_relation.clone()).await != Some(false);
+    } else if policy == CloneIncrementalInDev::IfTableMissing {
         match relation_exists(ctx, &target_table, target_relation.clone()).await {
             Some(false) => {}
             Some(true) => {
@@ -461,7 +469,7 @@ async fn prepare_dev_clone_request(
     let request = CloneRequestInput {
         target_table: target_table.clone(),
         dialect: run_cache_dialect(ctx),
-        default_catalog: candidate.local().database(),
+        default_catalog: candidate.local().database().to_string(),
         execution_type: candidate.execution_type(&ctx.inner.materialization_resolver)?,
         clone_source_table: clone_source_table.clone(),
         clone_source_last_modified_epoch: source_last_modified_epoch,
@@ -475,6 +483,7 @@ async fn prepare_dev_clone_request(
             ctx.dbt_profile().allow_clones,
         ),
         table_namespace: project_info.table_namespace,
+        skip_if_unchanged,
     }
     .into_proto();
 
@@ -485,7 +494,7 @@ async fn prepare_dev_clone_request(
     }))
 }
 
-async fn relation_exists(
+pub(crate) async fn relation_exists(
     ctx: &TaskRunnerCtx,
     name: &str,
     relation: Arc<dyn BaseRelation>,
@@ -699,6 +708,7 @@ mod tests {
             execute_hooks_on_any_reuse: None,
             compare_unrendered_code: None,
             ignore_external_modifications: None,
+            compare_selected_columns: None,
         });
         let candidate = DevCloneCandidate::Model {
             local: Arc::new(local),
@@ -713,6 +723,26 @@ mod tests {
         assert_eq!(
             candidate.pre_clone_policy(),
             Some(CloneIncrementalInDev::Always)
+        );
+    }
+
+    #[test]
+    fn state_pre_clone_maps_to_clone_incremental_in_dev() {
+        assert_eq!(
+            state_pre_clone_to_policy(StatePreClone::Never),
+            CloneIncrementalInDev::Never
+        );
+        assert_eq!(
+            state_pre_clone_to_policy(StatePreClone::IfMissing),
+            CloneIncrementalInDev::IfTableMissing
+        );
+        assert_eq!(
+            state_pre_clone_to_policy(StatePreClone::IfChanged),
+            CloneIncrementalInDev::IfChanged
+        );
+        assert_eq!(
+            state_pre_clone_to_policy(StatePreClone::Always),
+            CloneIncrementalInDev::Always
         );
     }
 
@@ -770,6 +800,7 @@ mod tests {
             execute_hooks_on_any_reuse: None,
             compare_unrendered_code: None,
             ignore_external_modifications: None,
+            compare_selected_columns: None,
         });
         let candidate = DevCloneCandidate::Snapshot {
             local: Arc::new(local),
@@ -848,7 +879,7 @@ mod tests {
         let request = CloneRequestInput {
             target_table: target_relation.semantic_fqn(),
             dialect: "snowflake".to_string(),
-            default_catalog: candidate.local().database(),
+            default_catalog: candidate.local().database().to_string(),
             execution_type: candidate.execution_type(&test_resolver()).unwrap(),
             clone_source_table: source_relation.semantic_fqn(),
             clone_source_last_modified_epoch: Some(123),
@@ -857,6 +888,7 @@ mod tests {
             table_properties: candidate.table_properties(),
             clone_chain_depth_limit: None,
             table_namespace: Some("adapter-unique-id".to_string()),
+            skip_if_unchanged: false,
         }
         .into_proto();
 
@@ -879,7 +911,8 @@ mod tests {
                 partition_expiration_days: None,
             })
         );
-        assert!(request.clone_chain_depth_limit.is_none())
+        assert!(request.clone_chain_depth_limit.is_none());
+        assert_eq!(request.skip_if_unchanged, Some(false));
     }
 
     #[test]

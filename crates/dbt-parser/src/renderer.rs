@@ -2,7 +2,7 @@
 use crate::args::ResolveArgs;
 use crate::dbt_namespace::DbtNamespace;
 use crate::dbt_project_config::{NodeLayers, ProjectConfigResolver};
-use crate::resolve::resolve_properties::MinimalPropertiesEntry;
+use crate::resolve::properties_index::PropertiesEntry;
 use crate::sql_file_info::SqlFileInfo;
 use crate::utils::{
     extract_unrendered_config_from_ast, get_node_fqn, get_snapshot_fqn, parse_unrendered_config,
@@ -55,10 +55,10 @@ use tracing::Instrument as _;
 
 use dbt_frontend_common::error::CodeLocation;
 use dbt_jinja_utils::phases::parse::sql_resource::SqlResource;
+use minijinja::Value as MinijinjaValue;
 use minijinja::compiler::meta::{StaticFunctionCall, find_string_arg_calls, find_undeclared};
 use minijinja::constants::{TARGET_PACKAGE_NAME, TARGET_UNIQUE_ID};
 use minijinja::value::OverlayMap;
-use minijinja::{MacroSpans, Value as MinijinjaValue};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -89,8 +89,6 @@ pub struct SqlFileRenderResult<T: ResolvableConfig<T>, S> {
     pub raw_code: String,
     /// The rendered SQL
     pub rendered_sql: String,
-    /// The macro spans for the rendered SQL
-    pub macro_spans: MacroSpans,
     /// The properties for the model
     pub properties: Option<S>,
     /// The path to the properties file that defines this model
@@ -130,7 +128,7 @@ fn command_defers_render_errors(command: FsCommand) -> bool {
 /// `config:` is already merged into `mpe.schema_value` (see
 /// `merge_version_config_into_schema_value`), so typing it again here would apply it twice.
 fn extract_model_config<T: ResolvableConfig<T>, S: GetConfig<T> + Debug>(
-    mpe: &mut MinimalPropertiesEntry,
+    mpe: &mut PropertiesEntry,
     jinja_env: &JinjaEnv,
     base_ctx: &BTreeMap<String, MinijinjaValue>,
     dependency_package_name: Option<&str>,
@@ -186,7 +184,7 @@ pub(crate) fn strip_warehouse_keys_in_config_block(
 
 /// Applies warehouse-key validation before properties are typed.
 pub(crate) fn strip_deprecated_warehouse_keys_from_properties(
-    node_properties: &mut BTreeMap<String, MinimalPropertiesEntry>,
+    node_properties: &mut BTreeMap<String, PropertiesEntry>,
     resource: NodeType,
     dependency_package_name: Option<&str>,
 ) {
@@ -348,7 +346,7 @@ fn preview_node_relation<T: ResolvableConfig<T> + 'static>(
 async fn render_sql_file<T, S>(
     render_ctx: &RenderCtx<T>,
     dbt_asset: &DbtAsset,
-    node_properties: &mut BTreeMap<String, MinimalPropertiesEntry>,
+    node_properties: &mut BTreeMap<String, PropertiesEntry>,
     duplicate_errors: &mut Vec<FsError>,
     token: &CancellationToken,
     jinja_type_checking_event_listener_factory: Arc<dyn JinjaTypeCheckingEventListenerFactory>,
@@ -419,7 +417,7 @@ where
 async fn render_sql_file_inner<T, S>(
     render_ctx: &RenderCtx<T>,
     dbt_asset: &DbtAsset,
-    node_properties: &mut BTreeMap<String, MinimalPropertiesEntry>,
+    node_properties: &mut BTreeMap<String, PropertiesEntry>,
     duplicate_errors: &mut Vec<FsError>,
     token: &CancellationToken,
     jinja_type_checking_event_listener_factory: Arc<dyn JinjaTypeCheckingEventListenerFactory>,
@@ -547,7 +545,6 @@ where
             alias_adapter: resolved.alias_adapter,
             raw_code: String::new(),
             rendered_sql: String::new(),
-            macro_spans: MacroSpans::default(),
             properties: maybe_model,
             status: ModelStatus::Disabled,
             render_error_deferred: false,
@@ -709,7 +706,7 @@ where
             ..pre_render_layers
         })
     };
-    let (sql_file_info, resolved, status, rendered_sql, macro_spans, macro_dependencies) =
+    let (sql_file_info, resolved, status, rendered_sql, macro_dependencies) =
         match render_sql_with_listeners(
             &sql,
             jinja_env.as_ref(),
@@ -811,7 +808,6 @@ where
                     resolved,
                     (status, false),
                     rendered_sql,
-                    macro_spans,
                     macro_dependencies,
                 )
             }
@@ -861,7 +857,6 @@ where
                     resolved,
                     (status, render_error_deferred),
                     String::new(),
-                    MacroSpans::default(),
                     Vec::new(),
                 )
             }
@@ -920,7 +915,6 @@ where
         // which trims leading/trailing whitespace before storing as raw_code.
         raw_code: sql.trim().to_owned(),
         rendered_sql,
-        macro_spans,
         properties: maybe_model,
         status,
         render_error_deferred,
@@ -1002,7 +996,7 @@ pub async fn render_unresolved_sql_files<
 >(
     render_ctx: &RenderCtx<T>,
     model_sql_files: &[DbtAsset],
-    node_properties: &mut BTreeMap<String, MinimalPropertiesEntry>,
+    node_properties: &mut BTreeMap<String, PropertiesEntry>,
     token: &CancellationToken,
     jinja_type_checking_event_listener_factory: Arc<dyn JinjaTypeCheckingEventListenerFactory>,
 ) -> FsResult<Vec<SqlFileRenderResult<T, S>>>
@@ -1019,21 +1013,47 @@ where
     if model_sql_files.len() < 50 {
         max_concurrency = 1;
     }
+    // Split the files into chunks, each with its own subset of node_properties. Each chunk gets
+    // its own entry: the last file with a name takes the original, earlier files with that name
+    // take a clone. Names repeat only when files share a file name (a model and its disabled
+    // copies), so nearly every entry moves. Sharing entries behind an `Arc` would not save that
+    // rare clone: rendering takes `schema_value` by value, so a shared entry would be cloned out
+    // of the `Arc` anyway.
     let chunk_size = model_sql_files.len().div_ceil(max_concurrency);
 
-    // Split node_properties into per-chunk subsets
-    let chunks: Vec<(Vec<DbtAsset>, BTreeMap<String, MinimalPropertiesEntry>)> = model_sql_files
+    let (files, mut remaining_files_per_ref_name) = model_sql_files.iter().fold(
+        (Vec::with_capacity(model_sql_files.len()), HashMap::new()),
+        |(mut files, mut remaining_files_per_ref_name), dbt_asset| {
+            let ref_name = node_name_from_path(&dbt_asset.path).unwrap();
+            *remaining_files_per_ref_name
+                .entry(ref_name)
+                .or_insert(0usize) += 1;
+            files.push((dbt_asset, ref_name));
+            (files, remaining_files_per_ref_name)
+        },
+    );
+
+    let chunks: Vec<(Vec<DbtAsset>, BTreeMap<String, PropertiesEntry>)> = files
         .chunks(chunk_size)
         .map(|chunk| {
-            let chunk_vec = chunk.to_vec();
+            let mut chunk_assets = Vec::with_capacity(chunk.len());
             let mut chunk_props = BTreeMap::new();
-            for dbt_asset in &chunk_vec {
-                let ref_name = node_name_from_path(&dbt_asset.path).unwrap();
-                if let Some(entry) = node_properties.get(ref_name) {
-                    chunk_props.insert(ref_name.to_string(), entry.clone());
+            for &(dbt_asset, ref_name) in chunk {
+                chunk_assets.push(dbt_asset.clone());
+                let remaining_files = remaining_files_per_ref_name
+                    .get_mut(ref_name)
+                    .expect("every ref name in `files` was counted");
+                *remaining_files -= 1;
+                let entry = if *remaining_files == 0 {
+                    node_properties.remove(ref_name)
+                } else {
+                    node_properties.get(ref_name).cloned()
+                };
+                if let Some(entry) = entry {
+                    chunk_props.insert(ref_name.to_string(), entry);
                 }
             }
-            (chunk_vec, chunk_props)
+            (chunk_assets, chunk_props)
         })
         .collect();
 
@@ -1531,8 +1551,8 @@ mod tests {
         );
     }
 
-    fn mpe_with_config(yaml: &str) -> MinimalPropertiesEntry {
-        MinimalPropertiesEntry {
+    fn mpe_with_config(yaml: &str) -> PropertiesEntry {
+        PropertiesEntry {
             name: "my_node".to_string(),
             name_span: dbt_yaml::Span::zero(),
             relative_path: PathBuf::new(),
@@ -1620,7 +1640,7 @@ mod tests {
         node_properties.insert("no_config".to_string(), mpe_with_config("name: no_config"));
         node_properties.insert(
             "no_properties".to_string(),
-            MinimalPropertiesEntry {
+            PropertiesEntry {
                 name: "no_properties".to_string(),
                 name_span: dbt_yaml::Span::zero(),
                 relative_path: PathBuf::new(),

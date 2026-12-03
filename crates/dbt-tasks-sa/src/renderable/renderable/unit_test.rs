@@ -656,7 +656,7 @@ pub(crate) async fn run_unit_test_render(
         Err(e) => {
             return handle_render_result(
                 Err(e),
-                &node.unique_id(),
+                node.unique_id(),
                 &node.materialized(),
                 &mut ctx,
                 &result_sender,
@@ -682,7 +682,7 @@ pub(crate) async fn run_unit_test_render(
             Err(e) => {
                 return handle_render_result(
                     Err(e),
-                    &node.unique_id(),
+                    node.unique_id(),
                     &node.materialized(),
                     &mut ctx,
                     &result_sender,
@@ -695,9 +695,17 @@ pub(crate) async fn run_unit_test_render(
     run_blocking_task_operation(move || {
         let mut ctx = ctx;
         let res = render_unit_test(&node, &mut ctx, given_relations, task_hooks);
+        // The schema probe runs statements on this thread, and the run phase may be scheduled on
+        // another one. End its transaction here, not when the run phase finishes.
+        let res = match ctx.adapter_for(node.as_ref()) {
+            Ok(adapter) => {
+                crate::materialize::end_node_transaction(&adapter, node.unique_id(), res)
+            }
+            Err(_) => res,
+        };
         handle_render_result(
             res,
-            &node.unique_id(),
+            node.unique_id(),
             &node.materialized(),
             &mut ctx,
             &result_sender,
@@ -763,7 +771,7 @@ fn try_get_schema_from_cache(
             // If we have a hit
             if node_canonical_fqn.as_ref() == Some(&canonical_fqn) {
                 node_static_analysis_off =
-                    is_static_analysis_off_or_baseline(node.static_analysis().into_inner());
+                    is_static_analysis_off_or_baseline(**node.static_analysis());
                 break;
             }
         }
@@ -1111,10 +1119,11 @@ fn infer_unit_test_expected_schema(
     // rendered for the default's dialect.
     // ClickHouse: the probe's session-scoped TEMPORARY table is invisible to
     // introspection (never in system.columns), so infer via the query schema.
-    let uses_query_schema = unit_test.node_adapter() == AdapterType::DuckDB
+    let materialization = if unit_test.node_adapter() == AdapterType::DuckDB
         || unit_test.node_adapter() == AdapterType::ClickHouse
-        || options.use_query_schema_fallback;
-    let materialization = if uses_query_schema {
+        || unit_test.node_adapter() == AdapterType::MotherDuck
+        || options.use_query_schema_fallback
+    {
         r#"
   {% macro get_expected_columns(sql, select_sql_header) -%}
       {%- if select_sql_header is not none -%}
@@ -1122,12 +1131,6 @@ fn infer_unit_test_expected_schema(
       {%- endif -%}
       {%- set columns_in_relation = get_column_schema_from_query(sql, select_sql_header) -%}
       {{ return(columns_in_relation) }}
-  {%- endmacro %}
-  {% macro get_expected_schema_query(sql, select_sql_header) -%}
-      {%- if select_sql_header is not none -%}
-          {%- set select_sql_header = render(select_sql_header) -%}
-      {%- endif -%}
-      {{ return(get_empty_subquery_sql(sql, select_sql_header)) }}
   {%- endmacro %}"#
     } else {
         r#"
@@ -1140,6 +1143,8 @@ fn infer_unit_test_expected_schema(
     {% do run_query(get_create_table_as_sql(True, temp_relation, get_empty_subquery_sql(sql, select_sql_header))) %}
     {%- set columns_in_relation = adapter.get_columns_in_relation(temp_relation) -%}
     {% do adapter.drop_relation(temp_relation) %}
+    {# DIVERGENCE: commit the drop before the render phase ends; end_node_transaction rolls back an open transaction (https://github.com/dbt-labs/dbt/issues/16499) #}
+    {% do adapter.commit() %}
     {{ return(columns_in_relation) }}
 {%- endmacro %}"#
     };
@@ -1173,20 +1178,30 @@ fn infer_unit_test_expected_schema(
         options.preserve_recorded_probe_sql,
     );
     let local_probe_sql = if options.try_structural_inference {
-        if options.use_query_schema_fallback {
-            Some(fallback_probe.query_sql.clone())
-        } else {
-            Some(
-                build_unit_test_schema_probe(
-                    unit_test.node_adapter(),
-                    type_ops.as_ref(),
-                    compiled_model_sql,
-                    subqueries,
-                    options.preserve_recorded_probe_sql,
-                )
-                .query_sql,
+        // Generated dict/CSV fixtures contain Jinja raw blocks. Render those
+        // before SQL analysis, keeping SQL fixtures and compiled model SQL intact.
+        let rendered_subqueries = subqueries
+            .iter()
+            .zip(&unit_test.__unit_test_attr__.given)
+            .map(|((id, sql), given)| {
+                let sql = if given.format == schemas::common::Formats::Sql {
+                    sql.clone()
+                } else {
+                    ctx.env.render_str(sql, &run_context, &[])?
+                };
+                Ok((id.clone(), sql))
+            })
+            .collect::<FsResult<Vec<_>>>()?;
+        Some(
+            build_unit_test_schema_probe(
+                unit_test.node_adapter(),
+                type_ops.as_ref(),
+                compiled_model_sql,
+                &rendered_subqueries,
+                options.preserve_recorded_probe_sql,
             )
-        }
+            .query_sql,
+        )
     } else {
         None
     };
@@ -1290,33 +1305,6 @@ fn infer_unit_test_expected_schema(
             args.push(Value::from(()));
         } else {
             args.push(Value::from(format!("WITH {ctes} ")));
-        }
-
-        // Only local compute runs the statement on an engine that may not accept the
-        // project's dialect, so only then is it rendered and checked.
-        if uses_query_schema
-            && effective_unit_test_execute(unit_test, ctx.inner.execute)
-                == schemas::profiles::Execute::Sidecar
-        {
-            // The statement `get_column_schema_from_query` runs: the same macro, arguments and state.
-            let query_macro = state
-                .lookup("get_expected_schema_query", &[])
-                .ok_or_else(|| {
-                    fs_err!(
-                        ErrorCode::Unexpected,
-                        "Internal error: macro lookup failed while checking the schema query of unit test {}",
-                        unique_id
-                    )
-                })?;
-            let query = query_macro.call(&state, &args, &[]).map_err(|e| {
-                fs_err!(
-                    ErrorCode::JinjaError,
-                    "Internal error while rendering the schema query of unit test {}: {}",
-                    unique_id,
-                    e
-                )
-            })?;
-            task_hooks.check_unit_test_schema_query(ctx, unit_test, &query.to_string())?;
         }
 
         let columns_as_value = func.call(&state, &args, &[]).map_err(|e| {
@@ -1920,9 +1908,8 @@ fn discover_given_relations(
         node.materialized() == DbtMaterialization::Incremental
             && !use_compiled_schema_for_incremental
     });
-    let model_static_analysis_off = tested_model.is_some_and(|node| {
-        is_static_analysis_off_or_baseline(node.static_analysis().into_inner())
-    });
+    let model_static_analysis_off = tested_model
+        .is_some_and(|node| is_static_analysis_off_or_baseline(**node.static_analysis()));
 
     if should_fetch_expected_schema
         && let Some(expect_relation) = ctx.try_get_relation_from_node(&model_unique_id)
@@ -2368,9 +2355,8 @@ fn render_unit_test(
     })?;
 
     let tested_model = resolver_state.nodes.get_node(&model_unique_id);
-    let model_static_analysis_off = tested_model.is_some_and(|node| {
-        is_static_analysis_off_or_baseline(node.static_analysis().into_inner())
-    });
+    let model_static_analysis_off = tested_model
+        .is_some_and(|node| is_static_analysis_off_or_baseline(**node.static_analysis()));
     let model_materialization = tested_model.map(|node| node.materialized());
     let is_incremental = model_materialization == Some(DbtMaterialization::Incremental);
     let schema_policy = unit_test_schema_policy(ctx, node)?;
@@ -2388,7 +2374,8 @@ fn render_unit_test(
     );
     let schema_inference_options = ExpectedSchemaInferenceOptions {
         use_query_schema_fallback,
-        try_structural_inference: use_query_schema_fallback,
+        try_structural_inference: use_query_schema_fallback
+            || effective_execute == schemas::profiles::Execute::Sidecar,
         cache_result: cache_expected_schema,
         preserve_recorded_probe_sql: schema_policy.preserve_recorded_probe_sql,
         // Use the same identity as fixture discovery and model rendering.
@@ -2494,7 +2481,14 @@ fn render_unit_test(
     let actual_table = format!("{model_alias}_actual");
     let fqn_actual = format_fqn(type_ops, &model_catalog, &model_schema, &actual_table);
 
-    subqueries.push((fqn_actual.clone(), raw_sql));
+    // A terminal `;` would land inside `<model>_actual as ( ... )` (databricks/dbt-databricks#1729).
+    // The model's source is rendered as part of the whole query, so a `;` written in the source or
+    // produced by a macro only appears after rendering. Mark where the source ends, so the `;`
+    // can be stripped from the rendered query.
+    subqueries.push((
+        fqn_actual.clone(),
+        format!("{raw_sql}{TESTED_MODEL_END_MARKER}"),
+    ));
 
     // now build the final query
     let mut query_str = String::new();
@@ -2590,6 +2584,8 @@ WITH
         .rendering_listener_factory
         .drain_macro_spans(original_file_path);
 
+    let rendered_sql = strip_tested_model_terminator(rendered_sql, adapter_type);
+
     // todo: use Jinja to render all refs, here we just replace the fqns with the actual values
     let rendered_sql =
         replace_subquery_refs_with_cte_names(adapter_type, type_ops, rendered_sql, &subqueries);
@@ -2617,6 +2613,29 @@ WITH
         },
         config_map,
     ))
+}
+
+/// Follows the tested model's source in the unit-test query until the query is rendered.
+const TESTED_MODEL_END_MARKER: &str = "/* dbt: end of the tested model */";
+
+/// Drop the statement terminator that ends the tested model's rendered SQL, and the marker after
+/// it. The query is unchanged if the marker is missing.
+fn strip_tested_model_terminator(rendered_sql: String, adapter_type: AdapterType) -> String {
+    let Some(end) = rendered_sql.rfind(TESTED_MODEL_END_MARKER) else {
+        return rendered_sql;
+    };
+    let (head, tail) = rendered_sql.split_at(end);
+    let statement = DefaultStmtSplitter.strip_trailing_statement_terminator(head, adapter_type);
+    // `StmtSplitter` returns subslices of its input, so `statement` lies within `head`; it may
+    // also be trimmed at its start. Keep everything up to its end and drop only what follows it.
+    let statement_start = statement.as_ptr() as usize - head.as_ptr() as usize;
+    debug_assert!(statement_start + statement.len() <= head.len());
+    let statement_end = statement_start + statement.len();
+    format!(
+        "{}{}",
+        &head[..statement_end],
+        &tail[TESTED_MODEL_END_MARKER.len()..]
+    )
 }
 
 fn format_unit_test_subquery(adapter_type: AdapterType, fqn: &str, values: &str) -> String {
@@ -2689,7 +2708,7 @@ fn is_supported_type(adapter_type: AdapterType, ref_type: &DataType) -> bool {
                 DatabricksTyping::is_timestamp_ntz(ref_type)
                     || dbt_adapter::sql_types::databricks::is_complex_type(ref_type)
             }
-            AdapterType::DuckDB => {
+            AdapterType::DuckDB | AdapterType::MotherDuck => {
                 // DuckDB distinct types are wrapped as FixedSizeList(Field(name, ..), 1)
                 match ref_type {
                     DataType::FixedSizeList(_, 1) => true,
@@ -5263,6 +5282,52 @@ mod tests {
                 format!("\t\"database_schema_model_actual\" as ({values})")
             );
         }
+    }
+
+    /// The CTE for `body` after the marker is added, the query rendered (here a no-op) and the
+    /// terminator stripped.
+    fn tested_model_cte(body: &str) -> String {
+        let marked = format_unit_test_subquery(
+            AdapterType::Snowflake,
+            "\"database_schema_model_actual\"",
+            &format!("{body}{TESTED_MODEL_END_MARKER}"),
+        );
+        strip_tested_model_terminator(marked, AdapterType::Snowflake)
+    }
+
+    #[test]
+    fn test_tested_model_without_terminator_is_unchanged() {
+        for body in [
+            "SELECT 1",
+            "SELECT ';'",
+            "SELECT 1\n-- trailing comment",
+            "SELECT 1\n-- terminated comment\n",
+        ] {
+            assert_eq!(
+                tested_model_cte(body),
+                format_unit_test_subquery(
+                    AdapterType::Snowflake,
+                    "\"database_schema_model_actual\"",
+                    body,
+                ),
+                "{body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_terminator_strip_keeps_the_rest_of_the_query() {
+        let query = |model: &str| {
+            format!(
+                "-- Build actual result given inputs\nWITH\n\t\"expect\" as (SELECT 1 AS id),\n\
+                 \t\"actual\" as ({model})\nSELECT * FROM \"actual\""
+            )
+        };
+        let rendered = query(&format!("SELECT 1 AS id;{TESTED_MODEL_END_MARKER}"));
+        assert_eq!(
+            strip_tested_model_terminator(rendered, AdapterType::Snowflake),
+            query("SELECT 1 AS id")
+        );
     }
 
     #[test]

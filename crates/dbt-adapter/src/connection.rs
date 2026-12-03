@@ -9,6 +9,8 @@ use dbt_adapter_engine::ConnectionFactory;
 use dbt_adbc::Connection;
 use dbt_common::AdapterResult;
 use dbt_common::cancellation::Cancellable;
+use dbt_common::panic::catch_unwind_quietly;
+use dbt_common::tracing::dbt_emit::emit_debug_log_message;
 use dbt_telemetry::AdapterConnectionClose;
 use dbt_tracing::emit::emit_trace_event;
 use minijinja::State;
@@ -34,14 +36,49 @@ use crate::errors::AdapterError;
 // connection-admission gate.
 thread_local! {
     static CONNECTION: pri::TlsConnectionContainer = pri::TlsConnectionContainer::new();
+    // The node that left a transaction open on this thread's connection, if any. A transaction
+    // spans several `execute` calls, so it cannot live in the per-call guard. Whoever retires the
+    // connection must clear it, otherwise a new session would be treated as inside a transaction.
+    static OPEN_TRANSACTION: RefCell<Option<Option<String>>> = const { RefCell::new(None) };
+}
+
+/// The node that has a transaction open on this thread's connection (`Some(None)`: a node
+/// without an id), or `None` when no transaction is open.
+pub(crate) fn open_transaction() -> Option<Option<String>> {
+    OPEN_TRANSACTION.with(|t| t.borrow().clone())
+}
+
+pub(crate) fn set_open_transaction(node_id: Option<String>) {
+    OPEN_TRANSACTION.with(|t| *t.borrow_mut() = Some(node_id));
+}
+
+pub(crate) fn clear_open_transaction() {
+    OPEN_TRANSACTION.with(|t| *t.borrow_mut() = None);
 }
 
 /// Drop this thread's cached connection instead of leaving it in the slot, so a
 /// connection left in the wrong scope by a failed `RESET USE` / warehouse
 /// restore can't be handed to the next node scheduled on this thread.
 pub fn drop_thread_local_connection() {
-    let conn = CONNECTION.with(|c| c.take());
-    drop(conn);
+    if let Some(conn) = CONNECTION.with(|c| c.take()) {
+        emit_connection_close(&*conn);
+        drop(conn);
+    }
+    clear_open_transaction();
+}
+
+/// Close this thread's cached connection. Register it as the `dbt-runtime`
+/// pool's `on_thread_stop` callback so a worker's connection is released when
+/// the worker exits, instead of being leaked by the thread-local destructor.
+///
+/// A panic while releasing the connection is caught quietly, so a panic hook
+/// that exits the process (as the CLI's does) lets the worker exit instead.
+pub fn close_thread_local_connection() {
+    if let Err(message) = catch_unwind_quietly(drop_thread_local_connection) {
+        emit_debug_log_message(format!(
+            "panicked while closing a connection on worker exit: {message}"
+        ));
+    }
 }
 
 /// Take this thread's cached connection, if it can be used with `fingerprint`.
@@ -54,6 +91,7 @@ fn take_tlocal_connection(
 ) -> Option<Box<dyn Connection>> {
     let mut conn = CONNECTION.with(|c| c.take())?;
     if conn.fingerprint() != fingerprint {
+        clear_open_transaction();
         return None;
     }
     conn.update_node_id(node_id);
@@ -81,6 +119,7 @@ pub(crate) fn borrow_tlocal_connection<'a>(
     state: Option<&State>,
     node_id: Option<String>,
 ) -> AdapterResult<ConnectionGuard<'a>> {
+    engine.refresh_platform_credential();
     let config =
         crate::engine::resolve_connection_config(engine.adapter_type(), engine.get_config(), state);
     // Default (no override): reuse the cached fingerprint instead of a real
@@ -141,6 +180,14 @@ impl ConnectionGuard<'_> {
     pub(crate) fn discard_conn_on_drop(&mut self) {
         self.persist = false;
     }
+
+    /// Discard a Bridge connection if `err` means it can't be used again.
+    /// Every class `08` SQLSTATE ends a Bridge session.
+    pub(crate) fn discard_on_bridge_error(&mut self, err: &AdapterError) {
+        if err.sqlstate().starts_with("08") {
+            self.discard_conn_on_drop();
+        }
+    }
 }
 impl Deref for ConnectionGuard<'_> {
     type Target = Box<dyn Connection>;
@@ -159,18 +206,24 @@ impl Drop for ConnectionGuard<'_> {
         if self.persist {
             let conn = self.conn.take();
             CONNECTION.with(|c| c.replace(conn));
-        } else if let Some(conn) = self.conn.as_ref() {
-            emit_trace_event(|| {
-                (
-                    AdapterConnectionClose {
-                        repr: format!("{conn:?}"),
-                    }
-                    .into(),
-                    None,
-                )
-            });
+        } else if let Some(conn) = self.conn.as_deref() {
+            // The session is closed with the connection, which rolls the transaction back.
+            clear_open_transaction();
+            emit_connection_close(conn);
         }
     }
+}
+
+fn emit_connection_close(conn: &(dyn Connection + 'static)) {
+    emit_trace_event(|| {
+        (
+            AdapterConnectionClose {
+                repr: format!("{conn:?}"),
+            }
+            .into(),
+            None,
+        )
+    });
 }
 
 mod pri {
@@ -180,7 +233,9 @@ mod pri {
     ///
     /// The point of this struct is to avoid calling the `Drop` destructor on
     /// the wrapped [Connection] during process exit, which dead locks on
-    /// Windows.
+    /// Windows. Pool workers that run [`close_thread_local_connection`] on
+    /// exit close their connection before that, so this is only a backstop for
+    /// a connection still parked when the thread-local is destroyed.
     pub(super) struct TlsConnectionContainer(RefCell<Option<Box<dyn Connection>>>);
 
     impl TlsConnectionContainer {
@@ -260,6 +315,7 @@ impl ConnectionFactory for AdapterConnectionFactory {
     type Connection = ConnectionGuard<'static>;
 
     fn new_connection(&self, node_id: Option<&str>) -> Result<Self::Connection, Self::Error> {
+        self.engine.refresh_platform_credential();
         borrow_tlocal_connection_impl(
             self.engine.adapter_type(),
             None,
@@ -288,9 +344,10 @@ mod tests {
     use crate::engine::NoopConnection;
     use crate::sql_types::DefaultTypeOps;
     use crate::stmt_splitter::DefaultStmtSplitter;
+    use adbc_core::options::{OptionDatabase, OptionValue};
     use dbt_schemas::schemas::relations::DEFAULT_RESOLVED_QUOTING;
     use std::collections::BTreeMap;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     fn make_conn() -> Box<dyn Connection> {
         Box::new(NoopConnection)
@@ -507,6 +564,147 @@ mod tests {
                 assert!(conn.is_none());
             });
         });
+    }
+
+    /// Counts its drops, and panics in `drop` if asked to.
+    struct DropCountingConnection {
+        closed: Arc<AtomicUsize>,
+        panic_on_drop: bool,
+    }
+
+    impl Drop for DropCountingConnection {
+        fn drop(&mut self) {
+            self.closed.fetch_add(1, Ordering::SeqCst);
+            if self.panic_on_drop {
+                panic!("driver release failed");
+            }
+        }
+    }
+
+    impl Connection for DropCountingConnection {
+        fn new_statement(&mut self) -> adbc_core::error::Result<Box<dyn dbt_adbc::Statement>> {
+            NoopConnection.new_statement()
+        }
+
+        fn cancel(&mut self) -> adbc_core::error::Result<()> {
+            Ok(())
+        }
+
+        fn commit(&mut self) -> adbc_core::error::Result<()> {
+            Ok(())
+        }
+
+        fn rollback(&mut self) -> adbc_core::error::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Test helper: parks a connection on the only worker of a pool that closes
+    /// connections on thread stop, shuts the pool down, and returns how many
+    /// were closed. Fails the test if the worker doesn't exit in time.
+    fn park_then_shut_down(panic_on_drop: bool) -> usize {
+        let closed = Arc::new(AtomicUsize::new(0));
+        let rt = dbt_runtime::builder::Builder::new()
+            .max_blocking_threads(1)
+            // Long enough that the worker can't idle out before shutdown.
+            .keep_alive(std::time::Duration::from_secs(600))
+            .on_thread_stop(close_thread_local_connection)
+            .build();
+
+        let conn = DropCountingConnection {
+            closed: Arc::clone(&closed),
+            panic_on_drop,
+        };
+        futures::executor::block_on(rt.spawn_blocking(move || {
+            let conn: Box<dyn Connection> = Box::new(conn);
+            CONNECTION.with(|c| c.replace(Some(conn)));
+        }))
+        .unwrap();
+        assert_eq!(closed.load(Ordering::SeqCst), 0, "parked, not closed");
+
+        assert!(rt.shutdown_timeout(std::time::Duration::from_secs(10)));
+        closed.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn worker_exit_closes_the_parked_connection() {
+        assert_eq!(park_then_shut_down(false), 1);
+    }
+
+    #[test]
+    fn a_panicking_connection_close_does_not_break_shutdown() {
+        assert_eq!(park_then_shut_down(true), 1);
+    }
+
+    /// A connection tagged with its config fingerprint, like a live one.
+    struct FingerprintedConnection(u64);
+
+    impl Connection for FingerprintedConnection {
+        fn fingerprint(&self) -> u64 {
+            self.0
+        }
+
+        fn set_fingerprint(&mut self, fingerprint: u64) {
+            self.0 = fingerprint;
+        }
+
+        fn new_statement(&mut self) -> adbc_core::error::Result<Box<dyn dbt_adbc::Statement>> {
+            NoopConnection.new_statement()
+        }
+
+        fn cancel(&mut self) -> adbc_core::error::Result<()> {
+            Ok(())
+        }
+
+        fn commit(&mut self) -> adbc_core::error::Result<()> {
+            Ok(())
+        }
+
+        fn rollback(&mut self) -> adbc_core::error::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn platform_opts(token: &str) -> Vec<(OptionDatabase, OptionValue)> {
+        let mut builder = dbt_adbc::database::Builder::new(dbt_adbc::Backend::Snowflake);
+        builder.with_named_option("dbt_cloud.token", token).unwrap();
+        builder
+            .with_named_option("dbt_cloud.host", "ab123.us1.dbt.com")
+            .unwrap();
+        builder
+            .with_named_option("dbt_cloud.account_id", "42")
+            .unwrap();
+        builder.into_iter().collect()
+    }
+
+    #[dbt_runtime::worker_test]
+    fn platform_token_change_keeps_the_parked_connection() {
+        let parked = crate::engine::config_fingerprint(&platform_opts("old-token")).as_u64();
+        CONNECTION.with(|c| c.replace(Some(Box::new(FingerprintedConnection(parked)))));
+
+        let after_rotation =
+            crate::engine::config_fingerprint(&platform_opts("new-token")).as_u64();
+        let calls = AtomicU64::new(0);
+        let guard = borrow_tlocal_connection_impl(
+            AdapterType::Snowflake,
+            None,
+            None,
+            after_rotation,
+            |_, _| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok(make_conn())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            0,
+            "parked connection was dropped"
+        );
+        assert_eq!(guard.fingerprint(), parked);
+        drop(guard);
+        drop_thread_local_connection();
     }
 
     // A fingerprint mismatch must discard and recreate the connection — this is

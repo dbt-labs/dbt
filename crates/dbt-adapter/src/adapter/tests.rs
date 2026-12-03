@@ -105,6 +105,132 @@ fn test_external_root_default() {
     assert_eq!(result.as_str().unwrap(), ".");
 }
 
+#[test]
+fn get_csv_data_renders_timestamp_bounds_without_changing_other_columns() {
+    use arrow_array::{
+        Array, ArrayRef, FixedSizeListArray, Int64Array, RecordBatch, StringArray, StructArray,
+        UInt32Array,
+    };
+    use arrow_schema::{DataType, Field};
+
+    let datetime = chrono::NaiveDate::from_ymd_opt(2500, 1, 2)
+        .unwrap()
+        .and_hms_nano_opt(3, 4, 5, 123_456_789)
+        .unwrap()
+        .and_utc();
+    let fields = vec![
+        Field::new("epoch_second", DataType::Int64, true),
+        Field::new("nano_of_second", DataType::UInt32, true),
+    ];
+    let bounds = Arc::new(StructArray::new(
+        fields.into(),
+        vec![
+            Arc::new(Int64Array::from(vec![datetime.timestamp(), 0])) as ArrayRef,
+            Arc::new(UInt32Array::from(vec![123_456_789, 0])) as ArrayRef,
+        ],
+        None,
+    ));
+    let timestamps = Arc::new(FixedSizeListArray::new(
+        Arc::new(Field::new(
+            "timestamp_ntz:9",
+            bounds.data_type().clone(),
+            true,
+        )),
+        1,
+        bounds,
+        Some(arrow::buffer::NullBuffer::from(vec![true, false])),
+    )) as ArrayRef;
+    let batch = Arc::new(
+        RecordBatch::try_from_iter([
+            ("created_at", Arc::clone(&timestamps)),
+            ("id", Arc::new(Int64Array::from(vec![7, 8])) as ArrayRef),
+            (
+                "label",
+                Arc::new(StringArray::from(vec!["a,b", "c"])) as ArrayRef,
+            ),
+        ])
+        .unwrap(),
+    );
+    let table = Arc::new(AgateTable::from_record_batch(Arc::clone(&batch)));
+    let csv = dispatch_test(&make_duckdb_adapter(), "get_csv_data", &[table.to_value()]).unwrap();
+    assert_eq!(
+        csv.as_str(),
+        Some("2500-01-02T03:04:05.123456789,7,\"a,b\"\n,8,c\n")
+    );
+    assert!(Arc::ptr_eq(
+        table.original_record_batch().column(0),
+        &timestamps
+    ));
+
+    let nested = Arc::new(StructArray::from(vec![(
+        Arc::new(Field::new("n", DataType::Int64, true)),
+        Arc::new(Int64Array::from(vec![1])) as ArrayRef,
+    )])) as ArrayRef;
+    let table = AgateTable::from_record_batch(Arc::new(
+        RecordBatch::try_from_iter([("ordinary_struct", nested)]).unwrap(),
+    ));
+    assert!(
+        dispatch_test(
+            &make_duckdb_adapter(),
+            "get_csv_data",
+            &[table.into_value()]
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn get_csv_data_keeps_timestamp_session_zone_and_fixed_offset() {
+    use arrow_array::{
+        Array, ArrayRef, FixedSizeListArray, Int32Array, Int64Array, RecordBatch, StructArray,
+        UInt32Array,
+    };
+    use arrow_schema::{DataType, Field};
+
+    let timestamps = ["ltz", "tz"].map(|kind| {
+        let mut fields = vec![
+            Field::new("epoch_second", DataType::Int64, true),
+            Field::new("nano_of_second", DataType::UInt32, true),
+        ];
+        let mut values: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from(vec![1_704_067_200])),
+            Arc::new(UInt32Array::from(vec![123_456_789])),
+        ];
+        if kind == "tz" {
+            fields.push(Field::new("offset_seconds", DataType::Int32, true));
+            values.push(Arc::new(Int32Array::from(vec![19_800])));
+        }
+        let values = Arc::new(StructArray::new(fields.into(), values, None));
+        let field = Field::new(
+            format!("timestamp_{kind}:9"),
+            values.data_type().clone(),
+            true,
+        )
+        .with_metadata(HashMap::from([(
+            "timezone".to_owned(),
+            "America/Los_Angeles".to_owned(),
+        )]));
+        Arc::new(FixedSizeListArray::new(Arc::new(field), 1, values, None)) as ArrayRef
+    });
+    let table = AgateTable::from_record_batch(Arc::new(
+        RecordBatch::try_from_iter([
+            ("local", Arc::clone(&timestamps[0])),
+            ("offset", Arc::clone(&timestamps[1])),
+        ])
+        .unwrap(),
+    ));
+    let csv = dispatch_test(
+        &make_duckdb_adapter(),
+        "get_csv_data",
+        &[table.into_value()],
+    )
+    .unwrap();
+    assert_eq!(
+        csv.as_str(),
+        Some("2023-12-31T16:00:00.123456789-08:00,2024-01-01T05:30:00.123456789+05:30\n")
+    );
+}
+
 // TODO: test external_root with custom config once MockAdapter supports custom AdapterConfig
 
 // -- external_write_options tests (ported from dbt-duckdb test_external_utils.py) --
@@ -261,6 +387,51 @@ fn make_mock_adapter(adapter_type: AdapterType) -> Arc<Adapter> {
         Arc::new(DefaultStmtSplitter),
     );
     Arc::new(Adapter::new(Arc::new(concrete), None, never_cancels()))
+}
+
+#[dbt_runtime::worker_test]
+fn test_completed_routine_listing_is_reused() {
+    use crate::relation::do_create_relation;
+    use dbt_schemas::dbt_types::RelationType;
+
+    let adapter = make_mock_adapter(AdapterType::Bigquery);
+    let Typed { adapter: concrete } = &adapter.inner else {
+        unreachable!();
+    };
+    let cache = concrete.engine().relation_cache();
+    cache.set_project_has_functions(true);
+    let routine: Arc<dyn BaseRelation> = do_create_relation(
+        AdapterType::Bigquery,
+        "my_project".to_string(),
+        "my_dataset".to_string(),
+        Some("add_one".to_string()),
+        Some(RelationType::Function),
+        DEFAULT_RESOLVED_QUOTING,
+    )
+    .unwrap()
+    .into();
+    let schema = CatalogAndSchema::from(routine.as_ref());
+    let env = minijinja::Environment::new();
+    let state = State::new_for_env(&env);
+
+    for routines in [vec![], vec![routine.clone()]] {
+        let has_routine = !routines.is_empty();
+        cache.insert_schema(schema.clone(), vec![]);
+        assert!(cache.get_relation(routine.as_ref()).is_none());
+
+        cache.insert_routines(&schema, routines);
+        let result = adapter
+            .cache_routines_and_get_relation(&state, routine.as_ref())
+            .unwrap();
+        if has_routine {
+            let value = result.expect("the completed listing must return the requested routine");
+            let cached = downcast_value_to_dyn_base_relation(&value).unwrap();
+            assert_eq!(cached.relation_type(), Some(RelationType::Function));
+            assert_eq!(cached.identifier(), routine.identifier());
+        } else {
+            assert!(result.is_none());
+        }
+    }
 }
 
 #[test]
@@ -797,28 +968,34 @@ fn test_check_schema_exists_tolerates_none_database() {
 /// A statement that fails after `BEGIN` leaves the session's transaction state unknown, so the
 /// connection must be discarded instead of being parked in the thread-local for the next node.
 mod execute_inner_txn {
-    use std::collections::BTreeMap;
+    use std::cell::RefCell;
+    use std::collections::{BTreeMap, VecDeque};
     use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     use adbc_core::PartitionedResult;
     use adbc_core::error::{Error, Result, Status};
     use adbc_core::options::{ObjectDepth, OptionStatement, OptionValue};
-    use arrow_array::{RecordBatchIterator, RecordBatchReader};
-    use arrow_schema::Schema;
+    use arrow_array::{RecordBatch, RecordBatchIterator, RecordBatchReader};
+    use arrow_schema::{ArrowError, Schema, SchemaRef};
     use dbt_adapter_core::AdapterType;
     use dbt_adbc::{Connection, QueryCtx, Statement};
     use dbt_auth::auth_for_backend;
     use dbt_common::AdapterResult;
     use dbt_common::cancellation::CancellationToken;
     use dbt_yaml::Mapping;
+    use minijinja::{State, Value};
 
     use crate::adapter::adapter_factory::backend_of;
     use crate::adapter::adapter_impl::AdapterImpl;
     use crate::cache::RelationCache;
     use crate::config::AdapterConfig;
-    use crate::connection::{ConnectionGuard, drop_thread_local_connection, tlocal_slot_occupied};
+    use crate::connection::{
+        ConnectionGuard, borrow_tlocal_connection_impl, drop_thread_local_connection,
+        open_transaction, tlocal_slot_occupied,
+    };
     use crate::engine::query_comment::QueryCommentConfig;
-    use crate::engine::{AdapterEngine, AdbcEngine};
+    use crate::engine::{AdapterEngine, AdbcEngine, execute_query_with_retry};
     use crate::sql_types::DefaultTypeOps;
     use crate::stmt_splitter::DefaultStmtSplitter;
     use dbt_schemas::schemas::relations::SNOWFLAKE_RESOLVED_QUOTING;
@@ -829,10 +1006,61 @@ mod execute_inner_txn {
     /// SQL that makes [`ScriptedConnection`] fail with [`TIMEOUT_MESSAGE`].
     const FAILING_SQL: &str = "select 'times out'";
 
+    /// What Redshift reports for a missing schema. The query retry treats it as transient.
+    const MISSING_SCHEMA_MESSAGE: &str = "ERROR: schema \"s\" does not exist (SQLSTATE 3F000)";
+
+    /// SQL that makes [`ScriptedConnection`] fail with [`MISSING_SCHEMA_MESSAGE`].
+    const RETRYABLE_SQL: &str = "select 'missing schema'";
+
+    fn failure_message(sql: &str) -> Option<&'static str> {
+        match sql {
+            FAILING_SQL => Some(TIMEOUT_MESSAGE),
+            RETRYABLE_SQL => Some(MISSING_SCHEMA_MESSAGE),
+            _ => None,
+        }
+    }
+
+    /// What a [`ScriptedConnection`] does with its next statement, in order.
+    #[derive(Clone, Copy)]
+    enum Step {
+        Ok,
+        /// The statement is rejected with this SQLSTATE.
+        Fail(&'static [u8; 5]),
+        /// The statement is accepted but reading its result fails.
+        StreamFail,
+    }
+
     #[derive(Default)]
     struct Session {
         executed: Vec<String>,
+        execute_update_calls: usize,
         discarded: bool,
+        script: VecDeque<Step>,
+    }
+
+    fn scripted_error(sqlstate: &[u8; 5]) -> Error {
+        let mut err = Error::with_message_and_status("boom", Status::Internal);
+        err.sqlstate = sqlstate.map(|b| b as _);
+        err
+    }
+
+    struct FailingReader(SchemaRef);
+
+    impl Iterator for FailingReader {
+        type Item = std::result::Result<RecordBatch, ArrowError>;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            Some(Err(ArrowError::IoError(
+                "stream broke".to_string(),
+                std::io::Error::other("stream broke"),
+            )))
+        }
+    }
+
+    impl RecordBatchReader for FailingReader {
+        fn schema(&self) -> SchemaRef {
+            self.0.clone()
+        }
     }
 
     /// A connection that records the SQL it receives.
@@ -847,14 +1075,18 @@ mod execute_inner_txn {
         fn execute<'a>(&'a mut self) -> Result<Box<dyn RecordBatchReader + Send + 'a>> {
             let mut session = self.session.lock().unwrap();
             session.executed.push(self.sql.clone());
-            if self.sql == FAILING_SQL {
-                return Err(Error::with_message_and_status(TIMEOUT_MESSAGE, Status::IO));
+            if let Some(message) = failure_message(&self.sql) {
+                return Err(Error::with_message_and_status(message, Status::IO));
             }
             let schema = Arc::new(Schema::empty());
-            Ok(Box::new(RecordBatchIterator::new(
-                std::iter::empty(),
-                schema,
-            )))
+            match session.script.pop_front().unwrap_or(Step::Ok) {
+                Step::Ok => Ok(Box::new(RecordBatchIterator::new(
+                    std::iter::empty(),
+                    schema,
+                ))),
+                Step::Fail(sqlstate) => Err(scripted_error(sqlstate)),
+                Step::StreamFail => Ok(Box::new(FailingReader(schema))),
+            }
         }
 
         fn set_sql_query(&mut self, sql: &str) -> Result<()> {
@@ -870,14 +1102,23 @@ mod execute_inner_txn {
             Ok(())
         }
 
-        fn bind(&mut self, _batch: arrow_array::RecordBatch) -> Result<()> {
+        fn bind(&mut self, _batch: RecordBatch) -> Result<()> {
             unimplemented!()
         }
         fn bind_stream(&mut self, _reader: Box<dyn RecordBatchReader + Send>) -> Result<()> {
             unimplemented!()
         }
         fn execute_update(&mut self) -> Result<Option<i64>> {
-            unimplemented!()
+            let mut session = self.session.lock().unwrap();
+            session.executed.push(self.sql.clone());
+            session.execute_update_calls += 1;
+            if let Some(message) = failure_message(&self.sql) {
+                return Err(Error::with_message_and_status(message, Status::IO));
+            }
+            match session.script.pop_front() {
+                Some(Step::Fail(sqlstate)) => Err(scripted_error(sqlstate)),
+                _ => Ok(Some(0)),
+            }
         }
         fn execute_schema(&mut self) -> Result<Schema> {
             unimplemented!()
@@ -939,7 +1180,12 @@ mod execute_inner_txn {
     }
 
     fn snowflake_engine() -> Arc<dyn AdapterEngine> {
+        snowflake_engine_with(false)
+    }
+
+    fn snowflake_engine_with(bridge: bool) -> Arc<dyn AdapterEngine> {
         let config = Mapping::from_iter([
+            ("use_dbt_cloud_credentials".into(), bridge.into()),
             ("user".into(), "U".into()),
             ("password".into(), "P".into()),
             ("account".into(), "A".into()),
@@ -967,7 +1213,10 @@ mod execute_inner_txn {
     /// Runs `sql` through `execute_inner` on a fresh [`ScriptedConnection`] and returns the result
     /// together with the connection's final state.
     fn run(sql: &str) -> (AdapterResult<()>, Session) {
-        let engine = snowflake_engine();
+        run_on(snowflake_engine(), sql)
+    }
+
+    fn run_on(engine: Arc<dyn AdapterEngine>, sql: &str) -> (AdapterResult<()>, Session) {
         let adapter = AdapterImpl::new(Arc::clone(&engine), None);
         let session = Arc::new(Mutex::new(Session::default()));
         drop_thread_local_connection();
@@ -1040,5 +1289,866 @@ mod execute_inner_txn {
         assert!(result.is_err());
         assert!(!session.discarded);
         assert_eq!(session.executed, [FAILING_SQL]);
+    }
+
+    #[test]
+    fn failed_statement_returns_its_error_without_waiting() {
+        let engine = snowflake_engine();
+        let started = Instant::now();
+        let (result, session) = run_on(engine, FAILING_SQL);
+        let elapsed = started.elapsed();
+
+        assert!(result.is_err());
+        assert_eq!(session.executed, [FAILING_SQL], "the statement was retried");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "the error took {elapsed:?} to come back"
+        );
+    }
+
+    #[test]
+    fn retry_waits_only_between_attempts() {
+        let engine = snowflake_engine();
+        let session = Arc::new(Mutex::new(Session::default()));
+        let mut conn = ScriptedConnection(Arc::clone(&session));
+        let started = Instant::now();
+        let result = execute_query_with_retry(
+            engine,
+            None,
+            &mut conn,
+            &QueryCtx::new("test"),
+            FAILING_SQL,
+            /* retry_limit = */ 2,
+            &Vec::new(),
+            false,
+            CancellationToken::never_cancels(),
+        );
+        let elapsed = started.elapsed();
+
+        assert!(result.is_err());
+        assert_eq!(session.lock().unwrap().executed, [FAILING_SQL, FAILING_SQL]);
+        assert!(
+            (Duration::from_secs(1)..Duration::from_secs(2)).contains(&elapsed),
+            "expected one 1s wait between the two attempts, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn clickhouse_runs_unfetched_statements_with_execute_update() {
+        let engine = engine_with(AdapterType::ClickHouse, false, &[]);
+        let (result, session) = run_on(engine, "select 1");
+
+        assert!(result.is_ok());
+        assert_eq!(session.execute_update_calls, 1);
+    }
+
+    const USE_TRANSACTIONS: &str = "redshift_use_transactions";
+    const SKIP_TRANSACTIONS: &str = "redshift_skip_autocommit_transaction_statements";
+
+    fn redshift_engine(flags: &[(&str, bool)]) -> Arc<dyn AdapterEngine> {
+        redshift_engine_with(false, flags)
+    }
+
+    fn redshift_engine_with(bridge: bool, flags: &[(&str, bool)]) -> Arc<dyn AdapterEngine> {
+        engine_with(AdapterType::Redshift, bridge, flags)
+    }
+
+    pub(super) fn engine_with(
+        adapter_type: AdapterType,
+        bridge: bool,
+        flags: &[(&str, bool)],
+    ) -> Arc<dyn AdapterEngine> {
+        let config = Mapping::from_iter([
+            ("use_dbt_cloud_credentials".into(), bridge.into()),
+            ("host".into(), "H".into()),
+            ("user".into(), "U".into()),
+            ("password".into(), "P".into()),
+            ("database".into(), "D".into()),
+            ("schema".into(), "S".into()),
+        ]);
+        let overrides = flags
+            .iter()
+            .map(|(name, value)| (name.to_string(), *value))
+            .collect();
+        Arc::new(AdbcEngine::new(
+            adapter_type,
+            auth_for_backend(backend_of(adapter_type)).into(),
+            AdapterConfig::new(config),
+            dbt_schemas::schemas::relations::DEFAULT_RESOLVED_QUOTING,
+            QueryCommentConfig::from_query_comment(None, adapter_type, false, None),
+            Arc::new(DefaultTypeOps::new(adapter_type)),
+            Arc::new(DefaultStmtSplitter),
+            Arc::new(RelationCache::default()),
+            overrides,
+            None,
+            None,
+        ))
+    }
+
+    /// Runs each `(sql, auto_begin)` in order on one connection, as consecutive `execute` calls of
+    /// the same node would. Returns the last result and the session's final state.
+    fn run_redshift(
+        flags: &[(&str, bool)],
+        calls: &[(&str, bool)],
+    ) -> (AdapterResult<()>, Session) {
+        let engine = redshift_engine(flags);
+        let adapter = AdapterImpl::new(Arc::clone(&engine), None);
+        let session = Arc::new(Mutex::new(Session::default()));
+        drop_thread_local_connection();
+        let mut result = Ok(());
+        let mut conn = ConnectionGuard::new(Box::new(ScriptedConnection(Arc::clone(&session))));
+        for (sql, auto_begin) in calls {
+            result = adapter
+                .execute_inner(
+                    Arc::clone(&engine),
+                    None,
+                    &mut conn,
+                    &QueryCtx::new("test"),
+                    sql,
+                    *auto_begin,
+                    false,
+                    None,
+                    None,
+                    CancellationToken::never_cancels(),
+                )
+                .map(|_| ());
+            if result.is_err() {
+                break;
+            }
+        }
+        drop(conn);
+        let mut session = std::mem::take(&mut *session.lock().unwrap());
+        session.discarded = !tlocal_slot_occupied();
+        (result, session)
+    }
+
+    #[test]
+    fn redshift_statements_stay_unwrapped_by_default() {
+        let (result, session) = run_redshift(&[], &[("select 1", true), ("commit", false)]);
+
+        assert!(result.is_ok());
+        assert_eq!(session.executed, ["select 1", "commit"]);
+    }
+
+    #[test]
+    fn redshift_opens_one_transaction_for_auto_begin_statements() {
+        let (result, session) = run_redshift(
+            &[(USE_TRANSACTIONS, true)],
+            &[
+                ("select 1", true),
+                ("select 2", true),
+                ("select 3", false),
+                ("commit", false),
+                ("select 4", false),
+            ],
+        );
+
+        assert!(result.is_ok());
+        assert_eq!(
+            session.executed,
+            [
+                "begin", "select 1", "select 2", "select 3", "commit", "select 4"
+            ]
+        );
+        assert!(open_transaction().is_none());
+    }
+
+    #[test]
+    fn redshift_statement_without_auto_begin_does_not_open_a_transaction() {
+        let (_, session) = run_redshift(&[(USE_TRANSACTIONS, true)], &[("select 1", false)]);
+
+        assert_eq!(session.executed, ["select 1"]);
+        assert!(open_transaction().is_none());
+    }
+
+    #[test]
+    fn redshift_keeps_the_transaction_open_between_calls() {
+        let (_, session) = run_redshift(&[(USE_TRANSACTIONS, true)], &[("select 1", true)]);
+
+        assert_eq!(session.executed, ["begin", "select 1"]);
+        assert!(open_transaction().is_some());
+        drop_thread_local_connection();
+    }
+
+    #[test]
+    fn redshift_failure_inside_the_transaction_discards_the_connection() {
+        let (result, session) = run_redshift(&[(USE_TRANSACTIONS, true)], &[(FAILING_SQL, true)]);
+
+        let err = result.expect_err("the failing statement's error must still propagate");
+        assert!(session.discarded);
+        assert!(open_transaction().is_none());
+        assert!(
+            err.message().contains("left uncommitted"),
+            "{}",
+            err.message()
+        );
+        assert_eq!(session.executed, ["begin", FAILING_SQL]);
+    }
+
+    #[test]
+    fn redshift_use_transactions_set_to_false_leaves_statements_unwrapped() {
+        let (_, session) = run_redshift(&[(USE_TRANSACTIONS, false)], &[("select 1", true)]);
+
+        assert_eq!(session.executed, ["select 1"]);
+    }
+
+    #[test]
+    fn redshift_skip_flag_overrides_use_transactions() {
+        let (_, session) = run_redshift(
+            &[(USE_TRANSACTIONS, true), (SKIP_TRANSACTIONS, true)],
+            &[("select 1", true)],
+        );
+
+        assert_eq!(session.executed, ["select 1"]);
+    }
+
+    #[test]
+    fn redshift_skip_flag_alone_changes_nothing() {
+        for skip in [false, true] {
+            let (_, session) = run_redshift(&[(SKIP_TRANSACTIONS, skip)], &[("select 1", true)]);
+
+            assert_eq!(session.executed, ["select 1"], "skip flag = {skip}");
+        }
+    }
+
+    #[test]
+    fn redshift_failure_inside_the_transaction_is_not_retried() {
+        let (result, session) = run_redshift(&[(USE_TRANSACTIONS, true)], &[(RETRYABLE_SQL, true)]);
+
+        let err = result.expect_err("the failing statement's error must still propagate");
+        // A retry would run in the aborted transaction and replace this message with
+        // "current transaction is aborted".
+        assert!(
+            err.message().contains("does not exist"),
+            "{}",
+            err.message()
+        );
+        assert_eq!(session.executed, ["begin", RETRYABLE_SQL]);
+    }
+
+    #[test]
+    fn redshift_failure_outside_a_transaction_is_still_retried() {
+        let (result, session) = run_redshift(&[], &[(RETRYABLE_SQL, true)]);
+
+        assert!(result.is_err());
+        assert_eq!(session.executed, [RETRYABLE_SQL, RETRYABLE_SQL]);
+    }
+
+    /// What [`run_bridge`] observed.
+    struct BridgeOutcome {
+        result: AdapterResult<()>,
+        /// The SQL the first connection received.
+        executed: Vec<String>,
+        /// Whether the borrow after the calls got a new connection.
+        reopened: bool,
+    }
+
+    /// Runs each `(node_id, sql)` as a fetching `execute` call with `auto_begin` on one borrowed
+    /// connection, stopping at the first error, then borrows again as the next node would.
+    fn run_bridge(
+        engine: Arc<dyn AdapterEngine>,
+        script: &[Step],
+        calls: &[(Option<&str>, &str)],
+    ) -> BridgeOutcome {
+        let adapter = AdapterImpl::new(Arc::clone(&engine), None);
+        drop_thread_local_connection();
+        let sessions = RefCell::new(Vec::new());
+        let open = |_: Option<&State>, _: Option<String>| {
+            let session = Arc::new(Mutex::new(Session {
+                script: script.iter().copied().collect(),
+                ..Session::default()
+            }));
+            sessions.borrow_mut().push(Arc::clone(&session));
+            Ok(Box::new(ScriptedConnection(session)) as Box<dyn Connection>)
+        };
+        let borrow = || {
+            borrow_tlocal_connection_impl(
+                engine.adapter_type(),
+                None,
+                None,
+                engine.fingerprint(),
+                open,
+            )
+            .unwrap()
+        };
+
+        let mut conn = borrow();
+        let mut result = Ok(());
+        for (node_id, sql) in calls {
+            let mut env = minijinja::Environment::new();
+            if let Some(node_id) = node_id {
+                env.add_global(
+                    "model",
+                    Value::from_serialize(BTreeMap::from([
+                        ("unique_id", *node_id),
+                        ("package_name", "test"),
+                        ("name", "test"),
+                    ])),
+                );
+            }
+            let state = State::new_for_env(&env);
+            result = adapter
+                .execute_inner(
+                    Arc::clone(&engine),
+                    Some(&state),
+                    &mut conn,
+                    &QueryCtx::new("test"),
+                    sql,
+                    true,
+                    true,
+                    None,
+                    None,
+                    CancellationToken::never_cancels(),
+                )
+                .map(|_| ());
+            if result.is_err() {
+                break;
+            }
+        }
+        drop(conn);
+        drop(borrow());
+        drop_thread_local_connection();
+
+        let sessions = sessions.into_inner();
+        let executed = sessions[0].lock().unwrap().executed.clone();
+        BridgeOutcome {
+            result,
+            executed,
+            reopened: sessions.len() == 2,
+        }
+    }
+
+    const LOST: Step = Step::Fail(b"08R06");
+
+    #[dbt_runtime::worker_test]
+    fn bridge_connection_error_discards_the_connection_without_a_rerun() {
+        for sqlstate in [b"08R06", b"08R07", b"08R01", b"08R00", b"08006"] {
+            let outcome = run_bridge(
+                snowflake_engine_with(true),
+                &[Step::Fail(sqlstate)],
+                &[(None, "select 1")],
+            );
+
+            let err = outcome.result.expect_err("the error must propagate");
+            assert_eq!(err.sqlstate().as_bytes(), sqlstate);
+            assert_eq!(outcome.executed, ["select 1"], "{sqlstate:?}");
+            assert!(outcome.reopened, "{sqlstate:?}");
+        }
+    }
+
+    #[dbt_runtime::worker_test]
+    fn bridge_error_without_a_sqlstate_keeps_the_connection() {
+        let outcome = run_bridge(
+            snowflake_engine_with(true),
+            &[Step::StreamFail],
+            &[(None, "select 1")],
+        );
+
+        let err = outcome.result.expect_err("the error must propagate");
+        assert_eq!(err.sqlstate(), "00000");
+        assert!(!outcome.reopened);
+    }
+
+    #[dbt_runtime::worker_test]
+    fn bridge_non_connection_errors_keep_the_connection() {
+        for sqlstate in [b"28R00", b"HYR00", b"XXR00", b"42000"] {
+            let outcome = run_bridge(
+                snowflake_engine_with(true),
+                &[Step::Fail(sqlstate)],
+                &[(None, "select 1")],
+            );
+
+            assert!(outcome.result.is_err(), "{sqlstate:?}");
+            assert!(!outcome.reopened, "{sqlstate:?}");
+        }
+    }
+
+    #[dbt_runtime::worker_test]
+    fn non_bridge_connection_error_keeps_the_connection() {
+        let outcome = run_bridge(snowflake_engine_with(false), &[LOST], &[(None, "select 1")]);
+
+        assert!(outcome.result.is_err());
+        assert!(!outcome.reopened);
+    }
+
+    #[dbt_runtime::worker_test]
+    fn bridge_failed_begin_discards_the_connection() {
+        let engine = redshift_engine_with(true, &[(USE_TRANSACTIONS, true)]);
+        let outcome = run_bridge(engine, &[LOST], &[(None, "select 1")]);
+
+        let err = outcome.result.expect_err("the error must propagate");
+        assert_eq!(err.sqlstate(), "08R06");
+        assert_eq!(outcome.executed, ["begin"]);
+        assert!(outcome.reopened);
+    }
+
+    #[dbt_runtime::worker_test]
+    fn bridge_failed_rollback_of_the_previous_node_discards_the_connection() {
+        let engine = redshift_engine_with(true, &[(USE_TRANSACTIONS, true)]);
+        let outcome = run_bridge(
+            engine,
+            &[Step::Ok, Step::Ok, LOST],
+            &[(Some("model.a"), "select 1"), (Some("model.b"), "select 2")],
+        );
+
+        let err = outcome.result.expect_err("the error must propagate");
+        assert_eq!(err.sqlstate(), "08R06");
+        assert_eq!(outcome.executed, ["begin", "select 1", "rollback"]);
+        assert!(outcome.reopened);
+    }
+}
+
+/// Regression tests for the BigQuery run-start existence check, which asks the
+/// warehouse about each wanted dataset instead of listing the whole project.
+mod bigquery_missing_schemas_tests {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    use adbc_core::PartitionedResult;
+    use adbc_core::error::{Error, Result, Status};
+    use adbc_core::options::{ObjectDepth, OptionStatement, OptionValue};
+    use arrow::buffer::OffsetBuffer;
+    use arrow_array::{
+        Array, ArrayRef, ListArray, RecordBatch, RecordBatchIterator, RecordBatchReader,
+        StringArray, StructArray,
+    };
+    use arrow_schema::{DataType, Field, Schema};
+    use dbt_adapter_core::AdapterType;
+    use dbt_adbc::bigquery::GET_DATASET_LOCATION;
+    use dbt_common::behavior_flags::Behavior;
+    use dbt_common::cancellation::{CancellationToken, CancellationTokenSource, never_cancels};
+    use dbt_schemas::schemas::common::ResolvedQuoting;
+    use dbt_schemas::schemas::relations::DEFAULT_RESOLVED_QUOTING;
+    use minijinja::State;
+
+    use super::execute_inner_txn::engine_with;
+    use crate::adapter::Adapter;
+    use crate::adapter::adapter_factory::backend_of;
+    use crate::adapter::adapter_impl::AdapterImpl;
+    use crate::cache::RelationCache;
+    use crate::connection::{ConnectionGuard, drop_thread_local_connection};
+    use crate::engine::AdapterEngine;
+    use crate::engine::query_comment::QueryCommentConfig;
+    use crate::engine::retry::QueryRetryPolicy;
+    use crate::errors::{AdapterErrorKind, AdapterResult};
+    use crate::sql_types::{DefaultTypeOps, TypeOps};
+    use crate::stmt_splitter::{DefaultStmtSplitter, StmtSplitter};
+    use crate::time_machine::{EventRecorder, TimeMachine};
+    use dbt_adbc::{Backend, Connection, Statement};
+    use dbt_auth::AdapterConfig;
+
+    /// What a [`DatasetConnection`] answers, and what it was asked.
+    #[derive(Default)]
+    struct Datasets {
+        existing: &'static [&'static str],
+        failing: Vec<(&'static str, Error)>,
+        /// The lookup of the statement being built.
+        payload: Option<String>,
+        /// `project.dataset` of every lookup, in order.
+        asked: Vec<String>,
+        listings: usize,
+    }
+
+    /// Answers the way BigQuery does: a lookup returns a `location` row for a
+    /// dataset in `existing`, no row for any other, and the error of a dataset in
+    /// `failing`; a listing returns `existing`. Records every lookup and listing.
+    #[derive(Clone)]
+    struct DatasetConnection(Arc<Mutex<Datasets>>);
+
+    impl DatasetConnection {
+        fn new(existing: &'static [&'static str]) -> Self {
+            Self(Arc::new(Mutex::new(Datasets {
+                existing,
+                ..Datasets::default()
+            })))
+        }
+
+        fn failing(self, dataset: &'static str, error: Error) -> Self {
+            self.0.lock().unwrap().failing.push((dataset, error));
+            self
+        }
+
+        fn asked(&self) -> Vec<String> {
+            self.0.lock().unwrap().asked.clone()
+        }
+
+        fn listings(&self) -> usize {
+            self.0.lock().unwrap().listings
+        }
+    }
+
+    impl Connection for DatasetConnection {
+        fn new_statement(&mut self) -> Result<Box<dyn Statement>> {
+            Ok(Box::new(self.clone()))
+        }
+
+        fn cancel(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        fn commit(&mut self) -> Result<()> {
+            unimplemented!()
+        }
+
+        fn rollback(&mut self) -> Result<()> {
+            unimplemented!()
+        }
+
+        fn get_objects<'a>(
+            &'a self,
+            _depth: ObjectDepth,
+            _catalog: Option<&'a str>,
+            _db_schema: Option<&'a str>,
+            _table_name: Option<&'a str>,
+            _table_type: Option<Vec<&'a str>>,
+            _column_name: Option<&'a str>,
+        ) -> Result<Box<dyn RecordBatchReader + Send + 'a>> {
+            let mut datasets = self.0.lock().unwrap();
+            datasets.listings += 1;
+            // One catalog row whose `catalog_db_schemas` holds every dataset.
+            let names: ArrayRef = Arc::new(StringArray::from(datasets.existing.to_vec()));
+            let schemas = StructArray::from(vec![(
+                Arc::new(Field::new("db_schema_name", DataType::Utf8, true)),
+                names,
+            )]);
+            let catalog_db_schemas = ListArray::new(
+                Arc::new(Field::new_list_field(schemas.data_type().clone(), true)),
+                OffsetBuffer::from_lengths([schemas.len()]),
+                Arc::new(schemas),
+                None,
+            );
+            let batch = RecordBatch::try_from_iter([(
+                "catalog_db_schemas",
+                Arc::new(catalog_db_schemas) as ArrayRef,
+            )])
+            .unwrap();
+            let schema = batch.schema();
+            Ok(Box::new(RecordBatchIterator::new([Ok(batch)], schema)))
+        }
+    }
+
+    impl Statement for DatasetConnection {
+        fn set_option(&mut self, key: OptionStatement, value: OptionValue) -> Result<()> {
+            if let (OptionStatement::Other(key), OptionValue::String(payload)) = (key, value)
+                && key == GET_DATASET_LOCATION
+            {
+                self.0.lock().unwrap().payload = Some(payload);
+            }
+            Ok(())
+        }
+
+        fn set_sql_query(&mut self, _sql: &str) -> Result<()> {
+            Ok(())
+        }
+
+        fn execute(&mut self) -> Result<Box<dyn RecordBatchReader + Send + '_>> {
+            let mut datasets = self.0.lock().unwrap();
+            let payload = datasets
+                .payload
+                .take()
+                .expect("only dataset lookups reach the warehouse");
+            let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            let dataset = payload["dataset"].as_str().unwrap();
+            let asked = format!("{}.{dataset}", payload["project"].as_str().unwrap());
+            datasets.asked.push(asked);
+            if let Some((_, error)) = datasets.failing.iter().find(|(name, _)| *name == dataset) {
+                return Err(error.clone());
+            }
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "location",
+                DataType::Utf8,
+                true,
+            )]));
+            let batch = if datasets.existing.contains(&dataset) {
+                let location: ArrayRef = Arc::new(StringArray::from(vec!["us-east4"]));
+                RecordBatch::try_new(Arc::clone(&schema), vec![location]).unwrap()
+            } else {
+                RecordBatch::new_empty(Arc::clone(&schema))
+            };
+            Ok(Box::new(RecordBatchIterator::new([Ok(batch)], schema)))
+        }
+
+        fn cancel(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        fn bind(&mut self, _batch: RecordBatch) -> Result<()> {
+            unimplemented!()
+        }
+
+        fn bind_stream(&mut self, _reader: Box<dyn RecordBatchReader + Send>) -> Result<()> {
+            unimplemented!()
+        }
+
+        fn execute_update(&mut self) -> Result<Option<i64>> {
+            unimplemented!()
+        }
+
+        fn execute_schema(&mut self) -> Result<Schema> {
+            unimplemented!()
+        }
+
+        fn execute_partitions(&mut self) -> Result<PartitionedResult> {
+            unimplemented!()
+        }
+
+        fn get_parameter_schema(&self) -> Result<Schema> {
+            unimplemented!()
+        }
+
+        fn prepare(&mut self) -> Result<()> {
+            unimplemented!()
+        }
+
+        fn set_substrait_plan(&mut self, _plan: &[u8]) -> Result<()> {
+            unimplemented!()
+        }
+    }
+
+    fn warehouse_error(message: &str) -> Error {
+        Error::with_message_and_status(message, Status::Internal)
+    }
+
+    /// A lost Bridge session: the lookup never reached BigQuery.
+    fn bridge_error() -> Error {
+        let mut err = Error::with_message_and_status("session lost", Status::IO);
+        err.sqlstate = b"08R06".map(|b| b as _);
+        err
+    }
+
+    /// The engine-level mode a [`FakeBigQueryEngine`] reports.
+    enum Mode {
+        RecordReplay,
+        Sidecar,
+    }
+
+    /// A BigQuery engine that reports `mode` and forwards everything else to a
+    /// mock engine.
+    struct FakeBigQueryEngine {
+        mode: Mode,
+        inner: Arc<dyn AdapterEngine>,
+    }
+
+    impl FakeBigQueryEngine {
+        fn with_mode(mode: Mode) -> Arc<dyn AdapterEngine> {
+            let mock = AdapterImpl::new_mock(
+                AdapterType::Bigquery,
+                BTreeMap::default(),
+                DEFAULT_RESOLVED_QUOTING,
+                Arc::new(DefaultTypeOps::new(AdapterType::Bigquery)),
+                Arc::new(DefaultStmtSplitter),
+            );
+            Arc::new(Self {
+                mode,
+                inner: Arc::clone(mock.engine()),
+            })
+        }
+    }
+
+    impl AdapterEngine for FakeBigQueryEngine {
+        fn adapter_type(&self) -> AdapterType {
+            AdapterType::Bigquery
+        }
+
+        fn backend(&self) -> Backend {
+            backend_of(AdapterType::Bigquery)
+        }
+
+        fn quoting(&self) -> ResolvedQuoting {
+            self.inner.quoting()
+        }
+
+        fn splitter(&self) -> &dyn StmtSplitter {
+            self.inner.splitter()
+        }
+
+        fn type_ops(&self) -> &Arc<dyn TypeOps> {
+            self.inner.type_ops()
+        }
+
+        fn query_comment(&self) -> &QueryCommentConfig {
+            self.inner.query_comment()
+        }
+
+        fn config(&self, key: &str) -> Option<std::borrow::Cow<'_, str>> {
+            self.inner.config(key)
+        }
+
+        fn get_config(&self) -> &AdapterConfig {
+            self.inner.get_config()
+        }
+
+        fn query_retry_policy(&self) -> &QueryRetryPolicy {
+            self.inner.query_retry_policy()
+        }
+
+        fn relation_cache(&self) -> &Arc<RelationCache> {
+            self.inner.relation_cache()
+        }
+
+        fn behavior(&self) -> &Arc<Behavior> {
+            self.inner.behavior()
+        }
+
+        fn behavior_flag_overrides(&self) -> &BTreeMap<String, bool> {
+            self.inner.behavior_flag_overrides()
+        }
+
+        fn is_record_replay(&self) -> bool {
+            matches!(self.mode, Mode::RecordReplay)
+        }
+
+        fn is_sidecar(&self) -> bool {
+            matches!(self.mode, Mode::Sidecar)
+        }
+
+        fn new_connection(
+            &self,
+            state: Option<&State>,
+            node_id: Option<String>,
+        ) -> AdapterResult<Box<dyn Connection>> {
+            self.inner.new_connection(state, node_id)
+        }
+
+        fn new_connection_with_config(
+            &self,
+            config: &AdapterConfig,
+        ) -> AdapterResult<Box<dyn Connection>> {
+            self.inner.new_connection_with_config(config)
+        }
+    }
+
+    fn live_engine() -> Arc<dyn AdapterEngine> {
+        engine_with(AdapterType::Bigquery, false, &[])
+    }
+
+    /// Drives the check through [`Adapter`], the entry point the run-start
+    /// registration uses, on `conn`. The catalog is quoted, the way
+    /// `filter_missing_schemas` passes it.
+    fn missing_schemas_on(
+        engine: Arc<dyn AdapterEngine>,
+        time_machine: Option<TimeMachine>,
+        token: CancellationToken,
+        conn: &DatasetConnection,
+        wanted: &[&str],
+    ) -> AdapterResult<Vec<String>> {
+        let adapter = Adapter::new(
+            Arc::new(AdapterImpl::new(engine, None)),
+            time_machine,
+            token,
+        );
+        drop_thread_local_connection();
+        // Parks `conn` in this thread's slot, so the adapter borrows it instead of connecting.
+        drop(ConnectionGuard::new(Box::new(conn.clone())));
+        let env = minijinja::Environment::new();
+        let state = State::new_for_env(&env);
+        let missing = adapter
+            .missing_schemas(&state, "`my-project`", wanted)
+            .map(|missing| missing.into_iter().map(str::to_string).collect());
+        drop_thread_local_connection();
+        missing
+    }
+
+    fn missing_schemas(conn: &DatasetConnection, wanted: &[&str]) -> AdapterResult<Vec<String>> {
+        missing_schemas_on(live_engine(), None, never_cancels(), conn, wanted)
+    }
+
+    #[dbt_runtime::worker_test]
+    fn asks_for_each_wanted_dataset_by_its_exact_name() {
+        // BigQuery resolves dataset names case-sensitively, so `Analytics`
+        // existing says nothing about `analytics`: it has to be created.
+        let conn = DatasetConnection::new(&["Analytics"]);
+        let missing = missing_schemas(&conn, &["Analytics", "analytics"]).unwrap();
+        assert_eq!(missing, ["analytics"]);
+        // The lookup unquotes the catalog.
+        assert_eq!(
+            conn.asked(),
+            ["my-project.Analytics", "my-project.analytics"]
+        );
+    }
+
+    #[dbt_runtime::worker_test]
+    fn reports_hidden_datasets_missing_without_asking() {
+        let conn = DatasetConnection::new(&["_scratch"]);
+        let missing = missing_schemas(&conn, &["_scratch"]).unwrap();
+        assert_eq!(missing, ["_scratch"]);
+        assert!(conn.asked().is_empty(), "{:?}", conn.asked());
+    }
+
+    #[dbt_runtime::worker_test]
+    fn a_failed_lookup_counts_as_missing_for_that_dataset_only() {
+        let conn = DatasetConnection::new(&["analytics"])
+            .failing(
+                "secret",
+                warehouse_error("googleapi: Error 403: Access Denied: Dataset: accessDenied"),
+            )
+            .failing(
+                "busy",
+                warehouse_error("googleapi: Error 403: Quota exceeded: quotaExceeded"),
+            );
+        let missing = missing_schemas(&conn, &["secret", "busy", "analytics"]).unwrap();
+        assert_eq!(missing, ["secret", "busy"]);
+        assert_eq!(
+            conn.asked(),
+            [
+                "my-project.secret",
+                "my-project.busy",
+                "my-project.analytics"
+            ]
+        );
+    }
+
+    #[dbt_runtime::worker_test]
+    fn a_bridge_error_stops_the_check() {
+        let conn = DatasetConnection::new(&["analytics"]).failing("lost", bridge_error());
+        let err = missing_schemas(&conn, &["lost", "analytics"]).unwrap_err();
+        assert!(err.is_bridge(), "{err}");
+        assert_eq!(conn.asked(), ["my-project.lost"]);
+    }
+
+    #[dbt_runtime::worker_test]
+    fn a_cancelled_run_stops_the_check() {
+        let source = CancellationTokenSource::new();
+        let token = source.token();
+        source.cancel();
+        let conn = DatasetConnection::new(&["analytics"]);
+        let err =
+            missing_schemas_on(live_engine(), None, token, &conn, &["analytics"]).unwrap_err();
+        assert_eq!(err.kind(), AdapterErrorKind::Cancelled, "{err}");
+        assert!(conn.asked().is_empty(), "{:?}", conn.asked());
+    }
+
+    #[dbt_runtime::worker_test]
+    fn recorded_replayed_and_sidecar_runs_list_instead_of_asking() {
+        // Time Machine record runs on a real engine, so only the adapter's time
+        // machine marks it.
+        let (recorder, _events) = EventRecorder::new();
+        let runs = [
+            (
+                "record/replay",
+                FakeBigQueryEngine::with_mode(Mode::RecordReplay),
+                None,
+            ),
+            (
+                "sidecar",
+                FakeBigQueryEngine::with_mode(Mode::Sidecar),
+                None,
+            ),
+            (
+                "Time Machine",
+                live_engine(),
+                Some(TimeMachine::recorder(Arc::new(recorder))),
+            ),
+        ];
+        for (run, engine, time_machine) in runs {
+            let conn = DatasetConnection::new(&["Analytics", "marts"]);
+            let wanted = ["analytics", "MARTS", "staging"];
+            let missing =
+                missing_schemas_on(engine, time_machine, never_cancels(), &conn, &wanted).unwrap();
+            // The listing compares lowercased names on both sides.
+            assert_eq!(missing, ["staging"], "{run}");
+            assert_eq!(conn.listings(), 1, "{run}");
+            assert!(conn.asked().is_empty(), "{run}: {:?}", conn.asked());
+        }
     }
 }

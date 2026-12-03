@@ -405,9 +405,9 @@ pub fn create_microbatch_span(mb_unit: &MicrobatchExecUnit) -> tracing::Span {
     };
     let batch = &mb_unit.batch_ctx;
     create_info_span(MicrobatchEvaluated::start(
-        mb_unit.node.unique_id(),
-        mb_unit.node.schema(),
-        mb_unit.node.alias(),
+        mb_unit.node.unique_id().to_string(),
+        mb_unit.node.schema().to_string(),
+        mb_unit.node.alias().to_string(),
         batch.id.clone(),
         batch_size,
         batch.batch_index as u32 + 1,
@@ -447,14 +447,7 @@ pub fn execute_microbatch_batch(
     find_and_record_span_status_from_attrs(|batch: &mut MicrobatchEvaluated| {
         batch.set_node_outcome(match &result {
             Ok(()) => NodeOutcome::Success,
-            Err(error)
-                if matches!(
-                    error.code,
-                    ErrorCode::OperationCanceled | ErrorCode::TaskCancelled
-                ) =>
-            {
-                NodeOutcome::Canceled
-            }
+            Err(error) if error.code.is_cancellation() => NodeOutcome::Canceled,
             Err(_) => NodeOutcome::Error,
         });
         batch.dbt_core_event_code = Some("Q046".to_string());
@@ -631,6 +624,7 @@ mod tests {
     fn sample(start: Option<DateTime<Utc>>, end: Option<DateTime<Utc>>) -> RunFilter {
         RunFilter {
             empty: false,
+            empty_marker: false,
             sample: Some(Sample { start, end }),
         }
     }

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 
@@ -59,6 +59,8 @@ pub struct RunTasksArgs {
     pub classify_with_warehouse_tags: bool,
     /// Whether to compute and write column-level lineage into compile/cll parquet.
     pub write_lineage: bool,
+    /// True when `write_lineage` came from a command default, not from the command line.
+    pub write_lineage_implied: bool,
     /// Whether this is the main command or a subcommand
     pub from_main: bool,
     /// Number of threads: the cap on the `dbt-runtime` blocking pool, which
@@ -87,6 +89,8 @@ pub struct RunTasksArgs {
     pub phase: Phases,
     /// Optional (resolved) sampling plan to locate local sampled data for sources
     pub sample_renaming: BTreeMap<String, (String, String, String)>,
+    /// An extension command's own options, by name, for the experimental that owns the command.
+    pub command_options: BTreeMap<String, Vec<String>>,
     /// Parsed select expression from the invocation.
     pub select: Option<SelectExpression>,
     /// Parsed exclude expression from the invocation.
@@ -130,6 +134,8 @@ pub struct RunTasksArgs {
     /// task can find it — `EvalArgs::metadata_dir()` is not reachable from the task layer, and
     /// deriving it from `out_dir` would silently ignore the override.
     pub metadata_dir: PathBuf,
+    /// Complete parse inventory used to prune retained traces independently of selection.
+    pub render_trace_live_ids: Option<HashSet<String>>,
     /// Resolved index directory (`--index-dir` or `<out_dir>/index`). See `metadata_dir`.
     pub index_dir: PathBuf,
     /// `show --query-id <id>`: fetch a previously completed LakeCompute query's
@@ -143,6 +149,7 @@ impl RunTasksArgs {
             command: arg.command,
             io: arg.io.clone(),
             metadata_dir: arg.metadata_dir(),
+            render_trace_live_ids: None,
             index_dir: arg.index_dir(),
             query_id: arg.query_id.clone(),
             profile: arg.profile.clone(),
@@ -162,6 +169,7 @@ impl RunTasksArgs {
             write_metadata: arg.write_metadata,
             write_index: arg.write_index,
             write_lineage: arg.write_lineage,
+            write_lineage_implied: arg.write_lineage_implied,
             from_main: arg.from_main,
             num_threads: arg.num_threads.unwrap_or(0),
             no_parallel: arg.no_parallel,
@@ -175,6 +183,7 @@ impl RunTasksArgs {
             defer: arg.defer,
             run_cache_mode: arg.run_cache_mode.clone(),
             sample_renaming: arg.sample_renaming.clone(),
+            command_options: arg.command_options.clone(),
             select: arg.select.clone(),
             exclude: arg.exclude.clone(),
             phase: arg.phase.clone(),

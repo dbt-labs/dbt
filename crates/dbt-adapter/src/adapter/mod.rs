@@ -47,7 +47,7 @@ use serde::Deserialize;
 use tracing;
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -237,10 +237,17 @@ impl Adapter {
     /// ```python
     /// def commit(self) -> None
     /// ```
-    pub fn commit(&self) -> Result<Value, minijinja::Error> {
-        // No-op: Fusion connections are shared across nodes, so we never mutate
-        // their transaction state from this Jinja hook. DuckDB autocommits each
-        // statement; macros that need statement isolation use `auto_begin=False`.
+    pub fn commit(&self, state: &State) -> Result<Value, minijinja::Error> {
+        // No-op except for Redshift, which ends the transaction opened by `auto_begin`.
+        // Fusion connections are shared across nodes, so everywhere else we never mutate their
+        // transaction state from this Jinja hook. DuckDB autocommits each statement; macros that
+        // need statement isolation use `auto_begin=False`.
+        if let Typed { adapter, .. } = &self.inner
+            && adapter.manages_transactions()
+            && crate::connection::open_transaction().is_some()
+        {
+            self.exec_stmt(state, "commit", false)?;
+        }
         Ok(Value::from(true))
     }
 
@@ -707,7 +714,8 @@ impl Adapter {
                 | AdapterType::Spark
                 | AdapterType::Databricks
                 | AdapterType::DuckDB
-                | AdapterType::LakeCompute => {
+                | AdapterType::LakeCompute
+                | AdapterType::MotherDuck => {
                     format!("({expr1} IS NOT DISTINCT FROM {expr2})")
                 }
                 _ => format!(
@@ -1155,13 +1163,55 @@ impl Adapter {
         }
     }
 
-    /// Typed variant of [`Adapter::list_schemas`] that returns the underlying
-    /// [`AdapterResult`] so callers can inspect the [`AdapterError`] kind
-    #[tracing::instrument(skip(self, state), level = "trace")]
-    pub fn list_schemas_typed(&self, state: &State, database: &str) -> AdapterResult<Vec<String>> {
-        match &self.inner {
-            Typed { adapter, .. } => adapter.list_schemas(state, database),
-            Parse(_) => Ok(Vec::new()),
+    /// Which of `wanted` are missing from `database`.
+    ///
+    /// A live BigQuery run asks the driver about each wanted dataset
+    /// ([`AdapterImpl::missing_schemas_via_dataset_get`]). Every other adapter,
+    /// and BigQuery whenever warehouse traffic is recorded, replayed or mocked,
+    /// lists the catalog instead ([`AdapterImpl::list_schemas`]).
+    #[tracing::instrument(skip(self, state, wanted), level = "trace")]
+    pub fn missing_schemas<'a>(
+        &self,
+        state: &State,
+        database: &str,
+        wanted: &[&'a str],
+    ) -> AdapterResult<Vec<&'a str>> {
+        let Typed { adapter, .. } = &self.inner else {
+            // Parsing has no warehouse, so every wanted schema is missing.
+            return Ok(wanted.to_vec());
+        };
+        // Every recording and replay mode keeps the old call, for two different
+        // reasons. A `--fs-record` or `--fs-replay` recording holds the
+        // `GetObjects` call itself. A Time Machine recording holds the schema
+        // writes that this result decides, so the missing set has to stay the
+        // same. `is_mock` covers mocked runs and the engines that Time Machine
+        // replay and Mantle replay build, where a missing record means "not
+        // recorded" rather than "absent". Time Machine record runs on a real
+        // engine, so only `time_machine` marks it; `--fs-record` and
+        // `--fs-replay` are the only modes that use `RecordReplayEngine`.
+        // The sidecar engine ignores statement options, which the lookup needs.
+        let can_ask_per_dataset = self.time_machine().is_none()
+            && !adapter.engine().is_mock()
+            && !adapter.engine().is_record_replay()
+            && !adapter.engine().is_sidecar();
+        if can_ask_per_dataset && adapter.adapter_type() == AdapterType::Bigquery {
+            adapter.missing_schemas_via_dataset_get(
+                state,
+                database,
+                wanted,
+                self.cancellation_token.clone(),
+            )
+        } else {
+            let listed = adapter
+                .list_schemas(state, database)?
+                .into_iter()
+                .map(|schema| schema.to_lowercase())
+                .collect::<HashSet<_>>();
+            Ok(wanted
+                .iter()
+                .copied()
+                .filter(|schema| !listed.contains(&schema.to_lowercase()))
+                .collect())
         }
     }
 
@@ -2570,7 +2620,8 @@ impl Adapter {
                     | AdapterType::Datafusion
                     | AdapterType::Dremio
                     | AdapterType::Oracle
-                    | AdapterType::LakeCompute => Err(AdapterError::new(
+                    | AdapterType::LakeCompute
+                    | AdapterType::MotherDuck => Err(AdapterError::new(
                         AdapterErrorKind::NotSupported,
                         format!("has_dbr_capability is only supported by the Databricks adapter. Use the portable adapter.has_feature(\"{}\") instead.", capability_name),
                     )
@@ -2600,7 +2651,8 @@ impl Adapter {
                 | AdapterType::Datafusion
                 | AdapterType::Dremio
                 | AdapterType::Oracle
-                | AdapterType::LakeCompute => Ok(Value::from(false)),
+                | AdapterType::LakeCompute
+                | AdapterType::MotherDuck => Ok(Value::from(false)),
             },
         }
     }
@@ -2676,6 +2728,7 @@ impl Adapter {
     #[tracing::instrument(skip(self, state), level = "trace")]
     pub fn is_motherduck(&self, state: &State) -> AdapterResult<Value> {
         match self.adapter_type() {
+            AdapterType::MotherDuck => Ok(Value::from(true)),
             AdapterType::DuckDB => self
                 .has_feature(state, &[Value::from("motherduck")])
                 .map_err(|e| AdapterError::new(AdapterErrorKind::UnexpectedResult, e.to_string())),
@@ -2692,7 +2745,7 @@ impl Adapter {
     pub fn disable_transactions(&self, state: &State) -> AdapterResult<Value> {
         let result = match &self.inner {
             Typed { adapter, .. } => match adapter.adapter_type() {
-                AdapterType::DuckDB => {
+                AdapterType::DuckDB | AdapterType::MotherDuck => {
                     let transactions_enabled = adapter.has_feature(
                         state,
                         "transactions",
@@ -3763,6 +3816,29 @@ impl Adapter {
         }
     }
 
+    /// Ends the transaction a node left open, if transactions are managed. Call it when the
+    /// node finishes, so its locks are not held until the next node on this thread.
+    #[tracing::instrument(skip(self), level = "trace")]
+    pub fn end_node_transaction(&self, node_id: &str) -> FsResult<()> {
+        if let Some(tm) = self.time_machine()
+            && tm.is_replaying()
+        {
+            return Ok(());
+        }
+
+        match &self.inner {
+            Typed { adapter, .. } if adapter.has_open_transaction() => {
+                let mut conn = adapter.borrow_tlocal_connection(None, Some(node_id.to_string()))?;
+                adapter.rollback_open_transaction(
+                    &mut conn,
+                    node_id,
+                    self.cancellation_token.clone(),
+                )
+            }
+            _ => Ok(()),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[tracing::instrument(skip(self, state), level = "trace")]
     pub fn load_dataframe(&self, state: &State, args: &[Value]) -> Result<Value, minijinja::Error> {
@@ -4061,7 +4137,7 @@ impl Adapter {
             "render_raw_columns_constraints" => self.render_raw_columns_constraints(state, args),
             // database: str
             "verify_database" => self.verify_database(state, args),
-            "commit" => self.commit(),
+            "commit" => self.commit(state),
             // context: dict, strategy: str
             "get_incremental_strategy_macro" => self.get_incremental_strategy_macro(state, args),
             // database: str, schema: str
@@ -4292,9 +4368,7 @@ impl Adapter {
                             )
                         })?;
 
-                let full_path = seed
-                    .file_path_from_root()
-                    .unwrap_or_else(|| seed.__common_attr__.original_file_path.to_path_buf());
+                let full_path = seed.resolve_file_path(std::path::Path::new(""));
                 Ok(Value::from(full_path.display().to_string()))
             }
             "external_root" => {
@@ -4515,17 +4589,84 @@ impl Adapter {
     }
 
     pub fn get_csv_data(&self, table: Arc<AgateTable>) -> Result<Value, minijinja::Error> {
-        let batch = table.original_record_batch();
+        use minijinja_contrib::modules::py_datetime::datetime::{DateTimeState, PyDateTime};
+
+        let format_error = |error| {
+            minijinja::Error::new(
+                minijinja::ErrorKind::InvalidOperation,
+                format!("get_csv_data: failed to format CSV: {error}"),
+            )
+        };
+        let original = table.original_record_batch();
+        let mut fields = original.schema().fields().to_vec();
+        let mut columns = original.columns().to_vec();
+        let mut changed = false;
+        for (index, column) in columns.iter_mut().enumerate() {
+            let arrow_schema::DataType::FixedSizeList(field, 1) = column.data_type() else {
+                continue;
+            };
+            if !matches!(field.data_type(), arrow_schema::DataType::Struct(_))
+                || !(crate::sql_types::snowflake::is_timestamp_ntz(column.data_type()).is_yes()
+                    || crate::sql_types::snowflake::is_timestamp_ltz(column.data_type()).is_yes()
+                    || crate::sql_types::snowflake::is_timestamp_tz(column.data_type()).is_yes())
+            {
+                continue;
+            }
+            // Convert only the datetime column; other nested columns retain CSV's normal rejection.
+            let values = AgateTable::from_record_batch(Arc::new(
+                original.project(&[index]).map_err(format_error)?,
+            ));
+            if values
+                .to_record_batch()
+                .schema()
+                .field(0)
+                .metadata()
+                .get("AGATE:dtype")
+                .map(String::as_str)
+                != Some("DateTime")
+            {
+                continue;
+            }
+            *column = Arc::new(arrow_array::StringArray::from_iter(
+                (0..original.num_rows()).map(|row| {
+                    let value = values.cell(row as isize, 0)?;
+                    let datetime = value.downcast_object_ref::<PyDateTime>()?;
+                    Some(match &datetime.state {
+                        DateTimeState::Naive(datetime) => {
+                            datetime.format("%Y-%m-%dT%H:%M:%S%.f").to_string()
+                        }
+                        DateTimeState::Aware(datetime) => datetime.to_rfc3339(),
+                        DateTimeState::FixedOffset(datetime) => datetime.to_rfc3339(),
+                    })
+                }),
+            ));
+            fields[index] = Arc::new(
+                fields[index]
+                    .as_ref()
+                    .clone()
+                    .with_data_type(arrow_schema::DataType::Utf8),
+            );
+            changed = true;
+        }
+        let batch = if changed {
+            Arc::new(
+                arrow_array::RecordBatch::try_new(
+                    Arc::new(arrow_schema::Schema::new_with_metadata(
+                        fields,
+                        original.schema().metadata().clone(),
+                    )),
+                    columns,
+                )
+                .map_err(format_error)?,
+            )
+        } else {
+            original
+        };
         let mut buf: Vec<u8> = Vec::new();
         let mut writer = arrow::csv::WriterBuilder::new()
             .with_header(false)
             .build(&mut buf);
-        writer.write(&batch).map_err(|e| {
-            minijinja::Error::new(
-                minijinja::ErrorKind::InvalidOperation,
-                format!("get_csv_data: failed to format CSV: {e}"),
-            )
-        })?;
+        writer.write(&batch).map_err(format_error)?;
         drop(writer);
         Ok(Value::from(String::from_utf8_lossy(&buf).into_owned()))
     }
@@ -4719,7 +4860,6 @@ impl Adapter {
             None
         }
     }
-
     /// (state change) Lists the schema's routines and inserts each into
     /// the relation cache. Returns `temp_relation` if it turns out to
     /// be one of them
@@ -4734,7 +4874,8 @@ impl Adapter {
         if adapter.adapter_type() != AdapterType::Bigquery {
             return Ok(None);
         }
-        if !adapter.engine().relation_cache().project_has_functions() {
+        let relation_cache = adapter.engine().relation_cache();
+        if !relation_cache.project_has_functions() {
             return Ok(None);
         }
         if temp_relation
@@ -4750,25 +4891,25 @@ impl Adapter {
         }
 
         let db_schema = CatalogAndSchema::from(temp_relation);
-        let mut conn = adapter.borrow_tlocal_connection(Some(state), node_id_from_state(state))?;
-        let query_ctx = query_ctx_from_state(state)?.with_desc("get_relation > list_routines call");
-        let routines = match bigquery::list_routines(
-            adapter.engine().as_ref(),
-            &query_ctx,
-            &mut conn,
-            &db_schema,
-            self.cancellation_token.clone(),
-        ) {
-            Ok(routines) => routines,
-            Err(e) => {
-                tracing::warn!("relation_cache: list_routines failed: {e}");
-                return Ok(None);
-            }
-        };
-
-        let relation_cache = adapter.engine().relation_cache();
-        for routine in routines {
-            relation_cache.insert_relation(routine, None);
+        if !relation_cache.contains_routines(&db_schema) {
+            let mut conn =
+                adapter.borrow_tlocal_connection(Some(state), node_id_from_state(state))?;
+            let query_ctx =
+                query_ctx_from_state(state)?.with_desc("get_relation > list_routines call");
+            let routines = match bigquery::list_routines(
+                adapter.engine().as_ref(),
+                &query_ctx,
+                &mut conn,
+                &db_schema,
+                self.cancellation_token.clone(),
+            ) {
+                Ok(routines) => routines,
+                Err(e) => {
+                    tracing::warn!("relation_cache: list_routines failed: {e}");
+                    return Ok(None);
+                }
+            };
+            relation_cache.insert_routines(&db_schema, routines);
         }
 
         Ok(relation_cache

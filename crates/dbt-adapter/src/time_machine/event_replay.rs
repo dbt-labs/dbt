@@ -7,28 +7,32 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{self, BufRead, BufReader};
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::LazyLock;
 
 use dbt_adapter_engine::cow::uppercase;
+use dbt_adapter_sql::statements::is_readonly_statement;
 use flate2::read::GzDecoder;
 use parking_lot::RwLock;
 use regex::Regex;
-use serde::{Deserialize, Serialize};
 use similar::{ChangeTag, TextDiff};
 
 use super::event::{
     AdapterCallEvent, CacheInvalidationEvent, MetadataCallArgs, MetadataCallEvent, RecordedEvent,
     RecordingHeader, RunCacheCloneEvent, RunRemoteAdhocEvent, SaoEvent,
 };
+use super::replay_types::{ReplayError, read_recording_header};
 use super::semantic::SemanticCategory;
 use super::serde::values_match;
 use super::validation::{SqlSanitizer, TmpSuffixSanitizer, UuidSanitizer};
 use crate::AdapterType;
 use crate::sql::complex_types::canonicalize_complex_types_for;
-use crate::sql::diff::{canonicalize_python_model_pair, compare_sql};
+use crate::sql::diff::{
+    canonicalize_ephemeral_wrapper_alias, canonicalize_python_model_pair, compare_sql,
+    has_elementary_tmp_suffix,
+};
 
 /// Marker for temp-relation identifiers, which carry a non-deterministic suffix.
 static TMP_MARKER_RE: LazyLock<Regex> =
@@ -50,41 +54,23 @@ fn is_sql_method(method: &str) -> bool {
     method == "execute" || method == "run_query"
 }
 
-/// Returns true if the SQL string is read-only and cannot mutate DB state.
-///
-/// These are calls that use execute/run_query but are semantically reads —
-/// for example compile-time probe queries from dbt macros like dbt_utils.date_spine
-/// (`SELECT datediff(...)`) or Snowflake parameter reads (`SHOW PARAMETERS ...`).
-///
-/// Public so the Mantle replay engine (`sdf-adapter`) classifies read-only statements
-/// identically; both engines must agree on what counts as an ordering barrier.
-pub fn is_read_only_sql(sql: &str) -> bool {
-    // Only check the first 8 chars to keep this O(1).
-    let prefix: String = sql
-        .trim()
-        .chars()
-        .take(8)
-        .map(|c| c.to_ascii_uppercase())
-        .collect();
-    prefix.starts_with("SELECT")
-        || prefix.starts_with("SHOW")
-        || prefix.starts_with("EXPLAIN")
-        || prefix.starts_with("DESCRIBE")
-}
-
 /// Returns true if this recorded event is a read-only execute/run_query call.
-fn is_read_only_execute_event(event: &AdapterCallEvent) -> bool {
+fn is_read_only_execute_event(event: &AdapterCallEvent, adapter_type: AdapterType) -> bool {
     is_sql_method(&event.method)
         && extract_sql_from_args(&event.args)
-            .map(is_read_only_sql)
+            .map(|sql| is_readonly_statement(sql, adapter_type))
             .unwrap_or(false)
 }
 
 /// Returns true if this incoming replay call is a read-only execute/run_query.
-pub(crate) fn is_read_only_execute_call(method: &str, args: &serde_json::Value) -> bool {
+pub(crate) fn is_read_only_execute_call(
+    method: &str,
+    args: &serde_json::Value,
+    adapter_type: AdapterType,
+) -> bool {
     is_sql_method(method)
         && extract_sql_from_args(args)
-            .map(is_read_only_sql)
+            .map(|sql| is_readonly_statement(sql, adapter_type))
             .unwrap_or(false)
 }
 
@@ -186,9 +172,13 @@ pub(crate) fn adapter_args_match_for_type(
                 .map_or_else(
                     || values_match(recorded, actual),
                     |(rec_sql, act_sql)| {
+                        // Recordings made before the ephemeral select wrapper got its
+                        // `as <model_name>` alias have no alias. `compare_sql` removes it for
+                        // `execute`; remove it here too.
                         let canonical = |sql: &str| {
+                            let sql = canonicalize_ephemeral_wrapper_alias(sql, adapter_type);
                             canonicalize_complex_types_for(
-                                &UuidSanitizer.sanitize(sql),
+                                &UuidSanitizer.sanitize(&sql),
                                 adapter_type,
                             )
                             .into_owned()
@@ -301,31 +291,26 @@ fn strip_relation_type_flags(value: &serde_json::Value) -> serde_json::Value {
     }
 }
 
-/// Normalize `__dbt_tmp<suffix>` in every string, borrowing when no marker is present.
-///
-/// The sanitizer is the identity without a marker, so the gate only avoids the clone.
+/// Normalize temporary relation suffixes, borrowing when no marker needs normalization.
 fn normalized_tmp_suffixes(value: &serde_json::Value) -> Cow<'_, serde_json::Value> {
-    if has_tmp_marker(value) {
+    if has_tmp_suffix_marker(value) {
         Cow::Owned(normalize_tmp_suffixes(value))
     } else {
         Cow::Borrowed(value)
     }
 }
 
-/// True if any string in the JSON tree mentions `__dbt_tmp` (case-insensitive).
-fn has_tmp_marker(value: &serde_json::Value) -> bool {
+/// True if any string in the JSON tree contains a temporary-relation suffix marker.
+fn has_tmp_suffix_marker(value: &serde_json::Value) -> bool {
     match value {
-        serde_json::Value::String(s) => TMP_MARKER_RE.is_match(s),
-        serde_json::Value::Array(arr) => arr.iter().any(has_tmp_marker),
-        serde_json::Value::Object(obj) => obj.values().any(has_tmp_marker),
+        serde_json::Value::String(s) => TMP_MARKER_RE.is_match(s) || has_elementary_tmp_suffix(s),
+        serde_json::Value::Array(arr) => arr.iter().any(has_tmp_suffix_marker),
+        serde_json::Value::Object(obj) => obj.values().any(has_tmp_suffix_marker),
         _ => false,
     }
 }
 
-/// Recursively normalize `__dbt_tmp<suffix>` substrings in every string value.
-///
-/// Temp-relation identifiers carry a non-deterministic suffix; normalize both sides like
-/// `TmpSuffixSanitizer` does for SQL text, or replay false-fails.
+/// Recursively normalize temporary relation suffixes in adapter arguments.
 fn normalize_tmp_suffixes(value: &serde_json::Value) -> serde_json::Value {
     match value {
         serde_json::Value::String(s) => serde_json::Value::String(TmpSuffixSanitizer.sanitize(s)),
@@ -522,128 +507,6 @@ impl GetRelationArgs {
     }
 }
 
-/// Replay ordering mode.
-///
-/// Controls how events are matched during replay.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReplayMode {
-    /// Events must match in exact recorded sequence order.
-    ///
-    /// This is the most restrictive mode and enforces deterministic replay.
-    /// Used if calls must all strictly be in the same order.
-    #[default]
-    Strict,
-
-    /// Events are matched based on semantic constraints.
-    ///
-    /// Write operations act as barriers and must match in strict order.
-    /// Read operations can match flexibly within a "segment" (between writes).
-    ///
-    /// This mode is useful when:
-    /// - The code version being tested may have minor reordering of reads
-    /// - You want to test semantic equivalence rather than exact call sequence
-    Semantic,
-}
-
-impl ReplayMode {
-    pub fn allows_flexible_reads(&self) -> bool {
-        matches!(self, Self::Semantic)
-    }
-}
-
-impl std::fmt::Display for ReplayMode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Strict => write!(f, "strict"),
-            Self::Semantic => write!(f, "semantic"),
-        }
-    }
-}
-
-/// Read `header.json` from a recording directory.
-pub(crate) fn read_recording_header(recording_dir: &Path) -> Result<RecordingHeader, ReplayError> {
-    let header_path = recording_dir.join("header.json");
-    let header_content = std::fs::read_to_string(&header_path)
-        .map_err(|e| ReplayError::InvalidFormat(format!("Failed to read header.json: {}", e)))?;
-    Ok(serde_json::from_str(&header_content)?)
-}
-
-/// Errors that can occur during replay.
-#[derive(Debug)]
-pub enum ReplayError {
-    /// IO error
-    Io(io::Error),
-    /// JSON parse error
-    Json(serde_json::Error),
-    /// Recording not found
-    NotFound(String),
-    /// Invalid recording format
-    InvalidFormat(String),
-    /// Method mismatch
-    MethodMismatch { expected: String, actual: String },
-    /// No recorded event found
-    NoRecordedEvent {
-        node_id: String,
-        method: String,
-        seq: u32,
-    },
-    /// Recorded call failed
-    RecordedFailure(String),
-}
-
-impl std::fmt::Display for ReplayError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Io(e) => write!(f, "IO error: {}", e),
-            Self::Json(e) => write!(f, "JSON parse error: {}", e),
-            Self::NotFound(path) => write!(f, "Recording not found at: {}", path),
-            Self::InvalidFormat(msg) => write!(f, "Invalid recording format: {}", msg),
-            Self::MethodMismatch { expected, actual } => {
-                write!(
-                    f,
-                    "Method mismatch: expected '{}', got '{}'",
-                    expected, actual
-                )
-            }
-            Self::NoRecordedEvent {
-                node_id,
-                method,
-                seq,
-            } => {
-                write!(
-                    f,
-                    "No recorded event for node '{}' method '{}' (seq {})",
-                    node_id, method, seq
-                )
-            }
-            Self::RecordedFailure(msg) => write!(f, "Recorded call failed: {}", msg),
-        }
-    }
-}
-
-impl std::error::Error for ReplayError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io(e) => Some(e),
-            Self::Json(e) => Some(e),
-            _ => None,
-        }
-    }
-}
-
-impl From<io::Error> for ReplayError {
-    fn from(e: io::Error) -> Self {
-        Self::Io(e)
-    }
-}
-
-impl From<serde_json::Error> for ReplayError {
-    fn from(e: serde_json::Error) -> Self {
-        Self::Json(e)
-    }
-}
-
 /// A loaded recording ready for replay.
 #[derive(Debug)]
 pub struct Recording {
@@ -677,8 +540,27 @@ pub struct Recording {
     /// Semantic mode state for metadata calls
     semantic_metadata_state: RwLock<HashMap<String, SemanticReplayState>>,
     /// Strict mode: seq numbers of read-only execute events already matched globally.
-    /// These events are skipped by take_next so they don't consume the wrong write slot.
+    /// These events are skipped by take_next so they do not consume the wrong write slot.
     ro_exec_matched: RwLock<HashMap<String, HashSet<u32>>>,
+    /// Precomputed read-only execute event sequence numbers, indexed by node.
+    read_only_execute_seqs_by_node: BTreeMap<String, HashSet<u32>>,
+}
+
+fn read_only_execute_seqs_by_node(
+    events_by_node: &BTreeMap<String, Vec<AdapterCallEvent>>,
+    adapter_type: AdapterType,
+) -> BTreeMap<String, HashSet<u32>> {
+    events_by_node
+        .iter()
+        .filter_map(|(node_id, events)| {
+            let seqs = events
+                .iter()
+                .filter(|event| is_read_only_execute_event(event, adapter_type))
+                .map(|event| event.seq)
+                .collect::<HashSet<_>>();
+            (!seqs.is_empty()).then(|| (node_id.clone(), seqs))
+        })
+        .collect()
 }
 
 /// State for semantic replay mode per node/caller.
@@ -699,6 +581,11 @@ struct SemanticReplayState {
 impl Recording {
     fn adapter_type(&self) -> AdapterType {
         AdapterType::from_str(&self.header.adapter_type).unwrap_or(AdapterType::Snowflake)
+    }
+    fn is_read_only_execute_event(&self, event: &AdapterCallEvent) -> bool {
+        self.read_only_execute_seqs_by_node
+            .get(&event.node_id)
+            .is_some_and(|seqs| seqs.contains(&event.seq))
     }
 
     /// Load a recording from disk.
@@ -779,6 +666,10 @@ impl Recording {
 
         // Sort run_remote_adhoc events by seq
         run_remote_adhoc_events.sort_by_key(|e| e.seq);
+        let read_only_execute_seqs_by_node = read_only_execute_seqs_by_node(
+            &adapter_events_by_node,
+            AdapterType::from_str(&header.adapter_type).unwrap_or(AdapterType::Snowflake),
+        );
 
         Ok(Self {
             header,
@@ -795,6 +686,7 @@ impl Recording {
             semantic_adapter_state: RwLock::new(HashMap::new()),
             semantic_metadata_state: RwLock::new(HashMap::new()),
             ro_exec_matched: RwLock::new(HashMap::new()),
+            read_only_execute_seqs_by_node,
         })
     }
 
@@ -925,7 +817,7 @@ impl Recording {
 
         let event = events.iter().find(|e| {
             !already_matched.contains(&e.seq)
-                && is_read_only_execute_event(e)
+                && self.is_read_only_execute_event(e)
                 && e.method == method
                 && adapter_args_match_for_type(method, &e.args, args, adapter_type)
         })?;
@@ -975,7 +867,7 @@ impl Recording {
                 // SELECT during Jinja compilation. These are semantically reads even
                 // though the method is classified as Write. Treat them as untracked
                 // reads so ordering differences don't cause false-positive mismatches.
-                if is_read_only_execute_call(method, args) {
+                if is_read_only_execute_call(method, args, self.adapter_type()) {
                     return self.find_read_in_segment_untracked(events, node_state, method, args);
                 }
                 // Real writes are barriers - must match the next write in sequence.
@@ -1018,7 +910,7 @@ impl Recording {
         for (idx, event) in events[search_start..].iter().enumerate() {
             // Skip non-write operations and read-only execute events (SELECT/SHOW SQL).
             // Read-only executes are not barriers; they belong to the read search space.
-            if !event.semantic_category.is_mutating() || is_read_only_execute_event(event) {
+            if !event.semantic_category.is_mutating() || self.is_read_only_execute_event(event) {
                 continue;
             }
 
@@ -1060,13 +952,13 @@ impl Recording {
         let search_end = events[search_start..]
             .iter()
             .position(|event| {
-                event.semantic_category.is_mutating() && !is_read_only_execute_event(event)
+                event.semantic_category.is_mutating() && !self.is_read_only_execute_event(event)
             })
             .map_or(events.len(), |pos| search_start + pos);
 
         events[search_start..search_end]
             .iter()
-            .find(|event| event.method == method && is_read_only_execute_event(event))
+            .find(|event| event.method == method && self.is_read_only_execute_event(event))
     }
 
     /// Find a matching read operation within the current segment (untracked).
@@ -1092,7 +984,7 @@ impl Recording {
         // their recorded semantic_category is Write; they live in the read search space.
         let segment_end = events[search_start..]
             .iter()
-            .position(|e| e.semantic_category.is_mutating() && !is_read_only_execute_event(e))
+            .position(|e| e.semantic_category.is_mutating() && !self.is_read_only_execute_event(e))
             .map(|pos| search_start + pos)
             .unwrap_or(events.len());
 
@@ -1135,6 +1027,9 @@ impl Recording {
     ///   read may be found, never *what* counts as an answer to it
     /// - real writes are skipped, so a read is never answered by a mutating event
     /// - this node's own stream only; a read recorded under a different node is still a miss
+    /// - the nearest earlier match wins. Normalized temp-relation names can collide:
+    ///   Elementary's `delete_and_insert` records a one-column delete table and then the insert
+    ///   table, so the earliest match can be the wrong table
     ///
     /// Logs on success: recorded and replayed call order diverged, which is worth seeing even
     /// though it is not fatal.
@@ -1148,9 +1043,9 @@ impl Recording {
     ) -> Option<&'a AdapterCallEvent> {
         let adapter_type = self.adapter_type();
         let already_passed = events.get(..state.segment_start)?;
-        let event = already_passed.iter().find(|event| {
+        let event = already_passed.iter().rfind(|event| {
             let is_real_write =
-                event.semantic_category.is_mutating() && !is_read_only_execute_event(event);
+                event.semantic_category.is_mutating() && !self.is_read_only_execute_event(event);
             !is_real_write
                 && event.method == method
                 && adapter_args_match_for_type(method, &event.args, args, adapter_type)
@@ -1666,6 +1561,59 @@ pub fn validate_replay(
 mod tests {
     use super::*;
     use crate::sql::diff::compare_sql;
+    use crate::time_machine::replay_types::ReplayMode;
+
+    #[test]
+    fn test_semantic_mode_reorders_cte_reads_but_not_writes() {
+        let node_id = "node1";
+        let sql_a = "with a as (select 1) select * from a";
+        let sql_b = "with b as (select 2) select * from b";
+        let make_exec = |seq, sql| {
+            let mut event = make_event(node_id, seq, "execute", SemanticCategory::Write);
+            event.args = serde_json::json!([sql]);
+            event
+        };
+        let recording = make_recording(vec![make_exec(0, sql_a), make_exec(1, sql_b)]);
+        assert_eq!(
+            recording
+                .take_semantic_match(
+                    node_id,
+                    "execute",
+                    &serde_json::json!([sql_b]),
+                    SemanticCategory::Write
+                )
+                .unwrap()
+                .seq,
+            1
+        );
+        assert_eq!(
+            recording
+                .take_semantic_match(
+                    node_id,
+                    "execute",
+                    &serde_json::json!([sql_a]),
+                    SemanticCategory::Write
+                )
+                .unwrap()
+                .seq,
+            0
+        );
+
+        let dml_cte = "with deleted as (delete from t returning *) select count(*) from deleted";
+        let cte_read = "with a as (select 1) select * from a";
+        let recording = make_recording(vec![make_exec(0, dml_cte), make_exec(1, cte_read)]);
+        assert!(
+            recording
+                .take_semantic_match(
+                    node_id,
+                    "execute",
+                    &serde_json::json!([cte_read]),
+                    SemanticCategory::Write
+                )
+                .is_none(),
+            "a data-modifying CTE must remain a write barrier"
+        );
+    }
 
     /// Compare SQL args for execute/run_query methods.
     fn sql_args_match(
@@ -1720,6 +1668,8 @@ mod tests {
         for events in adapter_events_by_node.values_mut() {
             events.sort_by_key(|e| e.seq);
         }
+        let read_only_execute_seqs_by_node =
+            read_only_execute_seqs_by_node(&adapter_events_by_node, AdapterType::Snowflake);
 
         Recording {
             header: RecordingHeader {
@@ -1744,6 +1694,7 @@ mod tests {
             semantic_adapter_state: RwLock::new(HashMap::new()),
             semantic_metadata_state: RwLock::new(HashMap::new()),
             ro_exec_matched: RwLock::new(HashMap::new()),
+            read_only_execute_seqs_by_node,
         }
     }
 
@@ -2453,6 +2404,8 @@ mod tests {
                 .or_default()
                 .push(event);
         }
+        let read_only_execute_seqs_by_node =
+            read_only_execute_seqs_by_node(&adapter_events_by_node, AdapterType::Snowflake);
 
         let recording = Recording {
             header: RecordingHeader {
@@ -2477,6 +2430,7 @@ mod tests {
             semantic_adapter_state: RwLock::new(HashMap::new()),
             semantic_metadata_state: RwLock::new(HashMap::new()),
             ro_exec_matched: RwLock::new(HashMap::new()),
+            read_only_execute_seqs_by_node,
         };
 
         // Request TABLE_B first (out of order by seq, but should match by args)
@@ -2589,6 +2543,67 @@ mod tests {
                 !adapter_args_match_for_type(method, &recorded, &actual, AdapterType::Snowflake),
                 "{method}"
             );
+        }
+    }
+
+    /// Schema probe of a snapshot that selects from an ephemeral model. `marker` is the comment
+    /// that ends the ephemeral select wrapper.
+    fn ephemeral_schema_probe(
+        marker: &str,
+        wrapper_end: &str,
+        predicate: &str,
+    ) -> serde_json::Value {
+        serde_json::json!([format!(
+            "select * from (\n    with snapshot_query as (\n        with __dbt__cte__base as (\nselect 1 as id\n)\n--EPHEMERAL-SELECT-WRAPPER-START\nselect * from (\nselect * from __dbt__cte__base\n{marker}\n{wrapper_end}\n    )\n    select * from snapshot_query\n    ) as __dbt_sbq\n    where {predicate}\n    limit 0\n"
+        )])
+    }
+
+    const SCHEMA_PROBE_METHODS: [&str; 2] =
+        ["get_column_schema_from_query", "get_columns_in_select_sql"];
+
+    #[test]
+    fn test_column_schema_query_matches_ephemeral_wrapper_alias() {
+        // The recording was made before the wrapper ended with `as <model_name>`.
+        let probe = |wrapper_end: &str, predicate: &str| {
+            ephemeral_schema_probe("--EPHEMERAL-SELECT-WRAPPER-END", wrapper_end, predicate)
+        };
+        let recorded = probe(")", "false");
+
+        for adapter_type in [AdapterType::Snowflake, AdapterType::Redshift] {
+            for method in SCHEMA_PROBE_METHODS {
+                for alias in ["my_snapshot", "_leading__double", "\"QUOTED_MODEL\""] {
+                    let actual = probe(&format!(") as {alias}"), "false");
+                    assert_args_match_both_ways_for(adapter_type, method, &recorded, &actual);
+                }
+                let other_predicate = probe(") as my_snapshot", "true");
+                assert!(
+                    !adapter_args_match_for_type(method, &recorded, &other_predicate, adapter_type),
+                    "{adapter_type} {method}: predicate differs"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_column_schema_query_keeps_alias_without_wrapper_marker() {
+        // Without the marker comment, `) as my_snapshot` is part of the query, so the alias is
+        // the only difference and the args must not match.
+        let probe =
+            |wrapper_end: &str| ephemeral_schema_probe("-- other comment", wrapper_end, "false");
+        let recorded = probe(")");
+        let actual = probe(") as my_snapshot");
+
+        for adapter_type in [AdapterType::Snowflake, AdapterType::Redshift] {
+            for method in SCHEMA_PROBE_METHODS {
+                assert!(
+                    !adapter_args_match_for_type(method, &recorded, &actual, adapter_type),
+                    "{adapter_type} {method}: recorded -> actual"
+                );
+                assert!(
+                    !adapter_args_match_for_type(method, &actual, &recorded, adapter_type),
+                    "{adapter_type} {method}: actual -> recorded"
+                );
+            }
         }
     }
 
@@ -2997,6 +3012,251 @@ mod tests {
             adapter_args_match_for_type(method, actual, recorded, adapter_type),
             "{adapter_type} args should match actual -> recorded"
         );
+    }
+
+    #[test]
+    fn test_get_relation_matches_elementary_timestamped_temp_name() {
+        let recorded = serde_json::json!([
+            "ANALYTICS",
+            "ELEMENTARY",
+            "test_abc__schema_baseline__tmp_20240101000000000000"
+        ]);
+        let replayed = serde_json::json!([
+            "ANALYTICS",
+            "ELEMENTARY",
+            "test_abc__schema_baseline__tmp_20240102030405123456"
+        ]);
+        assert_args_match_both_ways_for(
+            AdapterType::Snowflake,
+            "get_relation",
+            &recorded,
+            &replayed,
+        );
+        let legacy_recorded = serde_json::json!([
+            "ANALYTICS",
+            "ELEMENTARY",
+            "test_abc__schema_baseline__tmp_20251230050355346279000"
+        ]);
+        let legacy_replayed = serde_json::json!([
+            "ANALYTICS",
+            "ELEMENTARY",
+            "test_abc__schema_baseline__tmp_20251223070509606295"
+        ]);
+        assert_args_match_both_ways_for(
+            AdapterType::Snowflake,
+            "get_relation",
+            &legacy_recorded,
+            &legacy_replayed,
+        );
+
+        let different_relation = serde_json::json!([
+            "ANALYTICS",
+            "ELEMENTARY",
+            "another_test__schema_baseline__tmp_20240102030405123456"
+        ]);
+        assert!(!adapter_args_match_for_type(
+            "get_relation",
+            &recorded,
+            &different_relation,
+            AdapterType::Snowflake
+        ));
+
+        let recorded_columns = serde_json::json!([{
+            "database": "ANALYTICS",
+            "schema": "ELEMENTARY",
+            "identifier": "test_abc__schema_baseline__tmp_20240101000000000000",
+            "is_table": true
+        }]);
+        let replayed_columns = serde_json::json!([{
+            "database": "ANALYTICS",
+            "schema": "ELEMENTARY",
+            "identifier": "test_abc__schema_baseline__tmp_20240102030405123456",
+            "is_table": true
+        }]);
+        assert_args_match_both_ways_for(
+            AdapterType::Snowflake,
+            "get_columns_in_relation",
+            &recorded_columns,
+            &replayed_columns,
+        );
+        let different_columns = serde_json::json!([{
+            "database": "ANALYTICS",
+            "schema": "ELEMENTARY",
+            "identifier": "another_test__schema_baseline__tmp_20240102030405123456",
+            "is_table": true
+        }]);
+        assert!(!adapter_args_match_for_type(
+            "get_columns_in_relation",
+            &recorded_columns,
+            &different_columns,
+            AdapterType::Snowflake
+        ));
+    }
+
+    #[test]
+    fn test_get_relation_elementary_suffix_requires_valid_timestamp_shape() {
+        let relation =
+            |identifier: &str| serde_json::json!(["ANALYTICS", "ELEMENTARY", identifier]);
+        let recorded = relation("\"TEST_ABC__SCHEMA_BASELINE__TMP_20240101000000000000\"");
+        let replayed = relation("\"TEST_ABC__SCHEMA_BASELINE__TMP_20240102030405123456\"");
+        assert_args_match_both_ways_for(
+            AdapterType::Snowflake,
+            "get_relation",
+            &recorded,
+            &replayed,
+        );
+
+        for invalid in [
+            "\"TEST_ABC__SCHEMA_BASELINE__TMP_2024010100000000000\"",
+            "\"TEST_ABC__SCHEMA_BASELINE__TMP_202401020304051234567\"",
+            "\"TEST_ABC__SCHEMA_BASELINE__TMP_99999999999999999999\"",
+        ] {
+            assert!(!adapter_args_match_for_type(
+                "get_relation",
+                &recorded,
+                &relation(invalid),
+                AdapterType::Snowflake
+            ));
+        }
+    }
+
+    /// Elementary writes 20 digits. BigQuery and Postgres add `%H%M%S%f` (32 digits). Legacy
+    /// Fusion wrote a 9-digit `%f` (23 and 38 digits). All of them match the current forms.
+    #[test]
+    fn test_get_relation_elementary_suffix_matches_each_digit_count() {
+        let timestamp =
+            |first_digit: &str, len: usize| format!("2024{}", first_digit.repeat(len - 4));
+        let relation = |digits: &str, tail: &str| {
+            serde_json::json!(["proj", "elementary", format!("abc__tmp_{digits}{tail}")])
+        };
+
+        for (recorded_len, replayed_len) in [(20, 20), (23, 20), (32, 32), (38, 32)] {
+            for tail in ["", "_extra"] {
+                assert_args_match_both_ways_for(
+                    AdapterType::Bigquery,
+                    "get_relation",
+                    &relation(&timestamp("1", recorded_len), tail),
+                    &relation(&timestamp("2", replayed_len), tail),
+                );
+            }
+        }
+
+        let recorded = relation(&timestamp("1", 32), "");
+        for invalid_len in [19, 21, 22, 24, 31, 33, 37, 39] {
+            assert!(
+                !adapter_args_match_for_type(
+                    "get_relation",
+                    &recorded,
+                    &relation(&timestamp("2", invalid_len), ""),
+                    AdapterType::Bigquery
+                ),
+                "{invalid_len} digits must not match"
+            );
+        }
+        assert!(!adapter_args_match_for_type(
+            "get_relation",
+            &relation(&timestamp("1", 20), "_extra"),
+            &relation(&timestamp("2", 20), "_other"),
+            AdapterType::Bigquery
+        ));
+    }
+
+    /// Elementary's `delete_and_insert` records a one-column delete table and then the insert
+    /// table. Replay pins the clock, so it asks for both under one name that matches each after
+    /// normalization. The backward fallback must return the nearest read.
+    #[test]
+    fn test_semantic_mode_read_fallback_prefers_nearest_temp_relation() {
+        let args = |timestamp: &str| {
+            serde_json::json!([{
+                "database": "proj",
+                "schema": "elementary",
+                "identifier": format!("abc__tmp_{timestamp}")
+            }])
+        };
+        let columns_read = |seq: u32, timestamp: &str, columns: serde_json::Value| {
+            let mut event = make_event(
+                "node1",
+                seq,
+                "get_columns_in_relation",
+                SemanticCategory::MetadataRead,
+            );
+            event.args = args(timestamp);
+            event.result = columns;
+            event
+        };
+        let delete_timestamp = "20240101000000000001";
+        let insert_timestamp = "20240101000000000002";
+        let recording = make_recording(vec![
+            columns_read(0, delete_timestamp, serde_json::json!(["key"])),
+            make_event("node1", 1, "execute", SemanticCategory::Write),
+            columns_read(2, insert_timestamp, serde_json::json!(["key", "value"])),
+            make_event("node1", 3, "execute", SemanticCategory::Write),
+            make_event("node1", 4, "list_schemas", SemanticCategory::MetadataRead),
+        ]);
+        for _ in 0..2 {
+            recording
+                .take_semantic_match("node1", "execute", &empty_args(), SemanticCategory::Write)
+                .unwrap();
+        }
+
+        let read = |timestamp: &str| {
+            recording
+                .take_semantic_match(
+                    "node1",
+                    "get_columns_in_relation",
+                    &args(timestamp),
+                    SemanticCategory::MetadataRead,
+                )
+                .unwrap()
+                .seq
+        };
+        assert_eq!(read("20240203040506123456"), 2);
+        assert_eq!(read(insert_timestamp), 2);
+    }
+
+    #[test]
+    fn test_semantic_mode_matches_timestamped_relations_in_each_segment() {
+        let args = |timestamp: &str| {
+            serde_json::json!([
+                "ANALYTICS",
+                "ELEMENTARY",
+                format!("test_abc__schema_baseline__tmp_{timestamp}")
+            ])
+        };
+        let mut first_read = make_event("node1", 0, "get_relation", SemanticCategory::MetadataRead);
+        first_read.args = args("20240101000000000000");
+        first_read.result = serde_json::json!({"relation": "first"});
+        let first_write = make_event("node1", 1, "execute", SemanticCategory::Write);
+        let mut second_read =
+            make_event("node1", 2, "get_relation", SemanticCategory::MetadataRead);
+        second_read.args = args("20240102030405123456");
+        second_read.result = serde_json::json!({"relation": "second"});
+        let second_write = make_event("node1", 3, "execute", SemanticCategory::Write);
+        let recording = make_recording(vec![first_read, first_write, second_read, second_write]);
+
+        let first = recording
+            .take_semantic_match(
+                "node1",
+                "get_relation",
+                &args("20240203040506123456"),
+                SemanticCategory::MetadataRead,
+            )
+            .unwrap();
+        assert_eq!(first.result, serde_json::json!({"relation": "first"}));
+
+        recording
+            .take_semantic_match("node1", "execute", &empty_args(), SemanticCategory::Write)
+            .unwrap();
+
+        let second = recording
+            .take_semantic_match(
+                "node1",
+                "get_relation",
+                &args("20240203040506123457"),
+                SemanticCategory::MetadataRead,
+            )
+            .unwrap();
+        assert_eq!(second.result, serde_json::json!({"relation": "second"}));
     }
 
     #[test]
@@ -3486,6 +3746,8 @@ mod tests {
         for event in sao_events {
             sao_events_map.insert(event.node_id.clone(), event);
         }
+        let read_only_execute_seqs_by_node =
+            read_only_execute_seqs_by_node(&adapter_events_by_node, AdapterType::Snowflake);
 
         Recording {
             header: RecordingHeader {
@@ -3510,6 +3772,7 @@ mod tests {
             semantic_adapter_state: RwLock::new(HashMap::new()),
             semantic_metadata_state: RwLock::new(HashMap::new()),
             ro_exec_matched: RwLock::new(HashMap::new()),
+            read_only_execute_seqs_by_node,
         }
     }
 

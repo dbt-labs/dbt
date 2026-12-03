@@ -1,6 +1,6 @@
 //! Utility functions for the resolver
 use crate::dbt_project_config::strip_resource_paths_from_ref_path;
-use crate::resolve::resolve_properties::MinimalPropertiesEntry;
+use crate::resolve::properties_index::PropertiesEntry;
 use dbt_adapter::relation::render_effective_relation;
 use dbt_adapter_core::AdapterType;
 use dbt_common::constants::DBT_SNAPSHOTS_DIR_NAME;
@@ -335,7 +335,7 @@ pub fn prepare_package_dependencies(dbt_state: Arc<dbt_schemas::state::DbtState>
 
 /// Register a duplicate resource definition for a model
 pub fn register_duplicate_resource(
-    mpe: &MinimalPropertiesEntry,
+    mpe: &PropertiesEntry,
     node_name: &str,
     node_type: &str,
     duplicate_collector: &mut Vec<FsError>,
@@ -384,7 +384,8 @@ fn generate_database_and_schema<T: InternalDbtNodeAttributes + Clone>(
     node: T,
     adapter_type: AdapterType,
 ) -> FsResult<(String, String, ResolvedQuoting, T)> {
-    let (default_database, default_schema) = (node.database(), node.schema());
+    let (default_database, default_schema) =
+        (node.database().to_string(), node.schema().to_string());
 
     // Generate database name
     let (database, node) = if node.skip_generate_database_name_macro() {
@@ -536,7 +537,7 @@ pub fn update_node_relation_components<T: InternalDbtNodeAttributes + Clone>(
     let ctx = match scopes {
         Some(scopes) => scopes
             .ctx_for(adapter_type, base_ctx)
-            .map_err(|e| e.with_location(node.original_file_path()))?,
+            .map_err(|e| e.with_location(node.original_file_path().to_path_buf()))?,
         None => Cow::Borrowed(base_ctx),
     };
 

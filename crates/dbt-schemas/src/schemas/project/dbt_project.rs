@@ -13,6 +13,7 @@ use dbt_yaml::ShouldBe;
 use dbt_yaml::Spanned;
 use dbt_yaml::UntaggedEnumDeserialize;
 use dbt_yaml::Verbatim;
+use dbt_yaml::value::{FieldTransformer, UnusedKeyCallback};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
@@ -29,6 +30,7 @@ use crate::schemas::serde::FloatOrString;
 use crate::schemas::serde::SpannedStringOrArrayOfStrings;
 use crate::schemas::serde::StringOrArrayOfStrings;
 use crate::schemas::serde::StringOrInteger;
+use crate::schemas::serde::into_typed_dyn;
 
 use super::ProjectDataTestConfig;
 use super::ProjectExposureConfig;
@@ -52,6 +54,10 @@ pub struct ProjectDbtCloudConfig {
     pub defer_env_id: Option<StringOrInteger>,
     #[serde(rename = "state-org-id")]
     pub state_org_id: Option<StringOrInteger>,
+    /// Opt in to resolving `private:` packages with the user's own dbt platform credentials
+    /// when running locally.
+    #[serde(rename = "git-credentials")]
+    pub git_credentials: Option<bool>,
 
     // unsure if any of these other keys are actually used or expected
     pub account_id: Option<StringOrInteger>,
@@ -152,10 +158,6 @@ pub struct DbtProject {
     pub docs_paths: Option<Vec<String>>,
     #[serde(rename = "skill-paths")]
     pub skill_paths: Option<Vec<String>>,
-    /// Directories whose files belong to an experimental, by experimental type. There is no
-    /// default: an experimental reads only the paths a project names for it.
-    #[serde(rename = "experimental-paths")]
-    pub experimental_paths: Option<BTreeMap<String, Vec<String>>>,
     #[serde(rename = "target-path")]
     pub target_path: Option<TargetPath>,
     #[serde(rename = "log-path")]
@@ -231,7 +233,6 @@ impl Default for DbtProject {
             check_paths: None,
             docs_paths: None,
             skill_paths: None,
-            experimental_paths: None,
             target_path: None,
             log_path: None,
             packages_install_path: None,
@@ -275,7 +276,22 @@ impl DbtProject {
     /// Non-generic on purpose: crates that call this share one compiled copy
     /// of `DbtProject`'s deserializer instead of each instantiating their own.
     pub fn from_yml_value(value: dbt_yaml::Value) -> Result<Self, dbt_yaml::Error> {
-        value.into_typed(|_, _, _| {}, |_| Ok(None))
+        Self::from_yml_value_with(value, &mut |_, _, _| {}, &mut |_| Ok(None))
+    }
+
+    /// Deserializes a `dbt_project.yml` value. Keys no field accepts go to
+    /// `unused_key_callback`, and every value goes through `field_transformer`
+    /// first (this is where the loader renders Jinja).
+    ///
+    /// Non-generic on purpose, like [`Self::from_yml_value`]: the callbacks are
+    /// `dyn`, so every caller shares the one copy of `DbtProject`'s
+    /// deserializer compiled here.
+    pub fn from_yml_value_with(
+        value: dbt_yaml::Value,
+        unused_key_callback: UnusedKeyCallback<'_>,
+        field_transformer: FieldTransformer<'_>,
+    ) -> Result<Self, dbt_yaml::Error> {
+        into_typed_dyn(value, unused_key_callback, field_transformer)
     }
 
     pub fn get_project_id(&self) -> String {
@@ -307,17 +323,6 @@ impl DbtProject {
         .flatten()
         .cloned()
         .collect()
-    }
-
-    /// Every directory dbt itself reads files from: the resource paths, `check-paths`,
-    /// `docs-paths`, `asset-paths` and `skill-paths`.
-    pub fn all_dbt_paths(&self) -> Vec<String> {
-        let mut paths = self.all_source_paths();
-        for configured in [&self.check_paths, &self.docs_paths, &self.asset_paths] {
-            paths.extend(configured.iter().flatten().cloned());
-        }
-        paths.extend(self.skill_paths_or_default());
-        paths
     }
 
     /// `skill-paths`, falling back to the default of `skills/`.
@@ -538,7 +543,6 @@ mod tests {
             check_paths: Some(vec![]),
             docs_paths: Some(vec![]),
             skill_paths: Some(vec![]),
-            experimental_paths: None,
             target_path: Some(TargetPath::Target),
             log_path: Some(LogPath::Logs),
             packages_install_path: Some("packages".to_string()),

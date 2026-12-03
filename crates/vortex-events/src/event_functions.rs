@@ -137,6 +137,8 @@ impl DiscreteEventEmitter for DefaultEventEmitter {
             //  enrichment - toggle enrichment of message by vortex
             enrichment: None,
             common_context: None,
+            //  node_count - only provided on invocation_end
+            node_count: 0,
         };
 
         let _ = log_proto(message);
@@ -175,6 +177,7 @@ pub fn build_result_string(result: &FsResult<()>) -> String {
 pub fn invocation_end_event(
     invocation_id: String,
     result_string: String,
+    node_count: i32,
     dbt_distribution: &str,
     shutdown: bool,
 ) {
@@ -205,6 +208,8 @@ pub fn invocation_end_event(
         //  enrichment - toggle enrichment of message by vortex
         enrichment: None,
         common_context: None,
+        //  node_count - selected nodes the run executes, not counting ephemeral models
+        node_count,
     };
 
     if shutdown {
@@ -242,7 +247,7 @@ pub fn run_model_event(
     execution_metrics: Option<ExecutionMetrics>,
 ) {
     let unique_id = node.unique_id();
-    let Some(stat) = run_stats.read_sync(&unique_id, |_, stat| stat.clone()) else {
+    let Some(stat) = run_stats.read_sync(unique_id, |_, stat| stat.clone()) else {
         // Seeds are expected to not have stats. Any other node type missing
         // stats indicates a bug (see PR #9146 regression).
         debug_assert!(
@@ -311,10 +316,6 @@ pub fn run_model_event(
         invocation_id,
         // REQUIRED  event_id - unique identifier for this event (uuid)
         event_id: Uuid::new_v4().to_string(),
-        // Numerical index of the model being run in this invocation
-        index: 0,
-        // Total number of models being run in this invocation
-        total: 0,
         // the time it took for a model to execute in seconds
         execution_time: stat.get_duration().as_secs_f64(),
         // success or failure status of that model's run
@@ -361,6 +362,13 @@ pub fn run_model_event(
         bytes_processed: execution_metrics.and_then(|m| m.bytes_processed),
         bytes_billed: execution_metrics.and_then(|m| m.bytes_billed),
         slot_ms: execution_metrics.and_then(|m| m.slot_ms),
+        // Not reported from here.
+        adapter_type: String::new(),
+        store_failures: false,
+        has_constraints: false,
+        has_cross_project_ref: false,
+        has_deferred_ref: false,
+        static_analysis: String::new(),
     };
 
     let _ = log_proto(message);

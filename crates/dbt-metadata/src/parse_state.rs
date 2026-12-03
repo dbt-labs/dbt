@@ -1,50 +1,40 @@
-//! Pure-Rust parquet-backed incremental parse cache.
-//!
-//! Replaces `duckdb_incremental.rs` with zero runtime dependencies on DuckDB / adbc.
+//! The parse metadata on disk: parquet files that the index, the information schema and the
+//! parse-time checks read. This module writes them. Nothing reads them back to skip a parse.
 //!
 //! # Layout
 //!
 //! ```text
-//! target/parse_state/
-//!   project.parquet              — project-level key/value pairs (profile, vars, deps, kinds, …)
-//!   filestamps.parquet           — per-package file timestamps
+//! target/private/metadata/parse/
+//!   generation.parquet           — one row, written when every node is saved
+//!   resolver_state.parquet       — one row: vars, env vars, git state, packages, quoting
 //!   alive.parquet                — snapshot of all currently-alive unique_ids
 //!   nodes/v1_0.parquet           — base epoch (or compacted)
 //!   nodes/v1_1.parquet           — delta epoch
 //!   nodes/v1_2.parquet           …
+//!   columns/, test_metadata/     — epochs of the columns and the test metadata
 //! ```
 //!
 //! # Epoch append strategy for nodes
 //!
 //! - Cold start (`changed_nodes = None`) or full-rewrite: write `nodes/0.parquet`,
-//!   delete all other epoch files.
+//!   delete all other epoch files. The CLI always saves this way.
 //! - Incremental (`changed_nodes = Some(set)`): write a new `nodes/N.parquet`
-//!   with only the changed rows.
+//!   with only the changed rows. Only the LSP saves this way.
 //! - Read: collect all epoch files in order, latest epoch wins by `unique_id`.
 //! - Compact: when delta row count > 10% of alive nodes OR file count > 8,
 //!   merge all into `nodes/0.parquet` and delete the rest.
 //!
-//! # Liveness invariant
+//! # Liveness
 //!
-//! A node is alive if and only if its `unique_id` appears in the latest-epoch-wins
-//! merge of all epoch files. There are no tombstones. This is safe because any event
-//! that can delete a node (file deleted, `.yml` changed, macro changed, config changed)
-//! triggers a FullParse, which rewrites `nodes/0.parquet` from scratch containing only
-//! the currently-alive nodes. Absence from the merged view means the node was deleted.
-//! The incremental path (delta epochs) is only taken when a model/analysis `.sql` file
-//! changes — a 1:1 mapping to a single node — so no deletion can occur on that path.
-//!
-//! # No SQL, no DuckDB
-//!
-//! All filtering and graph traversal that used SQL is done in Rust over the
-//! deserialized row vectors.
+//! `alive.parquet` lists the nodes that exist. A node that is in an epoch file and not in
+//! `alive.parquet` was deleted.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::Instant,
 };
 
 // ── timing helper (enabled via DBT_PP_TIMING=1) ───────────────────────────────
@@ -58,24 +48,20 @@ fn t(label: &str, start: Instant) {
 }
 
 use arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
-use dbt_common::path::DbtPath;
 use parquet::arrow::{ProjectionMask, arrow_reader::ParquetRecordBatchReaderBuilder};
 use serde::{Deserialize, Serialize};
 
 use dbt_schemas::{
     schemas::{
-        DbtAnalysis, DbtCheck, DbtExposure, DbtFunction, DbtModel, DbtSeed, DbtSnapshot, DbtSource,
-        DbtTest, DbtUnitTest, Nodes,
+        DbtSource, DbtTest, Nodes,
         common::ConstraintType,
-        macros::{DbtDocsMacro, DbtMacro, MacroArgument},
-        manifest::{DbtMetric, DbtOperation, DbtSavedQuery, DbtSemanticModel},
+        macros::{DbtDocsMacro, DbtMacro},
+        manifest::DbtOperation,
         nodes::{DbtGroup, InternalDbtNodeAttributes},
         packages::{DbtPackageLock, DbtPackagesLock},
     },
-    state::{DbtPackage, Macros, ManifestPathConfig, Operations, ResourcePathKind},
+    state::{DbtPackage, Macros, Operations},
 };
-
-use crate::partial_parse::PackageSnapshot;
 
 // ── constants ─────────────────────────────────────────────────────────────────
 
@@ -100,10 +86,6 @@ pub(crate) fn resolver_state_path(dir: &Path) -> PathBuf {
     dir.join("resolver_state.parquet")
 }
 
-fn filestamps_path(dir: &Path) -> PathBuf {
-    dir.join("filestamps.parquet")
-}
-
 pub(crate) fn nodes_dir(dir: &Path) -> PathBuf {
     dir.join("nodes")
 }
@@ -125,21 +107,9 @@ fn existing_epochs(dir: &Path) -> Vec<u32> {
         .collect()
 }
 
-/// Returns `(epoch_number, path)` pairs for the nodes directory.
-pub(crate) fn existing_epoch_paths(dir: &Path) -> Vec<(u32, PathBuf)> {
-    let prefix = version_prefix();
-    dbt_metadata_parquet::epoch_io::existing_epochs(&nodes_dir(dir), &prefix)
-}
-
 fn next_epoch(dir: &Path) -> u32 {
     let prefix = version_prefix();
     dbt_metadata_parquet::epoch_io::next_epoch(&nodes_dir(dir), &prefix)
-}
-
-pub(crate) fn system_time_to_nanos(t: SystemTime) -> u64 {
-    t.duration_since(UNIX_EPOCH)
-        .unwrap_or(Duration::ZERO)
-        .as_nanos() as u64
 }
 
 // ── row types (Serialize + Deserialize → serde_arrow) ────────────────────────
@@ -151,17 +121,11 @@ pub(crate) fn system_time_to_nanos(t: SystemTime) -> u64 {
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct GenerationRow {
     pub ingested_at: i64,
-    pub version: String,
     pub dbt_version: String,
     pub project_name: String,
     pub adapter_type: String,
     pub vars_json: String,
     pub env_vars_json: String,
-    pub profile_hash: String,
-    pub profile_file_hash: String,
-    pub project_file_hash: String,
-    pub cli_vars_hash: String,
-    pub packages_lock_hash: String,
 }
 
 /// Single-row record written every parse (cold and incremental). Contains resolver
@@ -169,37 +133,17 @@ pub struct GenerationRow {
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct ResolverStateRow {
     pub ingested_at: i64,
-    pub dbt_profile_json: String,
     pub vars_json: String,
     pub env_vars_json: String,
-    pub get_relation_calls_json: String,
-    pub get_columns_in_relation_calls_json: String,
-    pub patterned_dangling_sources_json: String,
-    pub nodes_with_resolution_errors_json: String,
-    pub nodes_with_access_errors_json: String,
-    pub operations_json: String,
-    pub selectors_json: String,
     pub git_sha: String,
     pub git_branch: String,
     pub git_is_dirty: i32,
-    pub pkg_deps_json: String,
     pub pkg_kinds_json: String,
     #[serde(default)]
-    pub pkg_manifest_path_configs_json: String,
-    #[serde(default)]
     pub pkg_lock_json: String,
-    pub any_uses_graph: i32,
-}
-
-#[derive(Serialize, Deserialize, Clone)]
-struct FilestampRow {
-    package_name: String,
-    package_root: String,
-    path_kind: String,
-    path: String,
-    mtime_ns: i64,
+    /// The root project's resolved `quoting`, as JSON. Empty for state written before it was recorded.
     #[serde(default)]
-    ingested_at: i64,
+    pub quoting_json: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -213,17 +157,9 @@ pub(crate) struct NodeRow {
     pub fqn: Vec<String>,
     pub tags: Vec<String>,
     pub depends_on: Vec<String>,
-    pub uses_graph: i32,
     pub materialization: String,
     pub payload: String,
     pub ingested_at: i64,
-    pub extended_model: i32,
-    // Macro-only columns: fields that have #[serde(skip*)] so they are absent from the
-    // JSON payload. Non-macro rows carry empty string defaults and ignore these on read.
-    pub macro_arguments_json: String, // JSON array of MacroArgument — "" for non-macros
-    pub macro_span_json: String,      // JSON-encoded Span (all 6 fields) — "" if absent
-    pub macro_name_span_json: String, // JSON-encoded macro_name_span — "" if absent
-    pub macro_absolute_path: String,  // absolute_path as lossy UTF-8 string — "" if absent
     // Promoted fields: redundant indexes into payload for DuckDB filter pushdown.
     // Nullable (Option) — backward-compatible with old epoch files (serde_arrow reads NULL).
     pub description: Option<String>,
@@ -237,24 +173,6 @@ pub(crate) struct NodeRow {
     pub identifier: Option<String>,
 }
 
-/// Index-only view of NodeRow — columns needed for selector evaluation, excluding `payload`.
-/// Used by resolve_unique_ids_from_index with column projection so the
-/// payload column bytes are never read from disk.
-#[derive(Deserialize)]
-pub(crate) struct NodeIndexRow {
-    pub unique_id: String,
-    pub original_path: String,
-    pub resource_type: String,
-    pub name: String,
-    pub package_name: String,
-    pub fqn: Vec<String>,
-    pub tags: Vec<String>,
-    pub depends_on: Vec<String>,
-    /// Kept for future lazy-load logic that distinguishes ephemeral / view materializations.
-    #[allow(dead_code)]
-    pub materialization: String,
-}
-
 // ── parquet read/write helpers ─────────────────────────────────────────────────
 
 fn str_field(name: &str) -> FieldRef {
@@ -263,10 +181,6 @@ fn str_field(name: &str) -> FieldRef {
 
 fn i32_field(name: &str) -> FieldRef {
     Arc::new(Field::new(name, DataType::Int32, false))
-}
-
-fn i64_field(name: &str) -> FieldRef {
-    Arc::new(Field::new(name, DataType::Int64, false))
 }
 
 fn timestamp_micros_field(name: &str) -> FieldRef {
@@ -289,52 +203,25 @@ fn read_rows<T: serde::de::DeserializeOwned>(path: &Path) -> Vec<T> {
 fn generation_fields() -> Vec<FieldRef> {
     vec![
         timestamp_micros_field("ingested_at"),
-        str_field("version"),
         str_field("dbt_version"),
         str_field("project_name"),
         str_field("adapter_type"),
         str_field("vars_json"),
         str_field("env_vars_json"),
-        str_field("profile_hash"),
-        str_field("profile_file_hash"),
-        str_field("project_file_hash"),
-        str_field("cli_vars_hash"),
-        str_field("packages_lock_hash"),
     ]
 }
 
 fn resolver_state_fields() -> Vec<FieldRef> {
     vec![
         timestamp_micros_field("ingested_at"),
-        str_field("dbt_profile_json"),
         str_field("vars_json"),
         str_field("env_vars_json"),
-        str_field("get_relation_calls_json"),
-        str_field("get_columns_in_relation_calls_json"),
-        str_field("patterned_dangling_sources_json"),
-        str_field("nodes_with_resolution_errors_json"),
-        str_field("nodes_with_access_errors_json"),
-        str_field("operations_json"),
-        str_field("selectors_json"),
         str_field("git_sha"),
         str_field("git_branch"),
         i32_field("git_is_dirty"),
-        str_field("pkg_deps_json"),
         str_field("pkg_kinds_json"),
-        str_field("pkg_manifest_path_configs_json"),
         str_field("pkg_lock_json"),
-        i32_field("any_uses_graph"),
-    ]
-}
-
-fn filestamp_fields() -> Vec<FieldRef> {
-    vec![
-        str_field("package_name"),
-        str_field("package_root"),
-        str_field("path_kind"),
-        str_field("path"),
-        i64_field("mtime_ns"),
-        timestamp_micros_field("ingested_at"),
+        str_field("quoting_json"),
     ]
 }
 
@@ -361,15 +248,9 @@ fn node_fields() -> Vec<FieldRef> {
         list_str_field("fqn"),
         list_str_field("tags"),
         list_str_field("depends_on"),
-        i32_field("uses_graph"),
         str_field("materialization"),
         str_field("payload"),
         timestamp_micros_field("ingested_at"),
-        i32_field("extended_model"),
-        str_field("macro_arguments_json"),
-        str_field("macro_span_json"),
-        str_field("macro_name_span_json"),
-        str_field("macro_absolute_path"),
         nullable_str_field("description"),
         nullable_str_field("database"),
         nullable_str_field("schema"),
@@ -393,11 +274,6 @@ where
     let fqn = c.fqn.clone();
     let tags = c.tags.clone();
     let depends_on = b.depends_on.nodes.clone();
-    let uses_graph = if c.raw_code.as_deref().unwrap_or("").contains("graph") {
-        1
-    } else {
-        0
-    };
     let materialization = b.materialized.to_string();
     let mut payload = serde_json::to_value(node).unwrap_or_default();
     if let Some(subject) = node
@@ -447,10 +323,8 @@ where
         fqn,
         tags,
         depends_on,
-        uses_graph,
         materialization,
         payload,
-        extended_model: node.is_extended_model() as i32,
         description,
         database,
         schema,
@@ -502,11 +376,6 @@ fn node_row_from_group(uid: &str, node: &DbtGroup, is_disabled: i32) -> NodeRow 
     let fqn = c.fqn.clone();
     let tags = c.tags.clone();
     let depends_on = node.__base_attr__.depends_on.nodes.clone();
-    let uses_graph = if c.raw_code.as_deref().unwrap_or("").contains("graph") {
-        1
-    } else {
-        0
-    };
     let payload = serde_json::to_string(node).unwrap_or_else(|_| "{}".into());
     NodeRow {
         unique_id: uid.to_string(),
@@ -518,7 +387,6 @@ fn node_row_from_group(uid: &str, node: &DbtGroup, is_disabled: i32) -> NodeRow 
         fqn,
         tags,
         depends_on,
-        uses_graph,
         payload,
         ..Default::default()
     }
@@ -526,25 +394,7 @@ fn node_row_from_group(uid: &str, node: &DbtGroup, is_disabled: i32) -> NodeRow 
 
 fn node_row_from_macro(uid: &str, node: &DbtMacro, is_disabled: i32) -> NodeRow {
     let depends_on = node.depends_on.macros.clone();
-    let uses_graph = if node.macro_sql.contains("graph") {
-        1
-    } else {
-        0
-    };
     let payload = serde_json::to_string(node).unwrap_or_else(|_| "{}".into());
-    let macro_arguments_json =
-        serde_json::to_string(&node.arguments).unwrap_or_else(|_| "[]".into());
-    let macro_span_json = node
-        .span
-        .as_ref()
-        .and_then(|s| serde_json::to_string(s).ok())
-        .unwrap_or_default();
-    let macro_name_span_json = node
-        .macro_name_span
-        .as_ref()
-        .and_then(|s| serde_json::to_string(s).ok())
-        .unwrap_or_default();
-    let macro_absolute_path = node.absolute_path.to_string_lossy().to_string();
     NodeRow {
         unique_id: uid.to_string(),
         is_disabled,
@@ -555,12 +405,7 @@ fn node_row_from_macro(uid: &str, node: &DbtMacro, is_disabled: i32) -> NodeRow 
         fqn: vec![],
         tags: vec![],
         depends_on,
-        uses_graph,
         payload,
-        macro_arguments_json,
-        macro_span_json,
-        macro_name_span_json,
-        macro_absolute_path,
         ..Default::default()
     }
 }
@@ -805,24 +650,6 @@ fn compact(dir: &Path) {
 
 // ── read all node rows (latest-epoch wins) ────────────────────────────────────
 
-fn read_node_rows(dir: &Path) -> Vec<NodeRow> {
-    let epochs = existing_epochs(dir);
-    if epochs.is_empty() {
-        return vec![];
-    }
-    if epochs.len() == 1 {
-        return read_rows(&node_epoch_path(dir, epochs[0]));
-    }
-    // Multiple epochs: latest wins.
-    let mut by_id: HashMap<String, NodeRow> = HashMap::new();
-    for epoch in &epochs {
-        for row in read_rows::<NodeRow>(&node_epoch_path(dir, *epoch)) {
-            by_id.insert(row.unique_id.clone(), row);
-        }
-    }
-    by_id.into_values().collect()
-}
-
 /// Minimal projected read: just unique_id + ingested_at, no payload.
 fn read_ingested_at(dir: &Path) -> HashMap<String, i64> {
     #[derive(Deserialize)]
@@ -866,34 +693,24 @@ fn read_ingested_at(dir: &Path) -> HashMap<String, i64> {
 
 pub struct SaveArgs<'a> {
     pub out_dir: &'a Path,
-    pub version: u32,
     pub dbt_version: &'a str,
     pub project_name: &'a str,
     pub adapter_type: &'a str,
-    pub profile_hash: &'a str,
-    pub profile_file_hash: &'a str,
-    pub project_file_hash: &'a str,
-    pub cli_vars_hash: &'a str,
-    /// blake3 hash of `package-lock.yml`. Empty string when no lock file exists.
-    pub packages_lock_hash: &'a str,
-    pub dbt_profile_json: &'a str,
     pub vars_json: &'a str,
     pub env_vars_json: &'a str,
-    pub get_relation_calls_json: &'a str,
-    pub get_columns_in_relation_calls_json: &'a str,
-    pub patterned_dangling_sources_json: &'a str,
-    pub nodes_with_resolution_errors_json: &'a str,
-    pub nodes_with_access_errors_json: &'a str,
+    /// The on-run-start and on-run-end operations. Their rows are written with the nodes'.
     pub operations_json: &'a str,
+    /// [`pkg_kinds_json`] of the project's packages.
+    pub pkg_kinds_json: &'a str,
     /// [`pkg_lock_json`] of `package-lock.yml`.
     pub pkg_lock_json: &'a str,
-    pub packages: &'a [PackageSnapshot],
+    /// The root project's resolved `quoting`, as JSON.
+    pub quoting_json: &'a str,
     pub nodes: &'a Nodes,
     pub disabled_nodes: &'a Nodes,
     pub macros: &'a Macros,
     pub changed_nodes: Option<&'a HashSet<String>>,
     pub ingested_at: i64,
-    pub selectors_json: &'a str,
     pub git_sha: &'a str,
     pub git_branch: &'a str,
     pub git_is_dirty: bool,
@@ -910,30 +727,18 @@ impl<'a> SaveArgs<'a> {
     pub fn test_default(out_dir: &'a Path) -> Self {
         SaveArgs {
             out_dir,
-            version: 0,
             dbt_version: "",
             project_name: "",
             adapter_type: "",
-            profile_hash: "",
-            profile_file_hash: "",
-            project_file_hash: "",
-            cli_vars_hash: "",
-            packages_lock_hash: "",
-            dbt_profile_json: "{}",
             vars_json: "{}",
             env_vars_json: "{}",
-            get_relation_calls_json: "{}",
-            get_columns_in_relation_calls_json: "{}",
-            patterned_dangling_sources_json: "{}",
-            nodes_with_resolution_errors_json: "[]",
-            nodes_with_access_errors_json: "[]",
             operations_json: "{\"on_run_start\":[],\"on_run_end\":[]}",
+            pkg_kinds_json: "{}",
             pkg_lock_json: "{}",
-            selectors_json: "",
+            quoting_json: "",
             git_sha: "",
             git_branch: "",
             git_is_dirty: false,
-            packages: &[],
             nodes: EMPTY_NODES.get_or_init(Nodes::default),
             disabled_nodes: EMPTY_NODES.get_or_init(Nodes::default),
             macros: EMPTY_MACROS.get_or_init(Macros::default),
@@ -972,7 +777,8 @@ fn push_column_rows(
                 serde_json::to_string(&col.meta).ok()
             },
             tags: col.tags.clone(),
-            granularity: None,
+            granularity: col.granularity.as_ref().map(|g| g.to_string()),
+            quote: col.quote,
             ingested_at,
         });
     }
@@ -1061,58 +867,10 @@ pub fn save(args: &SaveArgs<'_>) -> Result<(), String> {
     let dir = cache_dir(args.out_dir);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
 
-    // ── filestamps + pkg_deps/pkg_kinds ─────────────────────────────────────────
-    let mut filestamp_rows: Vec<FilestampRow> = Vec::new();
-    let mut pkg_deps_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut pkg_kinds_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut pkg_manifest_path_configs: BTreeMap<String, ManifestPathConfig> = BTreeMap::new();
-    for pkg in args.packages {
-        pkg_manifest_path_configs
-            .insert(pkg.package_name.clone(), pkg.manifest_path_config.clone());
-        for dep in &pkg.dependencies {
-            pkg_deps_map
-                .entry(pkg.package_name.clone())
-                .or_default()
-                .insert(dep.clone());
-        }
-        for (path_kind, entries) in &pkg.all_paths {
-            let kind_str = serde_json::to_string(path_kind)
-                .unwrap_or_default()
-                .trim_matches('"')
-                .to_string();
-            pkg_kinds_map
-                .entry(pkg.package_name.clone())
-                .or_default()
-                .insert(kind_str.clone());
-            for (path, mtime_ns) in entries {
-                filestamp_rows.push(FilestampRow {
-                    package_name: pkg.package_name.clone(),
-                    package_root: pkg.package_root_path.clone(),
-                    path_kind: kind_str.clone(),
-                    path: path.clone(),
-                    mtime_ns: *mtime_ns as i64,
-                    ingested_at: args.ingested_at,
-                });
-            }
-        }
-    }
-
-    let tfs = Instant::now();
-    write_rows_with_fields(&filestamps_path(&dir), &filestamp_fields(), &filestamp_rows);
-    t(
-        &format!("write filestamps.parquet ({} rows)", filestamp_rows.len()),
-        tfs,
-    );
-
-    let pkg_deps_json = serde_json::to_string(&pkg_deps_map).unwrap_or_else(|_| "{}".into());
-    let pkg_kinds_json = serde_json::to_string(&pkg_kinds_map).unwrap_or_else(|_| "{}".into());
-    let pkg_manifest_path_configs_json =
-        serde_json::to_string(&pkg_manifest_path_configs).unwrap_or_else(|_| "{}".into());
-
     // ── nodes ─────────────────────────────────────────────────────────────────
     let nf_fields = node_fields();
 
-    let any_uses_graph = match args.changed_nodes {
+    match args.changed_nodes {
         None => {
             // Cold start: write epoch 0, remove any delta epochs.
             let tc = Instant::now();
@@ -1126,7 +884,6 @@ pub fn save(args: &SaveArgs<'_>) -> Result<(), String> {
                 r.ingested_at = args.ingested_at;
             }
             t(&format!("collect_all_rows ({} rows)", all_rows.len()), tc);
-            let any_uses_graph = all_rows.iter().any(|r| r.uses_graph != 0);
             let total = all_rows.len();
             let tw = Instant::now();
             write_rows_with_fields(&node_epoch_path(&dir, 0), &nf_fields, &all_rows);
@@ -1145,21 +902,13 @@ pub fn save(args: &SaveArgs<'_>) -> Result<(), String> {
                 &generation_fields(),
                 &[GenerationRow {
                     ingested_at: args.ingested_at,
-                    version: args.version.to_string(),
                     dbt_version: args.dbt_version.to_string(),
                     project_name: args.project_name.to_string(),
                     adapter_type: args.adapter_type.to_string(),
                     vars_json: args.vars_json.to_string(),
                     env_vars_json: args.env_vars_json.to_string(),
-                    profile_hash: args.profile_hash.to_string(),
-                    profile_file_hash: args.profile_file_hash.to_string(),
-                    project_file_hash: args.project_file_hash.to_string(),
-                    cli_vars_hash: args.cli_vars_hash.to_string(),
-                    packages_lock_hash: args.packages_lock_hash.to_string(),
                 }],
             );
-
-            any_uses_graph
         }
         Some(changed) => {
             // Approximate total rows (excludes groups/macros in nodes, but close enough for a threshold).
@@ -1197,7 +946,6 @@ pub fn save(args: &SaveArgs<'_>) -> Result<(), String> {
                     };
                 }
                 t(&format!("collect_all_rows ({} rows)", all_rows.len()), tc);
-                let any_uses_graph = all_rows.iter().any(|r| r.uses_graph != 0);
                 let total = all_rows.len();
                 let tw = Instant::now();
                 write_rows_with_fields(&node_epoch_path(&dir, 0), &nf_fields, &all_rows);
@@ -1208,7 +956,6 @@ pub fn save(args: &SaveArgs<'_>) -> Result<(), String> {
                 for epoch in existing_epochs(&dir).into_iter().filter(|&e| e != 0) {
                     fs::remove_file(node_epoch_path(&dir, epoch)).ok();
                 }
-                any_uses_graph
             } else {
                 let tc = Instant::now();
                 let mut delta =
@@ -1218,7 +965,6 @@ pub fn save(args: &SaveArgs<'_>) -> Result<(), String> {
                     r.ingested_at = args.ingested_at;
                 }
                 t(&format!("collect_delta_rows ({} rows)", delta.len()), tc);
-                let any_uses_graph = delta.iter().any(|r| r.uses_graph != 0);
                 let tw = Instant::now();
                 write_rows_with_fields(&node_epoch_path(&dir, epoch), &nf_fields, &delta);
                 t(
@@ -1234,10 +980,9 @@ pub fn save(args: &SaveArgs<'_>) -> Result<(), String> {
                 ) {
                     compact(&dir);
                 }
-                any_uses_graph
             }
         }
-    };
+    }
     // ── resolver_state ────────────────────────────────────────────────────────
     let tr = Instant::now();
     write_rows_with_fields(
@@ -1245,24 +990,14 @@ pub fn save(args: &SaveArgs<'_>) -> Result<(), String> {
         &resolver_state_fields(),
         &[ResolverStateRow {
             ingested_at: args.ingested_at,
-            dbt_profile_json: args.dbt_profile_json.to_string(),
             vars_json: args.vars_json.to_string(),
             env_vars_json: args.env_vars_json.to_string(),
-            get_relation_calls_json: args.get_relation_calls_json.to_string(),
-            get_columns_in_relation_calls_json: args.get_columns_in_relation_calls_json.to_string(),
-            patterned_dangling_sources_json: args.patterned_dangling_sources_json.to_string(),
-            nodes_with_resolution_errors_json: args.nodes_with_resolution_errors_json.to_string(),
-            nodes_with_access_errors_json: args.nodes_with_access_errors_json.to_string(),
-            operations_json: args.operations_json.to_string(),
-            selectors_json: args.selectors_json.to_string(),
             git_sha: args.git_sha.to_string(),
             git_branch: args.git_branch.to_string(),
             git_is_dirty: args.git_is_dirty as i32,
-            pkg_deps_json,
-            pkg_kinds_json,
-            pkg_manifest_path_configs_json,
+            pkg_kinds_json: args.pkg_kinds_json.to_string(),
             pkg_lock_json: args.pkg_lock_json.to_string(),
-            any_uses_graph: any_uses_graph as i32,
+            quoting_json: args.quoting_json.to_string(),
         }],
     );
     t("write resolver_state.parquet", tr);
@@ -1277,13 +1012,35 @@ pub fn save(args: &SaveArgs<'_>) -> Result<(), String> {
         args.ingested_at,
     );
     let alive_path = dir.join("alive.parquet");
-    if let Err(e) = dbt_metadata_parquet::parse_alive::write_alive(&alive_path, &alive_rows) {
-        eprintln!("[warning] Failed to write alive.parquet: {e}");
+    // Delta saves may contain only a selector's dependency closure. Preserve
+    // other live nodes, and remove prior rows only for ids this delta replaces.
+    let alive_rows = if let Some(changed) = args.changed_nodes {
+        dbt_metadata_parquet::parse_alive::read_alive_snapshot(&alive_path)
+            .map_err(|error| error.to_string())?
+            .map(|prior| {
+                let mut by_id: BTreeMap<_, _> = prior
+                    .into_iter()
+                    .filter(|row| !changed.contains(&row.unique_id))
+                    .map(|row| (row.unique_id.clone(), row))
+                    .collect();
+                by_id.extend(
+                    alive_rows
+                        .into_iter()
+                        .map(|row| (row.unique_id.clone(), row)),
+                );
+                by_id.into_values().collect::<Vec<_>>()
+            })
+    } else {
+        Some(alive_rows)
+    };
+    if let Some(alive_rows) = alive_rows {
+        dbt_metadata_parquet::parse_alive::write_alive(&alive_path, &alive_rows)
+            .map_err(|error| error.to_string())?;
+        t(
+            &format!("write alive.parquet ({} rows)", alive_rows.len()),
+            ta,
+        );
     }
-    t(
-        &format!("write alive.parquet ({} rows)", alive_rows.len()),
-        ta,
-    );
 
     // ── parse/columns ─────────────────────────────────────────────────────────
     let tc = Instant::now();
@@ -1320,364 +1077,13 @@ pub fn save(args: &SaveArgs<'_>) -> Result<(), String> {
     }
     t("write parse/test_metadata", tt);
 
-    // Clean up legacy pkg_deps.parquet / pkg_kinds.parquet if still present.
+    // Clean up files that are not written any more, if still present.
     let _ = fs::remove_file(dir.join("pkg_deps.parquet"));
     let _ = fs::remove_file(dir.join("pkg_kinds.parquet"));
+    let _ = fs::remove_file(dir.join("filestamps.parquet"));
 
     t("save total", t0);
     Ok(())
-}
-
-// ── load ──────────────────────────────────────────────────────────────────────
-
-pub struct LoadedState {
-    pub version: u32,
-    pub dbt_version: String,
-    pub profile_hash: String,
-    pub profile_file_hash: String,
-    pub project_file_hash: String,
-    pub cli_vars_hash: String,
-    pub packages_lock_hash: String,
-    pub dbt_profile_json: String,
-    pub vars_json: String,
-    pub env_vars_json: String,
-    pub get_relation_calls_json: String,
-    pub get_columns_in_relation_calls_json: String,
-    pub patterned_dangling_sources_json: String,
-    pub nodes_with_resolution_errors_json: String,
-    pub nodes_with_access_errors_json: String,
-    pub operations_json: String,
-    pub packages: Vec<PackageSnapshot>,
-    pub nodes: Nodes,
-    pub disabled_nodes: Nodes,
-    pub docs_macros: BTreeMap<String, DbtDocsMacro>,
-    pub any_uses_graph: bool,
-    pub selectors_json: String,
-    pub git_sha: String,
-    pub git_branch: String,
-    pub git_is_dirty: bool,
-}
-
-pub fn peek_any_uses_graph(out_dir: &Path) -> bool {
-    let dir = cache_dir(out_dir);
-    let rows: Vec<ResolverStateRow> = read_rows(&resolver_state_path(&dir));
-    rows.first().map(|r| r.any_uses_graph != 0).unwrap_or(false)
-}
-
-pub fn load(out_dir: &Path) -> Option<LoadedState> {
-    load_filtered(out_dir, None)
-}
-
-pub fn load_filtered(
-    out_dir: &Path,
-    allowed_kinds: Option<&HashSet<&'static str>>,
-) -> Option<LoadedState> {
-    load_filtered_with_unique_ids(out_dir, allowed_kinds, None)
-}
-
-pub fn load_filtered_with_unique_ids(
-    out_dir: &Path,
-    allowed_kinds: Option<&HashSet<&'static str>>,
-    allowed_unique_ids: Option<&HashSet<String>>,
-) -> Option<LoadedState> {
-    let t0 = Instant::now();
-    let dir = cache_dir(out_dir);
-    if !dir.exists() {
-        return None;
-    }
-    // generation.parquet is the presence sentinel — if it's missing the cache is invalid.
-    let gen_file = generation_path(&dir);
-    if !gen_file.exists() {
-        return None;
-    }
-    t("filecheck (dir+generation exists)", t0);
-
-    let t1 = Instant::now();
-    let generation_rows: Vec<GenerationRow> = read_rows(&gen_file);
-    let generation = generation_rows.into_iter().next()?;
-    // Empty dbt_version means the file is from before this field existed — treat as cache miss.
-    if generation.dbt_version.is_empty() {
-        return None;
-    }
-    let version: u32 = generation.version.parse().ok()?;
-    t("read generation.parquet", t1);
-
-    let t1b = Instant::now();
-    let rs_rows: Vec<ResolverStateRow> = read_rows(&resolver_state_path(&dir));
-    let rs = rs_rows.into_iter().next().unwrap_or_default();
-    t("read resolver_state.parquet", t1b);
-
-    let t2 = Instant::now();
-    let packages = load_packages_from_filestamps(
-        &dir,
-        &rs.pkg_deps_json,
-        &rs.pkg_kinds_json,
-        &rs.pkg_manifest_path_configs_json,
-    )?;
-    t("load_packages (filestamps + pkg from resolver_state)", t2);
-
-    let t3 = Instant::now();
-    let (nodes, disabled_nodes, docs_macros) = load_nodes(&dir, allowed_kinds, allowed_unique_ids)?;
-    t(
-        &format!(
-            "load_nodes (nodes, {} + {} nodes)",
-            nodes.iter().count(),
-            disabled_nodes.iter().count()
-        ),
-        t3,
-    );
-
-    t("load total", t0);
-
-    Some(LoadedState {
-        version,
-        dbt_version: generation.dbt_version,
-        profile_hash: generation.profile_hash,
-        profile_file_hash: generation.profile_file_hash,
-        project_file_hash: generation.project_file_hash,
-        cli_vars_hash: generation.cli_vars_hash,
-        packages_lock_hash: generation.packages_lock_hash,
-        dbt_profile_json: rs.dbt_profile_json,
-        vars_json: rs.vars_json,
-        env_vars_json: rs.env_vars_json,
-        get_relation_calls_json: rs.get_relation_calls_json,
-        get_columns_in_relation_calls_json: rs.get_columns_in_relation_calls_json,
-        patterned_dangling_sources_json: rs.patterned_dangling_sources_json,
-        nodes_with_resolution_errors_json: rs.nodes_with_resolution_errors_json,
-        nodes_with_access_errors_json: rs.nodes_with_access_errors_json,
-        operations_json: rs.operations_json,
-        packages,
-        nodes,
-        disabled_nodes,
-        docs_macros,
-        any_uses_graph: rs.any_uses_graph != 0,
-        selectors_json: rs.selectors_json,
-        git_sha: rs.git_sha,
-        git_branch: rs.git_branch,
-        git_is_dirty: rs.git_is_dirty != 0,
-    })
-}
-
-pub(crate) fn load_packages_from_filestamps(
-    dir: &Path,
-    pkg_deps_json: &str,
-    pkg_kinds_json: &str,
-    pkg_manifest_path_configs_json: &str,
-) -> Option<Vec<PackageSnapshot>> {
-    let mut pkg_roots: HashMap<String, String> = HashMap::new();
-    let mut pkg_paths: HashMap<String, HashMap<ResourcePathKind, Vec<(String, u64)>>> =
-        HashMap::new();
-
-    for row in read_rows::<FilestampRow>(&filestamps_path(dir)) {
-        pkg_roots.insert(row.package_name.clone(), row.package_root.clone());
-        let kind: ResourcePathKind = serde_json::from_str(&format!("\"{}\"", row.path_kind))
-            .unwrap_or(ResourcePathKind::ModelPaths);
-        pkg_paths
-            .entry(row.package_name)
-            .or_default()
-            .entry(kind)
-            .or_default()
-            .push((row.path, row.mtime_ns as u64));
-    }
-
-    let mut pkg_deps: HashMap<String, BTreeSet<String>> =
-        serde_json::from_str(pkg_deps_json).unwrap_or_default();
-    let mut pkg_manifest_path_configs: BTreeMap<String, ManifestPathConfig> =
-        serde_json::from_str(pkg_manifest_path_configs_json).unwrap_or_default();
-
-    let pkg_kinds_raw: BTreeMap<String, BTreeSet<String>> =
-        serde_json::from_str(pkg_kinds_json).unwrap_or_default();
-    for (pkg_name, kinds) in &pkg_kinds_raw {
-        for kind_str in kinds {
-            let kind: ResourcePathKind = serde_json::from_str(&format!("\"{kind_str}\""))
-                .unwrap_or(ResourcePathKind::ModelPaths);
-            pkg_paths
-                .entry(pkg_name.clone())
-                .or_default()
-                .entry(kind)
-                .or_default();
-        }
-    }
-
-    // Fallback: read legacy separate files if KV entries are empty (first run after upgrade).
-    if pkg_deps.is_empty() {
-        #[derive(Deserialize)]
-        struct PkgDepRow {
-            package_name: String,
-            dependency: String,
-        }
-        for row in read_rows::<PkgDepRow>(&dir.join("pkg_deps.parquet")) {
-            pkg_deps
-                .entry(row.package_name)
-                .or_default()
-                .insert(row.dependency);
-        }
-    }
-    if pkg_kinds_raw.is_empty() {
-        #[derive(Deserialize)]
-        struct PkgKindRow {
-            package_name: String,
-            path_kind: String,
-        }
-        for row in read_rows::<PkgKindRow>(&dir.join("pkg_kinds.parquet")) {
-            let kind: ResourcePathKind = serde_json::from_str(&format!("\"{}\"", row.path_kind))
-                .unwrap_or(ResourcePathKind::ModelPaths);
-            pkg_paths
-                .entry(row.package_name)
-                .or_default()
-                .entry(kind)
-                .or_default();
-        }
-    }
-
-    let mut snapshots: Vec<PackageSnapshot> = pkg_roots
-        .into_iter()
-        .map(|(name, root)| PackageSnapshot {
-            package_root_path: root,
-            package_name: name.clone(),
-            manifest_path_config: pkg_manifest_path_configs.remove(&name).unwrap_or_default(),
-            all_paths: pkg_paths.remove(&name).unwrap_or_default(),
-            dependencies: pkg_deps.remove(&name).unwrap_or_default(),
-            is_local_dep: false, // re-derived below after root is placed at index 0
-        })
-        .collect();
-
-    // Ensure root package (the one not listed as a dependency of any other) is at index 0.
-    // HashMap iteration order is non-deterministic; without this, validate() would use a
-    // random package's root path to resolve profiles.yml, causing spurious cache invalidation.
-    let all_deps: HashSet<&str> = snapshots
-        .iter()
-        .flat_map(|p| p.dependencies.iter().map(|d| d.as_str()))
-        .collect();
-    if let Some(root_idx) = snapshots
-        .iter()
-        .position(|p| !all_deps.contains(p.package_name.as_str()))
-    {
-        snapshots.swap(0, root_idx);
-    }
-
-    // Re-derive is_local_dep: non-root packages without a `dbt_packages` path component
-    // are local-path deps. Root (index 0) is always false.
-    for (i, snap) in snapshots.iter_mut().enumerate() {
-        snap.is_local_dep = i > 0
-            && !Path::new(&snap.package_root_path)
-                .components()
-                .any(|c| c.as_os_str() == "dbt_packages");
-    }
-
-    Some(snapshots)
-}
-
-fn load_nodes(
-    dir: &Path,
-    allowed_kinds: Option<&HashSet<&'static str>>,
-    allowed_unique_ids: Option<&HashSet<String>>,
-) -> Option<(Nodes, Nodes, BTreeMap<String, DbtDocsMacro>)> {
-    let mut nodes = Nodes::default();
-    let mut disabled_nodes = Nodes::default();
-    let mut docs_macros: BTreeMap<String, DbtDocsMacro> = BTreeMap::new();
-
-    let all_rows = read_node_rows(dir);
-    for row in all_rows {
-        if row.resource_type == "docs_macro" {
-            if let Ok(v) = serde_json::from_str::<DbtDocsMacro>(&row.payload) {
-                docs_macros.insert(row.unique_id, v);
-            }
-            continue;
-        }
-        if let Some(kinds) = allowed_kinds {
-            if !kinds.contains(row.resource_type.as_str()) {
-                continue;
-            }
-        }
-        if let Some(ids) = allowed_unique_ids {
-            if !ids.contains(&row.unique_id) {
-                continue;
-            }
-        }
-        let target = if row.is_disabled != 0 {
-            &mut disabled_nodes
-        } else {
-            &mut nodes
-        };
-        deserialize_into(
-            &row.unique_id,
-            &row.resource_type,
-            &row.payload,
-            row.extended_model != 0,
-            &row.macro_arguments_json,
-            &row.macro_span_json,
-            &row.macro_name_span_json,
-            &row.macro_absolute_path,
-            target,
-        );
-    }
-
-    Some((nodes, disabled_nodes, docs_macros))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn deserialize_into(
-    uid: &str,
-    kind: &str,
-    payload: &str,
-    extended_model: bool,
-    macro_arguments_json: &str,
-    macro_span_json: &str,
-    macro_name_span_json: &str,
-    macro_absolute_path: &str,
-    nodes: &mut Nodes,
-) {
-    macro_rules! deser {
-        ($map:expr, $T:ty) => {
-            if let Ok(v) = serde_json::from_str::<$T>(payload) {
-                $map.insert(uid.to_string(), Arc::new(v));
-            }
-        };
-    }
-    match kind {
-        "model" => {
-            if let Ok(mut v) = serde_json::from_str::<DbtModel>(payload) {
-                v.__base_attr__.extended_model = extended_model;
-                nodes.models.insert(uid.to_string(), Arc::new(v));
-            }
-        }
-        "macro" => {
-            if let Ok(mut v) = serde_json::from_str::<DbtMacro>(payload) {
-                if !macro_arguments_json.is_empty() {
-                    if let Ok(args) =
-                        serde_json::from_str::<Vec<MacroArgument>>(macro_arguments_json)
-                    {
-                        v.arguments = args;
-                    }
-                }
-                if !macro_span_json.is_empty() {
-                    v.span = serde_json::from_str(macro_span_json).ok();
-                }
-                if !macro_name_span_json.is_empty() {
-                    v.macro_name_span = serde_json::from_str(macro_name_span_json).ok();
-                }
-                if !macro_absolute_path.is_empty() {
-                    v.absolute_path = DbtPath::from(macro_absolute_path);
-                }
-                nodes.macros.insert(uid.to_string(), Arc::new(v));
-            }
-        }
-        "seed" => deser!(nodes.seeds, DbtSeed),
-        "test" => deser!(nodes.tests, DbtTest),
-        "unit_test" => deser!(nodes.unit_tests, DbtUnitTest),
-        "source" => deser!(nodes.sources, DbtSource),
-        "snapshot" => deser!(nodes.snapshots, DbtSnapshot),
-        "analysis" => deser!(nodes.analyses, DbtAnalysis),
-        "check" => deser!(nodes.checks, DbtCheck),
-        "exposure" => deser!(nodes.exposures, DbtExposure),
-        "semantic_model" => deser!(nodes.semantic_models, DbtSemanticModel),
-        "metric" => deser!(nodes.metrics, DbtMetric),
-        "saved_query" => deser!(nodes.saved_queries, DbtSavedQuery),
-        "group" => deser!(nodes.groups, DbtGroup),
-        "function" => deser!(nodes.functions, DbtFunction),
-        _ => {}
-    }
 }
 
 // ── package-lock.yml ─────────────────────────────────────────────────────────
@@ -1738,71 +1144,43 @@ pub fn pkg_lock_json(path: &Path) -> String {
     serde_json::to_string(&details).unwrap_or_else(|_| "{}".into())
 }
 
-// ── PackageSnapshot ↔ DbtPackage ─────────────────────────────────────────────
+// ── the kinds of files of each package ───────────────────────────────────────
 
-pub fn snapshot_packages(packages: &[DbtPackage]) -> Vec<PackageSnapshot> {
-    let root_package_path = packages
-        .first()
-        .map(|package| package.package_root_path.as_path())
-        .unwrap_or_else(|| Path::new(""));
-    packages
+/// `{package_name: [kind of path]}` for every package that is installed or the project's own.
+pub fn pkg_kinds_json(packages: &[DbtPackage]) -> String {
+    let kinds: BTreeMap<&str, BTreeSet<String>> = packages
         .iter()
-        .enumerate()
-        .filter(|(_, pkg)| {
-            // Internal packages are embedded in the binary and reconstructed at load time.
-            // Saving them to the parquet cache is redundant and causes package-count mismatches
-            // when the loader re-adds them fresh on top of a prev_dbt_state that already has them.
+        .filter(|pkg| {
+            // Internal packages are embedded in the binary, and the inline ("") package
+            // holds the transient `--inline` SQL: neither is a package of the project.
             !pkg.package_root_path
                 .components()
                 .any(|c| c.as_os_str() == "dbt_internal_packages")
-                // The inline ("") package holds the transient --inline SQL asset. It is
-                // reconstructed fresh by `prepare_inline_sql` on every run (its temp file is
-                // regenerated with a new uuid), so it must not be persisted to the cache —
-                // otherwise the incremental path would restore a stale, empty "" stub and the
-                // fresh injection would create a duplicate "" package.
                 && !pkg.dbt_project.name.is_empty()
         })
-        .map(|(i, pkg)| {
-            let all_paths: HashMap<ResourcePathKind, Vec<(String, u64)>> = pkg
+        .map(|pkg| {
+            let kinds = pkg
                 .all_paths
-                .iter()
-                .map(|(kind, entries)| {
-                    let rows = entries
-                        .iter()
-                        .map(|(path, mtime)| {
-                            (path.display().to_string(), system_time_to_nanos(*mtime))
-                        })
-                        .collect();
-                    (kind.clone(), rows)
+                .keys()
+                .map(|kind| {
+                    serde_json::to_string(kind)
+                        .unwrap_or_default()
+                        .trim_matches('"')
+                        .to_string()
                 })
                 .collect();
-            // Non-root deps installed via `dbt deps` land under dbt_packages/<name>.
-            // Local-path deps (`local: ../foo`) live at an arbitrary path outside dbt_packages.
-            // We detect local deps by the absence of the `dbt_packages` path component.
-            let is_local_dep = i > 0
-                && !pkg
-                    .package_root_path
-                    .components()
-                    .any(|c| c.as_os_str() == "dbt_packages");
-            PackageSnapshot {
-                package_root_path: pkg.package_root_path.display().to_string(),
-                package_name: pkg.dbt_project.name.clone(),
-                manifest_path_config: ManifestPathConfig::from_package(pkg, root_package_path),
-                all_paths,
-                dependencies: pkg.dependencies.clone(),
-                is_local_dep,
-            }
+            (pkg.dbt_project.name.as_str(), kinds)
         })
-        .collect()
+        .collect();
+    serde_json::to_string(&kinds).unwrap_or_else(|_| "{}".into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::index_resolution::resolve_dirty_unique_ids_from_index;
     use dbt_schemas::schemas::nodes::TestMetadata;
-    use dbt_schemas::state::DbtAsset;
-    use minijinja::machinery::Span;
+    use dbt_schemas::state::ResourcePathKind;
+    use std::time::SystemTime;
     use tempfile::TempDir;
 
     fn make_row(uid: &str, payload: &str) -> NodeRow {
@@ -1819,54 +1197,6 @@ mod tests {
             payload: payload.to_string(),
             ..Default::default()
         }
-    }
-
-    #[test]
-    fn source_test_metadata_uses_the_explicit_subject_unique_id() {
-        let mut nodes = Nodes::default();
-        let mut test = DbtTest::default();
-        test.__common_attr__.unique_id = "test.pkg.not_null_raw_orders_id.abc".to_string();
-        test.__test_attr__.attached_node = None;
-        test.__test_attr__.test_subject_unique_id = Some("source.pkg.raw.orders".to_string());
-        test.__test_attr__.file_key_name = Some("sources.raw".to_string());
-        test.__test_attr__.test_metadata = Some(TestMetadata {
-            name: "not_null".to_string(),
-            kwargs: BTreeMap::new(),
-            namespace: None,
-        });
-        nodes
-            .tests
-            .insert(test.__common_attr__.unique_id.clone(), Arc::new(test));
-
-        let rows = collect_parse_test_metadata_rows(&nodes, None, 1);
-
-        assert_eq!(rows.len(), 1);
-        assert_eq!(
-            rows[0].attached_node.as_deref(),
-            Some("source.pkg.raw.orders")
-        );
-    }
-
-    #[test]
-    fn test_subject_is_metadata_only_but_survives_parse_payload() {
-        let mut test = DbtTest::default();
-        test.__test_attr__.test_subject_unique_id = Some("source.pkg.raw.orders".to_string());
-
-        let node_json = serde_json::to_value(&test).unwrap();
-        assert!(
-            node_json
-                .get("__test_attr__")
-                .and_then(|attr| attr.get("test_subject_unique_id"))
-                .is_none(),
-            "ordinary node serialization must keep the transport field private"
-        );
-
-        let row = node_row_from_trait("test.pkg.not_null", &test, "test", 0);
-        let cached: DbtTest = serde_json::from_str(&row.payload).unwrap();
-        assert_eq!(
-            cached.__test_attr__.test_subject_unique_id.as_deref(),
-            Some("source.pkg.raw.orders")
-        );
     }
 
     /// Write epoch 0 with 3 rows, then 9 delta epochs each updating row "a".
@@ -1904,7 +1234,7 @@ mod tests {
         );
 
         // Read back and verify latest-wins: "a" has v=9, "b" and "c" have v=0.
-        let rows = read_node_rows(&dir);
+        let rows: Vec<NodeRow> = read_rows(&node_epoch_path(&dir, 0));
         let mut by_id: HashMap<String, String> =
             rows.into_iter().map(|r| (r.unique_id, r.payload)).collect();
         assert_eq!(
@@ -1925,592 +1255,296 @@ mod tests {
         assert!(by_id.is_empty(), "unexpected extra rows: {by_id:?}");
     }
 
-    /// Verify that all new NodeRow columns survive a write→read round-trip through parquet.
+    /// A node row as a version before the removal of partial parse wrote it: the columns of
+    /// [`NodeRow`], and the six that only rebuilt a node.
+    #[derive(Serialize)]
+    struct EarlierNodeRow {
+        unique_id: String,
+        is_disabled: i32,
+        resource_type: String,
+        name: String,
+        package_name: String,
+        original_path: String,
+        fqn: Vec<String>,
+        tags: Vec<String>,
+        depends_on: Vec<String>,
+        uses_graph: i32,
+        materialization: String,
+        payload: String,
+        ingested_at: i64,
+        extended_model: i32,
+        macro_arguments_json: String,
+        macro_span_json: String,
+        macro_name_span_json: String,
+        macro_absolute_path: String,
+        description: Option<String>,
+        database: Option<String>,
+        schema: Option<String>,
+        alias: Option<String>,
+        relation_name: Option<String>,
+        access: Option<String>,
+        group_name: Option<String>,
+        source_name: Option<String>,
+        identifier: Option<String>,
+    }
+
+    fn earlier_node_fields() -> Vec<FieldRef> {
+        let i32_field = |name: &str| Arc::new(Field::new(name, DataType::Int32, false));
+        let mut fields = node_fields();
+        fields.extend([
+            i32_field("uses_graph"),
+            i32_field("extended_model"),
+            str_field("macro_arguments_json"),
+            str_field("macro_span_json"),
+            str_field("macro_name_span_json"),
+            str_field("macro_absolute_path"),
+        ]);
+        fields
+    }
+
+    /// The base epoch is from an earlier version, with more columns. A delta of this version
+    /// lands beside it, as the LSP writes one after an upgrade. Compaction keeps the rows of
+    /// both: a reader that could not read the earlier file would drop every node it holds.
     #[test]
-    fn node_fact_row_new_columns_round_trip() {
+    fn compaction_reads_an_epoch_of_an_earlier_version() {
         let tmp = TempDir::new().unwrap();
         let dir = cache_dir(tmp.path());
         fs::create_dir_all(nodes_dir(&dir)).unwrap();
 
-        let span = Span {
-            start_line: 3,
-            start_col: 5,
-            start_offset: 42,
-            end_line: 3,
-            end_col: 20,
-            end_offset: 57,
+        let earlier = |uid: &str| {
+            let row = make_row(uid, r#"{"v":0}"#);
+            EarlierNodeRow {
+                unique_id: row.unique_id,
+                is_disabled: row.is_disabled,
+                resource_type: row.resource_type,
+                name: row.name,
+                package_name: row.package_name,
+                original_path: row.original_path,
+                fqn: row.fqn,
+                tags: row.tags,
+                depends_on: row.depends_on,
+                uses_graph: 1,
+                materialization: row.materialization,
+                payload: row.payload,
+                ingested_at: row.ingested_at,
+                extended_model: 1,
+                macro_arguments_json: "[]".to_string(),
+                macro_span_json: String::new(),
+                macro_name_span_json: String::new(),
+                macro_absolute_path: "/p/macros/m.sql".to_string(),
+                description: row.description,
+                database: row.database,
+                schema: row.schema,
+                alias: row.alias,
+                relation_name: row.relation_name,
+                access: row.access,
+                group_name: row.group_name,
+                source_name: row.source_name,
+                identifier: row.identifier,
+            }
         };
-        let name_span = Span {
-            start_line: 3,
-            start_col: 9,
-            start_offset: 46,
-            end_line: 3,
-            end_col: 15,
-            end_offset: 52,
-        };
-        let args = vec![
-            MacroArgument {
-                name: "amount".into(),
-                type_: Some("number".into()),
-                description: "the amount".into(),
-            },
-            MacroArgument {
-                name: "currency".into(),
-                type_: None,
-                description: String::new(),
-            },
-        ];
-
-        let row = NodeRow {
-            unique_id: "macro.pkg.my_macro".to_string(),
-            resource_type: "macro".to_string(),
-            name: "my_macro".to_string(),
-            package_name: "pkg".to_string(),
-            original_path: "macros/my_macro.sql".to_string(),
-            fqn: vec![],
-            tags: vec![],
-            depends_on: vec![],
-            payload: r#"{"name":"my_macro","package_name":"pkg"}"#.to_string(),
-            ingested_at: 1_700_000_000_000_000,
-            macro_arguments_json: serde_json::to_string(&args).unwrap(),
-            macro_span_json: serde_json::to_string(&span).unwrap(),
-            macro_name_span_json: serde_json::to_string(&name_span).unwrap(),
-            ..Default::default()
-        };
-
-        write_rows_with_fields(
+        assert!(write_rows_with_fields(
             &node_epoch_path(&dir, 0),
+            &earlier_node_fields(),
+            &[earlier("a"), earlier("b")],
+        ));
+        assert!(write_rows_with_fields(
+            &node_epoch_path(&dir, 1),
             &node_fields(),
-            std::slice::from_ref(&row),
-        );
-        let rows: Vec<NodeRow> = read_rows(&node_epoch_path(&dir, 0));
-        assert_eq!(rows.len(), 1);
-        let got = &rows[0];
+            &[make_row("a", r#"{"v":1}"#)],
+        ));
 
-        assert_eq!(got.ingested_at, 1_700_000_000_000_000);
-        assert_eq!(got.extended_model, 0);
-        assert_eq!(got.macro_arguments_json, row.macro_arguments_json);
-        assert_eq!(got.macro_span_json, row.macro_span_json);
-        assert_eq!(got.macro_name_span_json, row.macro_name_span_json);
+        compact(&dir);
 
-        // Verify span JSON round-trips correctly.
-        let got_span: Span = serde_json::from_str(&got.macro_span_json).unwrap();
-        assert_eq!(got_span.start_line, 3);
-        assert_eq!(got_span.start_col, 5);
-        assert_eq!(got_span.start_offset, 42);
-        assert_eq!(got_span.end_line, 3);
-        assert_eq!(got_span.end_col, 20);
-        assert_eq!(got_span.end_offset, 57);
-
-        let got_args: Vec<MacroArgument> = serde_json::from_str(&got.macro_arguments_json).unwrap();
-        assert_eq!(got_args.len(), 2);
-        assert_eq!(got_args[0].name, "amount");
-        assert_eq!(got_args[0].type_, Some("number".into()));
-        assert_eq!(got_args[1].name, "currency");
-        assert_eq!(got_args[1].type_, None);
+        assert_eq!(existing_epochs(&dir), vec![0]);
+        let mut rows: Vec<NodeRow> = read_rows(&node_epoch_path(&dir, 0));
+        rows.sort_by(|x, y| x.unique_id.cmp(&y.unique_id));
+        let got: Vec<(&str, &str)> = rows
+            .iter()
+            .map(|row| (row.unique_id.as_str(), row.payload.as_str()))
+            .collect();
+        assert_eq!(got, [("a", r#"{"v":1}"#), ("b", r#"{"v":0}"#)]);
     }
 
-    /// Verify that extended_model=true round-trips through parquet + deserialize_into.
     #[test]
-    fn extended_model_survives_deserialize_into() {
+    fn delta_save_preserves_unloaded_live_nodes() {
+        use dbt_metadata_parquet::parse_alive::read_alive_ids;
+        use dbt_schemas::schemas::nodes::DbtModel;
+
+        let tmp = TempDir::new().unwrap();
+        let make_nodes = |names: &[&str]| {
+            let mut nodes = Nodes::default();
+            for name in names {
+                let mut model = DbtModel::default();
+                model.__common_attr__.unique_id = format!("model.pkg.{name}");
+                nodes
+                    .models
+                    .insert(model.__common_attr__.unique_id.clone(), Arc::new(model));
+            }
+            nodes
+        };
+        let initial = make_nodes(&["retained", "updated", "deleted"]);
+        save(&SaveArgs {
+            nodes: &initial,
+            ..SaveArgs::test_default(tmp.path())
+        })
+        .unwrap();
+
+        let delta = make_nodes(&["updated", "added"]);
+        let changed = HashSet::from([
+            "model.pkg.updated".to_string(),
+            "model.pkg.deleted".to_string(),
+            "model.pkg.added".to_string(),
+        ]);
+        save(&SaveArgs {
+            nodes: &delta,
+            changed_nodes: Some(&changed),
+            ingested_at: 2,
+            ..SaveArgs::test_default(tmp.path())
+        })
+        .unwrap();
+        assert_eq!(
+            read_alive_ids(&cache_dir(tmp.path()).join("alive.parquet"))
+                .unwrap()
+                .unwrap(),
+            HashSet::from([
+                "model.pkg.retained".to_string(),
+                "model.pkg.updated".to_string(),
+                "model.pkg.added".to_string(),
+            ])
+        );
+
+        save(&SaveArgs {
+            nodes: &delta,
+            ..SaveArgs::test_default(tmp.path())
+        })
+        .unwrap();
+        assert_eq!(
+            read_alive_ids(&cache_dir(tmp.path()).join("alive.parquet"))
+                .unwrap()
+                .unwrap(),
+            delta.models.keys().cloned().collect()
+        );
+    }
+
+    /// A full save writes every node to the base epoch. A delta save, as the LSP makes one,
+    /// leaves the base epoch as it is and writes a new epoch with the changed nodes it holds:
+    /// no row for a node that did not change, and none for a changed id it does not hold.
+    /// The next full save removes the delta epoch.
+    #[test]
+    fn delta_save_writes_the_changed_nodes_to_a_new_epoch() {
         use dbt_schemas::schemas::nodes::DbtModel;
 
         let tmp = TempDir::new().unwrap();
         let dir = cache_dir(tmp.path());
-        fs::create_dir_all(nodes_dir(&dir)).unwrap();
-
-        // Build a minimal DbtModel and serialize it as payload.
-        let mut model = DbtModel::default();
-        model.__base_attr__.extended_model = true;
-        // serde_json will skip extended_model (it has #[serde(skip_serializing)]).
-        let payload = serde_json::to_string(&model).unwrap();
-
-        // Confirm extended_model is absent from the JSON payload.
-        assert!(
-            !payload.contains("extended_model"),
-            "extended_model should be skip_serializing"
-        );
-
-        let row = NodeRow {
-            unique_id: "model.pkg.orders".to_string(),
-            resource_type: "model".to_string(),
-            extended_model: 1,
-            payload,
-            ..make_row("model.pkg.orders", "{}")
-        };
-        write_rows_with_fields(&node_epoch_path(&dir, 0), &node_fields(), &[row]);
-
-        let mut nodes = Nodes::default();
-        let rows: Vec<NodeRow> = read_rows(&node_epoch_path(&dir, 0));
-        let r = &rows[0];
-        deserialize_into(
-            &r.unique_id,
-            &r.resource_type,
-            &r.payload,
-            r.extended_model != 0,
-            &r.macro_arguments_json,
-            &r.macro_span_json,
-            &r.macro_name_span_json,
-            &r.macro_absolute_path,
-            &mut nodes,
-        );
-
-        let loaded = nodes
-            .models
-            .get("model.pkg.orders")
-            .expect("model should be loaded");
-        assert!(
-            loaded.__base_attr__.extended_model,
-            "extended_model must survive the round-trip"
-        );
-    }
-
-    /// Verify that macro span, name_span, and arguments survive parquet + deserialize_into.
-    #[test]
-    fn macro_fields_survive_deserialize_into() {
-        use dbt_schemas::schemas::macros::DbtMacro;
-
-        let tmp = TempDir::new().unwrap();
-        let dir = cache_dir(tmp.path());
-        fs::create_dir_all(nodes_dir(&dir)).unwrap();
-
-        let span = Span {
-            start_line: 10,
-            start_col: 1,
-            start_offset: 200,
-            end_line: 10,
-            end_col: 30,
-            end_offset: 229,
-        };
-        let name_span = Span {
-            start_line: 10,
-            start_col: 10,
-            start_offset: 209,
-            end_line: 10,
-            end_col: 20,
-            end_offset: 219,
-        };
-        let args = vec![MacroArgument {
-            name: "col".into(),
-            type_: Some("string".into()),
-            description: "a column".into(),
-        }];
-
-        let macro_node = DbtMacro {
-            name: "cents_to_dollars".into(),
-            package_name: "pkg".into(),
-            span: Some(span),
-            macro_name_span: Some(name_span),
-            arguments: args.clone(),
-            ..DbtMacro::default()
-        };
-
-        // payload is produced by serde_json which skips span/macro_name_span/arguments.
-        let payload = serde_json::to_string(&macro_node).unwrap();
-        assert!(
-            !payload.contains("start_line"),
-            "span should be skip_serializing in payload"
-        );
-
-        let row = NodeRow {
-            unique_id: "macro.pkg.cents_to_dollars".to_string(),
-            resource_type: "macro".to_string(),
-            name: "cents_to_dollars".to_string(),
-            package_name: "pkg".to_string(),
-            payload,
-            macro_arguments_json: serde_json::to_string(&args).unwrap(),
-            macro_span_json: serde_json::to_string(&span).unwrap(),
-            macro_name_span_json: serde_json::to_string(&name_span).unwrap(),
-            ..make_row("macro.pkg.cents_to_dollars", "{}")
-        };
-
-        write_rows_with_fields(&node_epoch_path(&dir, 0), &node_fields(), &[row]);
-
-        let mut nodes = Nodes::default();
-        let rows: Vec<NodeRow> = read_rows(&node_epoch_path(&dir, 0));
-        let r = &rows[0];
-        deserialize_into(
-            &r.unique_id,
-            &r.resource_type,
-            &r.payload,
-            r.extended_model != 0,
-            &r.macro_arguments_json,
-            &r.macro_span_json,
-            &r.macro_name_span_json,
-            &r.macro_absolute_path,
-            &mut nodes,
-        );
-
-        let loaded = nodes
-            .macros
-            .get("macro.pkg.cents_to_dollars")
-            .expect("macro should be loaded");
-
-        let loaded_span = loaded.span.expect("span must be restored");
-        assert_eq!(loaded_span.start_line, 10);
-        assert_eq!(loaded_span.start_col, 1);
-        assert_eq!(loaded_span.start_offset, 200);
-        assert_eq!(loaded_span.end_line, 10);
-        assert_eq!(loaded_span.end_col, 30);
-        assert_eq!(loaded_span.end_offset, 229);
-
-        let loaded_name_span = loaded
-            .macro_name_span
-            .expect("macro_name_span must be restored");
-        assert_eq!(loaded_name_span.start_offset, 209);
-
-        assert_eq!(loaded.arguments.len(), 1);
-        assert_eq!(loaded.arguments[0].name, "col");
-        assert_eq!(loaded.arguments[0].type_, Some("string".into()));
-    }
-
-    // ── state:dirty tests ────────────────────────────────────────────────────────
-
-    /// Build a minimal filestamps.parquet + node index in a tempdir.
-    /// Returns (TempDir, root_path_for_package).
-    fn write_dirty_fixture(
-        nodes: &[(&str, &str, &[&str])], // (uid, rel_path, deps)
-    ) -> (TempDir, PathBuf) {
-        let tmp = TempDir::new().unwrap();
-        let out_dir = tmp.path().to_path_buf();
-        let pkg_root = out_dir.join("project");
-        fs::create_dir_all(pkg_root.join("models")).unwrap();
-
-        // Write actual .sql files so mtime checks work.
-        for (uid, rel_path, _) in nodes {
-            let full = pkg_root.join(rel_path);
-            if let Some(p) = full.parent() {
-                fs::create_dir_all(p).unwrap();
+        let make_nodes = |models: &[(&str, &str)]| {
+            let mut nodes = Nodes::default();
+            for (name, description) in models {
+                let mut model = DbtModel::default();
+                model.__common_attr__.unique_id = format!("model.pkg.{name}");
+                model.__common_attr__.description = Some(description.to_string());
+                nodes
+                    .models
+                    .insert(model.__common_attr__.unique_id.clone(), Arc::new(model));
             }
-            fs::write(&full, uid.as_bytes()).unwrap();
-        }
-
-        // Build NodeRow vec.
-        let node_rows: Vec<NodeRow> = nodes
-            .iter()
-            .map(|&(uid, rel_path, deps)| NodeRow {
-                unique_id: uid.to_string(),
-                resource_type: "model".to_string(),
-                name: uid.to_string(),
-                package_name: "pkg".to_string(),
-                original_path: rel_path.to_string(),
-                fqn: vec!["pkg".to_string(), uid.to_string()],
-                tags: vec![],
-                depends_on: deps.iter().map(|s| (*s).to_string()).collect(),
-                materialization: "table".to_string(),
-                payload: "{}".to_string(),
-                ..Default::default()
-            })
-            .collect();
-
-        // Write to parquet cache.
-        let dir = cache_dir(&out_dir);
-        fs::create_dir_all(nodes_dir(&dir)).unwrap();
-        write_rows_with_fields(&node_epoch_path(&dir, 0), &node_fields(), &node_rows);
-
-        // Write filestamps.parquet.
-        let filestamp_rows: Vec<FilestampRow> = nodes
-            .iter()
-            .map(|&(_, rel_path, _)| {
-                let mtime = fs::metadata(pkg_root.join(rel_path))
-                    .and_then(|m| m.modified())
-                    .map(system_time_to_nanos)
-                    .unwrap_or(0);
-                FilestampRow {
-                    package_name: "pkg".to_string(),
-                    package_root: pkg_root.display().to_string(),
-                    path_kind: "ModelPaths".to_string(),
-                    path: rel_path.to_string(),
-                    mtime_ns: mtime as i64,
-                    ingested_at: 1_700_000_000_000_000,
-                }
-            })
-            .collect();
-        write_rows_with_fields(&filestamps_path(&dir), &filestamp_fields(), &filestamp_rows);
-
-        // Write resolver_state.parquet with pkg_deps_json and pkg_kinds_json.
-        let mut pkg_kinds_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        pkg_kinds_map
-            .entry("pkg".to_string())
-            .or_default()
-            .insert("ModelPaths".to_string());
-        write_rows_with_fields(
-            &resolver_state_path(&dir),
-            &resolver_state_fields(),
-            &[ResolverStateRow {
-                pkg_deps_json: "{}".to_string(),
-                pkg_kinds_json: serde_json::to_string(&pkg_kinds_map).unwrap(),
-                ..Default::default()
-            }],
-        );
-
-        (tmp, pkg_root)
-    }
-
-    /// Touch a file by sleeping 15ms then rewriting it (advances mtime).
-    fn touch_file(path: &Path) {
-        std::thread::sleep(Duration::from_millis(15));
-        let content = fs::read(path).unwrap_or_default();
-        fs::write(path, content).unwrap();
-    }
-
-    /// Graph: a←b←c (c depends on b, b depends on a), plus independent d.
-    #[test]
-    fn test_resolve_dirty_basic() {
-        let nodes = &[
-            ("model.pkg.a", "models/a.sql", &[][..]),
-            ("model.pkg.b", "models/b.sql", &["model.pkg.a"][..]),
-            ("model.pkg.c", "models/c.sql", &["model.pkg.b"][..]),
-            ("model.pkg.d", "models/d.sql", &[][..]),
-        ];
-        let (tmp, pkg_root) = write_dirty_fixture(nodes);
-
-        // Touch b — b is dirty; a is pulled in as its ancestor (so all_deps_present passes);
-        // c and d are not included (no children walk, d is independent).
-        touch_file(&pkg_root.join("models/b.sql"));
-
-        let result = resolve_dirty_unique_ids_from_index(tmp.path(), None, None, false).unwrap();
-        assert!(result.contains("model.pkg.b"), "b is dirty");
-        assert!(
-            result.contains("model.pkg.a"),
-            "a pulled in as ancestor of b"
-        );
-        assert!(
-            !result.contains("model.pkg.c"),
-            "c not included (no + walk)"
-        );
-        assert!(
-            !result.contains("model.pkg.d"),
-            "d not included (independent)"
-        );
-    }
-
-    /// state:dirty+ (children walk): touching a should include a, b, c.
-    #[test]
-    fn test_resolve_dirty_children_walk() {
-        let nodes = &[
-            ("model.pkg.a", "models/a.sql", &[][..]),
-            ("model.pkg.b", "models/b.sql", &["model.pkg.a"][..]),
-            ("model.pkg.c", "models/c.sql", &["model.pkg.b"][..]),
-        ];
-
-        let (tmp, pkg_root) = write_dirty_fixture(nodes);
-        touch_file(&pkg_root.join("models/a.sql"));
-
-        let result =
-            resolve_dirty_unique_ids_from_index(tmp.path(), None, Some(u32::MAX), false).unwrap();
-        assert!(result.contains("model.pkg.a"), "a is dirty seed");
-        assert!(result.contains("model.pkg.b"), "b is downstream of a");
-        assert!(result.contains("model.pkg.c"), "c is downstream of b");
-    }
-
-    /// +state:dirty (parents walk): touching c should include a, b, c via ancestor closure.
-    #[test]
-    fn test_resolve_dirty_parent_walk() {
-        let nodes = &[
-            ("model.pkg.a", "models/a.sql", &[][..]),
-            ("model.pkg.b", "models/b.sql", &["model.pkg.a"][..]),
-            ("model.pkg.c", "models/c.sql", &["model.pkg.b"][..]),
-        ];
-        let (tmp, pkg_root) = write_dirty_fixture(nodes);
-        touch_file(&pkg_root.join("models/c.sql"));
-
-        let result =
-            resolve_dirty_unique_ids_from_index(tmp.path(), Some(u32::MAX), None, false).unwrap();
-        assert!(result.contains("model.pkg.a"), "a is ancestor of c");
-        assert!(result.contains("model.pkg.b"), "b is ancestor of c");
-        assert!(result.contains("model.pkg.c"), "c is dirty seed");
-    }
-
-    /// Nothing touched → Some(empty set) not None (cache exists, just clean).
-    #[test]
-    fn test_resolve_dirty_nothing_touched() {
-        let nodes = &[
-            ("model.pkg.a", "models/a.sql", &[][..]),
-            ("model.pkg.b", "models/b.sql", &["model.pkg.a"][..]),
-        ];
-        let (tmp, _pkg_root) = write_dirty_fixture(nodes);
-
-        let result = resolve_dirty_unique_ids_from_index(tmp.path(), None, None, false).unwrap();
-        // No model nodes — only macros (none in this fixture).
-        assert!(!result.contains("model.pkg.a"));
-        assert!(!result.contains("model.pkg.b"));
-    }
-
-    /// No cache → None.
-    #[test]
-    fn test_resolve_dirty_no_cache() {
-        let tmp = TempDir::new().unwrap();
-        let result = resolve_dirty_unique_ids_from_index(tmp.path(), None, None, false);
-        assert!(result.is_none(), "no cache should return None");
-    }
-
-    /// Diamond: b depends on a, c depends on b AND e. Touching a with + walk
-    /// should include a, b, c, and e (e is ancestor of c, pulled in by ancestor closure).
-    #[test]
-    fn test_resolve_dirty_diamond() {
-        let nodes = &[
-            ("model.pkg.a", "models/a.sql", &[][..]),
-            ("model.pkg.e", "models/e.sql", &[][..]),
-            ("model.pkg.b", "models/b.sql", &["model.pkg.a"][..]),
-            (
-                "model.pkg.c",
-                "models/c.sql",
-                &["model.pkg.b", "model.pkg.e"][..],
-            ),
-        ];
-        let (tmp, pkg_root) = write_dirty_fixture(nodes);
-        touch_file(&pkg_root.join("models/a.sql"));
-
-        let result =
-            resolve_dirty_unique_ids_from_index(tmp.path(), None, Some(u32::MAX), false).unwrap();
-        assert!(result.contains("model.pkg.a"), "a is dirty seed");
-        assert!(result.contains("model.pkg.b"), "b downstream of a");
-        assert!(result.contains("model.pkg.c"), "c downstream of b");
-        // e is a parent of c (which is in the result), so ancestor closure adds it.
-        assert!(
-            result.contains("model.pkg.e"),
-            "e pulled in as ancestor of c"
-        );
-    }
-
-    // ── Internal package regression tests ─────────────────────────────────────
-
-    fn make_user_package(root: &Path, name: &str) -> DbtPackage {
-        DbtPackage {
-            dbt_project: serde_json::from_value(serde_json::json!({"name": name})).unwrap(),
-            package_root_path: root.join(name),
-            dbt_properties: vec![],
-            analysis_files: vec![],
-            check_files: vec![],
-            model_sql_files: vec![],
-            function_sql_files: vec![],
-            macro_files: vec![],
-            test_files: vec![],
-            fixture_files: vec![],
-            seed_files: vec![],
-            docs_files: vec![],
-            snapshot_files: vec![],
-            dependencies: BTreeSet::new(),
-            all_paths: HashMap::new(),
-            embedded_file_contents: None,
-            raw_project_yml: dbt_yaml::Value::default(),
-        }
-    }
-
-    fn make_internal_package(root: &Path, name: &str) -> DbtPackage {
-        let internal_root = root.join("dbt_internal_packages").join(name);
-        DbtPackage {
-            dbt_project: serde_json::from_value(serde_json::json!({"name": name})).unwrap(),
-            package_root_path: internal_root,
-            dbt_properties: vec![],
-            analysis_files: vec![],
-            check_files: vec![],
-            model_sql_files: vec![],
-            function_sql_files: vec![],
-            macro_files: vec![],
-            test_files: vec![],
-            fixture_files: vec![],
-            seed_files: vec![],
-            docs_files: vec![],
-            snapshot_files: vec![],
-            dependencies: BTreeSet::new(),
-            all_paths: HashMap::new(),
-            embedded_file_contents: Some(HashMap::new()),
-            raw_project_yml: dbt_yaml::Value::default(),
-        }
-    }
-
-    fn make_inline_package(out_dir: &Path) -> DbtPackage {
-        let asset = DbtAsset {
-            base_path: out_dir.to_path_buf(),
-            path: PathBuf::from("inline_00000000.sql"),
-            original_path: PathBuf::from("inline_00000000.sql"),
-            package_name: String::new(),
+            nodes
         };
-        DbtPackage {
-            package_root_path: out_dir.to_path_buf(),
-            model_sql_files: vec![asset],
-            ..DbtPackage::default()
-        }
+        let row = |name: &str, description: &str, ingested_at: i64| {
+            (
+                format!("model.pkg.{name}"),
+                Some(description.to_string()),
+                ingested_at,
+            )
+        };
+        let epoch_rows = |epoch: u32| {
+            let mut rows: Vec<_> = read_rows::<NodeRow>(&node_epoch_path(&dir, epoch))
+                .into_iter()
+                .map(|row| (row.unique_id, row.description, row.ingested_at))
+                .collect();
+            rows.sort();
+            rows
+        };
+
+        let full = make_nodes(&[("a", "first"), ("b", "first")]);
+        save(&SaveArgs {
+            nodes: &full,
+            ingested_at: 1,
+            ..SaveArgs::test_default(tmp.path())
+        })
+        .unwrap();
+        let base = [row("a", "first", 1), row("b", "first", 1)];
+        assert_eq!(existing_epochs(&dir), [0]);
+        assert_eq!(epoch_rows(0), base);
+
+        let delta = make_nodes(&[("a", "second"), ("b", "first")]);
+        let changed = HashSet::from(["model.pkg.a".to_string(), "model.pkg.c".to_string()]);
+        save(&SaveArgs {
+            nodes: &delta,
+            changed_nodes: Some(&changed),
+            ingested_at: 2,
+            ..SaveArgs::test_default(tmp.path())
+        })
+        .unwrap();
+        assert_eq!(existing_epochs(&dir), [0, 1]);
+        assert_eq!(epoch_rows(0), base);
+        assert_eq!(epoch_rows(1), [row("a", "second", 2)]);
+
+        save(&SaveArgs {
+            nodes: &delta,
+            ingested_at: 3,
+            ..SaveArgs::test_default(tmp.path())
+        })
+        .unwrap();
+        assert_eq!(existing_epochs(&dir), [0]);
+        assert_eq!(epoch_rows(0), [row("a", "second", 3), row("b", "first", 3)]);
     }
 
-    /// snapshot_packages must exclude packages whose path contains dbt_internal_packages/.
-    /// This is the regression test for the double-add bug: if internal packages were saved to
-    /// parquet, the loader would add them again on reload, producing m+2n packages where m+n
-    /// are expected.
     #[test]
-    fn snapshot_packages_excludes_internal_packages() {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path();
+    fn source_test_metadata_uses_the_explicit_subject_unique_id() {
+        let mut nodes = Nodes::default();
+        let mut test = DbtTest::default();
+        test.__common_attr__.unique_id = "test.pkg.not_null_raw_orders_id.abc".to_string();
+        test.__test_attr__.attached_node = None;
+        test.__test_attr__.test_subject_unique_id = Some("source.pkg.raw.orders".to_string());
+        test.__test_attr__.file_key_name = Some("sources.raw".to_string());
+        test.__test_attr__.test_metadata = Some(TestMetadata {
+            name: "not_null".to_string(),
+            kwargs: Default::default(),
+            namespace: None,
+        });
+        nodes
+            .tests
+            .insert(test.__common_attr__.unique_id.clone(), Arc::new(test));
 
-        let user = make_user_package(root, "my_project");
-        let dep = make_user_package(root, "my_dep");
-        let internal = make_internal_package(root, "dbt_utils");
+        let rows = collect_parse_test_metadata_rows(&nodes, None, 1);
 
-        let all = vec![user, dep, internal];
-        let snaps = snapshot_packages(&all);
-
+        assert_eq!(rows.len(), 1);
         assert_eq!(
-            snaps.len(),
-            2,
-            "only user packages should be serialized; internal packages must be excluded"
-        );
-        assert!(
-            snaps.iter().any(|s| s.package_name == "my_project"),
-            "root package must be present"
-        );
-        assert!(
-            snaps.iter().any(|s| s.package_name == "my_dep"),
-            "dep package must be present"
-        );
-        assert!(
-            snaps.iter().all(|s| s.package_name != "dbt_utils"),
-            "internal package must be excluded"
+            rows[0].attached_node.as_deref(),
+            Some("source.pkg.raw.orders")
         );
     }
 
-    /// snapshot_packages must exclude the inline ("") package. It holds the
-    /// transient --inline SQL asset which is regenerated (with a fresh uuid) on
-    /// every run, so persisting it would cause a stale, empty "" stub to be
-    /// restored on the incremental path while `prepare_inline_sql` injects a
-    /// fresh one — producing a duplicate "" package.
     #[test]
-    fn snapshot_packages_excludes_inline_package() {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path();
+    fn test_subject_is_metadata_only_but_survives_parse_payload() {
+        let mut test = DbtTest::default();
+        test.__test_attr__.test_subject_unique_id = Some("source.pkg.raw.orders".to_string());
 
-        let user = make_user_package(root, "my_project");
-        let inline = make_inline_package(root);
+        let node_json = serde_json::to_value(&test).unwrap();
+        assert!(
+            node_json
+                .get("__test_attr__")
+                .and_then(|attr| attr.get("test_subject_unique_id"))
+                .is_none(),
+            "ordinary node serialization must keep the transport field private"
+        );
 
-        let snaps = snapshot_packages(&[user, inline]);
-
+        let row = node_row_from_trait("test.pkg.not_null", &test, "test", 0);
+        let cached: DbtTest = serde_json::from_str(&row.payload).unwrap();
         assert_eq!(
-            snaps.len(),
-            1,
-            "the inline package must be excluded from the parquet snapshot"
+            cached.__test_attr__.test_subject_unique_id.as_deref(),
+            Some("source.pkg.raw.orders")
         );
-        assert_eq!(snaps[0].package_name, "my_project");
-    }
-
-    /// After a round-trip through snapshot_packages + reconstruct_package_metadata,
-    /// the reconstructed package list matches the original user packages.
-    #[test]
-    fn snapshot_packages_round_trip_excludes_internal() {
-        use crate::partial_parse::reconstruct_package_metadata;
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path();
-
-        let user = make_user_package(root, "my_project");
-        let internal = make_internal_package(root, "dbt_utils");
-
-        let snaps = snapshot_packages(&[user.clone(), internal]);
-
-        // Only the user package should be in snaps.
-        assert_eq!(snaps.len(), 1);
-        let reconstructed = reconstruct_package_metadata(&snaps[0]).unwrap();
-        assert_eq!(reconstructed.dbt_project.name, "my_project");
-        assert_eq!(reconstructed.package_root_path, user.package_root_path);
     }
 
     /// Each lock source fills its own columns; a missing lock is no details.
@@ -2557,5 +1591,111 @@ sha1_hash: abc
             }),
         );
         assert_eq!(pkg_lock_json(&tmp.path().join("missing.yml")), "{}");
+    }
+
+    /// The names of the columns of a parquet file.
+    fn columns(path: &Path) -> Vec<String> {
+        let file = fs::File::open(path).unwrap();
+        ParquetRecordBatchReaderBuilder::try_new(file)
+            .unwrap()
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect()
+    }
+
+    /// The parse metadata holds what the index and the information schema read. It holds
+    /// nothing that only served to rebuild a parsed project: no profile, no file stamps, no
+    /// hashes, no recorded relation calls.
+    #[test]
+    fn save_writes_no_state_of_a_parse_cache() {
+        let tmp = TempDir::new().unwrap();
+        save(&SaveArgs::test_default(tmp.path())).unwrap();
+        let dir = cache_dir(tmp.path());
+
+        assert_eq!(
+            columns(&resolver_state_path(&dir)),
+            [
+                "ingested_at",
+                "vars_json",
+                "env_vars_json",
+                "git_sha",
+                "git_branch",
+                "git_is_dirty",
+                "pkg_kinds_json",
+                "pkg_lock_json",
+                "quoting_json",
+            ]
+        );
+        assert_eq!(
+            columns(&generation_path(&dir)),
+            [
+                "ingested_at",
+                "dbt_version",
+                "project_name",
+                "adapter_type",
+                "vars_json",
+                "env_vars_json",
+            ]
+        );
+        let node_columns = columns(&node_epoch_path(&dir, 0));
+        assert!(node_columns.contains(&"payload".to_string()));
+        for column in ["uses_graph", "extended_model", "macro_absolute_path"] {
+            assert!(!node_columns.contains(&column.to_string()), "{column}");
+        }
+        assert!(!dir.join("filestamps.parquet").exists());
+    }
+
+    /// A save removes the file stamps that an earlier version wrote.
+    #[test]
+    fn save_removes_the_file_stamps_of_an_earlier_version() {
+        let tmp = TempDir::new().unwrap();
+        let dir = cache_dir(tmp.path());
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("filestamps.parquet"), b"stale").unwrap();
+
+        save(&SaveArgs::test_default(tmp.path())).unwrap();
+
+        assert!(!dir.join("filestamps.parquet").exists());
+    }
+
+    /// A package of the project is listed with the kinds of its files. An internal package
+    /// and the package of `--inline` SQL are not packages of the project.
+    #[test]
+    fn pkg_kinds_json_lists_the_packages_of_the_project() {
+        let package = |name: &str, root: &str, kinds: &[ResourcePathKind]| DbtPackage {
+            dbt_project: serde_json::from_value(serde_json::json!({ "name": name })).unwrap(),
+            package_root_path: PathBuf::from(root),
+            all_paths: kinds
+                .iter()
+                .map(|kind| {
+                    (
+                        kind.clone(),
+                        vec![(dbt_common::path::DbtPath::from("a"), SystemTime::now())],
+                    )
+                })
+                .collect(),
+            ..DbtPackage::default()
+        };
+        let packages = [
+            package(
+                "shop",
+                "/shop",
+                &[ResourcePathKind::ModelPaths, ResourcePathKind::SeedPaths],
+            ),
+            package(
+                "dbt",
+                "/shop/dbt_internal_packages/dbt",
+                &[ResourcePathKind::MacroPaths],
+            ),
+            package("", "/shop/target", &[ResourcePathKind::ModelPaths]),
+        ];
+
+        let got: BTreeMap<String, BTreeSet<String>> =
+            serde_json::from_str(&pkg_kinds_json(&packages)).unwrap();
+
+        assert_eq!(got.keys().collect::<Vec<_>>(), ["shop"]);
+        assert_eq!(got["shop"].len(), 2);
     }
 }

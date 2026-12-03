@@ -268,12 +268,38 @@ impl Preview {
     }
 }
 
+/// What a run resolved about its target and project, for the invocation record. Known only
+/// after the profile and the project are loaded, which is after the record is started.
+#[derive(Debug, Clone, Default)]
+pub struct InvocationFacts {
+    pub target_name: Option<String>,
+    pub adapter_type: Option<String>,
+    pub target_database: Option<String>,
+    pub target_schema: Option<String>,
+    pub target_threads: Option<i32>,
+    pub node_count: Option<i32>,
+}
+
+/// The metadata flags a run used. They can differ from the flags the invocation started with:
+/// `dbt retry` learns the command it repeats only after it starts, and that command's defaults
+/// can turn them on.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MetadataFlags {
+    pub write_metadata: bool,
+    pub write_index: bool,
+    pub generate_info_schema: bool,
+}
+
 /// In-memory result of dbt command invocation.
 ///
 /// Maybe partially populated depending on the command and if execution reached
 /// the point of producing the artifacts.
 #[derive(Default)]
 pub struct DbtCommandExecutionArtifacts {
+    /// What the run resolved about itself, once it got far enough to know.
+    pub invocation_facts: Option<InvocationFacts>,
+    /// The metadata flags the run used, once it knew its command.
+    pub metadata_flags: Option<MetadataFlags>,
     pub manifest: Option<DbtManifest>,
     pub run_results: Option<RunResultsArtifact>,
     pub catalog: Option<DbtCatalog>,
@@ -287,6 +313,8 @@ pub struct DbtCommandExecutionArtifacts {
     /// flattened to a bare exit status for CLI callers. Embedders surface this;
     /// the diagnostics also went to the log either way.
     pub error_message: Option<String>,
+    /// Selected nodes the run executed or skipped, not counting ephemeral models.
+    pub node_count: usize,
 }
 
 #[cfg(test)]

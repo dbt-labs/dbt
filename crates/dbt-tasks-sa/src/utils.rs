@@ -4,11 +4,12 @@ use std::sync::Arc;
 
 use arrow_schema::SchemaRef;
 use dbt_adapter::adapter::quote_component;
+use dbt_adapter::errors::AdapterErrorKind;
 use dbt_adapter::sql_types::TypeOpsFactory;
 use dbt_adapter::{Adapter, AdapterResult};
 use dbt_adapter::{Column, ColumnBuilder};
 use dbt_adapter_core::AdapterType;
-use dbt_common::artifact_io::write_artifact_to_file;
+use dbt_common::artifact_io::{ArtifactSerialization, write_artifact_to_file};
 use dbt_common::constants::DBT_MANIFEST_JSON;
 use dbt_common::io_args::IoArgs;
 use dbt_common::path::DbtPath;
@@ -105,7 +106,10 @@ fn update_resolved_states_manifest_with_schemas_and_compiled_sql_core(
 
         if let Some(entry) = schema_cache.get_schema_by_unique_id(unique_id) {
             let columns = update_node_columns(
-                resolved_state.adapter_type,
+                adapter_type_outside_compute_platform(
+                    model.node_adapter(),
+                    resolved_state.adapter_type,
+                ),
                 type_ops_factory,
                 &model.__common_attr__,
                 &model.__base_attr__.columns,
@@ -170,7 +174,10 @@ fn update_resolved_states_manifest_with_schemas_and_compiled_sql_core(
     for (unique_id, seed) in resolved_state.nodes.seeds.iter_mut() {
         if let Some(entry) = schema_cache.get_schema_by_unique_id(unique_id) {
             let columns = update_node_columns(
-                resolved_state.adapter_type,
+                adapter_type_outside_compute_platform(
+                    seed.node_adapter(),
+                    resolved_state.adapter_type,
+                ),
                 type_ops_factory,
                 &seed.__common_attr__,
                 &seed.__base_attr__.columns,
@@ -297,11 +304,54 @@ fn update_resolved_states_manifest_with_schemas_and_compiled_sql_core(
         }
     }
 
+    // Functions and hooks compile too, and their SQL is written under `target/compiled/`
+    // like an analysis's; without this their `compiled_code` stays unset.
+    if (arg.write_json || arg.write_metadata)
+        && let Some(dbt_manifest) = dbt_manifest.as_mut()
+    {
+        for (unique_id, function) in resolved_state.nodes.functions.iter() {
+            // The manifest keeps functions in their own map, not in `nodes`.
+            if let Some(manifest_function) = dbt_manifest.functions.get_mut(unique_id) {
+                let absolute_path =
+                    function.get_node_path_abs(NodePathKind::Compiled, &io.in_dir, &io.out_dir);
+                if let Ok(compiled_sql) = stdfs::read_to_string(&absolute_path) {
+                    let relative_path = stdfs::diff_paths(&absolute_path, &io.in_dir)?;
+                    let base = &mut manifest_function.__base_attr__;
+                    base.compiled_path = Some(relative_path.to_string_lossy().to_string());
+                    base.compiled_code = Some(compiled_sql);
+                    base.compiled = Some(true);
+                }
+            }
+        }
+        // A hook is rendered only when the run executes it, so a command that does not
+        // leaves no file and the hook keeps no compiled code.
+        let hooks = resolved_state
+            .operations
+            .on_run_start
+            .iter()
+            .chain(resolved_state.operations.on_run_end.iter());
+        for hook in hooks {
+            let unique_id = hook.common().unique_id.clone();
+            if let Some(DbtNode::Operation(manifest_hook)) = dbt_manifest.nodes.get_mut(&unique_id)
+            {
+                let absolute_path =
+                    hook.get_node_path_abs(NodePathKind::Compiled, &io.in_dir, &io.out_dir);
+                if let Ok(compiled_sql) = stdfs::read_to_string(&absolute_path) {
+                    let relative_path = stdfs::diff_paths(&absolute_path, &io.in_dir)?;
+                    let base = &mut manifest_hook.__base_attr__;
+                    base.compiled_path = Some(relative_path.to_string_lossy().to_string());
+                    base.compiled_code = Some(compiled_sql);
+                    base.compiled = Some(true);
+                }
+            }
+        }
+    }
+
     if let Some(dbt_manifest) = dbt_manifest
         && arg.write_json
     {
         write_artifact_to_file(
-            dbt_manifest,
+            ArtifactSerialization::Direct(dbt_manifest),
             ArtifactType::Manifest,
             &io.out_dir,
             DBT_MANIFEST_JSON,
@@ -602,18 +652,17 @@ pub fn filter_missing_schemas(
             catalog,
             ComponentName::Database,
         );
-        match adapter.list_schemas_typed(state, &quoted_catalog) {
-            Ok(schemas_values) => {
-                let existing_schemas = BTreeSet::<String>::from_iter(
-                    schemas_values.into_iter().map(|s| s.to_lowercase()),
+        let wanted = schemas.keys().map(String::as_str).collect::<Vec<_>>();
+        match adapter.missing_schemas(state, &quoted_catalog, &wanted) {
+            Ok(missing_schemas) => {
+                missing_catalog_schemas.extend(
+                    schemas
+                        .iter()
+                        .filter(|(schema, _)| missing_schemas.contains(&schema.as_str()))
+                        .map(|(schema, unique_id)| {
+                            (catalog.clone(), schema.clone(), unique_id.clone())
+                        }),
                 );
-                missing_catalog_schemas.extend(schemas.iter().filter_map(|(schema, unique_id)| {
-                    if existing_schemas.contains(&schema.to_lowercase()) {
-                        None
-                    } else {
-                        Some((catalog.clone(), schema.clone(), unique_id.clone()))
-                    }
-                }));
             }
             // Fail fast on this Snowflake driver error,
             // this indicates that the driver times out on the http request from the server
@@ -626,6 +675,11 @@ pub fn filter_missing_schemas(
             {
                 return Err(err);
             }
+            // A cancelled run must stop here, not create every schema.
+            Err(err) if err.kind() == AdapterErrorKind::Cancelled => return Err(err),
+            // Bridge couldn't run the check, so it says nothing about which
+            // schemas exist; creating them all would fail the same way.
+            Err(err) if err.is_bridge() => return Err(err),
             Err(_) => {
                 missing_catalog_schemas.extend(schemas.iter().map(|(schema, unique_id)| {
                     (catalog.clone(), schema.clone(), unique_id.clone())

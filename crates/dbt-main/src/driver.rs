@@ -5,9 +5,9 @@ use dbt_clap_core::Cli;
 use dbt_common::{
     FsResult,
     cancellation::CancellationToken,
-    io_args::{EvalArgs, FsCommand},
+    io_args::{EvalArgs, FsCommand, project_flag_lookup},
 };
-use dbt_compilation::schedule::DbtProjectCompilationCacheChanges;
+use dbt_compilation::schedule::IncrementalChanges;
 use dbt_compilation::traits::{CompilationCache, CompilationDriver, CompiledProject};
 use dbt_compilation::traits::{
     MetadataOutputFamily, MetadataWriteReport, RunTasksResult, TaskExecutionDriver,
@@ -22,7 +22,7 @@ use dbt_schemas::schemas::manifest::build_manifest;
 
 use dbt_tasks_core::task_runner_hooks::TaskRunnerHooksFactory;
 
-use crate::compilation::{DbtProjectCompilation, DbtProjectCompilationCacheState};
+use crate::compilation::{DbtProjectCompilation, DbtProjectCompilationCacheState, RunTasksError};
 
 pub struct DbtCompilationDriver {
     feature_stack: Arc<FeatureStack>,
@@ -56,23 +56,24 @@ impl CompilationDriver for DbtCompilationDriver {
     ) -> FsResult<(
         Arc<dyn CompiledProject>,
         JinjaEnv,
-        Option<DbtProjectCompilationCacheChanges>,
+        Option<IncrementalChanges>,
     )> {
         let prev_concrete: Option<Arc<DbtProjectCompilation>> =
             prev.and_then(|p| p.into_any_arc().downcast::<DbtProjectCompilation>().ok());
 
-        let (compilation, jinja_env, cache_changes) = DbtProjectCompilation::initialize_server(
-            &self.feature_stack,
-            arg,
-            cli,
-            jinja_type_checking_factory,
-            prev_concrete,
-            token,
-        )
-        .await?;
+        let (compilation, jinja_env, incremental_changes) =
+            DbtProjectCompilation::initialize_server(
+                &self.feature_stack,
+                arg,
+                cli,
+                jinja_type_checking_factory,
+                prev_concrete,
+                token,
+            )
+            .await?;
 
         let compiled: Arc<dyn CompiledProject> = Arc::new(compilation);
-        Ok((compiled, jinja_env, cache_changes))
+        Ok((compiled, jinja_env, incremental_changes))
     }
 }
 
@@ -87,7 +88,7 @@ impl TaskExecutionDriver for DbtTaskExecutionDriver {
         start: SystemTime,
         jinja_env: JinjaEnv,
         schedule: &Schedule<String>,
-        compilation_cache_changes: Option<&DbtProjectCompilationCacheChanges>,
+        incremental_changes: Option<&IncrementalChanges>,
         previous_cache: Option<Arc<dyn CompilationCache>>,
         jinja_type_checking_factory: Arc<dyn JinjaTypeCheckingEventListenerFactory>,
         task_runner_hooks_factory: &dyn TaskRunnerHooksFactory,
@@ -113,7 +114,7 @@ impl TaskExecutionDriver for DbtTaskExecutionDriver {
                 jinja_env,
                 Arc::clone(&self.feature_stack),
                 schedule.clone(),
-                compilation_cache_changes,
+                incremental_changes,
                 previous_cache_state,
                 jinja_type_checking_factory,
                 task_runner_hooks_factory,
@@ -121,7 +122,8 @@ impl TaskExecutionDriver for DbtTaskExecutionDriver {
                 Default::default(),
                 &mut DbtCommandExecutionArtifacts::default(),
             )
-            .await?;
+            .await
+            .map_err(RunTasksError::into_fs_error)?;
 
         let (run_task_args, run_task_results, _jinja_env, _adapter, cache_state) = result;
 
@@ -132,6 +134,7 @@ impl TaskExecutionDriver for DbtTaskExecutionDriver {
 
     async fn write_metadata(
         &self,
+        compiled: &dyn CompiledProject,
         arg: &EvalArgs,
         run_task_results: &dbt_tasks_core::RunTaskResults,
         compilation_cache_state: &dyn CompilationCache,
@@ -155,12 +158,17 @@ impl TaskExecutionDriver for DbtTaskExecutionDriver {
             run_task_results,
             None,
             self.feature_stack.index.hooks.as_ref(),
+            &crate::metadata::resolved_injected_tables(
+                &self.feature_stack,
+                &project_flag_lookup(compiled.root_project().flags.as_ref()),
+            ),
         )
         .await
     }
 
     async fn write_metadata_with_report(
         &self,
+        compiled: &dyn CompiledProject,
         arg: &EvalArgs,
         run_task_results: &dbt_tasks_core::RunTaskResults,
         compilation_cache_state: &dyn CompilationCache,
@@ -198,6 +206,10 @@ impl TaskExecutionDriver for DbtTaskExecutionDriver {
             run_task_results,
             None,
             self.feature_stack.index.hooks.as_ref(),
+            &crate::metadata::resolved_injected_tables(
+                &self.feature_stack,
+                &project_flag_lookup(compiled.root_project().flags.as_ref()),
+            ),
             &mut report,
         )
         .await?;

@@ -9,8 +9,11 @@ use indexmap::IndexMap;
 use minijinja::State;
 use tracy_client::span;
 
-use dbt_adapter_engine::concat_batches::concat_batches_widened;
+use dbt_adapter_engine::Options;
+use dbt_adapter_engine::clickhouse::ClickHouseCapabilities;
+use dbt_adapter_engine::concat_batches::concat_batches_safely;
 use dbt_adapter_engine::databricks::query_tags::QueryTags;
+use dbt_adapter_engine::record_batch::RecordBatchExt;
 use dbt_adapter_engine::sidecar_client::SidecarClient;
 use dbt_adbc::bigquery::QUERY_LABELS;
 use dbt_adbc::{Backend, Connection, QueryCtx, Statement};
@@ -37,10 +40,6 @@ use crate::sql::normalize::strip_sql_comments;
 use crate::sql_types::TypeOps;
 use crate::statement::*;
 use crate::stmt_splitter::StmtSplitter;
-use dbt_adapter_engine::clickhouse::ClickHouseCapabilities;
-use dbt_adapter_engine::record_batch::RecordBatchExt;
-
-pub use dbt_adapter_engine::Options;
 
 /// Normalize result column names for Snowflake commands whose output schema is
 /// defined as lowercase.
@@ -183,6 +182,17 @@ pub trait AdapterEngine: Send + Sync {
         false
     }
 
+    /// Whether warehouse traffic is being recorded or replayed by the ADBC
+    /// record/replay layer.
+    ///
+    /// A recording is keyed by the call that produced it, so a caller that
+    /// swaps one warehouse read for another must keep the swapped-in read out of
+    /// this mode: otherwise a recording made by one side of the swap cannot be
+    /// replayed by the other.
+    fn is_record_replay(&self) -> bool {
+        false
+    }
+
     /// Whether this is a sidecar engine (subprocess-based execution)
     fn is_sidecar(&self) -> bool {
         false
@@ -207,6 +217,11 @@ pub trait AdapterEngine: Send + Sync {
     fn fingerprint_for_config(&self, _config: &AdapterConfig) -> AdapterResult<u64> {
         Ok(self.fingerprint())
     }
+
+    /// Pushes a fresh platform credential into this engine's configured
+    /// databases once the current one is close to expiry. Called at every
+    /// connection checkout, so it must be cheap when nothing is due.
+    fn refresh_platform_credential(&self) {}
 
     /// Get the physical execution backend for sidecar engines.
     ///
@@ -248,6 +263,18 @@ pub trait AdapterEngine: Send + Sync {
 /// Logs a perf-debugging step duration at DEBUG level (`RUST_LOG=debug`).
 fn log_step_duration(label: &str, elapsed: std::time::Duration) {
     tracing::debug!("{label} took {elapsed:?}");
+}
+
+/// The row count of a Redshift statement run through `execute_update()`, or `None` if unknown.
+///
+/// The Redshift driver returns 0, not -1, when a statement's command tag carries no count (DDL,
+/// views, CTAS, `BEGIN`), so a 0 can't be told from an INSERT, UPDATE or DELETE that really
+/// touched no rows. Report no count for both rather than showing `0 rows` on every view and
+/// table. A genuine empty write loses its `0 rows` too.
+///
+/// TODO(https://github.com/dbt-labs/dbt/issues/17411): remove this once the Redshift ADBC driver returns -1 for statements without a count.
+fn redshift_known_rows_affected(rows_affected: Option<i64>) -> Option<i64> {
+    rows_affected.filter(|rows| *rows != 0)
 }
 
 /// Default ADBC-based execute_with_options implementation.
@@ -452,10 +479,21 @@ pub(crate) fn adbc_execute_with_options(
             return Ok((schema, Vec::new(), rows_affected));
         }
 
-        // Redshift-only: other adapters need execute()'s schema metadata
-        // (query_id, BigQuery row counts) that this path drops.
-        if adapter_type == AdapterType::Redshift && !fetch {
+        // Other adapters need execute()'s schema metadata (query_id, BigQuery
+        // row counts) that this path drops. DuckDB reports the rows a
+        // statement wrote only as the driver's rows_affected, and its result
+        // carries no metadata.
+        if matches!(
+            adapter_type,
+            AdapterType::Redshift | AdapterType::ClickHouse | AdapterType::DuckDB
+        ) && !fetch
+        {
             let rows_affected = stmt.execute_update()?;
+            let rows_affected = if adapter_type == AdapterType::Redshift {
+                redshift_known_rows_affected(rows_affected)
+            } else {
+                rows_affected
+            };
             token.check_cancellation()?;
             return Ok((Arc::new(Schema::empty()), Vec::new(), rows_affected));
         }
@@ -478,36 +516,40 @@ pub(crate) fn adbc_execute_with_options(
         // `ComputeStatement::do_execute`) already stashed them internally, so
         // this is a local option read, not a second round trip -- but it must
         // happen after `reader` (which holds `stmt` borrowed) is dropped.
-        let attach_lake_compute_metadata = |stmt: &TrackedStatement, schema: Arc<Schema>| {
-            if adapter_type != AdapterType::LakeCompute {
-                return schema;
-            }
-            let warnings = stmt
-                .get_option_string(OptionStatement::Other(
-                    dbt_adbc::lake_compute::LAST_WARNINGS.to_string(),
-                ))
-                .unwrap_or_default();
-            let query_id = stmt
-                .get_option_string(OptionStatement::Other(
-                    dbt_adbc::lake_compute::LAST_QUERY_ID.to_string(),
-                ))
-                .unwrap_or_default();
-            if warnings.is_empty() && query_id.is_empty() {
+        let attach_statement_metadata = |stmt: &TrackedStatement, schema: Arc<Schema>| {
+            // (statement option, schema metadata key)
+            let options: &[(&str, &str)] = match adapter_type {
+                AdapterType::LakeCompute => &[
+                    (
+                        dbt_adbc::lake_compute::LAST_WARNINGS,
+                        dbt_adbc::lake_compute::schema_metadata::WARNINGS,
+                    ),
+                    (
+                        dbt_adbc::lake_compute::LAST_QUERY_ID,
+                        dbt_adbc::lake_compute::schema_metadata::QUERY_ID,
+                    ),
+                ],
+                AdapterType::ClickHouse => &[(
+                    dbt_adbc::clickhouse::QUERY_ID,
+                    dbt_adbc::clickhouse::schema_metadata::QUERY_ID,
+                )],
+                _ => return schema,
+            };
+            // Replayed statements report an empty value for options that were not recorded.
+            let values: Vec<(String, String)> = options
+                .iter()
+                .filter_map(|(option, key)| {
+                    let value = stmt
+                        .get_option_string(OptionStatement::Other(option.to_string()))
+                        .unwrap_or_default();
+                    (!value.is_empty()).then(|| (key.to_string(), value))
+                })
+                .collect();
+            if values.is_empty() {
                 return schema;
             }
             let mut metadata = schema.metadata().clone();
-            if !warnings.is_empty() {
-                metadata.insert(
-                    dbt_adbc::lake_compute::schema_metadata::WARNINGS.to_string(),
-                    warnings,
-                );
-            }
-            if !query_id.is_empty() {
-                metadata.insert(
-                    dbt_adbc::lake_compute::schema_metadata::QUERY_ID.to_string(),
-                    query_id,
-                );
-            }
+            metadata.extend(values);
             Arc::new(Schema::new_with_metadata(schema.fields().clone(), metadata))
         };
 
@@ -516,7 +558,7 @@ pub(crate) fn adbc_execute_with_options(
         // to compute rows_affected correctly, so we must drain even when fetch=false.
         if !fetch && !schema.has_dml_columns(engine.adapter_type()) {
             drop(reader);
-            let schema = attach_lake_compute_metadata(&stmt, schema);
+            let schema = attach_statement_metadata(&stmt, schema);
             return Ok((schema, batches, None));
         }
 
@@ -531,7 +573,7 @@ pub(crate) fn adbc_execute_with_options(
             token.check_cancellation()?;
         }
         log_step_duration("batch-consume loop (for res in reader)", t_loop.elapsed());
-        let schema = attach_lake_compute_metadata(&stmt, schema);
+        let schema = attach_statement_metadata(&stmt, schema);
         Ok((schema, batches, None))
     };
     let _span = span!("SqlEngine::execute");
@@ -549,7 +591,19 @@ pub(crate) fn adbc_execute_with_options(
     log_step_duration("create_debug_span(...).entered()", t_span_create.elapsed());
 
     let t_do_execute = std::time::Instant::now();
-    let do_execute_result = engine.query_retry_policy().execute(|| do_execute(conn));
+    // A failed statement aborts the open transaction, so retrying it on this connection could
+    // only fail with "current transaction is aborted" and hide the original error.
+    //
+    // TODO: parity gap with dbt-redshift. It retries a retryable error inside a transaction by
+    // closing and reopening the connection, then re-running the failed statement
+    // (`RedshiftConnectionManager.execute`). That drops the transaction's earlier statements
+    // without telling the user. Fusion fails the node instead. Decide whether to match v1, or
+    // to retry the whole node.
+    let do_execute_result = if crate::connection::open_transaction().is_some() {
+        do_execute(&mut *conn)
+    } else {
+        engine.query_retry_policy().execute(|| do_execute(conn))
+    };
     let (schema, batches, rows_affected) = match do_execute_result {
         Ok(res) => res,
         Err(err @ (Cancellable::Cancelled | Cancellable::Error(_))) => {
@@ -605,7 +659,7 @@ pub(crate) fn adbc_execute_with_options(
         }
         None => schema,
     };
-    let total_batch = concat_batches_widened(schema, batches)?;
+    let total_batch = concat_batches_safely(schema, batches)?;
     let total_batch = normalize_result_column_names(adapter_type, sql.as_ref(), total_batch);
     log_step_duration(
         "concat_batches + normalize_result_column_names",
@@ -638,6 +692,13 @@ mod tests {
     use arrow_array::{ArrayRef, StringArray};
     use arrow_schema::{DataType, Field};
     use minijinja::{Environment, Value};
+
+    #[test]
+    fn redshift_zero_rows_affected_is_unknown() {
+        assert_eq!(redshift_known_rows_affected(Some(0)), None);
+        assert_eq!(redshift_known_rows_affected(None), None);
+        assert_eq!(redshift_known_rows_affected(Some(2)), Some(2));
+    }
 
     fn uppercase_constraint_batch() -> RecordBatch {
         RecordBatch::try_new(
