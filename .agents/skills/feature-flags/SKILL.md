@@ -5,7 +5,7 @@ description: Where feature flags and behavior flags are declared and how they ar
 
 # Feature flags and behavior flags
 
-Paths in this file are relative to the directory that contains `AGENTS.md`.
+Paths in this file are relative to the directory that contains `crates/dbt-common/`.
 
 - Declare every feature flag and behavior flag in `crates/dbt-flags/src/catalog.rs`.
 - Precedence and stages are documented in `crates/dbt-flags/src/lib.rs`. Read it before you add, graduate or remove a flag.

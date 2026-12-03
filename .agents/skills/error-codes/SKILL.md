@@ -5,7 +5,7 @@ description: Hard rules for error codes, warnings and compatibility probes. Cove
 
 # Error codes, warnings and probes
 
-Paths in this file are relative to the directory that contains `AGENTS.md`.
+Paths in this file are relative to the directory that contains `crates/dbt-common/`.
 
 ## Choosing a code
 

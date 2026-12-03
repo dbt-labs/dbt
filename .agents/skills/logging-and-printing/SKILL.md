@@ -5,7 +5,7 @@ description: Hard rules for log lines, prints, tracing events and spans in Rust 
 
 # Logging and printing
 
-Paths in this file are relative to the directory that contains `AGENTS.md`.
+Paths in this file are relative to the directory that contains `crates/dbt-common/`.
 
 ## Rules
 
