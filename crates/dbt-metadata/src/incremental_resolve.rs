@@ -42,7 +42,7 @@ use dbt_schemas::state::{
 use dbt_schemas::{
     schemas::{InternalDbtNodeAttributes, Nodes, telemetry::NodeType},
     state::{
-        DbtAsset, DbtState, FileChanges, IncrementalResolve, NodeExecutionState,
+        DbtAsset, DbtPackage, DbtState, FileChanges, IncrementalResolve, NodeExecutionState,
         NodeExecutionStatus, NodeStatus, ResolvedNodes, ResolverState,
     },
 };
@@ -80,11 +80,32 @@ fn drop_unchanged_nodes_from_assets(
     assets.retain(|asset| !is_asset_unchanged(io, asset, unchanged_files));
 }
 
+/// Filters every asset list of `package` that holds resources down to the changed files.
+///
+/// `fixture_files` is left whole. Fixtures are not resources: the unit-test resolver uses
+/// them as a lookup table by file name, and an unchanged fixture must still be found when
+/// the unit test that names it is re-resolved.
+fn drop_unchanged_assets_from_package(
+    io: &IoArgs,
+    unchanged_files: &HashSet<DbtPath>,
+    package: &mut DbtPackage,
+) {
+    drop_unchanged_nodes_from_assets(io, unchanged_files, &mut package.dbt_properties);
+    drop_unchanged_nodes_from_assets(io, unchanged_files, &mut package.analysis_files);
+    drop_unchanged_nodes_from_assets(io, unchanged_files, &mut package.model_sql_files);
+    drop_unchanged_nodes_from_assets(io, unchanged_files, &mut package.macro_files);
+    drop_unchanged_nodes_from_assets(io, unchanged_files, &mut package.test_files);
+    drop_unchanged_nodes_from_assets(io, unchanged_files, &mut package.seed_files);
+    drop_unchanged_nodes_from_assets(io, unchanged_files, &mut package.docs_files);
+    drop_unchanged_nodes_from_assets(io, unchanged_files, &mut package.snapshot_files);
+}
+
 /// Drops all seen assets [DbtAsset] from the dbt state.
 /// [dbt_schemas::state::DbtPackage::all_paths] is not modified.
 ///
-/// For the root package (index 0) and local-path deps: filter all asset lists
-/// so only changed files remain for re-resolution.
+/// For the root package (index 0) and local-path deps: filter the asset lists of
+/// resources so only changed files remain for re-resolution. Fixture files are kept
+/// whole, as they are a lookup table and not resources.
 ///
 /// For pinned dep packages (hub / git / tarball / private): their content is
 /// guaranteed unchanged by the `package-lock.yml` hash check in `validate()`.
@@ -115,17 +136,9 @@ pub fn drop_all_unchanged_nodes(
                 .any(|c| c.as_os_str() == "dbt_packages");
 
         if is_root || is_local_dep {
-            // Root package and local deps: filter each asset list to keep only
-            // changed files so they get re-parsed/re-resolved.
-            drop_unchanged_nodes_from_assets(io, unchanged_files, &mut package.dbt_properties);
-            drop_unchanged_nodes_from_assets(io, unchanged_files, &mut package.analysis_files);
-            drop_unchanged_nodes_from_assets(io, unchanged_files, &mut package.model_sql_files);
-            drop_unchanged_nodes_from_assets(io, unchanged_files, &mut package.macro_files);
-            drop_unchanged_nodes_from_assets(io, unchanged_files, &mut package.test_files);
-            drop_unchanged_nodes_from_assets(io, unchanged_files, &mut package.seed_files);
-            drop_unchanged_nodes_from_assets(io, unchanged_files, &mut package.docs_files);
-            drop_unchanged_nodes_from_assets(io, unchanged_files, &mut package.snapshot_files);
-            drop_unchanged_nodes_from_assets(io, unchanged_files, &mut package.fixture_files);
+            // Root package and local deps: keep only changed files so they get
+            // re-parsed/re-resolved.
+            drop_unchanged_assets_from_package(io, unchanged_files, package);
         } else {
             // Pinned dep (hub/git/tarball/private): lock-file hash guarantees
             // content unchanged. Clear all asset lists so nothing is re-parsed.
@@ -656,4 +669,65 @@ pub fn plan_incremental_resolve<'a>(
         changed_files,
         changed_schema_files,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn asset(path: &str) -> DbtAsset {
+        DbtAsset {
+            base_path: PathBuf::from("/proj"),
+            original_path: PathBuf::from(path),
+            path: PathBuf::from(path),
+            package_name: "proj".to_string(),
+        }
+    }
+
+    fn unchanged(paths: &[&str]) -> HashSet<DbtPath> {
+        paths.iter().map(|p| DbtPath::from(Path::new(p))).collect()
+    }
+
+    fn io() -> IoArgs {
+        IoArgs {
+            in_dir: PathBuf::from("/proj"),
+            ..Default::default()
+        }
+    }
+
+    /// A unit test re-resolved after its YAML changed still needs its fixture files.
+    #[test]
+    fn fixtures_survive_dropping_unchanged_assets() {
+        let mut package = DbtPackage {
+            package_root_path: PathBuf::from("/proj"),
+            dbt_properties: vec![asset("models/day03/day03.yml")],
+            model_sql_files: vec![asset("models/day03/day03.sql")],
+            fixture_files: vec![
+                asset("tests/fixtures/day03_example.csv"),
+                asset("tests/fixtures/day03_example.sql"),
+            ],
+            ..Default::default()
+        };
+        // Only the unit-test YAML changed.
+        let unchanged_files = unchanged(&[
+            "models/day03/day03.sql",
+            "tests/fixtures/day03_example.csv",
+            "tests/fixtures/day03_example.sql",
+        ]);
+
+        drop_unchanged_assets_from_package(&io(), &unchanged_files, &mut package);
+
+        assert_eq!(
+            package.dbt_properties,
+            vec![asset("models/day03/day03.yml")]
+        );
+        assert!(package.model_sql_files.is_empty());
+        assert_eq!(
+            package.fixture_files,
+            vec![
+                asset("tests/fixtures/day03_example.csv"),
+                asset("tests/fixtures/day03_example.sql"),
+            ]
+        );
+    }
 }
