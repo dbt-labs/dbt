@@ -25,7 +25,6 @@ core/                  # Main dbt-core Python package (pyproject.toml, hatch.tom
 tests/                 # Test suite
   unit/                # Unit tests — no database required
   functional/          # Functional tests — require Postgres
-plugins/               # Local Postgres adapter (for integration tests)
 schemas/               # JSON schemas for dbt artifacts
 docs/                  # Architecture docs and guides
 .changes/              # Changie changelog entries
@@ -207,7 +206,7 @@ Finally we require all commits to be signed with GPG keys. You can inspect if a 
 
 ## Pull Requests
 
-- Target the `main` branch
+- Target the `1.latest` branch — it is the development branch for dbt-core v1 (the Python engine in this checkout). `main` is the dbt v2 (Rust / Fusion) codebase and has diverged from `1.latest`; never base v1 work on it or target it with v1 PRs.
 - Signed commits required (GPG)
 - CLA signature required for external contributors
 - Add a changie entry unless the work done was limited to adding/changing tests, adding/changing comments, adding/changing github actions/workflows, or adding/changing markdown files not used during operation of the engine
