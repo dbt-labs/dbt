@@ -1,7 +1,7 @@
 # Extracts the issue number for newly opened PRs from community members.
 # This runs on every newly opened PR so for security purposes, this workflow
 # has read-only access. It extracts the issue number which is then used by the
-# community-apply-labels-and-notify.yml workflow to tag the PR and notify Slack.
+# community-pr-apply-labels-and-notify.yml workflow to tag the PR and notify Slack.
 
 name: Community PR Label Prep
 on:

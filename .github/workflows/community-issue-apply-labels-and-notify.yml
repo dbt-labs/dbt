@@ -3,7 +3,7 @@
 # The "workflow_run" event type guarantees that this workflow will ONLY run from the
 # main branch, so it can safely access repo secrets and read/write issues.
 
-name: Apply Community Labels
+name: Apply Community Issue Labels
 on:
   workflow_run:
     workflows: ["Community Issue Label Prep"]
@@ -12,17 +12,16 @@ on:
 permissions:
   actions: read        # Required to download/read workflow artifacts
   issues: write        # Required to add/edit labels on issues
-  pull-requests: write # Required to add/edit labels on pull requests
 
 # github ID for labels to apply to issue
 env:
   COMMUNITY_LABEL_ID: "LA_kwDOAzEXQ88AAAACpzCbtw"
-  TRIAGE_LABEL_ID: "LA_kwDOAzEXQ88AAAACpzCbtw"
+  TRIAGE_LABEL_ID: "LA_kwDOAzEXQ88AAAACp08PTw"
   COMMUNITY_ISSUE_LABELS: '["community", "triage"]'
 
 jobs:
-  # Reads the PR or issue number from the prep workflow's artifact. The number
-  # is output only if it belongs to a community PR or issue.
+  # Reads the issue number from the prep workflow's artifact. The number is
+  # output only if it belongs to a community issue.
   extract:
     # Only accept runs from issues events. GitHub only runs those from main, so
     # a PR can't change the prep workflow that wrote the artifact.

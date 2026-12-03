@@ -1,9 +1,9 @@
 # Apply labels and sends Slack notifications for new community PRs.
-# Triggered after community-issue-label-prep.yml or community-pr-label-prep.yml runs.
+# Triggered after community-pr-label-prep.yml runs.
 # The "workflow_run" event type guarantees that this workflow will ONLY run from the
 # main branch, so it can safely access repo secrets and read/write issues.
 
-name: Apply Community Labels
+name: Apply Community PR Labels
 on:
   workflow_run:
     workflows: ["Community PR Label Prep"]
@@ -19,8 +19,8 @@ env:
   COMMUNITY_PR_LABELS: '["community"]'
 
 jobs:
-  # Reads the PR or issue number from the prep workflow's artifact. The number
-  # is output only if it belongs to a community PR or issue.
+  # Reads the PR number from the prep workflow's artifact. The number is
+  # output only if it belongs to a community PR.
   extract:
     # Only accept runs from pull_request events. A fork can add a workflow with
     # the same name that runs on another PR event, such as pull_request_review.
@@ -101,7 +101,7 @@ jobs:
       ISSUE_NUMBER: ${{ needs.extract.outputs.issue_number }}
     steps:
       # Avoid race conditions by checking if it's already labeled
-      # Also fails if the issue ID doesn't exist in the repo
+      # Also fails if the PR doesn't exist in the repo
       - name: Gather PR metadata
         id: pr-metadata
         uses: octokit/graphql-action@ddde8ebb2493e79f390e6449c725c21663a67505 # octokit/graphql-action@v3.0.2
@@ -116,7 +116,7 @@ jobs:
                   author {
                     login
                   }
-                  labels(first: 10) {
+                  labels(first: 100) {
                     nodes {
                       id
                     }
@@ -124,7 +124,10 @@ jobs:
                 }
               }
             }
-          prNumber: ${{ fromJSON(env.ISSUE_NUMBER) }}
+          # Pass query variables through `variables`. The action lowercases the
+          # names of other inputs, which would send prNumber as prnumber.
+          variables: |
+            prNumber: ${{ env.ISSUE_NUMBER }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
