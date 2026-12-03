@@ -48,6 +48,12 @@
         {%- set batch_id = batch_ctx.get('event_time_start') | string | replace('-', '') | replace(':', '') | replace(' ', '_') | replace('+', '') -%}
     {%- endif -%}
     {% set temp_relation = temp_relation.incorporate(path=adapter.get_temp_relation_path(this, batch_id)) %}
+    {% if is_athena %}
+      {#-- DIVERGENCE: Fusion-only Amazon Athena catalog. Every schema and run shares
+           dbt_temp, so name the persisted staging table by schema, model and invocation:
+           two models with one name, or two runs of one model, must not share it. --#}
+      {% set temp_relation = temp_relation.incorporate(path={"identifier": this.schema ~ "__" ~ this.identifier ~ "__" ~ (invocation_id | replace("-", "")) ~ batch_id}) %}
+    {% endif %}
     {% do run_query(create_schema(temp_relation)) %}
     {# DIVERGENCE: Fusion uses adapter.has_feature("transactions"); v1 dbt-duckdb exposes
        adapter.disable_transactions (note inverted polarity). Gate on dbt_version. #}
@@ -76,12 +82,11 @@
   {% else %}
     {% if is_athena %}
       {#-- DIVERGENCE: Fusion-only Amazon Athena catalog. The staging table is a
-           persisted Glue table with a fixed name, so drop any left by a failed run.
-           Create it in its own statement: a batch that fails after CREATE must not be
-           re-run as a whole. --#}
-      {% do adapter.drop_relation(temp_relation) %}
+           persisted Glue table. Create it in its own statement: a batch that fails
+           after CREATE must not be re-run as a whole. Pass the language so a Python
+           model is rejected before any SQL is sent. --#}
       {% call statement("athena_stage") %}
-        {{- create_table_as(False, temp_relation, compiled_code) }}
+        {{- create_table_as(False, temp_relation, compiled_code, language) }}
       {% endcall %}
     {% endif %}
     {% if language == 'python' %}

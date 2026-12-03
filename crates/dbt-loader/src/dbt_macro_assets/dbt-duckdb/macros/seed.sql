@@ -54,16 +54,17 @@
 {% endmacro %}
 
 {#-- Rows per INSERT for an Amazon Athena seed. Athena rejects a query longer than
-     262144 characters, and the extension sends bind values inline, so size each
-     batch from the widest row: twice its text (quotes may double) plus room for the
-     separators, under a 200000-character budget. A row too wide on its own still
+     262144 bytes, and the extension sends bind values inline, so size each batch
+     from the widest row: four bytes per character (a UTF-8 code point takes at most
+     four, an escaped quote two) plus room for the separators, under a 200000-byte
+     budget. A row too wide on its own still
      goes alone, and Athena reports it. --#}
 {% macro duckdb__athena_seed_batch_size(agate_table) %}
   {%- set widths = [1] -%}
   {%- for row in agate_table.rows -%}
     {%- set ns = namespace(width=0) -%}
     {%- for value in row -%}
-      {%- set ns.width = ns.width + ((value | string) | length) * 2 + 8 -%}
+      {%- set ns.width = ns.width + ((value | string) | length) * 4 + 8 -%}
     {%- endfor -%}
     {%- do widths.append(ns.width) -%}
   {%- endfor -%}

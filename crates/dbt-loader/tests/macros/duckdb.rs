@@ -1132,7 +1132,7 @@ fn athena_seed_rows_load_with_inserts_not_bulk_ingest() {
     assert_eq!(inserts, 1, "two narrow rows fit in one INSERT");
 }
 
-/// Athena rejects a query over 262144 characters and the extension inlines bind values,
+/// Athena rejects a query over 262144 bytes and the extension inlines bind values,
 /// so wide rows get smaller batches.
 #[test]
 fn athena_seed_batches_wide_rows_under_the_query_length_limit() {
@@ -1150,4 +1150,21 @@ fn athena_seed_batches_wide_rows_under_the_query_length_limit() {
         inserts, 3,
         "each 120k-character row must go in its own INSERT"
     );
+}
+
+/// The limit counts UTF-8 bytes, so a row of 4-byte characters is sized by its bytes:
+/// four 80 KB rows would exceed it in one INSERT.
+#[test]
+fn athena_seed_batches_multibyte_rows_by_utf8_bytes() {
+    let wide = "\u{1F600}".repeat(20_000);
+    let rows = (0..4)
+        .map(|i| vec![Value::from(i), Value::from(wide.as_str())])
+        .collect();
+    let (harness, ctx) = athena_seed_ctx(rows);
+    harness
+        .render("{{ duckdb__load_csv_rows(model, agate_table) }}", ctx)
+        .expect("render should succeed");
+
+    let inserts = harness.mock().observed_calls().to("add_query").count();
+    assert_eq!(inserts, 2, "two 80 KB rows per INSERT stay under the limit");
 }
