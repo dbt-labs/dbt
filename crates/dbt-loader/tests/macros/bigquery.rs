@@ -905,9 +905,9 @@ fn data_governance_tags_persist_docs_explicit_clear_only_skips_update_columns() 
     harness
         .mock()
         .on("update_columns", |_| Ok(Value::UNDEFINED));
-    harness
-        .mock()
-        .on("execute", |_| Ok(Value::from_serialize(("SUCCESS", Vec::<Value>::new()))));
+    harness.mock().on("execute", |_| {
+        Ok(Value::from_serialize(("SUCCESS", Vec::<Value>::new())))
+    });
 
     // Simulates DbtColumn with omitted description (serialized as "") and explicit clear `{}`.
     let model = Value::from_serialize(BTreeMap::from([(

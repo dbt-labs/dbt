@@ -327,7 +327,11 @@ mod tests {
         let generator = SchemaSettings::draft07().into_generator();
         let root = generator.into_root_schema_for::<DbtPropertiesFile>();
 
-        for definition in ["ColumnProperties", "VersionColumnProperties", "ColumnConfig"] {
+        for definition in [
+            "ColumnProperties",
+            "VersionColumnProperties",
+            "ColumnConfig",
+        ] {
             let Schema::Object(schema) = &root.definitions[definition] else {
                 panic!("{definition} must be an object schema");
             };
