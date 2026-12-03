@@ -341,6 +341,12 @@ impl DispatchObject {
         // `template_state` rather than the original caller state.
         template_state.pending_call_site = state.pending_call_site.clone();
 
+        // The resolved implementation is the macro that runs, so the calling node depends on it.
+        // Without this, state:modified misses a change to `default__x` behind a dispatcher `x`.
+        for listener in listeners {
+            listener.on_macro_dependency(template_name);
+        }
+
         func.call(&template_state, &args, listeners).map(Some)
     }
 }
