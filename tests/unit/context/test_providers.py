@@ -14,6 +14,7 @@ from dbt.context.providers import (
     EventTimeFilter,
     RuntimeRefResolver,
     RuntimeSourceResolver,
+    should_defer_to_state,
 )
 from dbt.contracts.graph.nodes import BatchContext, ModelNode, SnapshotNode
 from dbt.event_time.sample_window import SampleWindow
@@ -497,3 +498,50 @@ class TestRuntimeSourceResolver:
         # create limited relation
         relation = resolver.resolve("test", "test")
         assert relation.limit == expected_limit
+
+
+class TestShouldDeferToState:
+    @pytest.mark.parametrize(
+        "has_defer_relation,defer,favor_state,is_selected,relation_exists,expected",
+        [
+            # no defer_relation: never defer
+            (False, True, True, False, False, False),
+            # --no-defer: never defer
+            (True, False, True, False, False, False),
+            # relation missing from the warehouse: defer
+            (True, True, False, True, False, True),
+            # relation exists, no --favor-state: use own relation
+            (True, True, False, False, True, False),
+            # --favor-state and node not selected: defer even if relation exists
+            (True, True, True, False, True, True),
+            # --favor-state but node selected and relation exists: use own relation
+            (True, True, True, True, True, False),
+        ],
+    )
+    def test_should_defer_to_state(
+        self,
+        has_defer_relation,
+        defer,
+        favor_state,
+        is_selected,
+        relation_exists,
+        expected,
+    ):
+        # arrange
+        mock_config = mock.Mock()
+        mock_config.args = Namespace(defer=defer, favor_state=favor_state)
+        mock_node = mock.Mock()
+        mock_node.unique_id = "model.test.my_model"
+        mock_node.defer_relation = mock.Mock() if has_defer_relation else None
+        mock_adapter = mock.Mock()
+        mock_adapter.get_relation.return_value = mock.Mock() if relation_exists else None
+        selected = [mock_node.unique_id] if is_selected else []
+
+        # act
+        with mock.patch(
+            "dbt.context.providers.get_adapter", return_value=mock_adapter
+        ), mock.patch("dbt.context.providers.selected_resources.SELECTED_RESOURCES", selected):
+            result = should_defer_to_state(mock_config, mock_node)
+
+        # assert
+        assert result is expected
