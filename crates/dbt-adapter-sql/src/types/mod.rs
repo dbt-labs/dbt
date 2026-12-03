@@ -938,6 +938,13 @@ impl SqlType {
 
             (_, Date(_)) => write!(out, "DATE"),
             (
+                DuckDB | LakeCompute | MotherDuck,
+                Time {
+                    precision: Some(9),
+                    time_zone_spec: TimeZoneSpec::Without | TimeZoneSpec::Unspecified,
+                },
+            ) => write!(out, "TIME_NS"),
+            (
                 _,
                 Time {
                     precision,
@@ -2963,6 +2970,12 @@ impl<'source> Parser<'source> {
                     SqlType::Date(bit_width)
                 } else if eqi(w, "DATE32") {
                     SqlType::Date(Some(32)) // ClickHouse: Date32
+                } else if eqi(w, "TIME_NS") && matches!(backend, DuckDB | LakeCompute | MotherDuck)
+                {
+                    SqlType::Time {
+                        precision: Some(9),
+                        time_zone_spec: TimeZoneSpec::Without,
+                    }
                 } else if eqi(w, "TIME") {
                     let precision = self.precision()?;
                     let time_zone_spec = self.time_zone_spec()?;

@@ -105,6 +105,132 @@ fn test_external_root_default() {
     assert_eq!(result.as_str().unwrap(), ".");
 }
 
+#[test]
+fn get_csv_data_renders_timestamp_bounds_without_changing_other_columns() {
+    use arrow_array::{
+        Array, ArrayRef, FixedSizeListArray, Int64Array, RecordBatch, StringArray, StructArray,
+        UInt32Array,
+    };
+    use arrow_schema::{DataType, Field};
+
+    let datetime = chrono::NaiveDate::from_ymd_opt(2500, 1, 2)
+        .unwrap()
+        .and_hms_nano_opt(3, 4, 5, 123_456_789)
+        .unwrap()
+        .and_utc();
+    let fields = vec![
+        Field::new("epoch_second", DataType::Int64, true),
+        Field::new("nano_of_second", DataType::UInt32, true),
+    ];
+    let bounds = Arc::new(StructArray::new(
+        fields.into(),
+        vec![
+            Arc::new(Int64Array::from(vec![datetime.timestamp(), 0])) as ArrayRef,
+            Arc::new(UInt32Array::from(vec![123_456_789, 0])) as ArrayRef,
+        ],
+        None,
+    ));
+    let timestamps = Arc::new(FixedSizeListArray::new(
+        Arc::new(Field::new(
+            "timestamp_ntz:9",
+            bounds.data_type().clone(),
+            true,
+        )),
+        1,
+        bounds,
+        Some(arrow::buffer::NullBuffer::from(vec![true, false])),
+    )) as ArrayRef;
+    let batch = Arc::new(
+        RecordBatch::try_from_iter([
+            ("created_at", Arc::clone(&timestamps)),
+            ("id", Arc::new(Int64Array::from(vec![7, 8])) as ArrayRef),
+            (
+                "label",
+                Arc::new(StringArray::from(vec!["a,b", "c"])) as ArrayRef,
+            ),
+        ])
+        .unwrap(),
+    );
+    let table = Arc::new(AgateTable::from_record_batch(Arc::clone(&batch)));
+    let csv = dispatch_test(&make_duckdb_adapter(), "get_csv_data", &[table.to_value()]).unwrap();
+    assert_eq!(
+        csv.as_str(),
+        Some("2500-01-02T03:04:05.123456789,7,\"a,b\"\n,8,c\n")
+    );
+    assert!(Arc::ptr_eq(
+        table.original_record_batch().column(0),
+        &timestamps
+    ));
+
+    let nested = Arc::new(StructArray::from(vec![(
+        Arc::new(Field::new("n", DataType::Int64, true)),
+        Arc::new(Int64Array::from(vec![1])) as ArrayRef,
+    )])) as ArrayRef;
+    let table = AgateTable::from_record_batch(Arc::new(
+        RecordBatch::try_from_iter([("ordinary_struct", nested)]).unwrap(),
+    ));
+    assert!(
+        dispatch_test(
+            &make_duckdb_adapter(),
+            "get_csv_data",
+            &[table.into_value()]
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn get_csv_data_keeps_timestamp_session_zone_and_fixed_offset() {
+    use arrow_array::{
+        Array, ArrayRef, FixedSizeListArray, Int32Array, Int64Array, RecordBatch, StructArray,
+        UInt32Array,
+    };
+    use arrow_schema::{DataType, Field};
+
+    let timestamps = ["ltz", "tz"].map(|kind| {
+        let mut fields = vec![
+            Field::new("epoch_second", DataType::Int64, true),
+            Field::new("nano_of_second", DataType::UInt32, true),
+        ];
+        let mut values: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from(vec![1_704_067_200])),
+            Arc::new(UInt32Array::from(vec![123_456_789])),
+        ];
+        if kind == "tz" {
+            fields.push(Field::new("offset_seconds", DataType::Int32, true));
+            values.push(Arc::new(Int32Array::from(vec![19_800])));
+        }
+        let values = Arc::new(StructArray::new(fields.into(), values, None));
+        let field = Field::new(
+            format!("timestamp_{kind}:9"),
+            values.data_type().clone(),
+            true,
+        )
+        .with_metadata(HashMap::from([(
+            "timezone".to_owned(),
+            "America/Los_Angeles".to_owned(),
+        )]));
+        Arc::new(FixedSizeListArray::new(Arc::new(field), 1, values, None)) as ArrayRef
+    });
+    let table = AgateTable::from_record_batch(Arc::new(
+        RecordBatch::try_from_iter([
+            ("local", Arc::clone(&timestamps[0])),
+            ("offset", Arc::clone(&timestamps[1])),
+        ])
+        .unwrap(),
+    ));
+    let csv = dispatch_test(
+        &make_duckdb_adapter(),
+        "get_csv_data",
+        &[table.into_value()],
+    )
+    .unwrap();
+    assert_eq!(
+        csv.as_str(),
+        Some("2023-12-31T16:00:00.123456789-08:00,2024-01-01T05:30:00.123456789+05:30\n")
+    );
+}
+
 // TODO: test external_root with custom config once MockAdapter supports custom AdapterConfig
 
 // -- external_write_options tests (ported from dbt-duckdb test_external_utils.py) --

@@ -4547,17 +4547,84 @@ impl Adapter {
     }
 
     pub fn get_csv_data(&self, table: Arc<AgateTable>) -> Result<Value, minijinja::Error> {
-        let batch = table.original_record_batch();
+        use minijinja_contrib::modules::py_datetime::datetime::{DateTimeState, PyDateTime};
+
+        let format_error = |error| {
+            minijinja::Error::new(
+                minijinja::ErrorKind::InvalidOperation,
+                format!("get_csv_data: failed to format CSV: {error}"),
+            )
+        };
+        let original = table.original_record_batch();
+        let mut fields = original.schema().fields().to_vec();
+        let mut columns = original.columns().to_vec();
+        let mut changed = false;
+        for (index, column) in columns.iter_mut().enumerate() {
+            let arrow_schema::DataType::FixedSizeList(field, 1) = column.data_type() else {
+                continue;
+            };
+            if !matches!(field.data_type(), arrow_schema::DataType::Struct(_))
+                || !(crate::sql_types::snowflake::is_timestamp_ntz(column.data_type()).is_yes()
+                    || crate::sql_types::snowflake::is_timestamp_ltz(column.data_type()).is_yes()
+                    || crate::sql_types::snowflake::is_timestamp_tz(column.data_type()).is_yes())
+            {
+                continue;
+            }
+            // Convert only the datetime column; other nested columns retain CSV's normal rejection.
+            let values = AgateTable::from_record_batch(Arc::new(
+                original.project(&[index]).map_err(format_error)?,
+            ));
+            if values
+                .to_record_batch()
+                .schema()
+                .field(0)
+                .metadata()
+                .get("AGATE:dtype")
+                .map(String::as_str)
+                != Some("DateTime")
+            {
+                continue;
+            }
+            *column = Arc::new(arrow_array::StringArray::from_iter(
+                (0..original.num_rows()).map(|row| {
+                    let value = values.cell(row as isize, 0)?;
+                    let datetime = value.downcast_object_ref::<PyDateTime>()?;
+                    Some(match &datetime.state {
+                        DateTimeState::Naive(datetime) => {
+                            datetime.format("%Y-%m-%dT%H:%M:%S%.f").to_string()
+                        }
+                        DateTimeState::Aware(datetime) => datetime.to_rfc3339(),
+                        DateTimeState::FixedOffset(datetime) => datetime.to_rfc3339(),
+                    })
+                }),
+            ));
+            fields[index] = Arc::new(
+                fields[index]
+                    .as_ref()
+                    .clone()
+                    .with_data_type(arrow_schema::DataType::Utf8),
+            );
+            changed = true;
+        }
+        let batch = if changed {
+            Arc::new(
+                arrow_array::RecordBatch::try_new(
+                    Arc::new(arrow_schema::Schema::new_with_metadata(
+                        fields,
+                        original.schema().metadata().clone(),
+                    )),
+                    columns,
+                )
+                .map_err(format_error)?,
+            )
+        } else {
+            original
+        };
         let mut buf: Vec<u8> = Vec::new();
         let mut writer = arrow::csv::WriterBuilder::new()
             .with_header(false)
             .build(&mut buf);
-        writer.write(&batch).map_err(|e| {
-            minijinja::Error::new(
-                minijinja::ErrorKind::InvalidOperation,
-                format!("get_csv_data: failed to format CSV: {e}"),
-            )
-        })?;
+        writer.write(&batch).map_err(format_error)?;
         drop(writer);
         Ok(Value::from(String::from_utf8_lossy(&buf).into_owned()))
     }
