@@ -565,7 +565,7 @@ fn for_caller(
 pub(crate) fn without_run_filter(relation: MinijinjaValue) -> MinijinjaValue {
     let unfiltered = relation
         .downcast_object_ref::<RelationObject>()
-        .map(|object| object.without_filter().into_value());
+        .map(|object| RelationObject::new(object.inner()).into_value());
     unfiltered.unwrap_or(relation)
 }
 
@@ -1429,7 +1429,8 @@ mod tests {
         assert!(ctx.is_empty());
     }
 
-    /// A resolver built with `run_filter` and one Snowflake model and one source.
+    /// A resolver built with `run_filter` and one Snowflake model and one source, both with an
+    /// `event_time` so that `--sample` applies to them.
     fn resolver_with(run_filter: RunFilter) -> Arc<dyn NodeResolverTracker> {
         use crate::node_resolver::NodeResolver;
         use dbt_schemas::schemas::common::DbtMaterialization;
@@ -1453,6 +1454,7 @@ mod tests {
         model.__base_attr__.alias = "upstream".to_string();
         model.__base_attr__.materialized = DbtMaterialization::Table;
         model.__base_attr__.quoting = DEFAULT_RESOLVED_QUOTING;
+        model.__model_attr__.event_time = Some("created_at".to_string());
         resolver
             .insert_ref(&model, ModelStatus::Enabled, false)
             .unwrap();
@@ -1467,6 +1469,7 @@ mod tests {
         source.__base_attr__.quoting = DEFAULT_RESOLVED_QUOTING;
         source.__source_attr__.identifier = "orders".to_string();
         source.__source_attr__.source_name = "raw".to_string();
+        source.deprecated_config.event_time = Some("loaded_at".to_string());
         resolver
             .insert_source("pkg", &source, AdapterType::Snowflake, ModelStatus::Enabled)
             .unwrap();
@@ -1515,21 +1518,37 @@ mod tests {
         }
     }
 
+    fn sample_run() -> RunFilter {
+        use chrono::TimeZone;
+        use dbt_schemas::filter::Sample;
+        RunFilter {
+            sample: Some(Sample {
+                start: Some(Utc.with_ymd_and_hms(2026, 7, 13, 0, 0, 0).unwrap()),
+                end: Some(Utc.with_ymd_and_hms(2026, 7, 14, 0, 0, 0).unwrap()),
+            }),
+            ..Default::default()
+        }
+    }
+
     #[test]
-    fn unit_test_ref_and_source_ignore_empty() {
-        for empty_marker in [false, true] {
+    fn unit_test_ref_and_source_ignore_run_filter() {
+        for run_filter in [empty_run(false), empty_run(true), sample_run()] {
             assert_eq!(
-                render_ref_and_source(NodeType::UnitTest, empty_run(empty_marker)),
+                render_ref_and_source(NodeType::UnitTest, run_filter),
                 r#""d"."s"."upstream" "d"."raw"."orders""#
             );
         }
     }
 
     #[test]
-    fn model_ref_and_source_keep_empty() {
+    fn model_ref_and_source_keep_run_filter() {
         assert_eq!(
             render_ref_and_source(NodeType::Model, empty_run(false)),
             r#"(select * from "d"."s"."upstream" where false limit 0) (select * from "d"."raw"."orders" where false limit 0)"#
+        );
+        assert_eq!(
+            render_ref_and_source(NodeType::Model, sample_run()),
+            r#"(select * from "d"."s"."upstream" where created_at >= to_timestamp_tz('2026-07-13T00:00:00+00:00') and created_at < to_timestamp_tz('2026-07-14T00:00:00+00:00')) (select * from "d"."raw"."orders" where loaded_at >= to_timestamp_tz('2026-07-13T00:00:00+00:00') and loaded_at < to_timestamp_tz('2026-07-14T00:00:00+00:00'))"#
         );
     }
 }
