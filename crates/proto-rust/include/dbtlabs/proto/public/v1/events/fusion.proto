@@ -153,6 +153,12 @@ message Invocation {
   // The distribution of dbt that was used to run this command.
   string distribution = 11;
   v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 12;
+
+  // The number of selected nodes that the invocation runs, not counting
+  // ephemeral models. This includes seeds, snapshots, data tests, unit tests
+  // and skipped nodes, the same as dbt Core's RunModel `total`. Set only on
+  // the end event. 0 when the command does not run nodes.
+  int32 node_count = 13;
 }
 
 // Invocation Environment Event is the primary way we are able to associate
@@ -301,11 +307,10 @@ message RunModel {
   // start of the fusion process.
   string invocation_id = 3;
 
-  // the numerical index of that model with respect to the total models being run
-  int32 index = 4;
-
-  // the total number of models being run in this invocation
-  int32 total = 5;
+  // Removed. Fusion only sent 0. The run's node count is now
+  // Invocation.node_count.
+  reserved 4, 5;
+  reserved "index", "total";
 
   // the time it took for a model to execute in seconds. This should mirror what
   // is displayed in the dbt output logs next to each model.
@@ -395,6 +400,34 @@ message RunModel {
 
   // slot milliseconds used, per the BigQuery adapter response. Unset for other adapters.
   optional int64 slot_ms = 30;
+
+  // the adapter type the node ran on (ex. "snowflake", "databricks"). this is
+  // the node's +adapter config if it sets one, else the target's adapter type.
+  string adapter_type = 31;
+
+  // whether the data test stores its failing rows (`store_failures`). false
+  // for nodes that are not data tests.
+  bool store_failures = 32;
+
+  // whether the model has at least one model-level or column-level constraint.
+  // false for nodes that are not models.
+  bool has_constraints = 33;
+
+  // whether the node has at least one `ref` to a public model in an upstream
+  // project (a cross-project ref). a `ref` to a model in an installed package
+  // does not count.
+  bool has_cross_project_ref = 34;
+
+  // whether the node depends on at least one node that `--defer` resolved
+  // from the state manifest and not from the current run.
+  bool has_deferred_ref = 35;
+
+  // the static analysis level the node ran with: "strict", "baseline" or
+  // "off". it can differ from the level the node configures because of its
+  // upstream nodes. the same values as
+  // StaticAnalysisInvocation.max_static_analysis_level. empty string when the
+  // node had no static analysis level.
+  string static_analysis = 36;
 }
 
 message Onboarding {
@@ -625,4 +658,46 @@ message RunCheck {
   string selection = 10;
 
   v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 11;
+}
+
+// InvocationUsage is emitted once per invocation that loads a project, after the
+// project resolves. It reports the resolved flags of the run. The command and
+// version can be found by joining this message on the Invocation message
+// specified in the invocation_id field.
+//
+// Values that can name a customer (selectors, paths, target and profile names,
+// var values, SQL) are never sent. See FlagUsage.value.
+message InvocationUsage {
+  option (v1.public.common.vortex_namespace) = VORTEX_ICEBERG_NAMESPACE_TELEMETRY;
+  option (v1.public.common.vortex_enabled) = true;
+
+  // Unique identifier for this event (UUID). Required.
+  string event_id = 1;
+
+  // A foreign key to the Invocation message that was emitted at the
+  // start of the fusion process. Required.
+  string invocation_id = 2;
+
+  // CLI flags and dbt_project.yml `flags:` entries that have a value, with
+  // defaults and behavior change flags included. One entry per flag.
+  repeated FlagUsage flags = 3;
+
+  v1.public.common.vortex_telemetry_contexts.VortexTelemetryCommonContext common_context = 4;
+}
+
+// One resolved flag in an InvocationUsage event.
+message FlagUsage {
+  // The flag name: the CLI arg id (e.g. "fail_fast", "static_analysis") or the
+  // dbt_project.yml `flags:` key. Required.
+  string name = 1;
+
+  // The resolved value as text, e.g. "true", "4" or "strict". For list and map
+  // flags such as `--vars` and `--warn-error-options`, the number of entries.
+  // Empty for free-form values such as selectors, paths, and target and
+  // profile names, which are never sent.
+  string value = 2;
+
+  // True when the flag was set on the command line, in an environment variable
+  // or in dbt_project.yml. False when the default applies.
+  bool user_set = 3;
 }

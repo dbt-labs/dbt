@@ -309,8 +309,8 @@ pub async fn load(
     if iarg.num_threads != final_threads {
         iarg.to_mut().num_threads = final_threads;
     }
-    // Preserve the original CLI vars for `dbt_state.cli_vars` (used for the
-    // partial-parse vars hash); arg.vars itself is replaced with the merged set
+    // Preserve the original CLI vars for `dbt_state.cli_vars` (read when the Jinja
+    // environment is built); arg.vars itself is replaced with the merged set
     // (vars.yml + CLI, CLI wins) so all downstream Jinja rendering of YAML files
     // (dbt_project.yml in any package, packages.yml, catalogs.yml, …) sees the
     // vars declared in vars.yml.
@@ -763,7 +763,7 @@ pub fn vars_data_from_root(project_root: &Path) -> FsResult<BTreeMap<String, dbt
 }
 
 /// Error if vars are defined in both `vars.yml` and `dbt_project.yml`.
-fn validate_vars_not_in_both(
+pub(crate) fn validate_vars_not_in_both(
     raw_dbt_project: &dbt_yaml::Value,
     has_vars_file: bool,
 ) -> FsResult<()> {

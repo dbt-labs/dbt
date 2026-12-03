@@ -360,6 +360,11 @@ impl<'a, T: ResolvableConfig<T>> DbtPythonVisitor<'a, T> {
                     _ => None,
                 })
                 .collect();
+        // `unrendered_config` canonicalizes aliases itself, with the node's own adapter.
+        let raw_unrendered: std::collections::BTreeMap<String, dbt_yaml::Value> = raw_config
+            .iter()
+            .map(|(name, (_, value))| (name.clone(), value.clone()))
+            .collect();
         let deferred_keys = if self.defer_typed_aliases {
             T::typed_alias_keys()
         } else {
@@ -396,6 +401,7 @@ impl<'a, T: ResolvableConfig<T>> DbtPythonVisitor<'a, T> {
         ) {
             Ok(config_update) => {
                 self.file_info.update_config(config_update);
+                self.file_info.update_raw_config(raw_unrendered);
             }
             Err(e) => {
                 self.errors
@@ -975,6 +981,111 @@ def model(dbt, session):
         assert!(result.config_keys_used.is_empty());
         assert!(result.config_calls[0].materialized.is_some());
         assert!(result.config_calls[1].tags.is_some());
+    }
+
+    fn analyze_model_config(
+        source: &str,
+        adapter_type: AdapterType,
+    ) -> PythonFileInfo<dbt_schemas::schemas::project::ModelConfig> {
+        let path = PathBuf::from("test.py");
+        let suite = parse_python(source, &path).unwrap();
+        analyze_python_file::<dbt_schemas::schemas::project::ModelConfig>(
+            &path,
+            source,
+            &suite,
+            DbtChecksum::default(),
+            None,
+            Some(path.clone()),
+            adapter_type,
+            false,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_raw_config_call_dict_single_call_records_kwargs() {
+        let result = analyze_model_config(
+            r#"
+def model(dbt, session):
+    dbt.config(materialized='table', schema='other')
+    return session.table('data')
+"#,
+            AdapterType::Snowflake,
+        );
+
+        let raw = result.raw_config_call_dict.expect("kwargs recorded");
+        assert_eq!(raw.len(), 2);
+        assert_eq!(raw["materialized"], dbt_yaml::Value::from("table"));
+        assert_eq!(raw["schema"], dbt_yaml::Value::from("other"));
+    }
+
+    #[test]
+    fn test_raw_config_call_dict_later_calls_overwrite_earlier_keys() {
+        let result = analyze_model_config(
+            r#"
+def model(dbt, session):
+    dbt.config(materialized='table', schema='first')
+    dbt.config(schema='second')
+    return session.table('data')
+"#,
+            AdapterType::Snowflake,
+        );
+
+        let raw = result.raw_config_call_dict.expect("kwargs recorded");
+        assert_eq!(raw.len(), 2);
+        assert_eq!(raw["materialized"], dbt_yaml::Value::from("table"));
+        assert_eq!(raw["schema"], dbt_yaml::Value::from("second"));
+        // Typed calls stay unmerged and in source order.
+        assert_eq!(result.config_calls.len(), 2);
+    }
+
+    #[test]
+    fn test_raw_config_call_dict_keeps_adapter_alias_raw() {
+        let result = analyze_model_config(
+            r#"
+def model(dbt, session):
+    dbt.config(dataset='my_dataset')
+    return session.table('data')
+"#,
+            AdapterType::Bigquery,
+        );
+
+        let raw = result.raw_config_call_dict.expect("kwargs recorded");
+        assert_eq!(raw.len(), 1);
+        assert_eq!(raw["dataset"], dbt_yaml::Value::from("my_dataset"));
+        assert!(!raw.contains_key("schema"));
+        // The typed config is canonicalized.
+        assert_eq!(
+            result.config_calls[0].schema,
+            dbt_common::serde_utils::Omissible::Present(Some("my_dataset".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_raw_config_call_dict_is_none_without_config_calls() {
+        let result = analyze_model_config(
+            r#"
+def model(dbt, session):
+    return session.table('data')
+"#,
+            AdapterType::Snowflake,
+        );
+
+        assert!(result.raw_config_call_dict.is_none());
+    }
+
+    #[test]
+    fn test_raw_config_call_dict_is_none_for_config_call_without_kwargs() {
+        let result = analyze_model_config(
+            r#"
+def model(dbt, session):
+    dbt.config()
+    return session.table('data')
+"#,
+            AdapterType::Snowflake,
+        );
+
+        assert!(result.raw_config_call_dict.is_none());
     }
 
     #[test]

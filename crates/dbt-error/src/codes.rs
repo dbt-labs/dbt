@@ -197,6 +197,9 @@ pub enum ErrorCode {
     /// the body), and analysis could not bind its body to infer one, so calls
     /// to it cannot be typed.
     FunctionReturnTypeNotInferred = 1167,
+    /// Selected nodes on a non-default adapter without static analysis, and their downstream
+    /// nodes, are off.
+    StaticAnalysisUnsupportedAdapter = 1171,
 
     // Network/HTTP [1200–1249]
     NetworkError = 1200,
@@ -491,12 +494,18 @@ pub enum ErrorCode {
     /// A column whose relation `--infer-schemas` inferred matches more than one
     /// candidate relation, so column lineage through it is incomplete.
     AmbiguousInferredColumn = 3501,
+    /// Column lineage has no rule for a plan node or expression in a node's plan, so that
+    /// node gets no lineage.
+    UnsupportedLineagePlan = 3502,
 
     // --------------------------------------------------------------------------------------------
     // SQL frontend library
     /// The SQL frontend library could not be loaded, or does not speak a
     /// protocol this dbt does.
     FrontendLibraryUnavailable = 3600,
+    /// The settings ask to call the SQL frontend directly, and this dbt is
+    /// built without it: it reaches the frontend only through the library.
+    FrontendNotLinked = 3601,
 
     InvalidDialect = 8998,
     RuntimeError = 8999,

@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use dbt_adapter::Adapter;
 use dbt_clap_core::commands::{AbstractExtensionCommand, ExtensionCommandParser};
+use dbt_clap_core::telemetry;
 use dbt_clap_core::{
     Cli, CliParser, CliParserFactory, CommonArgs, InitArgs, SystemUpgradeDistributionArgs,
     in_out_dir,
@@ -35,7 +36,7 @@ use dbt_schema_store::{CanonicalFqn, DataStoreTrait, SchemaStoreTrait};
 use dbt_schemas::schemas::{Nodes, StateArtifacts};
 use dbt_schemas::state::{DbtState, ResolverState};
 use dbt_tasks_core::{PreTaskRunData, RunTaskResults};
-use dbt_tasks_sa::experimental::Experimentals;
+use dbt_tasks_sa::injected_kinds::InjectedKinds;
 
 use crate::feature_stack::FeatureStack;
 use crate::metricflow::MetricflowClient;
@@ -265,7 +266,7 @@ pub struct DefaultCliParserFactory;
 impl CliParserFactory for DefaultCliParserFactory {
     fn create(&self, command_name: &'static str, version: &'static str) -> CliParser {
         CliParser::new(command_name, version, Box::new(OSSExtensionCommandParser))
-            .with_beta_features(Experimentals::default().beta_features())
+            .with_beta_features(InjectedKinds::default().beta_features())
     }
 }
 
@@ -286,6 +287,11 @@ impl ExtensionCommandParser for OSSExtensionCommandParser {
 
     fn has_subcommand(&self, name: &str) -> bool {
         OSSExtensionCommand::has_subcommand(name)
+    }
+
+    fn arg_descriptors(&self) -> Cow<'static, [(&'static str, telemetry::ArgDescriptor)]> {
+        // There is nothing specific and unique to these commands that we want to instrument.
+        Cow::Borrowed(&[])
     }
 }
 
@@ -664,6 +670,14 @@ mod tests {
             .try_parse_from(["dbt", "system", "--help"])
             .unwrap_err()
             .to_string()
+    }
+
+    #[test]
+    fn every_arg_has_a_descriptor() {
+        let errors = DefaultCliParserFactory
+            .create("dbt-core", "2.x")
+            .arg_descriptor_errors();
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
     }
 
     #[test]

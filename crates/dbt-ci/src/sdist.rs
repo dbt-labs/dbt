@@ -408,7 +408,7 @@ fn write_targz(out_path: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
     let enc = flate2::write::GzEncoder::new(file, flate2::Compression::best());
     let mut builder = tar::Builder::new(enc);
     for (path, bytes) in entries {
-        let mut header = tar::Header::new_gnu();
+        let mut header = tar::Header::new_ustar();
         header.set_size(bytes.len() as u64);
         header.set_mode(0o644);
         // Fixed mtime keeps the sdist byte-reproducible across builds.
@@ -463,6 +463,36 @@ mod tests {
             out.insert(name, body);
         }
         out
+    }
+
+    #[test]
+    fn write_targz_uses_pax_headers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("dbt-2.0.0.tar.gz");
+        let entries = [
+            (
+                "dbt-2.0.0/pyproject.toml".to_string(),
+                b"[project]".to_vec(),
+            ),
+            (
+                "dbt-2.0.0/PKG-INFO".to_string(),
+                b"Metadata-Version: 2.4".to_vec(),
+            ),
+        ];
+
+        write_targz(&path, &entries).unwrap();
+
+        let file = File::open(path).unwrap();
+        let dec = flate2::read::GzDecoder::new(file);
+        let mut ar = tar::Archive::new(dec);
+        for entry in ar.entries().unwrap() {
+            let entry = entry.unwrap();
+            assert!(
+                entry.header().as_ustar().is_some(),
+                "{} does not use a POSIX pax header",
+                entry.path().unwrap().display()
+            );
+        }
     }
 
     /// A wheel carrying `METADATA` with the given headers.

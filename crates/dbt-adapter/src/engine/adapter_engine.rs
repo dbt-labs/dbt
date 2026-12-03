@@ -207,6 +207,11 @@ pub trait AdapterEngine: Send + Sync {
         Ok(self.fingerprint())
     }
 
+    /// Pushes a fresh platform credential into this engine's configured
+    /// databases once the current one is close to expiry. Called at every
+    /// connection checkout, so it must be cheap when nothing is due.
+    fn refresh_platform_credential(&self) {}
+
     /// Get the physical execution backend for sidecar engines.
     ///
     /// Returns the actual database backend (DuckDB, Snowflake, etc.) that SQL
@@ -247,6 +252,18 @@ pub trait AdapterEngine: Send + Sync {
 /// Logs a perf-debugging step duration at DEBUG level (`RUST_LOG=debug`).
 fn log_step_duration(label: &str, elapsed: std::time::Duration) {
     tracing::debug!("{label} took {elapsed:?}");
+}
+
+/// The row count of a Redshift statement run through `execute_update()`, or `None` if unknown.
+///
+/// The Redshift driver returns 0, not -1, when a statement's command tag carries no count (DDL,
+/// views, CTAS, `BEGIN`), so a 0 can't be told from an INSERT, UPDATE or DELETE that really
+/// touched no rows. Report no count for both rather than showing `0 rows` on every view and
+/// table. A genuine empty write loses its `0 rows` too.
+///
+/// TODO(https://github.com/dbt-labs/fs/issues/18428): remove this once the Redshift ADBC driver returns -1 for statements without a count.
+fn redshift_known_rows_affected(rows_affected: Option<i64>) -> Option<i64> {
+    rows_affected.filter(|rows| *rows != 0)
 }
 
 /// Default ADBC-based execute_with_options implementation.
@@ -461,6 +478,11 @@ pub(crate) fn adbc_execute_with_options(
         ) && !fetch
         {
             let rows_affected = stmt.execute_update()?;
+            let rows_affected = if adapter_type == AdapterType::Redshift {
+                redshift_known_rows_affected(rows_affected)
+            } else {
+                rows_affected
+            };
             token.check_cancellation()?;
             return Ok((Arc::new(Schema::empty()), Vec::new(), rows_affected));
         }
@@ -659,6 +681,13 @@ mod tests {
     use arrow_array::{ArrayRef, StringArray};
     use arrow_schema::{DataType, Field};
     use minijinja::{Environment, Value};
+
+    #[test]
+    fn redshift_zero_rows_affected_is_unknown() {
+        assert_eq!(redshift_known_rows_affected(Some(0)), None);
+        assert_eq!(redshift_known_rows_affected(None), None);
+        assert_eq!(redshift_known_rows_affected(Some(2)), Some(2));
+    }
 
     fn uppercase_constraint_batch() -> RecordBatch {
         RecordBatch::try_new(

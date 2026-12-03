@@ -29,7 +29,9 @@ use crate::metadata::databricks::dbr_capabilities::DbrComputeContext;
 use crate::metadata::databricks::is_databricks_relation_not_found;
 use crate::metadata::databricks::version::EngineVersion;
 use crate::metadata::duckdb::DuckDBMetadataAdapter;
-use crate::metadata::duckdb::{classify_attach_entry, duckdb_table_format_for_database};
+use crate::metadata::duckdb::{
+    classify_attach_entry, duckdb_table_format_for_database, is_lake_compute_missing_relation_error,
+};
 use crate::metadata::exasol::ExasolMetadataAdapter;
 use crate::metadata::fabric::FabricMetadataAdapter;
 use crate::metadata::postgres::PostgresMetadataAdapter;
@@ -2344,14 +2346,18 @@ impl AdapterImpl {
             .or_else(|err| {
                 // TODO: switch to checking the vendor error code when available.
                 // See https://github.com/dbt-labs/fs/pull/4267#discussion_r2182835729
-                let ignored_error = match self.adapter_type() {
-                    Snowflake => Some("does not exist or not authorized"),
-                    _ => None,
+                let is_missing_relation = match self.adapter_type() {
+                    Snowflake => err.message().contains("does not exist or not authorized"),
+                    // `describe` fails for a missing relation; dbt-duckdb returns no columns.
+                    // https://github.com/duckdb/dbt-duckdb/blob/788b928ad4e5d7d7386e48c8b13d5c666a839eb1/dbt/adapters/duckdb/impl.py#L182-L190
+                    LakeCompute => is_lake_compute_missing_relation_error(
+                        &err,
+                        relation.database().unwrap_or_default(),
+                    ),
+                    _ => false,
                 };
 
-                if let Some(ignored_error) = ignored_error
-                    && err.message().contains(ignored_error)
-                {
+                if is_missing_relation {
                     Ok(Value::from(Vec::<()>::default()))
                 } else {
                     Err(err)
@@ -7109,6 +7115,74 @@ mod tests {
             adapter.table_format_for_database("anything_else"),
             "iceberg"
         );
+    }
+
+    /// `get_columns_in_relation` on lake compute relation `D.new_schema.t` whose column
+    /// query fails the way the lake compute driver reports a failed query.
+    fn lake_compute_get_columns_failing_with(
+        message: &'static str,
+    ) -> AdapterResult<Vec<Arc<Column>>> {
+        let mut env = Environment::new();
+        env.add_function("fail_query", move || -> Result<Value, minijinja::Error> {
+            let err = adbc_core::error::Error::with_message_and_status(
+                message,
+                adbc_core::error::Status::Internal,
+            );
+            Err(adbc_error_to_adapter_error(err).into())
+        });
+        env.add_template(
+            "dbt.get_columns_in_relation",
+            "{% macro get_columns_in_relation(relation) %}{{ fail_query() }}{% endmacro %}",
+        )
+        .unwrap();
+        let state = State::new_for_env(&env);
+        let relation = crate::relation::do_create_relation(
+            LakeCompute,
+            "D".to_string(),
+            "new_schema".to_string(),
+            Some("t".to_string()),
+            Some(RelationType::Table),
+            DEFAULT_RESOLVED_QUOTING,
+        )
+        .unwrap();
+        AdapterImpl::new(build_engine(LakeCompute, Mapping::new()), None)
+            .get_columns_in_relation(&state, relation.as_ref())
+    }
+
+    /// Lake compute reads columns with `describe` (see
+    /// `test_table_format_lake_compute_is_iceberg_without_any_attach_entry`), which fails for a
+    /// relation that does not exist yet. dbt-core returns no columns for it.
+    #[test]
+    fn lake_compute_get_columns_in_relation_is_empty_for_a_missing_relation() {
+        for message in [
+            // the schema does not exist
+            "[CatalogException] Catalog Error: Table with name \"new_schema.t\" does not exist \
+             because schema \"new_schema\" does not exist.\n\nLINE 1: describe D.new_schema.t \
+             (query q-1)",
+            // the table does not exist
+            "[CatalogException] Catalog Error: Table with name T does not exist!\n\
+             Did you mean \"u\"? (query q-2)",
+            // a relation that was never created, reported as its own database
+            "[BinderException] Binder Error: Catalog \"D\" does not exist! (query q-3)",
+        ] {
+            let columns = lake_compute_get_columns_failing_with(message)
+                .unwrap_or_else(|e| panic!("{message:?} must mean no columns, got: {e}"));
+            assert!(columns.is_empty(), "{message:?}");
+        }
+    }
+
+    #[test]
+    fn lake_compute_get_columns_in_relation_keeps_other_errors() {
+        for message in [
+            "[BinderException] Binder Error: Catalog \"OTHER\" does not exist! (query q-4)",
+            "[HTTPException] HTTP Error: HTTP GET error on \
+             's3://bucket/t/metadata/00001-abc.metadata.json' (HTTP 403) \
+             No credentials are provided (query q-6)",
+        ] {
+            let err = lake_compute_get_columns_failing_with(message)
+                .expect_err("only a missing relation means no columns");
+            assert!(err.to_string().contains(message), "{message:?}, got: {err}");
+        }
     }
 
     #[test]
