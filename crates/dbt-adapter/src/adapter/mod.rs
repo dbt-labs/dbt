@@ -47,7 +47,7 @@ use serde::Deserialize;
 use tracing;
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -1163,13 +1163,55 @@ impl Adapter {
         }
     }
 
-    /// Typed variant of [`Adapter::list_schemas`] that returns the underlying
-    /// [`AdapterResult`] so callers can inspect the [`AdapterError`] kind
-    #[tracing::instrument(skip(self, state), level = "trace")]
-    pub fn list_schemas_typed(&self, state: &State, database: &str) -> AdapterResult<Vec<String>> {
-        match &self.inner {
-            Typed { adapter, .. } => adapter.list_schemas(state, database),
-            Parse(_) => Ok(Vec::new()),
+    /// Which of `wanted` are missing from `database`.
+    ///
+    /// A live BigQuery run asks the driver about each wanted dataset
+    /// ([`AdapterImpl::missing_schemas_via_dataset_get`]). Every other adapter,
+    /// and BigQuery whenever warehouse traffic is recorded, replayed or mocked,
+    /// lists the catalog instead ([`AdapterImpl::list_schemas`]).
+    #[tracing::instrument(skip(self, state, wanted), level = "trace")]
+    pub fn missing_schemas<'a>(
+        &self,
+        state: &State,
+        database: &str,
+        wanted: &[&'a str],
+    ) -> AdapterResult<Vec<&'a str>> {
+        let Typed { adapter, .. } = &self.inner else {
+            // Parsing has no warehouse, so every wanted schema is missing.
+            return Ok(wanted.to_vec());
+        };
+        // Every recording and replay mode keeps the old call, for two different
+        // reasons. A `--fs-record` or `--fs-replay` recording holds the
+        // `GetObjects` call itself. A Time Machine recording holds the schema
+        // writes that this result decides, so the missing set has to stay the
+        // same. `is_mock` covers mocked runs and the engines that Time Machine
+        // replay and Mantle replay build, where a missing record means "not
+        // recorded" rather than "absent". Time Machine record runs on a real
+        // engine, so only `time_machine` marks it; `--fs-record` and
+        // `--fs-replay` are the only modes that use `RecordReplayEngine`.
+        // The sidecar engine ignores statement options, which the lookup needs.
+        let can_ask_per_dataset = self.time_machine().is_none()
+            && !adapter.engine().is_mock()
+            && !adapter.engine().is_record_replay()
+            && !adapter.engine().is_sidecar();
+        if can_ask_per_dataset && adapter.adapter_type() == AdapterType::Bigquery {
+            adapter.missing_schemas_via_dataset_get(
+                state,
+                database,
+                wanted,
+                self.cancellation_token.clone(),
+            )
+        } else {
+            let listed = adapter
+                .list_schemas(state, database)?
+                .into_iter()
+                .map(|schema| schema.to_lowercase())
+                .collect::<HashSet<_>>();
+            Ok(wanted
+                .iter()
+                .copied()
+                .filter(|schema| !listed.contains(&schema.to_lowercase()))
+                .collect())
         }
     }
 

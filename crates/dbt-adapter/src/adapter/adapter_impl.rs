@@ -20,7 +20,7 @@ use crate::macro_exec::{
 use crate::metadata::bigquery::nested_projection::render_struct_projection;
 use crate::metadata::bigquery::{
     BIGQUERY_PSEUDOCOLUMNS, BigqueryMetadataAdapter, is_bigquery_not_found_error,
-    nest_column_data_types,
+    is_hidden_dataset, nest_column_data_types,
 };
 use crate::metadata::clickhouse::ClickHouseMetadataAdapter;
 use crate::metadata::databricks::DatabricksMetadataAdapter;
@@ -1438,15 +1438,58 @@ impl AdapterImpl {
             .iter()
             .flatten();
 
-        // In Core, `list_datasets` is called without the `include_all` parameter,
-        // which filters out hidden datasets.
-        // Reference: https://github.com/dbt-labs/dbt-adapters/blob/860da89225e2ecf1bf47038f5ac40d4eaa4019a2/dbt-bigquery/src/dbt/adapters/bigquery/connections.py#L619
         let db_schema_names = db_schema_names
-            .filter(|s| !s.starts_with('_'))
+            .filter(|s| !is_hidden_dataset(s))
             .map(|s| s.to_string())
             .collect();
 
         Ok(db_schema_names)
+    }
+
+    /// Which of `wanted` are missing from `database`, asking for each one.
+    ///
+    /// BigQuery only: one `datasets.get` call per wanted dataset, through
+    /// [`Self::get_dataset_location`]. Listing the catalog instead
+    /// ([`Self::list_schemas`]) costs one metadata round trip per 50 datasets in
+    /// the whole project, which on a project shared by many teams takes minutes
+    /// before any node runs.
+    ///
+    /// BigQueryAdapter https://github.com/dbt-labs/dbt-adapters/blob/0efd8d3d1081e1ab43e38797d5104f7b424a6284/dbt-bigquery/src/dbt/adapters/bigquery/impl.py#L303
+    pub(crate) fn missing_schemas_via_dataset_get<'a>(
+        &self,
+        state: &State,
+        database: &str,
+        wanted: &[&'a str],
+        token: CancellationToken,
+    ) -> AdapterResult<Vec<&'a str>> {
+        let (catalog, _) = normalize_quote(false, self.adapter_type(), database);
+        let mut conn = self.borrow_tlocal_connection(Some(state), node_id_from_state(state))?;
+        let mut missing = Vec::new();
+        for &schema in wanted {
+            // A listing reports a hidden dataset as absent, so this does too.
+            if is_hidden_dataset(schema) {
+                missing.push(schema);
+                continue;
+            }
+            // DIVERGENCE: dbt Core lowercases both sides when deciding which schemas to create.
+            // Upstream: https://github.com/dbt-labs/dbt-core/blob/d97d5c5b711e61eb8c486083aa1c84ec041808cf/core/dbt/task/runnable.py#L713-L773
+            let relation = Relation::new(
+                self.adapter_type(),
+                catalog.clone(),
+                schema.to_string(),
+                None::<String>,
+            );
+            match self.get_dataset_location(state, conn.as_mut(), &relation, token.clone()) {
+                Ok(Some(_)) => {}
+                Err(err) if err.kind() == AdapterErrorKind::Cancelled || err.is_bridge() => {
+                    return Err(err);
+                }
+                // Any other failed lookup counts as missing for this dataset only: the
+                // follow-up `create schema if not exists` leaves an existing dataset alone.
+                Ok(None) | Err(_) => missing.push(schema),
+            }
+        }
+        Ok(missing)
     }
 
     pub fn list_schemas_inner(&self, result_set: Arc<RecordBatch>) -> AdapterResult<Vec<String>> {

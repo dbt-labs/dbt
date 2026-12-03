@@ -182,6 +182,17 @@ pub trait AdapterEngine: Send + Sync {
         false
     }
 
+    /// Whether warehouse traffic is being recorded or replayed by the ADBC
+    /// record/replay layer.
+    ///
+    /// A recording is keyed by the call that produced it, so a caller that
+    /// swaps one warehouse read for another must keep the swapped-in read out of
+    /// this mode: otherwise a recording made by one side of the swap cannot be
+    /// replayed by the other.
+    fn is_record_replay(&self) -> bool {
+        false
+    }
+
     /// Whether this is a sidecar engine (subprocess-based execution)
     fn is_sidecar(&self) -> bool {
         false
