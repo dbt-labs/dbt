@@ -309,8 +309,8 @@ pub async fn load(
     if iarg.num_threads != final_threads {
         iarg.to_mut().num_threads = final_threads;
     }
-    // Preserve the original CLI vars for `dbt_state.cli_vars` (used for the
-    // partial-parse vars hash); arg.vars itself is replaced with the merged set
+    // Preserve the original CLI vars for `dbt_state.cli_vars` (read when the Jinja
+    // environment is built); arg.vars itself is replaced with the merged set
     // (vars.yml + CLI, CLI wins) so all downstream Jinja rendering of YAML files
     // (dbt_project.yml in any package, packages.yml, catalogs.yml, …) sees the
     // vars declared in vars.yml.

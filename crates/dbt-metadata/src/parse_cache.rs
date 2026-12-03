@@ -583,7 +583,7 @@ fn determine_changeset_from_previous_resolved_nodes<'a>(
         + nodes_with_changeset.file_changes.deleted_files.len();
     if impacted_total > INCREMENTAL_CACHE_FILE_THRESHOLD {
         eprintln!(
-            "[partial-parse] {impacted_total} files changed — exceeds incremental threshold \
+            "[incremental-parse] {impacted_total} files changed — exceeds incremental threshold \
              ({INCREMENTAL_CACHE_FILE_THRESHOLD}), falling back to full parse"
         );
         return Ok(None);

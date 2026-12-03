@@ -460,14 +460,14 @@ impl<'a> CompilationPhasesExecutor<'a> {
                 .map(|m| m.clone())
                 .unwrap_or_default();
             let changed_nodes = build_cache_changes.map(|c| c.changed_nodes.as_ref());
-            if let Err(e) = dbt_metadata::partial_parse::save_parse_state(
+            if let Err(e) = dbt_metadata::parse_metadata::save_parse_metadata(
                 &self.arg.io,
                 &dbt_state,
                 resolved_state,
                 env_vars,
                 changed_nodes,
             ) {
-                tracing::warn!("Failed to save incremental parse state: {e}");
+                emit_warn_log_from_fs_error(*e);
             }
         }
 

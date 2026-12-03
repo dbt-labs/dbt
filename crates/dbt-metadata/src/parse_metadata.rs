@@ -138,7 +138,7 @@ fn has_uncommitted_changes(workdir: &Path) -> bool {
 /// `changed_nodes` controls which node rows are written:
 /// - `None`       — cold start: write every node.
 /// - `Some(set)`  — incremental: only nodes in `set`; deleted nodes are removed.
-pub fn save_parse_state(
+pub fn save_parse_metadata(
     io: &IoArgs,
     dbt_state: &DbtState,
     resolved_state: &ResolverState,
