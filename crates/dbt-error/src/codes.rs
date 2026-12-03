@@ -503,6 +503,9 @@ pub enum ErrorCode {
     /// The SQL frontend library could not be loaded, or does not speak a
     /// protocol this dbt does.
     FrontendLibraryUnavailable = 3600,
+    /// The settings ask to call the SQL frontend directly, and this dbt is
+    /// built without it: it reaches the frontend only through the library.
+    FrontendNotLinked = 3601,
 
     InvalidDialect = 8998,
     RuntimeError = 8999,
