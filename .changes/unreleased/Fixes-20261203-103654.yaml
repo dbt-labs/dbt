@@ -1,7 +1,0 @@
-kind: Fixes
-body: Retry temporary private S3 download failures in Fusion updates and log the cause of each failed attempt.
-time: 2026-12-03T10:36:54.206713+05:30
-custom:
-    author: Oliver-Weng-Sorcerer
-    issue: ""
-    project: dbt-core
