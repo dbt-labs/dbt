@@ -8594,6 +8594,42 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_render_raw_columns_constraints_bigquery_custom() {
+        let adapter = AdapterImpl::new(engine(Bigquery), None);
+        let column = |name: &str, data_type: &str, expression: &str| {
+            (
+                name.to_string(),
+                DbtColumn {
+                    name: name.to_string(),
+                    data_type: Some(data_type.to_string()),
+                    constraints: vec![Constraint {
+                        type_: ConstraintType::Custom,
+                        expression: Some(expression.to_string()),
+                        name: None,
+                        to: None,
+                        to_columns: None,
+                        warn_unsupported: None,
+                        warn_unenforced: None,
+                    }],
+                    ..Default::default()
+                },
+            )
+        };
+        let columns = IndexMap::from([
+            column("loaded_at", "datetime", "DEFAULT CURRENT_DATETIME()"),
+            column("status_code", "string", "DEFAULT \"-1\""),
+        ]);
+
+        assert_eq!(
+            adapter.render_raw_columns_constraints(columns).unwrap(),
+            vec![
+                "loaded_at datetime DEFAULT CURRENT_DATETIME()",
+                "status_code string DEFAULT \"-1\"",
+            ]
+        );
+    }
+
     /// Build a single-column `show databases` style result with the given column
     /// name and schema values.
     fn schemas_batch(col_name: &str, values: &[&str]) -> Arc<RecordBatch> {
