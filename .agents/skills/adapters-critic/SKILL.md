@@ -245,7 +245,7 @@ let db = match adapter_type {
 
 ### Code review - step 6: Adapter logic outside the adapter crates
 
-Run this step when the patch changes a crate that is not an adapter crate. The adapter crates are the crates in `.agents/adapters.md` § "Crate overview", plus `crates/dbt-loader/src/dbt_macro_assets`. Other crates often need adapter behavior (quoting, literals, types, materialization SQL). They must call the adapter crates for it, not copy it.
+Run this step when the patch changes a crate that is not an adapter crate. The adapter crates are the crates in `.agents/skills/adapters/SKILL.md` § "Crate overview", plus `crates/dbt-loader/src/dbt_macro_assets`. Other crates often need adapter behavior (quoting, literals, types, materialization SQL). They must call the adapter crates for it, not copy it.
 
 Flag these patterns in a non-adapter crate:
 

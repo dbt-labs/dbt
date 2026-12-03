@@ -1,6 +1,11 @@
+---
+name: telemetry-tracing
+description: The telemetry and tracing layers, a decision tree for where a change belongs, and the workflows to add an event, change output formatting, debug traces locally and propagate spans. Use when you work on telemetry, tracing or the formatting of log output.
+---
+
 # Telemetry / Tracing
 
-Paths in this file are relative to the directory containing `AGENTS.md`.
+Paths in this file are relative to the directory that contains `crates/dbt-common/`.
 
 ## Start Here
 

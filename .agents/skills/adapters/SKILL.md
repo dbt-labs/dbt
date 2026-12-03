@@ -1,4 +1,9 @@
-Paths in this file are relative to the directory containing `AGENTS.md`.
+---
+name: adapters
+description: How the adapter crates are layered and the rules for changing adapter code. Covers the unsupported adapter gate, dependencies, platform-specific types, Jinja type conversion, tests for Jinja objects and v1 reference annotations. Use before you change `dbt-adapter`, `dbt-adapter-core`, `dbt-adapter-sql`, `dbt-auth`, `dbt-sql-keywords` or `dbt-adbc`.
+---
+
+Paths in this file are relative to the directory that contains `crates/dbt-common/`.
 
 # Adapters architecture
 

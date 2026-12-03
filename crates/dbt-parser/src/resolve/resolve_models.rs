@@ -1009,7 +1009,7 @@ async fn build_model_nodes(
         // For a versioned model the schema.yml snapshot holds the model-level and version-level
         // `config:` blocks deep-merged, both unrendered. dbt-core keeps only the version level
         // unrendered (`core/dbt/contracts/files.py:331-338`) and the model level rendered; we
-        // deliberately diverge — see `.agents/state-modified-conformance.md` § "Versioned models".
+        // deliberately diverge — see `.agents/skills/state-modified-conformance/SKILL.md` § "Versioned models".
         //
         // TODO (deferred, not a bug here): a real dbt-core manifest also DOUBLE-APPLIES a
         // version-level list value in this same block — `deep_merge(patch_config_dict,

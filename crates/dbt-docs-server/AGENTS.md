@@ -1,6 +1,6 @@
 # dbt-docs-server — Agent context
 
-Paths in this file are relative to the directory containing `AGENTS.md`.
+Paths in this file are relative to the directory that contains `crates/dbt-common/`.
 
 ## What it is
 

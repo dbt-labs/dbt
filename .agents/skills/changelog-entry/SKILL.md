@@ -18,3 +18,7 @@ description: Create a changelog entry with `changie new`, including the non-inte
   - if you run locally with a user, ask the user for the value; or
   - pass a space (for example `--custom "issue= "`), then edit the generated file and replace `' '` with `""`.
 - The kinds and the custom fields the repository accepts are in `.changie.yaml` at the repository root.
+
+## Enforcement
+
+CI fails a pull request that needs a changelog entry and has none.

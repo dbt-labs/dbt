@@ -48,3 +48,7 @@ It is warned as `FutureIncompatibility`, the only shared code. `warn_error_optio
 Such probes are metrics only: no error code, never shown, no tracking issue. The snake_case variant name and the number are permanent telemetry IDs.
 
 To start telling users about a probed path, give it a tracking issue and switch its call to `emit_future_change`.
+
+## Enforcement
+
+A lint reads the Rust lines that a pull request adds and fails on `ErrorCode::Generic`. Review covers the other rules.

@@ -734,7 +734,7 @@ impl StateArtifacts {
             // real edits to `severity`/`tags`/`phase`. `DbtCheck::has_same_config` compares the
             // rendered config instead. Moving checks to Approach A requires populating
             // `unrendered_config` first, as a prerequisite commit
-            // (see `.agents/state-modified-conformance.md`).
+            // (see `.agents/skills/state-modified-conformance/SKILL.md`).
             NodeType::Exposure
             | NodeType::Analysis
             | NodeType::Macro

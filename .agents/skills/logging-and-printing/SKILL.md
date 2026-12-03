@@ -40,6 +40,10 @@ Paths in this file are relative to the directory that contains `crates/dbt-commo
 
 The emit helpers use `#[track_caller]` to record the call site. They pass telemetry attributes through thread-local storage, and their events are exported to OTEL. The macros bypass both.
 
+## Enforcement
+
+A lint reads the Rust lines that a pull request adds and fails on a banned print macro, tracing event macro or span macro.
+
 ## More
 
-Architecture, the layer decision tree and the event workflow: `.agents/telemetry-tracing.md`.
+Architecture, the layer decision tree and the event workflow: the `telemetry-tracing` skill (`.agents/skills/telemetry-tracing/SKILL.md`).
