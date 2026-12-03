@@ -62,6 +62,28 @@ enum TrinoAuthIR<'a> {
     },
 }
 
+impl SessionUser<'_> {
+    fn apply_to(&self, builder: &mut DatabaseBuilder) {
+        if let Self::Named(user) = self {
+            builder.with_username(*user);
+        }
+    }
+}
+
+impl HttpScheme {
+    fn default_port(&self) -> u16 {
+        match self {
+            Self::Http => DEFAULT_HTTP_PORT,
+            Self::Https => DEFAULT_HTTPS_PORT,
+        }
+    }
+}
+
+fn with_query(mut endpoint: Url, pairs: &[(&str, &str)]) -> Url {
+    endpoint.query_pairs_mut().extend_pairs(pairs);
+    endpoint
+}
+
 impl<'a> TrinoAuthIR<'a> {
     pub fn apply(
         self,
@@ -71,7 +93,7 @@ impl<'a> TrinoAuthIR<'a> {
         // The driver picks https unless `SSL=false`, so the scheme is always explicit.
         match self {
             Self::None {
-                mut endpoint,
+                endpoint,
                 scheme,
                 user,
             } => {
@@ -79,56 +101,122 @@ impl<'a> TrinoAuthIR<'a> {
                     HttpScheme::Http => "false",
                     HttpScheme::Https => "true",
                 };
-                endpoint.query_pairs_mut().append_pair("SSL", ssl);
-                builder.with_uri(endpoint);
+                builder.with_uri(with_query(endpoint, &[("SSL", ssl)]));
                 builder.with_username(user);
             }
             Self::Ldap {
-                mut endpoint,
+                endpoint,
                 user,
                 password,
             } => {
-                endpoint.query_pairs_mut().append_pair("SSL", "true");
-                builder.with_uri(endpoint);
+                builder.with_uri(with_query(endpoint, &[("SSL", "true")]));
                 builder.with_username(user);
                 builder.with_password(password);
             }
-            Self::OAuth { mut endpoint, user } => {
+            Self::OAuth { endpoint, user } => {
                 // The driver's default login timeout applies; dbt-trino v1 has no setting for it.
-                endpoint
-                    .query_pairs_mut()
-                    .append_pair("SSL", "true")
-                    .append_pair("externalAuthentication", "true");
-                builder.with_uri(endpoint);
-                match user {
-                    SessionUser::Principal => {}
-                    SessionUser::Named(user) => {
-                        builder.with_username(user);
-                    }
-                }
+                let pairs = [("SSL", "true"), ("externalAuthentication", "true")];
+                builder.with_uri(with_query(endpoint, &pairs));
+                user.apply_to(&mut builder);
             }
             Self::Certificate {
-                mut endpoint,
+                endpoint,
                 user,
                 client_certificate,
                 client_private_key,
             } => {
-                endpoint
-                    .query_pairs_mut()
-                    .append_pair("SSL", "true")
-                    .append_pair("SSLClientCertPath", client_certificate)
-                    .append_pair("SSLClientKeyPath", client_private_key);
-                builder.with_uri(endpoint);
-                match user {
-                    SessionUser::Principal => {}
-                    SessionUser::Named(user) => {
-                        builder.with_username(user);
-                    }
-                }
+                let pairs = [
+                    ("SSL", "true"),
+                    ("SSLClientCertPath", client_certificate),
+                    ("SSLClientKeyPath", client_private_key),
+                ];
+                builder.with_uri(with_query(endpoint, &pairs));
+                user.apply_to(&mut builder);
             }
         }
         Ok(builder)
     }
+}
+
+fn parse_scheme(config: &AdapterConfig) -> Result<Option<HttpScheme>, AuthError> {
+    match config.get_str_non_empty("http_scheme") {
+        None => Ok(None),
+        Some(s) if s.eq_ignore_ascii_case("https") => Ok(Some(HttpScheme::Https)),
+        Some(s) if s.eq_ignore_ascii_case("http") => Ok(Some(HttpScheme::Http)),
+        Some(other) => Err(AuthError::config(format!(
+            "Trino 'http_scheme' must be 'http' or 'https', got '{other}'"
+        ))),
+    }
+}
+
+fn require_https(method: &str, scheme: Option<&HttpScheme>) -> Result<(), AuthError> {
+    match scheme {
+        Some(HttpScheme::Http) => Err(AuthError::config(format!(
+            "Trino method '{method}' requires 'http_scheme: https'"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+fn parse_port(config: &AdapterConfig, scheme: &HttpScheme) -> Result<u16, AuthError> {
+    match config.get_non_null("port") {
+        None => Ok(scheme.default_port()),
+        Some(port) => {
+            let port = yml_value_to_string(port);
+            port.parse().map_err(|_| {
+                AuthError::config(format!("Trino 'port' must be a port number, got '{port}'"))
+            })
+        }
+    }
+}
+
+fn build_endpoint(config: &AdapterConfig, scheme: &HttpScheme) -> Result<Url, AuthError> {
+    let host = config
+        .get_str_non_empty("host")
+        .ok_or_else(|| AuthError::config("Trino requires 'host' in profile configuration"))?;
+    let port = parse_port(config, scheme)?;
+    let invalid_host = |e: &dyn std::fmt::Display| {
+        AuthError::config(format!("Invalid Trino 'host' '{host}': {e}"))
+    };
+    let mut endpoint = Url::parse("trino://").map_err(|e| invalid_host(&e))?;
+    endpoint
+        .set_host(Some(host))
+        .map_err(|e| invalid_host(&e))?;
+    endpoint
+        .set_port(Some(port))
+        .map_err(|()| invalid_host(&format!("cannot set port {port}")))?;
+    Ok(endpoint)
+}
+
+fn required_user(config: &AdapterConfig) -> Result<&str, AuthError> {
+    config
+        .get_str_non_empty("user")
+        .ok_or_else(|| AuthError::config("Trino requires 'user' in profile configuration"))
+}
+
+fn session_user(config: &AdapterConfig) -> SessionUser<'_> {
+    config
+        .get_str_non_empty("user")
+        .map_or(SessionUser::Principal, SessionUser::Named)
+}
+
+fn required_ldap_password(config: &AdapterConfig) -> Result<String, AuthError> {
+    config
+        .get_non_null("password")
+        .map(|password| yml_value_to_string(password).into_owned())
+        .ok_or_else(|| AuthError::config("Trino method 'ldap' requires 'password' in profile"))
+}
+
+// dbt-trino's `TrinoCertificateCredentials` requires both paths.
+fn required_certificate_path<'a>(
+    config: &'a AdapterConfig,
+    field: &str,
+) -> Result<&'a str, AuthError> {
+    config.get_str_non_empty(field).ok_or_else(|| {
+        AuthError::config(format!(
+            "Trino method 'certificate' requires '{field}' in profile"
+        ))
+    })
 }
 
 fn parse_auth<'a>(
@@ -144,59 +232,7 @@ fn parse_auth<'a>(
         )));
     }
 
-    let scheme = match config.get_str_non_empty("http_scheme") {
-        None => None,
-        Some(s) if s.eq_ignore_ascii_case("https") => Some(HttpScheme::Https),
-        Some(s) if s.eq_ignore_ascii_case("http") => Some(HttpScheme::Http),
-        Some(other) => {
-            return Err(AuthError::config(format!(
-                "Trino 'http_scheme' must be 'http' or 'https', got '{other}'"
-            )));
-        }
-    };
-    let https_only = || match scheme {
-        Some(HttpScheme::Http) => Err(AuthError::config(format!(
-            "Trino method '{method}' requires 'http_scheme: https'"
-        ))),
-        _ => Ok(()),
-    };
-    let endpoint = |scheme: &HttpScheme| -> Result<Url, AuthError> {
-        let host = config
-            .get_str_non_empty("host")
-            .ok_or_else(|| AuthError::config("Trino requires 'host' in profile configuration"))?;
-        let port = match config.get_non_null("port") {
-            None => match scheme {
-                HttpScheme::Http => DEFAULT_HTTP_PORT,
-                HttpScheme::Https => DEFAULT_HTTPS_PORT,
-            },
-            Some(port) => {
-                let port = yml_value_to_string(port);
-                port.parse().map_err(|_| {
-                    AuthError::config(format!("Trino 'port' must be a port number, got '{port}'"))
-                })?
-            }
-        };
-        let invalid_host = |e: &dyn std::fmt::Display| {
-            AuthError::config(format!("Invalid Trino 'host' '{host}': {e}"))
-        };
-        let mut endpoint = Url::parse("trino://").map_err(|e| invalid_host(&e))?;
-        endpoint
-            .set_host(Some(host))
-            .map_err(|e| invalid_host(&e))?;
-        endpoint
-            .set_port(Some(port))
-            .map_err(|()| invalid_host(&format!("cannot set port {port}")))?;
-        Ok(endpoint)
-    };
-    let user = || {
-        config
-            .get_str_non_empty("user")
-            .ok_or_else(|| AuthError::config("Trino requires 'user' in profile configuration"))
-    };
-    let session_user = || match config.get_str_non_empty("user") {
-        Some(user) => SessionUser::Named(user),
-        None => SessionUser::Principal,
-    };
+    let scheme = parse_scheme(config)?;
 
     // A `password` in the profile is only read by `ldap`: the other methods authenticate
     // with no credentials, a token or the client certificate.
@@ -204,47 +240,33 @@ fn parse_auth<'a>(
         "none" => {
             let scheme = scheme.unwrap_or(HttpScheme::Http);
             Ok(TrinoAuthIR::None {
-                user: user()?,
-                endpoint: endpoint(&scheme)?,
+                user: required_user(config)?,
+                endpoint: build_endpoint(config, &scheme)?,
                 scheme,
             })
         }
         "ldap" => {
-            https_only()?;
-            let password = config
-                .get_non_null("password")
-                .map(|password| yml_value_to_string(password).into_owned())
-                .ok_or_else(|| {
-                    AuthError::config("Trino method 'ldap' requires 'password' in profile")
-                })?;
+            require_https(method, scheme.as_ref())?;
             Ok(TrinoAuthIR::Ldap {
-                endpoint: endpoint(&HttpScheme::Https)?,
-                user: user()?,
-                password,
+                endpoint: build_endpoint(config, &HttpScheme::Https)?,
+                user: required_user(config)?,
+                password: required_ldap_password(config)?,
             })
         }
         "oauth" => {
-            https_only()?;
+            require_https(method, scheme.as_ref())?;
             Ok(TrinoAuthIR::OAuth {
-                endpoint: endpoint(&HttpScheme::Https)?,
-                user: session_user(),
+                endpoint: build_endpoint(config, &HttpScheme::Https)?,
+                user: session_user(config),
             })
         }
-        // dbt-trino's `TrinoCertificateCredentials` requires both paths.
         "certificate" => {
-            https_only()?;
-            let path = |field: &str| {
-                config.get_str_non_empty(field).ok_or_else(|| {
-                    AuthError::config(format!(
-                        "Trino method 'certificate' requires '{field}' in profile"
-                    ))
-                })
-            };
+            require_https(method, scheme.as_ref())?;
             Ok(TrinoAuthIR::Certificate {
-                endpoint: endpoint(&HttpScheme::Https)?,
-                user: session_user(),
-                client_certificate: path("client_certificate")?,
-                client_private_key: path("client_private_key")?,
+                endpoint: build_endpoint(config, &HttpScheme::Https)?,
+                user: session_user(config),
+                client_certificate: required_certificate_path(config, "client_certificate")?,
+                client_private_key: required_certificate_path(config, "client_private_key")?,
             })
         }
         "oauth_console" => Err(AuthError::config(
@@ -330,87 +352,101 @@ struct TrinoConnectionArgs<'a> {
     impersonation_user: Option<&'a str>,
 }
 
+impl Cert<'_> {
+    /// The URI parameter this setting adds, if any.
+    fn query_pair(&self) -> Option<(&'static str, &str)> {
+        match self {
+            Self::Default => None,
+            Self::SkipVerification => Some(("SSLVerification", "NONE")),
+            Self::Path(path) => Some(("SSLCertPath", path)),
+        }
+    }
+}
+
+/// A mapping field as `key:value` strings.
+fn parse_key_value_pairs(config: &AdapterConfig, field: &str) -> Result<Vec<String>, AuthError> {
+    match config.get_non_null(field) {
+        Some(YmlValue::Mapping(map, _)) => Ok(map
+            .iter()
+            .map(|(k, v)| format!("{}:{}", yml_value_to_string(k), yml_value_to_string(v)))
+            .collect()),
+        Some(_) => Err(AuthError::config(format!(
+            "Trino '{field}' must be a mapping"
+        ))),
+        None => Ok(Vec::new()),
+    }
+}
+
+// dbt-trino v1 passes `retries` to its client as `max_attempts`: how many times one
+// HTTP request is sent on connection errors and 429/502/503/504 responses. A failed
+// query is never re-run. The driver's `request_retry_max_attempts` is the same setting
+// and rejects values below 1 (with 0, v1 fails every request).
+fn parse_retries(config: &AdapterConfig) -> Result<Option<i64>, AuthError> {
+    let Some(retries) = config.get_non_null("retries") else {
+        return Ok(None);
+    };
+    // A templated value arrives as a string.
+    let attempts = retries
+        .as_i64()
+        .or_else(|| retries.as_str().and_then(|s| s.parse().ok()));
+    match attempts {
+        Some(n) if n > 0 => Ok(Some(n)),
+        _ => Err(AuthError::config(format!(
+            "Trino 'retries' must be a positive integer, got '{}'",
+            yml_value_to_string(retries)
+        ))),
+    }
+}
+
+fn parse_validate_connection(config: &AdapterConfig) -> Result<bool, AuthError> {
+    let Some(value) = config.get_non_null("validate_connection") else {
+        return Ok(true);
+    };
+    if let Some(validate) = value.as_bool() {
+        return Ok(validate);
+    }
+    // A templated value arrives as a string.
+    match value.as_str().map(str::to_ascii_lowercase).as_deref() {
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        _ => Err(AuthError::config(
+            "Trino 'validate_connection' must be a boolean",
+        )),
+    }
+}
+
+fn parse_cert(config: &AdapterConfig) -> Result<Cert<'_>, AuthError> {
+    let Some(value) = config.get_non_null("cert") else {
+        return Ok(Cert::Default);
+    };
+    match (value.as_bool(), value.as_str()) {
+        // `cert: true` means "verify with the system roots", the default.
+        (Some(true), _) | (_, Some("true" | "")) => Ok(Cert::Default),
+        (Some(false), _) | (_, Some("false")) => Ok(Cert::SkipVerification),
+        (_, Some(path)) => Ok(Cert::Path(path)),
+        (None, None) => Err(AuthError::config(
+            "Trino 'cert' must be a boolean or a path to a certificate",
+        )),
+    }
+}
+
+fn parse_http_headers(config: &AdapterConfig) -> Vec<(String, String)> {
+    match config.get_non_null("http_headers") {
+        Some(YmlValue::Mapping(headers, _)) => headers
+            .iter()
+            .map(|(name, value)| {
+                (
+                    yml_value_to_string(name).into_owned(),
+                    yml_value_to_string(value).into_owned(),
+                )
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 impl<'a> TrinoConnectionArgs<'a> {
     fn parse(config: &'a AdapterConfig) -> Result<Self, AuthError> {
-        let key_value_pairs = |field: &str| match config.get_non_null(field) {
-            Some(YmlValue::Mapping(map, _)) => Ok(map
-                .iter()
-                .map(|(k, v)| format!("{}:{}", yml_value_to_string(k), yml_value_to_string(v)))
-                .collect()),
-            Some(_) => Err(AuthError::config(format!(
-                "Trino '{field}' must be a mapping"
-            ))),
-            None => Ok(Vec::new()),
-        };
-
-        // dbt-trino v1 passes `retries` to its client as `max_attempts`: how many times one
-        // HTTP request is sent on connection errors and 429/502/503/504 responses. A failed
-        // query is never re-run. The driver's `request_retry_max_attempts` is the same setting
-        // and rejects values below 1 (with 0, v1 fails every request).
-        let request_retry_max_attempts = match config.get_non_null("retries") {
-            None => None,
-            Some(retries) => {
-                // A templated value arrives as a string.
-                let attempts = retries
-                    .as_i64()
-                    .or_else(|| retries.as_str().and_then(|s| s.parse().ok()));
-                match attempts {
-                    Some(n) if n > 0 => Some(n),
-                    _ => {
-                        return Err(AuthError::config(format!(
-                            "Trino 'retries' must be a positive integer, got '{}'",
-                            yml_value_to_string(retries)
-                        )));
-                    }
-                }
-            }
-        };
-
-        // A templated value arrives as a string.
-        let validate_connection = match config.get_non_null("validate_connection") {
-            None => true,
-            Some(v) => match v.as_bool() {
-                Some(b) => b,
-                None => match v.as_str().map(str::to_ascii_lowercase).as_deref() {
-                    Some("true") => true,
-                    Some("false") => false,
-                    _ => {
-                        return Err(AuthError::config(
-                            "Trino 'validate_connection' must be a boolean",
-                        ));
-                    }
-                },
-            },
-        };
-
-        let cert = match config.get_non_null("cert") {
-            None => Cert::Default,
-            // `cert: true` means "verify with the system roots", the default.
-            Some(v) => match (v.as_bool(), v.as_str()) {
-                (Some(true), _) | (_, Some("true" | "")) => Cert::Default,
-                (Some(false), _) | (_, Some("false")) => Cert::SkipVerification,
-                (_, Some(path)) => Cert::Path(path),
-                (None, None) => {
-                    return Err(AuthError::config(
-                        "Trino 'cert' must be a boolean or a path to a certificate",
-                    ));
-                }
-            },
-        };
-
-        let http_headers = match config.get_non_null("http_headers") {
-            Some(YmlValue::Mapping(headers, _)) => headers
-                .iter()
-                .map(|(name, value)| {
-                    (
-                        yml_value_to_string(name).into_owned(),
-                        yml_value_to_string(value).into_owned(),
-                    )
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-
         // `catalog` is an alias of `database` in the profile.
         let catalog = config
             .get_str_non_empty("database")
@@ -421,18 +457,40 @@ impl<'a> TrinoConnectionArgs<'a> {
             catalog,
             schema: catalog.and_then(|_| config.get_str_non_empty("schema")),
             client_tags: normalized_client_tags(config)?,
-            session_properties: key_value_pairs("session_properties")?,
-            roles: key_value_pairs("roles")?,
+            session_properties: parse_key_value_pairs(config, "session_properties")?,
+            roles: parse_key_value_pairs(config, "roles")?,
             timezone: config.get_str_non_empty("timezone"),
-            request_retry_max_attempts,
-            validate_connection,
-            cert,
-            http_headers,
+            request_retry_max_attempts: parse_retries(config)?,
+            validate_connection: parse_validate_connection(config)?,
+            cert: parse_cert(config)?,
+            http_headers: parse_http_headers(config),
             impersonation_user: config.get_str_non_empty("impersonation_user"),
         })
     }
 
+    /// The URI query parameters, in the order they are appended.
+    fn query_params(&self) -> Vec<(&'static str, String)> {
+        let joined = |key, items: &[String], separator: &str| {
+            (!items.is_empty()).then(|| (key, items.join(separator)))
+        };
+        [
+            (!self.validate_connection).then(|| ("validateConnection", "false".to_string())),
+            joined("clientTags", &self.client_tags, ","),
+            joined("session_properties", &self.session_properties, ";"),
+            joined("roles", &self.roles, ";"),
+            self.timezone.map(|t| ("timezone", t.to_string())),
+            self.request_retry_max_attempts
+                .map(|n| ("request_retry_max_attempts", n.to_string())),
+            Some(("source", SOURCE.to_string())),
+            self.cert.query_pair().map(|(k, v)| (k, v.to_string())),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
     fn apply(self, mut builder: DatabaseBuilder) -> Result<DatabaseBuilder, AuthError> {
+        let params = self.query_params();
         let Some(uri) = builder.uri.as_mut() else {
             return Err(AuthError::config(
                 "Trino connection URI must be set before connection arguments",
@@ -444,37 +502,7 @@ impl<'a> TrinoConnectionArgs<'a> {
             })?
             .extend(self.catalog)
             .extend(self.schema);
-        {
-            let mut query = uri.query_pairs_mut();
-            if !self.validate_connection {
-                query.append_pair("validateConnection", "false");
-            }
-            if !self.client_tags.is_empty() {
-                query.append_pair("clientTags", &self.client_tags.join(","));
-            }
-            if !self.session_properties.is_empty() {
-                query.append_pair("session_properties", &self.session_properties.join(";"));
-            }
-            if !self.roles.is_empty() {
-                query.append_pair("roles", &self.roles.join(";"));
-            }
-            if let Some(timezone) = self.timezone {
-                query.append_pair("timezone", timezone);
-            }
-            if let Some(attempts) = self.request_retry_max_attempts {
-                query.append_pair("request_retry_max_attempts", &attempts.to_string());
-            }
-            query.append_pair("source", SOURCE);
-            match self.cert {
-                Cert::Default => {}
-                Cert::SkipVerification => {
-                    query.append_pair("SSLVerification", "NONE");
-                }
-                Cert::Path(path) => {
-                    query.append_pair("SSLCertPath", path);
-                }
-            }
-        }
+        uri.query_pairs_mut().extend_pairs(params);
 
         for (name, value) in self.http_headers {
             builder.with_named_option(format!("{}{name}", trino::HTTP_HEADER_PREFIX), value)?;
@@ -550,6 +578,22 @@ mod tests {
             .find_map(|(k, v)| (k == name).then_some(v))
     }
 
+    fn assert_login(builder: &database::Builder, username: Option<&str>, password: Option<&str>) {
+        assert_eq!(builder.username.as_deref(), username);
+        assert_eq!(builder.password.as_deref(), password);
+    }
+
+    /// Each `(name, value)` is among the URI's query parameters.
+    fn assert_params(builder: &database::Builder, expected: &[(&str, &str)]) {
+        let params = uri(builder).1;
+        for (name, value) in expected {
+            assert!(
+                params.contains(&(name.to_string(), value.to_string())),
+                "{name}={value} in {params:?}"
+            );
+        }
+    }
+
     const LDAP: &str = "method: ldap\nhost: h\nuser: u\npassword: p\n";
     const CERTIFICATE: &str = "method: certificate\nhost: h\nclient_certificate: /c/client.pem\nclient_private_key: /c/client.key\n";
 
@@ -567,8 +611,7 @@ mod tests {
                 params,
                 [("SSL", "false"), ("source", "dbt-trino-v2")].map(|(k, v)| (k.into(), v.into()))
             );
-            assert_eq!(builder.username.as_deref(), Some("u"));
-            assert_eq!(builder.password, None);
+            assert_login(&builder, Some("u"), None);
         }
 
         let builder = configure("host: h\nuser: u\nhttp_scheme: HTTPS\n").expect("configure");
@@ -581,9 +624,8 @@ mod tests {
         let builder = configure(&format!("{LDAP}port: '8443'\ncatalog: cat\nschema: sch\n"))
             .expect("configure");
         assert_eq!(uri(&builder).0, "trino://h:8443/cat/sch");
-        assert_eq!(param(&builder, "SSL").as_deref(), Some("true"));
-        assert_eq!(builder.username.as_deref(), Some("u"));
-        assert_eq!(builder.password.as_deref(), Some("p"));
+        assert_params(&builder, &[("SSL", "true")]);
+        assert_login(&builder, Some("u"), Some("p"));
 
         // A number is a valid password.
         let builder =
@@ -598,13 +640,11 @@ mod tests {
         let builder =
             configure("method: oauth\nhost: h\nuser: u\npassword: p\n").expect("configure");
         assert_eq!(uri(&builder).0, "trino://h:443");
-        assert_eq!(param(&builder, "SSL").as_deref(), Some("true"));
-        assert_eq!(
-            param(&builder, "externalAuthentication").as_deref(),
-            Some("true")
+        assert_params(
+            &builder,
+            &[("SSL", "true"), ("externalAuthentication", "true")],
         );
-        assert_eq!(builder.username.as_deref(), Some("u"));
-        assert_eq!(builder.password, None);
+        assert_login(&builder, Some("u"), None);
 
         // Without `user`, the server takes it from the token.
         let builder = configure("method: oauth\nhost: h\n").expect("configure");
@@ -615,23 +655,19 @@ mod tests {
     fn certificate_mutual_tls() {
         let builder =
             configure(&format!("{CERTIFICATE}password: p\ncert: /c/ca.pem\n")).expect("configure");
-        let (base, params) = uri(&builder);
-        assert_eq!(base, "trino://h:443");
-        for (name, value) in [
-            ("SSL", "true"),
-            ("SSLClientCertPath", "/c/client.pem"),
-            ("SSLClientKeyPath", "/c/client.key"),
-            // `cert` still sets how the server certificate is verified.
-            ("SSLCertPath", "/c/ca.pem"),
-        ] {
-            assert!(
-                params.contains(&(name.into(), value.into())),
-                "{name} in {params:?}"
-            );
-        }
+        assert_eq!(uri(&builder).0, "trino://h:443");
+        assert_params(
+            &builder,
+            &[
+                ("SSL", "true"),
+                ("SSLClientCertPath", "/c/client.pem"),
+                ("SSLClientKeyPath", "/c/client.key"),
+                // `cert` still sets how the server certificate is verified.
+                ("SSLCertPath", "/c/ca.pem"),
+            ],
+        );
         // Without `user`, the server takes it from the client certificate.
-        assert_eq!(builder.username, None);
-        assert_eq!(builder.password, None);
+        assert_login(&builder, None, None);
 
         let builder = configure(&format!("{CERTIFICATE}user: u\n")).expect("configure");
         assert_eq!(builder.username.as_deref(), Some("u"));
