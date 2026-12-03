@@ -261,7 +261,7 @@ fn log_step_duration(label: &str, elapsed: std::time::Duration) {
 /// touched no rows. Report no count for both rather than showing `0 rows` on every view and
 /// table. A genuine empty write loses its `0 rows` too.
 ///
-/// TODO(https://github.com/dbt-labs/fs/issues/18428): remove this once the Redshift ADBC driver returns -1 for statements without a count.
+/// TODO(https://github.com/dbt-labs/dbt/issues/17411): remove this once the Redshift ADBC driver returns -1 for statements without a count.
 fn redshift_known_rows_affected(rows_affected: Option<i64>) -> Option<i64> {
     rows_affected.filter(|rows| *rows != 0)
 }
