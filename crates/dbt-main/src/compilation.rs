@@ -464,7 +464,6 @@ impl<'a> CompilationPhasesExecutor<'a> {
                 &self.arg.io,
                 &dbt_state,
                 resolved_state,
-                &self.cli.common_args.vars,
                 env_vars,
                 changed_nodes,
             ) {
