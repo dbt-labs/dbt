@@ -24,7 +24,9 @@ jobs:
   # Reads the PR or issue number from the prep workflow's artifact. The number
   # is output only if it belongs to a community PR or issue.
   extract:
-    if: github.event.workflow_run.conclusion == 'success'
+    # Only accept runs from issues events. GitHub only runs those from main, so
+    # a PR can't change the prep workflow that wrote the artifact.
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'issues'
     runs-on: ubuntu-latest
     outputs:
       issue_number: ${{ steps.extract.outputs.issue_number }}
@@ -56,7 +58,6 @@ jobs:
             }
             
             const issueRaw = fs.readFileSync(path.join(process.env.ARTIFACT_DIR, 'issue_number.txt'), 'utf8').trim();
-            const senderIdRaw = fs.readFileSync(path.join(process.env.ARTIFACT_DIR, 'sender_id.txt'), 'utf8').trim();
 
             // Strictly validate untrusted inputs before use
             const issueNumber = Number(issueRaw);
@@ -65,14 +66,7 @@ jobs:
               return;
             }
 
-            const senderId = Number(senderIdRaw);
-            if (!Number.isInteger(senderId) || senderId <= 0) {
-              core.setFailed('Invalid sender ID in artifact');
-              return;
-            }
-
             core.setOutput('issue_number', issueNumber);
-            core.setOutput('sender_id', senderId);
 
   apply:
     needs: extract
@@ -89,23 +83,49 @@ jobs:
     steps:
       # Avoid race conditions by checking if it's already labeled
       # Also fails if the issue ID doesn't exist in the repo
-      - name: Check existing labels
+      - name: Check existing labels and author
         id: check-label
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # actions/github-script@v9.0.0
         with:
           script: |
             const issueNumber = process.env.ISSUE_NUMBER;
-            const { data: labels } = await github.rest.issues.listLabelsOnIssue({
+            const { data: issue } = await github.rest.issues.get({
               owner: 'dbt-labs',
               repo: 'dbt',
               issue_number: issueNumber,
             });
+            core.setOutput('author_login', issue.user.login);
             // Return if already labeled
-            return labels.some(label => label.name === 'community');
+            return issue.labels.some(label => label.name === 'community');
+
+      # GITHUB_TOKEN can't see private org memberships, so author_association
+      # reports private members as non-members. IT_TEAM_MEMBERSHIP can see them.
+      - name: Check if issue author is an org member
+        id: org-member
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # actions/github-script@v9.0.0
+        env:
+          AUTHOR_LOGIN: ${{ steps.check-label.outputs.author_login }}
+        with:
+          github-token: ${{ secrets.IT_TEAM_MEMBERSHIP }}
+          script: |
+            try {
+              const { data: membership } = await github.rest.orgs.getMembershipForUser({
+                org: context.repo.owner,
+                username: process.env.AUTHOR_LOGIN,
+              });
+              return membership.state === 'active';
+            } catch (error) {
+              // 404 means the author isn't a member of the org
+              if (error.status === 404) {
+                return false;
+              }
+              throw error;
+            }
 
       - name: Apply labels via GitHub API
+        id: apply-labels
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # actions/github-script@v9.0.0
-        if: steps.check-label.outputs.result == 'false'
+        if: steps.check-label.outputs.result == 'false' && steps.org-member.outputs.result == 'false'
         with:
           script: |
             const labelsToAdd = JSON.parse(process.env.COMMUNITY_ISSUE_LABELS);
@@ -119,18 +139,15 @@ jobs:
 
       # Sends to the feed-dbt-oss-issues workflow's webhook
       - name: Send Slack notification for new issue
-        if: |
-          (
-            env.ISSUE_NUMBER != '' 
-            && steps.check-label.outputs.result == 'false' 
-          )
+        # Only post if this run added the labels
+        if: steps.apply-labels.outcome == 'success'
         env:
           SLACK_ISSUES_WEBHOOK_URL: ${{ secrets.SLACK_NEW_ISSUES_WEBHOOK }}
         run: |
           curl --fail-with-body --silent --show-error \
           -X POST -H 'Content-type: application/json' \
           --data "{
-            \"message\": \"New Issue Opened: https://github.com/dbt-labs/dbt/issues/${{ env.ISSUE_NUMBER }} \",
-            \"url\": \"https://github.com/dbt-labs/dbt/issues/${{ env.ISSUE_NUMBER }}\"
+            \"message\": \"New Issue Opened: https://github.com/dbt-labs/dbt/issues/$ISSUE_NUMBER \",
+            \"url\": \"https://github.com/dbt-labs/dbt/issues/$ISSUE_NUMBER\"
           }" \
           "$SLACK_ISSUES_WEBHOOK_URL"
