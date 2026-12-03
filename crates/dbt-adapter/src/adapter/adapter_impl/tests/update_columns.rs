@@ -314,3 +314,18 @@ fn blank_string_policy_tags_with_data_governance_tags_allowed() {
         "blank/whitespace-only policy_tags entries must not falsely conflict with data_governance_tags"
     );
 }
+
+#[test]
+fn empty_policy_tags_with_data_governance_tags_clears_legacy_policy_tags() {
+    assert_update(
+        json!({
+            "email": {
+                "name": "email",
+                "policy_tags": [],
+                "data_governance_tags": {"my-project/data_class": "email"}
+            }
+        }),
+        json!({}),
+        json!({"email": []}),
+    );
+}

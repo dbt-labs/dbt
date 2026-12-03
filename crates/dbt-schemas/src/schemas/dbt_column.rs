@@ -15,7 +15,10 @@ type YmlValue = dbt_yaml::Value;
 use crate::schemas::{
     common::DimensionValidityParams,
     semantic_layer::semantic_manifest::SemanticLayerElementConfig,
-    serde::{StringOrArrayOfStrings, StringOrMap, policy_tags_from_scalar_or_list},
+    serde::{
+        StringOrArrayOfStrings, StringOrMap, deserialize_data_governance_tags,
+        policy_tags_from_scalar_or_list,
+    },
 };
 
 use super::{common::Constraint, data_tests::DataTests};
@@ -126,6 +129,7 @@ pub struct ColumnProperties {
     pub granularity: Option<Granularity>,
     #[serde(default, deserialize_with = "policy_tags_from_scalar_or_list")]
     pub policy_tags: Option<Vec<StringOrMap>>,
+    #[serde(default, deserialize_with = "deserialize_data_governance_tags")]
     pub data_governance_tags: Option<IndexMap<String, String>>,
     pub classifiers: Option<Vec<String>>,
     pub databricks_tags: Option<IndexMap<String, YmlValue>>,
@@ -157,6 +161,7 @@ pub struct VersionColumnProperties {
     pub granularity: Option<Granularity>,
     #[serde(default, deserialize_with = "policy_tags_from_scalar_or_list")]
     pub policy_tags: Option<Vec<StringOrMap>>,
+    #[serde(default, deserialize_with = "deserialize_data_governance_tags")]
     pub data_governance_tags: Option<IndexMap<String, String>>,
     pub classifiers: Option<Vec<String>>,
     pub databricks_tags: Option<IndexMap<String, YmlValue>>,
@@ -232,6 +237,7 @@ pub struct ColumnConfig {
     pub databricks_tags: Option<IndexMap<String, YmlValue>>,
     #[serde(default, deserialize_with = "policy_tags_from_scalar_or_list")]
     pub policy_tags: Option<Vec<StringOrMap>>,
+    #[serde(default, deserialize_with = "deserialize_data_governance_tags")]
     pub data_governance_tags: Option<IndexMap<String, String>>,
 }
 
@@ -647,30 +653,46 @@ data_governance_tags: {}
 
     #[test]
     fn test_column_properties_data_governance_tags_rejects_non_map() {
-        let yaml_list = "\
+        let non_map_cases = [
+            "name: email\ndata_governance_tags:\n  - my-project/data_class\n",
+            "name: email\ndata_governance_tags: email\n",
+            "name: email\ndata_governance_tags: 123\n",
+            "name: email\ndata_governance_tags: true\n",
+        ];
+        for yaml in non_map_cases {
+            let err = dbt_yaml::from_str::<ColumnProperties>(yaml).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("expected a mapping of {'<parent_id>/<tag_key>': '<tag_value>'}"),
+                "unexpected error for {yaml:?}: {err}"
+            );
+        }
+
+        let yaml_non_string_key = "\
 name: email
 data_governance_tags:
-  - my-project/data_class
+  123: email
 ";
-        assert!(dbt_yaml::from_str::<ColumnProperties>(yaml_list).is_err());
+        let err_key = dbt_yaml::from_str::<ColumnProperties>(yaml_non_string_key).unwrap_err();
+        assert!(
+            err_key
+                .to_string()
+                .contains("expected string in '<parent_id>/<tag_key>' format"),
+            "unexpected error: {err_key}"
+        );
 
-        let yaml_scalar = "\
+        let yaml_non_string_val = "\
 name: email
-data_governance_tags: email
+data_governance_tags:
+  my-project/data_class: 42
 ";
-        assert!(dbt_yaml::from_str::<ColumnProperties>(yaml_scalar).is_err());
-
-        let yaml_number = "\
-name: email
-data_governance_tags: 123
-";
-        assert!(dbt_yaml::from_str::<ColumnProperties>(yaml_number).is_err());
-
-        let yaml_bool = "\
-name: email
-data_governance_tags: true
-";
-        assert!(dbt_yaml::from_str::<ColumnProperties>(yaml_bool).is_err());
+        let err_val = dbt_yaml::from_str::<ColumnProperties>(yaml_non_string_val).unwrap_err();
+        assert!(
+            err_val
+                .to_string()
+                .contains("expected a non-empty tag value short name string"),
+            "unexpected error: {err_val}"
+        );
     }
 
     #[test]

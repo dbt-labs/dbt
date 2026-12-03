@@ -517,6 +517,41 @@ where
     }
 }
 
+/// Deserializes column-level `data_governance_tags` as a string-to-string mapping,
+/// preserving an explicit empty map `{}` (clear signal) while returning actionable
+/// PRD-aligned guidance on non-mapping YAML shapes or non-string keys/values.
+pub fn deserialize_data_governance_tags<'de, D>(
+    deserializer: D,
+) -> Result<Option<IndexMap<String, String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value: Option<YmlValue> = Option::deserialize(deserializer)?;
+    match value {
+        None | Some(YmlValue::Null(_)) => Ok(None),
+        Some(YmlValue::Mapping(map, _)) => {
+            let mut parsed = IndexMap::with_capacity(map.len());
+            for (raw_key, raw_val) in map {
+                let YmlValue::String(key, _) = raw_key else {
+                    return Err(de::Error::custom(
+                        "Invalid `data_governance_tags` key: expected string in '<parent_id>/<tag_key>' format (e.g. 'my-project/data_class' or '123456789/data_class').",
+                    ));
+                };
+                let YmlValue::String(val, _) = raw_val else {
+                    return Err(de::Error::custom(format!(
+                        "Invalid `data_governance_tags` value for key '{key}': expected a non-empty tag value short name string without leading or trailing whitespace."
+                    )));
+                };
+                parsed.insert(key, val);
+            }
+            Ok(Some(parsed))
+        }
+        Some(_) => Err(de::Error::custom(
+            "Invalid `data_governance_tags`: expected a mapping of {'<parent_id>/<tag_key>': '<tag_value>'}.",
+        )),
+    }
+}
+
 /// Accepts the mapping-valued `constraints` dbt-core tolerates. dbt-core declares no
 /// `constraints` on its `ModelConfig`, so the value lands in the untyped `_extra` dict and never
 /// reaches `node.constraints`: a mapping produces no constraint and no DDL. Dropping it matches

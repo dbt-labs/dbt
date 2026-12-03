@@ -2921,6 +2921,10 @@ impl AdapterImpl {
                 let column_to_policy_tags = columns
                     .iter()
                     .filter_map(|(name, col)| {
+                        let has_dgt = col
+                            .data_governance_tags
+                            .as_ref()
+                            .is_some_and(|tags| !tags.is_empty());
                         col.policy_tags.as_ref().and_then(|tags| {
                             let string_tags = tags
                                 .iter()
@@ -2929,7 +2933,15 @@ impl AdapterImpl {
                                     StringOrMap::MapValue(_) => None,
                                 })
                                 .collect::<Vec<String>>();
-                            (!string_tags.is_empty()).then(|| (name.to_string(), string_tags))
+                            if !string_tags.is_empty() {
+                                Some((name.to_string(), string_tags))
+                            } else if tags.is_empty() && has_dgt {
+                                // Explicit `policy_tags: []` alongside `data_governance_tags`
+                                // requests clearing any legacy policy tag before DDL attaches DGT.
+                                Some((name.to_string(), Vec::new()))
+                            } else {
+                                None
+                            }
                         })
                     })
                     .collect::<BTreeMap<String, Vec<String>>>();

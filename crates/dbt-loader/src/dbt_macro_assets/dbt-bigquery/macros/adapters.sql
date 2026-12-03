@@ -167,28 +167,38 @@
       {% set dg_tags_sql = bigquery__get_alter_column_data_governance_tags_sql(relation, filtered_columns, record_names) %}
       {% set rollback_clear_cols = {} %}
       {% set remaining_dg_cols = {} %}
+      {% set comment_columns = {} %}
       {% for col_name in filtered_columns %}
         {% set col = filtered_columns[col_name] %}
         {% set raw_tags = col['data_governance_tags'] if ('data_governance_tags' in col) else none %}
-        {% if raw_tags is defined and raw_tags is not none and raw_tags is mapping and (raw_tags | length) == 0 %}
-          {% set ns = namespace(has_pt=false) %}
-          {% if ('policy_tags' in col) and col['policy_tags'] is not none %}
-            {% set raw_pt = col['policy_tags'] %}
-            {% if raw_pt is string %}
-              {% if (raw_pt | trim | length) > 0 %}{% set ns.has_pt = true %}{% endif %}
-            {% else %}
-              {% for pt in raw_pt %}
-                {% if pt is string and (pt | trim | length) > 0 %}{% set ns.has_pt = true %}{% endif %}
-              {% endfor %}
-            {% endif %}
+        {% set is_explicit_clear = raw_tags is defined and raw_tags is not none and raw_tags is mapping and (raw_tags | length) == 0 %}
+        {% set ns = namespace(has_pt=false) %}
+        {% if ('policy_tags' in col) and col['policy_tags'] is not none %}
+          {% set raw_pt = col['policy_tags'] %}
+          {% if raw_pt is string %}
+            {% if (raw_pt | trim | length) > 0 %}{% set ns.has_pt = true %}{% endif %}
+          {% elif raw_pt is not mapping %}
+            {% for pt in raw_pt %}
+              {% if pt is string and (pt | trim | length) > 0 %}{% set ns.has_pt = true %}{% endif %}
+            {% endfor %}
           {% endif %}
+        {% endif %}
+        {% set has_desc = ('description' in col) and col['description'] is not none and (col['description'] | length) > 0 %}
+        {% if is_explicit_clear %}
           {% if ns.has_pt %}
             {% do rollback_clear_cols.update({col_name: col}) %}
+            {% do comment_columns.update({col_name: col}) %}
           {% else %}
             {% do remaining_dg_cols.update({col_name: col}) %}
+            {#-- FR-5: explicit `{}` clear without a description or policy_tags must not
+                 clobber an existing BigQuery column description with `""`. --#}
+            {% if has_desc %}
+              {% do comment_columns.update({col_name: col}) %}
+            {% endif %}
           {% endif %}
         {% else %}
           {% do remaining_dg_cols.update({col_name: col}) %}
+          {% do comment_columns.update({col_name: col}) %}
         {% endif %}
       {% endfor %}
       {% if (rollback_clear_cols | length) > 0 %}
@@ -196,13 +206,17 @@
         {% if pre_clear_sql %}
           {% do run_query(pre_clear_sql) %}
         {% endif %}
-        {% do alter_column_comment(relation, filtered_columns) %}
+        {% if (comment_columns | length) > 0 %}
+          {% do alter_column_comment(relation, comment_columns) %}
+        {% endif %}
         {% set post_sql = bigquery__get_alter_column_data_governance_tags_sql(relation, remaining_dg_cols, record_names) %}
         {% if post_sql %}
           {% do run_query(post_sql) %}
         {% endif %}
       {% else %}
-        {% do alter_column_comment(relation, filtered_columns) %}
+        {% if (comment_columns | length) > 0 %}
+          {% do alter_column_comment(relation, comment_columns) %}
+        {% endif %}
         {% if dg_tags_sql %}
           {% do run_query(dg_tags_sql) %}
         {% endif %}
@@ -290,7 +304,7 @@
                   "Column '" ~ col_name ~ "' cannot specify both `policy_tags` and `data_governance_tags`. BigQuery does not allow both on the same column."
                 ) }}
               {%- endif -%}
-            {%- else -%}
+            {%- elif raw_pt is not mapping -%}
               {%- for pt in raw_pt -%}
                 {%- if pt is string and (pt | trim | length) > 0 -%}
                   {{ exceptions.raise_compiler_error(

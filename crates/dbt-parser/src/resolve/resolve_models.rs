@@ -2664,6 +2664,72 @@ catalogs:
     fn test_parse_source_missing_second_arg() {
         assert_eq!(parse_source_from_constraint("source('my_source')"), None);
     }
+
+    #[test]
+    fn process_versioned_columns_inherits_and_overrides_data_governance_tags() {
+        use dbt_schemas::schemas::common::Versions;
+        use dbt_schemas::schemas::dbt_column::{ColumnProperties, process_columns};
+        use dbt_schemas::schemas::project::ModelConfig;
+
+        let model_cols: Vec<ColumnProperties> = dbt_yaml::from_str(
+            r#"
+- name: email
+  description: Customer email
+  data_governance_tags:
+    my-project/data_class: email
+- name: ssn
+  description: Customer SSN
+  data_governance_tags:
+    my-project/data_class: ssn
+"#,
+        )
+        .unwrap();
+        let base_columns = process_columns(Some(&model_cols), None).unwrap();
+
+        let versions: Vec<Versions> = dbt_jinja_utils::serde::from_yaml_raw(
+            r#"
+- v: 2
+  columns:
+    - include: all
+    - name: ssn
+      description: Overridden SSN in v2
+      data_governance_tags:
+        123456789012/classification: restricted_ssn
+"#,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+
+        let v2 = "2".to_string();
+        let resolved = super::process_versioned_columns(
+            &ModelConfig::default(),
+            Some(&v2),
+            &versions,
+            base_columns,
+        )
+        .unwrap();
+
+        let email = resolved.iter().find(|c| c.name == "email").unwrap();
+        assert_eq!(
+            email
+                .data_governance_tags
+                .as_ref()
+                .and_then(|m| m.get("my-project/data_class"))
+                .map(String::as_str),
+            Some("email")
+        );
+
+        let ssn = resolved.iter().find(|c| c.name == "ssn").unwrap();
+        assert_eq!(
+            ssn.data_governance_tags
+                .as_ref()
+                .and_then(|m| m.get("123456789012/classification"))
+                .map(String::as_str),
+            Some("restricted_ssn")
+        );
+    }
 }
 
 /// Tests for the resolve-time `interactive_table` config validations and the gate that

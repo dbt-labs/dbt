@@ -321,4 +321,23 @@ mod tests {
                 .is_some_and(|object| object.properties.contains_key("+partition_by"))
         );
     }
+
+    #[test]
+    fn schema_includes_data_governance_tags_on_column_definitions() {
+        let generator = SchemaSettings::draft07().into_generator();
+        let root = generator.into_root_schema_for::<DbtPropertiesFile>();
+
+        for definition in ["ColumnProperties", "VersionColumnProperties", "ColumnConfig"] {
+            let Schema::Object(schema) = &root.definitions[definition] else {
+                panic!("{definition} must be an object schema");
+            };
+            assert!(
+                schema
+                    .object
+                    .as_ref()
+                    .is_some_and(|object| object.properties.contains_key("data_governance_tags")),
+                "{definition} JSON schema must include `data_governance_tags`"
+            );
+        }
+    }
 }

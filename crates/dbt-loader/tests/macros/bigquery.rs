@@ -866,3 +866,100 @@ fn data_governance_tags_persist_docs_skips_ddl_under_dbt_1x() {
         .assert_called("update_columns");
     harness.mock().observed_calls().assert_not_called("execute");
 }
+
+#[test]
+fn data_governance_tags_allows_bare_mapping_policy_tags() {
+    let bare_map_pt_col = Value::from_serialize(BTreeMap::from([
+        (
+            "policy_tags",
+            Value::from_serialize(BTreeMap::from([("masking_policy", "mask_email")])),
+        ),
+        (
+            "data_governance_tags",
+            tag_map(&[("my-project/data_class", "email")]),
+        ),
+    ]));
+    let ok = render_governance_tags(
+        RelationType::Table,
+        column_dict(BTreeMap::from([("email", bare_map_pt_col)])),
+    )
+    .expect("bare mapping-valued policy_tags must be ignored");
+    assert!(ok.contains(r#"("my-project/data_class", "email")"#));
+}
+
+#[test]
+fn data_governance_tags_persist_docs_explicit_clear_only_skips_update_columns() {
+    let harness = build_harness();
+    let config = Arc::new(MockJinjaObject::new());
+    config.on("persist_relation_docs", |_| Ok(Value::from(false)));
+    config.on("persist_column_docs", |_| Ok(Value::from(true)));
+    harness.mock().on("get_columns_in_relation", |_| {
+        Ok(Value::from(vec![mock_bq_column(&["email"])]))
+    });
+    harness.mock().on("quote", |args| {
+        Ok(Value::from(format!(
+            "`{}`",
+            args[0].as_str().expect("column name")
+        )))
+    });
+    harness
+        .mock()
+        .on("update_columns", |_| Ok(Value::UNDEFINED));
+    harness
+        .mock()
+        .on("execute", |_| Ok(Value::from_serialize(("SUCCESS", Vec::<Value>::new()))));
+
+    // Simulates DbtColumn with omitted description (serialized as "") and explicit clear `{}`.
+    let model = Value::from_serialize(BTreeMap::from([(
+        "columns",
+        column_dict(BTreeMap::from([(
+            "email",
+            Value::from_serialize(BTreeMap::from([
+                ("description", Value::from("")),
+                ("data_governance_tags", tag_map(&[])),
+            ])),
+        )])),
+    )]));
+    let relation = harness.relation(
+        "test-db",
+        "test_schema",
+        "customers",
+        Some(RelationType::Table),
+    );
+    let ctx = BTreeMap::from([
+        (
+            "relation".to_string(),
+            RelationObject::new(relation).into_value(),
+        ),
+        ("model".to_string(), model),
+        ("config".to_string(), Value::from_dyn_object(config)),
+        ("dbt_version".to_string(), Value::from("2.0.0")),
+        ("execute".to_string(), Value::from(true)),
+    ]);
+
+    harness
+        .render(
+            "{{ bigquery__persist_docs(relation, model, false, true) }}",
+            ctx,
+        )
+        .expect("explicit clear-only persist_docs should succeed");
+
+    // Must NOT call update_columns (would clobber existing BQ description with "").
+    harness
+        .mock()
+        .observed_calls()
+        .assert_not_called("update_columns");
+    let calls = harness.mock().observed_calls();
+    let exec_call = calls
+        .to("execute")
+        .next()
+        .expect("ALTER TABLE clear DDL should execute");
+    assert!(
+        exec_call
+            .args
+            .first()
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .contains("alter column `email` set options (data_governance_tags=[])")
+    );
+}
