@@ -1,7 +1,0 @@
-kind: Dependencies
-body: Bump BigQuery ADBC drivers to bigquery 0.21.0.dev+dbt0.21.25 and bigquery_foundry 0.21.0.dev+dbt0.1.13 for dataset location lookup via datasets.get.
-time: 2026-12-03T10:36:49.577694+05:30
-custom:
-    author: ""
-    issue: ""
-    project: dbt-core

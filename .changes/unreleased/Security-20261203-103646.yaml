@@ -1,7 +1,0 @@
-kind: Security
-body: Remove the old `rustls-webpki` 0.101.7 from the `dbt` binary by turning off the legacy `rustls` feature of the AWS SDK crates.
-time: 2026-12-03T10:36:46.105023+05:30
-custom:
-    author: kczimm
-    issue: ""
-    project: dbt-core

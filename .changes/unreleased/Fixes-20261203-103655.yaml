@@ -1,7 +1,0 @@
-kind: Fixes
-body: state:modified and state:modified.macros now select a model when only the adapter.dispatch implementation of a macro it calls changes (for example default__cents_to_dollars behind cents_to_dollars).
-time: 2026-12-03T10:36:55.353023+05:30
-custom:
-    author: b-per
-    issue: ""
-    project: dbt-core

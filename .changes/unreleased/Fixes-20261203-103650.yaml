@@ -1,7 +1,0 @@
-kind: Fixes
-body: 'BigQuery: read dataset location with the BigQuery API instead of INFORMATION_SCHEMA.SCHEMATA, so it no longer counts against the INFORMATION_SCHEMA rate limit'
-time: 2026-12-03T10:36:50.735679+05:30
-custom:
-    author: xuliangs
-    issue: ""
-    project: dbt-core
