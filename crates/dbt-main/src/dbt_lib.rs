@@ -111,8 +111,8 @@ use vortex_events::{
 
 use crate::{
     compilation::{
-        DbtCustomScheduleDescription, DbtProjectCompilation, DbtProjectCompilationCacheChanges,
-        DbtRunTasksResult, DbtScheduleDescription, RunTasksError, show_queries_info_schema,
+        DbtCustomScheduleDescription, DbtProjectCompilation, DbtRunTasksResult,
+        DbtScheduleDescription, IncrementalChanges, RunTasksError, show_queries_info_schema,
         update_manifest,
     },
     retry::{RETRIABLE_COMMANDS, RetryState},
@@ -967,11 +967,7 @@ impl<'a> AllPhasesExecutor<'a> {
     pub async fn load_and_resolve_state(
         &mut self,
         token: &CancellationToken,
-    ) -> FsResult<(
-        DbtProjectCompilation,
-        JinjaEnv,
-        Option<DbtProjectCompilationCacheChanges>,
-    )> {
+    ) -> FsResult<(DbtProjectCompilation, JinjaEnv, Option<IncrementalChanges>)> {
         let event_emitter = self
             .feature_stack
             .as_ref()
@@ -1042,7 +1038,7 @@ impl<'a> AllPhasesExecutor<'a> {
         &mut self,
         compilation: &mut DbtProjectCompilation,
         jinja_env: JinjaEnv,
-        compilation_cache_changes: Option<&DbtProjectCompilationCacheChanges>,
+        incremental_changes: Option<&IncrementalChanges>,
         schedule: Schedule<String>,
         token: &CancellationToken,
     ) -> Result<DbtRunTasksResult, RunTasksError> {
@@ -1054,7 +1050,7 @@ impl<'a> AllPhasesExecutor<'a> {
                 jinja_env,
                 Arc::clone(&self.feature_stack),
                 schedule,
-                compilation_cache_changes,
+                incremental_changes,
                 None,
                 Arc::clone(&self.jinja_type_checking_event_listener_factory)
                     as Arc<dyn JinjaTypeCheckingEventListenerFactory>,
@@ -1389,7 +1385,7 @@ impl<'a> AllPhasesExecutor<'a> {
         // The invocation record is written from these, not from the flags the run started with.
         self.captured_artifacts.metadata_flags = Some(metadata_flags(&self.arg));
 
-        let (mut compilation, jinja_env, compilation_cache_changes) =
+        let (mut compilation, jinja_env, incremental_changes) =
             self.load_and_resolve_state(token).await?;
         self.captured_artifacts.invocation_facts =
             Some(invocation_facts(&compilation.resolved_state));
@@ -1900,7 +1896,7 @@ impl<'a> AllPhasesExecutor<'a> {
             .run_tasks(
                 &mut compilation,
                 jinja_env,
-                compilation_cache_changes.as_ref(),
+                incremental_changes.as_ref(),
                 schedule.clone(),
                 token,
             )

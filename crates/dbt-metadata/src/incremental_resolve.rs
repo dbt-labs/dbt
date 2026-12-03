@@ -1,28 +1,30 @@
-//! Cache state construction for the incremental compile path.
+//! The incremental resolve: what a resolve can reuse from the compilation before it.
 //!
-//! This module bridges the parquet-backed parse cache (file mtimes, node snapshots) and
-//! the in-memory `CacheState` consumed by `resolve_phase` in `dbt-compilation`.
+//! The caller still holds that compilation in memory, as the LSP does between two edits.
+//! This module compares it with the files that changed and builds the `IncrementalResolve`
+//! that `resolve_phase` in `dbt-compilation` consumes. Nothing is read from disk but the
+//! files of the project.
 //!
-//! # How CacheState is used
+//! # How IncrementalResolve is used
 //!
-//! `resolve_phase` receives an `Option<&CacheState>`. When `Some`:
+//! `resolve_phase` receives an `Option<&IncrementalResolve>`. When `Some`:
 //! 1. `drop_all_unchanged_nodes` removes all unimpacted files from `DbtState` so the
 //!    resolver only sees changed files.
 //! 2. Pre-resolved macros and nodes from `unimpacted_resolved_nodes` are passed as
 //!    starting state to the resolver (it skips re-resolving them).
-//! 3. After resolution, `add_all_unchanged_nodes` merges the cached nodes back in.
+//! 3. After resolution, `add_all_unchanged_nodes` merges the reused nodes back in.
 //!
 //! When `None`: full resolve — all files processed, no prior nodes reused.
 //!
 //! # Threshold
 //!
-//! If more than `INCREMENTAL_CACHE_FILE_THRESHOLD` files are impacted, the per-file
+//! If more than `INCREMENTAL_RESOLVE_FILE_THRESHOLD` files are impacted, the per-file
 //! tracking overhead exceeds the savings and we fall back to a full parse.
 
 /// Maximum number of impacted files (changed + new + deleted) before we abandon the
-/// incremental cache and fall back to a full parse. Beyond this threshold the overhead
+/// incremental resolve and fall back to a full parse. Beyond this threshold the overhead
 /// of tracking individual file impacts exceeds the cost of a clean full resolve.
-const INCREMENTAL_CACHE_FILE_THRESHOLD: usize = 100;
+const INCREMENTAL_RESOLVE_FILE_THRESHOLD: usize = 100;
 
 use dbt_common::path::{DbtPath, resource_extension};
 use dbt_common::{
@@ -40,8 +42,8 @@ use dbt_schemas::state::{
 use dbt_schemas::{
     schemas::{InternalDbtNodeAttributes, Nodes, telemetry::NodeType},
     state::{
-        CacheState, DbtAsset, DbtState, FileChanges, NodeExecutionState, NodeExecutionStatus,
-        NodeStatus, ResolvedNodes, ResolverState,
+        DbtAsset, DbtState, FileChanges, IncrementalResolve, NodeExecutionState,
+        NodeExecutionStatus, NodeStatus, ResolvedNodes, ResolverState,
     },
 };
 use dbt_yaml::Value;
@@ -95,7 +97,7 @@ fn drop_unchanged_nodes_from_assets(
 ///      the source of truth for namespace registration.
 ///
 /// We clear their asset lists so no files are re-parsed — their resolved nodes
-/// and macros come from the cache via `add_all_unchanged_nodes`.
+/// and macros come from the compilation before, via `add_all_unchanged_nodes`.
 pub fn drop_all_unchanged_nodes(
     io: &IoArgs,
     dbt_state: &mut DbtState,
@@ -145,15 +147,15 @@ pub fn drop_all_unchanged_nodes(
     // registration even when they have no files to re-parse.
 }
 
-/// Adds all nodes from the cached `ResolvedNodes` to the `ResolverState`.
-pub fn add_all_unchanged_nodes(resolved_state: &mut ResolverState, cached_nodes: &ResolvedNodes) {
+/// Adds all the reused `ResolvedNodes` to the `ResolverState`.
+pub fn add_all_unchanged_nodes(resolved_state: &mut ResolverState, reused_nodes: &ResolvedNodes) {
     // todo: maybe pass ownership so that we don't have to clone?
     let ResolvedNodes {
         nodes,
         disabled_nodes,
         macros,
         operations,
-    } = cached_nodes;
+    } = reused_nodes;
     // Add all nodes to the resolved state
     resolved_state.nodes.extend(nodes.clone());
     resolved_state.disabled_nodes.extend(disabled_nodes.clone());
@@ -384,7 +386,7 @@ fn filter_dbt_nodes_by_file_changes<'n>(
         .into_iter()
         .partition(|(unique_id, _)| !impacted_nodes_by_unique_id.contains(unique_id));
 
-    // Update file lists for cache reporting
+    // Update the file lists that the caller reports
     for node in invalidated.values() {
         let Some(input_files) = input_file_lookup.get(&node.common().unique_id) else {
             continue;
@@ -447,7 +449,7 @@ fn determine_changeset_from_previous_resolved_nodes<'a>(
     mut unimpacted_files: HashSet<PathBuf>,
     mut impacted_files: HashSet<PathBuf>,
     mut impacted_schema_files: HashSet<PathBuf>,
-) -> FsResult<Option<CacheState>> {
+) -> FsResult<Option<IncrementalResolve>> {
     let prev_nodes = prev_resolved_state.nodes;
     let prev_node_statuses = &prev_resolved_state.node_statuses;
 
@@ -565,7 +567,7 @@ fn determine_changeset_from_previous_resolved_nodes<'a>(
         patterned_dangling_sources.remove(&unique_id);
     }
 
-    let nodes_with_changeset = CacheState {
+    let nodes_with_changeset = IncrementalResolve {
         file_changes,
         unimpacted_resolved_nodes: resolved_nodes,
         unimpacted_node_statuses: HashMap::default(), // Not needed for LSP. For CLI, it is.
@@ -576,15 +578,15 @@ fn determine_changeset_from_previous_resolved_nodes<'a>(
         impacted_nodes: Arc::new(impacted_nodes),
     };
 
-    // If too many files changed, the incremental cache is more expensive than a full
+    // If too many files changed, the incremental resolve is more expensive than a full
     // parse. Fall back and tell the user why so the slowdown is diagnosable.
     let impacted_total = nodes_with_changeset.file_changes.impacted_files.len()
         + nodes_with_changeset.file_changes.new_files.len()
         + nodes_with_changeset.file_changes.deleted_files.len();
-    if impacted_total > INCREMENTAL_CACHE_FILE_THRESHOLD {
+    if impacted_total > INCREMENTAL_RESOLVE_FILE_THRESHOLD {
         eprintln!(
             "[incremental-parse] {impacted_total} files changed — exceeds incremental threshold \
-             ({INCREMENTAL_CACHE_FILE_THRESHOLD}), falling back to full parse"
+             ({INCREMENTAL_RESOLVE_FILE_THRESHOLD}), falling back to full parse"
         );
         return Ok(None);
     }
@@ -592,14 +594,14 @@ fn determine_changeset_from_previous_resolved_nodes<'a>(
     Ok(Some(nodes_with_changeset))
 }
 
-/// Determines cache state from previous resolved nodes (LSP incremental path).
+/// Plans the resolve from the previous resolved nodes (LSP incremental path).
 #[allow(clippy::too_many_arguments)]
-pub fn determine_cache_state_from_previous_previous_resolved_nodes<'a>(
+pub fn plan_incremental_resolve<'a>(
     io: &IoArgs,
     prev_resolved_state: PreviousResolvedState<'a>,
     changed_files_list: &[String],
     dbt_state: &DbtState,
-) -> FsResult<Option<CacheState>> {
+) -> FsResult<Option<IncrementalResolve>> {
     // Collect all current files from dbt_state
     let mut all_current_files: HashSet<PathBuf> = HashSet::new();
     for package in &dbt_state.packages {
