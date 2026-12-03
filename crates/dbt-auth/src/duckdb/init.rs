@@ -474,7 +474,9 @@ impl<'a> Settings<'a> {
     }
 }
 
-const ATTACHMENT_FIELDS: &[&str] = &["path", "alias", "type", "read_only"];
+// `is_ducklake` is read by the adapter (`classify_attach_entry`) to pick the table format.
+// It is not a DuckDB `ATTACH` option, so `render` never emits it.
+const ATTACHMENT_FIELDS: &[&str] = &["path", "alias", "type", "read_only", "is_ducklake"];
 
 /// If any attachment is `md:` / `motherduck:` prefixed, the `motherduck` extension is
 /// auto-loaded and the profile is treated as a MotherDuck setup, even when the main
@@ -1226,6 +1228,23 @@ attach:
         assert_eq!(
             stmts[0],
             "ATTACH IF NOT EXISTS '/data/external.db' AS ext (TYPE duckdb, READ_ONLY)"
+        );
+    }
+
+    #[test]
+    fn test_attachment_is_ducklake_is_accepted_and_not_rendered() {
+        let config = config_from_yaml(
+            r#"
+attach:
+  - path: "quack:localhost:9494"
+    alias: lake
+    is_ducklake: true
+"#,
+        );
+        let stmts = generate_duckdb_init_sql(&config).unwrap();
+        assert_eq!(
+            stmts,
+            vec!["ATTACH IF NOT EXISTS 'quack:localhost:9494' AS lake"]
         );
     }
 
