@@ -1,0 +1,7 @@
+kind: Features
+body: Allow empty or omitted artifact source account lists to include all accounts in the selected deployment.
+time: 2026-12-03T10:36:44.951938+05:30
+custom:
+    author: Oliver-Weng-Sorcerer
+    issue: ""
+    project: dbt-core

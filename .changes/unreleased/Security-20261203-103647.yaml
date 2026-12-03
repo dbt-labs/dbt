@@ -1,0 +1,7 @@
+kind: Security
+body: '`dbt deps` no longer prints the secret in a package URL. When the token in a git URL such as `https://{{ env_var(''DBT_ENV_SECRET_GIT_TOKEN'') }}@github.com/org/repo.git` was rejected, the error repeated the token from the git output. A tarball URL with a token was printed in the download error, in the install progress lines and in the package telemetry. dbt now removes URL credentials from the git output and shows the value of every `DBT_ENV_SECRET_*` environment variable as `*****`, as dbt Core does.'
+time: 2026-12-03T10:36:47.26303+05:30
+custom:
+    author: itsannbat
+    issue: ""
+    project: dbt-core
