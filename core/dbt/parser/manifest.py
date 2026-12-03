@@ -61,7 +61,11 @@ from dbt.constants import (
 from dbt.context.configured import generate_macro_context
 from dbt.context.docs import generate_runtime_docs_context
 from dbt.context.macro_resolver import MacroResolver, TestMacroNamespace
-from dbt.context.providers import ParseProvider, generate_runtime_macro_context
+from dbt.context.providers import (
+    ParseProvider,
+    generate_runtime_macro_context,
+    should_defer_to_state,
+)
 from dbt.context.query_header import generate_query_header_context
 from dbt.contracts.files import ParseFileType, SchemaSourceFile
 from dbt.contracts.graph.manifest import (
@@ -2029,6 +2033,27 @@ def _process_docs_for_semantic_model(
 def _process_docs_for_saved_query(context: Dict[str, Any], saved_query: SavedQuery) -> None:
     if saved_query.description:
         saved_query.description = get_rendered(saved_query.description, context)
+
+
+def update_semantic_models_for_defer(manifest: Manifest, config: RuntimeConfig) -> None:
+    """Points each semantic model at the deferred relation of its referenced model.
+
+    Uses the same condition as regular model refs. Must run after the manifest
+    was merged with the deferred state and the adapter cache was populated.
+    """
+    for semantic_model in manifest.semantic_models.values():
+        if not semantic_model.depends_on_nodes:
+            continue
+        refd_node = manifest.nodes[semantic_model.depends_on_nodes[0]]
+        defer_relation = getattr(refd_node, "defer_relation", None)
+        if defer_relation is None or not should_defer_to_state(config, refd_node):
+            continue
+        semantic_model.node_relation = NodeRelation(
+            relation_name=defer_relation.relation_name,
+            alias=defer_relation.alias,
+            schema_name=defer_relation.schema,
+            database=defer_relation.database,
+        )
 
 
 def _process_refs(

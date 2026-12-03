@@ -70,7 +70,7 @@ from dbt.graph import (
     parse_difference,
 )
 from dbt.graph.thread_pool import DbtThreadPool
-from dbt.parser.manifest import write_manifest
+from dbt.parser.manifest import update_semantic_models_for_defer, write_manifest
 from dbt.task import group_lookup
 from dbt.task.base import BaseRunner, ConfiguredTask
 from dbt.task.printer import print_run_end_messages, print_run_result_error
@@ -699,6 +699,8 @@ class GraphRunnableTask(ConfiguredTask):
         self.started_at = time.time()
         try:
             before_run_status = self.before_run(adapter, selected_uids)
+            if self.manifest is not None:
+                update_semantic_models_for_defer(self.manifest, self.config)
             if before_run_status == RunStatus.Success or (
                 not get_flags().skip_nodes_if_on_run_start_fails
             ):
