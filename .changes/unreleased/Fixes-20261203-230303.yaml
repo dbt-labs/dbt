@@ -1,6 +1,6 @@
 kind: Fixes
 body: Ignore --empty and --sample in unit test inputs
-time: 2026-12-02T12:07:24.401856+09:00
+time: 2026-12-03T23:03:03.559944+09:00
 custom:
     author: harukitake
     issue: "17200"
