@@ -30,7 +30,8 @@ use crate::metadata::databricks::is_databricks_relation_not_found;
 use crate::metadata::databricks::version::EngineVersion;
 use crate::metadata::duckdb::DuckDBMetadataAdapter;
 use crate::metadata::duckdb::{
-    classify_attach_entry, duckdb_table_format_for_database, is_lake_compute_missing_relation_error,
+    classify_attach_entry, duckdb_catalogs_allow_transactions, duckdb_table_format_for_database,
+    is_lake_compute_missing_relation_error,
 };
 use crate::metadata::exasol::ExasolMetadataAdapter;
 use crate::metadata::fabric::FabricMetadataAdapter;
@@ -2097,13 +2098,15 @@ impl AdapterImpl {
 
         // All-platform features.
         if name == "transactions" {
-            if self.adapter_type() == DuckDB && duckdb_is_motherduck(self.engine().get_config()) {
-                return Ok(Some(false));
-            }
-            if self.adapter_type() == MotherDuck {
-                return Ok(Some(false));
-            }
-            return Ok(Some(true));
+            let supported = match self.adapter_type() {
+                DuckDB => {
+                    !duckdb_is_motherduck(self.engine().get_config())
+                        && duckdb_catalogs_allow_transactions()
+                }
+                MotherDuck => false,
+                _ => true,
+            };
+            return Ok(Some(supported));
         }
 
         // platform-specific features.

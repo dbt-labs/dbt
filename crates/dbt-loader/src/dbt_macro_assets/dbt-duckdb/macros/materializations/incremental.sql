@@ -4,8 +4,12 @@
   -- only create temp tables if using local duckdb, as it is not currently supported for remote databases
   {# DIVERGENCE: Fusion uses adapter.has_feature("motherduck"); v1 dbt-duckdb exposes
      adapter.is_motherduck. Gate on dbt_version. #}
+  {#-- DIVERGENCE: Fusion-only Amazon Athena catalog. A write into Athena may read only
+       Athena tables, so the staging table is a real Athena (Glue) table, not a DuckDB
+       temp table. --#}
+  {%- set is_athena = duckdb__is_athena_relation(this) -%}
   {%- if dbt_version.startswith('2.') -%}
-    {%- set temporary = not adapter.has_feature("motherduck") -%}
+    {%- set temporary = not (adapter.has_feature("motherduck") or is_athena) -%}
   {%- else -%}
     {%- set temporary = not adapter.is_motherduck() -%}
   {%- endif -%}
@@ -44,6 +48,12 @@
         {%- set batch_id = batch_ctx.get('event_time_start') | string | replace('-', '') | replace(':', '') | replace(' ', '_') | replace('+', '') -%}
     {%- endif -%}
     {% set temp_relation = temp_relation.incorporate(path=adapter.get_temp_relation_path(this, batch_id)) %}
+    {% if is_athena %}
+      {#-- DIVERGENCE: Fusion-only Amazon Athena catalog. Every schema and run shares
+           dbt_temp, so name the persisted staging table by schema, model and invocation:
+           two models with one name, or two runs of one model, must not share it. --#}
+      {% set temp_relation = temp_relation.incorporate(path={"identifier": this.schema ~ "__" ~ this.identifier ~ "__" ~ (invocation_id | replace("-", "")) ~ batch_id}) %}
+    {% endif %}
     {% do run_query(create_schema(temp_relation)) %}
     {# DIVERGENCE: Fusion uses adapter.has_feature("transactions"); v1 dbt-duckdb exposes
        adapter.disable_transactions (note inverted polarity). Gate on dbt_version. #}
@@ -61,10 +71,24 @@
 
   {% if existing_relation is none %}
     {% set build_sql = create_table_as(False, target_relation, compiled_code, language) %}
+  {% elif full_refresh_mode and is_athena %}
+    {#-- DIVERGENCE: Fusion-only Amazon Athena catalog. Athena cannot rename tables:
+         drop, then create in place. --#}
+    {% do adapter.drop_relation(existing_relation) %}
+    {% set build_sql = create_table_as(False, target_relation, compiled_code, language) %}
   {% elif full_refresh_mode %}
     {% set build_sql = create_table_as(False, intermediate_relation, compiled_code, language) %}
     {% set need_swap = true %}
   {% else %}
+    {% if is_athena %}
+      {#-- DIVERGENCE: Fusion-only Amazon Athena catalog. The staging table is a
+           persisted Glue table. Create it in its own statement: a batch that fails
+           after CREATE must not be re-run as a whole. Pass the language so a Python
+           model is rejected before any SQL is sent. --#}
+      {% call statement("athena_stage") %}
+        {{- create_table_as(False, temp_relation, compiled_code, language) }}
+      {% endcall %}
+    {% endif %}
     {% if language == 'python' %}
       {% set build_python = create_table_as(temporary, temp_relation, compiled_code, language) %}
       {% call statement("pre", language=language) %}
@@ -106,8 +130,10 @@
     {#-- Emit CREATE TEMP TABLE + strategy as ONE multi-statement batch.
          DuckDB does not split on ';', so the entire batch runs in a single execute() call
          on one connection, ensuring the temp table is visible to the subsequent DML. --#}
-    {% set create_tmp_sql = create_table_as(temporary, temp_relation, compiled_code) %}
-    {% set build_sql = create_tmp_sql ~ ";\n" ~ build_sql %}
+    {% if not is_athena %}
+      {% set create_tmp_sql = create_table_as(temporary, temp_relation, compiled_code) %}
+      {% set build_sql = create_tmp_sql ~ ";\n" ~ build_sql %}
+    {% endif %}
 
   {% endif %}
 
@@ -142,7 +168,8 @@
       {# On MotherDuck the temp relation is a real table; dropping it cascades indexes. Avoid extra ALTERs.
          DIVERGENCE: Fusion uses adapter.has_feature("motherduck"); v1 uses adapter.is_motherduck. #}
       {% set _is_motherduck = adapter.has_feature("motherduck") if dbt_version.startswith('2.') else adapter.is_motherduck() %}
-      {% if not _is_motherduck %}
+      {#-- DIVERGENCE: Fusion-only Amazon Athena catalog: Athena tables have no DuckDB indexes. --#}
+      {% if not _is_motherduck and not is_athena %}
         {% do drop_indexes_on_relation(rel) %}
       {% endif %}
       {% do adapter.drop_relation(rel) %}

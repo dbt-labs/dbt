@@ -10,6 +10,7 @@ use dbt_common::Cancellable;
 use dbt_common::tracing::dbt_emit::emit_info_log_message;
 
 mod databricks;
+mod duckdb;
 mod redshift;
 mod snowflake;
 
@@ -275,24 +276,50 @@ impl QueryRetryPolicy {
         }
     }
 
+    /// Run the SQL of one execute call. `is_single_statement` is asked only by adapters
+    /// that batch statements in one call and run them without a transaction (DuckDB):
+    /// a failure part way through such a batch must not re-run the statements that
+    /// already ran, so a batch is never retried.
+    pub fn execute_sql<T>(
+        &self,
+        is_single_statement: impl FnOnce() -> bool,
+        mut query_fn: impl FnMut() -> Result<T, Cancellable<adbc_core::error::Error>>,
+    ) -> Result<T, Cancellable<adbc_core::error::Error>> {
+        match self.adapter_type {
+            AdapterType::DuckDB if !is_single_statement() => query_fn(),
+            _ => self.execute(query_fn),
+        }
+    }
+
     /// Cancellation is never retried.
     pub fn execute<T>(
         &self,
         mut query_fn: impl FnMut() -> Result<T, Cancellable<adbc_core::error::Error>>,
     ) -> Result<T, Cancellable<adbc_core::error::Error>> {
-        match self.adapter_type {
-            AdapterType::Redshift | AdapterType::Bigquery => {}
+        let (max_retries, retry_deadline, backoff) = match self.adapter_type {
+            AdapterType::Redshift | AdapterType::Bigquery => (
+                self.max_retries,
+                self.retry_deadline,
+                Some(BackoffStrategy::Exponential),
+            ),
+            // One immediate retry of a statement the catalog planned against a stale
+            // cache, whatever `retries` says.
+            AdapterType::DuckDB => (1, None, None),
             _ => return query_fn(),
-        }
+        };
         retry_loop(
-            self.max_retries,
-            self.retry_deadline,
+            max_retries,
+            retry_deadline,
             query_fn,
             |err| match err {
                 Cancellable::Cancelled => false,
                 Cancellable::Error(e) => self.is_retryable(e),
             },
-            |attempt| BackoffStrategy::Exponential.delay_before_next_attempt(attempt),
+            |attempt| {
+                backoff
+                    .as_ref()
+                    .map_or(Duration::ZERO, |b| b.delay_before_next_attempt(attempt))
+            },
             |_, _, _| {},
         )
     }
@@ -304,6 +331,7 @@ impl QueryRetryPolicy {
             return false;
         }
         match self.adapter_type {
+            AdapterType::DuckDB => duckdb::is_stale_catalog_plan(&err.message),
             AdapterType::Redshift => {
                 if self.retry_all {
                     return true;
@@ -618,6 +646,61 @@ mod tests {
             elapsed < Duration::from_secs(2),
             "fixed 20ms sleeps shouldn't take seconds, got {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn duckdb_retries_a_stale_athena_catalog_plan_once() {
+        use std::cell::Cell;
+        let config = AdapterConfig::new(dbt_yaml::Mapping::new());
+        let policy = QueryRetryPolicy::new(AdapterType::DuckDB, &config);
+        let stale = "Catalog Error: Athena: table v in namespace s was not known to this \
+                     catalog when the statement was planned; it is known now, so run the \
+                     statement again";
+
+        let attempts = Cell::new(0u32);
+        let result: Result<u32, _> = policy.execute(|| {
+            attempts.set(attempts.get() + 1);
+            if attempts.get() == 1 {
+                Err(Cancellable::Error(adbc_err(Status::Internal, stale)))
+            } else {
+                Ok(7)
+            }
+        });
+        assert!(matches!(result, Ok(7)));
+        assert_eq!(attempts.get(), 2);
+
+        // Only one retry.
+        let attempts = Cell::new(0u32);
+        let result: Result<u32, _> = policy.execute(|| {
+            attempts.set(attempts.get() + 1);
+            Err(Cancellable::Error(adbc_err(Status::Internal, stale)))
+        });
+        assert!(result.is_err());
+        assert_eq!(attempts.get(), 2);
+
+        // A batch of several statements is never retried.
+        let attempts = Cell::new(0u32);
+        let result: Result<u32, _> = policy.execute_sql(
+            || false,
+            || {
+                attempts.set(attempts.get() + 1);
+                Err(Cancellable::Error(adbc_err(Status::Internal, stale)))
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(attempts.get(), 1);
+
+        // Other DuckDB errors are not retried.
+        let attempts = Cell::new(0u32);
+        let result: Result<u32, _> = policy.execute(|| {
+            attempts.set(attempts.get() + 1);
+            Err(Cancellable::Error(adbc_err(
+                Status::Internal,
+                "Catalog Error: Table with name t does not exist!",
+            )))
+        });
+        assert!(result.is_err());
+        assert_eq!(attempts.get(), 1);
     }
 
     #[test]

@@ -1,0 +1,10 @@
+---
+source: fs/sa/crates/dbt-adapter/tests/duckdb_attach.rs
+input_file: fs/sa/crates/dbt-adapter/tests/data/duckdb_attach/athena_full_options/catalogs.yml
+---
+INSTALL ducklake
+CREATE EXTENSION REPOSITORY IF NOT EXISTS aws.amazon.com
+INSTALL athena FROM aws.amazon.com
+LOAD athena FROM aws.amazon.com
+ATTACH IF NOT EXISTS 'arn:aws:athena' AS ath (TYPE athena, SECRET athena_creds, REGION 'us-east-1', WORKGROUP 'o''brien', CATALOG 'AwsDataCatalog', READ_ONLY)
+ATTACH IF NOT EXISTS 'ducklake:metadata.db' AS lake_demo

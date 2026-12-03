@@ -591,7 +591,18 @@ pub(crate) fn adbc_execute_with_options(
     let do_execute_result = if crate::connection::open_transaction().is_some() {
         do_execute(&mut *conn)
     } else {
-        engine.query_retry_policy().execute(|| do_execute(conn))
+        let splitter = engine.splitter();
+        engine.query_retry_policy().execute_sql(
+            || {
+                splitter
+                    .split(sql.as_ref(), adapter_type)
+                    .into_iter()
+                    .filter(|stmt| !splitter.is_empty(stmt, adapter_type))
+                    .count()
+                    <= 1
+            },
+            || do_execute(conn),
+        )
     };
     let (schema, batches, rows_affected) = match do_execute_result {
         Ok(res) => res,

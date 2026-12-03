@@ -1,0 +1,8 @@
+---
+source: fs/sa/crates/dbt-adapter/tests/duckdb_attach.rs
+input_file: fs/sa/crates/dbt-adapter/tests/data/duckdb_attach/athena_minimal/catalogs.yml
+---
+CREATE EXTENSION REPOSITORY IF NOT EXISTS aws.amazon.com
+INSTALL athena FROM aws.amazon.com
+LOAD athena FROM aws.amazon.com
+ATTACH IF NOT EXISTS 'arn:aws:athena' AS ath (TYPE athena, REGION 'us-west-2', WORKGROUP 'dbt-duckdb')

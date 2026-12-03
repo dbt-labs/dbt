@@ -1,0 +1,7 @@
+kind: Features
+body: 'Experimental: DuckDB can build in Amazon Athena (DuckDB engine, Preview) through a `catalogs.yml` catalog with `type: athena`, attached with AWS''s `athena` extension. Tables, views, incremental models and seeds in that catalog build as Glue Iceberg or Hive tables under the catalog''s `location_root`, with drop-then-create replacement'
+time: 2026-12-01T15:39:28.746254807-08:00
+custom:
+    author: dataders
+    issue: ""
+    project: fusion

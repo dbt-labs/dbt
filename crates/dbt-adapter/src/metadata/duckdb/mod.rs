@@ -14,7 +14,7 @@ use dbt_adapter_core::{AdapterType, ExecutionPhase};
 use dbt_adapter_engine::MapReduce;
 use dbt_adapter_engine::cow::uppercase;
 use dbt_adapter_engine::duckdb::{
-    CatalogSpecDuckDbExt, ExternalIcebergAttach, duckdb_attaches_via,
+    CatalogSpecDuckDbExt, DuckDbAttachKind, ExternalIcebergAttach, duckdb_attaches_via,
 };
 use dbt_adbc::QueryCtx;
 use dbt_common::cancellation::Cancellable;
@@ -436,6 +436,9 @@ trait CatalogsViewDuckDbExt {
     /// The egress table format string for the catalog whose attached alias
     /// matches `database`, if any.
     fn table_format_for_database(&self, database: &str) -> Option<&'static str>;
+
+    /// Whether an Amazon Athena catalog is attached to the local DuckDB.
+    fn attaches_athena(&self) -> bool;
 }
 
 impl CatalogsViewDuckDbExt for DbtCatalogsView<'_> {
@@ -462,6 +465,13 @@ impl CatalogsViewDuckDbExt for DbtCatalogsView<'_> {
                 return None;
             }
             Some(catalog.physical_table_format().as_str())
+        })
+    }
+
+    fn attaches_athena(&self) -> bool {
+        self.catalogs.iter().any(|catalog| {
+            duckdb_attaches_via(catalog.catalog_type) == Some(DuckDbAttachKind::Athena)
+                && catalog.config_block(AdapterType::DuckDB.as_ref()).is_some()
         })
     }
 }
@@ -503,6 +513,13 @@ pub(crate) fn is_duckdb_external_iceberg_catalog_database(database: &str) -> boo
 /// behavior for that relation.
 pub(crate) fn duckdb_table_format_for_database(database: &str) -> Option<&'static str> {
     with_duckdb_catalogs_view(|view| view.table_format_for_database(database))
+}
+
+/// Whether DuckDB can wrap writes in transactions. AWS's `athena` extension
+/// refuses a write into Athena inside `BEGIN`, so a catalogs.yml Amazon Athena
+/// catalog turns transactions off.
+pub(crate) fn duckdb_catalogs_allow_transactions() -> bool {
+    with_duckdb_catalogs_view(|view| Some(!view.attaches_athena())).unwrap_or(true)
 }
 
 /// Resolve one profile-level `attach:` entry to its `(alias, format_str)`, or
@@ -848,6 +865,36 @@ mod tests {
         let catalogs = DbtCatalogs::new(repr, span);
         let view = catalogs.view().expect("valid catalogs v2 view");
         test(&view);
+    }
+
+    #[test]
+    fn duckdb_athena_catalog_routes_as_iceberg_and_turns_off_transactions() {
+        with_view(
+            r#"
+catalogs:
+  - name: athena_prod
+    type: athena
+    table_format: iceberg
+    config:
+      duckdb:
+        region: us-west-2
+        workgroup: dbt-duckdb
+        location_root: s3://my-bucket/dbt/
+        catalog_database: ath
+"#,
+            |view| {
+                assert!(view.attaches_athena());
+                assert_eq!(view.table_format_for_database("ath"), Some("iceberg"));
+                assert_eq!(
+                    duckdb_catalog_attached_database(&view.catalogs[0]).as_deref(),
+                    Some("ath")
+                );
+                // Athena reports its tables through information_schema, so it keeps
+                // schema-wide listing.
+                assert!(view.external_iceberg_attach_for_database("ath").is_none());
+            },
+        );
+        with_view(ROUTING_CATALOGS, |view| assert!(!view.attaches_athena()));
     }
 
     #[test]

@@ -534,7 +534,8 @@ impl AdbcEngine {
     }
 
     /// Build catalog-driven `ATTACH IF NOT EXISTS` statements for DuckDB
-    /// Horizon, Glue, Iceberg REST, Unity Catalog, and DuckLake catalogs.
+    /// Horizon, Glue, Iceberg REST, Unity Catalog, DuckLake, and Amazon Athena
+    /// catalogs.
     ///
     /// Reads the global catalogs state, extracts every catalog that has a
     /// `config.duckdb` block, and emits one ATTACH per catalog. Duplicate

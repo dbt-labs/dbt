@@ -335,6 +335,33 @@ const DUCKLAKE_DUCKDB_FIELDS: &[FieldSpec] = &[
     FieldSpec::boolean("override_data_path"),
 ];
 
+// Options of AWS's `athena` DuckDB extension ATTACH.
+// https://docs.aws.amazon.com/athena/latest/ug/connect-with-duckdb-extension.html
+const ATHENA_DUCKDB_FIELDS: &[FieldSpec] = &[
+    FieldSpec::string("region")
+        .required()
+        .non_empty()
+        .doc("AWS region of the Athena workgroup."),
+    FieldSpec::string("workgroup")
+        .required()
+        .non_empty()
+        .doc("Athena workgroup that uses the DuckDB engine."),
+    FieldSpec::string("location_root")
+        .required()
+        .non_empty()
+        .doc("s3:// prefix for the data of tables and seeds that dbt builds in this catalog."),
+    FieldSpec::string("catalog")
+        .non_empty()
+        .doc("Athena data catalog to attach. Defaults to the account's AWS Glue Data Catalog."),
+    FieldSpec::string("secret")
+        .non_empty()
+        .doc("Name of a DuckDB secret from profiles.yml with the AWS credentials."),
+    FieldSpec::string("catalog_database")
+        .non_empty()
+        .doc("Attach alias that models in this catalog use as their database. Defaults to the catalog name."),
+    FieldSpec::boolean("read_only"),
+];
+
 const LOCAL_FILESYSTEM_DUCKDB_FIELDS: &[FieldSpec] = &[
     FieldSpec::string("root_path").required().non_empty(),
     FieldSpec::enumerated("file_format", LOCAL_FS_FILE_FORMATS)
@@ -450,6 +477,13 @@ const CATALOG_SCHEMAS: &[CatalogTypeSchema] = &[
         description: "Local filesystem catalog. DuckDB platform only.",
         presence: ConfigPresence::AllRequired,
         platforms: &[PlatformBlock::new("duckdb", LOCAL_FILESYSTEM_DUCKDB_FIELDS)],
+    },
+    CatalogTypeSchema {
+        catalog_type: CatalogType::Athena,
+        table_format: "iceberg",
+        description: "Amazon Athena catalog, attached through AWS's athena DuckDB extension to a workgroup that uses the DuckDB engine. DuckDB platform only.",
+        presence: ConfigPresence::AllRequired,
+        platforms: &[PlatformBlock::new("duckdb", ATHENA_DUCKDB_FIELDS)],
     },
 ];
 
@@ -764,6 +798,7 @@ pub enum CatalogType {
     BiglakeMetastore,
     DuckLake,
     LocalFilesystem,
+    Athena,
 
     // Has no explicit v2 catalog.
     SnowflakeBuiltIn, // superceded by Horizon above
@@ -792,11 +827,13 @@ impl CatalogType {
             Ok(Self::DuckLake)
         } else if raw.eq_ignore_ascii_case("local_filesystem") {
             Ok(Self::LocalFilesystem)
+        } else if raw.eq_ignore_ascii_case("athena") {
+            Ok(Self::Athena)
         } else {
             err!(
                 code => ErrorCode::InvalidConfig,
                 hacky_yml_loc => Some(span.clone()),
-                "type '{}' invalid. choose one of (horizon|glue|iceberg_rest|unity|hive_metastore|biglake_metastore|ducklake|local_filesystem)",
+                "type '{}' invalid. choose one of (horizon|glue|iceberg_rest|unity|hive_metastore|biglake_metastore|ducklake|local_filesystem|athena)",
                 raw
             )
         }
@@ -812,6 +849,7 @@ impl CatalogType {
             Self::BiglakeMetastore => "biglake_metastore",
             Self::DuckLake => "ducklake",
             Self::LocalFilesystem => "local_filesystem",
+            Self::Athena => "athena",
             Self::SnowflakeBuiltIn => "BUILT_IN",
             Self::SnowflakeNative => "INFO_SCHEMA",
             Self::BigqueryNative => "INFO_SCHEMA",
@@ -844,6 +882,7 @@ impl CatalogType {
             // Engine-owned catalogs `lakecompute` does not support today.
             Self::DuckLake
             | Self::LocalFilesystem
+            | Self::Athena
             | Self::BiglakeMetastore
             | Self::HiveMetastore
             | Self::SparkNative => false,
@@ -866,7 +905,8 @@ impl CatalogType {
             | Self::Unity
             | Self::BiglakeMetastore
             | Self::DuckLake
-            | Self::LocalFilesystem => true,
+            | Self::LocalFilesystem
+            | Self::Athena => true,
             // Snowflake-managed Iceberg, current (Horizon) and superseded
             // (SnowflakeBuiltIn) spellings -- see lake_compute_can_read's comment on
             // the same pairing -- plus non-Iceberg native storage.
@@ -891,6 +931,7 @@ impl CatalogType {
             "biglake_metastore" => Self::BiglakeMetastore,
             "ducklake" => Self::DuckLake,
             "local_filesystem" => Self::LocalFilesystem,
+            "athena" => Self::Athena,
             "BUILT_IN" => Self::SnowflakeBuiltIn,
             "duckdb" => Self::DuckdbNative,
             "spark" => Self::SparkNative,
@@ -993,6 +1034,7 @@ pub trait PhysicalFormatResolver {
                 | CatalogType::Unity
                 | CatalogType::BiglakeMetastore
                 | CatalogType::LocalFilesystem
+                | CatalogType::Athena
                 | CatalogType::SnowflakeBuiltIn
                 | CatalogType::SnowflakeNative
                 | CatalogType::BigqueryNative
@@ -1008,6 +1050,7 @@ pub trait PhysicalFormatResolver {
                 | CatalogType::Unity
                 | CatalogType::BiglakeMetastore
                 | CatalogType::LocalFilesystem
+                | CatalogType::Athena
                 | CatalogType::SnowflakeBuiltIn
                 | CatalogType::SnowflakeNative
                 | CatalogType::BigqueryNative
@@ -1235,6 +1278,23 @@ impl<'a> CatalogSpecView<'a> {
                 }
             }
             CatalogType::DuckLake => {}
+            CatalogType::Athena => {
+                let names_a_bucket = |root: &str| {
+                    root.get(..5)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("s3://"))
+                        && root[5..].split('/').next().is_some_and(|b| !b.is_empty())
+                };
+                if let Some(root) = get_str(duckdb, "location_root")?
+                    && !names_a_bucket(root)
+                {
+                    return err!(
+                        code => ErrorCode::InvalidConfig,
+                        hacky_yml_loc => field_span(duckdb, "location_root").cloned(),
+                        "Catalog '{}' {}/duckdb 'location_root' must be an s3://<bucket>/ prefix",
+                        self.name, type_name
+                    );
+                }
+            }
             _ => debug_assert!(
                 false,
                 "validate_duckdb_semantics called for unsupported catalog type: {:?}",
@@ -1569,6 +1629,11 @@ impl CatalogRegistry {
             CatalogType::DuckLake => {
                 if let Some(duckdb) = catalog.config_block("duckdb") {
                     catalog.validate_duckdb_semantics(duckdb, "ducklake")?;
+                }
+            }
+            CatalogType::Athena => {
+                if let Some(duckdb) = catalog.config_block("duckdb") {
+                    catalog.validate_duckdb_semantics(duckdb, "athena")?;
                 }
             }
             CatalogType::HiveMetastore | CatalogType::LocalFilesystem => {}
@@ -3216,6 +3281,89 @@ catalogs:
         assert!(res.is_err(), "expected error but got Ok");
         assert!(
             msg.contains("requires table_format='default'"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
+    fn athena_duckdb_valid() {
+        let yaml = r#"
+catalogs:
+  - name: ath
+    type: athena
+    table_format: iceberg
+    config:
+      duckdb:
+        region: us-west-2
+        workgroup: dbt-duckdb
+        location_root: s3://my-bucket/dbt/
+        catalog: AwsDataCatalog
+        secret: athena_creds
+        catalog_database: ath_db
+        read_only: false
+"#;
+        parse_and_validate(yaml).expect("athena config should validate");
+    }
+
+    #[test]
+    fn athena_requires_region_workgroup_and_location_root() {
+        for missing in ["region", "workgroup", "location_root"] {
+            let fields: String = [
+                ("region", "us-west-2"),
+                ("workgroup", "dbt-duckdb"),
+                ("location_root", "s3://my-bucket/dbt/"),
+            ]
+            .iter()
+            .filter(|(key, _)| *key != missing)
+            .map(|(key, value)| format!("        {key}: {value}\n"))
+            .collect();
+            let yaml = format!(
+                "catalogs:\n  - name: ath\n    type: athena\n    table_format: iceberg\n    config:\n      duckdb:\n{fields}"
+            );
+            let res = parse_and_validate(&yaml);
+            let msg = format!("{res:?}");
+            assert!(res.is_err(), "missing {missing}: expected error but got Ok");
+            assert!(
+                msg.contains(&format!("'{missing}'")),
+                "unexpected error: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn athena_location_root_must_be_an_s3_bucket_prefix() {
+        for root in ["/tmp/dbt", "s3://", "s3:///dbt/", "gs://bucket/dbt/"] {
+            let yaml = format!(
+                "catalogs:\n  - name: ath\n    type: athena\n    table_format: iceberg\n    config:\n      duckdb:\n        region: us-west-2\n        workgroup: dbt-duckdb\n        location_root: \"{root}\"\n"
+            );
+            let res = parse_and_validate(&yaml);
+            let msg = format!("{res:?}");
+            assert!(res.is_err(), "{root}: expected error but got Ok");
+            assert!(
+                msg.contains("'location_root' must be an s3://<bucket>/ prefix"),
+                "{root}: unexpected error: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn athena_wrong_table_format() {
+        let yaml = r#"
+catalogs:
+  - name: ath
+    type: athena
+    table_format: default
+    config:
+      duckdb:
+        region: us-west-2
+        workgroup: dbt-duckdb
+        location_root: s3://my-bucket/dbt/
+"#;
+        let res = parse_and_validate(yaml);
+        let msg = format!("{res:?}");
+        assert!(res.is_err(), "expected error but got Ok");
+        assert!(
+            msg.contains("requires table_format='iceberg'"),
             "unexpected error: {msg}"
         );
     }

@@ -1,0 +1,11 @@
+# Scenario: Amazon Athena catalog with only the required options.
+# Exercises: INSTALL/LOAD athena from AWS's repository; ATTACH 'arn:aws:athena' with REGION and WORKGROUP; alias defaults to the catalog name.
+catalogs:
+  - name: ath
+    type: athena
+    table_format: iceberg
+    config:
+      duckdb:
+        region: us-west-2
+        workgroup: dbt-duckdb
+        location_root: s3://my-bucket/dbt/

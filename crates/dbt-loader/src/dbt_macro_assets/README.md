@@ -5,6 +5,9 @@ All adapter macros are currently maintained in:
 
 ## Changelog
 
+### [2026-12-01]
+  - dbt-duckdb: Amazon Athena catalogs (catalogs.yml `type: athena`). The table, incremental, seed and new view materializations take an Athena path for a relation in the model's Athena catalog: drop then one CTAS with `WITH (type, location)`, a persisted staging table, seeds created with table properties and loaded with batched `INSERT ... VALUES` sized under Athena's query length limit, and views replaced in place. Gated on dbt 2.x; dbt-duckdb (v1) has no Athena support (Fusion-only; not upstream)
+
 ### [2026-11-07]
   - dbt-bigquery: `bigquery__scalar_function_create_replace_signature_sql` omits `RETURNS` when a SQL function has no `returns`, so BigQuery infers the type from the body (Fusion-first; not yet upstream)
 

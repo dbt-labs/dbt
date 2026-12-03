@@ -2376,6 +2376,7 @@ mod tests {
         for unreadable in [
             CatalogType::DuckLake,
             CatalogType::LocalFilesystem,
+            CatalogType::Athena,
             CatalogType::BiglakeMetastore,
             CatalogType::HiveMetastore,
         ] {

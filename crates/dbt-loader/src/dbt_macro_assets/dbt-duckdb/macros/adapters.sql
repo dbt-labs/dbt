@@ -72,7 +72,17 @@
 
     {{ sql_header if sql_header is not none }}
 
-    {%- if not temporary and write_strategy == 'direct_create' %}
+    {%- if not temporary and duckdb__is_athena_relation(relation) %}
+      {#-- DIVERGENCE: Fusion-only Amazon Athena catalog (catalogs.yml `type: athena`).
+           One CTAS with the table properties Athena requires. The query must read only
+           Athena tables: the extension refuses a write that reads local
+           data. Constraints are not emitted; Athena CTAS has no column list. --#}
+      create table {{ relation.include(database=True, schema=True) }}
+      {{ duckdb__athena_table_properties(relation) }}
+      as (
+        {{ compiled_code }}
+      );
+    {%- elif not temporary and write_strategy == 'direct_create' %}
       {% if contract_config.enforced %}
         {#-- DuckDB doesnt support constraints on temp tables --#}
         create table
@@ -122,6 +132,10 @@
   {% endif %}
     {% endif %}
   {%- elif language == 'python' -%}
+    {#-- DIVERGENCE: Fusion-only Amazon Athena catalog. --#}
+    {% if not temporary and duckdb__is_athena_relation(relation) %}
+      {% do exceptions.raise_compiler_error("DuckDB Python models cannot build in an Amazon Athena catalog. Use a SQL model.") %}
+    {% endif %}
     {% if not temporary and write_strategy != 'create_as_select' %}
       {% do exceptions.raise_compiler_error("DuckDB Python models cannot materialize to an Iceberg catalog that requires create-then-insert writes. Use a SQL model.") %}
     {% endif %}
@@ -130,6 +144,64 @@
       {% do exceptions.raise_compiler_error("duckdb__create_table_as macro didn't get supported language, it got %s" % language) %}
   {%- endif -%}
 {% endmacro %}
+
+{# DIVERGENCE BEGIN: Fusion-only Amazon Athena catalog (catalogs.yml `type: athena`).
+   dbt-duckdb (v1) has no Athena support; every caller gates on these helpers, which
+   return none / false outside dbt 2.x. #}
+
+{#-- The model's catalogs.yml Amazon Athena catalog relation when `relation` is in it,
+     else none: the model's catalog has `type: athena`, and the relation's database
+     is that catalog's attach alias. --#}
+{% macro duckdb__athena_catalog_relation(relation) -%}
+  {%- if not dbt_version.startswith('2.') or relation is none or not relation.database -%}
+    {{ return(none) }}
+  {%- endif -%}
+  {%- set catalog_relation = adapter.build_catalog_relation(config.model) -%}
+  {%- if catalog_relation is none or catalog_relation.catalog_type != 'athena'
+      or not catalog_relation.attached_database
+      or relation.database | lower != catalog_relation.attached_database | lower -%}
+    {{ return(none) }}
+  {%- endif -%}
+  {{ return(catalog_relation) }}
+{%- endmacro %}
+
+{% macro duckdb__is_athena_relation(relation) -%}
+  {{ return(duckdb__athena_catalog_relation(relation) is not none) }}
+{%- endmacro %}
+
+{#-- The s3:// prefix for data that dbt writes for `relation` in Athena: the model's
+     `location_root` config, else the catalog's `location_root`. --#}
+{% macro duckdb__athena_location_root(relation) -%}
+  {{ return(config.get('location_root') or duckdb__athena_catalog_relation(relation).external_root) }}
+{%- endmacro %}
+
+{#-- `WITH (...)` table properties for a table built in an Amazon Athena catalog.
+     `type` and `location` are required.
+     Configs: `table_type` (iceberg, the default, or hive), `format` (hive only,
+     default parquet), and `location`, which applies only to the model's own table
+     (`this`), never to the incremental staging table. Otherwise each build writes to
+     a new `<location_root>/<schema>/<identifier>/<invocation_id>/` prefix, because
+     DROP TABLE removes only the catalog entry and leaves the data files in S3.
+     https://docs.aws.amazon.com/athena/latest/ug/duckdb-glue-catalog.html --#}
+{% macro duckdb__athena_table_properties(relation) -%}
+  {%- set table_type = (config.get('table_type') or 'iceberg') | upper -%}
+  {%- if table_type not in ['ICEBERG', 'HIVE'] -%}
+    {% do exceptions.raise_compiler_error("Athena table_type must be 'iceberg' or 'hive', got '" ~ config.get('table_type') ~ "'") %}
+  {%- endif -%}
+  {%- set is_model_table = relation.schema == this.schema and relation.identifier == this.identifier -%}
+  {%- set location = config.get('location') if is_model_table else none -%}
+  {%- if not location -%}
+    {%- set location = duckdb__athena_location_root(relation).rstrip('/') ~ '/' ~ relation.schema ~ '/' ~ relation.identifier ~ '/' ~ invocation_id ~ '/' -%}
+  {%- endif -%}
+  with (
+    type = '{{ table_type }}',
+    {%- if table_type == 'HIVE' %}
+    format = '{{ (config.get('format') or 'parquet') | replace("'", "''") }}',
+    {%- endif %}
+    location = '{{ location | replace("'", "''") }}'
+  )
+{%- endmacro %}
+{# DIVERGENCE END #}
 
 {% macro py_write_table(temporary, relation, compiled_code) -%}
 {{ compiled_code }}
@@ -158,7 +230,9 @@ def materialize(df, con):
   {%- set sql_header = config.get('sql_header', none) -%}
 
   {{ sql_header if sql_header is not none }}
-  create view {{ relation }} as (
+  {#-- DIVERGENCE: Fusion-only Amazon Athena catalog. Athena replaces views in place
+       (see materializations/view.sql). --#}
+  create {% if duckdb__is_athena_relation(relation) %}or replace {% endif %}view {{ relation }} as (
     {{ sql }}
   );
 {% endmacro %}
