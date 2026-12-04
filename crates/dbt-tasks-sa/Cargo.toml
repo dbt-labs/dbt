@@ -70,5 +70,6 @@ path = "src/lib.rs"
 doctest = false
 
 [dev-dependencies]
+dbt-adapter = { workspace = true, features = ["time-machine-replay"] }
 dbt-test-primitives = { workspace = true }
 tempfile = { workspace = true }

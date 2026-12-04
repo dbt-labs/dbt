@@ -1,12 +1,6 @@
-use dbt_common::io_args::FsCommand;
-
 /// Common configuration for compilation pipeline
 #[derive(Clone)]
 pub struct CompilationConfig {
-    /// Whether to use the build cache to determine the schedule
-    pub use_build_cache_for_scheduling: bool,
-    /// Commands that support caching
-    pub cacheable_commands: Vec<FsCommand>,
     /// Disables local compute checks
     pub disable_local_compute_checks: bool,
     /// When hydrating schemas, use the resolver state's view of the world
@@ -23,15 +17,6 @@ pub struct CompilationConfig {
 impl Default for CompilationConfig {
     fn default() -> Self {
         Self {
-            use_build_cache_for_scheduling: true,
-            cacheable_commands: vec![
-                FsCommand::Parse,
-                FsCommand::Compile,
-                FsCommand::Run,
-                FsCommand::Test,
-                FsCommand::Extension("lineage"),
-                FsCommand::Seed,
-            ],
             disable_local_compute_checks: false,
             use_resolver_state_deps: false,
             no_version_check: false,

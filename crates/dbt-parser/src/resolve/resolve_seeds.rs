@@ -279,7 +279,7 @@ pub async fn resolve_seeds(
         // TODO (deferred, not a bug here): dbt-core deep_merges the rendered and unrendered
         // schema.yml configs, which doubles list fields (e.g. tags) — the same class of issue as
         // the versioned-model `unrendered_config` divergence documented at
-        // `.agents/state-modified-conformance.md` § "Versioned models" (GT4). Seeds have no
+        // `.agents/skills/state-modified-conformance/SKILL.md` § "Versioned models" (GT4). Seeds have no
         // `versions:`, so there is nothing version-level to double-apply here today, but if seeds
         // ever grow one, do not replicate the duplication for the same reason models don't:
         // https://github.com/dbt-labs/dbt-mantle/blob/da5abca4f829b167bd1b1d5c6666c12cd8c719c0/core/dbt/parser/base.py#L424-L426

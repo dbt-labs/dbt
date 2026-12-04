@@ -1,0 +1,48 @@
+# Extracts the issue number for newly opened issues from community members.
+# This runs on every newly opened issue so for security purposes, this workflow
+# has read-only access. It extracts the issue number which is then used by the
+# community-apply-labels-and-notify.yml workflow to tag the PR and notify Slack.
+
+name: Community Issue Label Prep
+on:
+  issues:
+    types: [opened, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  determine-community-issue:
+    runs-on: ubuntu-latest
+    steps:
+      # Always create and upload the artifact even if it's not a
+      # community issues - this workflow will still succeed even if
+      # the issue isn't from the community, so this ensures the
+      # downstream workflow will always have a file to read
+      - name: Create artifact
+        run: |
+          mkdir -p label-data
+          touch label-data/issue_number.txt
+
+      - name: Determine labels and save metadata for community issue
+        env:
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        if: |
+          (
+            !contains(github.event.issue.labels.*.name, 'triage')
+            && !contains(github.event.issue.labels.*.name, 'community')
+            && github.event.issue.user.type != 'Bot'
+            && github.event.issue.author_association != 'OWNER'
+            && github.event.issue.author_association != 'MEMBER'
+            && github.event.issue.user.login != 'dependabot[bot]'
+            && github.event.issue.user.login != 'fa-assistant'
+            && github.event.issue.user.login != 'FishtownBuildBot'
+          )
+        run: echo "$ISSUE_NUMBER" > label-data/issue_number.txt
+
+      - name: Upload label metadata
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # actions/upload-artifact@v7.0.2
+        with:
+          name: issue-labels
+          path: label-data/
+          retention-days: 2

@@ -49,6 +49,22 @@ pub static LATEST_VERSION_POINTER_ENABLED_BY_DEFAULT: FlagDef = FlagDef {
     docs_url: None,
 };
 
+/// A test device: with the SQL frontend protocol on and its library loaded
+/// from a file, a direct call to the SQL frontend fails.
+pub static FRONTEND_DIRECT_TRIPWIRE: FlagDef = FlagDef {
+    name: "frontend_direct_tripwire",
+    description: "Fail a direct call to the SQL frontend while it runs through its protocol \
+                  with a library loaded from a file (a test device).",
+    stage: Stage::Experimental,
+    default: false,
+    remote: Remote::Never,
+    aliases: &[],
+    legacy_env: &[],
+    tracking: None,
+    remove_by: None,
+    docs_url: None,
+};
+
 /// Call the SQL frontend through its protocol (serialized requests to a
 /// frontend session) instead of calling it directly.
 pub static FRONTEND_PROTOCOL: FlagDef = FlagDef {
@@ -190,6 +206,7 @@ pub static ALL: &[&FlagDef] = &[
     &REQUIRE_REF_SEARCHES_NODE_PACKAGE_BEFORE_ROOT,
     &LATEST_VERSION_POINTER_ENABLED_BY_DEFAULT,
     &FRONTEND_PROTOCOL,
+    &FRONTEND_DIRECT_TRIPWIRE,
     &LOCK_WITH_STATE,
     &LAKECOMPUTE_PROFILE_SETUP,
     &USE_V2_EMPTY_SQL_REWRITE,

@@ -1885,6 +1885,14 @@ pub fn get_relation_routine_fallback(
     Ok(Some(Box::new(relation)))
 }
 
+/// A dataset whose name starts with `_` is hidden, and BigQuery listing omits it.
+///
+/// In Core, `list_datasets` is called without the `include_all` parameter.
+/// Reference: https://github.com/dbt-labs/dbt-adapters/blob/860da89225e2ecf1bf47038f5ac40d4eaa4019a2/dbt-bigquery/src/dbt/adapters/bigquery/connections.py#L619
+pub(crate) fn is_hidden_dataset(name: &str) -> bool {
+    name.starts_with('_')
+}
+
 /// BigQuery surfaces access-control failures as googleapi HTTP 403 errors.
 /// This covers both plain IAM denials (e.g. the executing identity lacks
 /// `bigquery.datasets.create`) and VPC Service Controls policy violations.

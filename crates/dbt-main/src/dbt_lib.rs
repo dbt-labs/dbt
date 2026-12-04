@@ -111,8 +111,8 @@ use vortex_events::{
 
 use crate::{
     compilation::{
-        DbtCustomScheduleDescription, DbtProjectCompilation, DbtProjectCompilationCacheChanges,
-        DbtRunTasksResult, DbtScheduleDescription, RunTasksError, show_queries_info_schema,
+        DbtCustomScheduleDescription, DbtProjectCompilation, DbtRunTasksResult,
+        DbtScheduleDescription, IncrementalChanges, RunTasksError, show_queries_info_schema,
         update_manifest,
     },
     retry::{RETRIABLE_COMMANDS, RetryState},
@@ -306,10 +306,17 @@ pub async fn setup_and_execute_fs(
 is false. This should not happen."
         );
         let result_string = build_result_string(&result);
+        let node_count = i32::try_from(artifacts_sink.node_count).unwrap_or(i32::MAX);
         tokio::task::spawn_blocking(move || {
             // This blocks on the worker thread until the final batch(es)
             // are sent, so we run it as a blocking tokio task.
-            invocation_end_event(invocation_id, result_string, dbt_distribution, shutdown);
+            invocation_end_event(
+                invocation_id,
+                result_string,
+                node_count,
+                dbt_distribution,
+                shutdown,
+            );
         })
         .instrument(invocation_span.clone())
         .await
@@ -936,6 +943,7 @@ impl<'a> AllPhasesExecutor<'a> {
             let cli_for_retry = Cli {
                 command: Command::Core(command_for_retry),
                 common_args,
+                arg_usage: Default::default(),
             };
             self.cli = Cow::Owned(cli_for_retry);
             // `self.arg` was built from the *original* `retry` command, so nothing the
@@ -959,11 +967,7 @@ impl<'a> AllPhasesExecutor<'a> {
     pub async fn load_and_resolve_state(
         &mut self,
         token: &CancellationToken,
-    ) -> FsResult<(
-        DbtProjectCompilation,
-        JinjaEnv,
-        Option<DbtProjectCompilationCacheChanges>,
-    )> {
+    ) -> FsResult<(DbtProjectCompilation, JinjaEnv, Option<IncrementalChanges>)> {
         let event_emitter = self
             .feature_stack
             .as_ref()
@@ -1034,7 +1038,7 @@ impl<'a> AllPhasesExecutor<'a> {
         &mut self,
         compilation: &mut DbtProjectCompilation,
         jinja_env: JinjaEnv,
-        compilation_cache_changes: Option<&DbtProjectCompilationCacheChanges>,
+        incremental_changes: Option<&IncrementalChanges>,
         schedule: Schedule<String>,
         token: &CancellationToken,
     ) -> Result<DbtRunTasksResult, RunTasksError> {
@@ -1046,7 +1050,7 @@ impl<'a> AllPhasesExecutor<'a> {
                 jinja_env,
                 Arc::clone(&self.feature_stack),
                 schedule,
-                compilation_cache_changes,
+                incremental_changes,
                 None,
                 Arc::clone(&self.jinja_type_checking_event_listener_factory)
                     as Arc<dyn JinjaTypeCheckingEventListenerFactory>,
@@ -1376,15 +1380,12 @@ impl<'a> AllPhasesExecutor<'a> {
             && !self.arg.generate_info_schema
             && self.cli.common_args.defaults_info_schema()
         {
-            let arg = self.arg.to_mut();
-            arg.write_metadata = true;
-            arg.generate_info_schema = true;
-            arg.generate_info_schema_implied = true;
+            dbt_clap_core::apply_info_schema_default(self.arg.to_mut(), &self.cli.common_args);
         }
         // The invocation record is written from these, not from the flags the run started with.
         self.captured_artifacts.metadata_flags = Some(metadata_flags(&self.arg));
 
-        let (mut compilation, jinja_env, compilation_cache_changes) =
+        let (mut compilation, jinja_env, incremental_changes) =
             self.load_and_resolve_state(token).await?;
         self.captured_artifacts.invocation_facts =
             Some(invocation_facts(&compilation.resolved_state));
@@ -1435,7 +1436,11 @@ impl<'a> AllPhasesExecutor<'a> {
                 "column types will not be populated without `--static-analysis strict`, which also enables column-level lineage."
             };
             emit_warn_log_message(ErrorCode::Generic, format!("{advised_flag}: {advice}"));
-        } else if advise_index_flags && strict_static_analysis && !self.arg.write_lineage {
+        } else if advise_index_flags
+            && strict_static_analysis
+            && !self.arg.write_lineage
+            && !self.cli.common_args.no_write_lineage
+        {
             emit_warn_log_message(
                 ErrorCode::Generic,
                 format!(
@@ -1891,7 +1896,7 @@ impl<'a> AllPhasesExecutor<'a> {
             .run_tasks(
                 &mut compilation,
                 jinja_env,
-                compilation_cache_changes.as_ref(),
+                incremental_changes.as_ref(),
                 schedule.clone(),
                 token,
             )
@@ -1904,6 +1909,7 @@ impl<'a> AllPhasesExecutor<'a> {
                     // selected node as an error below.
                     let (err, has_results) = match run_error {
                         RunTasksError::Cancelled(cancelled) => {
+                            self.captured_artifacts.node_count = cancelled.node_count;
                             self.write_run_results(
                                 &compilation,
                                 &cancelled.stats,
@@ -2000,6 +2006,7 @@ impl<'a> AllPhasesExecutor<'a> {
         // Tasks are done. Release their freed memory before the artifacts are built.
         crate::utils::release_free_heap_memory();
 
+        self.captured_artifacts.node_count = run_task_results.node_count;
         let resolved_state = Arc::clone(&run_task_results.resolved_state);
 
         self.write_run_results(
@@ -2574,6 +2581,7 @@ async fn build_index_for_docs(
             ..CompileArgs::default()
         })),
         common_args,
+        arg_usage: Default::default(),
     };
 
     // Built from the docs invocation rather than `from_main`, so an embedder is not

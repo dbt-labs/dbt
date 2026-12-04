@@ -276,6 +276,7 @@ impl MetadataResultSerialize for BTreeMap<String, MetadataFreshness> {
                     serde_json::json!({
                         "last_altered": v.last_altered.to_rfc3339(),
                         "is_view": v.is_view,
+                        "object_type": v.object_type,
                     }),
                 )
             })
@@ -304,12 +305,17 @@ impl MetadataResultDeserialize for BTreeMap<String, MetadataFreshness> {
                 .get("is_view")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let object_type = value
+                .get("object_type")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
 
             result.insert(
                 key.clone(),
                 MetadataFreshness {
                     last_altered,
                     is_view,
+                    object_type,
                 },
             );
         }
@@ -934,14 +940,17 @@ pub fn args_create_schemas_if_not_exists(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "time-machine-replay")]
     use super::super::{
         EventReplayer, TIME_MACHINE_TEST_LOCK, get_or_init_recording, get_or_init_replayer,
         reset_time_machine_globals,
     };
     use super::*;
     use arrow_schema::{DataType, Field, TimeUnit};
+    #[cfg(feature = "time-machine-replay")]
     use dbt_common::cancellation::CancellationToken;
     use dbt_frontend_common::column_resolution::IdentifierCaseSensitivity;
+    #[cfg(feature = "time-machine-replay")]
     use dbt_schemas::dbt_types::RelationType;
 
     #[test]
@@ -1157,6 +1166,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "time-machine-replay")]
     #[dbt_runtime::test]
     async fn list_relations_in_parallel_replays_recorded_relations() {
         let _guard = TIME_MACHINE_TEST_LOCK.lock().await;
@@ -1263,6 +1273,33 @@ mod tests {
             }
             _ => panic!("Expected ListRelationsSchemas"),
         }
+    }
+
+    #[test]
+    fn freshness_object_type_round_trips_and_defaults_to_none() {
+        let freshness = BTreeMap::from([(
+            "db.s.t".to_string(),
+            MetadataFreshness::from_millis(1_000, false)
+                .unwrap()
+                .with_object_type(Some("BASE TABLE".to_string())),
+        )]);
+        let json = freshness.to_recording_json();
+        let back = BTreeMap::<String, MetadataFreshness>::from_recording_json(
+            &json,
+            AdapterType::Snowflake,
+        )
+        .unwrap();
+        assert_eq!(back["db.s.t"].object_type.as_deref(), Some("BASE TABLE"));
+
+        let old = serde_json::json!({
+            "db.s.t": {"last_altered": "1970-01-01T00:00:01+00:00", "is_view": false}
+        });
+        let back = BTreeMap::<String, MetadataFreshness>::from_recording_json(
+            &old,
+            AdapterType::Snowflake,
+        )
+        .unwrap();
+        assert_eq!(back["db.s.t"].object_type, None);
     }
 
     #[test]

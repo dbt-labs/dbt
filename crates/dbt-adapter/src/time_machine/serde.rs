@@ -86,6 +86,7 @@ impl ReplayCallContext {
         }
     }
 
+    #[cfg(any(test, feature = "time-machine-replay"))]
     pub(crate) fn with_relation_type(mut self, relation_type: Option<RelationType>) -> Self {
         self.relation_type = relation_type;
         self

@@ -33,7 +33,7 @@ pub fn max_resolve_concurrency() -> usize {
 use dbt_jinja_utils::{
     jinja_environment::JinjaEnv,
     phases::load::LoadContext,
-    serde::{into_typed_with_jinja, value_from_file_async},
+    serde::{into_typed_with_jinja, project::into_dbt_project_with_jinja, value_from_file_async},
 };
 use dbt_schemas::schemas::project::DbtProject;
 
@@ -148,7 +148,7 @@ pub async fn read_and_validate_dbt_project(
         .unwrap_or_else(|| path_to_dbt_project.to_string_lossy().to_string());
 
     let deps_context = LoadContext::new(vars.clone());
-    into_typed_with_jinja(
+    into_dbt_project_with_jinja(
         value_from_file_async(
             &path_to_dbt_project,
             show_errors_or_warnings,

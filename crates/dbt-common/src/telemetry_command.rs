@@ -14,10 +14,12 @@ use sha2::{Digest, Sha256};
 use crate::io_args::FsCommand;
 use crate::node_selector::{MethodName, parse_single_selector};
 
-/// A deterministic hash of the exact argument value, including directories.
-/// Stable across runs without storing a salt. This is pseudonymization: a
-/// known candidate can be checked by computing its hash.
-fn hash_path_value(value: &[u8]) -> String {
+/// A deterministic hash of the exact value, for anonymous telemetry that must
+/// not carry the value itself (a path, selector or name). Stable across runs
+/// without storing a salt, so the same value has the same hash in every event.
+/// This is pseudonymization: a known candidate can be checked by computing its
+/// hash.
+pub fn hash_telemetry_value(value: &[u8]) -> String {
     format!("h:{}", hex::encode(Sha256::digest(value)))
 }
 
@@ -86,11 +88,11 @@ fn sanitize_value(value: &mut Value, field: Option<&str>, paths: &BTreeSet<Strin
         }
         Value::String(text) => {
             if field.is_some_and(|field| paths.contains(field)) {
-                *text = hash_path_value(text.as_bytes());
+                *text = hash_telemetry_value(text.as_bytes());
             } else if field == Some("args") {
                 *text = sanitize_argv_token(text);
             } else if matches!(field, Some("select" | "exclude")) && selector_contains_path(text) {
-                *text = hash_path_value(text.as_bytes());
+                *text = hash_telemetry_value(text.as_bytes());
             }
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
@@ -118,9 +120,9 @@ fn sanitize_argv_token(token: &str) -> String {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
     if !is_flag {
-        hash_path_value(token.as_bytes())
+        hash_telemetry_value(token.as_bytes())
     } else if let Some(value) = value {
-        format!("{flag}={}", hash_path_value(value.as_bytes()))
+        format!("{flag}={}", hash_telemetry_value(value.as_bytes()))
     } else {
         token.to_string()
     }
@@ -156,7 +158,7 @@ mod tests {
     #[test]
     fn path_hashes_are_stable_and_keep_different_directories_distinct() {
         assert_eq!(
-            hash_path_value(b"abc"),
+            hash_telemetry_value(b"abc"),
             "h:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         let first = Args {

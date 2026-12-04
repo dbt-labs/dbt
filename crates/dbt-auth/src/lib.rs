@@ -48,6 +48,11 @@ pub trait Auth: Send + Sync {
 
     /// Configure the XDBC database builder.
     fn configure(&self, config: &AdapterConfig) -> Result<database::Builder, AuthError>;
+
+    /// Whether connecting with `config` waits on the user at the terminal. Defaults to `false`.
+    fn is_interactive_auth(&self, _config: &AdapterConfig) -> bool {
+        false
+    }
 }
 
 /// Macro used to structure the AdapterConfig -> database::Builder pipeline
