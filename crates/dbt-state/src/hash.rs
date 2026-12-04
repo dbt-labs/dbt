@@ -502,6 +502,19 @@ fn node_persisted_docs_hash(node: &dyn InternalDbtNode) -> Result<Option<String>
             .collect::<BTreeMap<_, _>>();
 
         parts.insert("columns", serde_json::to_value(cols)?);
+
+        let dg_tags = base_attr
+            .columns
+            .iter()
+            .filter_map(|col| {
+                col.data_governance_tags
+                    .as_ref()
+                    .map(|tags| (&*col.name, tags))
+            })
+            .collect::<BTreeMap<_, _>>();
+        if !dg_tags.is_empty() {
+            parts.insert("data_governance_tags", serde_json::to_value(dg_tags)?);
+        }
     }
 
     if parts.is_empty() {
@@ -589,6 +602,11 @@ fn build_contract_checksum(node: &DbtModel) -> Option<String> {
         }
         let constraints_str = to_string(&column.constraints).unwrap_or_else(|_| "[]".to_owned());
         contract_state.push_str(&constraints_str);
+        if let Some(tags) = &column.data_governance_tags {
+            contract_state.push_str("|dgt:");
+            let dgt_str = to_string(tags).unwrap_or_else(|_| "[]".to_owned());
+            contract_state.push_str(&dgt_str);
+        }
     }
 
     let materialization = &node.__base_attr__.materialized;
@@ -1211,6 +1229,47 @@ mod tests {
             });
             assert!(node_persisted_docs_hash(&node).unwrap().is_some());
         }
+
+        #[test]
+        fn node_persisted_docs_hash_detects_data_governance_tags_changes() {
+            use dbt_schemas::schemas::serde::DataGovernanceTag;
+
+            let make_node = |dgt: Option<Vec<DataGovernanceTag>>| {
+                let mut node = test_node(&["project", "models", "test_model"]);
+                node.__base_attr__.persist_docs = Some(PersistDocsConfig {
+                    relation: None,
+                    columns: Some(true),
+                });
+                node.__base_attr__.columns = vec![Arc::new(DbtColumn {
+                    name: "email".to_string(),
+                    description: Some("Email".to_string()),
+                    data_governance_tags: dgt,
+                    ..Default::default()
+                })];
+                node
+            };
+
+            let untagged = make_node(None);
+            let tagged_v1 = make_node(Some(vec![DataGovernanceTag {
+                key: "proj/class".to_string(),
+                value: "pii".to_string(),
+            }]));
+            let tagged_v2 = make_node(Some(vec![DataGovernanceTag {
+                key: "proj/class".to_string(),
+                value: "email".to_string(),
+            }]));
+            let cleared = make_node(Some(vec![]));
+
+            let h_untagged = node_persisted_docs_hash(&untagged).unwrap();
+            let h_v1 = node_persisted_docs_hash(&tagged_v1).unwrap();
+            let h_v2 = node_persisted_docs_hash(&tagged_v2).unwrap();
+            let h_cleared = node_persisted_docs_hash(&cleared).unwrap();
+
+            assert_ne!(h_untagged, h_v1);
+            assert_ne!(h_v1, h_v2);
+            assert_ne!(h_v1, h_cleared);
+            assert_ne!(h_untagged, h_cleared);
+        }
     }
 
     mod macros_hash {
@@ -1550,6 +1609,52 @@ mod tests {
             assert_ne!(
                 build_contract_checksum(&node1),
                 build_contract_checksum(&node2)
+            );
+        }
+
+        #[test]
+        fn build_contract_checksum_detects_data_governance_tags_changes() {
+            use dbt_schemas::schemas::serde::DataGovernanceTag;
+
+            let make_node = |dgt: Option<Vec<DataGovernanceTag>>| {
+                let mut node = model_node(&["project", "models", "test_model"]);
+                node.__model_attr__.contract = Some(DbtContract {
+                    enforced: true,
+                    checksum: None,
+                    ..Default::default()
+                });
+                node.__base_attr__.columns = vec![Arc::new(DbtColumn {
+                    name: "profile.ssn".to_string(),
+                    data_type: Some("string".to_string()),
+                    constraints: vec![],
+                    data_governance_tags: dgt,
+                    ..Default::default()
+                })];
+                node
+            };
+
+            let untagged = make_node(None);
+            let tagged_v1 = make_node(Some(vec![DataGovernanceTag {
+                key: "proj/class".to_string(),
+                value: "ssn".to_string(),
+            }]));
+            let tagged_v2 = make_node(Some(vec![DataGovernanceTag {
+                key: "proj/class".to_string(),
+                value: "pii".to_string(),
+            }]));
+            let cleared = make_node(Some(vec![]));
+
+            assert_ne!(
+                build_contract_checksum(&untagged),
+                build_contract_checksum(&tagged_v1)
+            );
+            assert_ne!(
+                build_contract_checksum(&tagged_v1),
+                build_contract_checksum(&tagged_v2)
+            );
+            assert_ne!(
+                build_contract_checksum(&tagged_v1),
+                build_contract_checksum(&cleared)
             );
         }
 

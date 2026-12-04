@@ -682,96 +682,125 @@ fn data_governance_tags_persist_docs_warns_nested_without_enforced_contract() {
 }
 
 #[test]
-fn data_governance_tags_persist_docs_contract_enforced_no_warn_and_nested_clear_warns() {
-    let exceptions = Arc::new(MockJinjaObject::new());
-    exceptions.on("warn", |_| Ok(Value::UNDEFINED));
-
-    let harness = MacroTestHarness::for_adapter(AdapterType::Bigquery)
-        .load_all_macros()
-        .with_stub_functions()
-        .with_global("exceptions", Value::from_dyn_object(exceptions.clone()))
-        .build()
-        .expect("harness should build");
-
-    let config = Arc::new(MockJinjaObject::new());
-    config.on("persist_relation_docs", |_| Ok(Value::from(false)));
-    config.on("persist_column_docs", |_| Ok(Value::from(true)));
-    config.on("get", |args| {
-        let key = args.first().and_then(|v| v.as_str());
-        match key {
-            Some("contract") => Ok(Value::from_serialize(BTreeMap::from([(
-                "enforced".to_string(),
-                Value::from(true),
-            )]))),
-            _ => Ok(args.get(1).cloned().unwrap_or(Value::UNDEFINED)),
-        }
-    });
-
-    harness.mock().on("get_columns_in_relation", |_| {
-        Ok(Value::from(vec![mock_bq_column(&[
-            "profile.work_email",
-            "profile.old_email",
-        ])]))
-    });
-    harness
-        .mock()
-        .on("update_columns", |_| Ok(Value::UNDEFINED));
-    harness.mock().on("execute", |_| {
-        Ok(Value::from_serialize(("SUCCESS", Vec::<Value>::new())))
-    });
-
-    let model = Value::from_serialize(BTreeMap::from([(
-        "columns",
-        column_dict(BTreeMap::from([
-            // Tagged under enforced contract -> no warning
-            (
-                "profile.work_email",
-                Value::from_serialize(BTreeMap::from([(
-                    "data_governance_tags",
-                    tag_list(&[("my-project/data_class", "work")]),
-                )])),
-            ),
-            // Explicit clear on nested leaf -> emits clear-not-supported warning
-            (
-                "profile.old_email",
-                Value::from_serialize(BTreeMap::from([("data_governance_tags", tag_list(&[]))])),
-            ),
-        ])),
-    )]));
-    let relation = harness.relation(
-        "test-db",
-        "test_schema",
-        "customers",
-        Some(RelationType::Table),
-    );
-    let ctx = BTreeMap::from([
+fn data_governance_tags_persist_docs_contract_enforced_table_rebuild_vs_incremental() {
+    for (table_rebuilt, expr) in [
         (
-            "relation".to_string(),
-            RelationObject::new(relation).into_value(),
-        ),
-        ("model".to_string(), model),
-        ("config".to_string(), Value::from_dyn_object(config)),
-        ("dbt_version".to_string(), Value::from("2.0.0")),
-        ("execute".to_string(), Value::from(true)),
-    ]);
-
-    harness
-        .render(
+            true,
             "{{ bigquery__persist_docs(relation, model, false, true) }}",
-            ctx,
-        )
-        .expect("persist_docs should succeed");
+        ),
+        (
+            false,
+            "{{ bigquery__persist_docs_impl(relation, model, false, true, false) }}",
+        ),
+    ] {
+        let exceptions = Arc::new(MockJinjaObject::new());
+        exceptions.on("warn", |_| Ok(Value::UNDEFINED));
 
-    let exception_calls = exceptions.observed_calls();
-    let warnings: Vec<_> = exception_calls.to("warn").collect();
-    assert_eq!(warnings.len(), 1, "{warnings:?}");
-    let message = warnings[0].args[0].to_string();
-    assert!(
-        message.contains("profile.old_email")
-            && message.contains("clearing `data_governance_tags`"),
-        "expected nested clear warning only, got: {message}"
-    );
-    harness.mock().observed_calls().assert_not_called("execute");
+        let harness = MacroTestHarness::for_adapter(AdapterType::Bigquery)
+            .load_all_macros()
+            .with_stub_functions()
+            .with_global("exceptions", Value::from_dyn_object(exceptions.clone()))
+            .build()
+            .expect("harness should build");
+
+        let config = Arc::new(MockJinjaObject::new());
+        config.on("persist_relation_docs", |_| Ok(Value::from(false)));
+        config.on("persist_column_docs", |_| Ok(Value::from(true)));
+        config.on("get", |args| {
+            let key = args.first().and_then(|v| v.as_str());
+            match key {
+                Some("contract") => Ok(Value::from_serialize(BTreeMap::from([(
+                    "enforced".to_string(),
+                    Value::from(true),
+                )]))),
+                _ => Ok(args.get(1).cloned().unwrap_or(Value::UNDEFINED)),
+            }
+        });
+
+        harness.mock().on("get_columns_in_relation", |_| {
+            Ok(Value::from(vec![mock_bq_column(&[
+                "profile.work_email",
+                "profile.old_email",
+            ])]))
+        });
+        harness
+            .mock()
+            .on("update_columns", |_| Ok(Value::UNDEFINED));
+        harness.mock().on("execute", |_| {
+            Ok(Value::from_serialize(("SUCCESS", Vec::<Value>::new())))
+        });
+
+        let model = Value::from_serialize(BTreeMap::from([(
+            "columns",
+            column_dict(BTreeMap::from([
+                (
+                    "profile.work_email",
+                    Value::from_serialize(BTreeMap::from([(
+                        "data_governance_tags",
+                        tag_list(&[("my-project/data_class", "work")]),
+                    )])),
+                ),
+                (
+                    "profile.old_email",
+                    Value::from_serialize(BTreeMap::from([(
+                        "data_governance_tags",
+                        tag_list(&[]),
+                    )])),
+                ),
+            ])),
+        )]));
+        let relation = harness.relation(
+            "test-db",
+            "test_schema",
+            "customers",
+            Some(RelationType::Table),
+        );
+        let ctx = BTreeMap::from([
+            (
+                "relation".to_string(),
+                RelationObject::new(relation).into_value(),
+            ),
+            ("model".to_string(), model),
+            ("config".to_string(), Value::from_dyn_object(config)),
+            ("dbt_version".to_string(), Value::from("2.0.0")),
+            ("execute".to_string(), Value::from(true)),
+        ]);
+
+        harness
+            .render(expr, ctx)
+            .expect("persist_docs should succeed");
+
+        let exception_calls = exceptions.observed_calls();
+        let warnings: Vec<String> = exception_calls
+            .to("warn")
+            .map(|c| c.args[0].to_string())
+            .collect();
+        if table_rebuilt {
+            assert!(
+                warnings.is_empty(),
+                "contracted table rebuild already applied/cleared nested tags; expected 0 warnings, got: {warnings:?}"
+            );
+        } else {
+            assert_eq!(
+                warnings.len(),
+                2,
+                "expected 2 warnings on incremental update, got: {warnings:?}"
+            );
+            assert!(
+                warnings
+                    .iter()
+                    .any(|m| { m.contains("profile.work_email") && m.contains("incremental run") }),
+                "expected incremental nested tag warning, got: {warnings:?}"
+            );
+            assert!(
+                warnings.iter().any(|m| {
+                    m.contains("profile.old_email") && m.contains("clearing `data_governance_tags`")
+                }),
+                "expected nested clear warning, got: {warnings:?}"
+            );
+        }
+        harness.mock().observed_calls().assert_not_called("execute");
+    }
 }
 
 #[test]
@@ -1494,5 +1523,590 @@ fn data_governance_tags_persist_docs_explicit_clear_only_skips_update_columns() 
                 .unwrap_or_default()
                 .contains("alter column `email` set options (data_governance_tags=[])")
         );
+    }
+}
+
+#[test]
+fn data_governance_tags_persist_docs_python_model_warns_even_with_contract() {
+    let exceptions = Arc::new(MockJinjaObject::new());
+    exceptions.on("warn", |_| Ok(Value::UNDEFINED));
+
+    let harness = MacroTestHarness::for_adapter(AdapterType::Bigquery)
+        .load_all_macros()
+        .with_stub_functions()
+        .with_global("exceptions", Value::from_dyn_object(exceptions.clone()))
+        .build()
+        .expect("harness should build");
+
+    let config = Arc::new(MockJinjaObject::new());
+    config.on("persist_relation_docs", |_| Ok(Value::from(false)));
+    config.on("persist_column_docs", |_| Ok(Value::from(true)));
+    config.on("get", |args| {
+        let key = args.first().and_then(|v| v.as_str());
+        match key {
+            Some("contract") => Ok(Value::from_serialize(BTreeMap::from([(
+                "enforced".to_string(),
+                Value::from(true),
+            )]))),
+            _ => Ok(args.get(1).cloned().unwrap_or(Value::UNDEFINED)),
+        }
+    });
+
+    harness.mock().on("get_columns_in_relation", |_| {
+        Ok(Value::from(vec![mock_bq_column(&["profile.work_email"])]))
+    });
+    harness
+        .mock()
+        .on("update_columns", |_| Ok(Value::UNDEFINED));
+    harness.mock().on("execute", |_| {
+        Ok(Value::from_serialize(("SUCCESS", Vec::<Value>::new())))
+    });
+
+    let model = Value::from_serialize(BTreeMap::from([
+        ("language", Value::from("python")),
+        (
+            "columns",
+            column_dict(BTreeMap::from([(
+                "profile.work_email",
+                Value::from_serialize(BTreeMap::from([(
+                    "data_governance_tags",
+                    tag_list(&[("my-project/data_class", "work")]),
+                )])),
+            )])),
+        ),
+    ]));
+    let relation = harness.relation(
+        "test-db",
+        "test_schema",
+        "py_customers",
+        Some(RelationType::Table),
+    );
+    let ctx = BTreeMap::from([
+        (
+            "relation".to_string(),
+            RelationObject::new(relation).into_value(),
+        ),
+        ("model".to_string(), model),
+        ("config".to_string(), Value::from_dyn_object(config)),
+        ("dbt_version".to_string(), Value::from("2.0.0")),
+        ("execute".to_string(), Value::from(true)),
+    ]);
+
+    harness
+        .render(
+            "{{ bigquery__persist_docs(relation, model, false, true) }}",
+            ctx,
+        )
+        .expect("python model persist_docs should succeed with warning");
+
+    let exception_calls = exceptions.observed_calls();
+    let warnings: Vec<String> = exception_calls
+        .to("warn")
+        .map(|c| c.args[0].to_string())
+        .collect();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("profile.work_email") && warnings[0].contains("Python models"),
+        "expected Python nested DGT warning, got: {:?}",
+        warnings[0]
+    );
+}
+
+#[test]
+fn data_governance_tags_rejects_views_mvs_external_even_without_persist_docs() {
+    let tagged_model = Value::from_serialize(BTreeMap::from([(
+        "columns",
+        column_dict(BTreeMap::from([(
+            "email",
+            Value::from_serialize(BTreeMap::from([(
+                "data_governance_tags",
+                tag_list(&[("my-project/data_class", "email")]),
+            )])),
+        )])),
+    )]));
+    let cleared_model = Value::from_serialize(BTreeMap::from([(
+        "columns",
+        column_dict(BTreeMap::from([(
+            "email",
+            Value::from_serialize(BTreeMap::from([("data_governance_tags", tag_list(&[]))])),
+        )])),
+    )]));
+
+    // 1. bigquery__create_view_as rejects non-empty DGT even with persist_docs.columns=false
+    //    and handles missing/none contract safely; empty [] clear succeeds.
+    for (model, should_err) in [(tagged_model.clone(), true), (cleared_model.clone(), false)] {
+        let harness = build_harness();
+        let config = Arc::new(MockJinjaObject::new());
+        config.on("get", |args| {
+            Ok(args.get(1).cloned().unwrap_or(Value::UNDEFINED))
+        });
+        harness.mock().on("get_view_options", |_| {
+            Ok(Value::from(BTreeMap::<String, Value>::new()))
+        });
+
+        let relation = harness.relation(
+            "test-db",
+            "test_schema",
+            "v_customers",
+            Some(RelationType::View),
+        );
+        let ctx = BTreeMap::from([
+            (
+                "relation".to_string(),
+                RelationObject::new(relation).into_value(),
+            ),
+            ("model".to_string(), model),
+            ("config".to_string(), Value::from_dyn_object(config)),
+            ("dbt_version".to_string(), Value::from("2.0.0")),
+        ]);
+        let res = harness.render(
+            "{{ bigquery__create_view_as(relation, 'select 1 as email') }}",
+            ctx,
+        );
+        if should_err {
+            let err = res.expect_err("view with DGT must fail even without persist_docs");
+            assert!(
+                err.to_string().contains("only supports on table columns"),
+                "unexpected error: {err}"
+            );
+        } else {
+            let sql = res.expect("view with empty clear [] must succeed");
+            assert!(sql.contains("create or replace view"), "got: {sql}");
+        }
+    }
+
+    // 2. bigquery__persist_docs rejects non-empty DGT on View, MaterializedView, External
+    //    even when persist_column_docs() returns false; empty [] clear succeeds.
+    for rel_type in [
+        RelationType::View,
+        RelationType::MaterializedView,
+        RelationType::External,
+    ] {
+        for (model, should_err) in [(tagged_model.clone(), true), (cleared_model.clone(), false)] {
+            let harness = build_harness();
+            let config = Arc::new(MockJinjaObject::new());
+            config.on("persist_relation_docs", |_| Ok(Value::from(false)));
+            config.on("persist_column_docs", |_| Ok(Value::from(false)));
+
+            let relation = harness.relation("test-db", "test_schema", "rel_obj", Some(rel_type));
+            let ctx = BTreeMap::from([
+                (
+                    "relation".to_string(),
+                    RelationObject::new(relation).into_value(),
+                ),
+                ("model".to_string(), model),
+                ("config".to_string(), Value::from_dyn_object(config)),
+                ("dbt_version".to_string(), Value::from("2.0.0")),
+                ("execute".to_string(), Value::from(true)),
+            ]);
+            let res = harness.render(
+                "{{ bigquery__persist_docs(relation, model, false, true) }}",
+                ctx,
+            );
+            if should_err {
+                let err = res.expect_err(
+                    "non-table relation with DGT must fail even when persist_docs.columns=false",
+                );
+                assert!(
+                    err.to_string().contains("only supports on table columns"),
+                    "unexpected error for {rel_type:?}: {err}"
+                );
+            } else {
+                res.expect("non-table relation with empty clear [] must succeed");
+            }
+        }
+    }
+}
+
+#[test]
+fn data_governance_tags_persist_docs_dgt_only_skips_update_columns_but_preserves_policy_tag_clear()
+{
+    // Case A: DGT-only column with omitted description ("") skips update_columns (preserves external BQ description).
+    {
+        let harness = build_harness();
+        let config = Arc::new(MockJinjaObject::new());
+        config.on("persist_relation_docs", |_| Ok(Value::from(false)));
+        config.on("persist_column_docs", |_| Ok(Value::from(true)));
+        harness.mock().on("get_columns_in_relation", |_| {
+            Ok(Value::from(vec![mock_bq_column(&["email"])]))
+        });
+        harness.mock().on("quote", |args| {
+            Ok(Value::from(format!(
+                "`{}`",
+                args[0].as_str().expect("column name")
+            )))
+        });
+        harness
+            .mock()
+            .on("update_columns", |_| Ok(Value::UNDEFINED));
+        harness.mock().on("execute", |_| {
+            Ok(Value::from_serialize(("SUCCESS", Vec::<Value>::new())))
+        });
+
+        let model = Value::from_serialize(BTreeMap::from([(
+            "columns",
+            column_dict(BTreeMap::from([(
+                "email",
+                Value::from_serialize(BTreeMap::from([
+                    ("description", Value::from("")),
+                    (
+                        "data_governance_tags",
+                        tag_list(&[("my-project/data_class", "email")]),
+                    ),
+                ])),
+            )])),
+        )]));
+        let relation = harness.relation(
+            "test-db",
+            "test_schema",
+            "customers",
+            Some(RelationType::Table),
+        );
+        let ctx = BTreeMap::from([
+            (
+                "relation".to_string(),
+                RelationObject::new(relation).into_value(),
+            ),
+            ("model".to_string(), model),
+            ("config".to_string(), Value::from_dyn_object(config)),
+            ("dbt_version".to_string(), Value::from("2.0.0")),
+            ("execute".to_string(), Value::from(true)),
+        ]);
+
+        harness
+            .render(
+                "{{ bigquery__persist_docs(relation, model, false, true) }}",
+                ctx,
+            )
+            .expect("DGT-only persist_docs should succeed");
+
+        harness
+            .mock()
+            .observed_calls()
+            .assert_not_called("update_columns");
+        let sql = crate::macro_test_harness::executed_sql(harness.mock())
+            .into_iter()
+            .collect::<String>();
+        assert!(
+            sql.contains(r#"alter column `email` set options (data_governance_tags=[("my-project/data_class", "email")])"#),
+            "expected ALTER TABLE DGT DDL, got: {sql}"
+        );
+    }
+
+    // Case B: DGT + explicit policy_tags: [] migration DOES call update_columns first to clear legacy policy tags.
+    {
+        let harness = build_harness();
+        let config = Arc::new(MockJinjaObject::new());
+        config.on("persist_relation_docs", |_| Ok(Value::from(false)));
+        config.on("persist_column_docs", |_| Ok(Value::from(true)));
+        harness.mock().on("get_columns_in_relation", |_| {
+            Ok(Value::from(vec![mock_bq_column(&["email"])]))
+        });
+        harness.mock().on("quote", |args| {
+            Ok(Value::from(format!(
+                "`{}`",
+                args[0].as_str().expect("column name")
+            )))
+        });
+        harness
+            .mock()
+            .on("update_columns", |_| Ok(Value::UNDEFINED));
+        harness.mock().on("execute", |_| {
+            Ok(Value::from_serialize(("SUCCESS", Vec::<Value>::new())))
+        });
+
+        let model = Value::from_serialize(BTreeMap::from([(
+            "columns",
+            column_dict(BTreeMap::from([(
+                "email",
+                Value::from_serialize(BTreeMap::from([
+                    ("description", Value::from("")),
+                    ("policy_tags", Value::from_serialize(Vec::<String>::new())),
+                    (
+                        "data_governance_tags",
+                        tag_list(&[("my-project/data_class", "email")]),
+                    ),
+                ])),
+            )])),
+        )]));
+        let relation = harness.relation(
+            "test-db",
+            "test_schema",
+            "customers",
+            Some(RelationType::Table),
+        );
+        let ctx = BTreeMap::from([
+            (
+                "relation".to_string(),
+                RelationObject::new(relation).into_value(),
+            ),
+            ("model".to_string(), model),
+            ("config".to_string(), Value::from_dyn_object(config)),
+            ("dbt_version".to_string(), Value::from("2.0.0")),
+            ("execute".to_string(), Value::from(true)),
+        ]);
+
+        harness
+            .render(
+                "{{ bigquery__persist_docs(relation, model, false, true) }}",
+                ctx,
+            )
+            .expect("policy_tags: [] + DGT migration should succeed");
+
+        harness
+            .mock()
+            .observed_calls()
+            .assert_called("update_columns");
+        let sql = crate::macro_test_harness::executed_sql(harness.mock())
+            .into_iter()
+            .collect::<String>();
+        assert!(
+            sql.contains(r#"alter column `email` set options (data_governance_tags=[("my-project/data_class", "email")])"#),
+            "expected ALTER TABLE DGT DDL after policy_tags clear, got: {sql}"
+        );
+    }
+}
+
+#[test]
+fn data_governance_tags_create_table_as_allows_iceberg_and_handles_missing_contract() {
+    // 1. Iceberg / Lakehouse tables keep DGT pass-through under enforced contract.
+    {
+        let dbt_ns = Arc::new(MockJinjaObject::new());
+        dbt_ns.on("default__get_empty_schema_sql", |_| {
+            Ok(Value::from("select cast(null as string) as email"))
+        });
+
+        let harness = MacroTestHarness::for_adapter(AdapterType::Bigquery)
+            .load_all_macros()
+            .with_stub_functions()
+            .with_global("dbt", Value::from_dyn_object(dbt_ns))
+            .build()
+            .expect("harness should build");
+
+        let model = Value::from_serialize(BTreeMap::from([
+            ("resource_type", Value::from("model")),
+            ("constraints", Value::from(Vec::<Value>::new())),
+            (
+                "columns",
+                column_dict(BTreeMap::from([(
+                    "email",
+                    Value::from_serialize(BTreeMap::from([
+                        ("name", Value::from("email")),
+                        ("data_type", Value::from("STRING")),
+                        (
+                            "data_governance_tags",
+                            tag_list(&[("my-project/data_class", "email")]),
+                        ),
+                    ])),
+                )])),
+            ),
+        ]));
+
+        let config = Arc::new(MockJinjaObject::new());
+        config.set_attr("model", model.clone());
+        config.on("get", |args| {
+            let key = args.first().and_then(|v| v.as_str());
+            let default = args.get(1).cloned().unwrap_or(Value::UNDEFINED);
+            match key {
+                Some("contract") => Ok(Value::from_serialize(BTreeMap::from([(
+                    "enforced".to_string(),
+                    Value::from(true),
+                )]))),
+                _ => Ok(default),
+            }
+        });
+
+        let mock = harness.mock();
+        mock.on("parse_partition_by", |_| Ok(Value::from(())));
+        mock.on("build_catalog_relation", |_| {
+            Ok(Value::from_serialize(BTreeMap::from([
+                ("table_format", Value::from("iceberg")),
+                ("lakehouse_catalog", Value::from(())),
+                ("connection_id", Value::from(())),
+            ])))
+        });
+        mock.on("get_table_options", |_| {
+            Ok(Value::from_serialize(BTreeMap::from([(
+                "table_format",
+                "'iceberg'",
+            )])))
+        });
+        mock.on("get_column_schema_from_query", |_| {
+            Ok(Value::from_serialize(vec![BTreeMap::from([
+                ("name", "email"),
+                ("column", "email"),
+                ("dtype", "STRING"),
+                ("data_type", "STRING"),
+            ])]))
+        });
+        mock.on("nest_column_data_types", |args| {
+            Ok(args.first().cloned().unwrap_or(Value::UNDEFINED))
+        });
+        mock.on("get_struct_select_expression", |args| {
+            Ok(args.first().cloned().unwrap_or(Value::UNDEFINED))
+        });
+        mock.on("render_raw_model_constraints", |_| {
+            Ok(Value::from(Vec::<Value>::new()))
+        });
+        mock.on("render_raw_columns_constraints", |_| {
+            Ok(Value::from(vec![
+                r#"email STRING options(data_governance_tags=[("my-project/data_class", "email")])"#,
+            ]))
+        });
+
+        let relation = harness.relation(
+            "test-db",
+            "test_schema",
+            "iceberg_customers",
+            Some(RelationType::Table),
+        );
+        let ctx = BTreeMap::from([
+            (
+                "relation".to_string(),
+                RelationObject::new(relation).into_value(),
+            ),
+            ("model".to_string(), model),
+            ("config".to_string(), Value::from_dyn_object(config)),
+            ("dbt_version".to_string(), Value::from("2.0.0")),
+            ("execute".to_string(), Value::from(true)),
+        ]);
+
+        let sql = harness
+            .render(
+                "{{ bigquery__create_table_as(false, relation, 'select 1 as email') }}",
+                ctx,
+            )
+            .expect("iceberg table with DGT should render");
+        assert!(
+            sql.contains(r#"options(data_governance_tags=[("my-project/data_class", "email")])"#)
+                && sql.contains("with connection default")
+                && sql.contains("table_format='iceberg'"),
+            "expected Iceberg DDL with DGT preserved, got: {sql}"
+        );
+    }
+
+    // 2. Snapshot / caller with missing `contract` config renders cleanly without error.
+    {
+        let harness = build_harness();
+        let model =
+            Value::from_serialize(BTreeMap::from([("resource_type", Value::from("snapshot"))]));
+        let config = Arc::new(MockJinjaObject::new());
+        config.set_attr("model", model.clone());
+        config.on("get", |args| {
+            Ok(args.get(1).cloned().unwrap_or(Value::UNDEFINED))
+        });
+
+        let mock = harness.mock();
+        mock.on("parse_partition_by", |_| Ok(Value::from(())));
+        mock.on("build_catalog_relation", |_| {
+            Ok(Value::from_serialize(BTreeMap::from([(
+                "table_format",
+                "default",
+            )])))
+        });
+        mock.on("get_table_options", |_| {
+            Ok(Value::from(BTreeMap::<String, Value>::new()))
+        });
+
+        let relation = harness.relation(
+            "test-db",
+            "test_schema",
+            "snap_customers",
+            Some(RelationType::Table),
+        );
+        let ctx = BTreeMap::from([
+            (
+                "relation".to_string(),
+                RelationObject::new(relation).into_value(),
+            ),
+            ("model".to_string(), model),
+            ("config".to_string(), Value::from_dyn_object(config)),
+            ("dbt_version".to_string(), Value::from("2.0.0")),
+        ]);
+
+        let sql = harness
+            .render(
+                "{{ bigquery__create_table_as(false, relation, 'select 1 as id') }}",
+                ctx,
+            )
+            .expect("create_table_as with missing contract config must render cleanly");
+        assert!(
+            sql.contains("create table") && !sql.contains("or replace"),
+            "expected snapshot CREATE TABLE without OR REPLACE, got: {sql}"
+        );
+    }
+
+    // 3. Lakehouse Iceberg REST Catalog (`lakehouse_catalog` set, 4-part FQN) rejects
+    //    non-empty `data_governance_tags` until BigQuery backend adds LRC support, while
+    //    allowing explicit empty clear `[]`.
+    for (tags, should_err) in [
+        (tag_list(&[("my-project/data_class", "email")]), true),
+        (tag_list(&[]), false),
+    ] {
+        let harness = build_harness();
+        let model = Value::from_serialize(BTreeMap::from([
+            ("resource_type", Value::from("model")),
+            (
+                "columns",
+                column_dict(BTreeMap::from([(
+                    "email",
+                    Value::from_serialize(BTreeMap::from([
+                        ("name", Value::from("email")),
+                        ("data_type", Value::from("STRING")),
+                        ("data_governance_tags", tags),
+                    ])),
+                )])),
+            ),
+        ]));
+        let config = Arc::new(MockJinjaObject::new());
+        config.set_attr("model", model.clone());
+        config.on("get", |args| {
+            Ok(args.get(1).cloned().unwrap_or(Value::UNDEFINED))
+        });
+
+        let mock = harness.mock();
+        mock.on("parse_partition_by", |_| Ok(Value::from(())));
+        mock.on("build_catalog_relation", |_| {
+            Ok(Value::from_serialize(BTreeMap::from([
+                ("table_format", Value::from("iceberg")),
+                ("lakehouse_catalog", Value::from("sales_catalog")),
+                ("connection_id", Value::from(())),
+            ])))
+        });
+        mock.on("get_table_options", |_| {
+            Ok(Value::from(BTreeMap::<String, Value>::new()))
+        });
+
+        let relation = harness.relation(
+            "test-db",
+            "sales_catalog.retail",
+            "lrc_customers",
+            Some(RelationType::Table),
+        );
+        let ctx = BTreeMap::from([
+            (
+                "relation".to_string(),
+                RelationObject::new(relation).into_value(),
+            ),
+            ("model".to_string(), model),
+            ("config".to_string(), Value::from_dyn_object(config)),
+            ("dbt_version".to_string(), Value::from("2.0.0")),
+        ]);
+
+        let res = harness.render(
+            "{{ bigquery__create_table_as(false, relation, 'select 1 as email') }}",
+            ctx,
+        );
+        if should_err {
+            let err = res.expect_err("LRC table with non-empty DGT must fail at compile time");
+            assert!(
+                err.to_string().contains("Lakehouse Iceberg REST Catalog")
+                    && err.to_string().contains("sales_catalog"),
+                "unexpected error: {err}"
+            );
+        } else {
+            let sql = res.expect("LRC table with empty clear [] must succeed");
+            assert!(sql.contains("create or replace table"), "got: {sql}");
+        }
     }
 }

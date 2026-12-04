@@ -9408,6 +9408,82 @@ mod tests {
             "unexpected error: {}",
             dup_opt_err.message()
         );
+
+        // 5. ARRAY<STRUCT> / ARRAY<RECORD> parents, mixed-case paths, and 3-level multi-field structs.
+        let multi_nested = IndexMap::from([
+            (
+                "events".to_string(),
+                DbtColumn {
+                    name: "events".to_string(),
+                    data_type: Some("ARRAY<STRUCT>".to_string()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "EVENTS.actor.email".to_string(),
+                DbtColumn {
+                    name: "EVENTS.actor.email".to_string(),
+                    data_type: Some("STRING".to_string()),
+                    data_governance_tags: Some(vec![tag("p/data_class", "email")]),
+                    ..Default::default()
+                },
+            ),
+            (
+                "events.Actor.ssn".to_string(),
+                DbtColumn {
+                    name: "events.Actor.ssn".to_string(),
+                    data_type: Some("STRING".to_string()),
+                    constraints: vec![not_null.clone()],
+                    data_governance_tags: Some(vec![tag("p/data_class", "ssn")]),
+                    ..Default::default()
+                },
+            ),
+            (
+                "profile.contact.phone".to_string(),
+                DbtColumn {
+                    name: "profile.contact.phone".to_string(),
+                    data_type: Some("STRING".to_string()),
+                    data_governance_tags: Some(vec![tag("p/data_class", "phone")]),
+                    ..Default::default()
+                },
+            ),
+            (
+                "Profile".to_string(),
+                DbtColumn {
+                    name: "Profile".to_string(),
+                    data_type: Some("STRUCT".to_string()),
+                    constraints: vec![not_null],
+                    quote: Some(true),
+                    ..Default::default()
+                },
+            ),
+            (
+                "profile.items".to_string(),
+                DbtColumn {
+                    name: "profile.items".to_string(),
+                    data_type: Some("ARRAY<RECORD>".to_string()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "profile.items.buyer.email".to_string(),
+                DbtColumn {
+                    name: "profile.items.buyer.email".to_string(),
+                    data_type: Some("STRING".to_string()),
+                    data_governance_tags: Some(vec![tag("p/data_class", "email")]),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        assert_eq!(
+            adapter
+                .render_raw_columns_constraints(multi_nested)
+                .unwrap(),
+            vec![
+                r#"events array<struct<actor struct<email STRING options(data_governance_tags=[("p/data_class", "email")]), ssn STRING not null options(data_governance_tags=[("p/data_class", "ssn")])>>>"#,
+                r#"`Profile` struct<contact struct<phone STRING options(data_governance_tags=[("p/data_class", "phone")])>, items array<struct<buyer struct<email STRING options(data_governance_tags=[("p/data_class", "email")])>>>> not null"#,
+            ]
+        );
     }
 
     /// Build a single-column `show databases` style result with the given column

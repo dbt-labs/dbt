@@ -314,9 +314,19 @@ struct NestedColumnDataTypes {
 #[derive(Debug, Default)]
 struct TrieNode {
     pub children: IndexMap<String, TrieNode>,
+    pub explicit_name: Option<String>,
     pub data_type: Option<String>,
     pub rendered_constraints: Option<String>,
     pub quote: bool,
+}
+
+fn is_bigquery_array_struct_parent_type(data_type: &str) -> bool {
+    let norm: String = data_type.to_ascii_lowercase().split_whitespace().collect();
+    norm == "array"
+        || norm == "array<struct>"
+        || norm == "array<record>"
+        || norm.starts_with("array<struct<")
+        || norm.starts_with("array<record<")
 }
 
 impl NestedColumnDataTypes {
@@ -337,10 +347,20 @@ impl NestedColumnDataTypes {
         rendered_constraints: Option<&str>,
         quote: bool,
     ) {
-        let names = column_name.split(".");
         let mut node = &mut self.root;
-        for name in names {
-            node = node.children.entry(name.to_owned()).or_default();
+        let mut last_name = "";
+        for name in column_name.split('.') {
+            last_name = name;
+            let existing_key = node
+                .children
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case(name))
+                .cloned();
+            let key = existing_key.unwrap_or_else(|| name.to_owned());
+            node = node.children.entry(key).or_default();
+        }
+        if !last_name.is_empty() {
+            node.explicit_name = Some(last_name.to_owned());
         }
         node.data_type = column_type.map(str::to_owned);
         node.quote = quote;
@@ -357,37 +377,35 @@ impl NestedColumnDataTypes {
     pub fn format_top_level_columns_data_types(&self) -> IndexMap<String, String> {
         let mut result = IndexMap::new();
         for (column_name, node) in &self.root.children {
+            let display_name = node.explicit_name.as_deref().unwrap_or(column_name);
             let data_type = match &node.data_type {
                 None => {
                     let inner_data_type = node.format_data_type();
                     format!("struct<{inner_data_type}>")
                 }
-                Some(data_type) => match data_type.to_ascii_lowercase().as_str() {
-                    "struct" => {
+                Some(data_type) => {
+                    let lower = data_type.to_ascii_lowercase();
+                    if lower == "struct" {
+                        let inner_data_type = node.format_data_type();
+                        format!("struct<{inner_data_type}>")
+                    } else if lower == "array"
+                        || (!node.children.is_empty()
+                            && is_bigquery_array_struct_parent_type(data_type))
+                    {
+                        let inner_data_type = node.format_data_type();
+                        format!("array<struct<{inner_data_type}>>")
+                    } else if node.children.is_empty() {
+                        data_type.to_owned()
+                    } else {
+                        // sub fields exist -> it's actually not a primitive type -> default to struct
+                        // this is to be consistent with dbt compile behavior
                         let inner_data_type = node.format_data_type();
                         format!("struct<{inner_data_type}>")
                     }
-                    "array" => {
-                        let inner_data_type = node.format_data_type();
-                        format!("array<struct<{inner_data_type}>>")
-                    }
-                    // assume any struct or array type is a primitive type
-                    _ => {
-                        // ensure no sub fields
-                        if node.children.is_empty() {
-                            data_type.to_owned()
-                        }
-                        // sub fields exist -> it's actually not a primitive type -> default to struct
-                        // this is to be consistent with dbt compile behavior
-                        else {
-                            let inner_data_type = node.format_data_type();
-                            format!("struct<{inner_data_type}>")
-                        }
-                    }
-                },
+                }
             };
             result.insert(
-                column_name.to_owned(),
+                display_name.to_owned(),
                 node.append_rendered_constraints(data_type),
             );
         }
@@ -400,10 +418,11 @@ impl TrieNode {
     fn format_data_type(&self) -> String {
         let mut result = vec![];
         for (column_name, node) in &self.children {
-            let formatted_name = if node.quote && !column_name.starts_with('`') {
-                format!("`{column_name}`")
+            let display_name = node.explicit_name.as_deref().unwrap_or(column_name);
+            let formatted_name = if node.quote && !display_name.starts_with('`') {
+                format!("`{display_name}`")
             } else {
-                column_name.to_owned()
+                display_name.to_owned()
             };
             let data_type = match &node.data_type {
                 None => {
@@ -414,24 +433,24 @@ impl TrieNode {
                         format!("{formatted_name} struct<{inner_data_type}>")
                     }
                 }
-                Some(data_type) => match data_type.to_ascii_lowercase().as_str() {
-                    "struct" => {
+                Some(data_type) => {
+                    let lower = data_type.to_ascii_lowercase();
+                    if lower == "struct" {
+                        let inner_data_type = node.format_data_type();
+                        format!("{formatted_name} struct<{inner_data_type}>")
+                    } else if lower == "array"
+                        || (!node.children.is_empty()
+                            && is_bigquery_array_struct_parent_type(data_type))
+                    {
+                        let inner_data_type = node.format_data_type();
+                        format!("{formatted_name} array<struct<{inner_data_type}>>")
+                    } else if node.children.is_empty() {
+                        format!("{formatted_name} {data_type}")
+                    } else {
                         let inner_data_type = node.format_data_type();
                         format!("{formatted_name} struct<{inner_data_type}>")
                     }
-                    "array" => {
-                        let inner_data_type = node.format_data_type();
-                        format!("{formatted_name} array<struct<{inner_data_type}>>")
-                    }
-                    _ => {
-                        if node.children.is_empty() {
-                            format!("{formatted_name} {data_type}")
-                        } else {
-                            let inner_data_type = node.format_data_type();
-                            format!("{formatted_name} struct<{inner_data_type}>")
-                        }
-                    }
-                },
+                }
             };
             result.push(node.append_rendered_constraints(data_type));
         }
@@ -460,17 +479,27 @@ pub fn nest_column_data_types(
     let constraints = constraints.unwrap_or_default();
     let mut result = NestedColumnDataTypes::default();
     for (column_name, column) in &columns {
+        let rendered_constraint = constraints
+            .get(&column.name)
+            .or_else(|| constraints.get(column_name))
+            .map(String::as_str);
         result.insert_with_quote(
             column_name,
             column.data_type.as_deref(),
-            constraints.get(column_name).map(String::as_str),
+            rendered_constraint,
             column.quote.unwrap_or(false),
         )
     }
     let column_to_data_type = result.format_top_level_columns_data_types();
     let mut result = IndexMap::new();
     for (column_name, data_type) in &column_to_data_type {
-        match columns.get(column_name) {
+        let matched = columns.get(column_name).or_else(|| {
+            columns
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(column_name))
+                .map(|(_, v)| v)
+        });
+        match matched {
             Some(column) => result.insert(
                 column_name.clone(),
                 DbtColumn {
@@ -2408,6 +2437,64 @@ mod tests {
 
             let result = nested.format_top_level_columns_data_types();
             assert_eq!(result.get("s").unwrap(), "struct<x FLOAT>");
+        }
+    }
+
+    #[test]
+    fn test_format_top_level_columns_array_struct_and_case_insensitive_merge() {
+        // ARRAY<STRUCT>, ARRAY<RECORD>, and nested ARRAY<STRUCT> collapse as array<struct<...>>
+        // while standalone inline ARRAY<STRUCT<x INT64>> without dotted children stays verbatim.
+        {
+            let mut nested = NestedColumnDataTypes::default();
+            nested.insert("events", Some("ARRAY<STRUCT>"), None);
+            nested.insert("events.email", Some("STRING"), Some("not null"));
+            nested.insert("events.phone", Some("STRING"), None);
+            nested.insert("records", Some("array<record>"), None);
+            nested.insert("records.id", Some("INT64"), None);
+            nested.insert("outer.items", Some("ARRAY< STRUCT >"), None);
+            nested.insert("outer.items.sku", Some("STRING"), None);
+            nested.insert("inline_arr", Some("ARRAY<STRUCT<x INT64>>"), None);
+
+            let result = nested.format_top_level_columns_data_types();
+            assert_eq!(
+                result.get("events").unwrap(),
+                "array<struct<email STRING not null, phone STRING>>"
+            );
+            assert_eq!(result.get("records").unwrap(), "array<struct<id INT64>>");
+            assert_eq!(
+                result.get("outer").unwrap(),
+                "struct<items array<struct<sku STRING>>>"
+            );
+            assert_eq!(result.get("inline_arr").unwrap(), "ARRAY<STRUCT<x INT64>>");
+        }
+
+        // Mixed-case parent and child paths merge into one column/struct (BigQuery is case-insensitive).
+        {
+            let mut nested = NestedColumnDataTypes::default();
+            nested.insert("Profile", Some("STRUCT"), Some("not null"));
+            nested.insert("profile.Contact.email", Some("STRING"), None);
+            nested.insert("PROFILE.contact.phone", Some("STRING"), None);
+
+            let result = nested.format_top_level_columns_data_types();
+            assert_eq!(result.len(), 1);
+            assert_eq!(
+                result.get("Profile").unwrap(),
+                "struct<Contact struct<email STRING, phone STRING>> not null"
+            );
+        }
+
+        // Child declared before explicit mixed-case parent preserves parent's explicit casing and constraints.
+        {
+            let mut nested = NestedColumnDataTypes::default();
+            nested.insert("profile.email", Some("STRING"), None);
+            nested.insert("Profile", Some("STRUCT"), Some("not null"));
+
+            let result = nested.format_top_level_columns_data_types();
+            assert_eq!(result.len(), 1);
+            assert_eq!(
+                result.get("Profile").unwrap(),
+                "struct<email STRING> not null"
+            );
         }
     }
 
