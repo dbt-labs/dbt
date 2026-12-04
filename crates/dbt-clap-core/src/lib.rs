@@ -410,7 +410,7 @@ impl CliParser {
 
         let descriptors = self.command_parser.arg_descriptors();
         let mut listed = BTreeMap::<&str, usize>::new();
-        for (id, _) in &descriptors {
+        for (id, _) in descriptors.iter() {
             *listed.entry(id).or_default() += 1;
         }
         let mut errors: BTreeMap<String, String> = listed
@@ -3809,6 +3809,33 @@ mod tests {
             value: value.to_string(),
             user_set,
         })
+    }
+
+    struct OneArgParser;
+
+    impl ExtensionCommandParser for OneArgParser {
+        fn has_subcommand(&self, _name: &str) -> bool {
+            false
+        }
+
+        fn arg_descriptors(&self) -> Cow<'static, [(&'static str, telemetry::ArgDescriptor)]> {
+            Cow::Borrowed(&[("only_in_extension", telemetry::ArgDescriptor::IsSet)])
+        }
+    }
+
+    #[test]
+    fn composes_core_and_extension_arg_descriptors() {
+        let core = CommandParser::new(Box::new(NoopParser)).arg_descriptors();
+        assert!(matches!(core, Cow::Borrowed(_)));
+
+        let all = CommandParser::new(Box::new(OneArgParser)).arg_descriptors();
+        assert!(matches!(all, Cow::Owned(_)));
+        let (extension, from_core) = all.split_last().expect("not empty");
+        assert_eq!(from_core, &*core);
+        assert_eq!(
+            *extension,
+            ("only_in_extension", telemetry::ArgDescriptor::IsSet)
+        );
     }
 
     #[test]
