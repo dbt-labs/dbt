@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use dbt_common::collections::SccHashMap;
 use dbt_common::stats::NodeStatus;
 use dbt_common::{ErrorCode, FsResult, fs_err};
 use dbt_schemas::schemas::{BatchResults, DbtModel, InternalDbtNodeAttributes};
@@ -27,7 +28,9 @@ use crate::runnable::model::{
 pub struct MicrobatchModelRun {
     pub result: FsResult<NodeStatus>,
     pub partial_success_message: Option<String>,
-    pub logged_batch_failure: bool,
+    /// True when batch outcomes already logged (or intentionally silenced on
+    /// run cancellation) so `RunTask` must not emit a duplicate task-level error.
+    pub suppress_error_log: bool,
 }
 
 /// Execute all batches of a microbatch model and record its `batch_results`.
@@ -54,23 +57,33 @@ pub async fn execute_microbatch_model(
     {
         Ok(groups) => groups,
         Err(error) => {
+            restore_partial_retry_results(
+                &ctx.inner.batch_results_map,
+                node.unique_id(),
+                prior_batch_results,
+            );
             return MicrobatchModelRun {
                 result: Err(error),
                 partial_success_message: None,
-                logged_batch_failure: false,
+                suppress_error_log: false,
             };
         }
     };
 
     let groups_run = run_microbatch_groups(batch_groups, ctx).await;
 
-    // Cancelled before any batch materialized: leave `batch_results` unset so the
-    // visitor can skip (`--fail-fast`) or omit (Ctrl+C) the node cleanly.
+    // Cancelled before any batch materialized: leave `batch_results` as-is (restoring
+    // any partial-retry state) so the visitor can skip (`--fail-fast`) or omit (Ctrl+C).
     if groups_run.was_canceled_before_any_batch(ctx, node.as_ref()) {
+        restore_partial_retry_results(
+            &ctx.inner.batch_results_map,
+            node.unique_id(),
+            prior_batch_results,
+        );
         return MicrobatchModelRun {
             result: Err(groups_run.first_error.unwrap()),
             partial_success_message: None,
-            logged_batch_failure: groups_run.logged_batch_failure,
+            suppress_error_log: groups_run.suppress_error_log,
         };
     }
 
@@ -79,13 +92,24 @@ pub async fn execute_microbatch_model(
         .await
 }
 
+fn restore_partial_retry_results(
+    batch_results_map: &SccHashMap<String, BatchResults>,
+    unique_id: &str,
+    prior_batch_results: Option<&BatchResults>,
+) {
+    if let Some(prior) = prior_batch_results.filter(|prior| retry_failed_windows(prior).is_some()) {
+        batch_results_map.upsert_sync(unique_id.to_string(), prior.clone());
+    }
+}
+
 #[derive(Default)]
 struct MicrobatchGroupsRun {
     had_batches: bool,
+    creates_initial_table: bool,
     successful: Vec<(String, String)>,
     failed: Vec<(String, String)>,
     first_error: Option<Box<dbt_common::FsError>>,
-    logged_batch_failure: bool,
+    suppress_error_log: bool,
     stop: Arc<AtomicBool>,
     halt: bool,
 }
@@ -129,14 +153,14 @@ impl MicrobatchGroupsRun {
             return MicrobatchModelRun {
                 result: Err(error),
                 partial_success_message: outcome.partial_success_message,
-                logged_batch_failure: self.logged_batch_failure,
+                suppress_error_log: self.suppress_error_log,
             };
         }
 
         MicrobatchModelRun {
             result: materialize_latest_version_pointer_if_needed(node, ctx, self.had_batches).await,
             partial_success_message: None,
-            logged_batch_failure: false,
+            suppress_error_log: false,
         }
     }
 
@@ -174,11 +198,12 @@ impl MicrobatchGroupsRun {
                 MicrobatchBatchOutcome::Succeeded(window) => self.successful.push(window),
                 MicrobatchBatchOutcome::Failed { window, error } => {
                     self.failed.push(window);
-                    self.logged_batch_failure = true;
+                    self.suppress_error_log = true;
                     self.record_error(error);
                 }
                 MicrobatchBatchOutcome::Canceled(window) => {
                     self.failed.push(window);
+                    self.suppress_error_log = true;
                     self.record_error(fs_err!(
                         ErrorCode::OperationCanceled,
                         "Microbatch run canceled"
@@ -190,8 +215,8 @@ impl MicrobatchGroupsRun {
 
     /// Update `halt` after one group completes.
     ///
-    /// The first batch creates the table when non-incremental, so if the first
-    /// group fails with zero successes, later batches would merge into nothing.
+    /// The first batch creates the table when non-incremental, so if it fails
+    /// with zero successes, later batches would merge into nothing.
     fn update_halt(&mut self, is_first_group: bool, fail_fast: bool) {
         if self.stop.load(Ordering::Relaxed) {
             self.halt = true;
@@ -200,10 +225,16 @@ impl MicrobatchGroupsRun {
         if self.failed.is_empty() {
             return;
         }
-        let missing_initial_table = is_first_group && self.successful.is_empty();
-        if fail_fast || missing_initial_table {
+        if fail_fast || self.missing_initial_table(is_first_group) {
             self.halt = true;
         }
+    }
+
+    fn missing_initial_table(&self, is_first_group: bool) -> bool {
+        if !self.creates_initial_table || !is_first_group {
+            return false;
+        }
+        self.successful.is_empty()
     }
 }
 
@@ -211,8 +242,13 @@ async fn run_microbatch_groups(
     batch_groups: Vec<Vec<MicrobatchExecUnit>>,
     ctx: &TaskRunnerCtx,
 ) -> MicrobatchGroupsRun {
+    let creates_initial_table = batch_groups
+        .first()
+        .and_then(|group| group.first())
+        .is_some_and(|unit| !unit.is_incremental);
     let mut state = MicrobatchGroupsRun {
         had_batches: !batch_groups.is_empty(),
+        creates_initial_table,
         ..Default::default()
     };
     for (group_index, group) in batch_groups.into_iter().enumerate() {
@@ -302,16 +338,28 @@ mod tests {
 
     #[test]
     fn microbatch_group_halt_conditions() {
-        // First group failing with no successes halts so later groups don't merge into nothing.
-        let mut first_failed = MicrobatchGroupsRun {
+        // Non-incremental first group failing halts so later groups don't merge into nothing.
+        let mut non_incremental_first_failed = MicrobatchGroupsRun {
+            creates_initial_table: true,
             failed: vec![win()],
             ..Default::default()
         };
-        first_failed.update_halt(true, false);
-        assert!(first_failed.halt);
+        non_incremental_first_failed.update_halt(true, false);
+        assert!(non_incremental_first_failed.halt);
+
+        // Incremental or retry run: target table already exists, so first group failing
+        // must let remaining batches execute for partial success.
+        let mut incremental_first_failed = MicrobatchGroupsRun {
+            creates_initial_table: false,
+            failed: vec![win()],
+            ..Default::default()
+        };
+        incremental_first_failed.update_halt(true, false);
+        assert!(!incremental_first_failed.halt);
 
         // Middle group failing without `--fail-fast` lets later batches run.
         let mut middle_failed = MicrobatchGroupsRun {
+            creates_initial_table: true,
             successful: vec![win()],
             failed: vec![win()],
             ..Default::default()
@@ -331,5 +379,35 @@ mod tests {
         let mut stopped = stopped;
         stopped.update_halt(false, false);
         assert!(stopped.halt);
+    }
+
+    #[test]
+    fn canceled_batch_after_success_suppresses_duplicate_task_error_log() {
+        let mut state = MicrobatchGroupsRun::default();
+        state.record_outcomes(vec![
+            MicrobatchBatchOutcome::Succeeded(win()),
+            MicrobatchBatchOutcome::Canceled(win()),
+        ]);
+        assert_eq!(state.successful.len(), 1);
+        assert_eq!(state.failed.len(), 1);
+        assert!(state.suppress_error_log);
+    }
+
+    #[test]
+    fn restore_partial_retry_results_preserves_only_partial_runs() {
+        let map = SccHashMap::default();
+        let partial = BatchResults {
+            successful: vec![win()],
+            failed: vec![win()],
+        };
+        restore_partial_retry_results(&map, "model.proj.mb", Some(&partial));
+        assert!(map.contains_sync("model.proj.mb"));
+
+        let all_failed = BatchResults {
+            successful: vec![],
+            failed: vec![win()],
+        };
+        restore_partial_retry_results(&map, "model.proj.all_failed", Some(&all_failed));
+        assert!(!map.contains_sync("model.proj.all_failed"));
     }
 }

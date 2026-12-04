@@ -196,7 +196,7 @@ impl Task for RunTask {
                 attrs.set_compute_mode(stats_execution_path.compute_mode());
             });
             let mut partial_success_message = None;
-            let mut logged_batch_failure = false;
+            let mut suppress_error_log = false;
             let result = match (statically_checked_test, effective_execution_path) {
                 // A test is never refused, so `_` drops no error.
                 (Some(test), _) => {
@@ -491,7 +491,7 @@ impl Task for RunTask {
                                 )
                                 .await;
                                 partial_success_message = run.partial_success_message;
-                                logged_batch_failure = run.logged_batch_failure;
+                                suppress_error_log = run.suppress_error_log;
                                 run.result
                             // Node is Saved Query
                             } else if let Some(saved_query) =
@@ -683,7 +683,7 @@ impl Task for RunTask {
                     span_idle_time_ms,
                     e,
                     partial_success_message,
-                    logged_batch_failure,
+                    suppress_error_log,
                 ),
             };
 
@@ -754,7 +754,7 @@ fn record_run_task_error(
     span_idle_time_ms: Option<u64>,
     error: Box<dbt_common::FsError>,
     partial_success_message: Option<String>,
-    logged_batch_failure: bool,
+    suppress_error_log: bool,
 ) -> NodeStatus {
     let partial_success = partial_success_message.is_some();
     report_completed(
@@ -766,7 +766,7 @@ fn record_run_task_error(
     );
 
     let error_message = partial_success_message.unwrap_or_else(|| error.to_string());
-    if !logged_batch_failure
+    if !suppress_error_log
         && matches!(
             execution_path,
             RunExecutionPath::Remote | RunExecutionPath::SideCar | RunExecutionPath::LakeCompute

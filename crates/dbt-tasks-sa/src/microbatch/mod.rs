@@ -11,8 +11,8 @@ use dbt_schemas::schemas::common::DbtBatchSize;
 use serde::{Deserialize, Serialize};
 
 pub use results::{
-    MicrobatchRunOutcome, batch_window, batches_from_windows, finalize_microbatch_results,
-    has_batch_windows, microbatch_batch_results, microbatch_partial_message, retry_failed_windows,
+    batch_window, batches_from_windows, finalize_microbatch_results, has_batch_windows,
+    retry_failed_windows,
 };
 
 /// Context for a single batch within a microbatch execution.

@@ -13,7 +13,7 @@ pub fn batch_window(batch: &BatchContext) -> (String, String) {
 }
 
 /// Sort batch windows the way dbt-core does before writing `batch_results`.
-pub fn microbatch_batch_results(
+fn microbatch_batch_results(
     mut successful: Vec<(String, String)>,
     mut failed: Vec<(String, String)>,
 ) -> BatchResults {
@@ -24,10 +24,7 @@ pub fn microbatch_batch_results(
 
 /// Whether `batch_results` has any recorded successful or failed windows.
 pub fn has_batch_windows(batch_results: &BatchResults) -> bool {
-    if !batch_results.successful.is_empty() {
-        return true;
-    }
-    !batch_results.failed.is_empty()
+    !batch_results.successful.is_empty() || !batch_results.failed.is_empty()
 }
 
 /// Failed windows from a partial-success run.
@@ -110,7 +107,7 @@ pub fn finalize_microbatch_results(
 }
 
 /// Format `PARTIAL SUCCESS (k/n)` when `batch_results` mixes successes and failures.
-pub fn microbatch_partial_message(batch_results: &BatchResults) -> Option<String> {
+fn microbatch_partial_message(batch_results: &BatchResults) -> Option<String> {
     let succeeded = batch_results.successful.len();
     let failed = batch_results.failed.len();
     if succeeded > 0 && failed > 0 {

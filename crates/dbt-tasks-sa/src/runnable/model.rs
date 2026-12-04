@@ -627,4 +627,38 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn classify_batch_result_distinguishes_run_cancel_from_warehouse_cancel() {
+        let win = || {
+            (
+                "2024-01-01T00:00:00Z".to_string(),
+                "2024-01-02T00:00:00Z".to_string(),
+            )
+        };
+
+        // Run-wide cancellation becomes `Canceled` without treating it as a batch error.
+        let (span_outcome, batch_outcome) = classify_batch_result(
+            Err(fs_err!(ErrorCode::OperationCanceled, "Batch canceled")),
+            win(),
+            true,
+        );
+        assert_eq!(span_outcome, NodeOutcome::Canceled);
+        assert!(matches!(batch_outcome, MicrobatchBatchOutcome::Canceled(_)));
+
+        // Warehouse statement timeout/cancellation when the run is still active stays `Failed`.
+        let (span_outcome, batch_outcome) = classify_batch_result(
+            Err(fs_err!(
+                ErrorCode::OperationCanceled,
+                "Statement reached its timeout"
+            )),
+            win(),
+            false,
+        );
+        assert_eq!(span_outcome, NodeOutcome::Canceled);
+        assert!(matches!(
+            batch_outcome,
+            MicrobatchBatchOutcome::Failed { .. }
+        ));
+    }
 }
