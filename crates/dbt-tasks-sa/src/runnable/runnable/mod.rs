@@ -751,19 +751,13 @@ fn record_run_task_error(
     logged_batch_failure: bool,
 ) -> NodeStatus {
     let partial_success = partial_success_message.is_some();
-    if let Some(message) = partial_success_message.as_deref() {
-        if let Some(reporter) = ctx.inner.arg.io.status_reporter.as_ref() {
-            reporter.show_progress("   Partial", display_path, Some(message));
-        }
-    } else {
-        report_completed(
-            &NodeStatus::Errored,
-            node.defined_at().cloned(),
-            display_path,
-            false,
-            ctx.inner.arg.io.status_reporter.as_ref(),
-        );
-    }
+    report_completed(
+        &NodeStatus::Errored,
+        node.defined_at().cloned(),
+        display_path,
+        false,
+        ctx.inner.arg.io.status_reporter.as_ref(),
+    );
 
     let error_message = partial_success_message.unwrap_or_else(|| error.to_string());
     if !logged_batch_failure

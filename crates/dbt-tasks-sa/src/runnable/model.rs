@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use dbt_adapter_core::AdapterType;
 use dbt_common::FsResult;
 use dbt_common::stats::NodeStatus;
-use dbt_common::tracing::dbt_emit::emit_error_log_from_fs_error;
+use dbt_common::tracing::dbt_emit::{emit_debug_log_message, emit_error_log_from_fs_error};
 use dbt_common::tracing::span_info::{
     find_and_record_span_status_from_attrs, find_and_update_span_attrs,
 };
@@ -30,7 +30,6 @@ use dbt_telemetry::{
 
 use minijinja::Value;
 use minijinja::value::OverlayMap;
-use tracing::debug;
 
 /// Check if a model uses the microbatch incremental strategy.
 pub fn try_get_microbatch_model(node: &dyn InternalDbtNodeAttributes) -> Option<&DbtModel> {
@@ -109,15 +108,16 @@ pub async fn prepare_microbatch_batches(
     let (batches, is_incremental) = resolve_batches_for_run(model, ctx, retry_windows).await?;
 
     if batches.is_empty() {
-        debug!("Microbatch model {unique_id} has no batches to process");
+        emit_debug_log_message(format!(
+            "Microbatch model {unique_id} has no batches to process"
+        ));
         return Ok(vec![]);
     }
 
-    debug!(
-        "Executing microbatch model {} with {} batches",
-        unique_id,
-        batches.len(),
-    );
+    emit_debug_log_message(format!(
+        "Executing microbatch model {unique_id} with {} batches",
+        batches.len()
+    ));
 
     let event_time_mapping = Arc::new(build_event_time_mapping(model, ctx.nodes()));
 
