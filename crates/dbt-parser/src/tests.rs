@@ -2865,6 +2865,7 @@ mod tests {
 
     #[test]
     fn test_column_data_governance_tags_jinja_templating() {
+        use dbt_jinja_utils::ConfiguredVar;
         use dbt_schemas::schemas::dbt_column::ColumnProperties;
         use dbt_schemas::schemas::serde::DataGovernanceTag;
 
@@ -2939,6 +2940,49 @@ data_governance_tags: "{{ [{'key': project_id ~ '/data_classification', 'value':
                 key: "my-project/data_classification".to_string(),
                 value: "ssn".to_string(),
             }])
+        );
+
+        // `var()` and `env_var()` in nested column names (same parse path as persist/CREATE tags)
+        unsafe {
+            #[allow(clippy::disallowed_methods)]
+            std::env::set_var("DBT_DGT_TEST_PROJECT", "env-project");
+        }
+        let cli_vars = BTreeMap::from([(
+            "gcp_project".to_string(),
+            dbt_yaml::from_str("var-project").unwrap(),
+        )]);
+        let var = ConfiguredVar::new(BTreeMap::new(), cli_vars).bind_package("common");
+        let var_ctx = BTreeMap::from([("var".to_string(), Value::from_object(var))]);
+        let var_env_yaml = r#"
+name: address.email
+data_governance_tags:
+  - key: "{{ var('gcp_project') }}/data_class"
+    value: email
+  - key: "{{ env_var('DBT_DGT_TEST_PROJECT') }}/domain"
+    value: "{{ env_var('DBT_DGT_TEST_UNSET', 'finance') }}"
+"#;
+        let col: ColumnProperties = dbt_jinja_utils::serde::into_typed_with_jinja(
+            dbt_yaml::from_str(var_env_yaml).unwrap(),
+            false,
+            &env,
+            &var_ctx,
+            &listeners,
+            None,
+            false,
+        )
+        .expect("var()/env_var() in tag key and value should parse");
+        assert_eq!(
+            col.data_governance_tags,
+            Some(vec![
+                DataGovernanceTag {
+                    key: "var-project/data_class".to_string(),
+                    value: "email".to_string(),
+                },
+                DataGovernanceTag {
+                    key: "env-project/domain".to_string(),
+                    value: "finance".to_string(),
+                },
+            ])
         );
     }
 }

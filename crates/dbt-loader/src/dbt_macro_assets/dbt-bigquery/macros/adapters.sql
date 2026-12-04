@@ -171,6 +171,9 @@
       {% for col_name in filtered_columns %}
         {% set col = filtered_columns[col_name] %}
         {% set raw_tags = col['data_governance_tags'] if ('data_governance_tags' in col) else none %}
+        {% if '.' in col_name and raw_tags and not config.get('contract').enforced %}
+          {% do exceptions.warn("Column '" ~ col_name ~ "' in " ~ relation ~ ": `data_governance_tags` on a nested STRUCT field require an enforced contract and were not applied.") %}
+        {% endif %}
         {% set is_explicit_clear = raw_tags is defined and raw_tags is not none and ((raw_tags is mapping and (raw_tags | length) == 0) or (raw_tags is sequence and raw_tags is not mapping and raw_tags is not string and (raw_tags | length) == 0)) %}
         {% set ns = namespace(has_pt=false) %}
         {% if ('policy_tags' in col) and col['policy_tags'] is not none %}
@@ -296,9 +299,7 @@
             ) }}
           {%- endif -%}
         {%- elif '.' in col_name -%}
-          {{ exceptions.raise_compiler_error(
-            "Column '" ~ col_name ~ "' specifies `data_governance_tags` on a nested STRUCT field. BigQuery ALTER COLUMN DDL does not accept dotted paths; use REST tables.patch (or update_columns in dbt-bigquery 1.x) for nested leaves."
-          ) }}
+          {#-- ALTER COLUMN cannot reach STRUCT leaves; CREATE TABLE tags them under a contract. --#}
         {%- else -%}
           {%- if has_entries and ('policy_tags' in col) and col['policy_tags'] is not none -%}
             {%- set raw_pt = col['policy_tags'] -%}

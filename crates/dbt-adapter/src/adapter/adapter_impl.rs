@@ -3153,6 +3153,27 @@ impl AdapterImpl {
                                 .or_insert(rendered);
                         }
                     }
+                    if let Some(tags) = column
+                        .data_governance_tags
+                        .as_deref()
+                        .filter(|tags| !tags.is_empty())
+                    {
+                        let quote =
+                            |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+                        let tuples: Vec<_> = tags
+                            .iter()
+                            .map(|tag| format!("({}, {})", quote(&tag.key), quote(&tag.value)))
+                            .collect();
+                        let options =
+                            format!("options(data_governance_tags=[{}])", tuples.join(", "));
+                        rendered_constraints
+                            .entry(column.name.clone())
+                            .and_modify(|s| {
+                                s.push(' ');
+                                s.push_str(&options);
+                            })
+                            .or_insert(options);
+                    }
                 }
                 let nested_columns =
                     self.do_nest_column_data_types(columns_map, Some(rendered_constraints))?;
@@ -6595,6 +6616,7 @@ mod tests {
     use dbt_schemas::schemas::dbt_column::{DbtColumn, DbtColumnRef};
     use dbt_schemas::schemas::relations::base::ComponentName;
     use dbt_schemas::schemas::relations::{DEFAULT_RESOLVED_QUOTING, SNOWFLAKE_RESOLVED_QUOTING};
+    use dbt_schemas::schemas::serde::DataGovernanceTag;
     use dbt_yaml::Mapping;
 
     use minijinja::{Environment, State, Value};
@@ -8618,7 +8640,9 @@ mod tests {
                 ..Default::default()
             },
         );
-        let rendered = adapter.render_raw_columns_constraints(columns).unwrap();
+        let rendered = adapter
+            .render_raw_columns_constraints(columns)
+            .unwrap();
         assert_eq!(
             rendered,
             vec![
@@ -8702,6 +8726,54 @@ mod tests {
             vec![
                 "loaded_at datetime DEFAULT CURRENT_DATETIME()",
                 "status_code string DEFAULT \"-1\"",
+            ]
+        );
+    }
+
+    /// BigQuery `data_governance_tags` render after constraints, inside STRUCTs for nested leaves.
+    #[test]
+    fn test_render_raw_columns_constraints_bigquery_data_governance_tags() {
+        let adapter = AdapterImpl::new(engine(Bigquery), None);
+        let tag = |key: &str, value: &str| DataGovernanceTag {
+            key: key.to_string(),
+            value: value.to_string(),
+        };
+        let column = |name: &str, data_type: &str, tags: Option<Vec<DataGovernanceTag>>| {
+            (
+                name.to_string(),
+                DbtColumn {
+                    name: name.to_string(),
+                    data_type: Some(data_type.to_string()),
+                    data_governance_tags: tags,
+                    ..Default::default()
+                },
+            )
+        };
+        let mut email = column("email", "string", Some(vec![tag("p/data_class", "email")]));
+        email.1.constraints = vec![Constraint {
+            type_: ConstraintType::NotNull,
+            ..Default::default()
+        }];
+        let columns = IndexMap::from([
+            column("id", "int64", None),
+            email,
+            column("phone", "string", Some(vec![])),
+            column("address", "struct", None),
+            column("address.city", "string", None),
+            column(
+                "address.email",
+                "string",
+                Some(vec![tag("123/data_class", "email"), tag("p/q\"k", "b\\v")]),
+            ),
+        ]);
+
+        assert_eq!(
+            adapter.render_raw_columns_constraints(columns).unwrap(),
+            vec![
+                r#"id int64"#,
+                r#"email string not null options(data_governance_tags=[("p/data_class", "email")])"#,
+                r#"phone string"#,
+                r#"address struct<city string, email string options(data_governance_tags=[("123/data_class", "email"), ("p/q\"k", "b\\v")])>"#,
             ]
         );
     }
