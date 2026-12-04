@@ -677,13 +677,14 @@ fn parse_auth<'a>(
 /// Resolves the Snowflake application name reported on each session.
 ///
 /// The `application_name` profile field takes precedence, followed by the
-/// `DBT_APPLICATION_NAME` environment variable (ignored when empty),
-/// and finally the default `dbt`.
-fn resolve_application_name(profile_value: Option<&str>, env_value: Option<String>) -> String {
-    profile_value
-        .map(str::to_owned)
-        .or_else(|| env_value.filter(|value| !value.is_empty()))
-        .unwrap_or_else(|| APP_NAME.to_owned())
+/// `DBT_APPLICATION_NAME` environment variable, and finally the default `dbt`.
+/// An empty value on either side counts as not set.
+fn resolve_application_name<'a>(profile: Option<&'a str>, env: Option<&'a str>) -> &'a str {
+    profile
+        .into_iter()
+        .chain(env)
+        .find(|v| !v.is_empty())
+        .unwrap_or(APP_NAME)
 }
 
 fn apply_connection_args(
@@ -723,9 +724,10 @@ fn apply_connection_args(
             }?;
         }
     }
+    let env_application_name = std::env::var(APPLICATION_NAME_ENV_VAR).ok();
     let application_name = resolve_application_name(
         config.get_str("application_name"),
-        std::env::var(APPLICATION_NAME_ENV_VAR).ok(),
+        env_application_name.as_deref(),
     );
     builder.with_named_option(snowflake::APPLICATION_NAME, application_name)?;
 
@@ -947,26 +949,33 @@ mod tests {
 
     #[test]
     fn test_resolve_application_name_from_env() {
-        assert_eq!(
-            resolve_application_name(None, Some("env_app".to_owned())),
-            "env_app"
-        );
+        assert_eq!(resolve_application_name(None, Some("env_app")), "env_app");
     }
 
     #[test]
     fn test_resolve_application_name_ignores_empty_env() {
-        assert_eq!(
-            resolve_application_name(None, Some(String::new())),
-            APP_NAME
-        );
+        assert_eq!(resolve_application_name(None, Some("")), APP_NAME);
     }
 
     #[test]
     fn test_resolve_application_name_profile_overrides_env() {
         assert_eq!(
-            resolve_application_name(Some("custom_app"), Some("env_app".to_owned())),
+            resolve_application_name(Some("custom_app"), Some("env_app")),
             "custom_app"
         );
+    }
+
+    #[test]
+    fn test_resolve_application_name_empty_profile_uses_env() {
+        assert_eq!(
+            resolve_application_name(Some(""), Some("env_app")),
+            "env_app"
+        );
+    }
+
+    #[test]
+    fn test_resolve_application_name_empty_profile_and_env() {
+        assert_eq!(resolve_application_name(Some(""), Some("")), APP_NAME);
     }
 
     #[test]
