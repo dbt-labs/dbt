@@ -2670,17 +2670,25 @@ catalogs:
         use dbt_schemas::schemas::common::Versions;
         use dbt_schemas::schemas::dbt_column::{ColumnProperties, process_columns};
         use dbt_schemas::schemas::project::ModelConfig;
+        use dbt_schemas::schemas::serde::DataGovernanceTag;
 
         let model_cols: Vec<ColumnProperties> = dbt_yaml::from_str(
             r#"
 - name: email
   description: Customer email
   data_governance_tags:
-    my-project/data_class: email
+    key: my-project/data_class
+    value: email
 - name: ssn
   description: Customer SSN
   data_governance_tags:
-    my-project/data_class: ssn
+    key: my-project/data_class
+    value: ssn
+- name: phone
+  description: Customer phone
+  data_governance_tags:
+    key: my-project/data_class
+    value: phone
 "#,
         )
         .unwrap();
@@ -2694,7 +2702,11 @@ catalogs:
     - name: ssn
       description: Overridden SSN in v2
       data_governance_tags:
-        123456789012/classification: restricted_ssn
+        - key: 123456789012/classification
+          value: restricted_ssn
+    - name: phone
+      description: Cleared phone tag in v2
+      data_governance_tags: []
 "#,
             None,
             false,
@@ -2713,22 +2725,24 @@ catalogs:
 
         let email = resolved.iter().find(|c| c.name == "email").unwrap();
         assert_eq!(
-            email
-                .data_governance_tags
-                .as_ref()
-                .and_then(|m| m.get("my-project/data_class"))
-                .map(String::as_str),
-            Some("email")
+            email.data_governance_tags,
+            Some(vec![DataGovernanceTag {
+                key: "my-project/data_class".to_string(),
+                value: "email".to_string(),
+            }])
         );
 
         let ssn = resolved.iter().find(|c| c.name == "ssn").unwrap();
         assert_eq!(
-            ssn.data_governance_tags
-                .as_ref()
-                .and_then(|m| m.get("123456789012/classification"))
-                .map(String::as_str),
-            Some("restricted_ssn")
+            ssn.data_governance_tags,
+            Some(vec![DataGovernanceTag {
+                key: "123456789012/classification".to_string(),
+                value: "restricted_ssn".to_string(),
+            }])
         );
+
+        let phone = resolved.iter().find(|c| c.name == "phone").unwrap();
+        assert_eq!(phone.data_governance_tags, Some(Vec::new()));
     }
 }
 

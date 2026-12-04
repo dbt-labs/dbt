@@ -227,14 +227,19 @@ fn try_update_columns(columns: serde_json::Value) -> AdapterResult<CapturedUpdat
 
 #[test]
 fn data_governance_tags_alone_skips_adbc_execution() {
-    let captured = update_columns(json!({
-        "email": {
-            "name": "email",
-            "data_governance_tags": {"my-project/data_class": "email"}
-        }
-    }));
-    assert_eq!(captured.executions, 0);
-    assert!(captured.options.is_empty());
+    for raw_dgt in [
+        json!({"key": "my-project/data_class", "value": "email"}),
+        json!([{"key": "my-project/data_class", "value": "email"}]),
+    ] {
+        let captured = update_columns(json!({
+            "email": {
+                "name": "email",
+                "data_governance_tags": raw_dgt
+            }
+        }));
+        assert_eq!(captured.executions, 0);
+        assert!(captured.options.is_empty());
+    }
 }
 
 #[test]
@@ -244,7 +249,7 @@ fn data_governance_tags_with_description_sends_description_only() {
             "email": {
                 "name": "email",
                 "description": "Customer email",
-                "data_governance_tags": {"my-project/data_class": "email"}
+                "data_governance_tags": [{"key": "my-project/data_class", "value": "email"}]
             }
         }),
         json!({"email": "Customer email"}),
@@ -255,37 +260,44 @@ fn data_governance_tags_with_description_sends_description_only() {
 #[test]
 fn both_policy_tags_and_data_governance_tags_errors() {
     let tag = "projects/project/locations/us/taxonomies/taxonomy/policyTags/email";
-    let err = try_update_columns(json!({
-        "email": {
-            "name": "email",
-            "policy_tags": [tag],
-            "data_governance_tags": {"my-project/data_class": "email"}
-        }
-    }))
-    .unwrap_err();
-    assert_eq!(err.kind(), AdapterErrorKind::Configuration);
-    assert!(
-        err.message()
-            .contains("cannot specify both `policy_tags` and `data_governance_tags`"),
-        "unexpected error: {}",
-        err.message()
-    );
+    for raw_dgt in [
+        json!({"key": "my-project/data_class", "value": "email"}),
+        json!([{"key": "my-project/data_class", "value": "email"}]),
+    ] {
+        let err = try_update_columns(json!({
+            "email": {
+                "name": "email",
+                "policy_tags": [tag],
+                "data_governance_tags": raw_dgt
+            }
+        }))
+        .unwrap_err();
+        assert_eq!(err.kind(), AdapterErrorKind::Configuration);
+        assert!(
+            err.message()
+                .contains("cannot specify both `policy_tags` and `data_governance_tags`"),
+            "unexpected error: {}",
+            err.message()
+        );
+    }
 }
 
 #[test]
 fn policy_tags_with_empty_data_governance_tags_allowed() {
     let tag = "projects/project/locations/us/taxonomies/taxonomy/policyTags/email";
-    assert_update(
-        json!({
-            "email": {
-                "name": "email",
-                "policy_tags": [tag],
-                "data_governance_tags": {}
-            }
-        }),
-        json!({}),
-        json!({"email": [tag]}),
-    );
+    for empty_dgt in [json!([]), json!({})] {
+        assert_update(
+            json!({
+                "email": {
+                    "name": "email",
+                    "policy_tags": [tag],
+                    "data_governance_tags": empty_dgt
+                }
+            }),
+            json!({}),
+            json!({"email": [tag]}),
+        );
+    }
 }
 
 #[test]
@@ -294,7 +306,7 @@ fn mapping_valued_policy_tags_with_data_governance_tags_allowed() {
         "email": {
             "name": "email",
             "policy_tags": [{"masking_policy": "mask_email"}],
-            "data_governance_tags": {"my-project/data_class": "email"}
+            "data_governance_tags": [{"key": "my-project/data_class", "value": "email"}]
         }
     }));
     assert_eq!(captured.executions, 0);
@@ -306,7 +318,7 @@ fn blank_string_policy_tags_with_data_governance_tags_allowed() {
         "email": {
             "name": "email",
             "policy_tags": ["", "   "],
-            "data_governance_tags": {"my-project/data_class": "email"}
+            "data_governance_tags": [{"key": "my-project/data_class", "value": "email"}]
         }
     }));
     assert!(
@@ -322,7 +334,7 @@ fn empty_policy_tags_with_data_governance_tags_clears_legacy_policy_tags() {
             "email": {
                 "name": "email",
                 "policy_tags": [],
-                "data_governance_tags": {"my-project/data_class": "email"}
+                "data_governance_tags": [{"key": "my-project/data_class", "value": "email"}]
             }
         }),
         json!({}),

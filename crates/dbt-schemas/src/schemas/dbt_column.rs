@@ -16,8 +16,8 @@ use crate::schemas::{
     common::DimensionValidityParams,
     semantic_layer::semantic_manifest::SemanticLayerElementConfig,
     serde::{
-        StringOrArrayOfStrings, StringOrMap, deserialize_data_governance_tags,
-        policy_tags_from_scalar_or_list,
+        DataGovernanceTag, DataGovernanceTagOrList, StringOrArrayOfStrings, StringOrMap,
+        deserialize_data_governance_tags, policy_tags_from_scalar_or_list,
     },
 };
 
@@ -52,7 +52,8 @@ pub struct DbtColumn {
     #[serde(default)]
     pub tags: Vec<String>,
     pub policy_tags: Option<Vec<StringOrMap>>,
-    pub data_governance_tags: Option<IndexMap<String, String>>,
+    #[serde(default, deserialize_with = "deserialize_data_governance_tags")]
+    pub data_governance_tags: Option<Vec<DataGovernanceTag>>,
     pub classifiers: Option<Vec<String>>,
     pub databricks_tags: Option<IndexMap<String, YmlValue>>,
     pub column_mask: Option<ColumnMask>,
@@ -130,7 +131,8 @@ pub struct ColumnProperties {
     #[serde(default, deserialize_with = "policy_tags_from_scalar_or_list")]
     pub policy_tags: Option<Vec<StringOrMap>>,
     #[serde(default, deserialize_with = "deserialize_data_governance_tags")]
-    pub data_governance_tags: Option<IndexMap<String, String>>,
+    #[schemars(with = "Option<DataGovernanceTagOrList>")]
+    pub data_governance_tags: Option<Vec<DataGovernanceTag>>,
     pub classifiers: Option<Vec<String>>,
     pub databricks_tags: Option<IndexMap<String, YmlValue>>,
     pub column_mask: Option<ColumnMask>,
@@ -162,7 +164,8 @@ pub struct VersionColumnProperties {
     #[serde(default, deserialize_with = "policy_tags_from_scalar_or_list")]
     pub policy_tags: Option<Vec<StringOrMap>>,
     #[serde(default, deserialize_with = "deserialize_data_governance_tags")]
-    pub data_governance_tags: Option<IndexMap<String, String>>,
+    #[schemars(with = "Option<DataGovernanceTagOrList>")]
+    pub data_governance_tags: Option<Vec<DataGovernanceTag>>,
     pub classifiers: Option<Vec<String>>,
     pub databricks_tags: Option<IndexMap<String, YmlValue>>,
     pub column_mask: Option<ColumnMask>,
@@ -238,7 +241,8 @@ pub struct ColumnConfig {
     #[serde(default, deserialize_with = "policy_tags_from_scalar_or_list")]
     pub policy_tags: Option<Vec<StringOrMap>>,
     #[serde(default, deserialize_with = "deserialize_data_governance_tags")]
-    pub data_governance_tags: Option<IndexMap<String, String>>,
+    #[schemars(with = "Option<DataGovernanceTagOrList>")]
+    pub data_governance_tags: Option<Vec<DataGovernanceTag>>,
 }
 
 /// Represents column inheritance rules for a model version
@@ -616,54 +620,95 @@ policy_tags: governance.tags.PII
     }
 
     #[test]
-    fn test_column_properties_data_governance_tags_parses_map() {
-        let yaml = "\
+    fn test_column_properties_data_governance_tags_parses_single_dict_and_list() {
+        let single_yaml = "\
 name: email
 description: Customer email
 data_governance_tags:
-  my-project/data_class: email
+  key: my-project/data_class
+  value: email
 ";
-        let parsed: ColumnProperties = dbt_yaml::from_str(yaml).unwrap();
-        let tags = parsed
-            .data_governance_tags
-            .expect("data_governance_tags should deserialize");
-        assert_eq!(tags.len(), 1);
+        let parsed_single: ColumnProperties = dbt_yaml::from_str(single_yaml).unwrap();
         assert_eq!(
-            tags.get("my-project/data_class").map(String::as_str),
-            Some("email")
+            parsed_single.data_governance_tags,
+            Some(vec![DataGovernanceTag {
+                key: "my-project/data_class".to_string(),
+                value: "email".to_string(),
+            }])
+        );
+
+        let list_yaml = "\
+name: email
+data_governance_tags:
+  - key: my-project/data_class
+    value: email
+  - key: my-project/domain
+    value: marketing
+";
+        let parsed_list: ColumnProperties = dbt_yaml::from_str(list_yaml).unwrap();
+        assert_eq!(
+            parsed_list.data_governance_tags,
+            Some(vec![
+                DataGovernanceTag {
+                    key: "my-project/data_class".to_string(),
+                    value: "email".to_string(),
+                },
+                DataGovernanceTag {
+                    key: "my-project/domain".to_string(),
+                    value: "marketing".to_string(),
+                },
+            ])
         );
     }
 
     #[test]
-    fn test_column_properties_data_governance_tags_empty_map_preserved() {
-        let yaml = "\
-name: email
-data_governance_tags: {}
-";
-        let parsed: ColumnProperties = dbt_yaml::from_str(yaml).unwrap();
-        let tags = parsed
-            .data_governance_tags
-            .as_ref()
-            .expect("explicit empty map must remain Some(empty)");
-        assert!(tags.is_empty());
+    fn test_column_properties_data_governance_tags_empty_list_and_map_preserved() {
+        for yaml in [
+            "name: email\ndata_governance_tags: []\n",
+            "name: email\ndata_governance_tags: {}\n",
+        ] {
+            let parsed: ColumnProperties = dbt_yaml::from_str(yaml).unwrap();
+            let tags = parsed
+                .data_governance_tags
+                .as_ref()
+                .expect("explicit empty list/map must remain Some(empty)");
+            assert!(tags.is_empty());
 
-        let result = process_columns(Some(&vec![parsed]), None).unwrap();
-        assert_eq!(result[0].data_governance_tags, Some(IndexMap::new()));
+            let result = process_columns(Some(&vec![parsed]), None).unwrap();
+            assert_eq!(result[0].data_governance_tags, Some(Vec::new()));
+            let serialized = serde_json::to_value(&*result[0]).unwrap();
+            assert_eq!(serialized["data_governance_tags"], serde_json::json!([]));
+        }
     }
 
     #[test]
-    fn test_column_properties_data_governance_tags_rejects_non_map() {
-        let non_map_cases = [
-            "name: email\ndata_governance_tags:\n  - my-project/data_class\n",
+    fn test_column_properties_data_governance_tags_rejects_invalid_shapes_and_duplicates() {
+        let bad_top_level = [
             "name: email\ndata_governance_tags: email\n",
             "name: email\ndata_governance_tags: 123\n",
             "name: email\ndata_governance_tags: true\n",
         ];
-        for yaml in non_map_cases {
+        for yaml in bad_top_level {
+            let err = dbt_yaml::from_str::<ColumnProperties>(yaml).unwrap_err();
+            assert!(
+                err.to_string().contains("expected a {'key':"),
+                "unexpected error for {yaml:?}: {err}"
+            );
+        }
+
+        let bad_entry_cases = [
+            "name: email\ndata_governance_tags:\n  - my-project/data_class\n",
+            "name: email\ndata_governance_tags:\n  my-project/data_class: email\n",
+            "name: email\ndata_governance_tags:\n  key: my-project/data_class\n",
+            "name: email\ndata_governance_tags:\n  value: email\n",
+            "name: email\ndata_governance_tags:\n  key: my-project/data_class\n  value: email\n  extra: nope\n",
+            "name: email\ndata_governance_tags:\n  - key: my-project/data_class\n",
+        ];
+        for yaml in bad_entry_cases {
             let err = dbt_yaml::from_str::<ColumnProperties>(yaml).unwrap_err();
             assert!(
                 err.to_string()
-                    .contains("expected a mapping of {'<parent_id>/<tag_key>': '<tag_value>'}"),
+                    .contains("expected a mapping with exact keys 'key' and 'value'"),
                 "unexpected error for {yaml:?}: {err}"
             );
         }
@@ -671,7 +716,8 @@ data_governance_tags: {}
         let yaml_non_string_key = "\
 name: email
 data_governance_tags:
-  123: email
+  key: 123
+  value: email
 ";
         let err_key = dbt_yaml::from_str::<ColumnProperties>(yaml_non_string_key).unwrap_err();
         assert!(
@@ -684,7 +730,8 @@ data_governance_tags:
         let yaml_non_string_val = "\
 name: email
 data_governance_tags:
-  my-project/data_class: 42
+  key: my-project/data_class
+  value: 42
 ";
         let err_val = dbt_yaml::from_str::<ColumnProperties>(yaml_non_string_val).unwrap_err();
         assert!(
@@ -692,6 +739,22 @@ data_governance_tags:
                 .to_string()
                 .contains("expected a non-empty tag value short name string"),
             "unexpected error: {err_val}"
+        );
+
+        let yaml_duplicate_key = "\
+name: email
+data_governance_tags:
+  - key: my-project/data_class
+    value: email
+  - key: my-project/data_class
+    value: ssn
+";
+        let err_dup = dbt_yaml::from_str::<ColumnProperties>(yaml_duplicate_key).unwrap_err();
+        assert!(
+            err_dup
+                .to_string()
+                .contains("Duplicate `data_governance_tags` key 'my-project/data_class'"),
+            "unexpected error: {err_dup}"
         );
     }
 
@@ -701,15 +764,18 @@ data_governance_tags:
 name: email
 config:
   data_governance_tags:
-    my-project/data_class: pii
+    key: my-project/data_class
+    value: pii
 ";
         let yaml_both = "\
 name: ssn
 data_governance_tags:
-  my-project/data_class: ssn
+  - key: my-project/data_class
+    value: ssn
 config:
   data_governance_tags:
-    my-project/data_class: public
+    key: my-project/data_class
+    value: public
 ";
         let col_cfg: ColumnProperties = dbt_yaml::from_str(yaml_config_only).unwrap();
         let col_both: ColumnProperties = dbt_yaml::from_str(yaml_both).unwrap();
@@ -717,32 +783,44 @@ config:
 
         let result = process_columns(Some(&vec![col_cfg, col_both, col_plain]), None).unwrap();
         assert_eq!(
-            result[0]
-                .data_governance_tags
-                .as_ref()
-                .and_then(|m| m.get("my-project/data_class"))
-                .map(String::as_str),
-            Some("pii")
+            result[0].data_governance_tags,
+            Some(vec![DataGovernanceTag {
+                key: "my-project/data_class".to_string(),
+                value: "pii".to_string(),
+            }])
         );
         assert_eq!(
-            result[1]
-                .data_governance_tags
-                .as_ref()
-                .and_then(|m| m.get("my-project/data_class"))
-                .map(String::as_str),
-            Some("ssn")
+            result[1].data_governance_tags,
+            Some(vec![DataGovernanceTag {
+                key: "my-project/data_class".to_string(),
+                value: "ssn".to_string(),
+            }])
         );
         assert!(result[2].data_governance_tags.is_none());
     }
 
     #[test]
-    fn test_dbt_column_serialize_omits_none_data_governance_tags() {
-        let col = make_col("id", "Primary key");
-        let processed = process_columns(Some(&vec![col]), None).unwrap();
-        let serialized = serde_json::to_value(&*processed[0]).unwrap();
+    fn test_dbt_column_serialize_omits_none_and_normalizes_to_list() {
+        let col_plain = make_col("id", "Primary key");
+        let col_tagged: ColumnProperties = dbt_yaml::from_str(
+            "\
+name: email
+data_governance_tags:
+  key: my-project/data_class
+  value: email
+",
+        )
+        .unwrap();
+        let processed = process_columns(Some(&vec![col_plain, col_tagged]), None).unwrap();
+        let serialized_plain = serde_json::to_value(&*processed[0]).unwrap();
         assert!(
-            serialized.get("data_governance_tags").is_none(),
+            serialized_plain.get("data_governance_tags").is_none(),
             "None data_governance_tags should be omitted from serialized output"
+        );
+        let serialized_tagged = serde_json::to_value(&*processed[1]).unwrap();
+        assert_eq!(
+            serialized_tagged["data_governance_tags"],
+            serde_json::json!([{"key": "my-project/data_class", "value": "email"}])
         );
     }
 
@@ -751,18 +829,19 @@ config:
         let yaml = "\
 name: email
 data_governance_tags:
-  123456789012/classification: email
+  key: 123456789012/classification
+  value: email
 ";
         let version_col: VersionColumnProperties = dbt_yaml::from_str(yaml).unwrap();
         let col = version_col
             .to_column_properties()
             .expect("named version column should convert");
-        let tags = col
-            .data_governance_tags
-            .expect("data_governance_tags should survive to_column_properties");
         assert_eq!(
-            tags.get("123456789012/classification").map(String::as_str),
-            Some("email")
+            col.data_governance_tags,
+            Some(vec![DataGovernanceTag {
+                key: "123456789012/classification".to_string(),
+                value: "email".to_string(),
+            }])
         );
     }
 }

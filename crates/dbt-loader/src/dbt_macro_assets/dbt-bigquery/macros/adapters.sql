@@ -171,7 +171,7 @@
       {% for col_name in filtered_columns %}
         {% set col = filtered_columns[col_name] %}
         {% set raw_tags = col['data_governance_tags'] if ('data_governance_tags' in col) else none %}
-        {% set is_explicit_clear = raw_tags is defined and raw_tags is not none and raw_tags is mapping and (raw_tags | length) == 0 %}
+        {% set is_explicit_clear = raw_tags is defined and raw_tags is not none and ((raw_tags is mapping and (raw_tags | length) == 0) or (raw_tags is sequence and raw_tags is not mapping and raw_tags is not string and (raw_tags | length) == 0)) %}
         {% set ns = namespace(has_pt=false) %}
         {% if ('policy_tags' in col) and col['policy_tags'] is not none %}
           {% set raw_pt = col['policy_tags'] %}
@@ -190,7 +190,7 @@
             {% do comment_columns.update({col_name: col}) %}
           {% else %}
             {% do remaining_dg_cols.update({col_name: col}) %}
-            {#-- FR-5: explicit `{}` clear without a description or policy_tags must not
+            {#-- FR-5: explicit `[]` / `{}` clear without a description or policy_tags must not
                  clobber an existing BigQuery column description with `""`. --#}
             {% if has_desc %}
               {% do comment_columns.update({col_name: col}) %}
@@ -268,12 +268,16 @@
     {%- set col = column_dict[col_name] -%}
     {%- set raw_tags = col['data_governance_tags'] if ('data_governance_tags' in col) else none -%}
     {%- if raw_tags is defined and raw_tags is not none -%}
-      {%- if raw_tags is not mapping -%}
+      {%- if raw_tags is mapping -%}
+        {%- set tag_entries = [] if (raw_tags | length) == 0 else [raw_tags] -%}
+      {%- elif raw_tags is sequence and raw_tags is not string -%}
+        {%- set tag_entries = raw_tags -%}
+      {%- else -%}
         {{ exceptions.raise_compiler_error(
-          "Invalid `data_governance_tags` for column '" ~ col_name ~ "': expected a mapping of {'<parent_id>/<tag_key>': '<tag_value>'}."
+          "Invalid `data_governance_tags` for column '" ~ col_name ~ "': expected a {'key': '<parent_id>/<tag_key>', 'value': '<tag_value>'} mapping or a list of such mappings."
         ) }}
       {%- endif -%}
-      {%- set has_entries = (raw_tags | length) > 0 -%}
+      {%- set has_entries = (tag_entries | length) > 0 -%}
       {%- if relation.type != 'table' -%}
         {%- if has_entries -%}
           {{ exceptions.raise_compiler_error(
@@ -315,7 +319,15 @@
             {%- endif -%}
           {%- endif -%}
           {%- set tuples = [] -%}
-          {%- for tag_key, tag_value in raw_tags.items() -%}
+          {%- set seen_keys = [] -%}
+          {%- for entry in tag_entries -%}
+            {%- if entry is not mapping or (entry | length) != 2 or ('key' not in entry) or ('value' not in entry) -%}
+              {{ exceptions.raise_compiler_error(
+                "Invalid `data_governance_tags` entry for column '" ~ col_name ~ "': expected a mapping with exact keys 'key' and 'value' (e.g. {'key': 'my-project/data_class', 'value': 'email'})."
+              ) }}
+            {%- endif -%}
+            {%- set tag_key = entry['key'] -%}
+            {%- set tag_value = entry['value'] -%}
             {%- if tag_key is not string -%}
               {{ exceptions.raise_compiler_error(
                 "Invalid `data_governance_tags` key for column '" ~ col_name ~ "': expected string in '<parent_id>/<tag_key>' format."
@@ -328,6 +340,12 @@
                 "Invalid `data_governance_tags` key '" ~ tag_key ~ "' for column '" ~ col_name ~ "': expected '<parent_id>/<tag_key>' (e.g. 'my-project/data_class' or '123456789/data_class') with no whitespace."
               ) }}
             {%- endif -%}
+            {%- if tag_key in seen_keys -%}
+              {{ exceptions.raise_compiler_error(
+                "Duplicate `data_governance_tags` key '" ~ tag_key ~ "' for column '" ~ col_name ~ "': each tag key may only be specified once per column."
+              ) }}
+            {%- endif -%}
+            {%- do seen_keys.append(tag_key) -%}
             {%- if tag_value is not string or (tag_value | trim | length) == 0 or (tag_value | trim) != tag_value -%}
               {{ exceptions.raise_compiler_error(
                 "Invalid `data_governance_tags` value for key '" ~ tag_key ~ "' on column '" ~ col_name ~ "': expected a non-empty tag value short name string without leading or trailing whitespace."

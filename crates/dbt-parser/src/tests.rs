@@ -2866,50 +2866,79 @@ mod tests {
     #[test]
     fn test_column_data_governance_tags_jinja_templating() {
         use dbt_schemas::schemas::dbt_column::ColumnProperties;
+        use dbt_schemas::schemas::serde::DataGovernanceTag;
 
         let (env, _sql_resources, _init_cfg) = setup_test_env();
         let mut ctx: BTreeMap<String, Value> = BTreeMap::new();
-        ctx.insert(
-            "dg_tag_key".to_string(),
-            Value::from("my-project/data_classification"),
-        );
+        ctx.insert("project_id".to_string(), Value::from("my-project"));
         ctx.insert("dg_tag_value".to_string(), Value::from("ssn"));
         ctx.insert("email_tag_value".to_string(), Value::from("email"));
         let listeners: Vec<Rc<dyn minijinja::listener::RenderingEventListener>> = Vec::new();
 
-        // Static key, dynamic Jinja value
-        let static_key_yaml = r#"
+        // Single-dict form: Jinja interpolation works natively in BOTH `key` and `value`
+        let single_dict_yaml = r#"
 name: email
 data_governance_tags:
-  my-project/data_classification: "{{ email_tag_value }}"
+  key: "{{ project_id }}/data_classification"
+  value: "{{ email_tag_value }}"
 "#;
-        let val: dbt_yaml::Value = dbt_yaml::from_str(static_key_yaml).unwrap();
+        let val: dbt_yaml::Value = dbt_yaml::from_str(single_dict_yaml).unwrap();
         let col: ColumnProperties = dbt_jinja_utils::serde::into_typed_with_jinja(
             val, false, &env, &ctx, &listeners, None, false,
         )
-        .expect("static key with Jinja value should parse");
-        let tags = col.data_governance_tags.expect("tags should be present");
+        .expect("single-dict with Jinja in key and value should parse");
         assert_eq!(
-            tags.get("my-project/data_classification")
-                .map(String::as_str),
-            Some("email")
+            col.data_governance_tags,
+            Some(vec![DataGovernanceTag {
+                key: "my-project/data_classification".to_string(),
+                value: "email".to_string(),
+            }])
         );
 
-        // Dynamic Jinja key AND value via native dict expression
-        let dynamic_dict_yaml = r#"
+        // List form: multiple entries with Jinja in both `key` and `value`
+        let list_yaml = r#"
 name: ssn
-data_governance_tags: "{{ {dg_tag_key: dg_tag_value} }}"
+data_governance_tags:
+  - key: "{{ project_id }}/data_classification"
+    value: "{{ dg_tag_value }}"
+  - key: "{{ project_id }}/domain"
+    value: finance
 "#;
-        let val: dbt_yaml::Value = dbt_yaml::from_str(dynamic_dict_yaml).unwrap();
+        let val: dbt_yaml::Value = dbt_yaml::from_str(list_yaml).unwrap();
         let col: ColumnProperties = dbt_jinja_utils::serde::into_typed_with_jinja(
             val, false, &env, &ctx, &listeners, None, false,
         )
-        .expect("dynamic Jinja dict expression should parse");
-        let tags = col.data_governance_tags.expect("tags should be present");
+        .expect("list form with Jinja in key and value should parse");
         assert_eq!(
-            tags.get("my-project/data_classification")
-                .map(String::as_str),
-            Some("ssn")
+            col.data_governance_tags,
+            Some(vec![
+                DataGovernanceTag {
+                    key: "my-project/data_classification".to_string(),
+                    value: "ssn".to_string(),
+                },
+                DataGovernanceTag {
+                    key: "my-project/domain".to_string(),
+                    value: "finance".to_string(),
+                },
+            ])
+        );
+
+        // Whole-field Jinja expression returning a dict or list also parses
+        let expr_yaml = r#"
+name: dynamic_col
+data_governance_tags: "{{ [{'key': project_id ~ '/data_classification', 'value': dg_tag_value}] }}"
+"#;
+        let val: dbt_yaml::Value = dbt_yaml::from_str(expr_yaml).unwrap();
+        let col: ColumnProperties = dbt_jinja_utils::serde::into_typed_with_jinja(
+            val, false, &env, &ctx, &listeners, None, false,
+        )
+        .expect("whole-field Jinja list expression should parse");
+        assert_eq!(
+            col.data_governance_tags,
+            Some(vec![DataGovernanceTag {
+                key: "my-project/data_classification".to_string(),
+                value: "ssn".to_string(),
+            }])
         );
     }
 }

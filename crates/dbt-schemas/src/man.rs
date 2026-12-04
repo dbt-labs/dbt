@@ -343,5 +343,22 @@ mod tests {
                 "{definition} JSON schema must include `data_governance_tags`"
             );
         }
+
+        let Schema::Object(tag_schema) = &root.definitions["DataGovernanceTag"] else {
+            panic!("DataGovernanceTag must be an object schema");
+        };
+        let tag_obj = tag_schema
+            .object
+            .as_ref()
+            .expect("DataGovernanceTag must define object properties");
+        assert!(tag_obj.properties.contains_key("key"));
+        assert!(tag_obj.properties.contains_key("value"));
+        assert!(tag_obj.required.contains("key"));
+        assert!(tag_obj.required.contains("value"));
+
+        assert!(
+            root.definitions.contains_key("DataGovernanceTagOrList"),
+            "JSON schema must define DataGovernanceTagOrList union"
+        );
     }
 }

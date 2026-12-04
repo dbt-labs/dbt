@@ -327,9 +327,16 @@ fn column_dict(columns: BTreeMap<&str, Value>) -> Value {
     Value::from_serialize(columns)
 }
 
-fn tag_map(entries: &[(&str, &str)]) -> Value {
-    let map: BTreeMap<&str, &str> = entries.iter().copied().collect();
-    Value::from_serialize(map)
+fn tag_entry(key: &str, value: &str) -> Value {
+    Value::from_serialize(BTreeMap::from([("key", key), ("value", value)]))
+}
+
+fn tag_list(entries: &[(&str, &str)]) -> Value {
+    let items: Vec<BTreeMap<&str, &str>> = entries
+        .iter()
+        .map(|(k, v)| BTreeMap::from([("key", *k), ("value", *v)]))
+        .collect();
+    Value::from_serialize(items)
 }
 
 #[test]
@@ -345,18 +352,19 @@ fn data_governance_tags_empty_when_no_column_declares_tags() {
 
 #[test]
 fn data_governance_tags_alter_batches_multiple_columns_and_skips_untagged() {
+    // Exercise both single-dict `{key, value}` and canonical list `[{key, value}]` forms.
     let email = Value::from_serialize(BTreeMap::from([
         ("data_type", Value::from("STRING")),
         (
             "data_governance_tags",
-            tag_map(&[("my-project/data_class", "email")]),
+            tag_entry("my-project/data_class", "email"),
         ),
     ]));
     let ssn = Value::from_serialize(BTreeMap::from([
         ("data_type", Value::from("STRING")),
         (
             "data_governance_tags",
-            tag_map(&[("94408448616/data_class", "ssn")]),
+            tag_list(&[("94408448616/data_class", "ssn")]),
         ),
     ]));
     let plain = Value::from_serialize(BTreeMap::from([(
@@ -398,31 +406,36 @@ fn data_governance_tags_alter_batches_multiple_columns_and_skips_untagged() {
 }
 
 #[test]
-fn data_governance_tags_empty_map_clears_column_tags() {
-    let cleared = Value::from_serialize(BTreeMap::from([("data_governance_tags", tag_map(&[]))]));
-    let rendered = render_governance_tags(
-        RelationType::Table,
-        column_dict(BTreeMap::from([("email", cleared)])),
-    )
-    .expect("empty mapping should emit clear clause");
-    assert!(
-        rendered
-            .trim()
-            .contains("alter column `email` set options (data_governance_tags=[])"),
-        "expected empty tuple array, got: {rendered}"
-    );
+fn data_governance_tags_empty_list_or_map_clears_column_tags() {
+    for empty_val in [
+        tag_list(&[]),
+        Value::from_serialize(BTreeMap::<&str, &str>::new()),
+    ] {
+        let cleared = Value::from_serialize(BTreeMap::from([("data_governance_tags", empty_val)]));
+        let rendered = render_governance_tags(
+            RelationType::Table,
+            column_dict(BTreeMap::from([("email", cleared)])),
+        )
+        .expect("empty list or mapping should emit clear clause");
+        assert!(
+            rendered
+                .trim()
+                .contains("alter column `email` set options (data_governance_tags=[])"),
+            "expected empty tuple array, got: {rendered}"
+        );
+    }
 }
 
 #[test]
 fn data_governance_tags_escapes_string_literals() {
     let email = Value::from_serialize(BTreeMap::from([(
         "data_governance_tags",
-        tag_map(&[("my-project/data_class", "say \"hi\"\\\nline2\r")]),
+        tag_list(&[("my-project/data_class", "say \"hi\"\\\nline2\r")]),
     )]));
     // Use an interior newline/CR so leading/trailing whitespace validation passes.
     let email_interior = Value::from_serialize(BTreeMap::from([(
         "data_governance_tags",
-        tag_map(&[("my-project/data_class", "say \"hi\"\\\nline2\rline3")]),
+        tag_list(&[("my-project/data_class", "say \"hi\"\\\nline2\rline3")]),
     )]));
     let err_trailing = render_governance_tags(
         RelationType::Table,
@@ -446,7 +459,7 @@ fn data_governance_tags_escapes_string_literals() {
 fn data_governance_tags_rejects_views_and_materialized_views() {
     let email = Value::from_serialize(BTreeMap::from([(
         "data_governance_tags",
-        tag_map(&[("my-project/data_class", "email")]),
+        tag_list(&[("my-project/data_class", "email")]),
     )]));
     for rel_type in [
         RelationType::View,
@@ -482,7 +495,7 @@ fn data_governance_tags_rejects_struct_parent_and_nested_dotted_path() {
             ("data_type", Value::from(dtype)),
             (
                 "data_governance_tags",
-                tag_map(&[("my-project/data_class", "pii")]),
+                tag_list(&[("my-project/data_class", "pii")]),
             ),
         ]));
         let err_struct = render_governance_tags(
@@ -500,7 +513,7 @@ fn data_governance_tags_rejects_struct_parent_and_nested_dotted_path() {
         ("data_type", Value::from("STRING")),
         (
             "data_governance_tags",
-            tag_map(&[("my-project/data_class", "email")]),
+            tag_list(&[("my-project/data_class", "email")]),
         ),
     ]));
     let err_nested = render_governance_tags(
@@ -523,7 +536,7 @@ fn data_governance_tags_rejects_mutual_exclusivity_with_policy_tags() {
         ),
         (
             "data_governance_tags",
-            tag_map(&[("my-project/data_class", "email")]),
+            tag_list(&[("my-project/data_class", "email")]),
         ),
     ]));
     let err = render_governance_tags(
@@ -545,7 +558,7 @@ fn data_governance_tags_rejects_mutual_exclusivity_with_policy_tags() {
         ),
         (
             "data_governance_tags",
-            tag_map(&[("my-project/data_class", "email")]),
+            tag_list(&[("my-project/data_class", "email")]),
         ),
     ]));
     let ok = render_governance_tags(
@@ -557,10 +570,10 @@ fn data_governance_tags_rejects_mutual_exclusivity_with_policy_tags() {
 }
 
 #[test]
-fn data_governance_tags_forwards_multi_entry_mapping_without_truncation() {
+fn data_governance_tags_forwards_multi_entry_list_without_truncation() {
     let col = Value::from_serialize(BTreeMap::from([(
         "data_governance_tags",
-        tag_map(&[
+        tag_list(&[
             ("my-project/data_class", "email"),
             ("my-project/domain", "marketing"),
         ]),
@@ -569,13 +582,13 @@ fn data_governance_tags_forwards_multi_entry_mapping_without_truncation() {
         RelationType::Table,
         column_dict(BTreeMap::from([("email", col)])),
     )
-    .expect("multi-entry tag map must forward all entries");
+    .expect("multi-entry tag list must forward all entries");
     assert!(rendered.contains(r#"("my-project/data_class", "email")"#));
     assert!(rendered.contains(r#"("my-project/domain", "marketing")"#));
 }
 
 #[test]
-fn data_governance_tags_rejects_invalid_keys_values_and_types() {
+fn data_governance_tags_rejects_invalid_keys_values_shapes_and_duplicates() {
     let invalid_cases = [
         ("my-project", "email", "expected '<parent_id>/<tag_key>'"),
         ("a/b/c", "email", "expected '<parent_id>/<tag_key>'"),
@@ -595,7 +608,7 @@ fn data_governance_tags_rejects_invalid_keys_values_and_types() {
     for (key, value, expected) in invalid_cases {
         let col = Value::from_serialize(BTreeMap::from([(
             "data_governance_tags",
-            tag_map(&[(key, value)]),
+            tag_list(&[(key, value)]),
         )]));
         let err = render_governance_tags(
             RelationType::Table,
@@ -608,18 +621,65 @@ fn data_governance_tags_rejects_invalid_keys_values_and_types() {
         );
     }
 
-    let bad_type = Value::from_serialize(BTreeMap::from([(
+    // Scalar top-level value rejected
+    let bad_scalar = Value::from_serialize(BTreeMap::from([(
         "data_governance_tags",
-        Value::from_serialize(vec!["my-project/data_class"]),
+        Value::from("my-project/data_class"),
     )]));
-    let err_type = render_governance_tags(
+    let err_scalar = render_governance_tags(
         RelationType::Table,
-        column_dict(BTreeMap::from([("email", bad_type)])),
+        column_dict(BTreeMap::from([("email", bad_scalar)])),
     )
-    .expect_err("non-mapping data_governance_tags must fail");
+    .expect_err("scalar data_governance_tags must fail");
     assert!(
-        err_type.to_string().contains("expected a mapping"),
-        "unexpected error: {err_type}"
+        err_scalar.to_string().contains("expected a {'key':"),
+        "unexpected error: {err_scalar}"
+    );
+
+    // Malformed entries: non-mapping list element, missing key/value, extra key, arbitrary map
+    let bad_entries = [
+        Value::from_serialize(vec!["my-project/data_class"]),
+        Value::from_serialize(BTreeMap::from([("key", "my-project/data_class")])),
+        Value::from_serialize(BTreeMap::from([("value", "email")])),
+        Value::from_serialize(BTreeMap::from([
+            ("key", "my-project/data_class"),
+            ("value", "email"),
+            ("extra", "nope"),
+        ])),
+        Value::from_serialize(BTreeMap::from([("my-project/data_class", "email")])),
+    ];
+    for bad in bad_entries {
+        let col = Value::from_serialize(BTreeMap::from([("data_governance_tags", bad)]));
+        let err = render_governance_tags(
+            RelationType::Table,
+            column_dict(BTreeMap::from([("email", col)])),
+        )
+        .expect_err("malformed entry must fail");
+        assert!(
+            err.to_string()
+                .contains("expected a mapping with exact keys 'key' and 'value'"),
+            "unexpected error: {err}"
+        );
+    }
+
+    // Duplicate tag keys in a list must be rejected
+    let dup_col = Value::from_serialize(BTreeMap::from([(
+        "data_governance_tags",
+        tag_list(&[
+            ("my-project/data_class", "email"),
+            ("my-project/data_class", "ssn"),
+        ]),
+    )]));
+    let err_dup = render_governance_tags(
+        RelationType::Table,
+        column_dict(BTreeMap::from([("email", dup_col)])),
+    )
+    .expect_err("duplicate tag keys in list must fail");
+    assert!(
+        err_dup
+            .to_string()
+            .contains("Duplicate `data_governance_tags` key 'my-project/data_class'"),
+        "unexpected error: {err_dup}"
     );
 }
 
@@ -663,7 +723,7 @@ fn data_governance_tags_persist_docs_rejects_struct_parent_without_yaml_data_typ
                 "profile",
                 Value::from_serialize(BTreeMap::from([(
                     "data_governance_tags",
-                    tag_map(&[("my-project/data_class", "pii")]),
+                    tag_list(&[("my-project/data_class", "pii")]),
                 )])),
             ),
             (
@@ -755,7 +815,7 @@ fn data_governance_tags_persist_docs_clears_before_policy_tags_on_rollback() {
                             "projects/p/locations/us/taxonomies/1/policyTags/2",
                         ]),
                     ),
-                    ("data_governance_tags", tag_map(&[])),
+                    ("data_governance_tags", tag_list(&[])),
                 ])),
             ),
             // Sibling column updated via post-update DDL.
@@ -763,7 +823,7 @@ fn data_governance_tags_persist_docs_clears_before_policy_tags_on_rollback() {
                 "email",
                 Value::from_serialize(BTreeMap::from([(
                     "data_governance_tags",
-                    tag_map(&[("my-project/data_class", "email")]),
+                    tag_list(&[("my-project/data_class", "email")]),
                 )])),
             ),
         ])),
@@ -832,7 +892,7 @@ fn data_governance_tags_persist_docs_skips_ddl_under_dbt_1x() {
             "email",
             Value::from_serialize(BTreeMap::from([(
                 "data_governance_tags",
-                tag_map(&[("my-project/data_class", "email")]),
+                tag_list(&[("my-project/data_class", "email")]),
             )])),
         )])),
     )]));
@@ -876,7 +936,7 @@ fn data_governance_tags_allows_bare_mapping_policy_tags() {
         ),
         (
             "data_governance_tags",
-            tag_map(&[("my-project/data_class", "email")]),
+            tag_list(&[("my-project/data_class", "email")]),
         ),
     ]));
     let ok = render_governance_tags(
@@ -889,77 +949,82 @@ fn data_governance_tags_allows_bare_mapping_policy_tags() {
 
 #[test]
 fn data_governance_tags_persist_docs_explicit_clear_only_skips_update_columns() {
-    let harness = build_harness();
-    let config = Arc::new(MockJinjaObject::new());
-    config.on("persist_relation_docs", |_| Ok(Value::from(false)));
-    config.on("persist_column_docs", |_| Ok(Value::from(true)));
-    harness.mock().on("get_columns_in_relation", |_| {
-        Ok(Value::from(vec![mock_bq_column(&["email"])]))
-    });
-    harness.mock().on("quote", |args| {
-        Ok(Value::from(format!(
-            "`{}`",
-            args[0].as_str().expect("column name")
-        )))
-    });
-    harness
-        .mock()
-        .on("update_columns", |_| Ok(Value::UNDEFINED));
-    harness.mock().on("execute", |_| {
-        Ok(Value::from_serialize(("SUCCESS", Vec::<Value>::new())))
-    });
+    for empty_val in [
+        tag_list(&[]),
+        Value::from_serialize(BTreeMap::<&str, &str>::new()),
+    ] {
+        let harness = build_harness();
+        let config = Arc::new(MockJinjaObject::new());
+        config.on("persist_relation_docs", |_| Ok(Value::from(false)));
+        config.on("persist_column_docs", |_| Ok(Value::from(true)));
+        harness.mock().on("get_columns_in_relation", |_| {
+            Ok(Value::from(vec![mock_bq_column(&["email"])]))
+        });
+        harness.mock().on("quote", |args| {
+            Ok(Value::from(format!(
+                "`{}`",
+                args[0].as_str().expect("column name")
+            )))
+        });
+        harness
+            .mock()
+            .on("update_columns", |_| Ok(Value::UNDEFINED));
+        harness.mock().on("execute", |_| {
+            Ok(Value::from_serialize(("SUCCESS", Vec::<Value>::new())))
+        });
 
-    // Simulates DbtColumn with omitted description (serialized as "") and explicit clear `{}`.
-    let model = Value::from_serialize(BTreeMap::from([(
-        "columns",
-        column_dict(BTreeMap::from([(
-            "email",
-            Value::from_serialize(BTreeMap::from([
-                ("description", Value::from("")),
-                ("data_governance_tags", tag_map(&[])),
-            ])),
-        )])),
-    )]));
-    let relation = harness.relation(
-        "test-db",
-        "test_schema",
-        "customers",
-        Some(RelationType::Table),
-    );
-    let ctx = BTreeMap::from([
-        (
-            "relation".to_string(),
-            RelationObject::new(relation).into_value(),
-        ),
-        ("model".to_string(), model),
-        ("config".to_string(), Value::from_dyn_object(config)),
-        ("dbt_version".to_string(), Value::from("2.0.0")),
-        ("execute".to_string(), Value::from(true)),
-    ]);
+        // Simulates DbtColumn with omitted description (serialized as "") and explicit clear `[]`/`{}`.
+        let model = Value::from_serialize(BTreeMap::from([(
+            "columns",
+            column_dict(BTreeMap::from([(
+                "email",
+                Value::from_serialize(BTreeMap::from([
+                    ("description", Value::from("")),
+                    ("data_governance_tags", empty_val),
+                ])),
+            )])),
+        )]));
+        let relation = harness.relation(
+            "test-db",
+            "test_schema",
+            "customers",
+            Some(RelationType::Table),
+        );
+        let ctx = BTreeMap::from([
+            (
+                "relation".to_string(),
+                RelationObject::new(relation).into_value(),
+            ),
+            ("model".to_string(), model),
+            ("config".to_string(), Value::from_dyn_object(config)),
+            ("dbt_version".to_string(), Value::from("2.0.0")),
+            ("execute".to_string(), Value::from(true)),
+        ]);
 
-    harness
-        .render(
-            "{{ bigquery__persist_docs(relation, model, false, true) }}",
-            ctx,
-        )
-        .expect("explicit clear-only persist_docs should succeed");
+        harness
+            .render(
+                "{{ bigquery__persist_docs(relation, model, false, true) }}",
+                ctx,
+            )
+            .expect("explicit clear-only persist_docs should succeed");
 
-    // Must NOT call update_columns (would clobber existing BQ description with "").
-    harness
-        .mock()
-        .observed_calls()
-        .assert_not_called("update_columns");
-    let calls = harness.mock().observed_calls();
-    let exec_call = calls
-        .to("execute")
-        .next()
-        .expect("ALTER TABLE clear DDL should execute");
-    assert!(
-        exec_call
-            .args
-            .first()
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .contains("alter column `email` set options (data_governance_tags=[])")
-    );
+        // Must NOT call update_columns (would clobber existing BQ description with "").
+        harness
+            .mock()
+            .observed_calls()
+            .assert_not_called("update_columns");
+        let calls = harness.mock().observed_calls();
+        let exec_call = calls
+            .to("execute")
+            .next()
+            .expect("ALTER TABLE clear DDL should execute");
+        assert!(
+            exec_call
+                .args
+                .first()
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .contains("alter column `email` set options (data_governance_tags=[])")
+        );
+    }
 }

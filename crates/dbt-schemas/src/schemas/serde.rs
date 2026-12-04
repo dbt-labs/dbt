@@ -517,37 +517,110 @@ where
     }
 }
 
-/// Deserializes column-level `data_governance_tags` as a string-to-string mapping,
-/// preserving an explicit empty map `{}` (clear signal) while returning actionable
-/// PRD-aligned guidance on non-mapping YAML shapes or non-string keys/values.
+/// A single BigQuery column-level data governance tag (`key` + `value`).
+///
+/// `key` is the namespaced Resource Manager tag key (`<parent_id>/<tag_key_short_name>`),
+/// and `value` is the leaf tag value short name (e.g. `email`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, DbtSchema)]
+pub struct DataGovernanceTag {
+    pub key: String,
+    pub value: String,
+}
+
+/// JSON Schema helper advertising that `data_governance_tags` accepts either a single
+/// `{key, value}` mapping or a list of `{key, value}` mappings (including `[]` to clear).
+#[derive(Debug, Clone, Serialize, UntaggedEnumDeserialize, PartialEq, Eq, DbtSchema)]
+#[serde(untagged)]
+pub enum DataGovernanceTagOrList {
+    Single(DataGovernanceTag),
+    List(Vec<DataGovernanceTag>),
+}
+
+fn parse_data_governance_tag_entry<E: de::Error>(raw: YmlValue) -> Result<DataGovernanceTag, E> {
+    let YmlValue::Mapping(map, _) = raw else {
+        return Err(E::custom(
+            "Invalid `data_governance_tags` entry: expected a mapping with exact keys 'key' and 'value' (e.g. {'key': 'my-project/data_class', 'value': 'email'}).",
+        ));
+    };
+
+    if map.len() != 2 {
+        return Err(E::custom(
+            "Invalid `data_governance_tags` entry: expected a mapping with exact keys 'key' and 'value' (e.g. {'key': 'my-project/data_class', 'value': 'email'}).",
+        ));
+    }
+
+    let mut key_val: Option<YmlValue> = None;
+    let mut val_val: Option<YmlValue> = None;
+    for (k, v) in map {
+        match k {
+            YmlValue::String(ref name, _) if name == "key" => key_val = Some(v),
+            YmlValue::String(ref name, _) if name == "value" => val_val = Some(v),
+            _ => {
+                return Err(E::custom(
+                    "Invalid `data_governance_tags` entry: expected a mapping with exact keys 'key' and 'value' (e.g. {'key': 'my-project/data_class', 'value': 'email'}).",
+                ));
+            }
+        }
+    }
+
+    let (Some(raw_key), Some(raw_val)) = (key_val, val_val) else {
+        return Err(E::custom(
+            "Invalid `data_governance_tags` entry: expected a mapping with exact keys 'key' and 'value' (e.g. {'key': 'my-project/data_class', 'value': 'email'}).",
+        ));
+    };
+
+    let YmlValue::String(key, _) = raw_key else {
+        return Err(E::custom(
+            "Invalid `data_governance_tags` 'key': expected string in '<parent_id>/<tag_key>' format (e.g. 'my-project/data_class' or '123456789/data_class').",
+        ));
+    };
+    let YmlValue::String(value, _) = raw_val else {
+        return Err(E::custom(format!(
+            "Invalid `data_governance_tags` 'value' for key '{key}': expected a non-empty tag value short name string without leading or trailing whitespace."
+        )));
+    };
+
+    Ok(DataGovernanceTag { key, value })
+}
+
+/// Deserializes column-level `data_governance_tags` from either a single `{key, value}`
+/// mapping or a list of `{key, value}` mappings, normalizing into `Option<Vec<DataGovernanceTag>>`.
+///
+/// Preserves explicit empty list `[]` or empty map `{}` as `Some(vec![])` (clear signal)
+/// while rejecting non-conforming shapes, unexpected keys, non-string values, or duplicate keys.
 pub fn deserialize_data_governance_tags<'de, D>(
     deserializer: D,
-) -> Result<Option<IndexMap<String, String>>, D::Error>
+) -> Result<Option<Vec<DataGovernanceTag>>, D::Error>
 where
     D: Deserializer<'de>,
 {
     let value: Option<YmlValue> = Option::deserialize(deserializer)?;
     match value {
         None | Some(YmlValue::Null(_)) => Ok(None),
-        Some(YmlValue::Mapping(map, _)) => {
-            let mut parsed = IndexMap::with_capacity(map.len());
-            for (raw_key, raw_val) in map {
-                let YmlValue::String(key, _) = raw_key else {
-                    return Err(de::Error::custom(
-                        "Invalid `data_governance_tags` key: expected string in '<parent_id>/<tag_key>' format (e.g. 'my-project/data_class' or '123456789/data_class').",
-                    ));
-                };
-                let YmlValue::String(val, _) = raw_val else {
+        Some(YmlValue::Mapping(map, span)) => {
+            if map.is_empty() {
+                return Ok(Some(Vec::new()));
+            }
+            let entry = parse_data_governance_tag_entry(YmlValue::Mapping(map, span))?;
+            Ok(Some(vec![entry]))
+        }
+        Some(YmlValue::Sequence(items, _)) => {
+            let mut parsed = Vec::with_capacity(items.len());
+            let mut seen_keys = std::collections::HashSet::with_capacity(items.len());
+            for item in items {
+                let entry = parse_data_governance_tag_entry(item)?;
+                if !seen_keys.insert(entry.key.clone()) {
                     return Err(de::Error::custom(format!(
-                        "Invalid `data_governance_tags` value for key '{key}': expected a non-empty tag value short name string without leading or trailing whitespace."
+                        "Duplicate `data_governance_tags` key '{}': each tag key may only be specified once per column.",
+                        entry.key
                     )));
-                };
-                parsed.insert(key, val);
+                }
+                parsed.push(entry);
             }
             Ok(Some(parsed))
         }
         Some(_) => Err(de::Error::custom(
-            "Invalid `data_governance_tags`: expected a mapping of {'<parent_id>/<tag_key>': '<tag_value>'}.",
+            "Invalid `data_governance_tags`: expected a {'key': '<parent_id>/<tag_key>', 'value': '<tag_value>'} mapping or a list of such mappings.",
         )),
     }
 }
