@@ -1260,7 +1260,10 @@ mod execute_inner_txn {
             ..Session::default()
         }));
         drop_thread_local_connection();
-        let mut conn = ConnectionGuard::new(Box::new(ScriptedConnection(Arc::clone(&session))));
+        let mut conn = ConnectionGuard::new(
+            AdapterType::Snowflake,
+            Box::new(ScriptedConnection(Arc::clone(&session))),
+        );
         let result = adapter.execute_inner(
             engine,
             None,
@@ -1466,7 +1469,10 @@ mod execute_inner_txn {
         let session = Arc::new(Mutex::new(Session::default()));
         drop_thread_local_connection();
         let mut result = Ok(());
-        let mut conn = ConnectionGuard::new(Box::new(ScriptedConnection(Arc::clone(&session))));
+        let mut conn = ConnectionGuard::new(
+            AdapterType::Redshift,
+            Box::new(ScriptedConnection(Arc::clone(&session))),
+        );
         for (sql, auto_begin) in calls {
             result = adapter
                 .execute_inner(
@@ -2103,6 +2109,7 @@ mod bigquery_missing_schemas_tests {
         conn: &DatasetConnection,
         wanted: &[&str],
     ) -> AdapterResult<Vec<String>> {
+        let adapter_type = engine.adapter_type();
         let adapter = Adapter::new(
             Arc::new(AdapterImpl::new(engine, None)),
             time_machine,
@@ -2110,7 +2117,7 @@ mod bigquery_missing_schemas_tests {
         );
         drop_thread_local_connection();
         // Parks `conn` in this thread's slot, so the adapter borrows it instead of connecting.
-        drop(ConnectionGuard::new(Box::new(conn.clone())));
+        drop(ConnectionGuard::new(adapter_type, Box::new(conn.clone())));
         let env = minijinja::Environment::new();
         let state = State::new_for_env(&env);
         let missing = adapter

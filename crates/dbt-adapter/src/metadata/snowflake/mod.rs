@@ -2431,7 +2431,10 @@ mod tests {
         type Connection = ConnectionGuard<'static>;
 
         fn new_connection(&self, _node_id: Option<&str>) -> Result<Self::Connection, Self::Error> {
-            Ok(ConnectionGuard::new(Box::new(NoopConnection)))
+            Ok(ConnectionGuard::new(
+                AdapterType::Snowflake,
+                Box::new(NoopConnection),
+            ))
         }
 
         fn recycle_connection(&self, _conn: Self::Connection) {

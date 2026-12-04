@@ -6595,7 +6595,7 @@ mod tests {
             ..Default::default()
         };
 
-        let mut conn = ConnectionGuard::new(Box::new(NoopConnection));
+        let mut conn = ConnectionGuard::new(Databricks, Box::new(NoopConnection));
         let result = adapter.is_uniform(&state, &mut conn, config, &node, never_cancels());
         // Don't park the throwaway connection: a second one in the slot trips the
         // nested-guard assertion.
