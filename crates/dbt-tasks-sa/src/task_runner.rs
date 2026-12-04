@@ -485,10 +485,6 @@ impl TaskRunner {
         if token.is_cancelled() {
             let mut stats = summarize_task_runner_stats(&ctx, &schedule);
             abandoned.apply(&mut stats.run.stats);
-            stats
-                .run
-                .batch_results
-                .retain(|unique_id, _| !abandoned.contains(unique_id));
             let adapter_responses = sccmap::to_vec_cloned(&ctx.inner.main_adapter_responses)
                 .into_iter()
                 .filter(|(unique_id, _)| !abandoned.contains(unique_id))

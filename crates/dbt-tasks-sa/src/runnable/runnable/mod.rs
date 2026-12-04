@@ -45,9 +45,10 @@ use dbt_telemetry::{NodeComputeMode, NodeEvaluated, NodeSkipReason, NodeType};
 use tracing::Instrument;
 use vortex_events::run_model_event;
 
+use crate::microbatch::retry_failed_windows;
+use crate::runnable::microbatch_runner::execute_microbatch_model;
 use crate::runnable::model::{
-    execute_microbatch_model, execute_model_remote, resolve_microbatch_window,
-    retry_failed_windows, try_get_microbatch_model,
+    execute_model_remote, resolve_microbatch_window, try_get_microbatch_model,
 };
 use crate::runnable::seed::{execute_seed_remote, maybe_resolve_remote_seed_column_hint};
 use crate::runnable::unit_test::execute_unit_test_remote;
