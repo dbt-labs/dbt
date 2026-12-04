@@ -83,6 +83,8 @@ pub fn create_invocation_attributes(package: &str, eval_arg: &EvalArgs) -> Invoc
         eval_args: Some(create_invocation_eval_args(eval_arg)),
         process_info: Some(create_process_event_data(package)),
         metrics: Default::default(),
+        // Only a caller that parsed a command line has them.
+        flags: Vec::new(),
     }
 }
 

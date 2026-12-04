@@ -95,8 +95,8 @@ use dbt_tasks_core::{
 use dbt_tasks_sa::base_context::build_base_context;
 use dbt_telemetry::ArtifactType;
 use dbt_telemetry::{
-    CompiledCodeInline, GenericOpExecuted, NodeOutcome, NodeSkipReason, ProgressMessage,
-    ShowDataOutput, ShowDataOutputFormat, ShowResult, TestOutcome,
+    CompiledCodeInline, GenericOpExecuted, Invocation, InvocationFlag, NodeOutcome, NodeSkipReason,
+    ProgressMessage, ShowDataOutput, ShowDataOutputFormat, ShowResult, TestOutcome,
 };
 
 use dbt_vortex::vortex_producer_is_running;
@@ -202,6 +202,22 @@ pub async fn execute_fs_and_shutdown(
         .map_err(Into::into)
 }
 
+/// The Invocation span attributes for a parsed command line, with its CLI flags.
+fn cli_invocation_attributes(cli: &Cli, eval_arg: &EvalArgs) -> Invocation {
+    Invocation {
+        flags: cli
+            .arg_usage
+            .iter()
+            .map(|(name, usage)| InvocationFlag {
+                name: name.to_string(),
+                value: usage.value.clone(),
+                user_set: usage.user_set,
+            })
+            .collect(),
+        ..create_invocation_attributes("dbt", eval_arg)
+    }
+}
+
 pub async fn setup_and_execute_fs(
     system_arg: SystemArgs,
     cli: Box<Cli>,
@@ -248,7 +264,7 @@ pub async fn setup_and_execute_fs(
     };
 
     // Create the Invocation span as a new root
-    let invocation_span = create_root_info_span(create_invocation_attributes("dbt", &eval_arg));
+    let invocation_span = create_root_info_span(cli_invocation_attributes(&cli, &eval_arg));
 
     // We are forced to use a mutable argument, because we want to recover artifcats
     // even when execution is short-circuited on Err and thus can't return it as the result type
