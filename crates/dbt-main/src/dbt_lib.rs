@@ -106,7 +106,8 @@ use minijinja::Value;
 use serde_json::{json, to_string_pretty};
 use tracing::Instrument;
 use vortex_events::{
-    RunCheckEventArgs, build_result_string, invocation_end_event, run_check_event,
+    RunCheckEventArgs, build_result_string, invocation_end_event, invocation_usage_event,
+    run_check_event,
 };
 
 use crate::{
@@ -322,6 +323,11 @@ pub async fn setup_and_execute_fs(
 is false. This should not happen."
         );
         let result_string = build_result_string(&result);
+        if send_anonymous_usage_stats {
+            // Sent at the end so that every command sends it, also one that does not load
+            // a project. It reads the flags from the span.
+            invocation_span.in_scope(|| invocation_usage_event(invocation_id.clone()));
+        }
         let node_count = i32::try_from(artifacts_sink.node_count).unwrap_or(i32::MAX);
         tokio::task::spawn_blocking(move || {
             // This blocks on the worker thread until the final batch(es)

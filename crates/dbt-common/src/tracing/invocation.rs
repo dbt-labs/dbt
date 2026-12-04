@@ -114,6 +114,21 @@ pub fn record_resolved_full_refresh(full_refresh: bool) {
     });
 }
 
+/// Reads the Invocation span. `None` when the root span is not an Invocation span.
+pub fn with_invocation<F, R>(mut f: F) -> Option<R>
+where
+    F: FnMut(&Invocation) -> R,
+{
+    with_root_span(|root_span| {
+        root_span
+            .extensions()
+            .get::<TelemetryAttributes>()?
+            .downcast_ref::<Invocation>()
+            .map(&mut f)
+    })
+    .flatten()
+}
+
 pub fn with_invocation_mut<F>(mut f: F)
 where
     F: FnMut(&mut Invocation),

@@ -752,6 +752,7 @@ impl ::prost::Name for RunCheck {
 ///
 /// Values that can name a customer (selectors, paths, target and profile names,
 /// var values, SQL) are never sent. See FlagUsage.value.
+#[derive(::serde::Serialize, ::serde::Deserialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct InvocationUsage {
     /// Unique identifier for this event (UUID). Required.
@@ -781,6 +782,7 @@ impl ::prost::Name for InvocationUsage {
     }
 }
 /// One resolved flag in an InvocationUsage event.
+#[derive(::serde::Serialize, ::serde::Deserialize)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct FlagUsage {
     /// The flag name: the CLI arg id (e.g. "fail_fast", "static_analysis") or the
@@ -789,8 +791,9 @@ pub struct FlagUsage {
     pub name: ::prost::alloc::string::String,
     /// The resolved value as text, e.g. "true", "4" or "strict". For list and map
     /// flags such as `--vars` and `--warn-error-options`, the number of entries.
-    /// Empty for free-form values such as selectors, paths, and target and
-    /// profile names, which are never sent.
+    /// For selectors, paths, and target and profile names, "h:" and the SHA-256
+    /// hex of each value, joined with ",". Empty for ids, URLs and credentials,
+    /// whose values are never sent.
     #[prost(string, tag = "2")]
     pub value: ::prost::alloc::string::String,
     /// True when the flag was set on the command line, in an environment variable
