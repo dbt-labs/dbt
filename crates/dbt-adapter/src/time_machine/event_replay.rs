@@ -578,6 +578,16 @@ struct SemanticReplayState {
     last_write_barrier: Option<usize>,
 }
 
+fn metadata_segment_bounds(events: &[MetadataCallEvent], segment_start: usize) -> (usize, usize) {
+    let segment_start = segment_start.min(events.len());
+    let segment_end = events[segment_start..]
+        .iter()
+        .position(|event| event.semantic_category.is_mutating())
+        .map(|pos| segment_start + pos)
+        .unwrap_or(events.len());
+    (segment_start, segment_end)
+}
+
 impl Recording {
     fn adapter_type(&self) -> AdapterType {
         AdapterType::from_str(&self.header.adapter_type).unwrap_or(AdapterType::Snowflake)
@@ -1212,13 +1222,7 @@ impl Recording {
         method: &str,
         args: &MetadataCallArgs,
     ) -> Option<&'a MetadataCallEvent> {
-        let search_start = state.segment_start;
-
-        let segment_end = events[search_start..]
-            .iter()
-            .position(|e| e.semantic_category.is_mutating())
-            .map(|pos| search_start + pos)
-            .unwrap_or(events.len());
+        let (search_start, segment_end) = metadata_segment_bounds(events, state.segment_start);
 
         // Search for matching read (method + args) - no consumption tracking
         events[search_start..segment_end]
@@ -1246,15 +1250,8 @@ impl Recording {
         let state = self.semantic_metadata_state.read();
 
         for (caller_id, events) in &self.metadata_events_by_caller {
-            // Get segment start for this caller (0 if not yet visited)
             let segment_start = state.get(caller_id).map(|s| s.segment_start).unwrap_or(0);
-
-            // Find segment end (next write or end of events)
-            let segment_end = events[segment_start..]
-                .iter()
-                .position(|e| e.semantic_category.is_mutating())
-                .map(|pos| segment_start + pos)
-                .unwrap_or(events.len());
+            let (segment_start, segment_end) = metadata_segment_bounds(events, segment_start);
 
             // Search within this caller's current segment
             if let Some(event) = events[segment_start..segment_end]
@@ -1265,6 +1262,63 @@ impl Recording {
             }
         }
         None
+    }
+
+    /// Merge a schema lookup from successful events in the callers' current segments.
+    ///
+    /// Fails closed: every requested relation needs an `ok` entry, all entries for a relation
+    /// must be equal, and an `error` entry for a requested relation fails the lookup. Otherwise
+    /// the recording does not tell which read the requester saw (for example, a relation
+    /// rebuilt twice, or created after one caller read it), so the lookup misses.
+    /// Model rebuilds are not metadata write barriers, so a stale read that no other read
+    /// contradicts is still used.
+    pub fn merge_list_relations_schemas_across_callers(
+        &self,
+        args: &MetadataCallArgs,
+    ) -> Option<serde_json::Value> {
+        let MetadataCallArgs::ListRelationsSchemas { relations, .. } = args else {
+            return None;
+        };
+        if relations.is_empty() {
+            return None;
+        }
+        let mut merged: HashMap<String, Option<&serde_json::Value>> = relations
+            .iter()
+            .map(|relation| (uppercase(Cow::Borrowed(relation)).into_owned(), None))
+            .collect();
+
+        let state = self.semantic_metadata_state.read();
+        for (id, events) in &self.metadata_events_by_caller {
+            let segment_start = state.get(id).map_or(0, |s| s.segment_start);
+            let (segment_start, segment_end) = metadata_segment_bounds(events, segment_start);
+            for event in &events[segment_start..segment_end] {
+                if event.method != "list_relations_schemas" || !event.success {
+                    continue;
+                }
+                let Some(result) = event.result.as_object() else {
+                    continue;
+                };
+                for (key, value) in result {
+                    let Some(entry) = merged.get_mut(uppercase(Cow::Borrowed(key)).as_ref()) else {
+                        continue;
+                    };
+                    if value.get("ok").is_none() || entry.is_some_and(|seen| seen != value) {
+                        return None;
+                    }
+                    *entry = Some(value);
+                }
+            }
+        }
+
+        // Key the result by the requested spellings, which callers look up exactly.
+        let merged = relations
+            .iter()
+            .map(|relation| {
+                let value = merged[uppercase(Cow::Borrowed(relation)).as_ref()]?;
+                Some((relation.clone(), value.clone()))
+            })
+            .collect::<Option<_>>()?;
+        Some(serde_json::Value::Object(merged))
     }
 
     /// Get the next recorded metadata event for a caller without advancing the position.
@@ -1562,6 +1616,275 @@ mod tests {
     use super::*;
     use crate::sql::diff::compare_sql;
     use crate::time_machine::replay_types::ReplayMode;
+
+    fn list_schemas_args(relations: &[&str]) -> MetadataCallArgs {
+        MetadataCallArgs::ListRelationsSchemas {
+            unique_id: None,
+            phase: None,
+            relations: relations
+                .iter()
+                .map(|relation| (*relation).to_string())
+                .collect(),
+        }
+    }
+
+    fn metadata_event(
+        caller: &str,
+        method: &str,
+        args: MetadataCallArgs,
+        result: serde_json::Value,
+    ) -> MetadataCallEvent {
+        MetadataCallEvent {
+            caller_id: caller.to_string(),
+            seq: 0,
+            method: method.to_string(),
+            semantic_category: if method == "write" {
+                SemanticCategory::Write
+            } else {
+                SemanticCategory::MetadataRead
+            },
+            args,
+            result,
+            success: true,
+            error: None,
+            duration_ms: 0,
+            timestamp_ns: 0,
+        }
+    }
+
+    /// A successful `list_relations_schemas` read whose args are the result's keys.
+    fn schema_read(caller: &str, result: serde_json::Value) -> MetadataCallEvent {
+        let relations: Vec<&str> = result
+            .as_object()
+            .map(|entries| entries.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        let args = list_schemas_args(&relations);
+        metadata_event(caller, "list_relations_schemas", args, result)
+    }
+
+    fn recording_with_metadata_events(events: Vec<MetadataCallEvent>) -> Recording {
+        let mut recording = make_recording(Vec::new());
+        for event in events {
+            recording
+                .metadata_events_by_caller
+                .entry(event.caller_id.clone())
+                .or_default()
+                .push(event);
+        }
+        recording
+    }
+
+    fn merge_schemas(recording: &Recording, relations: &[&str]) -> Option<serde_json::Value> {
+        recording.merge_list_relations_schemas_across_callers(&list_schemas_args(relations))
+    }
+
+    #[test]
+    fn test_merge_list_relations_schemas_across_callers() {
+        let ok = |label: &str| serde_json::json!({"ok": label});
+        let error = || serde_json::json!({"error": "does not exist"});
+        let failed = |caller: &str, result: serde_json::Value| MetadataCallEvent {
+            success: false,
+            ..schema_read(caller, result)
+        };
+        // (case, recorded reads, requested relations, expected merge)
+        let cases = [
+            (
+                "split relations with equal entries merge",
+                vec![
+                    schema_read("caller_a", serde_json::json!({"X": ok("x"), "Y": ok("y")})),
+                    schema_read("caller_b", serde_json::json!({"Z": ok("z")})),
+                    schema_read("caller_c", serde_json::json!({"X": ok("x")})),
+                ],
+                &["X", "Z"][..],
+                Some(serde_json::json!({"X": ok("x"), "Z": ok("z")})),
+            ),
+            (
+                "keys match case-insensitively and use the requested spelling",
+                vec![schema_read(
+                    "caller",
+                    serde_json::json!({"DB.SCHEMA.T": ok("t")}),
+                )],
+                &["db.schema.t"],
+                Some(serde_json::json!({"db.schema.t": ok("t")})),
+            ),
+            (
+                "an error entry for a relation that is not requested is ignored",
+                vec![schema_read(
+                    "caller",
+                    serde_json::json!({"X": ok("x"), "Y": error()}),
+                )],
+                &["X"],
+                Some(serde_json::json!({"X": ok("x")})),
+            ),
+            (
+                "an ok entry and an error entry for one relation disagree",
+                vec![
+                    schema_read("caller_a", serde_json::json!({"X": error()})),
+                    schema_read("caller_b", serde_json::json!({"X": ok("x")})),
+                ],
+                &["X"],
+                None,
+            ),
+            (
+                "two callers disagree",
+                vec![
+                    schema_read("caller_a", serde_json::json!({"X": ok("v1")})),
+                    schema_read("caller_b", serde_json::json!({"X": ok("v2")})),
+                ],
+                &["X"],
+                None,
+            ),
+            (
+                "the requester's own entry does not win a disagreement",
+                vec![
+                    schema_read("requester", serde_json::json!({"X": ok("own")})),
+                    schema_read("other", serde_json::json!({"X": ok("other")})),
+                ],
+                &["X"],
+                None,
+            ),
+            (
+                "a relation rebuilt twice in one segment",
+                vec![
+                    schema_read("caller", serde_json::json!({"X": ok("first build")})),
+                    schema_read("caller", serde_json::json!({"X": ok("second build")})),
+                ],
+                &["X"],
+                None,
+            ),
+            (
+                "a disagreement on one relation fails the whole request",
+                vec![
+                    schema_read("caller_a", serde_json::json!({"X": ok("x"), "Y": ok("v1")})),
+                    schema_read("caller_b", serde_json::json!({"Y": ok("v2")})),
+                ],
+                &["X", "Y"],
+                None,
+            ),
+            (
+                "an error-only relation is missing",
+                vec![
+                    schema_read("caller_a", serde_json::json!({"X": ok("x")})),
+                    schema_read("caller_b", serde_json::json!({"Y": error()})),
+                ],
+                &["X", "Y"],
+                None,
+            ),
+            (
+                "a missing relation",
+                vec![schema_read("caller", serde_json::json!({"X": ok("x")}))],
+                &["X", "MISSING"],
+                None,
+            ),
+            (
+                "a failed event is not used",
+                vec![
+                    schema_read("caller", serde_json::json!({"X": ok("x")})),
+                    failed("requester", serde_json::json!({"X": ok("other")})),
+                ],
+                &["X"],
+                Some(serde_json::json!({"X": ok("x")})),
+            ),
+            (
+                "an empty request",
+                vec![schema_read("caller", serde_json::json!({"X": ok("x")}))],
+                &[],
+                None,
+            ),
+        ];
+
+        for (case, reads, relations, expected) in cases {
+            let recording = recording_with_metadata_events(reads);
+            assert_eq!(merge_schemas(&recording, relations), expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn test_split_schema_lookup_merge_is_semantic_list_relations_schemas_only() {
+        // X and Y are each recorded by a different caller, for two methods.
+        let split_recording = || {
+            let freshness = |caller: &str, relation: &str| {
+                metadata_event(
+                    caller,
+                    "freshness",
+                    MetadataCallArgs::Freshness {
+                        relations: vec![relation.to_string()],
+                        warehouse: None,
+                    },
+                    serde_json::json!({ relation: {"fresh": true} }),
+                )
+            };
+            recording_with_metadata_events(vec![
+                schema_read("caller_a", serde_json::json!({"X": {"ok": "x"}})),
+                schema_read("caller_b", serde_json::json!({"Y": {"ok": "y"}})),
+                freshness("caller_a", "X"),
+                freshness("caller_b", "Y"),
+            ])
+        };
+        let schemas_args = list_schemas_args(&["X", "Y"]);
+        let freshness_args = MetadataCallArgs::Freshness {
+            relations: vec!["X".to_string(), "Y".to_string()],
+            warehouse: None,
+        };
+
+        let semantic = crate::time_machine::EventReplayer::new(split_recording())
+            .with_replay_mode(ReplayMode::Semantic);
+        assert_eq!(
+            semantic
+                .get_metadata_result("requester", "list_relations_schemas", &schemas_args)
+                .unwrap()
+                .unwrap(),
+            serde_json::json!({"X": {"ok": "x"}, "Y": {"ok": "y"}})
+        );
+        assert!(
+            semantic
+                .get_metadata_result("requester", "freshness", &freshness_args)
+                .is_none()
+        );
+
+        let strict = crate::time_machine::EventReplayer::new(split_recording());
+        assert!(
+            strict
+                .get_metadata_result("requester", "list_relations_schemas", &schemas_args)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_merge_list_relations_schemas_respects_write_barriers() {
+        // A metadata write (for example create_schemas_if_not_exists) separates two reads of X.
+        // Only the read in the caller's current segment counts, so the read past the barrier is
+        // not a disagreement.
+        let recording = recording_with_metadata_events(vec![
+            schema_read("caller", serde_json::json!({"X": {"ok": "before"}})),
+            metadata_event(
+                "caller",
+                "write",
+                list_schemas_args(&[]),
+                serde_json::Value::Null,
+            ),
+            schema_read("caller", serde_json::json!({"X": {"ok": "after"}})),
+        ]);
+
+        assert_eq!(
+            merge_schemas(&recording, &["X"]),
+            Some(serde_json::json!({"X": {"ok": "before"}}))
+        );
+        assert!(
+            recording
+                .take_semantic_metadata_match(
+                    "caller",
+                    "write",
+                    &list_schemas_args(&[]),
+                    SemanticCategory::Write,
+                )
+                .is_some()
+        );
+        assert_eq!(
+            merge_schemas(&recording, &["X"]),
+            Some(serde_json::json!({"X": {"ok": "after"}}))
+        );
+    }
 
     #[test]
     fn test_semantic_mode_reorders_cte_reads_but_not_writes() {

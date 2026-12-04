@@ -1,6 +1,7 @@
 use minijinja::Value;
 
 use dbt_adapter_core::AdapterType;
+use dbt_common::tracing::dbt_emit::emit_debug_log_message;
 use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::common::ResolvedQuoting;
 
@@ -343,7 +344,8 @@ impl EventReplayer {
     }
 
     /// Falls back from `caller_id` to "global" because recording and replay can see
-    /// different node IDs for what's semantically the same call.
+    /// different node IDs for what's semantically the same call. In semantic mode, schema
+    /// lookups can merge relations from multiple callers when no single event covers the request.
     pub fn get_metadata_result(
         &self,
         caller_id: &str,
@@ -385,7 +387,6 @@ impl EventReplayer {
 
         // For semantic mode metadata reads, search across all callers as last resort.
         // Due to parallel execution, the same query might be recorded under a different caller.
-        // We use superset matching: if recorded args contain all requested relations, it's a match.
         if matches!(self.replay_mode, ReplayMode::Semantic) {
             let category = SemanticCategory::from_metadata_method(method);
             if matches!(category, SemanticCategory::MetadataRead)
@@ -394,6 +395,18 @@ impl EventReplayer {
                     .find_metadata_read_across_all_callers(method, args)
             {
                 return self.convert_metadata_event_to_result(event);
+            }
+            if method == "list_relations_schemas"
+                && let Some(result) = self
+                    .recording
+                    .merge_list_relations_schemas_across_callers(args)
+            {
+                emit_debug_log_message(format!(
+                    "Time machine: answered list_relations_schemas for {caller_id} by merging \
+                     {} relations from recorded reads",
+                    result.as_object().map_or(0, |relations| relations.len())
+                ));
+                return Some(Ok(result));
             }
         }
 
