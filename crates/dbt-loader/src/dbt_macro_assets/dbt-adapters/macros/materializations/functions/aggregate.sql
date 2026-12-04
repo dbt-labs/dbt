@@ -11,6 +11,8 @@
     {{ get_aggregate_function_volatility_specifier() }}
     {% if model.get('language') == 'python' %}
         {{ get_function_python_options() }}
+    {% elif model.get('language') == 'javascript' %}
+        {{ get_function_javascript_options() }}
     {% endif %}
     AS
 {% endmacro %}
@@ -68,4 +70,13 @@
     {% if packages %}
     PACKAGES = ('{{ packages | join("','") }}')
     {% endif %}
+{% endmacro %}
+
+--- function javascript options + default macro ---
+
+{% macro get_function_javascript_options() %}
+    {{ return(adapter.dispatch('get_function_javascript_options', 'dbt')()) }}
+{% endmacro %}
+
+{% macro default__get_function_javascript_options() %}
 {% endmacro %}

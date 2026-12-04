@@ -103,6 +103,8 @@ pub struct ProjectFunctionConfig {
     pub packages: Packages,
     #[serde(rename = "+snowflake")]
     pub snowflake: Option<FunctionSnowflakeConfig>,
+    #[serde(rename = "+external_libraries")]
+    pub external_libraries: Option<Vec<String>>,
 
     // Additional properties for directory structure
     #[default_to(skip)]
@@ -135,6 +137,7 @@ impl Default for ProjectFunctionConfig {
             entry_point: None,
             packages: Packages::default(),
             snowflake: None,
+            external_libraries: None,
             __additional_properties__: BTreeMap::new(),
         }
     }
@@ -201,6 +204,7 @@ impl TypedRecursiveConfig for ProjectFunctionConfig {
             || self.entry_point.is_some()
             || self.packages.is_some()
             || self.snowflake.is_some()
+            || self.external_libraries.is_some()
     }
 }
 
@@ -259,6 +263,7 @@ pub struct FunctionConfig {
     pub entry_point: Option<String>,
     pub packages: Packages,
     pub snowflake: Option<FunctionSnowflakeConfig>,
+    pub external_libraries: Option<Vec<String>>,
 
     // Warehouse-specific configurations
     #[schemars(with = "WarehouseSpecificNodeConfig")]
@@ -351,6 +356,7 @@ impl From<ProjectFunctionConfig> for FunctionConfig {
             entry_point: config.entry_point,
             packages: config.packages,
             snowflake: config.snowflake,
+            external_libraries: config.external_libraries,
             __warehouse_specific_config__: LazyWarehouseSpecificNodeConfig::default(),
         }
     }
@@ -382,6 +388,7 @@ impl FunctionConfig {
         let access_eq_result = access_eq(&self.access, &other.access); // Custom comparison for access
         let packages_eq = array_of_strings_eq(self.packages.inner(), other.packages.inner());
         let snowflake_eq = self.snowflake == other.snowflake;
+        let external_libraries_eq = self.external_libraries == other.external_libraries;
         let warehouse_config_eq = same_warehouse_config(
             &self.__warehouse_specific_config__,
             &other.__warehouse_specific_config__,
@@ -406,6 +413,7 @@ impl FunctionConfig {
             && access_eq_result
             && packages_eq
             && snowflake_eq
+            && external_libraries_eq
             && warehouse_config_eq;
 
         if !result {
@@ -526,6 +534,14 @@ impl FunctionConfig {
                         Some((
                             format!("{:?}", &self.snowflake),
                             format!("{:?}", &other.snowflake),
+                        )),
+                    ),
+                    (
+                        "external_libraries",
+                        external_libraries_eq,
+                        Some((
+                            format!("{:?}", &self.external_libraries),
+                            format!("{:?}", &other.external_libraries),
                         )),
                     ),
                     ("warehouse_config", warehouse_config_eq, None),
@@ -672,6 +688,25 @@ __additional_properties__: {}
 
         let config: FunctionConfig = project_config.into();
         assert_eq!(config.adapter, Some(AdapterType::Bigquery));
+    }
+
+    #[test]
+    fn test_project_function_config_external_libraries_round_trips() {
+        let project_config: ProjectFunctionConfig = dbt_yaml::from_str(
+            r#"
++external_libraries:
+  - gs://analytics-udfs/fuzzball.umd.min.js
+__additional_properties__: {}
+"#,
+        )
+        .unwrap();
+        assert!(project_config.has_set_fields());
+
+        let config: FunctionConfig = project_config.into();
+        assert_eq!(
+            config.external_libraries,
+            Some(vec!["gs://analytics-udfs/fuzzball.umd.min.js".to_string()])
+        );
     }
 
     #[test]
