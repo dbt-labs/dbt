@@ -996,6 +996,7 @@ mod execute_inner_txn {
     };
     use crate::engine::query_comment::QueryCommentConfig;
     use crate::engine::{AdapterEngine, AdbcEngine, execute_query_with_retry};
+    use crate::response::AdapterResponse;
     use crate::sql_types::DefaultTypeOps;
     use crate::stmt_splitter::DefaultStmtSplitter;
     use dbt_schemas::schemas::relations::SNOWFLAKE_RESOLVED_QUOTING;
@@ -1038,6 +1039,8 @@ mod execute_inner_txn {
         /// How many statements the connection made.
         statements: usize,
         execute_update_calls: usize,
+        /// Keys passed to `Statement::get_option_string`, in call order.
+        get_option_string_calls: Vec<OptionStatement>,
         discarded: bool,
         script: VecDeque<Step>,
     }
@@ -1109,8 +1112,12 @@ mod execute_inner_txn {
             Ok(())
         }
 
-        fn get_option_string(&self, _key: OptionStatement) -> Result<String> {
-            Ok(String::new())
+        fn get_option_string(&self, key: OptionStatement) -> Result<String> {
+            // Records the key, so a test can check which options were read.
+            let mut session = self.session.lock().unwrap();
+            session.get_option_string_calls.push(key);
+            // XXX: a mechanism to script the return value can be implemented if a test needs it
+            Ok("a random string".to_string())
         }
 
         fn cancel(&mut self) -> Result<()> {
@@ -1230,10 +1237,14 @@ mod execute_inner_txn {
     /// Runs `sql` through `execute_inner` on a fresh [`ScriptedConnection`] and returns the result
     /// together with the connection's final state.
     fn run(sql: &str) -> (AdapterResult<()>, Session) {
-        run_on(snowflake_engine(), sql)
+        let (result, session) = run_on(snowflake_engine(), sql);
+        (result.map(|_| ()), session)
     }
 
-    fn run_on(engine: Arc<dyn AdapterEngine>, sql: &str) -> (AdapterResult<()>, Session) {
+    fn run_on(
+        engine: Arc<dyn AdapterEngine>,
+        sql: &str,
+    ) -> (AdapterResult<AdapterResponse>, Session) {
         run_scripted(engine, sql, &[])
     }
 
@@ -1242,7 +1253,7 @@ mod execute_inner_txn {
         engine: Arc<dyn AdapterEngine>,
         sql: &str,
         script: &[Step],
-    ) -> (AdapterResult<()>, Session) {
+    ) -> (AdapterResult<AdapterResponse>, Session) {
         let adapter = AdapterImpl::new(Arc::clone(&engine), None);
         let session = Arc::new(Mutex::new(Session {
             script: script.iter().copied().collect(),
@@ -1265,7 +1276,7 @@ mod execute_inner_txn {
         drop(conn);
         let mut session = std::mem::take(&mut *session.lock().unwrap());
         session.discarded = !tlocal_slot_occupied();
-        (result.map(|_| ()), session)
+        (result.map(|(response, _)| response), session)
     }
 
     #[test]
@@ -1367,8 +1378,15 @@ mod execute_inner_txn {
         let engine = engine_with(AdapterType::ClickHouse, false, &[]);
         let (result, session) = run_on(engine, "select 1");
 
-        assert!(result.is_ok());
+        let response = result.expect("the statement should succeed");
         assert_eq!(session.execute_update_calls, 1);
+        assert_eq!(
+            session.get_option_string_calls,
+            [OptionStatement::Other(
+                dbt_adbc::clickhouse::QUERY_ID.to_string()
+            )]
+        );
+        assert_eq!(response.query_id().as_deref(), Some("a random string"));
     }
 
     #[test]
