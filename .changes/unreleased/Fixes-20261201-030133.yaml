@@ -1,0 +1,7 @@
+kind: Fixes
+body: Keep partition pruning for BigQuery integer range partitions with an interval of 1 when using insert_overwrite.
+time: 2026-12-01T03:01:33.762661-08:00
+custom:
+    author: yucheng-du
+    issue: "17349"
+    project: dbt-core
