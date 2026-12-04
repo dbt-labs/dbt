@@ -1970,6 +1970,71 @@ fn duckdb_timestamp_precision_names_parse_inside_containers() {
 }
 
 #[test]
+fn duckdb_nanosecond_time_parses_inside_containers() {
+    let is_nanosecond_time = |datatype: &SqlType| {
+        matches!(
+            datatype,
+            Time {
+                precision: Some(9),
+                time_zone_spec: TimeZoneSpec::Without
+            }
+        )
+    };
+    for backend in [DuckDB, LakeCompute, MotherDuck] {
+        for input in ["TIME_NS", "time_ns"] {
+            assert!(is_nanosecond_time(
+                &SqlType::parse(backend, input).unwrap().0
+            ));
+        }
+    }
+    for backend in [DuckDB, MotherDuck] {
+        let (nested, _) = SqlType::parse(backend, "TIME_NS[][]").unwrap();
+        assert!(matches!(nested, Array(Some(outer))
+            if matches!(outer.as_ref(), Array(Some(inner)) if is_nanosecond_time(inner))));
+        let (nested, _) = SqlType::parse(backend, "MAP(VARCHAR, TIME_NS[])").unwrap();
+        assert!(matches!(nested, Map(Some((_, value)))
+                if matches!(value.as_ref(), Array(Some(element)) if is_nanosecond_time(element))));
+    }
+    assert!(matches!(
+        SqlType::parse(Snowflake, "TIME_NS").unwrap().0,
+        Other(_)
+    ));
+}
+
+#[test]
+fn duckdb_nanosecond_time_renders_as_its_native_type() {
+    use arrow_schema::{DataType, TimeUnit};
+
+    for backend in [DuckDB, LakeCompute, MotherDuck] {
+        let datatype = DataType::Time64(TimeUnit::Nanosecond);
+        assert_eq!(
+            SqlType::from_arrow_type(backend, &datatype).to_string(backend),
+            "TIME_NS"
+        );
+        assert_eq!(
+            Time {
+                precision: Some(9),
+                time_zone_spec: TimeZoneSpec::Unspecified
+            }
+            .to_string(backend),
+            "TIME_NS"
+        );
+    }
+    for backend in [DuckDB, MotherDuck] {
+        for input in ["TIME_NS", "TIME_NS[][]", "MAP(VARCHAR, TIME_NS[])"] {
+            let (parsed, _) = SqlType::parse(backend, input).unwrap();
+            let rendered = parsed.to_string(backend);
+            assert_eq!(rendered, input);
+            let (roundtrip, _) = SqlType::parse(backend, &rendered).unwrap();
+            assert_eq!(
+                roundtrip.pick_best_arrow_type(backend),
+                parsed.pick_best_arrow_type(backend)
+            );
+        }
+    }
+}
+
+#[test]
 fn typed_container_backends_from_arrow_keep_the_list_element_type() {
     use arrow_schema::{DataType, Field};
     use std::sync::Arc;

@@ -13,11 +13,11 @@ use arrow_array::{
 };
 use arrow_buffer::i256;
 use arrow_schema::ArrowError;
-use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
 use minijinja::{Value, value::ValueMap};
 use minijinja_contrib::modules::py_datetime::date::PyDate;
-use minijinja_contrib::modules::py_datetime::datetime::PyDateTime;
+use minijinja_contrib::modules::py_datetime::datetime::{DateTimeState, PyDateTime};
 use minijinja_contrib::modules::py_datetime::time::PyTime;
 use minijinja_contrib::modules::pytz::PytzTimezone;
 use std::str::FromStr;
@@ -437,6 +437,139 @@ impl ArrayConverter for TimestampArrayConverter<TimestampNanosecondType> {
         self.do_to_value(idx, TimeUnit::Nanosecond)
     }
 }
+
+#[derive(Clone, Copy)]
+enum TimestampBoundKind {
+    Naive,
+    Local,
+    Offset,
+}
+
+impl TimestampBoundKind {
+    fn from_type(data_type: &DataType) -> Option<Self> {
+        let DataType::FixedSizeList(field, 1) = data_type else {
+            return None;
+        };
+        let (name, precision) = field.name().split_once(':')?;
+        if precision.parse::<u8>().ok()? > 9 {
+            return None;
+        }
+        let kind = match name {
+            "timestamp_ntz" => Self::Naive,
+            "timestamp_ltz" => Self::Local,
+            "timestamp_tz" => Self::Offset,
+            _ => return None,
+        };
+        let DataType::Struct(fields) = field.data_type() else {
+            return None;
+        };
+        let has_offset = matches!(kind, Self::Offset);
+        (fields.len() == if has_offset { 3 } else { 2 }
+            && fields[0].name() == "epoch_second"
+            && fields[0].data_type() == &DataType::Int64
+            && fields[1].name() == "nano_of_second"
+            && fields[1].data_type() == &DataType::UInt32
+            && (!has_offset
+                || (fields[2].name() == "offset_seconds"
+                    && fields[2].data_type() == &DataType::Int32)))
+            .then_some(kind)
+    }
+}
+
+pub(crate) fn is_timestamp_bound_type(data_type: &DataType) -> bool {
+    TimestampBoundKind::from_type(data_type).is_some()
+}
+
+/// Seconds and fractional nanoseconds keep the datetime range wider than int64 nanoseconds.
+struct TimestampBoundConverter {
+    kind: TimestampBoundKind,
+    time_zone: Tz,
+    seconds: PrimitiveArray<Int64Type>,
+    nanos: PrimitiveArray<UInt32Type>,
+    offsets: Option<PrimitiveArray<Int32Type>>,
+    nulls: Option<NullBuffer>,
+}
+
+impl TimestampBoundConverter {
+    fn try_new(array: &FixedSizeListArray) -> Result<Self, ArrowError> {
+        let kind = TimestampBoundKind::from_type(array.data_type()).ok_or_else(|| {
+            ArrowError::InvalidArgumentError("Invalid timestamp bound type".to_owned())
+        })?;
+        let time_zone = if let DataType::FixedSizeList(field, 1) = array.data_type()
+            && matches!(kind, TimestampBoundKind::Local)
+            && let Some(zone) = field.metadata().get("timezone")
+        {
+            zone.parse::<Tz>().map_err(|error| {
+                ArrowError::InvalidArgumentError(format!(
+                    "Invalid timestamp bound timezone {zone}: {error}"
+                ))
+            })?
+        } else {
+            Tz::UTC
+        };
+        let values = array.values().as_struct();
+        let seconds = values.column(0).as_primitive::<Int64Type>().clone();
+        let nanos = values.column(1).as_primitive::<UInt32Type>().clone();
+        let offsets = matches!(kind, TimestampBoundKind::Offset)
+            .then(|| values.column(2).as_primitive::<Int32Type>().clone());
+        for row in 0..array.len() {
+            if array.is_null(row) {
+                continue;
+            }
+            if values.is_null(row)
+                || seconds.is_null(row)
+                || nanos.is_null(row)
+                || offsets.as_ref().is_some_and(|offsets| offsets.is_null(row))
+                || nanos.value(row) >= 1_000_000_000
+                || DateTime::<Utc>::from_timestamp(seconds.value(row), nanos.value(row)).is_none()
+                || offsets
+                    .as_ref()
+                    .is_some_and(|offsets| FixedOffset::east_opt(offsets.value(row)).is_none())
+            {
+                return Err(ArrowError::InvalidArgumentError(format!(
+                    "Invalid timestamp bound at row {row}"
+                )));
+            }
+        }
+        Ok(Self {
+            kind,
+            time_zone,
+            seconds,
+            nanos,
+            offsets,
+            nulls: array.nulls().cloned(),
+        })
+    }
+}
+
+impl ArrayConverter for TimestampBoundConverter {
+    fn to_value(&self, idx: usize) -> Value {
+        if self.nulls.as_ref().is_some_and(|nulls| nulls.is_null(idx)) {
+            return Value::from(());
+        }
+        let datetime =
+            DateTime::<Utc>::from_timestamp(self.seconds.value(idx), self.nanos.value(idx))
+                .expect("timestamp bound validated at construction");
+        let value = match self.kind {
+            TimestampBoundKind::Naive => PyDateTime::new_naive(datetime.naive_utc()),
+            TimestampBoundKind::Local => PyDateTime::new_aware(
+                datetime.with_timezone(&self.time_zone),
+                Some(PytzTimezone { tz: self.time_zone }),
+            ),
+            TimestampBoundKind::Offset => {
+                let offset = FixedOffset::east_opt(
+                    self.offsets.as_ref().expect("offset timestamp").value(idx),
+                )
+                .expect("timestamp offset validated at construction");
+                PyDateTime {
+                    state: DateTimeState::FixedOffset(datetime.with_timezone(&offset)),
+                    tzinfo: None,
+                }
+            }
+        };
+        Value::from_object(value)
+    }
+}
 // }}}
 
 // String and Binary {{{
@@ -722,6 +855,9 @@ impl ArrayConverter for StructConverter {
 
 pub fn make_array_converter(array: &dyn Array) -> Result<Box<dyn ArrayConverter>, ArrowError> {
     let converter: Box<dyn ArrayConverter> = match array.data_type() {
+        data_type if is_timestamp_bound_type(data_type) => Box::new(
+            TimestampBoundConverter::try_new(array.as_fixed_size_list())?,
+        ),
         DataType::Boolean => Box::new(BooleanArrayConverter::new(array.as_boolean())),
         DataType::Int8 => Box::new(PrimitiveArrayConverter::<Int8Type>::new(
             array.as_primitive::<Int8Type>(),
@@ -862,7 +998,7 @@ mod tests {
     use arrow_array::{
         ArrayRef, BinaryViewArray, Date32Array, Date64Array, Decimal128Array, Decimal256Array,
         FixedSizeListArray, Float32Array, Float64Array, Int32Array, Int64Array, LargeBinaryArray,
-        LargeListArray, LargeStringArray, ListArray, StringArray, StringViewArray,
+        LargeListArray, LargeStringArray, ListArray, RecordBatch, StringArray, StringViewArray,
         Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray,
         TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
         TimestampSecondArray, UInt64Array,
@@ -877,6 +1013,193 @@ mod tests {
     use arrow_data::decimal::MAX_DECIMAL128_FOR_EACH_PRECISION;
     use minijinja::Value;
     use std::sync::Arc;
+
+    fn timestamp_bounds(kind: &str, values: &[Option<(i64, u32, i32)>]) -> FixedSizeListArray {
+        let mut fields = vec![
+            Field::new("epoch_second", DataType::Int64, true),
+            Field::new("nano_of_second", DataType::UInt32, true),
+        ];
+        let mut columns: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from_iter_values(
+                values.iter().map(|value| value.map_or(0, |value| value.0)),
+            )),
+            Arc::new(arrow_array::UInt32Array::from_iter_values(
+                values.iter().map(|value| value.map_or(0, |value| value.1)),
+            )),
+        ];
+        if kind == "timestamp_tz" {
+            fields.push(Field::new("offset_seconds", DataType::Int32, true));
+            columns.push(Arc::new(Int32Array::from_iter_values(
+                values.iter().map(|value| value.map_or(0, |value| value.2)),
+            )));
+        }
+        let bounds = Arc::new(StructArray::new(fields.into(), columns, None));
+        FixedSizeListArray::new(
+            Arc::new(Field::new(
+                format!("{kind}:9"),
+                bounds.data_type().clone(),
+                true,
+            )),
+            1,
+            bounds,
+            Some(NullBuffer::from(
+                values.iter().map(Option::is_some).collect::<Vec<_>>(),
+            )),
+        )
+    }
+
+    #[test]
+    fn timestamp_bounds_keep_full_range_and_nanoseconds_in_agate() {
+        use chrono::Timelike as _;
+
+        let expected = [
+            NaiveDate::from_ymd_opt(2500, 1, 2)
+                .unwrap()
+                .and_hms_nano_opt(3, 4, 5, 123_456_789)
+                .unwrap(),
+            NaiveDate::from_ymd_opt(9999, 12, 31)
+                .unwrap()
+                .and_hms_nano_opt(23, 59, 59, 999_999_999)
+                .unwrap(),
+            NaiveDate::from_ymd_opt(1969, 12, 31)
+                .unwrap()
+                .and_hms_nano_opt(23, 59, 59, 999_999_999)
+                .unwrap(),
+        ];
+        let mut values = vec![Some((0, 0, 0))];
+        values.extend(
+            expected
+                .iter()
+                .map(|value| Some((value.and_utc().timestamp(), value.nanosecond(), 0))),
+        );
+        values.push(None);
+        let bounds = timestamp_bounds("timestamp_ntz", &values).slice(1, 4);
+        let batch =
+            RecordBatch::try_from_iter([("created_at", Arc::new(bounds) as ArrayRef)]).unwrap();
+        let table = crate::AgateTable::from_record_batch(Arc::new(batch));
+        assert_eq!(table.num_columns(), 1);
+        assert_eq!(table.column_name(0).map(String::as_str), Some("created_at"));
+        assert_eq!(
+            table
+                .to_record_batch()
+                .schema()
+                .field(0)
+                .metadata()
+                .get("AGATE:dtype")
+                .map(String::as_str),
+            Some("DateTime"),
+        );
+        for (row, expected) in expected.iter().enumerate() {
+            let value = table.cell(row as isize, 0).unwrap();
+            let datetime = value.downcast_object_ref::<PyDateTime>().unwrap();
+            assert!(matches!(&datetime.state, DateTimeState::Naive(_)));
+            assert_eq!(datetime.chrono_dt(), *expected);
+        }
+        assert!(table.cell(3, 0).unwrap().is_none());
+        let env = minijinja::Environment::new();
+        let year = table.cell(0, 0).unwrap().get_attr("year").unwrap();
+        assert_eq!(year, Value::from(2500));
+        let formatted = table
+            .cell(1, 0)
+            .unwrap()
+            .call_method(
+                &env.empty_state(),
+                "strftime",
+                &[Value::from("%Y-%m-%d")],
+                &[],
+            )
+            .unwrap();
+        assert_eq!(formatted.as_str(), Some("9999-12-31"));
+    }
+
+    #[test]
+    fn timestamp_bounds_keep_zoned_datetime_semantics() {
+        use chrono::Timelike as _;
+
+        let local = timestamp_bounds("timestamp_ltz", &[Some((-1, 987_654_321, 0))]);
+        let offset = timestamp_bounds("timestamp_tz", &[Some((-1, 987_654_321, 19_800))]);
+        let batch = RecordBatch::try_from_iter([
+            ("local", Arc::new(local) as ArrayRef),
+            ("offset", Arc::new(offset) as ArrayRef),
+        ])
+        .unwrap();
+        let table = crate::AgateTable::from_record_batch(Arc::new(batch));
+        let local = table.cell(0, 0).unwrap();
+        let offset = table.cell(0, 1).unwrap();
+        let local = local.downcast_object_ref::<PyDateTime>().unwrap();
+        let offset = offset.downcast_object_ref::<PyDateTime>().unwrap();
+        let DateTimeState::Aware(local) = &local.state else {
+            panic!("expected aware LTZ")
+        };
+        let DateTimeState::FixedOffset(offset) = &offset.state else {
+            panic!("expected fixed TZ")
+        };
+        assert_eq!(local.timestamp(), -1);
+        assert_eq!(local.nanosecond(), 987_654_321);
+        assert_eq!(local.timezone(), Tz::UTC);
+        assert_eq!(offset.timestamp(), -1);
+        assert_eq!(offset.nanosecond(), 987_654_321);
+        assert_eq!(offset.offset().local_minus_utc(), 19_800);
+        assert_eq!(
+            offset.naive_local().date(),
+            NaiveDate::from_ymd_opt(1970, 1, 1).unwrap()
+        );
+    }
+
+    #[test]
+    fn timestamp_bound_ltz_uses_recorded_session_timezone_in_jinja() {
+        use chrono::Timelike as _;
+
+        let values = timestamp_bounds("timestamp_ltz", &[Some((1_704_067_200, 123_456_789, 0))]);
+        let DataType::FixedSizeList(field, 1) = values.data_type() else {
+            unreachable!()
+        };
+        let field = field
+            .as_ref()
+            .clone()
+            .with_metadata(std::collections::HashMap::from([(
+                "timezone".to_owned(),
+                "America/Los_Angeles".to_owned(),
+            )]));
+        let values = FixedSizeListArray::new(
+            Arc::new(field),
+            1,
+            Arc::clone(values.values()),
+            values.nulls().cloned(),
+        );
+        let batch =
+            RecordBatch::try_from_iter([("created_at", Arc::new(values) as ArrayRef)]).unwrap();
+        let table = crate::AgateTable::from_record_batch(Arc::new(batch));
+        let value = table.cell(0, 0).unwrap();
+        let datetime = value.downcast_object_ref::<PyDateTime>().unwrap();
+        assert_eq!(datetime.chrono_dt().nanosecond(), 123_456_789);
+        let env = minijinja::Environment::new();
+        let rendered = env
+            .template_from_str("{{ table.rows[0][0].strftime('%Y-%m-%d %H:%M:%S %z') }}")
+            .unwrap()
+            .render(minijinja::context!(table => table.into_value()), &[])
+            .unwrap();
+        assert_eq!(rendered, "2023-12-31 16:00:00 -0800");
+    }
+
+    #[test]
+    fn timestamp_bounds_reject_invalid_visible_payloads() {
+        let invalid = timestamp_bounds("timestamp_ntz", &[Some((0, 1_000_000_000, 0))]);
+        assert!(make_array_converter(&invalid).is_err());
+        let invalid = timestamp_bounds("timestamp_tz", &[Some((0, 0, 86_400))]);
+        assert!(make_array_converter(&invalid).is_err());
+        // A NULL wrapper does not expose its placeholder payload.
+        let DataType::FixedSizeList(field, 1) = invalid.data_type() else {
+            unreachable!()
+        };
+        let hidden = FixedSizeListArray::new(
+            Arc::clone(field),
+            1,
+            Arc::clone(invalid.values()),
+            Some(NullBuffer::from(vec![false])),
+        );
+        assert!(make_array_converter(&hidden).unwrap().to_value(0).is_none());
+    }
 
     const MAX_DECIMAL128: i128 = MAX_DECIMAL128_FOR_EACH_PRECISION[38];
 

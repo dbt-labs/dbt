@@ -94,6 +94,10 @@ impl AdapterEngine for RecordReplayEngine {
         self.inner.adapter_type()
     }
 
+    fn is_record_replay(&self) -> bool {
+        true
+    }
+
     fn backend(&self) -> Backend {
         self.inner.backend()
     }
