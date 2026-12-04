@@ -3131,6 +3131,22 @@ impl AdapterImpl {
                 Ok(result)
             }
             adapter_type @ Bigquery => {
+                let mut parent_prefixes_lower: HashSet<String> = HashSet::new();
+                for col in columns_map.values() {
+                    let parts: Vec<&str> = col.name.split('.').collect();
+                    let mut prefix = String::new();
+                    for (idx, part) in parts.iter().enumerate() {
+                        if idx + 1 >= parts.len() {
+                            break;
+                        }
+                        if !prefix.is_empty() {
+                            prefix.push('.');
+                        }
+                        prefix.push_str(&part.to_ascii_lowercase());
+                        parent_prefixes_lower.insert(prefix.clone());
+                    }
+                }
+
                 let mut rendered_constraints: BTreeMap<String, String> = BTreeMap::new();
                 for (_, column) in columns_map.iter() {
                     for constraint in &column.constraints {
@@ -3153,19 +3169,10 @@ impl AdapterImpl {
                                 .or_insert(rendered);
                         }
                     }
-                    if let Some(tags) = column
-                        .data_governance_tags
-                        .as_deref()
-                        .filter(|tags| !tags.is_empty())
-                    {
-                        let quote =
-                            |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
-                        let tuples: Vec<_> = tags
-                            .iter()
-                            .map(|tag| format!("({}, {})", quote(&tag.key), quote(&tag.value)))
-                            .collect();
-                        let options =
-                            format!("options(data_governance_tags=[{}])", tuples.join(", "));
+                    if let Some(options) = render_bigquery_data_governance_tags_options(
+                        column,
+                        &parent_prefixes_lower,
+                    )? {
                         rendered_constraints
                             .entry(column.name.clone())
                             .and_modify(|s| {
@@ -6594,6 +6601,133 @@ pub trait Replayer: fmt::Debug + Send + Sync {
     -> AdapterResult<Option<serde_json::Value>>;
 }
 
+fn is_bigquery_record_or_struct_column(
+    column_name: &str,
+    data_type: Option<&str>,
+    parent_prefixes_lower: &HashSet<String>,
+) -> bool {
+    let dtype_norm: String = data_type
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .collect();
+    matches!(
+        dtype_norm.as_str(),
+        "record" | "struct" | "array<struct>" | "array<record>"
+    ) || dtype_norm.contains("struct<")
+        || dtype_norm.contains("record<")
+        || parent_prefixes_lower.contains(&column_name.to_ascii_lowercase())
+}
+
+fn render_bigquery_data_governance_tags_options(
+    column: &DbtColumn,
+    parent_prefixes_lower: &HashSet<String>,
+) -> AdapterResult<Option<String>> {
+    let Some(tags) = column
+        .data_governance_tags
+        .as_deref()
+        .filter(|tags| !tags.is_empty())
+    else {
+        return Ok(None);
+    };
+
+    if is_bigquery_record_or_struct_column(
+        &column.name,
+        column.data_type.as_deref(),
+        parent_prefixes_lower,
+    ) {
+        return Err(AdapterError::new(
+            AdapterErrorKind::Configuration,
+            format!(
+                "Column '{}' is a RECORD/STRUCT column and cannot have `data_governance_tags` attached directly. Attach `data_governance_tags` to leaf fields instead.",
+                column.name
+            ),
+        ));
+    }
+
+    let has_non_empty_policy_tag = column.policy_tags.as_ref().is_some_and(|pts| {
+        pts.iter().any(|entry| match entry {
+            StringOrMap::StringValue(s) => !s.trim().is_empty(),
+            StringOrMap::MapValue(_) => false,
+        })
+    });
+    if has_non_empty_policy_tag {
+        return Err(AdapterError::new(
+            AdapterErrorKind::Configuration,
+            format!(
+                "Column '{}' cannot specify both `policy_tags` and `data_governance_tags`. BigQuery does not allow both on the same column.",
+                column.name
+            ),
+        ));
+    }
+
+    let escape_literal = |s: &str| {
+        format!(
+            "\"{}\"",
+            s.replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n")
+                .replace('\r', "\\r")
+        )
+    };
+
+    let mut seen_keys = HashSet::with_capacity(tags.len());
+    let mut tuples = Vec::with_capacity(tags.len());
+    for tag in tags {
+        let mut parts = tag.key.split('/');
+        let first = parts.next().unwrap_or_default();
+        let second = parts.next();
+        let extra = parts.next();
+        let has_ws = tag.key.chars().any(char::is_whitespace);
+        if first.is_empty() || second.is_none_or(str::is_empty) || extra.is_some() || has_ws {
+            return Err(AdapterError::new(
+                AdapterErrorKind::Configuration,
+                format!(
+                    "Invalid `data_governance_tags` key '{}' for column '{}': expected '<parent_id>/<tag_key>' (e.g. 'my-project/data_class' or '123456789/data_class') with no whitespace.",
+                    tag.key, column.name
+                ),
+            ));
+        }
+        if !seen_keys.insert(tag.key.as_str()) {
+            return Err(AdapterError::new(
+                AdapterErrorKind::Configuration,
+                format!(
+                    "Duplicate `data_governance_tags` key '{}' for column '{}': each tag key may only be specified once per column.",
+                    tag.key, column.name
+                ),
+            ));
+        }
+        if tag.value.trim().is_empty() || tag.value.trim() != tag.value {
+            return Err(AdapterError::new(
+                AdapterErrorKind::Configuration,
+                format!(
+                    "Invalid `data_governance_tags` value for key '{}' on column '{}': expected a non-empty tag value short name string without leading or trailing whitespace.",
+                    tag.key, column.name
+                ),
+            ));
+        }
+        if tag.value.contains('/') {
+            return Err(AdapterError::new(
+                AdapterErrorKind::Configuration,
+                format!(
+                    "Invalid `data_governance_tags` value '{}' for key '{}' on column '{}': BigQuery expects the leaf tag value short name (e.g. 'email'), not a hierarchical path.",
+                    tag.value, tag.key, column.name
+                ),
+            ));
+        }
+        tuples.push(format!(
+            "({}, {})",
+            escape_literal(&tag.key),
+            escape_literal(&tag.value)
+        ));
+    }
+
+    Ok(Some(format!(
+        "options(data_governance_tags=[{}])",
+        tuples.join(", ")
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     mod update_columns;
@@ -8640,9 +8774,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let rendered = adapter
-            .render_raw_columns_constraints(columns)
-            .unwrap();
+        let rendered = adapter.render_raw_columns_constraints(columns).unwrap();
         assert_eq!(
             rendered,
             vec![
@@ -8730,7 +8862,7 @@ mod tests {
         );
     }
 
-    /// BigQuery `data_governance_tags` render after constraints, inside STRUCTs for nested leaves.
+    /// BigQuery `data_governance_tags` render after constraints, inside STRUCTs and ARRAY<STRUCT>s for nested leaves.
     #[test]
     fn test_render_raw_columns_constraints_bigquery_data_governance_tags() {
         let adapter = AdapterImpl::new(engine(Bigquery), None);
@@ -8754,16 +8886,36 @@ mod tests {
             type_: ConstraintType::NotNull,
             ..Default::default()
         }];
+        email.1.policy_tags = Some(vec![
+            StringOrMap::StringValue("   ".to_string()),
+            StringOrMap::MapValue(HashMap::from([(
+                "masking_policy".to_string(),
+                YmlValue::string("pii_mask".to_string()),
+            )])),
+        ]);
+        let mut phone = column("phone", "string", Some(vec![]));
+        phone.1.policy_tags = Some(vec![StringOrMap::StringValue(
+            "projects/p/locations/us/taxonomies/1/policyTags/2".to_string(),
+        )]);
         let columns = IndexMap::from([
             column("id", "int64", None),
             email,
-            column("phone", "string", Some(vec![])),
+            phone,
             column("address", "struct", None),
             column("address.city", "string", None),
             column(
                 "address.email",
                 "string",
-                Some(vec![tag("123/data_class", "email"), tag("p/q\"k", "b\\v")]),
+                Some(vec![
+                    tag("123/data_class", "email"),
+                    tag("p/q\"k", "b\\v\nc\rd"),
+                ]),
+            ),
+            column("events", "array", None),
+            column(
+                "events.actor_email",
+                "string",
+                Some(vec![tag("p/data_class", "email")]),
             ),
         ]);
 
@@ -8773,9 +8925,160 @@ mod tests {
                 r#"id int64"#,
                 r#"email string not null options(data_governance_tags=[("p/data_class", "email")])"#,
                 r#"phone string"#,
-                r#"address struct<city string, email string options(data_governance_tags=[("123/data_class", "email"), ("p/q\"k", "b\\v")])>"#,
+                r#"address struct<city string, email string options(data_governance_tags=[("123/data_class", "email"), ("p/q\"k", "b\\v\nc\rd")])>"#,
+                r#"events array<struct<actor_email string options(data_governance_tags=[("p/data_class", "email")])>>"#,
             ]
         );
+    }
+
+    #[test]
+    fn test_render_raw_columns_constraints_bigquery_data_governance_tags_validation() {
+        let adapter = AdapterImpl::new(engine(Bigquery), None);
+        let tag = |key: &str, value: &str| DataGovernanceTag {
+            key: key.to_string(),
+            value: value.to_string(),
+        };
+        let make_col = |name: &str, data_type: &str, tags: Vec<DataGovernanceTag>| {
+            (
+                name.to_string(),
+                DbtColumn {
+                    name: name.to_string(),
+                    data_type: Some(data_type.to_string()),
+                    data_governance_tags: Some(tags),
+                    ..Default::default()
+                },
+            )
+        };
+
+        // Direct tags on RECORD/STRUCT/ARRAY<STRUCT> or parent prefixes are rejected.
+        for (name, dtype) in [
+            ("address", "struct"),
+            ("rec", "RECORD"),
+            ("arr_struct", "ARRAY<STRUCT<a STRING>>"),
+        ] {
+            let err = adapter
+                .render_raw_columns_constraints(IndexMap::from([make_col(
+                    name,
+                    dtype,
+                    vec![tag("p/data_class", "email")],
+                )]))
+                .unwrap_err();
+            assert!(
+                err.message().contains("RECORD/STRUCT"),
+                "expected RECORD/STRUCT error for ({name}, {dtype}), got: {}",
+                err.message()
+            );
+        }
+
+        let parent_prefix_err = adapter
+            .render_raw_columns_constraints(IndexMap::from([
+                make_col("events", "array", vec![tag("p/data_class", "email")]),
+                (
+                    "events.actor_email".to_string(),
+                    DbtColumn {
+                        name: "events.actor_email".to_string(),
+                        data_type: Some("string".to_string()),
+                        ..Default::default()
+                    },
+                ),
+            ]))
+            .unwrap_err();
+        assert!(
+            parent_prefix_err.message().contains("RECORD/STRUCT"),
+            "expected RECORD/STRUCT error for parent prefix, got: {}",
+            parent_prefix_err.message()
+        );
+
+        // Mutual exclusivity with non-empty string policy_tags (top-level and nested).
+        let mut conflicting_nested = make_col(
+            "address.email",
+            "string",
+            vec![tag("p/data_class", "email")],
+        );
+        conflicting_nested.1.policy_tags = Some(vec![StringOrMap::StringValue(
+            "projects/p/locations/us/taxonomies/1/policyTags/2".to_string(),
+        )]);
+        let conflict_err = adapter
+            .render_raw_columns_constraints(IndexMap::from([
+                (
+                    "address".to_string(),
+                    DbtColumn {
+                        name: "address".to_string(),
+                        data_type: Some("struct".to_string()),
+                        ..Default::default()
+                    },
+                ),
+                conflicting_nested,
+            ]))
+            .unwrap_err();
+        assert!(
+            conflict_err
+                .message()
+                .contains("cannot specify both `policy_tags` and `data_governance_tags`"),
+            "unexpected conflict error: {}",
+            conflict_err.message()
+        );
+
+        // Invalid tag keys.
+        for bad_key in [
+            "no_slash",
+            "a/b/c",
+            "/key",
+            "proj/",
+            "proj/bad key",
+            "p/k\n",
+        ] {
+            let err = adapter
+                .render_raw_columns_constraints(IndexMap::from([make_col(
+                    "email",
+                    "string",
+                    vec![tag(bad_key, "email")],
+                )]))
+                .unwrap_err();
+            assert!(
+                err.message().contains("Invalid `data_governance_tags` key"),
+                "expected invalid key error for {bad_key:?}, got: {}",
+                err.message()
+            );
+        }
+
+        // Duplicate tag keys.
+        let dup_err = adapter
+            .render_raw_columns_constraints(IndexMap::from([make_col(
+                "email",
+                "string",
+                vec![tag("p/data_class", "email"), tag("p/data_class", "ssn")],
+            )]))
+            .unwrap_err();
+        assert!(
+            dup_err
+                .message()
+                .contains("Duplicate `data_governance_tags` key"),
+            "unexpected duplicate error: {}",
+            dup_err.message()
+        );
+
+        // Invalid tag values (blank, leading/trailing whitespace, hierarchical path).
+        for (bad_val, expected) in [
+            ("", "non-empty tag value short name"),
+            ("   ", "non-empty tag value short name"),
+            (" email", "non-empty tag value short name"),
+            ("email ", "non-empty tag value short name"),
+            ("pii/email", "leaf tag value short name"),
+        ] {
+            let err = adapter
+                .render_raw_columns_constraints(IndexMap::from([make_col(
+                    "email",
+                    "string",
+                    vec![tag("p/data_class", bad_val)],
+                )]))
+                .unwrap_err();
+            assert!(
+                err.message().contains(expected),
+                "expected {expected:?} for value {bad_val:?}, got: {}",
+                err.message()
+            );
+        }
     }
 
     /// Build a single-column `show databases` style result with the given column

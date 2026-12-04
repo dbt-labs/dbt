@@ -522,10 +522,167 @@ fn data_governance_tags_rejects_struct_parent_and_skips_nested_dotted_path() {
     )
     .expect("nested dotted field path is left to CREATE TABLE");
     assert!(rendered.trim().is_empty(), "got unexpected SQL: {rendered}");
+
+    // Even though ALTER COLUMN skips dotted paths, invalid keys/values and policy_tags
+    // conflicts on nested fields must still fail upfront.
+    let bad_nested_key = Value::from_serialize(BTreeMap::from([(
+        "data_governance_tags",
+        tag_list(&[("no_slash", "email")]),
+    )]));
+    let err_nested_key = render_governance_tags(
+        RelationType::Table,
+        column_dict(BTreeMap::from([("profile.email", bad_nested_key)])),
+    )
+    .expect_err("invalid tag key on nested column must still fail");
+    assert!(
+        err_nested_key
+            .to_string()
+            .contains("expected '<parent_id>/<tag_key>'"),
+        "unexpected error: {err_nested_key}"
+    );
+
+    let bad_nested_both = Value::from_serialize(BTreeMap::from([
+        (
+            "policy_tags",
+            Value::from_serialize(vec!["projects/p/locations/us/taxonomies/1/policyTags/2"]),
+        ),
+        (
+            "data_governance_tags",
+            tag_list(&[("my-project/data_class", "email")]),
+        ),
+    ]));
+    let err_nested_both = render_governance_tags(
+        RelationType::Table,
+        column_dict(BTreeMap::from([("profile.email", bad_nested_both)])),
+    )
+    .expect_err("policy_tags + data_governance_tags on nested column must still fail");
+    assert!(
+        err_nested_both
+            .to_string()
+            .contains("cannot specify both `policy_tags` and `data_governance_tags`"),
+        "unexpected error: {err_nested_both}"
+    );
 }
 
 #[test]
 fn data_governance_tags_persist_docs_warns_nested_without_enforced_contract() {
+    for contract_val in [
+        Value::from_serialize(BTreeMap::from([(
+            "enforced".to_string(),
+            Value::from(false),
+        )])),
+        Value::from(()),
+    ] {
+        let exceptions = Arc::new(MockJinjaObject::new());
+        exceptions.on("warn", |_| Ok(Value::UNDEFINED));
+
+        let harness = MacroTestHarness::for_adapter(AdapterType::Bigquery)
+            .load_all_macros()
+            .with_stub_functions()
+            .with_global("exceptions", Value::from_dyn_object(exceptions.clone()))
+            .build()
+            .expect("harness should build");
+
+        let config = Arc::new(MockJinjaObject::new());
+        config.on("persist_relation_docs", |_| Ok(Value::from(false)));
+        config.on("persist_column_docs", |_| Ok(Value::from(true)));
+        let contract_ret = contract_val.clone();
+        config.on("get", move |args| {
+            let key = args.first().and_then(|v| v.as_str());
+            match key {
+                Some("contract") => Ok(contract_ret.clone()),
+                _ => Ok(args.get(1).cloned().unwrap_or(Value::UNDEFINED)),
+            }
+        });
+
+        harness.mock().on("get_columns_in_relation", |_| {
+            Ok(Value::from(vec![mock_bq_column(&[
+                "email",
+                "profile.work_email",
+            ])]))
+        });
+        harness.mock().on("quote", |args| {
+            Ok(Value::from(format!(
+                "`{}`",
+                args[0].as_str().expect("column name")
+            )))
+        });
+        harness
+            .mock()
+            .on("update_columns", |_| Ok(Value::UNDEFINED));
+        harness.mock().on("execute", |_| {
+            Ok(Value::from_serialize(("SUCCESS", Vec::<Value>::new())))
+        });
+
+        let model = Value::from_serialize(BTreeMap::from([(
+            "columns",
+            column_dict(BTreeMap::from([
+                (
+                    "email",
+                    Value::from_serialize(BTreeMap::from([(
+                        "data_governance_tags",
+                        tag_list(&[("my-project/data_class", "email")]),
+                    )])),
+                ),
+                (
+                    "profile.work_email",
+                    Value::from_serialize(BTreeMap::from([(
+                        "data_governance_tags",
+                        tag_list(&[("my-project/data_class", "work")]),
+                    )])),
+                ),
+            ])),
+        )]));
+        let relation = harness.relation(
+            "test-db",
+            "test_schema",
+            "customers",
+            Some(RelationType::Table),
+        );
+        let ctx = BTreeMap::from([
+            (
+                "relation".to_string(),
+                RelationObject::new(relation).into_value(),
+            ),
+            ("model".to_string(), model),
+            ("config".to_string(), Value::from_dyn_object(config)),
+            ("dbt_version".to_string(), Value::from("2.0.0")),
+            ("execute".to_string(), Value::from(true)),
+        ]);
+
+        harness
+            .render(
+                "{{ bigquery__persist_docs(relation, model, false, true) }}",
+                ctx,
+            )
+            .expect("persist_docs with nested tags and no contract should warn");
+
+        let exception_calls = exceptions.observed_calls();
+        let warnings: Vec<_> = exception_calls.to("warn").collect();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let message = warnings[0].args[0].to_string();
+        assert!(
+            message.contains("profile.work_email")
+                && message.contains("nested STRUCT field require an enforced contract"),
+            "unexpected warning: {message}"
+        );
+
+        let sql = crate::macro_test_harness::executed_sql(harness.mock())
+            .into_iter()
+            .collect::<String>();
+        assert!(
+            sql.contains("alter column `email` set options (data_governance_tags="),
+            "top-level ALTER tags should still run, got: {sql}"
+        );
+        assert!(
+            !sql.contains("profile.work_email"),
+            "nested column must not appear in ALTER DDL, got: {sql}"
+        );
+    }
+}
+
+#[test]
+fn data_governance_tags_persist_docs_contract_enforced_no_warn_and_nested_clear_warns() {
     let exceptions = Arc::new(MockJinjaObject::new());
     exceptions.on("warn", |_| Ok(Value::UNDEFINED));
 
@@ -544,20 +701,17 @@ fn data_governance_tags_persist_docs_warns_nested_without_enforced_contract() {
         match key {
             Some("contract") => Ok(Value::from_serialize(BTreeMap::from([(
                 "enforced".to_string(),
-                Value::from(false),
+                Value::from(true),
             )]))),
             _ => Ok(args.get(1).cloned().unwrap_or(Value::UNDEFINED)),
         }
     });
 
     harness.mock().on("get_columns_in_relation", |_| {
-        Ok(Value::from(vec![mock_bq_column(&["email", "profile.work_email"])]))
-    });
-    harness.mock().on("quote", |args| {
-        Ok(Value::from(format!(
-            "`{}`",
-            args[0].as_str().expect("column name")
-        )))
+        Ok(Value::from(vec![mock_bq_column(&[
+            "profile.work_email",
+            "profile.old_email",
+        ])]))
     });
     harness
         .mock()
@@ -569,19 +723,18 @@ fn data_governance_tags_persist_docs_warns_nested_without_enforced_contract() {
     let model = Value::from_serialize(BTreeMap::from([(
         "columns",
         column_dict(BTreeMap::from([
-            (
-                "email",
-                Value::from_serialize(BTreeMap::from([(
-                    "data_governance_tags",
-                    tag_list(&[("my-project/data_class", "email")]),
-                )])),
-            ),
+            // Tagged under enforced contract -> no warning
             (
                 "profile.work_email",
                 Value::from_serialize(BTreeMap::from([(
                     "data_governance_tags",
                     tag_list(&[("my-project/data_class", "work")]),
                 )])),
+            ),
+            // Explicit clear on nested leaf -> emits clear-not-supported warning
+            (
+                "profile.old_email",
+                Value::from_serialize(BTreeMap::from([("data_governance_tags", tag_list(&[]))])),
             ),
         ])),
     )]));
@@ -607,29 +760,18 @@ fn data_governance_tags_persist_docs_warns_nested_without_enforced_contract() {
             "{{ bigquery__persist_docs(relation, model, false, true) }}",
             ctx,
         )
-        .expect("persist_docs with nested tags and no contract should warn");
+        .expect("persist_docs should succeed");
 
     let exception_calls = exceptions.observed_calls();
     let warnings: Vec<_> = exception_calls.to("warn").collect();
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     let message = warnings[0].args[0].to_string();
     assert!(
-        message.contains("profile.work_email")
-            && message.contains("nested STRUCT field require an enforced contract"),
-        "unexpected warning: {message}"
+        message.contains("profile.old_email")
+            && message.contains("clearing `data_governance_tags`"),
+        "expected nested clear warning only, got: {message}"
     );
-
-    let sql = crate::macro_test_harness::executed_sql(harness.mock())
-        .into_iter()
-        .collect::<String>();
-    assert!(
-        sql.contains("alter column `email` set options (data_governance_tags="),
-        "top-level ALTER tags should still run, got: {sql}"
-    );
-    assert!(
-        !sql.contains("profile.work_email"),
-        "nested column must not appear in ALTER DDL, got: {sql}"
-    );
+    harness.mock().observed_calls().assert_not_called("execute");
 }
 
 #[test]

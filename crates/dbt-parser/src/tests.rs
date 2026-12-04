@@ -2943,9 +2943,22 @@ data_governance_tags: "{{ [{'key': project_id ~ '/data_classification', 'value':
         );
 
         // `var()` and `env_var()` in nested column names (same parse path as persist/CREATE tags)
+        struct EnvGuard(&'static str);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    #[allow(clippy::disallowed_methods)]
+                    std::env::remove_var(self.0);
+                }
+            }
+        }
+        let _guard_project = EnvGuard("DBT_DGT_TEST_PROJECT");
+        let _guard_unset = EnvGuard("DBT_DGT_TEST_UNSET");
         unsafe {
             #[allow(clippy::disallowed_methods)]
             std::env::set_var("DBT_DGT_TEST_PROJECT", "env-project");
+            #[allow(clippy::disallowed_methods)]
+            std::env::remove_var("DBT_DGT_TEST_UNSET");
         }
         let cli_vars = BTreeMap::from([(
             "gcp_project".to_string(),

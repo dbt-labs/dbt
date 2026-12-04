@@ -171,10 +171,18 @@
       {% for col_name in filtered_columns %}
         {% set col = filtered_columns[col_name] %}
         {% set raw_tags = col['data_governance_tags'] if ('data_governance_tags' in col) else none %}
-        {% if '.' in col_name and raw_tags and not config.get('contract').enforced %}
-          {% do exceptions.warn("Column '" ~ col_name ~ "' in " ~ relation ~ ": `data_governance_tags` on a nested STRUCT field require an enforced contract and were not applied.") %}
-        {% endif %}
         {% set is_explicit_clear = raw_tags is defined and raw_tags is not none and ((raw_tags is mapping and (raw_tags | length) == 0) or (raw_tags is sequence and raw_tags is not mapping and raw_tags is not string and (raw_tags | length) == 0)) %}
+        {% set has_non_empty_tags = raw_tags is defined and raw_tags is not none and not is_explicit_clear %}
+        {% if '.' in col_name %}
+          {% if has_non_empty_tags %}
+            {% set contract_cfg = config.get('contract', none) %}
+            {% if not (contract_cfg is defined and contract_cfg is not none and contract_cfg.enforced) %}
+              {% do exceptions.warn("Column '" ~ col_name ~ "' in " ~ relation ~ ": `data_governance_tags` on a nested STRUCT field require an enforced contract and were not applied.") %}
+            {% endif %}
+          {% elif is_explicit_clear %}
+            {% do exceptions.warn("Column '" ~ col_name ~ "' in " ~ relation ~ ": clearing `data_governance_tags` on a nested STRUCT field is not supported via ALTER COLUMN DDL; rebuild the table with an enforced contract to remove nested tags.") %}
+          {% endif %}
+        {% endif %}
         {% set ns = namespace(has_pt=false) %}
         {% if ('policy_tags' in col) and col['policy_tags'] is not none %}
           {% set raw_pt = col['policy_tags'] %}
@@ -188,14 +196,14 @@
         {% endif %}
         {% set has_desc = ('description' in col) and col['description'] is not none and (col['description'] | length) > 0 %}
         {% if is_explicit_clear %}
-          {% if ns.has_pt %}
+          {% if ns.has_pt and ('.' not in col_name) %}
             {% do rollback_clear_cols.update({col_name: col}) %}
             {% do comment_columns.update({col_name: col}) %}
           {% else %}
             {% do remaining_dg_cols.update({col_name: col}) %}
             {#-- FR-5: explicit `[]` / `{}` clear without a description or policy_tags must not
                  clobber an existing BigQuery column description with `""`. --#}
-            {% if has_desc %}
+            {% if has_desc or ns.has_pt %}
               {% do comment_columns.update({col_name: col}) %}
             {% endif %}
           {% endif %}
@@ -298,8 +306,6 @@
               "Column '" ~ col_name ~ "' is a RECORD/STRUCT column and cannot have `data_governance_tags` attached directly. Attach `data_governance_tags` to leaf fields instead."
             ) }}
           {%- endif -%}
-        {%- elif '.' in col_name -%}
-          {#-- ALTER COLUMN cannot reach STRUCT leaves; CREATE TABLE tags them under a contract. --#}
         {%- else -%}
           {%- if has_entries and ('policy_tags' in col) and col['policy_tags'] is not none -%}
             {%- set raw_pt = col['policy_tags'] -%}
@@ -361,8 +367,11 @@
             {%- set value_literal = '"' ~ (tag_value | replace('\\', '\\\\') | replace('"', '\\"') | replace('\n', '\\n') | replace('\r', '\\r')) ~ '"' -%}
             {%- do tuples.append('(' ~ key_literal ~ ', ' ~ value_literal ~ ')') -%}
           {%- endfor -%}
-          {%- set quoted_name = adapter.quote(col_name) -%}
-          {%- do actions.append('alter column ' ~ quoted_name ~ ' set options (data_governance_tags=[' ~ (tuples | join(', ')) ~ '])') -%}
+          {#-- ALTER COLUMN cannot reach STRUCT leaves; CREATE TABLE tags them under a contract. --#}
+          {%- if '.' not in col_name -%}
+            {%- set quoted_name = adapter.quote(col_name) -%}
+            {%- do actions.append('alter column ' ~ quoted_name ~ ' set options (data_governance_tags=[' ~ (tuples | join(', ')) ~ '])') -%}
+          {%- endif -%}
         {%- endif -%}
       {%- endif -%}
     {%- endif -%}
