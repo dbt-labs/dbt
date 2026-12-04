@@ -1,5 +1,5 @@
 kind: Fixes
-body: A failed dbt run-operation now writes a single error result for the operation in run_results.json instead of one error result per model in the project
+body: A failed dbt run-operation now writes a single error result for the operation, with its error message, in run_results.json instead of one error result per model in the project
 time: 2026-10-01T13:21:50.71062+02:00
 custom:
     author: larspettermadsstuen

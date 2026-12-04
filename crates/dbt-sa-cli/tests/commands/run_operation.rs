@@ -73,42 +73,38 @@ async fn run_operation_success_writes_one_operation_result() -> FsResult<()> {
     Ok(())
 }
 
-#[dbt_runtime::test]
-async fn failed_run_operation_writes_one_operation_result() -> FsResult<()> {
-    let outcome = run(current_function_name!(), "run-operation boom_compile").await?;
-
+/// Asserts that a failed operation wrote exactly one error result for itself, and
+/// that both stderr and the result's message carry `error_text`.
+fn assert_one_failed_operation(outcome: &Outcome, unique_id: &str, error_text: &str) {
     assert_eq!(outcome.exit_code, 1);
     assert_eq!(outcome.run_results.args.which, "run-operation");
     assert!(
-        outcome.stderr.contains("intentional compile boom"),
-        "stderr lost the macro error: {}",
+        outcome.stderr.contains(error_text),
+        "stderr lost the error: {}",
         outcome.stderr
     );
 
     let result = outcome.only_result();
-    assert_eq!(result.unique_id, "boom_compile");
+    assert_eq!(result.unique_id, unique_id);
     assert_eq!(result.status, "error");
-    assert_ne!(result.message.as_deref(), Some("Compilation Error"));
+    let message = result.message.as_deref().unwrap_or_default();
+    assert!(
+        message.contains(error_text),
+        "run_results message lost the error: {message}"
+    );
+}
 
+#[dbt_runtime::test]
+async fn failed_run_operation_writes_one_operation_result() -> FsResult<()> {
+    let outcome = run(current_function_name!(), "run-operation boom_compile").await?;
+    assert_one_failed_operation(&outcome, "boom_compile", "intentional compile boom");
     Ok(())
 }
 
 #[dbt_runtime::test]
 async fn failed_run_operation_query_writes_one_operation_result() -> FsResult<()> {
     let outcome = run(current_function_name!(), "run-operation boom_sql").await?;
-
-    assert_eq!(outcome.exit_code, 1);
-    assert!(
-        outcome.stderr.contains("this_table_does_not_exist_zz"),
-        "stderr lost the query error: {}",
-        outcome.stderr
-    );
-
-    let result = outcome.only_result();
-    assert_eq!(result.unique_id, "boom_sql");
-    assert_eq!(result.status, "error");
-    assert_ne!(result.message.as_deref(), Some("Compilation Error"));
-
+    assert_one_failed_operation(&outcome, "boom_sql", "this_table_does_not_exist_zz");
     Ok(())
 }
 
@@ -119,14 +115,11 @@ async fn failed_inline_sql_run_operation_writes_one_operation_result() -> FsResu
         "run-operation --sql {select * from this_table_does_not_exist_zz}",
     )
     .await?;
-
-    assert_eq!(outcome.exit_code, 1);
-
-    let result = outcome.only_result();
-    assert_eq!(result.unique_id, "sql_operation.run_operation.inline_query");
-    assert_eq!(result.status, "error");
-    assert_ne!(result.message.as_deref(), Some("Compilation Error"));
-
+    assert_one_failed_operation(
+        &outcome,
+        "sql_operation.run_operation.inline_query",
+        "this_table_does_not_exist_zz",
+    );
     Ok(())
 }
 
