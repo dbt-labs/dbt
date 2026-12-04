@@ -8,6 +8,7 @@ use dbt_common::constants::DBT_GENERIC_TESTS_DIR_NAME;
 use dbt_common::io_args::{FsCommand, multi_adapter_enabled, project_flag_lookup};
 use dbt_common::once_cell_vars::DISPATCH_CONFIG;
 use dbt_common::path::DbtPath;
+use dbt_common::serde_utils::Omissible;
 use dbt_common::stdfs;
 use dbt_common::tracing::dbt_emit::{
     emit_error_log_from_fs_error, emit_strict_parse_error, emit_warn_log_from_fs_error,
@@ -1210,7 +1211,7 @@ pub async fn resolve_inner(
         node.resolve(&mut ctx).await?;
     }
 
-    if let Some(query_comment) = ctx.package.dbt_project.query_comment.as_ref() {
+    if let Omissible::Present(Some(query_comment)) = &*ctx.package.dbt_project.query_comment {
         resolve_query_comment(query_comment, &ctx.jinja_env, &ctx.base_ctx)?;
     }
 

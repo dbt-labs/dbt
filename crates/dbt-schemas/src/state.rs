@@ -1404,7 +1404,7 @@ impl DbtRuntimeConfig {
             snapshots: package.dbt_project.snapshots.clone(),
             sources: package.dbt_project.sources.clone(),
             tests: package.dbt_project.tests.clone(),
-            query_comment: (*package.dbt_project.query_comment).clone(),
+            query_comment: package.dbt_project.get_query_comment(),
             vars: vars.clone(),
             cli_vars: cli_vars.clone(),
             on_run_start: match &*package.dbt_project.on_run_start {
