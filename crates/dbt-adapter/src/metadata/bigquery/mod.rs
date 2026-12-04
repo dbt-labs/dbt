@@ -316,14 +316,26 @@ struct TrieNode {
     pub children: IndexMap<String, TrieNode>,
     pub data_type: Option<String>,
     pub rendered_constraints: Option<String>,
+    pub quote: bool,
 }
 
 impl NestedColumnDataTypes {
+    #[cfg(test)]
     pub fn insert(
         &mut self,
         column_name: &str,
         column_type: Option<&str>,
         rendered_constraints: Option<&str>,
+    ) {
+        self.insert_with_quote(column_name, column_type, rendered_constraints, false);
+    }
+
+    pub fn insert_with_quote(
+        &mut self,
+        column_name: &str,
+        column_type: Option<&str>,
+        rendered_constraints: Option<&str>,
+        quote: bool,
     ) {
         let names = column_name.split(".");
         let mut node = &mut self.root;
@@ -331,6 +343,7 @@ impl NestedColumnDataTypes {
             node = node.children.entry(name.to_owned()).or_default();
         }
         node.data_type = column_type.map(str::to_owned);
+        node.quote = quote;
         node.rendered_constraints = match (column_type, rendered_constraints) {
             (Some(data_type), Some(constraints))
                 if !data_type.is_empty() && !constraints.is_empty() =>
@@ -349,7 +362,7 @@ impl NestedColumnDataTypes {
                     let inner_data_type = node.format_data_type();
                     format!("struct<{inner_data_type}>")
                 }
-                Some(data_type) => match data_type.as_str() {
+                Some(data_type) => match data_type.to_ascii_lowercase().as_str() {
                     "struct" => {
                         let inner_data_type = node.format_data_type();
                         format!("struct<{inner_data_type}>")
@@ -387,30 +400,35 @@ impl TrieNode {
     fn format_data_type(&self) -> String {
         let mut result = vec![];
         for (column_name, node) in &self.children {
+            let formatted_name = if node.quote && !column_name.starts_with('`') {
+                format!("`{column_name}`")
+            } else {
+                column_name.to_owned()
+            };
             let data_type = match &node.data_type {
                 None => {
                     let inner_data_type = node.format_data_type();
                     if inner_data_type.is_empty() {
-                        column_name.to_owned()
+                        formatted_name
                     } else {
-                        format!("{column_name} struct<{inner_data_type}>")
+                        format!("{formatted_name} struct<{inner_data_type}>")
                     }
                 }
-                Some(data_type) => match data_type.as_str() {
+                Some(data_type) => match data_type.to_ascii_lowercase().as_str() {
                     "struct" => {
                         let inner_data_type = node.format_data_type();
-                        format!("{column_name} struct<{inner_data_type}>")
+                        format!("{formatted_name} struct<{inner_data_type}>")
                     }
                     "array" => {
                         let inner_data_type = node.format_data_type();
-                        format!("{column_name} array<struct<{inner_data_type}>>")
+                        format!("{formatted_name} array<struct<{inner_data_type}>>")
                     }
                     _ => {
                         if node.children.is_empty() {
-                            format!("{column_name} {data_type}")
+                            format!("{formatted_name} {data_type}")
                         } else {
                             let inner_data_type = node.format_data_type();
-                            format!("{column_name} struct<{inner_data_type}>")
+                            format!("{formatted_name} struct<{inner_data_type}>")
                         }
                     }
                 },
@@ -442,10 +460,11 @@ pub fn nest_column_data_types(
     let constraints = constraints.unwrap_or_default();
     let mut result = NestedColumnDataTypes::default();
     for (column_name, column) in &columns {
-        result.insert(
+        result.insert_with_quote(
             column_name,
             column.data_type.as_deref(),
             constraints.get(column_name).map(String::as_str),
+            column.quote.unwrap_or(false),
         )
     }
     let column_to_data_type = result.format_top_level_columns_data_types();

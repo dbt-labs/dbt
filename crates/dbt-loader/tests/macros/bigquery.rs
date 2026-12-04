@@ -775,6 +775,227 @@ fn data_governance_tags_persist_docs_contract_enforced_no_warn_and_nested_clear_
 }
 
 #[test]
+fn data_governance_tags_persist_docs_view_nested_clear_no_warn() {
+    let exceptions = Arc::new(MockJinjaObject::new());
+    exceptions.on("warn", |_| Ok(Value::UNDEFINED));
+
+    let harness = MacroTestHarness::for_adapter(AdapterType::Bigquery)
+        .load_all_macros()
+        .with_stub_functions()
+        .with_global("exceptions", Value::from_dyn_object(exceptions.clone()))
+        .build()
+        .expect("harness should build");
+
+    let config = Arc::new(MockJinjaObject::new());
+    config.on("persist_relation_docs", |_| Ok(Value::from(false)));
+    config.on("persist_column_docs", |_| Ok(Value::from(true)));
+
+    harness.mock().on("get_columns_in_relation", |_| {
+        Ok(Value::from(vec![mock_bq_column(&["profile.old_email"])]))
+    });
+    harness
+        .mock()
+        .on("update_columns", |_| Ok(Value::UNDEFINED));
+
+    let model = Value::from_serialize(BTreeMap::from([(
+        "columns",
+        column_dict(BTreeMap::from([(
+            "profile.old_email",
+            Value::from_serialize(BTreeMap::from([("data_governance_tags", tag_list(&[]))])),
+        )])),
+    )]));
+    let relation = harness.relation(
+        "test-db",
+        "test_schema",
+        "customers_view",
+        Some(RelationType::View),
+    );
+    let ctx = BTreeMap::from([
+        (
+            "relation".to_string(),
+            RelationObject::new(relation).into_value(),
+        ),
+        ("model".to_string(), model),
+        ("config".to_string(), Value::from_dyn_object(config)),
+        ("dbt_version".to_string(), Value::from("2.0.0")),
+        ("execute".to_string(), Value::from(true)),
+    ]);
+
+    harness
+        .render(
+            "{{ bigquery__persist_docs(relation, model, false, true) }}",
+            ctx,
+        )
+        .expect("view with empty nested clear should succeed cleanly");
+
+    let exception_calls = exceptions.observed_calls();
+    assert_eq!(exception_calls.to("warn").count(), 0);
+    harness.mock().observed_calls().assert_not_called("execute");
+}
+
+#[test]
+fn data_governance_tags_create_table_as_omits_tags_on_temporary_table() {
+    for temporary in [false, true] {
+        let dbt_ns = Arc::new(MockJinjaObject::new());
+        dbt_ns.on("default__get_empty_schema_sql", |_| {
+            Ok(Value::from("select cast(null as string) as email"))
+        });
+
+        let harness = MacroTestHarness::for_adapter(AdapterType::Bigquery)
+            .load_all_macros()
+            .with_stub_functions()
+            .with_global("dbt", Value::from_dyn_object(dbt_ns))
+            .build()
+            .expect("harness should build");
+
+        let model = Value::from_serialize(BTreeMap::from([
+            ("resource_type", Value::from("model")),
+            ("constraints", Value::from(Vec::<Value>::new())),
+            (
+                "columns",
+                column_dict(BTreeMap::from([
+                    (
+                        "email",
+                        Value::from_serialize(BTreeMap::from([
+                            ("name", Value::from("email")),
+                            ("data_type", Value::from("STRING")),
+                            (
+                                "data_governance_tags",
+                                tag_list(&[("my-project/data_class", "email")]),
+                            ),
+                        ])),
+                    ),
+                    (
+                        "profile.ssn",
+                        Value::from_serialize(BTreeMap::from([
+                            ("name", Value::from("profile.ssn")),
+                            ("data_type", Value::from("STRING")),
+                            (
+                                "data_governance_tags",
+                                tag_list(&[("my-project/data_class", "ssn")]),
+                            ),
+                        ])),
+                    ),
+                ])),
+            ),
+        ]));
+
+        let config = Arc::new(MockJinjaObject::new());
+        config.set_attr("model", model.clone());
+        config.on("get", |args| {
+            let key = args.first().and_then(|v| v.as_str());
+            let default = args.get(1).cloned().unwrap_or(Value::UNDEFINED);
+            match key {
+                Some("contract") => Ok(Value::from_serialize(BTreeMap::from([(
+                    "enforced".to_string(),
+                    Value::from(true),
+                )]))),
+                _ => Ok(default),
+            }
+        });
+
+        let mock = harness.mock();
+        mock.on("parse_partition_by", |_| Ok(Value::from(())));
+        mock.on("build_catalog_relation", |_| {
+            Ok(Value::from_serialize(BTreeMap::from([(
+                "table_format",
+                "default",
+            )])))
+        });
+        mock.on("get_table_options", |_| {
+            Ok(Value::from(BTreeMap::<String, Value>::new()))
+        });
+        mock.on("get_column_schema_from_query", |_| {
+            Ok(Value::from_serialize(vec![BTreeMap::from([
+                ("name", "email"),
+                ("column", "email"),
+                ("dtype", "STRING"),
+                ("data_type", "STRING"),
+            ])]))
+        });
+        mock.on("nest_column_data_types", |args| {
+            Ok(args.first().cloned().unwrap_or(Value::UNDEFINED))
+        });
+        mock.on("get_struct_select_expression", |args| {
+            Ok(args.first().cloned().unwrap_or(Value::UNDEFINED))
+        });
+        mock.on("render_raw_model_constraints", |_| {
+            Ok(Value::from(Vec::<Value>::new()))
+        });
+        mock.on("render_raw_columns_constraints", |args| {
+            let raw_cols = args
+                .first()
+                .and_then(|v| v.get_attr("raw_columns").ok())
+                .expect("raw_columns kwarg");
+            let mut rendered = Vec::new();
+            for col_name in ["email", "profile.ssn"] {
+                let col = raw_cols
+                    .get_item(&Value::from(col_name))
+                    .expect("column should exist");
+                let dtype = col
+                    .get_item(&Value::from("data_type"))
+                    .expect("data_type should be preserved");
+                let has_dgt = col
+                    .get_item(&Value::from("data_governance_tags"))
+                    .map(|v| !v.is_undefined() && !v.is_none())
+                    .unwrap_or(false);
+                if has_dgt {
+                    rendered.push(Value::from(format!("{col_name} {dtype} WITH_DGT")));
+                } else {
+                    rendered.push(Value::from(format!("{col_name} {dtype} NO_DGT")));
+                }
+            }
+            Ok(Value::from(rendered))
+        });
+        let relation = harness.relation(
+            "test-db",
+            "test_schema",
+            if temporary {
+                "customers__dbt_tmp"
+            } else {
+                "customers"
+            },
+            Some(RelationType::Table),
+        );
+        let ctx = BTreeMap::from([
+            (
+                "relation".to_string(),
+                RelationObject::new(relation).into_value(),
+            ),
+            ("temporary".to_string(), Value::from(temporary)),
+            ("model".to_string(), model),
+            ("config".to_string(), Value::from_dyn_object(config)),
+            ("dbt_version".to_string(), Value::from("2.0.0")),
+            ("execute".to_string(), Value::from(true)),
+        ]);
+
+        let sql = harness
+            .render(
+                "{{ bigquery__create_table_as(temporary, relation, 'select 1 as email') }}",
+                ctx,
+            )
+            .expect("create_table_as should render");
+
+        if temporary {
+            assert!(
+                sql.contains("email STRING NO_DGT") && sql.contains("profile.ssn STRING NO_DGT"),
+                "temporary table must omit data_governance_tags, got: {sql}"
+            );
+            assert!(
+                !sql.contains("WITH_DGT"),
+                "temporary table must not attach data_governance_tags, got: {sql}"
+            );
+        } else {
+            assert!(
+                sql.contains("email STRING WITH_DGT")
+                    && sql.contains("profile.ssn STRING WITH_DGT"),
+                "permanent table must keep data_governance_tags, got: {sql}"
+            );
+        }
+    }
+}
+
+#[test]
 fn data_governance_tags_rejects_mutual_exclusivity_with_policy_tags() {
     let col = Value::from_serialize(BTreeMap::from([
         (

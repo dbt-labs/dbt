@@ -26,7 +26,11 @@
       {%- set contract_config = config.get('contract') -%}
       {%- if contract_config.enforced -%}
         {{ get_assert_columns_equivalent(compiled_code) }}
-        {{ get_table_columns_and_constraints() }}
+        {%- if temporary and dbt_version is defined and dbt_version.startswith('2.') -%}
+          {{ bigquery__temporary_table_columns_and_constraints() }}
+        {%- else -%}
+          {{ get_table_columns_and_constraints() }}
+        {%- endif -%}
         {%- set compiled_code = get_select_subquery(compiled_code) %}
       {% else %}
         {#-- cannot do contracts at the same time as time ingestion partitioning -#}
@@ -76,6 +80,35 @@
   {%- endif -%}
 
 {%- endmacro -%}
+
+{# DIVERGENCE BEGIN: Omit data_governance_tags from ephemeral __dbt_tmp staging tables
+   so dropping temporary incremental tables never creates soft-delete Tag Holds or triggers
+   masking on staging reads. #}
+{% macro bigquery__temporary_table_columns_and_constraints() -%}
+  {%- set stripped_columns = {} -%}
+  {%- for col_name in model['columns'] -%}
+    {%- set col = model['columns'][col_name] -%}
+    {%- set col_copy = {} -%}
+    {%- for k in col -%}
+      {%- if k != 'data_governance_tags' -%}
+        {%- do col_copy.update({k: col[k]}) -%}
+      {%- endif -%}
+    {%- endfor -%}
+    {%- do stripped_columns.update({col_name: col_copy}) -%}
+  {%- endfor -%}
+  {%- set raw_column_constraints = adapter.render_raw_columns_constraints(raw_columns=stripped_columns) -%}
+  {%- set model_constraints = model['constraints'] if ('constraints' in model) else [] -%}
+  {%- set raw_model_constraints = adapter.render_raw_model_constraints(raw_constraints=model_constraints) -%}
+  (
+  {% for c in raw_column_constraints -%}
+    {{ c }}{{ "," if not loop.last or raw_model_constraints }}
+  {% endfor %}
+  {% for c in raw_model_constraints -%}
+      {{ c }}{{ "," if not loop.last }}
+  {% endfor -%}
+  )
+{%- endmacro %}
+{# DIVERGENCE END #}
 
 {% macro bq_create_table_as_with_replace(temporary, relation, compiled_code, language='sql', replace=true) %}
   {% if replace %}
@@ -173,7 +206,7 @@
         {% set raw_tags = col['data_governance_tags'] if ('data_governance_tags' in col) else none %}
         {% set is_explicit_clear = raw_tags is defined and raw_tags is not none and ((raw_tags is mapping and (raw_tags | length) == 0) or (raw_tags is sequence and raw_tags is not mapping and raw_tags is not string and (raw_tags | length) == 0)) %}
         {% set has_non_empty_tags = raw_tags is defined and raw_tags is not none and not is_explicit_clear %}
-        {% if '.' in col_name %}
+        {% if '.' in col_name and relation.type == 'table' %}
           {% if has_non_empty_tags %}
             {% set contract_cfg = config.get('contract', none) %}
             {% if not (contract_cfg is defined and contract_cfg is not none and contract_cfg.enforced) %}
