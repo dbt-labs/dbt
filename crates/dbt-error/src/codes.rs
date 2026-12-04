@@ -278,6 +278,10 @@ pub enum ErrorCode {
     /// no longer matched the owner that ran it; a reclaim already overwrote
     /// it, so the write would have clobbered the new owner's own result.
     StateStopRejected = 1414,
+    /// A NO-OP's post-hook modified the target table, but the stored
+    /// last-modified was not refreshed because the node has a lag tolerance;
+    /// the node will be rebuilt on the next run.
+    StatePostHookSkippedMetadataUpdate = 1415,
     /// dbt State could not list the files of a Snowflake stage that a model
     /// reads, so the stage is treated as modified.
     StateStageListFailed = 1421,
@@ -821,6 +825,14 @@ mod tests {
         assert_eq!(
             ErrorCode::StateStopRejected.name_and_code(),
             "StateStopRejected (dbt1414)"
+        );
+    }
+
+    #[test]
+    fn state_post_hook_skipped_metadata_update_renders_name_and_code() {
+        assert_eq!(
+            ErrorCode::StatePostHookSkippedMetadataUpdate.name_and_code(),
+            "StatePostHookSkippedMetadataUpdate (dbt1415)"
         );
     }
 

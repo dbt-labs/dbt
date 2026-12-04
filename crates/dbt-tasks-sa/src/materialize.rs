@@ -318,44 +318,81 @@ pub fn model_hook_style(
     }
 }
 
+/// The expressions that run one hook phase, evaluated in order. Post phases use
+/// `run_hooks_collect` so the rendered post-hook SQL can be read back.
 fn node_hook_expression(
     context: &OverlayMap,
     style: NodeHookStyle,
     phase: NodeHookPhase,
-) -> Option<&'static str> {
+) -> Option<&'static [&'static str]> {
     match style {
         NodeHookStyle::Plain => match phase {
             NodeHookPhase::Pre => context
                 .contains_key("pre_hooks")
-                .then_some("run_hooks(pre_hooks)"),
+                .then_some(&["run_hooks(pre_hooks)"][..]),
             // A plain materialization runs its post-hooks in one step, with
             // no transaction to split them around.
             NodeHookPhase::Post | NodeHookPhase::PostInsideTransaction => context
                 .contains_key("post_hooks")
-                .then_some("run_hooks(post_hooks)"),
+                .then_some(&["run_hooks_collect(post_hooks)"][..]),
             NodeHookPhase::PostOutsideTransaction => None,
         },
         NodeHookStyle::SplitTransaction => match phase {
             NodeHookPhase::Pre => context.contains_key("pre_hooks").then_some(
-                "run_hooks(pre_hooks, inside_transaction=False) ~ run_hooks(pre_hooks, inside_transaction=True)",
+                &["run_hooks(pre_hooks, inside_transaction=False) ~ run_hooks(pre_hooks, inside_transaction=True)"][..],
             ),
             NodeHookPhase::Post => {
                 if context.contains_key("post_hooks") {
                     Some(
-                        "run_hooks(post_hooks, inside_transaction=True) ~ adapter.commit() ~ run_hooks(post_hooks, inside_transaction=False)",
+                        &[
+                            "run_hooks_collect(post_hooks, inside_transaction=True)",
+                            "adapter.commit()",
+                            "run_hooks_collect(post_hooks, inside_transaction=False)",
+                        ][..],
                     )
                 } else {
-                    Some("adapter.commit()")
+                    Some(&["adapter.commit()"][..])
                 }
             }
             NodeHookPhase::PostInsideTransaction => context
                 .contains_key("post_hooks")
-                .then_some("run_hooks(post_hooks, inside_transaction=True)"),
+                .then_some(&["run_hooks_collect(post_hooks, inside_transaction=True)"][..]),
             NodeHookPhase::PostOutsideTransaction => context
                 .contains_key("post_hooks")
-                .then_some("run_hooks(post_hooks, inside_transaction=False)"),
+                .then_some(&["run_hooks_collect(post_hooks, inside_transaction=False)"][..]),
         },
     }
+}
+
+const RUN_HOOKS_COLLECT_CALL: &str = "run_hooks_collect(";
+
+/// Whether an unprefixed `run_hooks` call from `package_name` resolves to a
+/// project or package override rather than the built-in macro. Mirrors the
+/// lookup order of `macro_namespace_template_resolver`: the node's own package,
+/// then the root package, before the internal packages.
+fn run_hooks_is_overridden(jinja_env: &JinjaEnv, package_name: &str) -> bool {
+    let root_package = jinja_env.env.get_root_package_name();
+    [package_name, root_package.as_str()]
+        .into_iter()
+        .any(|package| {
+            jinja_env
+                .get_template(&format!("{package}.run_hooks"))
+                .is_ok()
+        })
+}
+
+/// The rendered hook SQL a `run_hooks_collect` call returned. Empty strings are
+/// kept: an empty render means the hook may have written during rendering.
+/// A non-list value (`adapter.commit()`, an overridden macro) yields nothing.
+fn rendered_hook_sqls_from_value(value: &Value) -> Vec<String> {
+    value
+        .try_iter()
+        .map(|items| {
+            items
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -371,7 +408,7 @@ pub fn execute_node_hooks<S: serde::Serialize>(
     style: NodeHookStyle,
     error_path_kind: NodePathKind,
     phase: NodeHookPhase,
-) -> FsResult<()> {
+) -> FsResult<Vec<String>> {
     let (mut context, _result_store) = build_run_node_context(
         node,
         deprecated_config,
@@ -395,33 +432,59 @@ pub fn execute_node_hooks<S: serde::Serialize>(
         | NodeHookPhase::PostInsideTransaction
         | NodeHookPhase::PostOutsideTransaction => "post_hooks",
     };
-    let Some(hook_expression) = node_hook_expression(&context, style, phase) else {
-        return Ok(());
+    let Some(hook_expressions) = node_hook_expression(&context, style, phase) else {
+        return Ok(Vec::new());
     };
-    let expr = jinja_env.compile_expression(hook_expression)?;
-    expr.eval(&context, &[]).map(|_| ()).map_err(|e| {
-        let resource_type = node.resource_type().as_static_ref();
-        let message = format!(
-            "Error executing {hook_name} for {resource_type} {}: {}",
-            node.common().unique_id,
-            e.context
-        );
-        Box::new(
-            e.with_location(node.get_node_path_abs(
-                error_path_kind,
-                &io_args.in_dir,
-                &io_args.out_dir,
+    // `run_hooks_collect` is the built-in macro's sibling, so it can only stand in
+    // for `run_hooks` when `run_hooks` is the built-in one. When a project or
+    // package overrides it, call the override and report one blank SQL, which
+    // downstream means "assume the hooks touch the target".
+    let run_hooks_overridden = run_hooks_is_overridden(&jinja_env, &node.common().package_name);
+    let mut rendered_sqls = Vec::new();
+    for hook_expression in hook_expressions {
+        let overridden_collect = run_hooks_overridden
+            && hook_expression.starts_with(RUN_HOOKS_COLLECT_CALL)
+            && !matches!(phase, NodeHookPhase::Pre);
+        let hook_expression = if overridden_collect {
+            std::borrow::Cow::Owned(hook_expression.replacen(
+                RUN_HOOKS_COLLECT_CALL,
+                "run_hooks(",
+                1,
             ))
-            .with_context(message),
-        )
-    })
+        } else {
+            std::borrow::Cow::Borrowed(*hook_expression)
+        };
+        let expr = jinja_env.compile_expression(&hook_expression)?;
+        let value = expr.eval(&context, &[]).map_err(|e| {
+            let resource_type = node.resource_type().as_static_ref();
+            let message = format!(
+                "Error executing {hook_name} for {resource_type} {}: {}",
+                node.common().unique_id,
+                e.context
+            );
+            Box::new(
+                e.with_location(node.get_node_path_abs(
+                    error_path_kind,
+                    &io_args.in_dir,
+                    &io_args.out_dir,
+                ))
+                .with_context(message),
+            )
+        })?;
+        if overridden_collect {
+            rendered_sqls.push(String::new());
+        } else if !matches!(phase, NodeHookPhase::Pre) {
+            rendered_sqls.extend(rendered_hook_sqls_from_value(&value));
+        }
+    }
+    Ok(rendered_sqls)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         NodeHookPhase, NodeHookStyle, body_for_materialization, cell_as_bool, model_hook_style,
-        node_hook_expression,
+        node_hook_expression, rendered_hook_sqls_from_value,
     };
     use dbt_adapter::stmt_splitter::DefaultStmtSplitter;
     use dbt_adapter_core::AdapterType;
@@ -498,7 +561,7 @@ mod tests {
                 NodeHookStyle::SplitTransaction,
                 NodeHookPhase::Post
             ),
-            Some("adapter.commit()")
+            Some(&["adapter.commit()"][..])
         );
     }
 
@@ -514,7 +577,11 @@ mod tests {
                 NodeHookPhase::Post
             ),
             Some(
-                "run_hooks(post_hooks, inside_transaction=True) ~ adapter.commit() ~ run_hooks(post_hooks, inside_transaction=False)"
+                &[
+                    "run_hooks_collect(post_hooks, inside_transaction=True)",
+                    "adapter.commit()",
+                    "run_hooks_collect(post_hooks, inside_transaction=False)",
+                ][..]
             )
         );
     }
@@ -531,7 +598,7 @@ mod tests {
                 NodeHookStyle::SplitTransaction,
                 NodeHookPhase::PostInsideTransaction
             ),
-            Some("run_hooks(post_hooks, inside_transaction=True)")
+            Some(&["run_hooks_collect(post_hooks, inside_transaction=True)"][..])
         );
         assert_eq!(
             node_hook_expression(
@@ -539,7 +606,7 @@ mod tests {
                 NodeHookStyle::SplitTransaction,
                 NodeHookPhase::PostOutsideTransaction
             ),
-            Some("run_hooks(post_hooks, inside_transaction=False)")
+            Some(&["run_hooks_collect(post_hooks, inside_transaction=False)"][..])
         );
         for phase in [
             NodeHookPhase::PostInsideTransaction,
@@ -567,7 +634,7 @@ mod tests {
                 NodeHookStyle::Plain,
                 NodeHookPhase::PostInsideTransaction
             ),
-            Some("run_hooks(post_hooks)")
+            Some(&["run_hooks_collect(post_hooks)"][..])
         );
         assert_eq!(
             node_hook_expression(
@@ -599,11 +666,11 @@ mod tests {
 
         assert_eq!(
             node_hook_expression(&context, NodeHookStyle::Plain, NodeHookPhase::Pre),
-            Some("run_hooks(pre_hooks)")
+            Some(&["run_hooks(pre_hooks)"][..])
         );
         assert_eq!(
             node_hook_expression(&context, NodeHookStyle::Plain, NodeHookPhase::Post),
-            Some("run_hooks(post_hooks)")
+            Some(&["run_hooks_collect(post_hooks)"][..])
         );
     }
 
@@ -671,6 +738,17 @@ mod tests {
         assert!(cell_as_bool(&Value::from(1i64)));
         assert!(!cell_as_bool(&Value::from(0i64)));
         assert!(!cell_as_bool(&Value::from(())));
+    }
+
+    #[test]
+    fn rendered_hook_sqls_keep_empty_strings_and_ignore_non_lists() {
+        let rendered = Value::from(vec![Value::from("grant select"), Value::from("")]);
+        assert_eq!(
+            rendered_hook_sqls_from_value(&rendered),
+            vec!["grant select".to_string(), String::new()]
+        );
+        assert!(rendered_hook_sqls_from_value(&Value::from("")).is_empty());
+        assert!(rendered_hook_sqls_from_value(&Value::from(1)).is_empty());
     }
 }
 
