@@ -1,0 +1,32 @@
+syntax = "proto3";
+
+package com.fivetran.query_cache;
+
+service SQLAnalysis {
+  rpc ExtractTableReferences(ExtractTableReferencesRequest) returns (ExtractTableReferencesResponse);
+}
+
+message ExtractTableReferencesRequest {
+  // sqlglot dialect used to parse the SQL
+  string dialect = 1;
+  // Rendered SQL strings; each may hold several statements
+  repeated string sqls = 2;
+}
+
+message TableReference {
+  // Normalized identifier names, e.g. [db, schema, table]
+  repeated string parts = 1;
+  // Fully qualified, quoted and normalized name, e.g. "db"."schema"."table"
+  string fqn = 2;
+}
+
+message SqlTableReferences {
+  // False if the SQL could not be parsed
+  bool parsed = 1;
+  repeated TableReference references = 2;
+}
+
+message ExtractTableReferencesResponse {
+  // One entry per request SQL, in request order
+  repeated SqlTableReferences results = 1;
+}

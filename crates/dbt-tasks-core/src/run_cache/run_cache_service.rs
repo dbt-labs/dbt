@@ -129,6 +129,10 @@ pub enum RunCacheServiceDecision {
         /// `ReusedNoChanges` status with a test-shaped status and a
         /// NO-OP-marked stat.
         cached_test_result: Option<CachedTestExecutionResult>,
+        /// Service execution id of the reused record; `None` when the server
+        /// omitted it (older servers), which disables post-hook metadata
+        /// refresh.
+        execution_id: Option<String>,
     },
     Disabled,
 }
@@ -222,13 +226,15 @@ impl PartialEq for RunCacheServiceDecision {
                     status: s1,
                     sao_stored_hash: h1,
                     cached_test_result: r1,
+                    execution_id: e1,
                 },
                 RunCacheServiceDecision::Skip {
                     status: s2,
                     sao_stored_hash: h2,
                     cached_test_result: r2,
+                    execution_id: e2,
                 },
-            ) => s1 == s2 && h1 == h2 && r1 == r2,
+            ) => s1 == s2 && h1 == h2 && r1 == r2 && e1 == e2,
             (RunCacheServiceDecision::Disabled, RunCacheServiceDecision::Disabled) => true,
             _ => false,
         }
@@ -250,8 +256,10 @@ impl std::fmt::Debug for RunCacheServiceDecision {
                 status,
                 sao_stored_hash,
                 cached_test_result,
+                execution_id,
             } => f
                 .debug_struct("RunCacheServiceDecision::Skip")
+                .field("execution_id", execution_id)
                 .field("status", status)
                 .field("sao_stored_hash", sao_stored_hash)
                 .field("cached_test_result", cached_test_result)
@@ -648,8 +656,8 @@ pub fn insert_compiled_view_definition(
 /// stored and submitted epochs identical and the comparison exact.
 #[derive(Debug)]
 pub struct HeuristicClock {
-    start_instant: Instant,
-    start_ts_ms: i64,
+    pub(crate) start_instant: Instant,
+    pub(crate) start_ts_ms: i64,
 }
 
 impl HeuristicClock {
@@ -1963,7 +1971,7 @@ pub async fn confirm_run_cache_service_execution(
                     )
                 });
                 // The response request_id is the execution id, which differs from request_id for clones.
-                write_state_explain_execution_confirmed(ctx, node, response.request_id);
+                write_state_explain_execution_confirmed(ctx, node, response.execution_id);
             } else {
                 emit_trace_log_message(|| {
                     format!(
@@ -2139,9 +2147,9 @@ async fn execute_clone_with_grants(
         // execution would rerun the materialization on top of it (an append
         // incremental would insert its rows again), so every failure is fatal.
         let run_post_hooks = |phase| match &hook_executor {
-            Some(hook_executor) => {
-                hook_executor(&ctx_inner, phase).map_err(RunCacheCloneError::Fatal)
-            }
+            Some(hook_executor) => hook_executor(&ctx_inner, phase)
+                .map(|_| ())
+                .map_err(RunCacheCloneError::Fatal),
             None => Ok(()),
         };
         let Some(clone_grants) = clone_grants else {
@@ -2253,7 +2261,7 @@ pub enum RunCacheCloneGrantsOrder {
 }
 
 pub type RunCacheReuseHookExecutor =
-    Arc<dyn Fn(&TaskRunnerCtx, RunCacheReuseHookPhase) -> FsResult<()> + Send + Sync>;
+    Arc<dyn Fn(&TaskRunnerCtx, RunCacheReuseHookPhase) -> FsResult<Vec<String>> + Send + Sync>;
 
 impl RunCacheCloneError {
     pub fn into_error(self) -> Box<FsError> {
@@ -3643,6 +3651,7 @@ async fn build_sql_context(
             lenient_dependencies,
             tolerate_nondeterminism: resolve_tolerate_nondeterminism(
                 node,
+                is_view && node.base().materialized == DbtMaterialization::View,
                 config.tolerate_nondeterminism,
             ),
             compare_unrendered_code: resolve_compare_unrendered_code(
@@ -3715,7 +3724,7 @@ fn evaluate_volatile_sql_for_node(node: &dyn InternalDbtNodeAttributes) -> Optio
 }
 
 /// Per-model override for ignoring external / out of band changes.
-fn resolve_ignore_external_modifications(
+pub(crate) fn resolve_ignore_external_modifications(
     node: &dyn InternalDbtNodeAttributes,
     service_default: bool,
 ) -> bool {
@@ -3733,7 +3742,7 @@ pub fn should_execute_hooks_for_skip_reuse(
         .unwrap_or(service_default)
 }
 
-fn freshness_tolerance_seconds_for_node(
+pub(crate) fn freshness_tolerance_seconds_for_node(
     node: &dyn InternalDbtNodeAttributes,
     service_default: i64,
 ) -> i64 {
@@ -3778,10 +3787,20 @@ fn freshness_rule_to_seconds(rule: &ModelFreshnessRules) -> Option<i64> {
 /// should not tolerate nondeterminism for reuse. The legacy
 /// `meta["run_cache_tolerate_nondeterminism"]` form is retained as a fallback
 /// for compatibility.
+///
+/// Plain views (`is_plain_view`) always tolerate nondeterminism: a view stores
+/// only its query, so volatile SQL cannot make its stored contents stale.
+/// Callers must pass the dispatch-aware `is_view` combined with the enum
+/// check, so a macro shadowing `view` (which may build a table) is excluded.
+/// Materialized views store results, so they keep the configured policy.
 fn resolve_tolerate_nondeterminism(
     node: &dyn InternalDbtNodeAttributes,
+    is_plain_view: bool,
     service_default: bool,
 ) -> bool {
+    if is_plain_view {
+        return true;
+    }
     if let Some(evaluate_volatile_sql) = evaluate_volatile_sql_for_node(node) {
         return !evaluate_volatile_sql;
     }
@@ -4387,7 +4406,7 @@ fn stamp_final_last_modified_epoch_for_node_heuristic(
 ///
 /// Prefers the heuristic clock, which costs no warehouse round-trip, and falls
 /// back to a targeted refresh on adapters that opt out (see [`HeuristicClock`]).
-async fn final_last_modified_epoch_for_node(
+pub(crate) async fn final_last_modified_epoch_for_node(
     ctx: &TaskRunnerCtx,
     node: &dyn InternalDbtNodeAttributes,
 ) -> FsResult<Option<i64>> {
@@ -5780,6 +5799,8 @@ fn record_service_decision(
                 status,
                 sao_stored_hash: None,
                 cached_test_result,
+                execution_id: (!response.execution_id.is_empty())
+                    .then(|| response.execution_id.clone()),
             }
         }
         Some(submit_sql_response::Response::ReadyToClone(response)) => {
@@ -5880,6 +5901,7 @@ fn relabel_skip_for_dev_cloned_node(
         status,
         sao_stored_hash,
         cached_test_result,
+        execution_id,
     } = decision
     else {
         return decision;
@@ -5889,6 +5911,7 @@ fn relabel_skip_for_dev_cloned_node(
             status,
             sao_stored_hash,
             cached_test_result,
+            execution_id,
         };
     }
     let relabelled = match status {
@@ -5902,6 +5925,7 @@ fn relabel_skip_for_dev_cloned_node(
         status: relabelled,
         sao_stored_hash,
         cached_test_result,
+        execution_id,
     }
 }
 
@@ -6289,6 +6313,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn skip_response_carries_execution_id() {
+        let mut response = skip_execution_response();
+        let Some(submit_sql_response::Response::SkipExecution(skip)) = response.response.as_mut()
+        else {
+            panic!("expected skip response");
+        };
+        skip.execution_id = "exec-1".to_string();
+        let decision = record_service_decision("model.test.orders", &response, 0, true);
+        let RunCacheServiceDecision::Skip { execution_id, .. } = &decision else {
+            panic!("expected skip, got {decision:?}");
+        };
+        assert_eq!(execution_id.as_deref(), Some("exec-1"));
+        let RunCacheServiceDecision::Skip { execution_id, .. } =
+            relabel_skip_for_dev_cloned_node(true, decision)
+        else {
+            panic!("expected skip");
+        };
+        assert_eq!(execution_id.as_deref(), Some("exec-1"));
+    }
+
+    #[test]
     fn skip_response_is_honored_in_read_write_mode() {
         assert!(matches!(
             record_service_decision("model.test.orders", &skip_execution_response(), 0, true),
@@ -6296,6 +6341,7 @@ pub(crate) mod tests {
                 status: NodeStatus::ReusedNoChanges(_),
                 sao_stored_hash: None,
                 cached_test_result: None,
+                execution_id: None,
             }
         ));
     }
@@ -6332,6 +6378,7 @@ pub(crate) mod tests {
                 status: NodeStatus::ReusedNoChanges(_),
                 sao_stored_hash: None,
                 cached_test_result: Some(result),
+                execution_id: None,
             } => {
                 assert_eq!(result.failures, 2);
                 assert!(result.should_warn);
@@ -6402,6 +6449,8 @@ pub(crate) mod tests {
                     should_warn: false,
                     should_error: false,
                 }),
+
+                execution_id: None,
             }
         ));
     }
@@ -6424,6 +6473,7 @@ pub(crate) mod tests {
                 status: NodeStatus::ReusedStillFresh(message, tolerance, _),
                 sao_stored_hash: None,
                 cached_test_result: None,
+                execution_id: None,
             } => {
                 assert!(
                     message.contains("New changes detected"),
@@ -6445,6 +6495,7 @@ pub(crate) mod tests {
             ),
             sao_stored_hash: None,
             cached_test_result: None,
+            execution_id: None,
         };
 
         match relabel_skip_for_dev_cloned_node(true, original) {
@@ -6464,6 +6515,7 @@ pub(crate) mod tests {
             status: NodeStatus::ReusedNoChanges("No new changes on any upstreams".to_string()),
             sao_stored_hash: None,
             cached_test_result: None,
+            execution_id: None,
         };
 
         match relabel_skip_for_dev_cloned_node(true, original) {
@@ -6481,6 +6533,7 @@ pub(crate) mod tests {
             status: NodeStatus::ReusedNoChanges("No new changes on any upstreams".to_string()),
             sao_stored_hash: None,
             cached_test_result: None,
+            execution_id: None,
         };
         let relabelled = relabel_skip_for_dev_cloned_node(false, make());
         assert_eq!(relabelled, make());
@@ -8589,7 +8642,24 @@ pub(crate) mod tests {
             dbt_yaml::Value::Bool(true, dbt_yaml::Span::default()),
         );
 
-        assert!(!resolve_tolerate_nondeterminism(&model, true));
+        assert!(!resolve_tolerate_nondeterminism(&model, false, true));
+    }
+
+    #[test]
+    fn view_ignores_evaluate_volatile_sql() {
+        let model = model_with_state(ModelState {
+            lag_tolerance: None,
+            require_fresh_data_from: None,
+            evaluate_volatile_sql: Some(true),
+            pre_clone: None,
+            execute_hooks_on_any_reuse: None,
+            compare_unrendered_code: None,
+            ignore_external_modifications: None,
+            compare_selected_columns: None,
+        });
+
+        assert!(resolve_tolerate_nondeterminism(&model, true, false));
+        assert!(!resolve_tolerate_nondeterminism(&model, false, false));
     }
 
     fn snapshot_with_state(state: ModelState) -> DbtSnapshot {
@@ -8619,7 +8689,7 @@ pub(crate) mod tests {
 
         assert!(should_execute_hooks_for_skip_reuse(&snapshot, false));
         assert_eq!(freshness_tolerance_seconds_for_node(&snapshot, 2700), 7200);
-        assert!(!resolve_tolerate_nondeterminism(&snapshot, true));
+        assert!(!resolve_tolerate_nondeterminism(&snapshot, false, true));
         assert_eq!(
             stale_upstream_policy_for_node(&snapshot),
             dbt_state::proto::query_cache::StaleUpstreamPolicy::All
@@ -8645,7 +8715,7 @@ pub(crate) mod tests {
             compare_selected_columns: None,
         });
 
-        assert!(!resolve_tolerate_nondeterminism(&test, true));
+        assert!(!resolve_tolerate_nondeterminism(&test, false, true));
         assert_eq!(
             stale_upstream_policy_for_node(&test),
             dbt_state::proto::query_cache::StaleUpstreamPolicy::All
@@ -10117,7 +10187,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn test_task_runner_ctx(
+    pub(crate) fn test_task_runner_ctx(
         run_cache_service_client: Option<dbt_state::service_client::SharedRunCacheServiceClient>,
     ) -> TaskRunnerCtx {
         test_task_runner_ctx_with_mode(run_cache_service_client, RunCacheMode::ReadWrite)
@@ -10815,7 +10885,7 @@ pub(crate) mod tests {
         let calls = Arc::clone(calls);
         Arc::new(move |_, phase| {
             calls.lock().unwrap().push(format!("hooks({phase:?})"));
-            Ok(())
+            Ok(Vec::new())
         })
     }
 
@@ -11019,7 +11089,7 @@ pub(crate) mod tests {
 
     // ── collect_global_prefetch_relations tests ──────────────────────────────
 
-    fn make_model(
+    pub(crate) fn make_model(
         unique_id: &str,
         db: &str,
         schema: &str,
@@ -11057,7 +11127,7 @@ pub(crate) mod tests {
         nodes
     }
 
-    fn fqn_of(db: &str, schema: &str, alias: &str) -> String {
+    pub(crate) fn fqn_of(db: &str, schema: &str, alias: &str) -> String {
         create_relation(
             AdapterType::Snowflake,
             db.to_string(),

@@ -22,7 +22,10 @@ use dbt_adapter::metadata::routed_source_databases;
 use dbt_adapter_core::AdapterType;
 use dbt_common::io_args::{StaticAnalysisKind, StaticAnalysisOffReason};
 use dbt_common::path::DbtPath;
-use dbt_common::tracing::dbt_emit::{emit_error_log_from_fs_error, emit_warn_log_from_fs_error};
+use dbt_common::tracing::dbt_emit::{
+    emit_compatibility_probe, emit_error_log_from_fs_error, emit_warn_log_from_fs_error,
+};
+use dbt_common::tracing::dbt_metrics::NamedProbe;
 use dbt_common::{ErrorCode, FsResult, err};
 use dbt_jinja_utils::jinja_environment::JinjaEnv;
 use dbt_jinja_utils::node_resolver::NodeResolver;
@@ -499,6 +502,7 @@ pub async fn resolve_sources(
             &fqn,
             &[Some(&merged_schema_config)],
             |c: &mut SourceConfig| -> FsResult<()> {
+                probe_source_schema_origin(c);
                 apply_freshness_loaded_at_override(c, &source_name, &table_name)?;
                 Ok(())
             },
@@ -762,6 +766,20 @@ pub async fn resolve_sources(
         }
     }
     Ok((sources, disabled_sources, read_injected))
+}
+
+/// Emit [`NamedProbe::SourceSchemaOriginConfig`] for a source table whose merged config sets
+/// `schema_origin`.
+///
+/// Call it on the config that `try_resolve_with_overrides` passes to its override function.
+/// That config already has the resolve defaults (`apply_resolve_defaults`), which do not set
+/// `schema_origin`, and `finalize` has not yet replaced an unset key with `remote`. So `Some`
+/// means that a config layer set the key. A resolve default for `schema_origin` would make
+/// this count every source table.
+fn probe_source_schema_origin(config: &SourceConfig) {
+    if config.schema_origin.is_some() {
+        emit_compatibility_probe(NamedProbe::SourceSchemaOriginConfig);
+    }
 }
 
 /// Merge source-level and table-level schema.yml configs into a single `SourceConfig`.
@@ -1030,7 +1048,9 @@ fn apply_freshness_loaded_at_override(
 mod tests {
     use super::*;
     use dbt_jinja_utils::serde::Omissible;
-    use dbt_schemas::schemas::common::{FreshnessDefinition, FreshnessPeriod, FreshnessRules};
+    use dbt_schemas::schemas::common::{
+        FreshnessDefinition, FreshnessPeriod, FreshnessRules, SchemaOrigin,
+    };
 
     fn source_with(name: &str, schema: Option<&str>) -> SourceProperties {
         SourceProperties {
@@ -1629,5 +1649,53 @@ mod tests {
             merge_loaded_at_pair(None, None, None, None).expect("absent peers must not error");
         assert_eq!(result.field, "");
         assert_eq!(result.query, "");
+    }
+
+    /// Runs the real emitter under a root span and reads the probe counter.
+    #[test]
+    fn probe_counts_a_source_table_that_sets_schema_origin() {
+        use dbt_common::tracing::dbt_metrics::FusionMetricKey;
+        use dbt_tracing::{
+            TelemetryOutputFlags,
+            emit::create_root_info_span,
+            init::create_tracing_subcriber_with_layer,
+            metrics::get_metric,
+            test_support::mocks::{MockDynSpanEvent, test_data_layer},
+        };
+
+        let unset = SourceConfig::default();
+        // An explicit `remote` is the default value, and still a use of the key.
+        let remote = SourceConfig {
+            schema_origin: Some(SchemaOrigin::Remote),
+            ..Default::default()
+        };
+        let local = SourceConfig {
+            schema_origin: Some(SchemaOrigin::Local),
+            ..Default::default()
+        };
+        let subscriber = create_tracing_subcriber_with_layer(
+            tracing::level_filters::LevelFilter::TRACE,
+            test_data_layer(1, None, false, std::iter::empty(), std::iter::empty()),
+            &[],
+        )
+        .expect("test tracing subscriber should be valid");
+
+        // Metrics are stored on the root span, so run inside one.
+        let hits = tracing::subscriber::with_default(subscriber, || {
+            let _root = create_root_info_span(MockDynSpanEvent {
+                name: "root".to_string(),
+                flags: TelemetryOutputFlags::ALL,
+                ..Default::default()
+            })
+            .entered();
+            for config in [&unset, &remote, &local] {
+                probe_source_schema_origin(config);
+            }
+            get_metric(FusionMetricKey::CompatibilityProbe(
+                NamedProbe::SourceSchemaOriginConfig.into(),
+            ))
+        });
+
+        assert_eq!(hits, 2);
     }
 }

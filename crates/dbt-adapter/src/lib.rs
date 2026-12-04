@@ -8,6 +8,7 @@ use dbt_common::ErrorCode;
 mod macro_exec;
 
 pub mod adapter;
+pub use dbt_adapter_engine::behavior;
 pub mod cache;
 pub mod catalog_relation;
 pub mod column;

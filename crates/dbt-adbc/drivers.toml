@@ -70,6 +70,7 @@ drivers = [
   "dbt-0.4.0+dbt0.1.14.g6611400",
   "dbt-0.4.0+dbt0.1.15.gb825f39",
   "dbt-0.4.0+dbt0.1.16.gce336c2",
+  "dbt-0.4.0+dbt0.1.17.gdd4f974",
   "duckdb-0.21.0.dev+dbt0.0.20",
   "duckdb-1.5.2",
   "duckdb-1.5.3",

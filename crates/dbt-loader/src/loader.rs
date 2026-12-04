@@ -18,7 +18,9 @@ use dbt_common::tracing::dbt_emit::{
     emit_warn_log_message,
 };
 use dbt_common::tracing::dbt_metrics::NamedProbe;
-use dbt_common::tracing::invocation::record_resolved_warn_error_options;
+use dbt_common::tracing::invocation::{
+    record_cli_flag_from_project, record_resolved_warn_error_options,
+};
 use dbt_common::tracing::span_info::SpanStatusRecorder;
 use dbt_common::warn_error_options::{
     WarnErrorOptions, project_flags_get_value, resolve_warn_error_options,
@@ -182,6 +184,15 @@ pub(crate) fn resolve_and_reload_weo_from_project(
         tracing_handle.set_warn_error_options(warn_error_options.clone());
     }
     record_resolved_warn_error_options(warn_error, &warn_error_options);
+    record_cli_flag_from_project(
+        "warn_error",
+        warn_error,
+        simplified_dbt_project
+            .flags
+            .as_ref()
+            .and_then(|flags| project_flags_get_value(flags, "warn_error"))
+            .is_some(),
+    );
 
     Ok(ResolvedWarnErrorOptions {
         warn_error,
@@ -189,17 +200,20 @@ pub(crate) fn resolve_and_reload_weo_from_project(
     })
 }
 
-/// Enabled by the CLI/env, or by `flags: { <name>: true }` in dbt_project.yml.
+/// Enabled by the CLI/env, or by `flags: { <name>: true }` in dbt_project.yml. Records the
+/// value on the Invocation span when `name` is a CLI flag.
 pub fn resolve_bool_project_flag(
     from_cli: bool,
     project_flags: Option<&dbt_yaml::Value>,
     name: &str,
 ) -> bool {
-    from_cli
-        || project_flags
-            .and_then(|flags| project_flags_get_value(flags, name))
+    let from_project = project_flags.and_then(|flags| project_flags_get_value(flags, name));
+    let value = from_cli
+        || from_project
             .and_then(dbt_yaml::Value::as_bool)
-            .unwrap_or_default()
+            .unwrap_or_default();
+    record_cli_flag_from_project(name, value, from_project.is_some());
+    value
 }
 
 #[tracing::instrument(

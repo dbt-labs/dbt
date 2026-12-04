@@ -101,7 +101,7 @@ pub trait AdapterEngine: Send + Sync {
     /// Get the full config object
     fn get_config(&self) -> &AdapterConfig;
 
-    /// Get the retry policy for transient query-execution errors (Redshift-only).
+    /// Get the retry policy for transient query-execution errors.
     fn query_retry_policy(&self) -> &QueryRetryPolicy;
 
     /// Get a reference to the relation cache
@@ -344,12 +344,11 @@ pub(crate) fn adbc_execute_with_options(
     }
 
     type ExecuteOutput = (Arc<Schema>, Vec<RecordBatch>, Option<i64>);
-    let do_execute = |conn: &'_ mut dyn Connection| -> Result<
-        ExecuteOutput,
+    // Make a statement that is ready to execute.
+    let new_statement = |conn: &'_ mut dyn Connection| -> Result<
+        TrackedStatement,
         Cancellable<adbc_core::error::Error>,
     > {
-        use dbt_adbc::statement::Statement as _;
-
         let mut stmt = if engine.has_query_cache() {
             let stmt = conn.new_statement()?;
             engine.new_query_cache_statement(stmt).map_err(|e| {
@@ -422,7 +421,14 @@ pub(crate) fn adbc_execute_with_options(
 
         // Track the statement so execution can be cancelled
         // when the user Ctrl-C's the process.
-        let mut stmt = TrackedStatement::new(stmt);
+        Ok(TrackedStatement::new(stmt))
+    };
+    // Execute the statement and read its result. Can run again on the same statement.
+    let execute_statement = |stmt: &mut TrackedStatement| -> Result<
+        ExecuteOutput,
+        Cancellable<adbc_core::error::Error>,
+    > {
+        use dbt_adbc::statement::Statement as _;
 
         // Lake compute: every statement compute_platform.rs sends is DDL/DML
         // whose result is never read (it always passes fetch=false -- models
@@ -479,36 +485,6 @@ pub(crate) fn adbc_execute_with_options(
             return Ok((schema, Vec::new(), rows_affected));
         }
 
-        // Other adapters need execute()'s schema metadata (query_id, BigQuery
-        // row counts) that this path drops. DuckDB reports the rows a
-        // statement wrote only as the driver's rows_affected, and its result
-        // carries no metadata.
-        if matches!(
-            adapter_type,
-            AdapterType::Redshift | AdapterType::ClickHouse | AdapterType::DuckDB
-        ) && !fetch
-        {
-            let rows_affected = stmt.execute_update()?;
-            let rows_affected = if adapter_type == AdapterType::Redshift {
-                redshift_known_rows_affected(rows_affected)
-            } else {
-                rows_affected
-            };
-            token.check_cancellation()?;
-            return Ok((Arc::new(Schema::empty()), Vec::new(), rows_affected));
-        }
-
-        let t_exec = std::time::Instant::now();
-        let reader = stmt.execute()?;
-        log_step_duration(
-            "stmt.execute() (submit+wait_for_completion, returns reader)",
-            t_exec.elapsed(),
-        );
-        let t_schema = std::time::Instant::now();
-        let schema = reader.schema();
-        log_step_duration("reader.schema()", t_schema.elapsed());
-        let mut batches = Vec::with_capacity(1);
-
         // Surface non-fatal backend warnings (e.g. an export-limit truncation
         // notice) the same way the `!fetch` lake compute branch above does: via schema
         // metadata, since this closure's return type has no other slot for
@@ -553,12 +529,44 @@ pub(crate) fn adbc_execute_with_options(
             Arc::new(Schema::new_with_metadata(schema.fields().clone(), metadata))
         };
 
+        // Other adapters need execute()'s schema metadata (query_id, BigQuery
+        // row counts) that this path drops. DuckDB reports the rows a
+        // statement wrote only as the driver's rows_affected, and its result
+        // carries no metadata. ClickHouse's query id is a statement option,
+        // so it survives.
+        if matches!(
+            adapter_type,
+            AdapterType::Redshift | AdapterType::ClickHouse | AdapterType::DuckDB
+        ) && !fetch
+        {
+            let rows_affected = stmt.execute_update()?;
+            let rows_affected = if adapter_type == AdapterType::Redshift {
+                redshift_known_rows_affected(rows_affected)
+            } else {
+                rows_affected
+            };
+            token.check_cancellation()?;
+            let schema = attach_statement_metadata(stmt, Arc::new(Schema::empty()));
+            return Ok((schema, Vec::new(), rows_affected));
+        }
+
+        let t_exec = std::time::Instant::now();
+        let reader = stmt.execute()?;
+        log_step_duration(
+            "stmt.execute() (submit+wait_for_completion, returns reader)",
+            t_exec.elapsed(),
+        );
+        let t_schema = std::time::Instant::now();
+        let schema = reader.schema();
+        log_step_duration("reader.schema()", t_schema.elapsed());
+        let mut batches = Vec::with_capacity(1);
+
         // Snowflake DML (MERGE/INSERT/UPDATE/DELETE) returns a one-row metadata batch
         // with columns like "number of rows inserted". AdapterResponse needs that batch
         // to compute rows_affected correctly, so we must drain even when fetch=false.
         if !fetch && !schema.has_dml_columns(engine.adapter_type()) {
             drop(reader);
-            let schema = attach_statement_metadata(&stmt, schema);
+            let schema = attach_statement_metadata(stmt, schema);
             return Ok((schema, batches, None));
         }
 
@@ -573,7 +581,7 @@ pub(crate) fn adbc_execute_with_options(
             token.check_cancellation()?;
         }
         log_step_duration("batch-consume loop (for res in reader)", t_loop.elapsed());
-        let schema = attach_statement_metadata(&stmt, schema);
+        let schema = attach_statement_metadata(stmt, schema);
         Ok((schema, batches, None))
     };
     let _span = span!("SqlEngine::execute");
@@ -599,10 +607,20 @@ pub(crate) fn adbc_execute_with_options(
     // (`RedshiftConnectionManager.execute`). That drops the transaction's earlier statements
     // without telling the user. Fusion fails the node instead. Decide whether to match v1, or
     // to retry the whole node.
+    let do_execute = |conn: &'_ mut dyn Connection| {
+        let mut stmt = new_statement(conn)?;
+        execute_statement(&mut stmt)
+    };
+    let query_retry_policy = engine.query_retry_policy();
     let do_execute_result = if crate::connection::open_transaction().is_some() {
         do_execute(&mut *conn)
+    } else if query_retry_policy.retries_on_same_statement() {
+        // The statement keeps the id of the query that it submitted. A retry on it
+        // waits on that query. A new statement would submit the query again.
+        new_statement(conn)
+            .and_then(|mut stmt| query_retry_policy.execute(|| execute_statement(&mut stmt)))
     } else {
-        engine.query_retry_policy().execute(|| do_execute(conn))
+        query_retry_policy.execute(|| do_execute(conn))
     };
     let (schema, batches, rows_affected) = match do_execute_result {
         Ok(res) => res,

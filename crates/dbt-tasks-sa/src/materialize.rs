@@ -82,6 +82,7 @@ pub struct CompareRecordBatchResult {
     pub expected_rows: usize,
     pub diff_batch: RecordBatch,
     pub has_differences: bool,
+    pub differing_rows: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -318,44 +319,81 @@ pub fn model_hook_style(
     }
 }
 
+/// The expressions that run one hook phase, evaluated in order. Post phases use
+/// `run_hooks_collect` so the rendered post-hook SQL can be read back.
 fn node_hook_expression(
     context: &OverlayMap,
     style: NodeHookStyle,
     phase: NodeHookPhase,
-) -> Option<&'static str> {
+) -> Option<&'static [&'static str]> {
     match style {
         NodeHookStyle::Plain => match phase {
             NodeHookPhase::Pre => context
                 .contains_key("pre_hooks")
-                .then_some("run_hooks(pre_hooks)"),
+                .then_some(&["run_hooks(pre_hooks)"][..]),
             // A plain materialization runs its post-hooks in one step, with
             // no transaction to split them around.
             NodeHookPhase::Post | NodeHookPhase::PostInsideTransaction => context
                 .contains_key("post_hooks")
-                .then_some("run_hooks(post_hooks)"),
+                .then_some(&["run_hooks_collect(post_hooks)"][..]),
             NodeHookPhase::PostOutsideTransaction => None,
         },
         NodeHookStyle::SplitTransaction => match phase {
             NodeHookPhase::Pre => context.contains_key("pre_hooks").then_some(
-                "run_hooks(pre_hooks, inside_transaction=False) ~ run_hooks(pre_hooks, inside_transaction=True)",
+                &["run_hooks(pre_hooks, inside_transaction=False) ~ run_hooks(pre_hooks, inside_transaction=True)"][..],
             ),
             NodeHookPhase::Post => {
                 if context.contains_key("post_hooks") {
                     Some(
-                        "run_hooks(post_hooks, inside_transaction=True) ~ adapter.commit() ~ run_hooks(post_hooks, inside_transaction=False)",
+                        &[
+                            "run_hooks_collect(post_hooks, inside_transaction=True)",
+                            "adapter.commit()",
+                            "run_hooks_collect(post_hooks, inside_transaction=False)",
+                        ][..],
                     )
                 } else {
-                    Some("adapter.commit()")
+                    Some(&["adapter.commit()"][..])
                 }
             }
             NodeHookPhase::PostInsideTransaction => context
                 .contains_key("post_hooks")
-                .then_some("run_hooks(post_hooks, inside_transaction=True)"),
+                .then_some(&["run_hooks_collect(post_hooks, inside_transaction=True)"][..]),
             NodeHookPhase::PostOutsideTransaction => context
                 .contains_key("post_hooks")
-                .then_some("run_hooks(post_hooks, inside_transaction=False)"),
+                .then_some(&["run_hooks_collect(post_hooks, inside_transaction=False)"][..]),
         },
     }
+}
+
+const RUN_HOOKS_COLLECT_CALL: &str = "run_hooks_collect(";
+
+/// Whether an unprefixed `run_hooks` call from `package_name` resolves to a
+/// project or package override rather than the built-in macro. Mirrors the
+/// lookup order of `macro_namespace_template_resolver`: the node's own package,
+/// then the root package, before the internal packages.
+fn run_hooks_is_overridden(jinja_env: &JinjaEnv, package_name: &str) -> bool {
+    let root_package = jinja_env.env.get_root_package_name();
+    [package_name, root_package.as_str()]
+        .into_iter()
+        .any(|package| {
+            jinja_env
+                .get_template(&format!("{package}.run_hooks"))
+                .is_ok()
+        })
+}
+
+/// The rendered hook SQL a `run_hooks_collect` call returned. Empty strings are
+/// kept: an empty render means the hook may have written during rendering.
+/// A non-list value (`adapter.commit()`, an overridden macro) yields nothing.
+fn rendered_hook_sqls_from_value(value: &Value) -> Vec<String> {
+    value
+        .try_iter()
+        .map(|items| {
+            items
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -371,7 +409,7 @@ pub fn execute_node_hooks<S: serde::Serialize>(
     style: NodeHookStyle,
     error_path_kind: NodePathKind,
     phase: NodeHookPhase,
-) -> FsResult<()> {
+) -> FsResult<Vec<String>> {
     let (mut context, _result_store) = build_run_node_context(
         node,
         deprecated_config,
@@ -395,33 +433,59 @@ pub fn execute_node_hooks<S: serde::Serialize>(
         | NodeHookPhase::PostInsideTransaction
         | NodeHookPhase::PostOutsideTransaction => "post_hooks",
     };
-    let Some(hook_expression) = node_hook_expression(&context, style, phase) else {
-        return Ok(());
+    let Some(hook_expressions) = node_hook_expression(&context, style, phase) else {
+        return Ok(Vec::new());
     };
-    let expr = jinja_env.compile_expression(hook_expression)?;
-    expr.eval(&context, &[]).map(|_| ()).map_err(|e| {
-        let resource_type = node.resource_type().as_static_ref();
-        let message = format!(
-            "Error executing {hook_name} for {resource_type} {}: {}",
-            node.common().unique_id,
-            e.context
-        );
-        Box::new(
-            e.with_location(node.get_node_path_abs(
-                error_path_kind,
-                &io_args.in_dir,
-                &io_args.out_dir,
+    // `run_hooks_collect` is the built-in macro's sibling, so it can only stand in
+    // for `run_hooks` when `run_hooks` is the built-in one. When a project or
+    // package overrides it, call the override and report one blank SQL, which
+    // downstream means "assume the hooks touch the target".
+    let run_hooks_overridden = run_hooks_is_overridden(&jinja_env, &node.common().package_name);
+    let mut rendered_sqls = Vec::new();
+    for hook_expression in hook_expressions {
+        let overridden_collect = run_hooks_overridden
+            && hook_expression.starts_with(RUN_HOOKS_COLLECT_CALL)
+            && !matches!(phase, NodeHookPhase::Pre);
+        let hook_expression = if overridden_collect {
+            std::borrow::Cow::Owned(hook_expression.replacen(
+                RUN_HOOKS_COLLECT_CALL,
+                "run_hooks(",
+                1,
             ))
-            .with_context(message),
-        )
-    })
+        } else {
+            std::borrow::Cow::Borrowed(*hook_expression)
+        };
+        let expr = jinja_env.compile_expression(&hook_expression)?;
+        let value = expr.eval(&context, &[]).map_err(|e| {
+            let resource_type = node.resource_type().as_static_ref();
+            let message = format!(
+                "Error executing {hook_name} for {resource_type} {}: {}",
+                node.common().unique_id,
+                e.context
+            );
+            Box::new(
+                e.with_location(node.get_node_path_abs(
+                    error_path_kind,
+                    &io_args.in_dir,
+                    &io_args.out_dir,
+                ))
+                .with_context(message),
+            )
+        })?;
+        if overridden_collect {
+            rendered_sqls.push(String::new());
+        } else if !matches!(phase, NodeHookPhase::Pre) {
+            rendered_sqls.extend(rendered_hook_sqls_from_value(&value));
+        }
+    }
+    Ok(rendered_sqls)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         NodeHookPhase, NodeHookStyle, body_for_materialization, cell_as_bool, model_hook_style,
-        node_hook_expression,
+        node_hook_expression, rendered_hook_sqls_from_value,
     };
     use dbt_adapter::stmt_splitter::DefaultStmtSplitter;
     use dbt_adapter_core::AdapterType;
@@ -498,7 +562,7 @@ mod tests {
                 NodeHookStyle::SplitTransaction,
                 NodeHookPhase::Post
             ),
-            Some("adapter.commit()")
+            Some(&["adapter.commit()"][..])
         );
     }
 
@@ -514,7 +578,11 @@ mod tests {
                 NodeHookPhase::Post
             ),
             Some(
-                "run_hooks(post_hooks, inside_transaction=True) ~ adapter.commit() ~ run_hooks(post_hooks, inside_transaction=False)"
+                &[
+                    "run_hooks_collect(post_hooks, inside_transaction=True)",
+                    "adapter.commit()",
+                    "run_hooks_collect(post_hooks, inside_transaction=False)",
+                ][..]
             )
         );
     }
@@ -531,7 +599,7 @@ mod tests {
                 NodeHookStyle::SplitTransaction,
                 NodeHookPhase::PostInsideTransaction
             ),
-            Some("run_hooks(post_hooks, inside_transaction=True)")
+            Some(&["run_hooks_collect(post_hooks, inside_transaction=True)"][..])
         );
         assert_eq!(
             node_hook_expression(
@@ -539,7 +607,7 @@ mod tests {
                 NodeHookStyle::SplitTransaction,
                 NodeHookPhase::PostOutsideTransaction
             ),
-            Some("run_hooks(post_hooks, inside_transaction=False)")
+            Some(&["run_hooks_collect(post_hooks, inside_transaction=False)"][..])
         );
         for phase in [
             NodeHookPhase::PostInsideTransaction,
@@ -567,7 +635,7 @@ mod tests {
                 NodeHookStyle::Plain,
                 NodeHookPhase::PostInsideTransaction
             ),
-            Some("run_hooks(post_hooks)")
+            Some(&["run_hooks_collect(post_hooks)"][..])
         );
         assert_eq!(
             node_hook_expression(
@@ -599,11 +667,11 @@ mod tests {
 
         assert_eq!(
             node_hook_expression(&context, NodeHookStyle::Plain, NodeHookPhase::Pre),
-            Some("run_hooks(pre_hooks)")
+            Some(&["run_hooks(pre_hooks)"][..])
         );
         assert_eq!(
             node_hook_expression(&context, NodeHookStyle::Plain, NodeHookPhase::Post),
-            Some("run_hooks(post_hooks)")
+            Some(&["run_hooks_collect(post_hooks)"][..])
         );
     }
 
@@ -671,6 +739,17 @@ mod tests {
         assert!(cell_as_bool(&Value::from(1i64)));
         assert!(!cell_as_bool(&Value::from(0i64)));
         assert!(!cell_as_bool(&Value::from(())));
+    }
+
+    #[test]
+    fn rendered_hook_sqls_keep_empty_strings_and_ignore_non_lists() {
+        let rendered = Value::from(vec![Value::from("grant select"), Value::from("")]);
+        assert_eq!(
+            rendered_hook_sqls_from_value(&rendered),
+            vec!["grant select".to_string(), String::new()]
+        );
+        assert!(rendered_hook_sqls_from_value(&Value::from("")).is_empty());
+        assert!(rendered_hook_sqls_from_value(&Value::from(1)).is_empty());
     }
 }
 
@@ -1534,16 +1613,16 @@ pub fn materialize_unit_test_fast_pass(
         diff_batch,
         actual_rows,
         expected_rows,
+        differing_rows,
     } = compare_record_batches(table.original_record_batch().as_ref())?;
-    let diff_num_rows = diff_batch.num_rows();
 
     Ok((
         !has_differences,
-        diff_num_rows,
+        differing_rows,
         {
             let mut s = pretty_format_batches(&[diff_batch])?.to_string();
             s.push('\n');
-            s.push_str(&format!("{diff_num_rows} row(s) differ."));
+            s.push_str(&format!("{differing_rows} row(s) differ."));
 
             if actual_rows != expected_rows {
                 s.push_str(&format!(
@@ -1914,6 +1993,7 @@ pub fn compare_record_batches_with_json_columns(
             expected_rows: 0,
             diff_batch: batch.clone(),
             has_differences: false,
+            differing_rows: 0,
         });
     }
 
@@ -2018,6 +2098,10 @@ pub fn compare_record_batches_with_json_columns(
     let mut new_columns: Vec<ArrayRef> = vec![];
     let mut new_fields: Vec<Field> = vec![];
     let mut has_differences = actual_rows.len() != expected_rows.len();
+    let paired_rows = actual_rows.len().min(expected_rows.len());
+    let mut row_has_difference: Vec<bool> = (0..actual_rows.len().max(expected_rows.len()))
+        .map(|row| row >= paired_rows)
+        .collect();
 
     for (col_index, field) in schema.fields().iter().enumerate() {
         if col_index == label_col_index {
@@ -2037,7 +2121,8 @@ pub fn compare_record_batches_with_json_columns(
         let diffs: Vec<String> = actual_rows
             .iter()
             .zip_longest(expected_rows.iter())
-            .map(|pair| match pair {
+            .enumerate()
+            .map(|(row, pair)| match pair {
                 EitherOrBoth::Both(a, e) => {
                     // JSON object key order is not meaningful. Other columns
                     // use native equality or the canonical fallback, independent
@@ -2059,6 +2144,7 @@ pub fn compare_record_batches_with_json_columns(
                         Ok(expected_val)
                     } else {
                         has_differences = true;
+                        row_has_difference[row] = true;
                         let actual_val =
                             value_as_string(col, *a, data_type, &formatters[col_index])?;
                         Ok(format!("{expected_val} -> {actual_val}"))
@@ -2107,6 +2193,7 @@ pub fn compare_record_batches_with_json_columns(
         expected_rows: expected_rows.len(),
         diff_batch,
         has_differences,
+        differing_rows: row_has_difference.iter().filter(|has| **has).count(),
     })
 }
 
@@ -3248,6 +3335,41 @@ mod compare_record_batches_tests {
 
         let result = compare_record_batches(&batch).unwrap();
         assert!(!result.has_differences);
+    }
+
+    #[test]
+    fn differing_rows_excludes_rows_that_match() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("actual_or_expected", DataType::Utf8, false),
+            Field::new("id", DataType::Int32, false),
+            Field::new("val", DataType::Utf8, false),
+        ]));
+        let actual = [(1, "a"), (2, "b"), (3, "c")];
+        let cases: [(&[(i32, &str)], usize); 4] = [
+            (&[(1, "a"), (2, "WRONG"), (3, "c")], 1),
+            (&[(1, "a"), (2, "WRONG"), (3, "WRONG")], 2),
+            (&[(1, "a"), (2, "b")], 1),
+            (&[(1, "a"), (2, "b"), (3, "c")], 0),
+        ];
+        for (expected, differing_rows) in cases {
+            let rows = expected
+                .iter()
+                .map(|row| ("expected", row))
+                .chain(actual.iter().map(|row| ("actual", row)))
+                .collect::<Vec<_>>();
+            let batch = arrow::array::RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.0))),
+                    Arc::new(Int32Array::from_iter_values(rows.iter().map(|r| r.1.0))),
+                    Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.1.1))),
+                ],
+            )
+            .unwrap();
+
+            let result = compare_record_batches(&batch).unwrap();
+            assert_eq!(result.differing_rows, differing_rows, "{expected:?}");
+        }
     }
 
     #[test]
