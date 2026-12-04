@@ -567,18 +567,14 @@ impl<'a> CompilationPhasesExecutor<'a> {
                         let error_stats = Stats {
                             stats: ids
                                 .iter()
-                                .map(|uid| Stat {
-                                    unique_id: uid.clone(),
-                                    num_rows: None,
-                                    rows_affected: None,
-                                    idle_time_ms: None,
-                                    start_time: now,
-                                    end_time: now,
-                                    status: NodeStatus::Errored,
-                                    thread_id: "main".to_string(),
-                                    message: Some("Compilation Error".to_string()),
-                                    assertion: false,
-                                    result_status_override: None,
+                                .map(|uid| {
+                                    Stat::new_main(
+                                        uid.clone(),
+                                        now,
+                                        now,
+                                        NodeStatus::Errored,
+                                        Some("Compilation Error".to_string()),
+                                    )
                                 })
                                 .collect(),
                             batch_results: Default::default(),

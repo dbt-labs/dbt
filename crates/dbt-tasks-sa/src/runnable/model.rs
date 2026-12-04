@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::materialize::{
     materialize_latest_version_pointer, materialize_microbatch_model, materialize_model,
@@ -22,6 +23,9 @@ use dbt_schemas::schemas::common::{DbtBatchSize, DbtIncrementalStrategy, DbtMate
 use dbt_schemas::schemas::{BatchResults, DbtModel};
 use dbt_schemas::schemas::{InternalDbtNode, InternalDbtNodeAttributes};
 use dbt_tasks_core::context::{TaskRunnerCtx, record_microbatch_metrics};
+use dbt_tasks_core::task::{
+    TaskResult, run_blocking_task_operation, run_concurrent_task_operations,
+};
 use dbt_telemetry::{
     ExecutionPhase, MicrobatchBatchSize, MicrobatchEvaluated, NodeEvaluated, NodeEvent,
     NodeOutcome, has_node_warning,
@@ -30,8 +34,6 @@ use dbt_telemetry::{
 use minijinja::Value;
 use minijinja::value::OverlayMap;
 use tracing::debug;
-
-use dbt_tasks_core::task::TaskResult;
 
 /// Check if a model uses the microbatch incremental strategy.
 pub fn try_get_microbatch_model(node: &dyn InternalDbtNodeAttributes) -> Option<&DbtModel> {
@@ -107,23 +109,7 @@ pub async fn prepare_microbatch_batches(
         )
     })?);
 
-    // A partial-success retry runs the saved failed windows, not the lookback
-    // window. Lookback would skip a failed day that is older than `lookback`.
-    let (batches, is_incremental) = if let Some(windows) = retry_windows {
-        let batch_builder = MicrobatchBuilder::from_config(
-            model.deprecated_config.batch_size.clone(),
-            model.deprecated_config.begin,
-            model.deprecated_config.lookback,
-        )?;
-        (batches_from_windows(&batch_builder, windows)?, true)
-    } else {
-        let (batch_builder, start_time, end_time, is_incremental) =
-            resolve_batch_window(model, ctx).await?;
-        (
-            batch_builder.build_batches(start_time, end_time),
-            is_incremental,
-        )
-    };
+    let (batches, is_incremental) = resolve_batches_for_run(model, ctx, retry_windows).await?;
 
     if batches.is_empty() {
         debug!("Microbatch model {unique_id} has no batches to process");
@@ -177,6 +163,31 @@ pub async fn prepare_microbatch_batches(
         None => groups,
     };
     Ok(groups)
+}
+
+/// Resolve the batch contexts and incremental flag for this invocation.
+async fn resolve_batches_for_run(
+    model: &DbtModel,
+    ctx: &TaskRunnerCtx,
+    retry_windows: Option<&[(String, String)]>,
+) -> FsResult<(Vec<BatchContext>, bool)> {
+    // A partial-success retry runs the saved failed windows, not the lookback
+    // window. Lookback would skip a failed day that is older than `lookback`.
+    if let Some(windows) = retry_windows {
+        let batch_builder = MicrobatchBuilder::from_config(
+            model.deprecated_config.batch_size.clone(),
+            model.deprecated_config.begin.as_deref(),
+            model.deprecated_config.lookback,
+        )?;
+        Ok((batches_from_windows(&batch_builder, windows)?, true))
+    } else {
+        let (batch_builder, start_time, end_time, is_incremental) =
+            resolve_batch_window(model, ctx).await?;
+        Ok((
+            batch_builder.build_batches(start_time, end_time),
+            is_incremental,
+        ))
+    }
 }
 
 /// Split any group larger than `max_size` into consecutive sub-groups of at
@@ -341,39 +352,286 @@ pub fn batches_from_windows(
         .collect())
 }
 
-/// This run's windows, plus successes carried from the partial run being retried.
+/// Summarized batch results and partial-success message for one invocation.
+#[derive(Debug, Clone)]
+pub struct MicrobatchRunOutcome {
+    /// Sorted windows for `run_results.json`, including carried retry successes.
+    pub batch_results: BatchResults,
+    /// `Some("PARTIAL SUCCESS (k/n)")` when *this* invocation had both successes
+    /// and failures; `None` when every batch in this invocation succeeded or failed.
+    pub partial_success_message: Option<String>,
+}
+
+/// Summarize this run's batch outcomes, then fold in successes carried from a
+/// retried partial run.
+///
+/// Matches `dbt-core`'s `merge_batch_results`: `PARTIAL SUCCESS (k/n)` counts only
+/// the batches executed in *this* invocation, while `batch_results.successful`
+/// retains earlier runs' windows so another `dbt retry` does not re-run them.
 pub fn finalize_microbatch_results(
     successful: Vec<(String, String)>,
     failed: Vec<(String, String)>,
     carried_successes: Option<&[(String, String)]>,
-) -> BatchResults {
-    let mut results = microbatch_batch_results(successful, failed);
+) -> MicrobatchRunOutcome {
+    let mut batch_results = microbatch_batch_results(successful, failed);
+    let partial_success_message = microbatch_partial_message(&batch_results);
     if let Some(carried) = carried_successes {
-        results.successful.extend(carried.iter().cloned());
-        results.successful.sort();
-        results.successful.dedup();
+        batch_results.successful.extend(carried.iter().cloned());
+        batch_results.successful.sort();
+        batch_results.successful.dedup();
     }
-    results
+    MicrobatchRunOutcome {
+        batch_results,
+        partial_success_message,
+    }
 }
 
-/// Run-results message and status for a finished microbatch model.
-///
-/// A mix of outcomes is `partial success`. The node stays [`NodeStatus::Errored`]
-/// so downstreams skip; `None` leaves the status as `success` or `error`.
-pub fn microbatch_result_annotation(
-    batch_results: &BatchResults,
-) -> (Option<String>, Option<String>) {
+/// Format `PARTIAL SUCCESS (k/n)` when `batch_results` mixes successes and failures.
+pub fn microbatch_partial_message(batch_results: &BatchResults) -> Option<String> {
     let succeeded = batch_results.successful.len();
     let failed = batch_results.failed.len();
     if succeeded > 0 && failed > 0 {
         let total = succeeded + failed;
-        (
-            Some(format!("PARTIAL SUCCESS ({succeeded}/{total})")),
-            Some("partial success".to_string()),
-        )
+        Some(format!("PARTIAL SUCCESS ({succeeded}/{total})"))
     } else {
-        (None, None)
+        None
     }
+}
+
+/// Result of running a microbatch model inside `RunTask`.
+pub struct MicrobatchModelRun {
+    pub result: FsResult<NodeStatus>,
+    pub partial_success_message: Option<String>,
+    pub logged_batch_failure: bool,
+}
+
+/// Execute all batches of a microbatch model and record its `batch_results`.
+pub async fn execute_microbatch_model(
+    node: Arc<dyn InternalDbtNodeAttributes>,
+    ctx: &TaskRunnerCtx,
+    task_result: &TaskResult,
+    prior_batch_results: Option<&BatchResults>,
+) -> MicrobatchModelRun {
+    let (retry_windows, carried_successes) = prior_batch_results
+        .and_then(|prior| {
+            retry_failed_windows(prior).map(|windows| (windows, prior.successful.as_slice()))
+        })
+        .map(|(w, s)| (Some(w), Some(s)))
+        .unwrap_or((None, None));
+
+    let batch_groups = match prepare_microbatch_batches(
+        Arc::clone(&node),
+        ctx,
+        task_result,
+        retry_windows,
+    )
+    .await
+    {
+        Ok(groups) => groups,
+        Err(error) => {
+            return MicrobatchModelRun {
+                result: Err(error),
+                partial_success_message: None,
+                logged_batch_failure: false,
+            };
+        }
+    };
+
+    let had_batches = !batch_groups.is_empty();
+    let groups_run = run_microbatch_groups(batch_groups, ctx).await;
+    let unique_id = node.unique_id().to_string();
+
+    // Cancelled before any batch materialized: leave `batch_results` unset so the
+    // visitor can skip (`--fail-fast`) or omit (Ctrl+C) the node cleanly.
+    if groups_run.successful.is_empty()
+        && groups_run
+            .first_error
+            .as_ref()
+            .is_some_and(|e| e.code.is_cancellation() && ctx.is_cancelled(node.as_ref()))
+    {
+        return MicrobatchModelRun {
+            result: Err(groups_run.first_error.unwrap()),
+            partial_success_message: None,
+            logged_batch_failure: groups_run.logged_batch_failure,
+        };
+    }
+
+    let outcome =
+        finalize_microbatch_results(groups_run.successful, groups_run.failed, carried_successes);
+    if !outcome.batch_results.successful.is_empty() || !outcome.batch_results.failed.is_empty() {
+        ctx.inner
+            .batch_results_map
+            .upsert_sync(unique_id.clone(), outcome.batch_results);
+    }
+
+    if let Some(error) = groups_run.first_error {
+        // Telemetry and `run_results.json` leave `rows_affected` and
+        // `adapter_response` unset when any microbatch batch fails.
+        ctx.inner
+            .microbatch_execution_metrics
+            .remove_sync(&unique_id);
+        ctx.inner.main_adapter_responses.remove_sync(&unique_id);
+        return MicrobatchModelRun {
+            result: Err(error),
+            partial_success_message: outcome.partial_success_message,
+            logged_batch_failure: groups_run.logged_batch_failure,
+        };
+    }
+
+    MicrobatchModelRun {
+        result: materialize_latest_version_pointer_if_needed(node.as_ref(), ctx, had_batches).await,
+        partial_success_message: None,
+        logged_batch_failure: false,
+    }
+}
+
+struct MicrobatchGroupsRun {
+    successful: Vec<(String, String)>,
+    failed: Vec<(String, String)>,
+    first_error: Option<Box<dbt_common::FsError>>,
+    logged_batch_failure: bool,
+}
+
+async fn run_microbatch_groups(
+    batch_groups: Vec<Vec<MicrobatchExecUnit>>,
+    ctx: &TaskRunnerCtx,
+) -> MicrobatchGroupsRun {
+    let mut state = MicrobatchGroupsRun {
+        successful: Vec::new(),
+        failed: Vec::new(),
+        first_error: None,
+        logged_batch_failure: false,
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let fail_fast = ctx.inner.arg.fail_fast_flag;
+    let mut halt = false;
+
+    for (group_index, group) in batch_groups.into_iter().enumerate() {
+        if halt {
+            state
+                .failed
+                .extend(group.iter().map(|task| batch_window(&task.batch_ctx)));
+            continue;
+        }
+        match run_single_microbatch_group(group, ctx, &stop, fail_fast).await {
+            Ok(outcomes) => record_group_outcomes(&mut state, outcomes),
+            Err(error) => {
+                if state.first_error.is_none() {
+                    state.first_error = Some(error);
+                }
+                halt = true;
+            }
+        }
+        if should_halt_microbatch_groups(
+            group_index == 0,
+            &state.successful,
+            &state.failed,
+            stop.load(Ordering::Relaxed),
+            fail_fast,
+        ) {
+            halt = true;
+        }
+    }
+    state
+}
+
+async fn run_single_microbatch_group(
+    group: Vec<MicrobatchExecUnit>,
+    ctx: &TaskRunnerCtx,
+    stop: &Arc<AtomicBool>,
+    fail_fast: bool,
+) -> FsResult<Vec<MicrobatchBatchOutcome>> {
+    run_concurrent_task_operations(group.into_iter().map(|task| {
+        let ctx = ctx.clone();
+        let stop_flag = Arc::clone(stop);
+        (create_microbatch_span(&task), move |canceled| {
+            let outcome =
+                execute_microbatch_batch(task, &ctx, canceled || stop_flag.load(Ordering::Relaxed));
+            let should_stop = matches!(outcome, Ok(MicrobatchBatchOutcome::Canceled(_)))
+                || (fail_fast && matches!(outcome, Ok(MicrobatchBatchOutcome::Failed { .. })));
+            if should_stop {
+                stop_flag.store(true, Ordering::Relaxed);
+            }
+            outcome
+        })
+    }))
+    .await
+}
+
+fn record_group_outcomes(state: &mut MicrobatchGroupsRun, outcomes: Vec<MicrobatchBatchOutcome>) {
+    for outcome in outcomes {
+        match outcome {
+            MicrobatchBatchOutcome::Succeeded(window) => state.successful.push(window),
+            MicrobatchBatchOutcome::Failed { window, error } => {
+                state.failed.push(window);
+                state.logged_batch_failure = true;
+                if state.first_error.is_none() {
+                    state.first_error = Some(error);
+                }
+            }
+            MicrobatchBatchOutcome::Canceled(window) => {
+                state.failed.push(window);
+                if state.first_error.is_none() {
+                    state.first_error = Some(fs_err!(
+                        ErrorCode::OperationCanceled,
+                        "Microbatch run canceled"
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Whether later batch groups should be marked failed without executing.
+///
+/// The first batch creates the table when non-incremental, so if the first group
+/// fails with zero successes, later batches would merge into a missing relation.
+fn should_halt_microbatch_groups(
+    is_first_group: bool,
+    successful: &[(String, String)],
+    failed: &[(String, String)],
+    stopped: bool,
+    fail_fast: bool,
+) -> bool {
+    stopped
+        || (fail_fast && !failed.is_empty())
+        || (is_first_group && successful.is_empty() && !failed.is_empty())
+}
+
+/// Create the latest version pointer view once all microbatch batches succeed.
+///
+/// Skipped when no batches executed (empty event window), matching dbt-core's
+/// `if not relations` guard, because the target relation may not exist yet.
+async fn materialize_latest_version_pointer_if_needed(
+    node: &dyn InternalDbtNodeAttributes,
+    ctx: &TaskRunnerCtx,
+    had_batches: bool,
+) -> FsResult<NodeStatus> {
+    let Some(model) = node.as_any().downcast_ref::<DbtModel>() else {
+        return Ok(NodeStatus::Succeeded);
+    };
+    if !had_batches || !should_create_latest_version_pointer(model, ctx.runtime_config()) {
+        return Ok(NodeStatus::Succeeded);
+    }
+    let base_context = ctx.run_base_context(model)?;
+    let adapter = ctx.adapter_for(model)?;
+    let model_clone = model.clone();
+    let ctx_clone = ctx.clone();
+    run_blocking_task_operation(move || {
+        let relations_map = materialize_latest_version_pointer(
+            &model_clone,
+            model_clone.node_adapter(),
+            ctx_clone.runtime_config(),
+            &ctx_clone.inner.materialization_resolver,
+            ctx_clone.env.clone(),
+            &base_context,
+            &ctx_clone.inner.arg.io,
+        )?;
+        let _ = cache_materialization_return_value(&adapter, ctx_clone.env, &relations_map);
+        Ok::<(), Box<dbt_common::FsError>>(())
+    })
+    .await??;
+    Ok(NodeStatus::Succeeded)
 }
 
 /// Outcome of one microbatch. A materialization failure is [`Self::Failed`], not
@@ -432,6 +690,7 @@ pub fn execute_microbatch_batch(
     ctx: &TaskRunnerCtx,
     canceled: bool,
 ) -> FsResult<MicrobatchBatchOutcome> {
+    let node = Arc::clone(&mb_unit.node);
     let window = batch_window(&mb_unit.batch_ctx);
     let result = if canceled {
         Err(fs_err!(
@@ -443,33 +702,44 @@ pub fn execute_microbatch_batch(
         materialize_microbatch_batch(mb_unit, ctx)
     };
 
+    let (span_outcome, batch_outcome) =
+        classify_batch_result(result, window, canceled || ctx.is_cancelled(node.as_ref()));
+
     // Runs within the batch span, which the worker entered on submission.
     find_and_record_span_status_from_attrs(|batch: &mut MicrobatchEvaluated| {
-        batch.set_node_outcome(match &result {
-            Ok(()) => NodeOutcome::Success,
-            Err(error) if error.code.is_cancellation() => NodeOutcome::Canceled,
-            Err(_) => NodeOutcome::Error,
-        });
+        batch.set_node_outcome(span_outcome);
         batch.dbt_core_event_code = Some("Q046".to_string());
     });
 
-    match result {
-        Ok(()) => Ok(MicrobatchBatchOutcome::Succeeded(window)),
-        Err(error)
-            if matches!(
-                error.code,
-                ErrorCode::OperationCanceled | ErrorCode::TaskCancelled
-            ) =>
-        {
-            Ok(MicrobatchBatchOutcome::Canceled(window))
-        }
-        Err(error) => {
-            // Logged here, inside the batch span. The model result records the
-            // window and must not log this error a second time.
-            emit_error_log_from_fs_error(error.clone_without_backtrace());
-            Ok(MicrobatchBatchOutcome::Failed { window, error })
-        }
+    Ok(batch_outcome)
+}
+
+fn classify_batch_result(
+    result: FsResult<()>,
+    window: (String, String),
+    run_stopping: bool,
+) -> (NodeOutcome, MicrobatchBatchOutcome) {
+    let Err(error) = result else {
+        return (
+            NodeOutcome::Success,
+            MicrobatchBatchOutcome::Succeeded(window),
+        );
+    };
+    let span_outcome = if error.code.is_cancellation() {
+        NodeOutcome::Canceled
+    } else {
+        NodeOutcome::Error
+    };
+    if error.code.is_cancellation() && run_stopping {
+        return (span_outcome, MicrobatchBatchOutcome::Canceled(window));
     }
+    // Logged here, inside the batch span. The model result records the
+    // window and must not log this error a second time.
+    emit_error_log_from_fs_error(error.clone_without_backtrace());
+    (
+        span_outcome,
+        MicrobatchBatchOutcome::Failed { window, error },
+    )
 }
 
 fn materialize_microbatch_batch(mb_unit: MicrobatchExecUnit, ctx: &TaskRunnerCtx) -> FsResult<()> {
@@ -709,7 +979,7 @@ mod tests {
 
     #[test]
     fn mixed_batch_results_are_partial_success() {
-        let results = microbatch_batch_results(
+        let outcome = finalize_microbatch_results(
             vec![(
                 "2020-01-03T00:00:00Z".to_string(),
                 "2020-01-04T00:00:00Z".to_string(),
@@ -724,27 +994,26 @@ mod tests {
                     "2020-01-02T00:00:00Z".to_string(),
                 ),
             ],
+            None,
         );
-        assert_eq!(results.failed[0].0, "2020-01-01T00:00:00Z");
+        assert_eq!(outcome.batch_results.failed[0].0, "2020-01-01T00:00:00Z");
         assert_eq!(
-            microbatch_result_annotation(&results),
-            (
-                Some("PARTIAL SUCCESS (1/3)".to_string()),
-                Some("partial success".to_string()),
-            )
+            outcome.partial_success_message.as_deref(),
+            Some("PARTIAL SUCCESS (1/3)")
         );
     }
 
     #[test]
     fn every_batch_failing_stays_an_error() {
-        let results = microbatch_batch_results(
+        let outcome = finalize_microbatch_results(
             vec![],
             vec![(
                 "2020-01-01T00:00:00Z".to_string(),
                 "2020-01-02T00:00:00Z".to_string(),
             )],
+            None,
         );
-        assert_eq!(microbatch_result_annotation(&results), (None, None));
+        assert!(outcome.partial_success_message.is_none());
     }
 
     #[test]
@@ -773,7 +1042,7 @@ mod tests {
         assert!(batches[0].is_first());
 
         // The retried window succeeds. The January 1 and 3 successes stay in the artifact.
-        let results = finalize_microbatch_results(
+        let outcome = finalize_microbatch_results(
             vec![(
                 "2024-01-02T00:00:00Z".to_string(),
                 "2024-01-03T00:00:00Z".to_string(),
@@ -781,9 +1050,100 @@ mod tests {
             vec![],
             Some(&prior.successful),
         );
-        assert!(results.failed.is_empty());
-        assert_eq!(results.successful.len(), 3);
-        assert_eq!(results.successful[0].0, "2024-01-01T00:00:00Z");
+        assert!(outcome.partial_success_message.is_none());
+        assert!(outcome.batch_results.failed.is_empty());
+        assert_eq!(outcome.batch_results.successful.len(), 3);
+        assert_eq!(
+            outcome.batch_results.successful[0].0,
+            "2024-01-01T00:00:00Z"
+        );
+    }
+
+    #[test]
+    fn retry_annotation_counts_only_this_invocations_batches() {
+        let carried = vec![
+            (
+                "2024-01-01T00:00:00Z".to_string(),
+                "2024-01-02T00:00:00Z".to_string(),
+            ),
+            (
+                "2024-01-04T00:00:00Z".to_string(),
+                "2024-01-05T00:00:00Z".to_string(),
+            ),
+        ];
+
+        // 0/1 retried window succeeded: status must stay `error` (not `PARTIAL SUCCESS (2/3)`),
+        // while keeping carried successes so a second `dbt retry` still skips Jan 1 and Jan 4.
+        let all_failed = finalize_microbatch_results(
+            vec![],
+            vec![(
+                "2024-01-02T00:00:00Z".to_string(),
+                "2024-01-03T00:00:00Z".to_string(),
+            )],
+            Some(&carried),
+        );
+        assert!(all_failed.partial_success_message.is_none());
+        assert_eq!(all_failed.batch_results.successful, carried);
+        assert_eq!(all_failed.batch_results.failed.len(), 1);
+
+        // 1/2 retried windows succeeded: message reports `(1/2)`, while `batch_results`
+        // accumulates all 3 successful windows.
+        let half_succeeded = finalize_microbatch_results(
+            vec![(
+                "2024-01-02T00:00:00Z".to_string(),
+                "2024-01-03T00:00:00Z".to_string(),
+            )],
+            vec![(
+                "2024-01-03T00:00:00Z".to_string(),
+                "2024-01-04T00:00:00Z".to_string(),
+            )],
+            Some(&carried),
+        );
+        assert_eq!(
+            half_succeeded.partial_success_message.as_deref(),
+            Some("PARTIAL SUCCESS (1/2)")
+        );
+        assert_eq!(half_succeeded.batch_results.successful.len(), 3);
+        assert_eq!(half_succeeded.batch_results.failed.len(), 1);
+    }
+
+    #[test]
+    fn microbatch_group_halt_conditions() {
+        let win = (
+            "2024-01-01T00:00:00Z".to_string(),
+            "2024-01-02T00:00:00Z".to_string(),
+        );
+        // First group failing with no successes halts so later groups don't merge into nothing.
+        assert!(should_halt_microbatch_groups(
+            true,
+            &[],
+            std::slice::from_ref(&win),
+            false,
+            false
+        ));
+        // Middle group failing without `--fail-fast` lets later batches run.
+        assert!(!should_halt_microbatch_groups(
+            false,
+            std::slice::from_ref(&win),
+            std::slice::from_ref(&win),
+            false,
+            false
+        ));
+        // `--fail-fast` or explicit stop halts immediately after any failure.
+        assert!(should_halt_microbatch_groups(
+            false,
+            std::slice::from_ref(&win),
+            std::slice::from_ref(&win),
+            false,
+            true
+        ));
+        assert!(should_halt_microbatch_groups(
+            false,
+            std::slice::from_ref(&win),
+            &[],
+            true,
+            false
+        ));
     }
 
     #[test]

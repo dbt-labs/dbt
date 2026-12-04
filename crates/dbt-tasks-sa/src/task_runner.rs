@@ -485,6 +485,10 @@ impl TaskRunner {
         if token.is_cancelled() {
             let mut stats = summarize_task_runner_stats(&ctx, &schedule);
             abandoned.apply(&mut stats.run.stats);
+            stats
+                .run
+                .batch_results
+                .retain(|unique_id, _| !abandoned.contains(unique_id));
             let adapter_responses = sccmap::to_vec_cloned(&ctx.inner.main_adapter_responses)
                 .into_iter()
                 .filter(|(unique_id, _)| !abandoned.contains(unique_id))
@@ -584,19 +588,13 @@ impl TaskRunner {
                         // dbt-core stops running hooks once one fails and records the
                         // remainder as skipped.
                         if hook_failed {
-                            hook_stats.push(Stat {
+                            hook_stats.push(Stat::new_main(
                                 unique_id,
-                                num_rows: None,
-                                rows_affected: None,
-                                idle_time_ms: None,
                                 start_time,
-                                end_time: SystemTime::now(),
-                                status: NodeStatus::SkippedUpstreamFailed,
-                                thread_id: "main".to_string(),
-                                message: None,
-                                assertion: false,
-                                result_status_override: None,
-                            });
+                                SystemTime::now(),
+                                NodeStatus::SkippedUpstreamFailed,
+                                None,
+                            ));
                             continue;
                         }
 
@@ -651,19 +649,13 @@ impl TaskRunner {
                             Ok(_) => NodeStatus::Succeeded,
                             Err(_) => NodeStatus::Errored,
                         };
-                        hook_stats.push(Stat {
+                        hook_stats.push(Stat::new_main(
                             unique_id,
-                            num_rows: None,
-                            rows_affected: None,
-                            idle_time_ms: None,
                             start_time,
-                            end_time: SystemTime::now(),
+                            SystemTime::now(),
                             status,
-                            thread_id: "main".to_string(),
-                            message: error_message,
-                            assertion: false,
-                            result_status_override: None,
-                        });
+                            error_message,
+                        ));
 
                         if let Err(e) = result {
                             // Surface and count the hook error the same way a model

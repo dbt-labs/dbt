@@ -118,10 +118,10 @@ pub struct Stat {
     /// Whether the node's result is an assertion, reported as `pass`/`fail` by its row count.
     /// Tests, unit tests and checks always are; see [`Stat::is_assertion_node`].
     pub assertion: bool,
-    /// Replaces [`Stat::result_status_string`] when set. Microbatch models stay
-    /// [`NodeStatus::Errored`] so downstreams still skip, but a mix of batch
-    /// outcomes is `partial success` in `run_results.json`.
-    pub result_status_override: Option<String>,
+    /// Marks a microbatch model with mixed batch outcomes so `run_results.json`
+    /// and CLI progress report `partial success` while [`NodeStatus::Errored`]
+    /// still skips downstreams and fails the command.
+    pub partial_success: bool,
 }
 
 impl Stat {
@@ -147,7 +147,29 @@ impl Stat {
             thread_id: format!("Thread-{} (worker)", thread_id),
             message,
             assertion: false,
-            result_status_override: None,
+            partial_success: false,
+        }
+    }
+
+    pub fn new_main(
+        unique_id: String,
+        start_time: SystemTime,
+        end_time: SystemTime,
+        status: NodeStatus,
+        message: Option<String>,
+    ) -> Self {
+        Stat {
+            unique_id,
+            num_rows: None,
+            rows_affected: None,
+            idle_time_ms: None,
+            start_time,
+            end_time,
+            status,
+            thread_id: "main".to_string(),
+            message,
+            assertion: false,
+            partial_success: false,
         }
     }
 
@@ -169,7 +191,7 @@ impl Stat {
         datetime.format("%H:%M:%S").to_string()
     }
     pub fn status_string(&self) -> String {
-        if self.result_status_override.is_some() {
+        if self.partial_success {
             return "partial success".to_string();
         }
         if self.status == NodeStatus::Succeeded
@@ -199,8 +221,8 @@ impl Stat {
     }
 
     pub fn result_status_string(&self) -> String {
-        if let Some(status) = &self.result_status_override {
-            return status.clone();
+        if self.partial_success {
+            return "partial success".to_string();
         }
         match self.status {
             NodeStatus::Succeeded if self.is_assertion_node() => {
@@ -378,7 +400,7 @@ mod tests {
             Some("PARTIAL SUCCESS (2/3)".to_string()),
             1,
         );
-        stat.result_status_override = Some("partial success".to_string());
+        stat.partial_success = true;
         assert_eq!(stat.result_status_string(), "partial success");
         assert_eq!(stat.status_string(), "partial success");
     }
@@ -422,7 +444,7 @@ mod tests {
             thread_id: "Thread-1 (worker)".to_string(),
             message: None,
             assertion: false,
-            result_status_override: None,
+            partial_success: false,
         }
     }
 
