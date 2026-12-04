@@ -284,39 +284,26 @@ Contracts + ADRs: `crates/dbt-docs-server/API-CONTRACTS.md`
 3. Keep projection column names identical to what `fromWire.ts` reads. The mappers are
    the contract; renaming a column silently nulls a field.
 4. Gate nullable data on artifact presence, never on a build flag or a query variant.
-5. Icons: use `DbtResourceIcon resource={type}` (from `@dbt-labs/dbt-dag`) for all
-   resource types including group — no special cases needed.
-6. CSS: use sourdough CSS vars, follow existing BEM class prefixes in `app.css`.
+5. Icons: render `ResourceTypeIcon type={type}`, or `iconForType(type)`, from
+   `crates/dbt-docs-server/web/src/lib/resourceType.tsx`. Do not choose an icon at the call site.
+6. CSS: use the CSS custom properties in `crates/dbt-docs-server/web/src/styles/tokens.css`,
+   and follow the existing BEM class prefixes in `app.css`.
 
 ## Icon reference
 
-`DbtResourceIcon` from `@dbt-labs/dbt-dag` is the canonical icon component for all resource types.
-Its `resourceIconMap` maps each type to a Ryecon icon from `@dbt-labs/sourdough`.
-
-| Resource type | `resourceIconMap` entry | Notes |
-|---|---|---|
-| model | `RyeconModel` | |
-| source | `RyeconDatabase` | |
-| test, unit_test | `RyeconClipboardSuccess` | unit_test folds into test in the UI |
-| exposure | `RyeconMeter` | |
-| group | `RyeconGroup` | |
-| metric | `RyeconChartColumn` | |
-| semantic_model | `RyeconGraphNodes` | |
-| seed | `RyeconSeed` | |
-| macro | `RyeconFile` | |
-| snapshot | `RyeconCamera` | |
-| saved_query | `RyeconSave` | |
-| function | `RyeconFunction` | count is 0 until dbt v2 writes UDF parquet |
-| analysis | `RyeconCrosshair` | kept for older project compat |
-
-`DbtResourceIcon`'s `resource` prop expects a specific union type. Cast with `resource={t as any}`
-if TypeScript complains; verify with `cargo xtask check-llm -p dbt-docs-server`.
+Resource icons come from `lucide-react`. `RESOURCE_TYPE_ICON` in
+`crates/dbt-docs-server/web/src/lib/resourceType.tsx` maps each resource type to an icon.
+`iconForType` returns `FileText` for a type that has no entry. To change an icon or add a
+type, edit that map. `crates/dbt-docs-server/dbt-docs-lib/lib/utils/resourceType.tsx` has an
+identical copy for the lib. Keep the two the same.
 
 ## Telemetry
 
-Events go from the browser straight to the Vortex collector — `@dbt-labs/vortex` +
-`@dbt-labs/proto` + `@bufbuild/protobuf`, encoded client-side. ADR-10 in
-`API-CONTRACTS.md` has the reasoning and supersedes ADR-9's server-side relay.
+Events go from the browser straight to the Vortex collector, encoded client-side.
+`crates/dbt-docs-server/web/src/lib/vortexProducer.ts` is a minimal, browser-only
+Vortex client. It encodes the generated messages in `crates/dbt-docs-server/web/src/proto/`
+with `@bufbuild/protobuf`. ADR-10 in `API-CONTRACTS.md` has the reasoning and supersedes
+ADR-9's server-side relay.
 
 - **Consent** rides in `window.__DBT_DOCS__.telemetry.enabled`, resolved at export time:
   only the machine running `dbt docs generate` can read the project and the profile.
@@ -324,8 +311,5 @@ Events go from the browser straight to the Vortex collector — `@dbt-labs/vorte
 - **Hydration** that the relay used to do authoritatively (`dbt_version`,
   `distribution`, `is_logged_in`, the `dbt_cloud_*` context) is now baked into the
   bootstrap at export time from `DistInfoProvider::telemetry_hydration()`.
-- `@dbt-labs/vortex` does `await import("node:fs")` in a dev-mode branch behind
-  `PLATFORM === "nodejs"`. It is browser-safe, but Vite will warn about the
-  externalized `node:fs` on every build. Do not "fix" this by vendoring the producer.
 - The event schema itself is inherited from the relay and is reviewed separately. Do not
   add fields to it as a side effect of a UI change.
