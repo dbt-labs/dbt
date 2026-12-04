@@ -1,5 +1,6 @@
 use dbt_telemetry::{
-    Invocation, InvocationEvalArgs, InvocationWarnErrorOptions, create_process_event_data,
+    Invocation, InvocationEvalArgs, InvocationFlag, InvocationWarnErrorOptions,
+    create_process_event_data,
 };
 use dbt_tracing::TelemetryAttributes;
 
@@ -100,6 +101,37 @@ pub fn record_resolved_warn_error_options(warn_error: bool, options: &WarnErrorO
                     emit_debug_log_message(format!("could not record warn_error_options: {e}"))
                 })
                 .ok();
+        }
+    });
+}
+
+/// Records the value of a CLI flag that `dbt_project.yml` `flags:` can also set. The flag
+/// counts as set by the user when the project sets it.
+pub fn record_cli_flag_from_project(name: &str, value: bool, set_in_project: bool) {
+    with_invocation_mut(|invocation| {
+        if let Some(flag) = invocation.flags.iter_mut().find(|flag| flag.name == name) {
+            flag.value = value.to_string();
+            flag.user_set |= set_in_project;
+        }
+    });
+}
+
+/// Adds flags that resolve after the Invocation span is created. A name that the span
+/// already has keeps its entry: Fabric's `empty` behavior flag has the name of `--empty`.
+/// A span with no flags did not parse a command line, and gets none.
+pub fn record_resolved_flags(mut flags: Vec<InvocationFlag>) {
+    with_invocation_mut(|invocation| {
+        if invocation.flags.is_empty() {
+            return;
+        }
+        for flag in flags.drain(..) {
+            if !invocation
+                .flags
+                .iter()
+                .any(|existing| existing.name == flag.name)
+            {
+                invocation.flags.push(flag);
+            }
         }
     });
 }

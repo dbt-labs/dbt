@@ -60,9 +60,18 @@ impl BehaviorFlag {
         self
     }
 
-    fn no_warn(&self) -> bool {
-        // User override takes precedence over default
+    /// The flag's value: the user's setting, or the default when there is none.
+    pub fn value(&self) -> bool {
         self.user_override.unwrap_or(self.default)
+    }
+
+    /// Whether a user setting decides the value.
+    pub fn is_user_set(&self) -> bool {
+        self.user_override.is_some()
+    }
+
+    fn no_warn(&self) -> bool {
+        self.value()
     }
 }
 
@@ -79,8 +88,7 @@ impl Object for BehaviorFlag {
 
     // this is invoked when a flag is used in an if statement
     fn is_true(self: &Arc<Self>) -> bool {
-        // User override takes precedence over default
-        self.user_override.unwrap_or(self.default)
+        self.value()
     }
 
     fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
@@ -119,6 +127,10 @@ impl Behavior {
             flag.set_override(user_override)
         }
         Self { flags }
+    }
+
+    pub fn flags(&self) -> &[BehaviorFlag] {
+        &self.flags
     }
 }
 

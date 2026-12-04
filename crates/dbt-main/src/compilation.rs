@@ -2,7 +2,12 @@ use crate::freshness::run_freshness_command;
 use crate::{dbt_lib::write_catalog_json, version_check};
 use arrow::datatypes::SchemaRef;
 use dbt_adapter::{
-    Adapter, relation::create_relation, response::AdapterResponse, sql_types::TypeOpsFactory,
+    Adapter,
+    behavior::{make_behavior, overrides_from_flags, removed_behavior_flags},
+    load_catalogs::fetch_use_catalogs_v2,
+    relation::create_relation,
+    response::AdapterResponse,
+    sql_types::TypeOpsFactory,
 };
 use dbt_adapter_core::AdapterType;
 use dbt_clap_core::{Cli, Command, CompileArgs, CoreCommand, ShowArgs};
@@ -12,7 +17,7 @@ use dbt_common::{
     stats::NodeStatus,
     tracing::{
         dbt_metrics::{FusionMetricKey, return_exit_code_from_error_counter},
-        invocation::{InjectedNodeCounts, record_injected_node_counts},
+        invocation::{InjectedNodeCounts, record_injected_node_counts, record_resolved_flags},
         metrics::increment_metric,
     },
 };
@@ -113,7 +118,9 @@ use dbt_tasks_sa::{
     run_operation::{INLINE_SQL_NAME, run_operation, run_operation_inline_sql},
 };
 use dbt_tasks_sa::{graph::GraphBuilder, utils::typecheck_macros};
-use dbt_telemetry::{ExecutionPhase, NodeType, PhaseExecuted, ProgressMessage, ShowResult};
+use dbt_telemetry::{
+    ExecutionPhase, InvocationFlag, NodeType, PhaseExecuted, ProgressMessage, ShowResult,
+};
 
 use std::{
     borrow::Cow,
@@ -1215,6 +1222,11 @@ impl DbtProjectCompilation {
                 .unwrap_or(0)
         };
         executor.resource_counts_event(&resolved_state, catalog_count);
+        record_project_flags(
+            &feature_stack.injected_kinds.kinds.known_flags(),
+            &loaded_project.dbt_state(),
+            loaded_project.adapter_type(),
+        );
         token.check_cancellation()?;
 
         let metricflow_server_client =
@@ -2553,6 +2565,58 @@ fn set_runtime_max_parallelism(arg: &EvalArgs, dbt_state: &DbtState) {
         format!("target: {}", dbt_state.dbt_profile.target),
     ));
     dbt_runtime::Handle::current().set_max_parallelism(NonZeroUsize::new(threads).unwrap());
+}
+
+/// Adds the flags that resolve with the project to the Invocation span: each feature flag,
+/// each behavior flag of the default adapter, and the removed behavior flags that the project
+/// still sets. Every name is one dbt defines, never a key read from the project's `flags:`.
+fn record_project_flags(
+    known_flags: &[&'static dbt_flags::FlagDef],
+    dbt_state: &DbtState,
+    adapter_type: AdapterType,
+) {
+    use dbt_flags::Source;
+
+    let project = project_flag_lookup(dbt_state.root_project().flags.as_ref());
+    let flag = |name: &str, value: bool, user_set: bool| InvocationFlag {
+        name: name.to_string(),
+        value: value.to_string(),
+        user_set,
+    };
+    let mut flags: Vec<InvocationFlag> = known_flags
+        .iter()
+        .map(|&def| {
+            let resolved = def.resolve_with_project(&project);
+            let user_set = match resolved.source {
+                Source::EnvVar
+                | Source::Cli
+                | Source::Env
+                | Source::Project
+                | Source::UserSettings => true,
+                Source::Retired | Source::RemoteForced | Source::Remote | Source::Default => false,
+            };
+            flag(def.name, resolved.value, user_set)
+        })
+        .collect();
+    // The overrides that the adapter is built with when it runs.
+    let overrides = overrides_from_flags(&dbt_state.flags_with_user_settings());
+    flags.extend(
+        make_behavior(adapter_type, &overrides)
+            .flags()
+            .iter()
+            .map(|behavior| {
+                // The run reads `use_catalogs_v2` from `load_catalogs`, which looks at the
+                // project's `flags:` only.
+                let value = if behavior.name == "use_catalogs_v2" {
+                    fetch_use_catalogs_v2()
+                } else {
+                    behavior.value()
+                };
+                flag(behavior.name, value, behavior.is_user_set())
+            }),
+    );
+    flags.extend(removed_behavior_flags(&overrides).map(|(name, value)| flag(name, value, true)));
+    record_resolved_flags(flags);
 }
 
 fn send_vortex_telemetry_if_possible(
