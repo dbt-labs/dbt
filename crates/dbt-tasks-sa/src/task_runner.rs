@@ -21,7 +21,9 @@ use dbt_scheduler::schedule::summarize_stats;
 use dbt_schema_store::DataStoreTrait;
 use dbt_schema_store::SchemaStoreTrait;
 use dbt_schema_store::store::SchemaStore;
+use dbt_schemas::schemas::ContextRunResult;
 use dbt_schemas::schemas::common::DbtMaterialization;
+use dbt_schemas::schemas::manifest::DbtOperation;
 use dbt_schemas::schemas::profiles::Execute;
 use dbt_schemas::state::ResolverState;
 use dbt_schemas::stats::Stats;
@@ -39,6 +41,7 @@ use dbt_tasks_core::test_aggregation::GenericTestRelationships;
 use dbt_tasks_core::{CompiledSqlCache, PreTaskRunData};
 use dbt_telemetry::{ExecutionPhase, PhaseExecuted};
 use dbt_telemetry::{HookOutcome, HookProcessed, HookType};
+use dbt_yaml::Spanned;
 
 use minijinja::value::OverlayMap;
 use petgraph::Graph;
@@ -523,160 +526,8 @@ impl TaskRunner {
             sccmap::to_vec_cloned(&ctx.inner.main_adapter_responses)
                 .into_iter()
                 .collect();
-        let results = stats.collect_as_results(&self.resolved_state.nodes, &adapter_responses);
-        let successful_relational_nodes =
-            stats.collect_successful_relational_nodes(&self.resolved_state);
-
-        let schemas: Vec<String> = successful_relational_nodes
-            .iter()
-            .map(|(_, schema)| schema.clone())
-            .collect::<HashSet<_>>() // Deduplicate
-            .into_iter()
-            .collect();
-
-        let database_schemas: Vec<(String, String)> =
-            successful_relational_nodes.into_iter().collect();
-
-        let schemas_option = Some(schemas.clone());
-        let database_schemas_option = Some(database_schemas);
-        let results_option = Some(results);
-
-        // on-run-end hook results, recorded as `operation.<project>.<name>` nodes and
-        // merged into the run stats below.
-        let mut hook_stats: Vec<Stat> = Vec::new();
-
-        let execute = Execute::from_compute_flag(run_task_args.local_execution_backend);
-        if should_run_post_hooks(
-            run_task_args.command,
-            execute,
-            run_task_args.skip_post_hooks,
-            run_task_args.infer_schemas_and_typeless,
-        ) {
-            // Create span for on-run-end phase if there are any hooks
-            let on_run_end_span = if !self.resolved_state.operations.on_run_end.is_empty() {
-                Some(create_info_span(PhaseExecuted::start_with_node_count(
-                    ExecutionPhase::OnRunEnd,
-                    self.resolved_state.operations.on_run_end.len() as u64,
-                )))
-            } else {
-                None
-            };
-
-            // Execute all on-run-end hooks and record status on phase span.
-            //
-            // Hooks are attached to the *command*, not to individual models, so a failing
-            // on-run-end hook must NOT turn already-materialized models into `error`. We
-            // record each hook as its own `operation.<project>.<name>` result (matching
-            // dbt-core) and keep the real per-model stats, rather than unwinding out of
-            // `run()` — which discarded `stats` and let the caller stamp every selected
-            // node as a phantom "Compilation Error". The hook error is still recorded on
-            // its span, so it is surfaced and counted toward the exit code.
-            // dbt-labs/fs#12418.
-            if let Some(ref span) = on_run_end_span {
-                let mut hook_failed = false;
-                async {
-                    for (idx, operation) in
-                        self.resolved_state.operations.on_run_end.iter().enumerate()
-                    {
-                        let unique_id = operation.__common_attr__.unique_id.clone();
-                        let start_time = SystemTime::now();
-
-                        // dbt-core stops running hooks once one fails and records the
-                        // remainder as skipped.
-                        if hook_failed {
-                            hook_stats.push(Stat::new_main(
-                                unique_id,
-                                start_time,
-                                SystemTime::now(),
-                                NodeStatus::SkippedUpstreamFailed,
-                                None,
-                            ));
-                            continue;
-                        }
-
-                        // Create span for individual hook with HookProcessed event
-                        let hook_span = create_info_span(HookProcessed::start_on_run(
-                            operation.__common_attr__.package_name.as_str(),
-                            operation.__common_attr__.name.as_str(),
-                            HookType::OnRunEnd,
-                            (idx + 1) as u32,
-                            unique_id.as_str(),
-                        ));
-
-                        let result = run_operation_on_run_with_ctx(
-                            operation,
-                            &ctx,
-                            &schemas_option,
-                            &database_schemas_option,
-                            &results_option,
-                        )
-                        .instrument(hook_span.clone())
-                        .await;
-                        let _ = result.as_ref().record_status(span);
-
-                        let (hook_outcome, error_message) = match &result {
-                            Ok(_) => (HookOutcome::Success, None),
-                            Err(e) => {
-                                let prefix = if stats
-                                    .run
-                                    .stats
-                                    .iter()
-                                    .any(|stat| stat.status == NodeStatus::Errored)
-                                {
-                                    "Secondary error after an earlier node failure: "
-                                } else {
-                                    ""
-                                };
-                                (HookOutcome::Error, Some(format!("{prefix}{}", e.message())))
-                            }
-                        };
-
-                        record_span_status_with_attrs(
-                            &hook_span,
-                            |attrs| {
-                                if let Some(hook_attrs) = attrs.downcast_mut::<HookProcessed>() {
-                                    hook_attrs.set_hook_outcome(hook_outcome);
-                                }
-                            },
-                            error_message.as_deref(),
-                        );
-
-                        let status = match &result {
-                            Ok(_) => NodeStatus::Succeeded,
-                            Err(_) => NodeStatus::Errored,
-                        };
-                        hook_stats.push(Stat::new_main(
-                            unique_id,
-                            start_time,
-                            SystemTime::now(),
-                            status,
-                            error_message,
-                        ));
-
-                        if let Err(e) = result {
-                            // Surface and count the hook error the same way a model
-                            // execution failure is handled (see visitor.rs): emit it so it
-                            // prints and drives a non-zero exit code, without unwinding out
-                            // of `run()` and discarding the per-model stats.
-                            emit_error_log_from_fs_error(*e);
-                            hook_failed = true;
-                        }
-                    }
-                }
-                .instrument(span.clone())
-                .await;
-            }
-        }
-
-        // When an on-run-end hook fails, record the hook results as `operation.` nodes
-        // in run_results.json (alongside the unmodified model results) so the failure is
-        // represented and not mis-attributed to models — matching dbt-core's failure
-        // output. All-success hook runs are intentionally left unrecorded here to avoid
-        // changing every existing artifact; recording successful hooks as operation nodes
-        // is a follow-up. dbt-labs/fs#12418.
-        if hook_stats.iter().any(|s| s.status == NodeStatus::Errored) {
-            stats.run.stats.extend(hook_stats);
-        }
+        self.run_on_run_end_hooks(&ctx, &mut stats, &adapter_responses)
+            .await;
 
         let showables = self.hooks.collect_showables(&mut ctx);
         let preview = self.hooks.collect_preview(&mut ctx);
@@ -700,6 +551,178 @@ impl TaskRunner {
             preview,
             node_count: run_node_count(&graph),
         })
+    }
+
+    /// Execute all `on-run-end` hooks on their phase span without discarding model stats.
+    ///
+    /// Hooks are attached to the *command*, not to individual models, so a failing
+    /// `on-run-end` hook is recorded as its own `operation.<project>.<name>` node rather
+    /// than turning already-built models into phantom compilation errors (dbt-labs/fs#12418).
+    async fn run_on_run_end_hooks(
+        &self,
+        ctx: &TaskRunnerCtx,
+        stats: &mut TaskRunnerStats,
+        adapter_responses: &HashMap<String, AdapterResponse>,
+    ) {
+        let arg = &ctx.inner.arg;
+        let execute = Execute::from_compute_flag(arg.local_execution_backend);
+        if !should_run_post_hooks(
+            arg.command,
+            execute,
+            arg.skip_post_hooks,
+            arg.infer_schemas_and_typeless,
+        ) {
+            return;
+        }
+        let operations = &self.resolved_state.operations.on_run_end;
+        if operations.is_empty() {
+            return;
+        }
+
+        let batch = OnRunEndBatch::new(&self.resolved_state, ctx, stats, adapter_responses);
+        let mut hook_stats = Vec::with_capacity(operations.len());
+        let mut hook_failed = false;
+        let span = batch.phase_span.clone();
+        async {
+            for (idx, operation) in operations.iter().enumerate() {
+                hook_stats.push(batch.execute_one(idx, operation, &mut hook_failed).await);
+            }
+        }
+        .instrument(span)
+        .await;
+
+        // Only append `operation.` nodes when an on-run-end hook failed so all-success
+        // artifacts remain unchanged (dbt-labs/fs#12418).
+        if hook_stats.iter().any(|s| s.status == NodeStatus::Errored) {
+            stats.run.stats.extend(hook_stats);
+        }
+    }
+}
+
+struct OnRunEndBatch<'a> {
+    ctx: &'a TaskRunnerCtx,
+    schemas: Option<Vec<String>>,
+    database_schemas: Option<Vec<(String, String)>>,
+    results: Option<Vec<ContextRunResult>>,
+    had_earlier_error: bool,
+    phase_span: tracing::Span,
+}
+
+impl<'a> OnRunEndBatch<'a> {
+    fn new(
+        resolved_state: &ResolverState,
+        ctx: &'a TaskRunnerCtx,
+        stats: &TaskRunnerStats,
+        adapter_responses: &HashMap<String, AdapterResponse>,
+    ) -> Self {
+        let results = stats.collect_as_results(&resolved_state.nodes, adapter_responses);
+        let successful_relational_nodes = stats.collect_successful_relational_nodes(resolved_state);
+        let schemas: Vec<String> = successful_relational_nodes
+            .iter()
+            .map(|(_, schema)| schema.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let database_schemas: Vec<(String, String)> =
+            successful_relational_nodes.into_iter().collect();
+        let had_earlier_error = stats
+            .run
+            .stats
+            .iter()
+            .any(|stat| stat.status == NodeStatus::Errored);
+        let phase_span = create_info_span(PhaseExecuted::start_with_node_count(
+            ExecutionPhase::OnRunEnd,
+            resolved_state.operations.on_run_end.len() as u64,
+        ));
+        Self {
+            ctx,
+            schemas: Some(schemas),
+            database_schemas: Some(database_schemas),
+            results: Some(results),
+            had_earlier_error,
+            phase_span,
+        }
+    }
+
+    async fn execute_one(
+        &self,
+        idx: usize,
+        operation: &Spanned<DbtOperation>,
+        hook_failed: &mut bool,
+    ) -> Stat {
+        let unique_id = operation.__common_attr__.unique_id.clone();
+        let start_time = SystemTime::now();
+        // dbt-core stops running hooks once one fails and records the remainder as skipped.
+        if *hook_failed {
+            return Stat::new_main(
+                unique_id,
+                start_time,
+                SystemTime::now(),
+                NodeStatus::SkippedUpstreamFailed,
+                None,
+            );
+        }
+
+        let hook_span = create_info_span(HookProcessed::start_on_run(
+            operation.__common_attr__.package_name.as_str(),
+            operation.__common_attr__.name.as_str(),
+            HookType::OnRunEnd,
+            (idx + 1) as u32,
+            unique_id.as_str(),
+        ));
+        let result = run_operation_on_run_with_ctx(
+            operation,
+            self.ctx,
+            &self.schemas,
+            &self.database_schemas,
+            &self.results,
+        )
+        .instrument(hook_span.clone())
+        .await;
+        let _ = result.as_ref().record_status(&self.phase_span);
+
+        let (status, hook_outcome, error_message) = self.classify_hook_result(&result);
+        record_span_status_with_attrs(
+            &hook_span,
+            |attrs| {
+                if let Some(hook_attrs) = attrs.downcast_mut::<HookProcessed>() {
+                    hook_attrs.set_hook_outcome(hook_outcome);
+                }
+            },
+            error_message.as_deref(),
+        );
+        if let Err(error) = result {
+            emit_error_log_from_fs_error(*error);
+            *hook_failed = true;
+        }
+        Stat::new_main(
+            unique_id,
+            start_time,
+            SystemTime::now(),
+            status,
+            error_message,
+        )
+    }
+
+    fn classify_hook_result(
+        &self,
+        result: &FsResult<String>,
+    ) -> (NodeStatus, HookOutcome, Option<String>) {
+        match result {
+            Ok(_) => (NodeStatus::Succeeded, HookOutcome::Success, None),
+            Err(error) => {
+                let prefix = if self.had_earlier_error {
+                    "Secondary error after an earlier node failure: "
+                } else {
+                    ""
+                };
+                (
+                    NodeStatus::Errored,
+                    HookOutcome::Error,
+                    Some(format!("{prefix}{}", error.message())),
+                )
+            }
+        }
     }
 }
 

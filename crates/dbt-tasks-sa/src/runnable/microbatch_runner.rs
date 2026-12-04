@@ -200,7 +200,8 @@ impl MicrobatchGroupsRun {
         if self.failed.is_empty() {
             return;
         }
-        if fail_fast || (is_first_group && self.successful.is_empty()) {
+        let missing_initial_table = is_first_group && self.successful.is_empty();
+        if fail_fast || missing_initial_table {
             self.halt = true;
         }
     }
