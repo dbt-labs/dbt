@@ -38,7 +38,8 @@ dbt-yaml = { workspace = true }
 adbc-core = { workspace = true }
 arrow = { workspace = true }
 arrow-array = { workspace = true }
-arrow-ipc = { workspace = true }
+# The time machine writes its recorded tables LZ4-compressed.
+arrow-ipc = { workspace = true, features = ["lz4"] }
 arrow-json = { workspace = true }
 arrow-schema = { workspace = true }
 base64 = { workspace = true }
