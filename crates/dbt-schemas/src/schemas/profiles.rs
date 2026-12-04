@@ -978,7 +978,7 @@ pub struct PostgresDbConfig {
     pub method: Option<String>,
     pub host: Option<String>, // Setting as Option but required as of dbt 1.7.1
     pub user: Option<String>, // Setting as Option but required as of dbt 1.7.1
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", alias = "pass")]
     pub password: Option<String>,
 }
 
@@ -2752,6 +2752,22 @@ validate_connection: false
             Some("oauth")
         );
         assert!(mapping.get("roles").is_some());
+    }
+
+    #[test]
+    fn postgres_profile_pass_alias_maps_to_password() {
+        let config: DbConfig =
+            dbt_yaml::from_str("type: postgres\nhost: h\nuser: u\npass: secret\n").unwrap();
+        let DbConfig::Postgres(ref p) = config else {
+            panic!("Expected Postgres config");
+        };
+        assert_eq!(p.password.as_deref(), Some("secret"));
+        let mapping = config.to_mapping().unwrap();
+        assert_eq!(
+            mapping.get("password").and_then(YmlValue::as_str),
+            Some("secret")
+        );
+        assert!(mapping.get("pass").is_none());
     }
 
     #[test]
