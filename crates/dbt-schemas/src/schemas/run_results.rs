@@ -313,6 +313,8 @@ pub struct DbtCommandExecutionArtifacts {
     /// flattened to a bare exit status for CLI callers. Embedders surface this;
     /// the diagnostics also went to the log either way.
     pub error_message: Option<String>,
+    /// Selected nodes the run executed or skipped, not counting ephemeral models.
+    pub node_count: usize,
 }
 
 #[cfg(test)]

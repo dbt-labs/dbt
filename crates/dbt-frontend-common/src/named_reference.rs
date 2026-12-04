@@ -132,3 +132,69 @@ where
         self.inner_ref.hash(state);
     }
 }
+
+/// The relations a statement reads, each once.
+#[derive(Debug, Default, Clone)]
+pub struct UpstreamEntities {
+    set: std::collections::HashSet<NamedReference<FullyQualifiedName>>,
+    /// Names of table-valued functions in FROM that are not pure generators
+    /// (see `crate::table_functions::is_pure_generator`).
+    table_functions: std::collections::BTreeSet<String>,
+    /// Snowflake stages read in FROM, with their location and `PATTERN`.
+    /// Each one is also in the set, as a table named by its location.
+    stages: std::collections::BTreeSet<crate::stage_ref::StageReference>,
+}
+
+impl UpstreamEntities {
+    pub fn new() -> Self {
+        Default::default()
+    }
+
+    pub fn extend(&mut self, other: &UpstreamEntities) {
+        self.set.extend(other.set.clone());
+        self.table_functions
+            .extend(other.table_functions.iter().cloned());
+        self.stages.extend(other.stages.iter().cloned());
+    }
+
+    pub fn insert_table_function(&mut self, name: String) {
+        self.table_functions.insert(name);
+    }
+
+    pub fn table_functions(&self) -> &std::collections::BTreeSet<String> {
+        &self.table_functions
+    }
+
+    pub fn insert_stage(&mut self, stage: crate::stage_ref::StageReference) {
+        self.stages.insert(stage);
+    }
+
+    pub fn stages(&self) -> &std::collections::BTreeSet<crate::stage_ref::StageReference> {
+        &self.stages
+    }
+
+    pub fn insert(&mut self, key: NamedReference<FullyQualifiedName>) {
+        self.set.insert(key);
+    }
+
+    pub fn get_first(&self) -> Option<NamedReference<FullyQualifiedName>> {
+        self.set.iter().next().cloned()
+    }
+}
+
+impl IntoIterator for UpstreamEntities {
+    type Item = NamedReference<FullyQualifiedName>;
+    type IntoIter = std::collections::hash_set::IntoIter<NamedReference<FullyQualifiedName>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.set.into_iter()
+    }
+}
+
+impl ops::Deref for UpstreamEntities {
+    type Target = std::collections::HashSet<NamedReference<FullyQualifiedName>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.set
+    }
+}

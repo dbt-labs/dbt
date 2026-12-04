@@ -112,6 +112,11 @@ use super::resolve_utils::{
 };
 use super::validate_models::validate_model;
 
+/// dbt-core sets this on a Python model's properties (schema.yml) layer when no patch sets
+/// `materialized` (`core/dbt/parser/base.py` `update_parsed_node_config`). Shared by the rendered
+/// config and `unrendered_config` so the two can't drift apart.
+const PYTHON_DEFAULT_MATERIALIZATION: DbtMaterialization = DbtMaterialization::Table;
+
 /// Parses `ref('name')`, `ref('pkg', 'name')`, `ref('name', version=N)`, or
 /// `ref('pkg', 'name', version=N)` from a constraint `to:` string (also accepts `v=` alias).
 /// Returns `(package, name, version)`. Mirrors dbt-core's `statically_parse_ref_or_source`.
@@ -1004,7 +1009,7 @@ async fn build_model_nodes(
         // For a versioned model the schema.yml snapshot holds the model-level and version-level
         // `config:` blocks deep-merged, both unrendered. dbt-core keeps only the version level
         // unrendered (`core/dbt/contracts/files.py:331-338`) and the model level rendered; we
-        // deliberately diverge — see `.agents/state-modified-conformance.md` § "Versioned models".
+        // deliberately diverge — see `.agents/skills/state-modified-conformance/SKILL.md` § "Versioned models".
         //
         // TODO (deferred, not a bug here): a real dbt-core manifest also DOUBLE-APPLIES a
         // version-level list value in this same block — `deep_merge(patch_config_dict,
@@ -1015,10 +1020,24 @@ async fn build_model_nodes(
         // (`crates/dbt-cli/tests/dbt_conformance/list/defer_state/test_modified_state.rs`), which
         // pins that Stage 1/Stage 2 already handle a Mantle-produced manifest with the duplicate
         // correctly (suppress-only phantom diff, cleared by Stage 2).
+        let python_schema_yml_config;
+        let schema_yml_config = if dbt_asset.is_python() {
+            let mut config = raw_schema_yml_configs
+                .get(ref_name)
+                .cloned()
+                .unwrap_or_default();
+            config.entry("materialized".to_string()).or_insert_with(|| {
+                dbt_yaml::Value::from(PYTHON_DEFAULT_MATERIALIZATION.to_string())
+            });
+            python_schema_yml_config = config;
+            Some(&python_schema_yml_config)
+        } else {
+            raw_schema_yml_configs.get(ref_name)
+        };
         let unrendered_config = raw_project_configs_by_adapter.unrendered_config(
             alias_adapter,
             &fqn,
-            raw_schema_yml_configs.get(ref_name),
+            schema_yml_config,
             raw_config_call_dict.as_ref(),
             true,
         )?;
@@ -1792,8 +1811,9 @@ fn process_python_models(
             render_error_deferred: false,
             patch_path,
             macro_dependencies: Vec::new(),
-            // Python models have no Jinja `{{ config(...) }}` call to extract.
-            raw_config_call_dict: None,
+            // dbt-core falls back to the `dbt.config(...)` kwargs for Python models'
+            // unrendered_config (`core/dbt/context/context_config.py`).
+            raw_config_call_dict: python_file_info.raw_config_call_dict,
         };
 
         results.push(python_result);
@@ -1903,7 +1923,7 @@ fn merge_python_config(
         .and_then(|p| p.config.clone())
         .unwrap_or_default();
     if properties_config.materialized.is_none() {
-        properties_config.materialized = Some(DbtMaterialization::Table);
+        properties_config.materialized = Some(PYTHON_DEFAULT_MATERIALIZATION);
     }
 
     // Python calls fold over a default config, unlike SQL calls; it changes how `+grants` merge.

@@ -119,6 +119,7 @@ pub(crate) fn borrow_tlocal_connection<'a>(
     state: Option<&State>,
     node_id: Option<String>,
 ) -> AdapterResult<ConnectionGuard<'a>> {
+    engine.refresh_platform_credential();
     let config =
         crate::engine::resolve_connection_config(engine.adapter_type(), engine.get_config(), state);
     // Default (no override): reuse the cached fingerprint instead of a real
@@ -314,6 +315,7 @@ impl ConnectionFactory for AdapterConnectionFactory {
     type Connection = ConnectionGuard<'static>;
 
     fn new_connection(&self, node_id: Option<&str>) -> Result<Self::Connection, Self::Error> {
+        self.engine.refresh_platform_credential();
         borrow_tlocal_connection_impl(
             self.engine.adapter_type(),
             None,
@@ -342,6 +344,7 @@ mod tests {
     use crate::engine::NoopConnection;
     use crate::sql_types::DefaultTypeOps;
     use crate::stmt_splitter::DefaultStmtSplitter;
+    use adbc_core::options::{OptionDatabase, OptionValue};
     use dbt_schemas::schemas::relations::DEFAULT_RESOLVED_QUOTING;
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -631,6 +634,77 @@ mod tests {
     #[test]
     fn a_panicking_connection_close_does_not_break_shutdown() {
         assert_eq!(park_then_shut_down(true), 1);
+    }
+
+    /// A connection tagged with its config fingerprint, like a live one.
+    struct FingerprintedConnection(u64);
+
+    impl Connection for FingerprintedConnection {
+        fn fingerprint(&self) -> u64 {
+            self.0
+        }
+
+        fn set_fingerprint(&mut self, fingerprint: u64) {
+            self.0 = fingerprint;
+        }
+
+        fn new_statement(&mut self) -> adbc_core::error::Result<Box<dyn dbt_adbc::Statement>> {
+            NoopConnection.new_statement()
+        }
+
+        fn cancel(&mut self) -> adbc_core::error::Result<()> {
+            Ok(())
+        }
+
+        fn commit(&mut self) -> adbc_core::error::Result<()> {
+            Ok(())
+        }
+
+        fn rollback(&mut self) -> adbc_core::error::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn platform_opts(token: &str) -> Vec<(OptionDatabase, OptionValue)> {
+        let mut builder = dbt_adbc::database::Builder::new(dbt_adbc::Backend::Snowflake);
+        builder.with_named_option("dbt_cloud.token", token).unwrap();
+        builder
+            .with_named_option("dbt_cloud.host", "ab123.us1.dbt.com")
+            .unwrap();
+        builder
+            .with_named_option("dbt_cloud.account_id", "42")
+            .unwrap();
+        builder.into_iter().collect()
+    }
+
+    #[dbt_runtime::worker_test]
+    fn platform_token_change_keeps_the_parked_connection() {
+        let parked = crate::engine::config_fingerprint(&platform_opts("old-token")).as_u64();
+        CONNECTION.with(|c| c.replace(Some(Box::new(FingerprintedConnection(parked)))));
+
+        let after_rotation =
+            crate::engine::config_fingerprint(&platform_opts("new-token")).as_u64();
+        let calls = AtomicU64::new(0);
+        let guard = borrow_tlocal_connection_impl(
+            AdapterType::Snowflake,
+            None,
+            None,
+            after_rotation,
+            |_, _| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok(make_conn())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            0,
+            "parked connection was dropped"
+        );
+        assert_eq!(guard.fingerprint(), parked);
+        drop(guard);
+        drop_thread_local_connection();
     }
 
     // A fingerprint mismatch must discard and recreate the connection — this is

@@ -865,7 +865,7 @@ pub async fn resolve_snapshots(
 /// tags. Returns None if the input is not a block-style snapshot.
 ///
 /// dbt-core's snapshot parser uses the body (not the wrapping tags) as `raw_code`;
-/// fs needs to match so that `state:modified.body`, partial-parse hashing, and
+/// fs needs to match so that `state:modified.body` and
 /// `{{ this }}` ref scans against fs-produced manifests behave identically.
 fn extract_snapshot_block_body(sql: &str) -> Option<String> {
     static SNAPSHOT_OPEN_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {

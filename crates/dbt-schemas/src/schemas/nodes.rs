@@ -5412,8 +5412,7 @@ pub struct NodeBaseAttributes {
     /// downstream has to know the target default to answer "where does this run".
     ///
     /// Not part of `ManifestNodeBaseAttributes`, so it does not reach the manifest;
-    /// it is serialized only into the partial-parse cache, which a `dbt_version`
-    /// change invalidates.
+    /// it is serialized only into the node payload of the parse metadata.
     pub adapter: AdapterType,
     /// The compute platforms this node's output is pushed to after it
     /// materializes, from `+propagate`. Empty unless the node asked for it.
@@ -5426,7 +5425,7 @@ pub struct NodeBaseAttributes {
     /// Skipped when empty, unlike `adapter`. `adapter` always carries a value
     /// worth recording; `propagate` is empty for almost every node in almost
     /// every project, so serializing `[]` unconditionally would add a field to
-    /// every node in the partial-parse cache and in every dev-trace payload
+    /// every node payload of the parse metadata and in every dev-trace payload
     /// that serializes a node, to say nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub propagate: Vec<AdapterType>,
@@ -5663,10 +5662,9 @@ pub struct DbtCheckAttr {
     /// render task to produce compiled SQL later. Keeping the rendered text on the node means the
     /// query executed is byte-identical to the one the phase was inferred from.
     ///
-    /// Serialized: the incremental parse cache (`target/private/metadata/parse`) reconstructs check nodes
-    /// from this representation and then *executes* them, so dropping the rendered text here makes
-    /// every warm run report "no rendered SQL". (It does duplicate `raw_code` for checks that
-    /// contain no Jinja, which is the accepted cost of the round-trip.)
+    /// Serialized with the node, into the node payload of the parse metadata
+    /// (`target/private/metadata/parse`). It duplicates `raw_code` for checks that contain no
+    /// Jinja.
     pub compiled_sql: Option<String>,
 }
 

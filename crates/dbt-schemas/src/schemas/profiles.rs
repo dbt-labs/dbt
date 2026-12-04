@@ -328,6 +328,9 @@ impl DbConfig {
                 "method",
                 "organization",
                 "fivetran_auth_url",
+                "connect_retries",
+                "query_retries",
+                "retries",
             ],
             // Adapter types with no `DbConfig` variant, so nothing to display.
             AdapterType::Athena
@@ -1292,6 +1295,17 @@ pub struct LakeComputeConfig {
     /// BigQuery connection, in `project.location.connection_id` form.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bigquery_connection: Option<String>,
+    /// How many times opening a connection that fails with a transient error is
+    /// retried. Default: `retries`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connect_retries: Option<i64>,
+    /// How many times a query that fails with a transient error is retried.
+    /// Default: `retries`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query_retries: Option<i64>,
+    /// Default of `connect_retries` and `query_retries`. Default: 5.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retries: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

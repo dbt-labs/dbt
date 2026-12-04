@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use dbt_adapter::Adapter;
 use dbt_clap_core::commands::{AbstractExtensionCommand, ExtensionCommandParser};
+use dbt_clap_core::telemetry;
 use dbt_clap_core::{
     Cli, CliParser, CliParserFactory, CommonArgs, InitArgs, SystemUpgradeDistributionArgs,
     in_out_dir,
@@ -286,6 +287,11 @@ impl ExtensionCommandParser for OSSExtensionCommandParser {
 
     fn has_subcommand(&self, name: &str) -> bool {
         OSSExtensionCommand::has_subcommand(name)
+    }
+
+    fn arg_descriptors(&self) -> Cow<'static, [(&'static str, telemetry::ArgDescriptor)]> {
+        // There is nothing specific and unique to these commands that we want to instrument.
+        Cow::Borrowed(&[])
     }
 }
 
@@ -664,6 +670,14 @@ mod tests {
             .try_parse_from(["dbt", "system", "--help"])
             .unwrap_err()
             .to_string()
+    }
+
+    #[test]
+    fn every_arg_has_a_descriptor() {
+        let errors = DefaultCliParserFactory
+            .create("dbt-core", "2.x")
+            .arg_descriptor_errors();
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
     }
 
     #[test]

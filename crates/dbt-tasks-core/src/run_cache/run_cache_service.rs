@@ -129,6 +129,10 @@ pub enum RunCacheServiceDecision {
         /// `ReusedNoChanges` status with a test-shaped status and a
         /// NO-OP-marked stat.
         cached_test_result: Option<CachedTestExecutionResult>,
+        /// Service execution id of the reused record; `None` when the server
+        /// omitted it (older servers), which disables post-hook metadata
+        /// refresh.
+        execution_id: Option<String>,
     },
     Disabled,
 }
@@ -222,13 +226,15 @@ impl PartialEq for RunCacheServiceDecision {
                     status: s1,
                     sao_stored_hash: h1,
                     cached_test_result: r1,
+                    execution_id: e1,
                 },
                 RunCacheServiceDecision::Skip {
                     status: s2,
                     sao_stored_hash: h2,
                     cached_test_result: r2,
+                    execution_id: e2,
                 },
-            ) => s1 == s2 && h1 == h2 && r1 == r2,
+            ) => s1 == s2 && h1 == h2 && r1 == r2 && e1 == e2,
             (RunCacheServiceDecision::Disabled, RunCacheServiceDecision::Disabled) => true,
             _ => false,
         }
@@ -250,8 +256,10 @@ impl std::fmt::Debug for RunCacheServiceDecision {
                 status,
                 sao_stored_hash,
                 cached_test_result,
+                execution_id,
             } => f
                 .debug_struct("RunCacheServiceDecision::Skip")
+                .field("execution_id", execution_id)
                 .field("status", status)
                 .field("sao_stored_hash", sao_stored_hash)
                 .field("cached_test_result", cached_test_result)
@@ -648,8 +656,8 @@ pub fn insert_compiled_view_definition(
 /// stored and submitted epochs identical and the comparison exact.
 #[derive(Debug)]
 pub struct HeuristicClock {
-    start_instant: Instant,
-    start_ts_ms: i64,
+    pub(crate) start_instant: Instant,
+    pub(crate) start_ts_ms: i64,
 }
 
 impl HeuristicClock {
@@ -1131,6 +1139,13 @@ async fn bulk_prefetch_last_modified_by_schema(
             .get(semantic_fqn)
             .map(|m| m.last_altered.timestamp_millis());
         if let Some(guard) = prefetch_guards.get(name) {
+            // Type first: a reader that sees the epoch must also see the type.
+            if let Some(object_type) = freshness
+                .get(semantic_fqn)
+                .and_then(|m| m.object_type.as_ref())
+            {
+                guard.insert_object_type(name, object_type.clone());
+            }
             guard.insert_last_modified_epoch(name, epoch);
         }
     }
@@ -1956,7 +1971,7 @@ pub async fn confirm_run_cache_service_execution(
                     )
                 });
                 // The response request_id is the execution id, which differs from request_id for clones.
-                write_state_explain_execution_confirmed(ctx, node, response.request_id);
+                write_state_explain_execution_confirmed(ctx, node, response.execution_id);
             } else {
                 emit_trace_log_message(|| {
                     format!(
@@ -2132,9 +2147,9 @@ async fn execute_clone_with_grants(
         // execution would rerun the materialization on top of it (an append
         // incremental would insert its rows again), so every failure is fatal.
         let run_post_hooks = |phase| match &hook_executor {
-            Some(hook_executor) => {
-                hook_executor(&ctx_inner, phase).map_err(RunCacheCloneError::Fatal)
-            }
+            Some(hook_executor) => hook_executor(&ctx_inner, phase)
+                .map(|_| ())
+                .map_err(RunCacheCloneError::Fatal),
             None => Ok(()),
         };
         let Some(clone_grants) = clone_grants else {
@@ -2246,7 +2261,7 @@ pub enum RunCacheCloneGrantsOrder {
 }
 
 pub type RunCacheReuseHookExecutor =
-    Arc<dyn Fn(&TaskRunnerCtx, RunCacheReuseHookPhase) -> FsResult<()> + Send + Sync>;
+    Arc<dyn Fn(&TaskRunnerCtx, RunCacheReuseHookPhase) -> FsResult<Vec<String>> + Send + Sync>;
 
 impl RunCacheCloneError {
     pub fn into_error(self) -> Box<FsError> {
@@ -2921,6 +2936,7 @@ async fn submit_model(
                 context,
                 &ctx.inner.materialization_resolver,
                 create_macro_resolver(ctx),
+                create_node_resolver(ctx),
             )
         },
     )
@@ -3290,6 +3306,7 @@ async fn prepare_write_only_execution_record(
                 context.request,
                 &ctx.inner.materialization_resolver,
                 create_macro_resolver(ctx),
+                create_node_resolver(ctx),
             )?,
         )))
     } else if let Some(snapshot) = node.as_any().downcast_ref::<DbtSnapshot>() {
@@ -3311,7 +3328,12 @@ async fn prepare_write_only_execution_record(
         }
         remove_cache_decision_fields(&mut context.request);
         Ok(Some(RunCachePendingExecutionRecord::sql(
-            build_snapshot_sql_request(snapshot, context.request, create_macro_resolver(ctx))?,
+            build_snapshot_sql_request(
+                snapshot,
+                context.request,
+                create_macro_resolver(ctx),
+                create_node_resolver(ctx),
+            )?,
         )))
     } else if let Some(seed) = node.as_any().downcast_ref::<DbtSeed>() {
         let is_defer_to_profile = ctx
@@ -3375,7 +3397,14 @@ async fn submit_snapshot(
         full_refresh,
         None,
         client,
-        |context| build_snapshot_sql_request(snapshot, context, create_macro_resolver(ctx)),
+        |context| {
+            build_snapshot_sql_request(
+                snapshot,
+                context,
+                create_macro_resolver(ctx),
+                create_node_resolver(ctx),
+            )
+        },
     )
     .await
 }
@@ -3694,7 +3723,7 @@ fn evaluate_volatile_sql_for_node(node: &dyn InternalDbtNodeAttributes) -> Optio
 }
 
 /// Per-model override for ignoring external / out of band changes.
-fn resolve_ignore_external_modifications(
+pub(crate) fn resolve_ignore_external_modifications(
     node: &dyn InternalDbtNodeAttributes,
     service_default: bool,
 ) -> bool {
@@ -3712,7 +3741,7 @@ pub fn should_execute_hooks_for_skip_reuse(
         .unwrap_or(service_default)
 }
 
-fn freshness_tolerance_seconds_for_node(
+pub(crate) fn freshness_tolerance_seconds_for_node(
     node: &dyn InternalDbtNodeAttributes,
     service_default: i64,
 ) -> i64 {
@@ -3934,6 +3963,12 @@ fn build_lenient_dependencies(
         .collect()
 }
 
+fn create_node_resolver<'a>(
+    ctx: &'a TaskRunnerCtx,
+) -> impl Fn(&str) -> Option<&'a dyn InternalDbtNodeAttributes> {
+    |id| ctx.nodes().get_node(id)
+}
+
 fn create_macro_resolver<'a>(ctx: &'a TaskRunnerCtx) -> impl Fn(&str) -> Option<&'a DbtMacro> {
     |macro_id| ctx.resolver_state().macros.macros.get(macro_id)
 }
@@ -4107,12 +4142,49 @@ async fn collect_table_modified_infos(
         .map(|(fqn, rel)| (fqn.clone(), Arc::clone(rel)))
         .collect();
 
-    apply_unresolvable_last_modified_overrides(
-        &ctx.inner.run_cache_ctx.run_cache_metadata,
-        ctx.inner.run_cache_ctx.heuristic_clock.get(),
-        unresolvable_tables,
-        &freshness_overrides,
-    );
+    // Unresolvable relations are filtered by table type below, so make sure
+    // the type is cached for any whose freshness the prefetch did not cover.
+    // Relations with a freshness override are skipped: the override decides
+    // their epoch. Speculative builds must not issue warehouse queries.
+    if !speculative {
+        let unknown_type = unresolvable_tables
+            .iter()
+            .filter(|name| {
+                !freshness_overrides.contains_key(*name)
+                    && ctx
+                        .inner
+                        .run_cache_ctx
+                        .run_cache_metadata
+                        .object_type(name)
+                        .is_none()
+            })
+            .filter_map(|name| {
+                relations
+                    .get(name)
+                    .map(|relation| (name.clone(), Arc::clone(relation)))
+            })
+            .collect::<BTreeMap<_, _>>();
+        prefetch_last_modified_epochs(ctx, &unknown_type, &freshness_overrides).await;
+    }
+
+    let keeps_freshness = |object_type: &str| {
+        ctx.env
+            .get_adapter_ref()
+            .and_then(|adapter| adapter.metadata_adapter())
+            .is_some_and(|m| m.keeps_freshness_when_unresolvable(object_type))
+    };
+    // A speculative build must not touch the shared cache: its fallback epoch
+    // would invalidate the in-flight prefetch and outlive it as a synthetic
+    // "now". It instead sends no epoch for such relations (see below).
+    if !speculative {
+        apply_unresolvable_last_modified_overrides(
+            &ctx.inner.run_cache_ctx.run_cache_metadata,
+            ctx.inner.run_cache_ctx.heuristic_clock.get(),
+            unresolvable_tables,
+            &freshness_overrides,
+            keeps_freshness,
+        );
+    }
 
     // Speculative builds run while the global prefetch is still in flight, so
     // they must not issue their own blocking per-node warehouse queries. They
@@ -4127,7 +4199,20 @@ async fn collect_table_modified_infos(
 
     let mut table_infos = Vec::new();
     for (name, _) in leaf_table_relations {
-        let last_modified_epoch = last_modified_epoch_for_relation(ctx, &name).await?;
+        let mut last_modified_epoch = last_modified_epoch_for_relation(ctx, &name).await?;
+        // Request-local counterpart of the apply above: the service treats a
+        // missing epoch as modified now.
+        if speculative
+            && unresolvable_tables.contains(&name)
+            && !ctx
+                .inner
+                .run_cache_ctx
+                .run_cache_metadata
+                .object_type(&name)
+                .is_some_and(|object_type| keeps_freshness(&object_type))
+        {
+            last_modified_epoch = None;
+        }
         if last_modified_epoch.is_some() || name != target_name {
             table_infos.push(TableModifiedInfo {
                 name,
@@ -4163,7 +4248,12 @@ fn apply_unresolvable_last_modified_overrides(
     clock: Option<&HeuristicClock>,
     unresolvable_tables: &BTreeSet<String>,
     freshness_overrides: &BTreeMap<String, FreshnessOverride>,
+    keeps_freshness: impl Fn(&str) -> bool,
 ) {
+    let unresolvable_tables: Vec<&String> = unresolvable_tables
+        .iter()
+        .filter(|name| !cache.object_type(name).is_some_and(|t| keeps_freshness(&t)))
+        .collect();
     let Some(clock) = clock else {
         for name in unresolvable_tables {
             cache.remove_last_modified_epoch(name);
@@ -4305,7 +4395,7 @@ fn stamp_final_last_modified_epoch_for_node_heuristic(
 ///
 /// Prefers the heuristic clock, which costs no warehouse round-trip, and falls
 /// back to a targeted refresh on adapters that opt out (see [`HeuristicClock`]).
-async fn final_last_modified_epoch_for_node(
+pub(crate) async fn final_last_modified_epoch_for_node(
     ctx: &TaskRunnerCtx,
     node: &dyn InternalDbtNodeAttributes,
 ) -> FsResult<Option<i64>> {
@@ -4330,15 +4420,15 @@ async fn last_modified_epoch_for_relation(
 async fn fetch_last_modified_epoch_for_relation(
     ctx: TaskRunnerCtx,
     relation: Arc<dyn BaseRelation>,
-) -> FsResult<Option<i64>> {
+) -> FsResult<(Option<i64>, Option<String>)> {
     let Some(adapter) = ctx.env.get_adapter_ref() else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let Some(metadata_adapter) = adapter.metadata_adapter() else {
-        return Ok(None);
+        return Ok((None, None));
     };
     if !has_metadata_address(ctx.default_adapter_type(), relation.as_ref()) {
-        return Ok(None);
+        return Ok((None, None));
     }
 
     // This helper runs inside the cache's per-relation single-flight lock. Do
@@ -4356,9 +4446,11 @@ async fn fetch_last_modified_epoch_for_relation(
     .await
     .map_err(into_fs_error)?;
     let semantic_fqn = relations[0].semantic_fqn();
-    Ok(freshness
-        .get(&semantic_fqn)
-        .map(|metadata| metadata.last_altered.timestamp_millis()))
+    let metadata = freshness.get(&semantic_fqn);
+    Ok((
+        metadata.map(|metadata| metadata.last_altered.timestamp_millis()),
+        metadata.and_then(|metadata| metadata.object_type.clone()),
+    ))
 }
 
 pub(crate) async fn legacy_freshness(
@@ -4508,7 +4600,7 @@ async fn refresh_last_modified_epoch_for_relation(
         .get_adapter_ref()
         .map(|adapter| adapter.cancellation_token());
     let result = cache
-        .get_or_try_insert_last_modified_epoch(&lookup_name, move || {
+        .get_or_try_insert_last_modified_epoch_with_object_type(&lookup_name, move || {
             fetch_last_modified_epoch_for_relation(fetch_ctx.clone(), Arc::clone(&relation))
         })
         .await;
@@ -4882,6 +4974,13 @@ async fn refresh_last_modified_epochs_group<'g>(
             .get(&semantic_fqn)
             .map(|metadata| metadata.last_altered.timestamp_millis());
         if let Some(guard) = prefetch_guards.get(&name) {
+            // Type first: a reader that sees the epoch must also see the type.
+            if let Some(object_type) = freshness
+                .get(&semantic_fqn)
+                .and_then(|m| m.object_type.as_ref())
+            {
+                guard.insert_object_type(&name, object_type.clone());
+            }
             guard.insert_last_modified_epoch(&name, epoch);
         }
     }
@@ -5689,6 +5788,8 @@ fn record_service_decision(
                 status,
                 sao_stored_hash: None,
                 cached_test_result,
+                execution_id: (!response.execution_id.is_empty())
+                    .then(|| response.execution_id.clone()),
             }
         }
         Some(submit_sql_response::Response::ReadyToClone(response)) => {
@@ -5789,6 +5890,7 @@ fn relabel_skip_for_dev_cloned_node(
         status,
         sao_stored_hash,
         cached_test_result,
+        execution_id,
     } = decision
     else {
         return decision;
@@ -5798,6 +5900,7 @@ fn relabel_skip_for_dev_cloned_node(
             status,
             sao_stored_hash,
             cached_test_result,
+            execution_id,
         };
     }
     let relabelled = match status {
@@ -5811,6 +5914,7 @@ fn relabel_skip_for_dev_cloned_node(
         status: relabelled,
         sao_stored_hash,
         cached_test_result,
+        execution_id,
     }
 }
 
@@ -6198,6 +6302,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn skip_response_carries_execution_id() {
+        let mut response = skip_execution_response();
+        let Some(submit_sql_response::Response::SkipExecution(skip)) = response.response.as_mut()
+        else {
+            panic!("expected skip response");
+        };
+        skip.execution_id = "exec-1".to_string();
+        let decision = record_service_decision("model.test.orders", &response, 0, true);
+        let RunCacheServiceDecision::Skip { execution_id, .. } = &decision else {
+            panic!("expected skip, got {decision:?}");
+        };
+        assert_eq!(execution_id.as_deref(), Some("exec-1"));
+        let RunCacheServiceDecision::Skip { execution_id, .. } =
+            relabel_skip_for_dev_cloned_node(true, decision)
+        else {
+            panic!("expected skip");
+        };
+        assert_eq!(execution_id.as_deref(), Some("exec-1"));
+    }
+
+    #[test]
     fn skip_response_is_honored_in_read_write_mode() {
         assert!(matches!(
             record_service_decision("model.test.orders", &skip_execution_response(), 0, true),
@@ -6205,6 +6330,7 @@ pub(crate) mod tests {
                 status: NodeStatus::ReusedNoChanges(_),
                 sao_stored_hash: None,
                 cached_test_result: None,
+                execution_id: None,
             }
         ));
     }
@@ -6241,6 +6367,7 @@ pub(crate) mod tests {
                 status: NodeStatus::ReusedNoChanges(_),
                 sao_stored_hash: None,
                 cached_test_result: Some(result),
+                execution_id: None,
             } => {
                 assert_eq!(result.failures, 2);
                 assert!(result.should_warn);
@@ -6311,6 +6438,8 @@ pub(crate) mod tests {
                     should_warn: false,
                     should_error: false,
                 }),
+
+                execution_id: None,
             }
         ));
     }
@@ -6333,6 +6462,7 @@ pub(crate) mod tests {
                 status: NodeStatus::ReusedStillFresh(message, tolerance, _),
                 sao_stored_hash: None,
                 cached_test_result: None,
+                execution_id: None,
             } => {
                 assert!(
                     message.contains("New changes detected"),
@@ -6354,6 +6484,7 @@ pub(crate) mod tests {
             ),
             sao_stored_hash: None,
             cached_test_result: None,
+            execution_id: None,
         };
 
         match relabel_skip_for_dev_cloned_node(true, original) {
@@ -6373,6 +6504,7 @@ pub(crate) mod tests {
             status: NodeStatus::ReusedNoChanges("No new changes on any upstreams".to_string()),
             sao_stored_hash: None,
             cached_test_result: None,
+            execution_id: None,
         };
 
         match relabel_skip_for_dev_cloned_node(true, original) {
@@ -6390,6 +6522,7 @@ pub(crate) mod tests {
             status: NodeStatus::ReusedNoChanges("No new changes on any upstreams".to_string()),
             sao_stored_hash: None,
             cached_test_result: None,
+            execution_id: None,
         };
         let relabelled = relabel_skip_for_dev_cloned_node(false, make());
         assert_eq!(relabelled, make());
@@ -7790,6 +7923,34 @@ pub(crate) mod tests {
     }
 
     #[dbt_runtime::test]
+    async fn speculative_build_sends_no_epoch_for_unresolvable_without_touching_cache() {
+        let (ctx, model, upstream_fqn) = ctx_model_with_unresolved_upstream();
+        let cache = &ctx.inner.run_cache_ctx.run_cache_metadata;
+        cache.insert_last_modified_epoch(&upstream_fqn, Some(5));
+
+        let tables = collect_table_modified_infos(
+            &ctx,
+            model.as_ref(),
+            false,
+            &BTreeSet::from([upstream_fqn.clone()]),
+            &BTreeMap::new(),
+            &BTreeSet::from([upstream_fqn.clone()]),
+            &BTreeMap::new(),
+            true,
+        )
+        .await
+        .unwrap();
+
+        assert!(tables.tables.contains(&TableModifiedInfo {
+            name: upstream_fqn.clone(),
+            last_modified_epoch: None,
+            kind: DependencyKind::Unknown as i32,
+        }));
+        // The shared cache keeps the prefetched epoch for the regular build.
+        assert_eq!(cache.last_modified_epoch(&upstream_fqn), Some(Some(5)));
+    }
+
+    #[dbt_runtime::test]
     async fn non_speculative_build_refreshes_unresolved_upstream() {
         let (ctx, model, upstream_fqn) = ctx_model_with_unresolved_upstream();
 
@@ -8079,6 +8240,7 @@ pub(crate) mod tests {
                 model.as_ref(),
                 context,
                 &ctx.inner.materialization_resolver,
+                |_| None,
                 |_| None,
             )
         };
@@ -9997,7 +10159,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn test_task_runner_ctx(
+    pub(crate) fn test_task_runner_ctx(
         run_cache_service_client: Option<dbt_state::service_client::SharedRunCacheServiceClient>,
     ) -> TaskRunnerCtx {
         test_task_runner_ctx_with_mode(run_cache_service_client, RunCacheMode::ReadWrite)
@@ -10695,7 +10857,7 @@ pub(crate) mod tests {
         let calls = Arc::clone(calls);
         Arc::new(move |_, phase| {
             calls.lock().unwrap().push(format!("hooks({phase:?})"));
-            Ok(())
+            Ok(Vec::new())
         })
     }
 
@@ -10899,7 +11061,7 @@ pub(crate) mod tests {
 
     // ── collect_global_prefetch_relations tests ──────────────────────────────
 
-    fn make_model(
+    pub(crate) fn make_model(
         unique_id: &str,
         db: &str,
         schema: &str,
@@ -10937,7 +11099,7 @@ pub(crate) mod tests {
         nodes
     }
 
-    fn fqn_of(db: &str, schema: &str, alias: &str) -> String {
+    pub(crate) fn fqn_of(db: &str, schema: &str, alias: &str) -> String {
         create_relation(
             AdapterType::Snowflake,
             db.to_string(),
@@ -11740,6 +11902,7 @@ pub(crate) mod tests {
             Some(&clock),
             &BTreeSet::from([fqn.clone()]),
             &BTreeMap::new(),
+            |_| false,
         );
 
         assert_eq!(
@@ -11770,6 +11933,7 @@ pub(crate) mod tests {
             Some(&clock),
             &BTreeSet::from([fqn.clone()]),
             &overrides,
+            |_| false,
         );
 
         assert_eq!(cache.last_modified_epoch(&fqn), None);
@@ -11786,9 +11950,81 @@ pub(crate) mod tests {
             None,
             &BTreeSet::from([fqn.clone()]),
             &BTreeMap::new(),
+            |_| false,
         );
 
         assert_eq!(cache.last_modified_epoch(&fqn), None);
+    }
+
+    #[test]
+    fn unresolvable_last_modified_keeps_epoch_when_object_type_keeps_freshness() {
+        let cache = RunCacheMetadataCache::new();
+        let fqn = r#""DB"."S"."T""#.to_string();
+        cache.insert_last_modified_epoch(&fqn, Some(123));
+        cache.insert_object_type(&fqn, "BASE TABLE");
+        let clock = HeuristicClock {
+            start_ts_ms: 1_700_000_000_000,
+            start_instant: Instant::now(),
+        };
+
+        apply_unresolvable_last_modified_overrides(
+            &cache,
+            Some(&clock),
+            &BTreeSet::from([fqn.clone()]),
+            &BTreeMap::new(),
+            |t| t == "BASE TABLE",
+        );
+
+        assert_eq!(cache.last_modified_epoch(&fqn).flatten(), Some(123));
+    }
+
+    #[test]
+    fn unresolvable_last_modified_overrides_epoch_when_object_type_does_not_keep_freshness() {
+        let cache = RunCacheMetadataCache::new();
+        let fqn = r#""DB"."S"."T""#.to_string();
+        cache.insert_last_modified_epoch(&fqn, Some(123));
+        cache.insert_object_type(&fqn, "VIEW");
+        let clock = HeuristicClock {
+            start_ts_ms: 1_700_000_000_000,
+            start_instant: Instant::now(),
+        };
+
+        apply_unresolvable_last_modified_overrides(
+            &cache,
+            Some(&clock),
+            &BTreeSet::from([fqn.clone()]),
+            &BTreeMap::new(),
+            |t| t == "BASE TABLE",
+        );
+
+        assert_eq!(
+            cache.last_modified_epoch(&fqn).flatten(),
+            Some(1_700_000_000_000)
+        );
+    }
+
+    #[test]
+    fn unresolvable_last_modified_overrides_epoch_when_object_type_unknown() {
+        let cache = RunCacheMetadataCache::new();
+        let fqn = r#""DB"."S"."T""#.to_string();
+        cache.insert_last_modified_epoch(&fqn, Some(123));
+        let clock = HeuristicClock {
+            start_ts_ms: 1_700_000_000_000,
+            start_instant: Instant::now(),
+        };
+
+        apply_unresolvable_last_modified_overrides(
+            &cache,
+            Some(&clock),
+            &BTreeSet::from([fqn.clone()]),
+            &BTreeMap::new(),
+            |t| t == "BASE TABLE",
+        );
+
+        assert_eq!(
+            cache.last_modified_epoch(&fqn).flatten(),
+            Some(1_700_000_000_000)
+        );
     }
 
     #[test]
@@ -12260,6 +12496,7 @@ pub(crate) mod tests {
                         MetadataFreshness {
                             last_altered: Utc.timestamp_millis_opt(epoch_millis).unwrap(),
                             is_view: false,
+                            object_type: None,
                         },
                     )
                 })

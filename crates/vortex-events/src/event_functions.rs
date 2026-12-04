@@ -1,6 +1,7 @@
 use dbt_common::collections::SccHashMap;
 use dbt_common::io_args::StaticAnalysisKind;
 use dbt_common::telemetry_command::TelemetryCommand;
+use dbt_common::tracing::invocation::with_invocation;
 use dbt_common::{
     DiscreteEventEmitter, FsResult,
     stats::{ExecutionMetrics, NodeStatus, Stat},
@@ -12,8 +13,8 @@ use dbt_schemas::{
     state::ResolverState,
 };
 use proto_rust::v1::public::events::fusion::{
-    AdapterInfo, AdapterInfoV2, Invocation, InvocationEnv, Login, PackageInstall, ResourceCounts,
-    RunCheck, RunModel, StaticAnalysisInvocation,
+    AdapterInfo, AdapterInfoV2, FlagUsage, Invocation, InvocationEnv, InvocationUsage, Login,
+    PackageInstall, ResourceCounts, RunCheck, RunModel, StaticAnalysisInvocation,
 };
 pub use proto_rust::v1::public::events::fusion::{LoginErrorCode, LoginType};
 use proto_rust::v1::public::fields::core_types::ObservabilityMetric;
@@ -137,6 +138,8 @@ impl DiscreteEventEmitter for DefaultEventEmitter {
             //  enrichment - toggle enrichment of message by vortex
             enrichment: None,
             common_context: None,
+            //  node_count - only provided on invocation_end
+            node_count: 0,
         };
 
         let _ = log_proto(message);
@@ -175,6 +178,7 @@ pub fn build_result_string(result: &FsResult<()>) -> String {
 pub fn invocation_end_event(
     invocation_id: String,
     result_string: String,
+    node_count: i32,
     dbt_distribution: &str,
     shutdown: bool,
 ) {
@@ -205,6 +209,8 @@ pub fn invocation_end_event(
         //  enrichment - toggle enrichment of message by vortex
         enrichment: None,
         common_context: None,
+        //  node_count - selected nodes the run executes, not counting ephemeral models
+        node_count,
     };
 
     if shutdown {
@@ -311,10 +317,6 @@ pub fn run_model_event(
         invocation_id,
         // REQUIRED  event_id - unique identifier for this event (uuid)
         event_id: Uuid::new_v4().to_string(),
-        // Numerical index of the model being run in this invocation
-        index: 0,
-        // Total number of models being run in this invocation
-        total: 0,
         // the time it took for a model to execute in seconds
         execution_time: stat.get_duration().as_secs_f64(),
         // success or failure status of that model's run
@@ -361,6 +363,13 @@ pub fn run_model_event(
         bytes_processed: execution_metrics.and_then(|m| m.bytes_processed),
         bytes_billed: execution_metrics.and_then(|m| m.bytes_billed),
         slot_ms: execution_metrics.and_then(|m| m.slot_ms),
+        // Not reported from here.
+        adapter_type: String::new(),
+        store_failures: false,
+        has_constraints: false,
+        has_cross_project_ref: false,
+        has_deferred_ref: false,
+        static_analysis: String::new(),
     };
 
     let _ = log_proto(message);
@@ -436,6 +445,34 @@ pub fn package_install_event(invocation_id: String, name: String, version: Strin
         version,
         // This field is a toggle to enable enrichment of the message by the Vortex service.
         enrichment: None,
+        common_context: None,
+    };
+
+    let _ = log_proto(message);
+}
+
+/// Sends the flags that the Invocation span carries. Nothing is sent for an invocation that
+/// did not parse a command line, since its span has no flags.
+pub fn invocation_usage_event(invocation_id: String) {
+    let Some(flags) = with_invocation(|invocation| {
+        invocation
+            .flags
+            .iter()
+            .map(|flag| FlagUsage {
+                name: flag.name.clone(),
+                value: flag.value.clone(),
+                user_set: flag.user_set,
+            })
+            .collect::<Vec<_>>()
+    })
+    .filter(|flags| !flags.is_empty()) else {
+        return;
+    };
+
+    let message = InvocationUsage {
+        event_id: Uuid::new_v4().to_string(),
+        invocation_id,
+        flags,
         common_context: None,
     };
 

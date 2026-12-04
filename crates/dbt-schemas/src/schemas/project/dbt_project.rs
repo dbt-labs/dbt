@@ -13,6 +13,7 @@ use dbt_yaml::ShouldBe;
 use dbt_yaml::Spanned;
 use dbt_yaml::UntaggedEnumDeserialize;
 use dbt_yaml::Verbatim;
+use dbt_yaml::value::{FieldTransformer, UnusedKeyCallback};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
@@ -29,6 +30,7 @@ use crate::schemas::serde::FloatOrString;
 use crate::schemas::serde::SpannedStringOrArrayOfStrings;
 use crate::schemas::serde::StringOrArrayOfStrings;
 use crate::schemas::serde::StringOrInteger;
+use crate::schemas::serde::into_typed_dyn;
 
 use super::ProjectDataTestConfig;
 use super::ProjectExposureConfig;
@@ -274,7 +276,22 @@ impl DbtProject {
     /// Non-generic on purpose: crates that call this share one compiled copy
     /// of `DbtProject`'s deserializer instead of each instantiating their own.
     pub fn from_yml_value(value: dbt_yaml::Value) -> Result<Self, dbt_yaml::Error> {
-        value.into_typed(|_, _, _| {}, |_| Ok(None))
+        Self::from_yml_value_with(value, &mut |_, _, _| {}, &mut |_| Ok(None))
+    }
+
+    /// Deserializes a `dbt_project.yml` value. Keys no field accepts go to
+    /// `unused_key_callback`, and every value goes through `field_transformer`
+    /// first (this is where the loader renders Jinja).
+    ///
+    /// Non-generic on purpose, like [`Self::from_yml_value`]: the callbacks are
+    /// `dyn`, so every caller shares the one copy of `DbtProject`'s
+    /// deserializer compiled here.
+    pub fn from_yml_value_with(
+        value: dbt_yaml::Value,
+        unused_key_callback: UnusedKeyCallback<'_>,
+        field_transformer: FieldTransformer<'_>,
+    ) -> Result<Self, dbt_yaml::Error> {
+        into_typed_dyn(value, unused_key_callback, field_transformer)
     }
 
     pub fn get_project_id(&self) -> String {

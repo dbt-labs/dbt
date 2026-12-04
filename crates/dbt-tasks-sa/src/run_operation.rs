@@ -285,8 +285,7 @@ pub async fn run_operation_on_run(
     // First, wrap the raw_code with reset_span and render it.
     // `name_span` is a plain field on `CommonAttributes` (unlike the outer
     // `Spanned<DbtOperation>`'s own span, which is lost when the operation is
-    // round-tripped through the `--partial-parse` JSON cache), so it stays
-    // valid across cold and warm runs alike. Skip reset_span only when it was
+    // serialized), so it stays valid. Skip reset_span only when it was
     // never populated (e.g. an empty hook body).
     let raw_code = operation
         .__common_attr__
