@@ -285,3 +285,68 @@ fn test_timeformat() {
         .unwrap();
     assert_eq!(expr.eval((), &[]).unwrap().to_string(), "19:37");
 }
+
+/// Regression test for https://github.com/dbt-labs/dbt-core/issues/17318:
+/// `min`, `max` and `sort` ordered `datetime` objects by object identity
+/// instead of by value.
+#[test]
+fn test_min_max_sort_naive_datetimes() {
+    let mut env = minijinja::Environment::new();
+    minijinja_contrib::add_to_environment(&mut env);
+
+    let rendered = env
+        .render_str(
+            concat!(
+                "{% set d = modules.datetime.datetime %}",
+                "{% set xs = [d(2026, 11, 25, 0, 48, 58), d(2026, 11, 25, 0, 48, 43),",
+                " d(2026, 11, 25, 0, 48, 55), d(2026, 11, 25, 0, 48, 10), d(2026, 11, 25, 0, 48, 30)] %}",
+                "min={{ (xs | min).isoformat() }};max={{ (xs | max).isoformat() }};",
+                "sort={% for x in xs | sort %}{{ x.isoformat() }};{% endfor %}",
+                "lt={{ xs[1] < xs[0] }}",
+            ),
+            context! {},
+            &[],
+        )
+        .unwrap();
+
+    assert_eq!(
+        rendered,
+        concat!(
+            "min=2026-11-25T00:48:10;max=2026-11-25T00:48:58;",
+            "sort=2026-11-25T00:48:10;2026-11-25T00:48:30;2026-11-25T00:48:43;",
+            "2026-11-25T00:48:55;2026-11-25T00:48:58;lt=True",
+        )
+    );
+}
+
+#[test]
+fn test_sort_aware_datetimes_compares_by_instant() {
+    let mut env = minijinja::Environment::new();
+    minijinja_contrib::add_to_environment(&mut env);
+
+    // A later instant must sort after an earlier one even when its
+    // wall-clock reading is larger in local time. Mixing a fixed-offset
+    // timezone (`datetime.timezone.utc`) with pytz timezones also exercises
+    // the cross-type comparison by UTC instant.
+    let rendered = env
+        .render_str(
+            concat!(
+                "{% set dt = modules.datetime.datetime %}",
+                "{% set utc = modules.pytz.utc %}",
+                "{% set futc = modules.datetime.timezone.utc %}",
+                "{% set berlin = modules.pytz.timezone('Europe/Berlin') %}",
+                "{% set xs = [dt(2026, 11, 25, 12, 0, 0, tzinfo=berlin),",
+                " dt(2026, 11, 25, 10, 30, 0, tzinfo=futc), dt(2026, 11, 25, 9, 0, 0, tzinfo=utc)] %}",
+                "{% for x in xs | sort %}{{ x.isoformat() }};{% endfor %}",
+            ),
+            context! {},
+            &[],
+        )
+        .unwrap();
+
+    // 09:00 UTC < 10:30 UTC < 12:00 Berlin (11:00 UTC)
+    assert_eq!(
+        rendered,
+        "2026-11-25T09:00:00+00:00;2026-11-25T10:30:00+00:00;2026-11-25T12:00:00+01:00;"
+    );
+}
