@@ -3,7 +3,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::mpsc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use crate::materialize::{NodeHookPhase, NodeHookStyle, execute_node_hooks, model_hook_style};
 use crate::runnable::function::execute_function_remote;
@@ -37,7 +37,7 @@ use dbt_tasks_core::context::{TaskRunnerCtx, node_execution_metrics};
 use dbt_tasks_core::run_task_hooks::RunTaskHooks;
 use dbt_tasks_core::span_manager::SpanTreeRequest;
 use dbt_tasks_core::task::TaskResult;
-use dbt_tasks_core::task::{TP, Task, run_blocking_task_operation, run_concurrent_task_operations};
+use dbt_tasks_core::task::{TP, Task, run_blocking_task_operation};
 use dbt_tasks_core::task_spans::node_task_span_request;
 use dbt_tasks_core::visitor::SkipReason;
 use dbt_telemetry::{NodeComputeMode, NodeEvaluated, NodeSkipReason, NodeType};
@@ -45,13 +45,10 @@ use dbt_telemetry::{NodeComputeMode, NodeEvaluated, NodeSkipReason, NodeType};
 use tracing::Instrument;
 use vortex_events::run_model_event;
 
-use crate::materialize::{
-    materialize_latest_version_pointer, should_create_latest_version_pointer,
-};
-use crate::runnable::cache::cache_materialization_return_value;
+use crate::microbatch::retry_failed_windows;
+use crate::runnable::microbatch_runner::execute_microbatch_model;
 use crate::runnable::model::{
-    create_microbatch_span, execute_microbatch_batch, execute_model_remote,
-    prepare_microbatch_batches, resolve_microbatch_window, try_get_microbatch_model,
+    execute_model_remote, resolve_microbatch_window, try_get_microbatch_model,
 };
 use crate::runnable::seed::{execute_seed_remote, maybe_resolve_remote_seed_column_hint};
 use crate::runnable::unit_test::execute_unit_test_remote;
@@ -198,6 +195,8 @@ impl Task for RunTask {
             update_span_attrs(&task_span, |attrs: &mut NodeEvaluated| {
                 attrs.set_compute_mode(stats_execution_path.compute_mode());
             });
+            let mut partial_success_message = None;
+            let mut suppress_error_log = false;
             let result = match (statically_checked_test, effective_execution_path) {
                 // A test is never refused, so `_` drops no error.
                 (Some(test), _) => {
@@ -220,6 +219,23 @@ impl Task for RunTask {
                         .in_current_span()
                         .await;
                     };
+
+                    // Detach preloaded retry windows from the output map up front so a
+                    // cache reuse, clone, empty window, or pre-batch error never leaks
+                    // stale windows into this run's `run_results.json`.
+                    let prior_batch_results =
+                        if try_get_microbatch_model(self.node.as_ref()).is_some() {
+                            ctx.inner
+                                .batch_results_map
+                                .remove_sync(&unique_id)
+                                .map(|(_, prior)| prior)
+                        } else {
+                            None
+                        };
+                    let has_partial_retry = prior_batch_results
+                        .as_ref()
+                        .and_then(retry_failed_windows)
+                        .is_some();
 
                     // dbt State service and SAO are mutually exclusive — pick the
                     // active path here. Both feed back into a single
@@ -294,6 +310,10 @@ impl Task for RunTask {
                         // resolution error yields None and the service submit executes
                         // normally rather than risk a window-independent skip).
                         let microbatch_window = match try_get_microbatch_model(self.node.as_ref()) {
+                            // The cache key is the lookback window. A partial-success
+                            // retry runs older failed batches, so a hit on today's
+                            // window would skip them.
+                            Some(_) if has_partial_retry => None,
                             Some(model) => match resolve_microbatch_window(model, ctx).await {
                                 Ok(window) => Some(window),
                                 Err(e) => {
@@ -316,7 +336,7 @@ impl Task for RunTask {
                             microbatch_window,
                         )
                         .await
-                    } else if cache_enabled {
+                    } else if cache_enabled && !has_partial_retry {
                         self.task_hooks
                             .check_sao_cache(
                                 ctx,
@@ -463,64 +483,16 @@ impl Task for RunTask {
                             // Node is Microbatch
                             // Requires us to produce batches and ensure each batch respects connection limits
                             let res = if try_get_microbatch_model(self.node.as_ref()).is_some() {
-                                let batch_groups = prepare_microbatch_batches(
-                                    self.node.clone(),
+                                let run = execute_microbatch_model(
+                                    Arc::clone(&self.node),
                                     ctx,
                                     &task_result,
+                                    prior_batch_results.as_ref(),
                                 )
-                                .await?;
-                                // An empty event window yields no batches, so the target
-                                // relation is never materialized on a first run. Mirror
-                                // dbt-core's `if not relations` guard: only create the
-                                // pointer view when at least one batch executed.
-                                let had_batches = !batch_groups.is_empty();
-                                for group in batch_groups {
-                                    run_concurrent_task_operations(group.into_iter().map(|task| {
-                                        let ctx = ctx.clone();
-                                        (create_microbatch_span(&task), move |canceled| {
-                                            execute_microbatch_batch(task, &ctx, canceled)
-                                        })
-                                    }))
-                                    .await?;
-                                }
-
-                                // After all microbatch batches succeed, create the latest
-                                // version pointer view if applicable. Skip when no batches
-                                // executed (empty event window) — the source relation may
-                                // not exist yet, so pointing at it would fail.
-                                if had_batches
-                                    && let Some(model) =
-                                        self.node.as_any().downcast_ref::<DbtModel>()
-                                    && should_create_latest_version_pointer(
-                                        model,
-                                        ctx.runtime_config(),
-                                    )
-                                {
-                                    let base_context = ctx.run_base_context(model)?;
-                                    let adapter = ctx.adapter_for(model)?;
-                                    let model_clone = model.clone();
-                                    let ctx_clone = ctx.clone();
-                                    run_blocking_task_operation(move || {
-                                        let relations_map = materialize_latest_version_pointer(
-                                            &model_clone,
-                                            model_clone.node_adapter(),
-                                            ctx_clone.runtime_config(),
-                                            &ctx_clone.inner.materialization_resolver,
-                                            ctx_clone.env.clone(),
-                                            &base_context,
-                                            &ctx_clone.inner.arg.io,
-                                        )?;
-                                        let _ = cache_materialization_return_value(
-                                            &adapter,
-                                            ctx_clone.env,
-                                            &relations_map,
-                                        );
-                                        Ok::<(), Box<dbt_common::FsError>>(())
-                                    })
-                                    .await??;
-                                }
-
-                                Ok(NodeStatus::Succeeded)
+                                .await;
+                                partial_success_message = run.partial_success_message;
+                                suppress_error_log = run.suppress_error_log;
+                                run.result
                             // Node is Saved Query
                             } else if let Some(saved_query) =
                                 self.node.as_any().downcast_ref::<DbtSavedQuery>()
@@ -623,9 +595,9 @@ impl Task for RunTask {
             }
 
             // The span carries what `RunModel` sends. A materialization that fails before
-            // recording a `main` response leaves both unset. A failed microbatch batch returns
-            // above before this runs, so that model reports neither, even when an earlier
-            // batch recorded a response.
+            // recording a `main` response leaves both unset; `execute_microbatch_model`
+            // also clears both when any batch fails so an errored microbatch model reports
+            // neither even when an earlier batch succeeded.
             let is_microbatch = try_get_microbatch_model(self.node.as_ref()).is_some();
             let metrics = node_execution_metrics(
                 is_microbatch,
@@ -692,46 +664,27 @@ impl Task for RunTask {
 
                     node_status
                 }
-                // Cancelled with the run: return the error without recording a stat or logging it.
-                // The visitor then skips the node (`--fail-fast`) or leaves it out (Ctrl+C).
-                Err(e) if e.code.is_cancellation() && ctx.is_cancelled(self.node.as_ref()) => {
+                // Cancelled with the run before any microbatch window succeeded: return the
+                // error without recording a stat or logging it. The visitor then skips the
+                // node (`--fail-fast`) or leaves it out (Ctrl+C).
+                Err(e)
+                    if partial_success_message.is_none()
+                        && e.code.is_cancellation()
+                        && ctx.is_cancelled(self.node.as_ref()) =>
+                {
                     return Err(e);
                 }
-                Err(e) => {
-                    // TODO: At some point, these should log as part of the same event
-                    let node_status = NodeStatus::Errored;
-                    let error_message = e.to_string();
-                    report_completed(
-                        &NodeStatus::Errored,
-                        self.node.defined_at().cloned(),
-                        display_path.as_str(),
-                        false,
-                        ctx.inner.arg.io.status_reporter.as_ref(),
-                    );
-
-                    if matches!(
-                        self.execution_path,
-                        RunExecutionPath::Remote
-                            | RunExecutionPath::SideCar
-                            | RunExecutionPath::LakeCompute
-                    ) {
-                        emit_error_log_from_fs_error(*e);
-                    }
-
-                    // Insert stats for the error case so it appears in run_results.json
-                    let mut stat = Stat::new(
-                        unique_id.clone(),
-                        start_time.into(),
-                        None,
-                        node_status.clone(),
-                        Some(error_message),
-                        ctx.thread_id,
-                    );
-                    stat.idle_time_ms = span_idle_time_ms;
-                    ctx.inner.run_stats.upsert_sync(unique_id.clone(), stat);
-
-                    node_status
-                }
+                Err(e) => record_run_task_error(
+                    self.node.as_ref(),
+                    ctx,
+                    self.execution_path,
+                    display_path.as_str(),
+                    start_time.into(),
+                    span_idle_time_ms,
+                    e,
+                    partial_success_message,
+                    suppress_error_log,
+                ),
             };
 
             // Regression guard: run_stats must be populated before telemetry
@@ -789,6 +742,53 @@ impl Task for RunTask {
                 });
         })
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_run_task_error(
+    node: &dyn InternalDbtNodeAttributes,
+    ctx: &TaskRunnerCtx,
+    execution_path: RunExecutionPath,
+    display_path: &str,
+    start_time: SystemTime,
+    span_idle_time_ms: Option<u64>,
+    error: Box<dbt_common::FsError>,
+    partial_success_message: Option<String>,
+    suppress_error_log: bool,
+) -> NodeStatus {
+    let partial_success = partial_success_message.is_some();
+    report_completed(
+        &NodeStatus::Errored,
+        node.defined_at().cloned(),
+        display_path,
+        false,
+        ctx.inner.arg.io.status_reporter.as_ref(),
+    );
+
+    let error_message = partial_success_message.unwrap_or_else(|| error.to_string());
+    if !suppress_error_log
+        && matches!(
+            execution_path,
+            RunExecutionPath::Remote | RunExecutionPath::SideCar | RunExecutionPath::LakeCompute
+        )
+    {
+        emit_error_log_from_fs_error(*error);
+    }
+
+    let unique_id = node.unique_id().to_string();
+    let mut stat = Stat::new(
+        unique_id.clone(),
+        start_time,
+        None,
+        NodeStatus::Errored,
+        Some(error_message),
+        ctx.thread_id,
+    );
+    stat.idle_time_ms = span_idle_time_ms;
+    stat.partial_success = partial_success;
+    ctx.inner.run_stats.upsert_sync(unique_id, stat);
+
+    NodeStatus::Errored
 }
 
 fn maybe_replay_remote_run(unique_id: &str) -> Option<RunCacheServiceDecision> {

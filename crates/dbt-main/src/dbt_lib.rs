@@ -1960,17 +1960,14 @@ impl<'a> AllPhasesExecutor<'a> {
                                 stats: schedule
                                     .selected_nodes
                                     .iter()
-                                    .map(|uid| dbt_common::stats::Stat {
-                                        unique_id: uid.clone(),
-                                        num_rows: None,
-                                        rows_affected: None,
-                                        idle_time_ms: None,
-                                        start_time: now,
-                                        end_time: now,
-                                        status: dbt_common::stats::NodeStatus::Errored,
-                                        thread_id: "main".to_string(),
-                                        message: Some("Compilation Error".to_string()),
-                                        assertion: false,
+                                    .map(|uid| {
+                                        dbt_common::stats::Stat::new_main(
+                                            uid.clone(),
+                                            now,
+                                            now,
+                                            dbt_common::stats::NodeStatus::Errored,
+                                            Some("Compilation Error".to_string()),
+                                        )
                                     })
                                     .collect(),
                                 batch_results: Default::default(),
