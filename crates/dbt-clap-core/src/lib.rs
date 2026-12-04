@@ -1,11 +1,12 @@
 use console::Style;
 use dbt_common::collections::HashSet;
 use dbt_common::io_utils::determine_project_dir;
+use dbt_common::telemetry_command::hash_telemetry_value;
 use dbt_common::{ErrorCode, FsResult, fs_err, stdfs};
 use dbt_yaml::Value as YValue;
 use serde::{Deserialize, Serialize};
 
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::env;
 use std::ffi::OsStr;
 use std::ffi::OsString;
@@ -50,6 +51,7 @@ use crate::time_machine::*;
 use crate::tracing::*;
 
 pub mod commands;
+pub mod telemetry;
 mod time_machine;
 mod tracing;
 
@@ -134,6 +136,8 @@ pub struct CliParser {
     command_name: &'static str,
     version: &'static str,
     command_parser: CommandParser,
+    /// The name and description of each beta feature, for the help of `--beta-features`.
+    beta_features: Vec<(&'static str, &'static str)>,
 }
 
 impl CliParser {
@@ -147,7 +151,14 @@ impl CliParser {
             command_name,
             version,
             command_parser,
+            beta_features: Vec::new(),
         }
+    }
+
+    /// Lists `beta_features`, each a name and a description, in the help of `--beta-features`.
+    pub fn with_beta_features(mut self, beta_features: Vec<(&'static str, &'static str)>) -> Self {
+        self.beta_features = beta_features;
+        self
     }
 
     /// User-facing CLI brand name. Surfaced in clap help/version output,
@@ -160,12 +171,14 @@ impl CliParser {
     fn try_parse_from_arg_matches_mut(
         &self,
         arg_matches: &mut clap::ArgMatches,
+        arg_usage: BTreeMap<&'static str, telemetry::ArgUsage>,
     ) -> Result<Cli, clap::Error> {
         let command = self.command_parser.from_arg_matches_mut(arg_matches)?;
         let common_args = <CommonArgs as clap::FromArgMatches>::from_arg_matches_mut(arg_matches)?;
         let cli = Cli {
             command,
             common_args,
+            arg_usage,
         };
         Ok(cli)
     }
@@ -186,6 +199,11 @@ impl CliParser {
             .subcommand_required(true)
             .arg_required_else_help(true);
         let app = <CommonArgs as clap::Args>::augment_args(app);
+        let app = if self.beta_features.is_empty() {
+            app
+        } else {
+            list_beta_features(app, &self.beta_features)
+        };
 
         // -- Augment metadata
         app.author("dbt Labs <info@getdbt.com>")
@@ -318,9 +336,12 @@ impl CliParser {
             return Err(self.version_json_error());
         }
 
-        let mut matches = self.app().try_get_matches_from(args)?;
+        let mut app = self.app();
+        let mut matches = app.try_get_matches_from_mut(args)?;
+        // Before `from_arg_matches_mut`, which takes the values out of `matches`.
+        let arg_usage = self.arg_usage(&app, &matches);
         let cli = self
-            .try_parse_from_arg_matches_mut(&mut matches)
+            .try_parse_from_arg_matches_mut(&mut matches, arg_usage)
             .map_err(|err| self.format_error(err))?;
         Ok(Box::new(cli))
     }
@@ -329,12 +350,239 @@ impl CliParser {
     pub fn warn_error_options(&self, cli: &Cli) -> Option<WarnErrorOptions> {
         Some(cli.common_args.get_cli_warn_error_options())
     }
+
+    /// [telemetry::ArgUsage] for each arg in `matches` and the matched
+    /// subcommands below it, keyed by clap arg id. Args with no
+    /// [telemetry::ArgDescriptor] or with [telemetry::ArgDescriptor::Never] get
+    /// no entry.
+    ///
+    /// `cmd` must be the [clap::Command] that produced `matches`. A subcommand's
+    /// entry replaces its parent's, since [Cli::common_args] reads the
+    /// subcommand's args.
+    fn arg_usage(
+        &self,
+        cmd: &clap::Command,
+        matches: &clap::ArgMatches,
+    ) -> BTreeMap<&'static str, telemetry::ArgUsage> {
+        use clap::parser::ValueSource;
+        use telemetry::ArgDescriptor::*;
+
+        let descriptors = self.command_parser.arg_descriptors();
+        let mut usage = BTreeMap::new();
+        let mut level = Some((cmd, matches));
+        while let Some((cmd, matches)) = level {
+            for arg in cmd.get_arguments() {
+                let Some(source) = matches.value_source(arg.get_id().as_str()) else {
+                    continue;
+                };
+                let Some(&(id, descriptor)) = descriptors
+                    .iter()
+                    .find(|(id, _)| *id == arg.get_id().as_str())
+                else {
+                    continue;
+                };
+                let value = match descriptor {
+                    Never => continue,
+                    IsSet => String::new(),
+                    Hash => hashed_values(matches, id),
+                    Value => value_text(arg, matches),
+                    Count => value_count(matches, id).to_string(),
+                    Allowlist(allowed) => allowed_values(matches, id, allowed),
+                };
+                let user_set = source != ValueSource::DefaultValue;
+                usage.insert(id, telemetry::ArgUsage { value, user_set });
+            }
+            level = matches
+                .subcommand()
+                .and_then(|(name, matches)| Some((cmd.find_subcommand(name)?, matches)));
+        }
+        usage
+    }
+
+    /// Args in the command tree with no [telemetry::ArgDescriptor], ids listed
+    /// more than once, and [telemetry::ArgDescriptor::Value] on args that take
+    /// free-form strings.
+    ///
+    /// Each CLI's tests assert this is empty, so a new arg can't ship without
+    /// an entry.
+    pub fn arg_descriptor_errors(&self) -> Vec<String> {
+        use telemetry::ArgDescriptor::Value;
+
+        let descriptors = self.command_parser.arg_descriptors();
+        let mut listed = BTreeMap::<&str, usize>::new();
+        for (id, _) in descriptors.iter() {
+            *listed.entry(id).or_default() += 1;
+        }
+        let mut errors: BTreeMap<String, String> = listed
+            .into_iter()
+            .filter(|(_, times)| *times > 1)
+            .map(|(id, times)| (id.to_string(), format!("`{id}` is listed {times} times")))
+            .collect();
+
+        walk_args(&self.app(), self.command_name, &mut |path, arg| {
+            let id = arg.get_id().as_str();
+            let problem = match descriptors.iter().find(|(entry, _)| *entry == id) {
+                None => "has no ArgDescriptor entry",
+                Some((_, Value)) if takes_free_form_string(arg) => {
+                    "is Value but takes a free-form string"
+                }
+                Some(_) => return,
+            };
+            errors
+                .entry(id.to_string())
+                .or_insert_with(|| format!("`{id}` {problem} (`{path}`)"));
+        });
+
+        errors.into_values().collect()
+    }
 }
+
+/// The text of an arg's value. See [telemetry::ArgUsage::value].
+fn value_text(arg: &clap::Arg, matches: &clap::ArgMatches) -> String {
+    let id = arg.get_id().as_str();
+    if let Ok(Some(flag)) = matches.try_get_one::<bool>(id) {
+        return flag.to_string();
+    }
+    // Parsed in any case, and clap has no list of choices to name it by.
+    if let Ok(Some(selection)) = matches.try_get_one::<IndirectSelection>(id) {
+        return selection.to_string();
+    }
+    let choices = arg.get_possible_values();
+    matches
+        .get_raw(id)
+        .into_iter()
+        .flatten()
+        .map(|raw| {
+            let raw = raw.to_string_lossy();
+            choices
+                .iter()
+                .find(|choice| choice.matches(&raw, arg.is_ignore_case_set()))
+                .map_or_else(|| raw.to_string(), |choice| choice.get_name().to_string())
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The values of an arg that are in `allowed`. See [telemetry::ArgUsage::value].
+fn allowed_values(matches: &clap::ArgMatches, id: &str, allowed: &[&'static str]) -> String {
+    matches
+        .get_raw(id)
+        .into_iter()
+        .flatten()
+        .filter_map(|raw| {
+            let raw = raw.to_string_lossy();
+            allowed
+                .iter()
+                .find(|listed| listed.eq_ignore_ascii_case(raw.trim()))
+        })
+        .copied()
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// A hash of each value of an arg. See [telemetry::ArgUsage::value].
+fn hashed_values(matches: &clap::ArgMatches, id: &str) -> String {
+    matches
+        .get_raw(id)
+        .into_iter()
+        .flatten()
+        .map(|raw| hash_telemetry_value(raw.to_string_lossy().as_bytes()))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The number of entries in an arg's value. See [telemetry::ArgUsage::value].
+fn value_count(matches: &clap::ArgMatches, id: &str) -> usize {
+    if let Ok(Some(map)) = matches.try_get_one::<BTreeMap<String, YValue>>(id) {
+        return map.len();
+    }
+    if let Ok(Some(options)) = matches.try_get_one::<WarnErrorOptions>(id) {
+        return options.error.len() + options.warn.len() + options.silence.len();
+    }
+    matches.get_raw(id).map_or(0, |raw| raw.len())
+}
+
+fn walk_args(cmd: &clap::Command, path: &str, f: &mut impl FnMut(&str, &clap::Arg)) {
+    for arg in cmd.get_arguments() {
+        f(path, arg);
+    }
+    for sub in cmd.get_subcommands() {
+        walk_args(sub, &format!("{path} {}", sub.get_name()), f);
+    }
+}
+
+/// Takes a value that clap keeps as a string and doesn't limit to a fixed set.
+fn takes_free_form_string(arg: &clap::Arg) -> bool {
+    let value_type = arg.get_value_parser().type_id();
+    arg.get_action().takes_values()
+        && arg.get_possible_values().is_empty()
+        && [
+            TypeId::of::<String>(),
+            TypeId::of::<OsString>(),
+            TypeId::of::<PathBuf>(),
+        ]
+        .into_iter()
+        .any(|string_type| value_type == string_type)
+}
+
+/// Lists `beta_features` in the long help of `--beta-features`, after the option's own help.
+/// Every command has the option as its own argument, so this visits `cmd` and its subcommands.
+fn list_beta_features(
+    cmd: clap::Command,
+    beta_features: &[(&'static str, &'static str)],
+) -> clap::Command {
+    let has_option = cmd
+        .get_arguments()
+        .any(|arg| arg.get_id() == BETA_FEATURES_ARG);
+    let cmd = if has_option {
+        cmd.mut_arg(BETA_FEATURES_ARG, |arg| {
+            let mut help = arg
+                .get_long_help()
+                .or_else(|| arg.get_help())
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            help.push_str("\n\nBeta features:");
+            for (name, description) in beta_features {
+                help.push_str(&format!("\n- {name}: {description}"));
+            }
+            arg.long_help(help)
+        })
+    } else {
+        cmd
+    };
+    cmd.mut_subcommands(|subcommand| list_beta_features(subcommand, beta_features))
+}
+
+/// The id of `--beta-features`: the name of its field in [`CommonArgs`].
+const BETA_FEATURES_ARG: &str = "beta_features";
 
 #[derive(Debug, Clone)]
 pub struct Cli {
     pub command: Command,
     pub common_args: CommonArgs,
+    /// What anonymous telemetry may record about each parsed arg, keyed by clap
+    /// arg id. Empty when the `Cli` was built in code rather than parsed.
+    pub arg_usage: BTreeMap<&'static str, telemetry::ArgUsage>,
+}
+
+/// Commands that write the information schema unless told not to.
+pub fn info_schema_is_default_for(command: FsCommand) -> bool {
+    matches!(command, FsCommand::Run | FsCommand::Build)
+}
+
+/// Turns on the default information schema. Under strict it carries column lineage, as an
+/// explicit `--generate-info-schema` does.
+pub fn apply_info_schema_default(arg: &mut EvalArgs, common_args: &CommonArgs) {
+    arg.write_metadata = true;
+    arg.generate_info_schema = true;
+    arg.generate_info_schema_implied = true;
+    if arg.static_analysis == Some(StaticAnalysisKind::Strict)
+        && !arg.write_lineage
+        && !common_args.no_write_lineage
+    {
+        arg.write_lineage = true;
+        arg.write_lineage_implied = true;
+    }
 }
 
 /// The output directory `in_out_dir` will choose, computed before project setup
@@ -493,15 +741,14 @@ got {:?}, expected an instance of {}",
         }
         if (arg.write_index || arg.generate_info_schema)
             && arg.static_analysis == Some(StaticAnalysisKind::Strict)
+            && !common_args.no_write_lineage
         {
             arg.write_lineage = true;
         }
         // `build`, `run`, and `check` write the index by default.
         //
         // After the lineage block above so a defaulted index does not turn on `write_lineage`.
-        // Explicit `--write-index` still does. Set on `EvalArgs`, not `Cli.common_args`:
-        // `effective_partial_parse()` / `effective_partial_load()` read the raw flag, so
-        // leaving it unset keeps partial parse/load off for a plain `dbt build`/`run`/`check`.
+        // Explicit `--write-index` still does. Set on `EvalArgs`, not `Cli.common_args`.
         // Skip if the caller already set metadata, index, or catalog so `--write-metadata`
         // stays epochs-without-index and `--write-catalog` stays explicit.
         if matches!(
@@ -515,6 +762,12 @@ got {:?}, expected an instance of {}",
             arg.write_metadata = true;
             arg.write_index = true;
             arg.write_index_implied = true;
+        }
+        // `build` and `run` write the information schema by default, on `EvalArgs` only like
+        // the index default above. `infer_schemas_and_typeless` is already computed, so
+        // analysis fetches no extra schemas.
+        if info_schema_is_default_for(arg.command) && common_args.defaults_info_schema() {
+            apply_info_schema_default(&mut arg, &common_args);
         }
         Ok(arg)
     }
@@ -831,8 +1084,7 @@ impl CheckArgs {
         eval_args.limit = self.limit.into();
         // Implied index is set on `EvalArgs` in `Cli::to_eval_args` (same as
         // `build` / `run`), not here: setting `write_index` on this struct
-        // before that function's lineage block would turn on `write_lineage`,
-        // and setting `Cli.common_args` would turn on partial parse/load.
+        // before that function's lineage block would turn on `write_lineage`.
         eval_args.check_names = self.check_names.clone();
         eval_args
     }
@@ -2136,8 +2388,8 @@ pub struct CommonArgs {
     #[arg(global = true, long, default_value_t=false, action = ArgAction::SetTrue, env = "DBT_WRITE_CATALOG", value_parser = BoolishValueParser::new(), help_heading = help_headings::ARTIFACTS, hide_short_help = true)]
     pub write_catalog: bool,
 
-    /// Enable full metadata output: incremental parse cache, epoch parquet state, and no JSON
-    /// artifacts. Implies --partial-parse --no-write-json.
+    /// Enable full metadata output: epoch parquet state, and no JSON artifacts.
+    /// Implies --no-write-json.
     ///
     /// Not user-facing: kept for backwards compatibility with programmatic callers.
     #[arg(global = true, long, default_value_t=false, action = ArgAction::SetTrue, env = "DBT_WRITE_METADATA", value_parser = BoolishValueParser::new(), hide = true)]
@@ -2168,10 +2420,14 @@ pub struct CommonArgs {
     pub index_dir: Option<PathBuf>,
 
     /// Write the dbt information schema to target/info_schema/: a queryable
-    /// parquet layer over your project's metadata. With --static-analysis strict,
-    /// also writes column types and column-level lineage.
+    /// parquet layer over your project's metadata. Written by default by build
+    /// and run. With --static-analysis strict, also writes column types and
+    /// column-level lineage.
     #[arg(global = true, long = "generate-info-schema", default_value_t=false, action = ArgAction::SetTrue, env = "DBT_ENGINE_GENERATE_INFO_SCHEMA", value_parser = BoolishValueParser::new(), help_heading = help_headings::ARTIFACTS)]
     pub generate_info_schema: bool,
+    /// Skip the information schema that build and run write by default.
+    #[arg(global = true, long, action = ArgAction::SetTrue, default_value_t=false, value_parser = BoolishValueParser::new(), help_heading = help_headings::ARTIFACTS, hide_short_help = true)]
+    pub no_generate_info_schema: bool,
 
     /// Directory for information schema parquet output (default: <target>/info_schema/)
     #[arg(
@@ -2202,6 +2458,9 @@ pub struct CommonArgs {
     /// `--write-index`) is combined with `--static-analysis strict`.
     #[arg(global = true, long, default_value_t=false, action = ArgAction::SetTrue, env = "DBT_WRITE_LINEAGE", value_parser = BoolishValueParser::new(), hide = true)]
     pub write_lineage: bool,
+    /// Write no column-level lineage, not even what a strict `build` or `run` writes by default.
+    #[arg(global = true, long, action = ArgAction::SetTrue, default_value_t=false, value_parser = BoolishValueParser::new(), hide = true)]
+    pub no_write_lineage: bool,
 
     // Support for query cache
     #[arg(global = true, long, env = "DBT_BETA_USE_QUERY_CACHE", hide = true)]
@@ -2340,7 +2599,9 @@ pub struct CommonArgs {
     #[arg(global = true, long, default_value_t = false, action = ArgAction::SetTrue, env = "DBT_MACRO_DEBUGGING", value_parser = BoolishValueParser::new(),hide = true)]
     pub no_macro_debugging: bool,
 
-    // Allow for partial parsing by looking for and writing to a pickle file in the target directory. This overrides the user configuration file.
+    // Partial parse was removed. `--partial-parse`, `--partial-load`, `--dirty` and the
+    // `--verify-partial-*` flags are still accepted so existing invocations keep working:
+    // they do nothing, and `check_options` warns that they are deprecated.
     #[arg(global = true, long , default_value_t = false,  action = ArgAction::SetTrue, env = "DBT_PARTIAL_PARSE", value_parser = BoolishValueParser::new(), hide = true)]
     pub partial_parse: bool,
     #[arg(global = true, long, default_value_t = false,  action = ArgAction::SetTrue, env = "DBT_PARTIAL_PARSE", value_parser = BoolishValueParser::new(), hide = true)]
@@ -2359,10 +2620,7 @@ pub struct CommonArgs {
     #[arg(global = true, long, default_value_t = false, action = ArgAction::SetTrue, value_parser = BoolishValueParser::new(), hide = true)]
     pub no_partial_load: bool,
 
-    /// Select only nodes whose source files have changed or been added since the last
-    /// --partial-parse run, plus all their downstream dependents. Implies --partial-parse.
-    /// Use with --partial-load for full speed: --partial-load --dirty
-    #[arg(global = true, long, default_value_t = false, action = ArgAction::SetTrue, env = "DBT_DIRTY", value_parser = BoolishValueParser::new(), help_heading = help_headings::EXECUTION, hide_short_help = true)]
+    #[arg(global = true, long, default_value_t = false, action = ArgAction::SetTrue, env = "DBT_DIRTY", value_parser = BoolishValueParser::new(), hide = true)]
     pub dirty: bool,
 
     #[arg(global = true, long, default_value_t = false, action = ArgAction::SetTrue, env = "DBT_VERIFY_PARTIAL_PARSE", value_parser = BoolishValueParser::new(), hide = true)]
@@ -2391,18 +2649,19 @@ pub struct CommonArgs {
     #[arg(global = true, long, short = 'r', hide = true)]
     pub record_timing_info: Option<PathBuf>,
 
-    /// Turn on a feature flag (`NAME`) or set it (`NAME=true|false`). Repeatable; also read
-    /// from DBT_ENGINE_FEATURES as a comma-separated list. Unstable: features may change or be
-    /// removed between releases.
+    /// Turn on beta features, by name. Takes a comma-separated list and is repeatable; also
+    /// read from DBT_ENGINE_BETA_FEATURES. A beta feature is ready for testing, but it may
+    /// change or be removed between releases.
     #[arg(
         global = true,
-        long = "feature",
-        value_name = "NAME[=VALUE]",
+        long = "beta-features",
+        value_name = "LIST",
+        value_delimiter = ',',
         action = ArgAction::Append,
         help_heading = help_headings::UNSTABLE,
         hide_short_help = true
     )]
-    pub features: Vec<String>,
+    pub beta_features: Vec<String>,
 
     // Send anonymous usage stats to dbt Labs.
     #[arg(global = true, long, default_value_t=true, action = ArgAction::SetTrue, env = "DBT_SEND_ANONYMOUS_USAGE_STATS", value_parser = BoolishValueParser::new(), help_heading = help_headings::ADVANCED, hide_short_help = true)]
@@ -2883,49 +3142,34 @@ impl CommonArgs {
         }
     }
 
-    /// `--verify-partial-load` implies `--partial-load` implies `--partial-parse`.
-    /// `--dirty` implies `--partial-parse`.
-    /// `--verify-partial-load` → `--partial-load` → `--partial-parse`
-    /// `--verify-partial-parse` → `--partial-parse`
-    /// `--dirty` → `--partial-parse`
-    /// `--write-index` / `--generate-info-schema` → `--write-metadata` → `--partial-parse`
-    pub fn effective_partial_parse(&self) -> bool {
-        self.write_metadata
-            || self.effective_write_index()
-            || self.generate_info_schema
-            || self.partial_parse
-            || self.partial_load
-            || self.verify_partial_load
-            || self.verify_partial_parse
-            || self.dirty
-    }
-
-    /// `--verify-partial-load` implies `--partial-load`. `--write-metadata` implies both.
-    /// `--write-index` and `--generate-info-schema` imply `--write-metadata`, hence both.
-    ///
-    /// `--no-partial-load` cancels the fast path whatever turned it on here, so a caller keeps
-    /// the index without it (`--no-write-index` drops both). `--dirty` is cancelled at the
-    /// fast-path call site.
-    pub fn effective_partial_load(&self) -> bool {
-        !self.no_partial_load
-            && (self.write_metadata
-                || self.effective_write_index()
-                || self.generate_info_schema
-                || self.partial_load
-                || self.verify_partial_load)
-    }
-
     /// `--write-index` after `--no-write-index` cancels it.
     ///
-    /// Both `effective_partial_*` gates go through this rather than reading `write_index`
-    /// directly, because those implications exist only to serve the index. Cancelling the index
-    /// without cancelling them would leave the caller with no index but still on the
-    /// partial-load fast path. An explicit `--write-metadata` still implies both on its own;
-    /// `--no-write-index` only cancels the index.
-    /// (`--generate-info-schema` implies `--write-metadata` independently, so it stays in the gates
-    /// above regardless of `--no-write-index`.)
+    /// `--no-write-index` only cancels the index: an explicit `--write-metadata` still writes
+    /// the epochs, and `--generate-info-schema` still implies `--write-metadata`.
     pub fn effective_write_index(&self) -> bool {
         self.write_index && !self.no_write_index
+    }
+
+    /// `--generate-info-schema` after `--no-generate-info-schema` cancels it, the same way
+    /// `--no-write-index` cancels `--write-index`.
+    pub fn effective_generate_info_schema(&self) -> bool {
+        self.generate_info_schema && !self.no_generate_info_schema
+    }
+
+    /// `--no-write-lineage` cancels `--write-lineage` and the lineage strict implies.
+    pub fn effective_write_lineage(&self) -> bool {
+        self.write_lineage && !self.no_write_lineage
+    }
+
+    /// Whether a command's default information schema applies. Not when the flag was passed
+    /// (it is already on) or opted out of, and not under `--no-write-index`, which keeps
+    /// meaning no default metadata artifacts. Not under `--write-metadata` either, so that
+    /// flag stays epochs without derived artifacts.
+    pub fn defaults_info_schema(&self) -> bool {
+        !self.generate_info_schema
+            && !self.no_generate_info_schema
+            && !self.no_write_index
+            && !self.write_metadata
     }
 
     /// Resolve the effective value of `--quiet` / `--no-quiet`.
@@ -3084,14 +3328,15 @@ impl CommonArgs {
             // `--generate-info-schema` implies `--write-metadata` on its own.
             write_metadata: self.write_metadata
                 || self.effective_write_index()
-                || self.generate_info_schema,
+                || self.effective_generate_info_schema(),
             write_index: self.effective_write_index(),
             // Set by `Cli::to_eval_args` for the commands that default the index on; a
             // per-command conversion cannot know it was a default rather than a request.
             write_index_implied: false,
             check_names: Vec::new(),
             skip_checks: false,
-            generate_info_schema: self.generate_info_schema,
+            generate_info_schema: self.effective_generate_info_schema(),
+            generate_info_schema_implied: false,
             info_schema_dir: self.info_schema_dir.clone(),
             classify_with_warehouse_tags: self.classify_with_warehouse_tags,
             index_dir: self.index_dir.clone(),
@@ -3130,7 +3375,8 @@ impl CommonArgs {
             skip_post_hooks: false,
             skip_on_run_start_hooks: false,
             skip_creating_generic_tests: false,
-            write_lineage: self.write_lineage,
+            write_lineage: self.effective_write_lineage(),
+            write_lineage_implied: false,
             force_enable_linter: false,
             force_enable_formatter_diagnostics: false,
             maximum_seed_size_mib: self.resolve_maximum_seed_size_mib(in_dir),
@@ -3515,6 +3761,7 @@ pub fn from_lib(cli: &Cli) -> SystemArgs {
 #[cfg(test)]
 mod tests {
     use std::{
+        borrow::Cow,
         env,
         ffi::OsString,
         sync::{Mutex, MutexGuard},
@@ -3593,6 +3840,197 @@ mod tests {
         fn has_subcommand(&self, _name: &str) -> bool {
             false
         }
+
+        fn arg_descriptors(&self) -> Cow<'static, [(&'static str, telemetry::ArgDescriptor)]> {
+            Cow::Borrowed(&[])
+        }
+    }
+
+    fn parse_arg_usage(args: &[&str]) -> BTreeMap<&'static str, telemetry::ArgUsage> {
+        CliParser::new("dbt", "2.0.0", Box::new(NoopParser))
+            .try_parse_from(std::iter::once("dbt").chain(args.iter().copied()))
+            .expect("args should parse")
+            .arg_usage
+    }
+
+    fn usage(value: &str, user_set: bool) -> Option<telemetry::ArgUsage> {
+        Some(telemetry::ArgUsage {
+            value: value.to_string(),
+            user_set,
+        })
+    }
+
+    struct OneArgParser;
+
+    impl ExtensionCommandParser for OneArgParser {
+        fn has_subcommand(&self, _name: &str) -> bool {
+            false
+        }
+
+        fn arg_descriptors(&self) -> Cow<'static, [(&'static str, telemetry::ArgDescriptor)]> {
+            Cow::Borrowed(&[("only_in_extension", telemetry::ArgDescriptor::IsSet)])
+        }
+    }
+
+    #[test]
+    fn composes_core_and_extension_arg_descriptors() {
+        let core = CommandParser::new(Box::new(NoopParser)).arg_descriptors();
+        assert!(matches!(core, Cow::Borrowed(_)));
+
+        let all = CommandParser::new(Box::new(OneArgParser)).arg_descriptors();
+        assert!(matches!(all, Cow::Owned(_)));
+        let (extension, from_core) = all.split_last().expect("not empty");
+        assert_eq!(from_core, &*core);
+        assert_eq!(
+            *extension,
+            ("only_in_extension", telemetry::ArgDescriptor::IsSet)
+        );
+    }
+
+    #[test]
+    fn every_core_arg_has_a_descriptor() {
+        let errors = CliParser::new("dbt", "2.0.0", Box::new(NoopParser)).arg_descriptor_errors();
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
+    }
+
+    #[test]
+    fn records_what_each_class_allows_and_whether_the_user_set_it() {
+        let parsed = parse_arg_usage(&[
+            "run",
+            "--threads",
+            "4",
+            "--select",
+            "my_model",
+            "--vars",
+            "{a: 1, b: 2}",
+        ]);
+
+        assert_eq!(parsed.get("threads").cloned(), usage("4", true));
+        assert_eq!(
+            parsed.get("select").cloned(),
+            usage(
+                "h:535d4cfe74afbb16ffb87af1ec3acb30a81ecf7653893ead40c9b0c1dd3754c7",
+                true
+            )
+        );
+        assert_eq!(parsed.get("vars").cloned(), usage("2", true));
+        // `SetTrue` flags always have a value.
+        assert_eq!(parsed.get("debug").cloned(), usage("false", false));
+        assert_eq!(parsed.get("exclude"), None);
+        assert!(!format!("{parsed:?}").contains("my_model"));
+    }
+
+    #[test]
+    fn records_hashed_selectors_names_and_paths() {
+        let parsed = parse_arg_usage(&[
+            "run",
+            "--target",
+            "prod",
+            "--select",
+            "my_model",
+            "orders",
+            "--invocation-id",
+            "0b6a4f4e-0000-4000-8000-000000000000",
+        ]);
+
+        assert_eq!(
+            parsed.get("target").cloned(),
+            usage(
+                "h:6754af9632a2745e85c293e5aac0863370d9bd3330b9938c00cadfd215227d77",
+                true
+            )
+        );
+        // Each value is hashed on its own, so distinct selectors can be counted.
+        assert_eq!(
+            parsed.get("select").cloned(),
+            usage(
+                "h:535d4cfe74afbb16ffb87af1ec3acb30a81ecf7653893ead40c9b0c1dd3754c7,\
+                 h:1c168adb00d208e42f93314529f1fa9c0427eb63233ceda95a5db52b7012a719",
+                true
+            )
+        );
+        // Ids stay set-only: a hash of a random id tells nothing.
+        assert_eq!(parsed.get("invocation_id").cloned(), usage("", true));
+        let text = format!("{parsed:?}");
+        assert!(!text.contains("prod") && !text.contains("my_model") && !text.contains("orders"));
+    }
+
+    #[test]
+    fn records_indirect_selection_by_its_canonical_name() {
+        for typed in ["eager", "EAGER", "Eager"] {
+            assert_eq!(
+                parse_arg_usage(&["run", "--indirect-selection", typed])
+                    .get("indirect_selection")
+                    .cloned(),
+                usage("eager", true),
+                "typed as `{typed}`"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn records_an_env_var_as_set_by_the_user() {
+        unsafe { env::set_var("DBT_SHOW_ALL_DEPRECATIONS", "1") };
+        let parsed = parse_arg_usage(&["run"]);
+        unsafe { env::remove_var("DBT_SHOW_ALL_DEPRECATIONS") };
+
+        assert_eq!(
+            parsed.get("show_all_deprecations").cloned(),
+            usage("true", true)
+        );
+    }
+
+    #[test]
+    fn drops_never_args_and_keeps_only_allowlisted_values() {
+        assert_eq!(
+            parse_arg_usage(&["compile", "--inline", "select 1"]).get("inline"),
+            None
+        );
+        assert_eq!(
+            parse_arg_usage(&["compile", "--with-sample", "default"])
+                .get("with_sample")
+                .cloned(),
+            usage("default", true)
+        );
+        assert_eq!(
+            parse_arg_usage(&["compile", "--with-sample", "samples.yml"])
+                .get("with_sample")
+                .cloned(),
+            usage("", true)
+        );
+    }
+
+    #[test]
+    fn checks_each_value_of_a_multi_valued_arg_against_the_allowlist() {
+        let ai_provider = |args: &[&str]| parse_arg_usage(args).get("ai_provider").cloned();
+
+        assert_eq!(
+            ai_provider(&["run", "--ai-provider", "claude,codex"]),
+            usage("claude,codex", true)
+        );
+        assert_eq!(
+            ai_provider(&[
+                "run",
+                "--ai-provider",
+                "Claude",
+                "--ai-provider",
+                "my-agent"
+            ]),
+            usage("claude", true)
+        );
+        assert_eq!(
+            ai_provider(&["run", "--ai-provider", "my-agent"]),
+            usage("", true)
+        );
+    }
+
+    #[test]
+    fn records_args_of_nested_subcommands() {
+        let parsed = parse_arg_usage(&["--debug", "source", "freshness", "--check-all"]);
+
+        assert_eq!(parsed.get("check_all").cloned(), usage("true", true));
+        assert_eq!(parsed.get("debug").cloned(), usage("true", true));
     }
 
     fn get_manage_state_with_env(
@@ -3611,67 +4049,110 @@ mod tests {
     }
 
     #[test]
-    fn no_write_index_cancels_the_index_and_its_implications() {
-        // `--write-index` alone: index on, and it implies partial parse + partial load.
+    fn no_write_index_cancels_the_index() {
         let mut args = CommonArgs {
             write_index: true,
             ..Default::default()
         };
         assert!(args.effective_write_index());
-        assert!(args.effective_partial_parse());
-        assert!(args.effective_partial_load());
 
-        // Adding `--no-write-index` must cancel all three together. Cancelling only the index
-        // would leave the caller with no index *and* the partial-load fast path, which cannot
-        // see files it has not already recorded.
         args.no_write_index = true;
         assert!(!args.effective_write_index());
-        assert!(!args.effective_partial_parse());
-        assert!(!args.effective_partial_load());
     }
 
     #[test]
-    fn no_partial_load_cancels_the_fast_path_but_keeps_the_index() {
-        // `--write-index --no-partial-load`: the caller keeps the index and opts out of the
-        // fast path. Before this, `--no-write-index` was the only way out and dropped both.
-        let args = CommonArgs {
-            write_index: true,
-            no_partial_load: true,
+    fn no_generate_info_schema_cancels_the_flag() {
+        let mut args = CommonArgs {
+            generate_info_schema: true,
             ..Default::default()
         };
-        assert!(!args.effective_partial_load());
-        assert!(args.effective_write_index());
-        assert!(args.effective_partial_parse());
-    }
+        assert!(args.effective_generate_info_schema());
 
-    /// `effective_partial_load()` negates `no_partial_load`, so sharing `DBT_PARTIAL_LOAD` with
-    /// `partial_load` would make `DBT_PARTIAL_LOAD=1` turn the fast path off.
-    #[test]
-    fn no_partial_load_flag_is_not_populated_from_env() {
-        let reads_env = <CommonArgs as clap::Args>::augment_args(clap::Command::new("t"))
-            .get_arguments()
-            .find(|arg| arg.get_id() == "no_partial_load")
-            .map(|arg| arg.get_env().is_some());
-
-        assert_eq!(
-            reads_env,
-            Some(false),
-            "--no-partial-load must not read DBT_PARTIAL_LOAD via clap"
-        );
+        args.no_generate_info_schema = true;
+        assert!(!args.effective_generate_info_schema());
     }
 
     #[test]
-    fn no_write_index_leaves_explicit_write_metadata_alone() {
-        // `--write-metadata` implies partial parse/load on its own, so `--no-write-index`
-        // cancels only the index: this stays epochs-without-index.
-        let args = CommonArgs {
-            write_metadata: true,
-            no_write_index: true,
-            ..Default::default()
+    fn info_schema_default_yields_to_explicit_flags_and_opt_outs() {
+        assert!(CommonArgs::default().defaults_info_schema());
+        for args in [
+            CommonArgs {
+                generate_info_schema: true,
+                ..Default::default()
+            },
+            CommonArgs {
+                no_generate_info_schema: true,
+                ..Default::default()
+            },
+            CommonArgs {
+                no_write_index: true,
+                ..Default::default()
+            },
+            CommonArgs {
+                write_metadata: true,
+                ..Default::default()
+            },
+        ] {
+            assert!(!args.defaults_info_schema());
+        }
+    }
+
+    #[test]
+    fn info_schema_default_writes_lineage_under_strict() {
+        let project_dir = tempfile::tempdir().unwrap();
+        stdfs::write(
+            project_dir.path().join(DBT_PROJECT_YML),
+            "name: p\nprofile: p\n",
+        )
+        .unwrap();
+        let dir = project_dir.path().to_str().unwrap();
+        let eval = |args: &[&str]| {
+            let (command, flags) = args.split_first().unwrap();
+            let argv = ["dbt", command, "--project-dir", dir]
+                .into_iter()
+                .chain(flags.iter().copied());
+            let cli = CliParser::new("dbt", "2.0.0", Box::new(NoopParser))
+                .try_parse_from(argv)
+                .expect("args should parse");
+            cli.to_eval_args(from_lib(&cli)).expect("eval args")
         };
-        assert!(!args.effective_write_index());
-        assert!(args.effective_partial_parse());
-        assert!(args.effective_partial_load());
+
+        for command in ["build", "run"] {
+            let strict = eval(&[command, "--static-analysis", "strict"]);
+            assert!(strict.generate_info_schema_implied, "{command}");
+            assert!(strict.write_lineage, "{command}");
+            assert!(strict.write_lineage_implied, "{command}");
+        }
+        for args in [
+            &["build", "--static-analysis", "baseline"][..],
+            &[
+                "build",
+                "--static-analysis",
+                "strict",
+                "--no-generate-info-schema",
+            ],
+            // `check` defaults the index, not the information schema.
+            &["check", "--static-analysis", "strict"],
+            &["build", "--static-analysis", "strict", "--no-write-lineage"],
+            &[
+                "build",
+                "--static-analysis",
+                "strict",
+                "--generate-info-schema",
+                "--no-write-lineage",
+            ],
+            &["build", "--write-lineage", "--no-write-lineage"],
+        ] {
+            assert!(!eval(args).write_lineage, "{args:?}");
+        }
+        let explicit = eval(&[
+            "build",
+            "--static-analysis",
+            "strict",
+            "--generate-info-schema",
+        ]);
+        assert!(explicit.write_lineage);
+        assert!(!explicit.write_lineage_implied);
     }
 
     #[test]
@@ -3681,6 +4162,7 @@ mod tests {
         let help = CommonArgs::command().render_long_help().to_string();
         for flag in [
             "--write-lineage",
+            "--no-write-lineage",
             "--write-index",
             "--write-metadata",
             "--lineage",
@@ -3703,12 +4185,14 @@ mod tests {
             "dbt",
             "--write-catalog",
             "--write-lineage",
+            "--no-write-lineage",
             "--write-index",
             "--write-metadata",
         ])
         .expect("hidden artifact flags must remain accepted");
         assert!(parsed.write_catalog);
         assert!(parsed.write_lineage);
+        assert!(parsed.no_write_lineage);
         assert!(parsed.write_index);
         assert!(parsed.write_metadata);
 
@@ -4087,6 +4571,7 @@ mod tests {
         Cli {
             command: Command::Core(command),
             common_args: CommonArgs::default(),
+            arg_usage: BTreeMap::new(),
         }
     }
 
@@ -4825,6 +5310,7 @@ mod tests {
                 ..Default::default()
             })),
             common_args: CommonArgs::default(),
+            arg_usage: BTreeMap::new(),
         };
 
         for (entrypoint, args) in [("from_main", from_main(&cli)), ("from_lib", from_lib(&cli))] {

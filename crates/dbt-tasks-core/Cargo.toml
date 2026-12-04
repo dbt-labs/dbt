@@ -53,6 +53,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 chrono-tz = { workspace = true }
+dbt-adapter = { workspace = true, features = ["time-machine-replay"] }
 dbt-test-primitives = { workspace = true }
 indexmap = { workspace = true }
 tempfile = { workspace = true }

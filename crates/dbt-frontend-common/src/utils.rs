@@ -1,4 +1,6 @@
 use itertools::Itertools;
+use regex::Regex;
+use std::sync::LazyLock;
 
 const HASH_SIZE: usize = 16;
 const VERSION_SIZE: usize = 17;
@@ -51,4 +53,22 @@ pub fn get_version_hash(table_name: &str) -> (Option<String>, Option<String>) {
     } else {
         (None, None)
     }
+}
+
+/// Regex pattern to match CREATE [OR REPLACE] FUNCTION statements across warehouses:
+/// - Snowflake: CREATE (OR REPLACE)? (TEMP | TEMPORARY)? SECURE? FUNCTION
+/// - BigQuery:  CREATE (OR REPLACE)? (TEMP | TEMPORARY)? FUNCTION
+/// - Databricks: CREATE (OR REPLACE)? EXTERNAL? FUNCTION
+/// - Redshift: CREATE (OR REPLACE)? EXTERNAL? FUNCTION
+static CREATE_FUNCTION_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)CREATE\s+(OR\s+REPLACE\s+)?(TEMP(ORARY)?\s+|SECURE\s+|EXTERNAL\s+)*FUNCTION\s+",
+    )
+    .expect("Invalid regex pattern")
+});
+
+/// Whether `sql` may hold a `CREATE FUNCTION` statement, so that binding it
+/// for the functions it defines is worth a try.
+pub fn looks_like_create_function(sql: &str) -> bool {
+    CREATE_FUNCTION_REGEX.is_match(sql)
 }

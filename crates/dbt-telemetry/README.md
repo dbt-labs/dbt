@@ -15,7 +15,7 @@ assembly. Those generic pieces live in `fs/sa/crates/dbt-tracing/`, and dbt CLI
 assembly lives in `fs/sa/crates/dbt-common/src/tracing/`.
 
 This crate is also not anonymous Vortex telemetry. Vortex-era product usage
-telemetry is covered by `.agents/vortex-anonymous-telemetry.md`.
+telemetry is covered by `.agents/policies/vortex-anonymous-telemetry.md`.
 
 ## Module Map
 
@@ -42,7 +42,7 @@ telemetry is covered by `.agents/vortex-anonymous-telemetry.md`.
 7. Update registry coverage and Arrow roundtrip tests.
 
 For schema expansions that affect Parquet compatibility, follow the regression
-fixture guidance in `.agents/telemetry-tracing.md`.
+fixture guidance in the `telemetry-tracing` skill (`.agents/skills/telemetry-tracing/SKILL.md`).
 
 ## Testing
 

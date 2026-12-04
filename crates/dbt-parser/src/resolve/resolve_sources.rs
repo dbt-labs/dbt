@@ -1,19 +1,31 @@
 //! Module containing the entrypoint for the resolve phase.
+pub(crate) mod properties;
+
 use crate::args::ResolveArgs;
 use crate::dbt_project_config::{
     ProjectConfigResolver, RootProjectConfigs, disallow_plus_prefix_from_flags, init_project_config,
 };
 use crate::renderer::strip_warehouse_keys_in_config_block;
+use crate::resolve::injected_properties::{
+    self, InjectedPropertiesByKind, InjectedPropertiesReader, NoInjectedPropertiesByKind,
+    ReadInjectedProperties,
+};
+use crate::resolve::properties_index::{IndexCtx, IndexedName};
+use crate::resolve::resolvable_node::{ResolvableNode, ResolveCtx};
 use crate::resolve::resolve_utils::{canonicalize_source_config_keys, extract_config_map};
 use crate::utils::{extract_resource_config_from_raw_project, get_node_fqn};
 use crate::validation::check_node_static_analysis;
+use async_trait::async_trait;
 
 use dbt_adapter::load_catalogs;
 use dbt_adapter::metadata::routed_source_databases;
 use dbt_adapter_core::AdapterType;
 use dbt_common::io_args::{StaticAnalysisKind, StaticAnalysisOffReason};
 use dbt_common::path::DbtPath;
-use dbt_common::tracing::dbt_emit::{emit_error_log_from_fs_error, emit_warn_log_from_fs_error};
+use dbt_common::tracing::dbt_emit::{
+    emit_compatibility_probe, emit_error_log_from_fs_error, emit_warn_log_from_fs_error,
+};
+use dbt_common::tracing::dbt_metrics::NamedProbe;
 use dbt_common::{ErrorCode, FsResult, err};
 use dbt_jinja_utils::jinja_environment::JinjaEnv;
 use dbt_jinja_utils::node_resolver::NodeResolver;
@@ -37,10 +49,11 @@ use regex::Regex;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::marker::PhantomData;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use super::resolve_properties::MinimalPropertiesEntry;
+use super::properties_index::PropertiesEntry;
 use super::resolve_tests::persist_generic_data_tests::{
     TestableNodeTrait, TestableTable, extract_test_unrendered_configs,
 };
@@ -205,6 +218,65 @@ fn build_source_unrendered_config(
     Ok(unrendered)
 }
 
+/// How a package's sources resolve. `P` names the properties that are injected into the
+/// entries of the tables of its sources.
+pub(crate) struct Sources<P = NoInjectedPropertiesByKind>(PhantomData<P>);
+
+impl<P> Default for Sources<P> {
+    fn default() -> Self {
+        Sources(PhantomData)
+    }
+}
+
+#[async_trait]
+impl<P: InjectedPropertiesByKind> ResolvableNode for Sources<P> {
+    fn properties_keys(&self) -> &'static [&'static str] {
+        &["sources"]
+    }
+
+    /// A source defines one name for each of its tables.
+    async fn index_item(
+        &self,
+        key: &'static str,
+        item: &dbt_yaml::Value,
+        ctx: &IndexCtx<'_>,
+    ) -> FsResult<Vec<IndexedName>> {
+        properties::index_source(key, item, ctx)
+    }
+
+    async fn resolve(&self, ctx: &mut ResolveCtx<'_>) -> FsResult<()> {
+        let injected = InjectedPropertiesReader::of::<P::SourceTable>(ctx);
+        // Resolve sources based on the dbt_state, database, schema, and project name
+        let (sources, disabled_sources, injected) = resolve_sources(
+            ctx.arg,
+            ctx.package,
+            ctx.root_package_name,
+            ctx.dbt_state.root_package(),
+            ctx.root_project_configs,
+            properties::take_source_table_entries(
+                &mut ctx.properties,
+                &ctx.jinja_env,
+                &ctx.base_ctx,
+            ),
+            ctx.database,
+            ctx.adapter_type,
+            &ctx.base_ctx,
+            &ctx.jinja_env,
+            &mut ctx.collected_generic_tests,
+            ctx.test_name_truncations,
+            ctx.seen_generic_test_paths,
+            &mut ctx.node_resolver,
+            &injected,
+        )
+        .await?;
+        ctx.nodes.sources.extend(sources);
+        ctx.disabled_nodes.sources.extend(disabled_sources);
+        injected_properties::give_back(ctx, injected, |ctx, unique_id| {
+            ctx.nodes.sources.get(unique_id).cloned()
+        })
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub async fn resolve_sources(
     arg: &ResolveArgs,
@@ -212,7 +284,7 @@ pub async fn resolve_sources(
     root_package_name: &str,
     root_package: &DbtPackage,
     root_project_configs: &RootProjectConfigs,
-    source_properties: BTreeMap<(String, String), MinimalPropertiesEntry>,
+    source_properties: BTreeMap<(String, String), PropertiesEntry>,
     database: &str,
     adapter_type: AdapterType,
     base_ctx: &BTreeMap<String, MinijinjaValue>,
@@ -221,10 +293,14 @@ pub async fn resolve_sources(
     test_name_truncations: &mut HashMap<String, String>,
     seen_generic_test_paths: &mut HashMap<PathBuf, String>,
     node_resolver: &mut NodeResolver,
+    injected: &InjectedPropertiesReader,
 ) -> FsResult<(
     HashMap<String, Arc<DbtSource>>,
     HashMap<String, Arc<DbtSource>>,
+    Vec<(String, ReadInjectedProperties)>,
 )> {
+    // The injected properties of each table whose entry has some, by the unique id of the table's node.
+    let mut read_injected: Vec<(String, ReadInjectedProperties)> = Vec::new();
     let io_args = &arg.io;
     let mut sources: HashMap<String, Arc<DbtSource>> = HashMap::new();
     let mut disabled_sources: HashMap<String, Arc<DbtSource>> = HashMap::new();
@@ -374,6 +450,13 @@ pub async fn resolve_sources(
         let mut table_value = mpe.table_value.unwrap();
         strip_one_trailing_newline_at_keys(&mut table_value, &["name", "identifier"]);
 
+        // Read before the entry is typed as a table's.
+        let read = injected.read(
+            &mut table_value,
+            jinja_env,
+            base_ctx,
+            dependency_package_name,
+        )?;
         let table: Tables = into_typed_with_jinja(
             table_value,
             false,
@@ -396,6 +479,9 @@ pub async fn resolve_sources(
             "source.{}.{}.{}",
             &package_name, source_name, &normalized_table_name
         );
+        if let Some(read) = read {
+            read_injected.push((unique_id.clone(), read));
+        }
 
         let table_config = table.config.clone().unwrap_or_default();
 
@@ -416,6 +502,7 @@ pub async fn resolve_sources(
             &fqn,
             &[Some(&merged_schema_config)],
             |c: &mut SourceConfig| -> FsResult<()> {
+                probe_source_schema_origin(c);
                 apply_freshness_loaded_at_override(c, &source_name, &table_name)?;
                 Ok(())
             },
@@ -678,7 +765,21 @@ pub async fn resolve_sources(
             ModelStatus::ParsingFailed => {}
         }
     }
-    Ok((sources, disabled_sources))
+    Ok((sources, disabled_sources, read_injected))
+}
+
+/// Emit [`NamedProbe::SourceSchemaOriginConfig`] for a source table whose merged config sets
+/// `schema_origin`.
+///
+/// Call it on the config that `try_resolve_with_overrides` passes to its override function.
+/// That config already has the resolve defaults (`apply_resolve_defaults`), which do not set
+/// `schema_origin`, and `finalize` has not yet replaced an unset key with `remote`. So `Some`
+/// means that a config layer set the key. A resolve default for `schema_origin` would make
+/// this count every source table.
+fn probe_source_schema_origin(config: &SourceConfig) {
+    if config.schema_origin.is_some() {
+        emit_compatibility_probe(NamedProbe::SourceSchemaOriginConfig);
+    }
 }
 
 /// Merge source-level and table-level schema.yml configs into a single `SourceConfig`.
@@ -947,7 +1048,9 @@ fn apply_freshness_loaded_at_override(
 mod tests {
     use super::*;
     use dbt_jinja_utils::serde::Omissible;
-    use dbt_schemas::schemas::common::{FreshnessDefinition, FreshnessPeriod, FreshnessRules};
+    use dbt_schemas::schemas::common::{
+        FreshnessDefinition, FreshnessPeriod, FreshnessRules, SchemaOrigin,
+    };
 
     fn source_with(name: &str, schema: Option<&str>) -> SourceProperties {
         SourceProperties {
@@ -1546,5 +1649,53 @@ mod tests {
             merge_loaded_at_pair(None, None, None, None).expect("absent peers must not error");
         assert_eq!(result.field, "");
         assert_eq!(result.query, "");
+    }
+
+    /// Runs the real emitter under a root span and reads the probe counter.
+    #[test]
+    fn probe_counts_a_source_table_that_sets_schema_origin() {
+        use dbt_common::tracing::dbt_metrics::FusionMetricKey;
+        use dbt_tracing::{
+            TelemetryOutputFlags,
+            emit::create_root_info_span,
+            init::create_tracing_subcriber_with_layer,
+            metrics::get_metric,
+            test_support::mocks::{MockDynSpanEvent, test_data_layer},
+        };
+
+        let unset = SourceConfig::default();
+        // An explicit `remote` is the default value, and still a use of the key.
+        let remote = SourceConfig {
+            schema_origin: Some(SchemaOrigin::Remote),
+            ..Default::default()
+        };
+        let local = SourceConfig {
+            schema_origin: Some(SchemaOrigin::Local),
+            ..Default::default()
+        };
+        let subscriber = create_tracing_subcriber_with_layer(
+            tracing::level_filters::LevelFilter::TRACE,
+            test_data_layer(1, None, false, std::iter::empty(), std::iter::empty()),
+            &[],
+        )
+        .expect("test tracing subscriber should be valid");
+
+        // Metrics are stored on the root span, so run inside one.
+        let hits = tracing::subscriber::with_default(subscriber, || {
+            let _root = create_root_info_span(MockDynSpanEvent {
+                name: "root".to_string(),
+                flags: TelemetryOutputFlags::ALL,
+                ..Default::default()
+            })
+            .entered();
+            for config in [&unset, &remote, &local] {
+                probe_source_schema_origin(config);
+            }
+            get_metric(FusionMetricKey::CompatibilityProbe(
+                NamedProbe::SourceSchemaOriginConfig.into(),
+            ))
+        });
+
+        assert_eq!(hits, 2);
     }
 }

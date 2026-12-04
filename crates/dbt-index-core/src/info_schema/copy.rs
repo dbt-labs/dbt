@@ -37,10 +37,15 @@ use super::{
 pub(super) fn write_via_copy(
     metadata_dir: &Path,
     info_schema_dir: &Path,
+    include_render_traces: bool,
 ) -> Result<usize, IndexError> {
     // Every table below is read once, so each latest-row lookup that several of
     // them join is computed once, as a table.
-    let generated = epoch_views::generate_with(metadata_dir, LatestLookup::Table)?;
+    let generated = epoch_views::generate_with_render_traces(
+        metadata_dir,
+        LatestLookup::Table,
+        include_render_traces,
+    )?;
     let out_dir = versioned_dir(info_schema_dir);
     std::fs::create_dir_all(&out_dir)?;
 
@@ -125,7 +130,7 @@ const MAX_COPY_THREADS: usize = 4;
 
 /// The in-memory database the write runs on, with at most [`MAX_COPY_THREADS`]
 /// threads.
-fn open_copy_db() -> Result<Db, IndexError> {
+pub(super) fn open_copy_db() -> Result<Db, IndexError> {
     let mut db = Db::open_memory().map_err(|e| {
         IndexError::Other(format!("info schema COPY: DuckDB driver unavailable: {e}"))
     })?;
@@ -138,17 +143,27 @@ fn open_copy_db() -> Result<Db, IndexError> {
 }
 
 fn copy_table(db: &mut Db, spec: &TableSpec, path: &Path, with_kv: bool) -> Result<(), IndexError> {
-    let sql = copy_sql(spec, path, with_kv);
+    let sql = copy_sql(&spec.qualified_name(), path, with_kv);
     db.execute_update(&sql)?;
     Ok(())
 }
 
-fn copy_sql(spec: &TableSpec, path: &Path, with_kv: bool) -> String {
+/// Copies the view `qualified`, which `db` has, to the parquet file `path`, with the
+/// information schema's version in the file's metadata.
+pub(super) fn copy_view(db: &mut Db, qualified: &str, path: &Path) -> Result<(), IndexError> {
+    if db.execute_update(&copy_sql(qualified, path, true)).is_err() {
+        // This driver can't set the version in the copy: it is stamped below.
+        db.execute_update(&copy_sql(qualified, path, false))
+            .map_err(|e| IndexError::Other(format!("info schema COPY {qualified}: {e}")))?;
+    }
+    stamp_version_kv(path)
+}
+
+fn copy_sql(qualified: &str, path: &Path, with_kv: bool) -> String {
     let quoted = path.display().to_string().replace('\'', "''");
     let base = format!(
-        "COPY (SELECT * FROM {q}) TO '{quoted}' \
+        "COPY (SELECT * FROM {qualified}) TO '{quoted}' \
          (FORMAT PARQUET, COMPRESSION ZSTD, COMPRESSION_LEVEL 1",
-        q = spec.qualified_name(),
     );
     if with_kv {
         format!(

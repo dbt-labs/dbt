@@ -153,6 +153,15 @@ fn bigquery_behavior_flags() -> Vec<BehaviorFlag> {
             None,
             None,
         ),
+        BehaviorFlag::new(
+            "bigquery_enforce_job_config",
+            false,
+            Some(
+                "Apply BigQuery profile job settings that v2 ignored before, as in v1. Covers the legacy timeout_seconds key, read as job_execution_timeout_seconds.",
+            ),
+            None,
+            None,
+        ),
     ]
 }
 
@@ -233,6 +242,32 @@ const REMOVED_IN_FUSION: &[&str] = &[
     // metadata adapter already uses batched __TABLES__ queries for freshness.
     "bigquery_use_batch_source_freshness",
 ];
+
+/// What each entry of the project's flags sets a behavior flag to.
+pub fn overrides_from_flags(flags: &BTreeMap<String, minijinja::Value>) -> BTreeMap<String, bool> {
+    flags
+        .iter()
+        .map(|(key, value)| {
+            let bool_val = if value.is_true() {
+                true
+            } else if let Some(s) = value.as_str() {
+                s == "true" || s.parse::<bool>().unwrap_or(false)
+            } else {
+                false
+            };
+            (key.clone(), bool_val)
+        })
+        .collect()
+}
+
+/// The removed flags that `behavior_flag_overrides` still sets, each with the value it gives.
+pub fn removed_behavior_flags(
+    behavior_flag_overrides: &BTreeMap<String, bool>,
+) -> impl Iterator<Item = (&'static str, bool)> + '_ {
+    REMOVED_IN_FUSION
+        .iter()
+        .filter_map(|name| Some((*name, *behavior_flag_overrides.get(*name)?)))
+}
 
 pub fn make_behavior(
     adapter_type: AdapterType,

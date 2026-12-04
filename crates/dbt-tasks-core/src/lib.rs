@@ -18,6 +18,7 @@ pub mod run_task_hooks;
 mod run_tasks_args;
 pub mod show_task_hooks;
 pub mod span_manager;
+pub mod sql_rewriter;
 pub mod static_analysis_buckets;
 pub mod task;
 pub mod task_runner_hooks;
@@ -190,4 +191,6 @@ pub struct RunTaskResults {
     pub jinja_env: Arc<JinjaEnv>,
     pub resolved_state: Arc<ResolverState>,
     pub preview: Option<Result<Preview, String>>,
+    /// Selected nodes the run executes or skips, not counting ephemeral models.
+    pub node_count: usize,
 }

@@ -597,6 +597,16 @@ impl DbtState {
             BTreeMap::new()
         }
     }
+
+    /// The flags of `user_settings.yml` with the root project's `flags:` over them.
+    pub fn flags_with_user_settings(&self) -> BTreeMap<String, minijinja::Value> {
+        let mut flags = crate::schemas::UserSettings::load()
+            .flags
+            .map(crate::schemas::serde::yml_value_to_minijinja_map)
+            .unwrap_or_default();
+        flags.extend(self.root_project_flags());
+        flags
+    }
 }
 
 impl fmt::Display for DbtState {
@@ -1136,24 +1146,20 @@ pub struct NodeStatus {
     pub latest_message: Option<String>,
 }
 
+/// What a resolve can reuse from the compilation before it: the files that changed since,
+/// and what was resolved from the files that did not.
 #[derive(Debug, Clone, Default)]
-pub struct CacheState {
+pub struct IncrementalResolve {
     pub file_changes: FileChanges,
     /// Only the unimpacted resolved nodes from file changes.
     pub unimpacted_resolved_nodes: ResolvedNodes,
     /// Only the unimpacted node statuses from file changes.
     pub unimpacted_node_statuses: HashMap<String, NodeStatus>,
     /// Only the unimpacted relation calls from file changes.
-    /// Only needed for incremental compile.
-    /// This can be empty for the build cache.
     pub unimpacted_get_relation_calls: GetRelationCalls,
     /// Only the unimpacted columns in relation calls from file changes.
-    /// Only needed for incremental compile.
-    /// This can be empty for the build cache.
     pub unimpacted_get_columns_in_relation_calls: GetColumnsInRelationCalls,
     /// Only the unimpacted dangling sources from file changes.
-    /// Only needed for incremental compile.
-    /// This can be empty for the build cache.
     pub unimpacted_patterned_dangling_sources: PatternedDanglingSources,
     /// The changed nodes, by unique id, based on file changes.
     /// Does not include any deleted or added nodes.
@@ -1161,7 +1167,7 @@ pub struct CacheState {
     /// The impacted nodes, by unique id, from files changes.
     pub impacted_nodes: Arc<HashSet<String>>,
 }
-impl CacheState {
+impl IncrementalResolve {
     pub fn has_changes(&self) -> bool {
         self.file_changes.has_changes()
     }

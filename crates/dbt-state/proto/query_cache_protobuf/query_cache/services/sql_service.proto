@@ -39,6 +39,9 @@ message SubmitEnrichedSQLRequest {
   optional bool allow_clones = 24;
   bool is_defer_to_profile = 25;
   bool defer_enabled = 26;
+  repeated TableSchema table_schemas = 27;
+  bool compare_selected_columns = 28;
+  bool target_table_missing = 29;
 }
 
 message SubmitValuesRequest {
@@ -91,6 +94,7 @@ message SkipExecutionResponse {
   Struct execution_results = 4;
   optional int64 execution_runtime_ms = 5;
   optional string execution_decision_id = 6;
+  string execution_id = 7;
 }
 
 message ReadyToExecuteUntrackedResponse {}

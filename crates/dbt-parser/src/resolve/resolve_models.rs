@@ -1,3 +1,5 @@
+pub(crate) mod properties;
+
 use crate::args::ResolveArgs;
 use crate::dbt_project_config::RootProjectConfigs;
 use crate::dbt_project_config::{NodeLayers, ProjectConfigResolver, ResolvedNode};
@@ -11,6 +13,12 @@ use crate::renderer::SqlFileRenderResult;
 use crate::renderer::collect_adapter_identifiers_detect_unsafe;
 use crate::renderer::render_unresolved_sql_files;
 use crate::renderer::strip_deprecated_warehouse_keys_from_properties;
+use crate::resolve::injected_properties::{
+    self, InjectedPropertiesByKind, InjectedPropertiesReader, NoInjectedPropertiesByKind,
+    ReadInjectedProperties,
+};
+use crate::resolve::properties_index::{IndexCtx, IndexedName};
+use crate::resolve::resolvable_node::{ResolvableNode, ResolveCtx};
 use crate::resolve::resolve_utils::RawProjectConfigsByAdapter;
 use crate::resolve::resolve_utils::err_resource_name_has_spaces;
 use crate::resolve::resolve_utils::extract_config_map;
@@ -20,6 +28,7 @@ use crate::utils::get_original_file_path;
 use crate::utils::get_unique_id;
 use crate::utils::{node_starting_database_and_schema, update_node_relation_components};
 use crate::validation::check_node_static_analysis;
+use async_trait::async_trait;
 
 use dbt_adapter::load_catalogs;
 use dbt_adapter_core::AdapterType;
@@ -89,10 +98,11 @@ use dbt_yaml::Spanned;
 use minijinja::constants::CURRENT_PATH;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::resolve_properties::MinimalPropertiesEntry;
+use super::properties_index::PropertiesEntry;
 use super::resolve_tests::persist_generic_data_tests::TestableNodeTrait;
 use super::resolve_tests::persist_generic_data_tests::{
     TestUnrenderedConfigs, extract_test_unrendered_configs,
@@ -101,6 +111,11 @@ use super::resolve_utils::{
     node_effective_propagation_target, resolve_node_quoting, select_node_adapter, validate_compute,
 };
 use super::validate_models::validate_model;
+
+/// dbt-core sets this on a Python model's properties (schema.yml) layer when no patch sets
+/// `materialized` (`core/dbt/parser/base.py` `update_parsed_node_config`). Shared by the rendered
+/// config and `unrendered_config` so the two can't drift apart.
+const PYTHON_DEFAULT_MATERIALIZATION: DbtMaterialization = DbtMaterialization::Table;
 
 /// Parses `ref('name')`, `ref('pkg', 'name')`, `ref('name', version=N)`, or
 /// `ref('pkg', 'name', version=N)` from a constraint `to:` string (also accepts `v=` alias).
@@ -158,6 +173,70 @@ fn parse_source_from_constraint(to: &str) -> Option<(String, String)> {
     Some((src.to_string(), tbl.to_string()))
 }
 
+/// How a package's models resolve. `P` names the properties that are injected into the
+/// entries of models.
+pub(crate) struct Models<P = NoInjectedPropertiesByKind>(PhantomData<P>);
+
+impl<P> Default for Models<P> {
+    fn default() -> Self {
+        Models(PhantomData)
+    }
+}
+
+#[async_trait]
+impl<P: InjectedPropertiesByKind> ResolvableNode for Models<P> {
+    fn properties_keys(&self) -> &'static [&'static str] {
+        &["models"]
+    }
+
+    /// A model defines one name for each of its versions.
+    async fn index_item(
+        &self,
+        key: &'static str,
+        item: &dbt_yaml::Value,
+        ctx: &IndexCtx<'_>,
+    ) -> FsResult<Vec<IndexedName>> {
+        properties::index_model(key, item, ctx)
+    }
+
+    async fn resolve(&self, ctx: &mut ResolveCtx<'_>) -> FsResult<()> {
+        let injected = InjectedPropertiesReader::of::<P::Model>(ctx);
+        // Resolve SQLs and get nodes except refs and sources
+        let (models, disabled_models, injected) = resolve_models(
+            ctx.arg,
+            ctx.package,
+            ctx.package_quoting,
+            &ctx.root_project_configs.adapter_quoting,
+            ctx.dbt_state.root_package(),
+            ctx.root_project_configs,
+            &ctx.model_properties,
+            // TODO: pass in typed_models_properties
+            ctx.database,
+            ctx.schema,
+            &ctx.parse_adapter_scopes,
+            ctx.adapter_type,
+            ctx.package_name,
+            ctx.jinja_env.clone(),
+            &ctx.base_ctx,
+            ctx.runtime_config.clone(),
+            ctx.root_runtime_config.clone(),
+            &mut ctx.collected_generic_tests,
+            ctx.test_name_truncations,
+            ctx.seen_generic_test_paths,
+            &mut ctx.node_resolver,
+            ctx.token,
+            ctx.jinja_type_checking_event_listener_factory.clone(),
+            &injected,
+        )
+        .await?;
+        ctx.nodes.models.extend(models);
+        ctx.disabled_nodes.models.extend(disabled_models);
+        injected_properties::give_back(ctx, injected, |ctx, unique_id| {
+            ctx.nodes.models.get(unique_id).cloned()
+        })
+    }
+}
+
 #[allow(
     clippy::cognitive_complexity,
     clippy::expect_fun_call,
@@ -174,7 +253,7 @@ pub async fn resolve_models(
     adapter_quoting: &IndexMap<AdapterType, DbtQuoting>,
     root_package: &DbtPackage,
     root_project_configs: &RootProjectConfigs,
-    models_properties: &BTreeMap<String, MinimalPropertiesEntry>,
+    models_properties: &BTreeMap<String, PropertiesEntry>,
     database: &str,
     schema: &str,
     parse_adapter_scopes: &Arc<AdapterScopes>,
@@ -190,9 +269,11 @@ pub async fn resolve_models(
     node_resolver: &mut NodeResolver,
     token: &CancellationToken,
     jinja_type_checking_event_listener_factory: Arc<dyn JinjaTypeCheckingEventListenerFactory>,
+    injected: &InjectedPropertiesReader,
 ) -> FsResult<(
     HashMap<String, Arc<DbtModel>>,
     HashMap<String, Arc<DbtModel>>,
+    Vec<(String, ReadInjectedProperties)>,
 )> {
     let mut models: HashMap<String, Arc<DbtModel>> = HashMap::new();
     let mut models_with_execute: HashMap<String, DbtModel> = HashMap::new();
@@ -261,8 +342,7 @@ pub async fn resolve_models(
     // This is a hack because we treat models and models.metrics differently in an attempt
     // for only-once parsing of model yaml properties in resolver.rs, which duplicates the knowledge
     // that you must treat them separately, such as the removal of semantic properties here.
-    let mut models_properties_sans_semantics: BTreeMap<String, MinimalPropertiesEntry> =
-        BTreeMap::new();
+    let mut models_properties_sans_semantics: BTreeMap<String, PropertiesEntry> = BTreeMap::new();
     models_properties.iter().for_each(|(model_key, v)| {
         let mut v = v.clone();
         if let Some(m) = v.schema_value.as_mapping_mut() {
@@ -305,6 +385,20 @@ pub async fn resolve_models(
         NodeType::Model,
         dependency_package_name,
     );
+
+    // The injected properties of each entry that has some, by the name the entry is found under, which is
+    // the name of its model's file. They are read before the entry is typed as a model's.
+    let mut injected_by_name: Vec<(String, ReadInjectedProperties)> = Vec::new();
+    for (name, mpe) in models_properties_sans_semantics.iter_mut() {
+        if let Some(read) = injected.read(
+            &mut mpe.schema_value,
+            &env,
+            base_ctx,
+            dependency_package_name,
+        )? {
+            injected_by_name.push((name.clone(), read));
+        }
+    }
 
     // Split SQL and Python models for different processing paths
     let (sql_files, python_files): (Vec<_>, Vec<_>) =
@@ -461,7 +555,24 @@ pub async fn resolve_models(
             .into_iter()
             .map(|(v, _)| (v.__common_attr__.unique_id.to_string(), Arc::new(v))),
     );
-    Ok((models, disabled_models))
+    // Injected properties are their model's: the enabled model whose file has the entry's name.
+    let unique_ids: HashMap<&str, &String> = models
+        .iter()
+        .filter_map(|(unique_id, model)| {
+            Some((
+                node_name_from_path(model.__common_attr__.path.as_path())?,
+                unique_id,
+            ))
+        })
+        .collect();
+    let injected = injected_by_name
+        .into_iter()
+        .filter_map(|(name, read)| {
+            let unique_id = unique_ids.get(name.as_str())?;
+            Some(((*unique_id).clone(), read))
+        })
+        .collect();
+    Ok((models, disabled_models, injected))
 }
 
 /// Builds a `DbtModel` node for each rendered model file, routing it into `models`,
@@ -491,7 +602,7 @@ async fn build_model_nodes(
     package: &DbtPackage,
     adapter_quoting: &IndexMap<AdapterType, DbtQuoting>,
     root_package: &DbtPackage,
-    models_properties_sans_semantics: &BTreeMap<String, MinimalPropertiesEntry>,
+    models_properties_sans_semantics: &BTreeMap<String, PropertiesEntry>,
     raw_project_configs_by_adapter: &mut RawProjectConfigsByAdapter<'_>,
     raw_schema_yml_configs: &BTreeMap<String, BTreeMap<String, dbt_yaml::Value>>,
     raw_test_configs: &BTreeMap<String, TestUnrenderedConfigs>,
@@ -898,7 +1009,7 @@ async fn build_model_nodes(
         // For a versioned model the schema.yml snapshot holds the model-level and version-level
         // `config:` blocks deep-merged, both unrendered. dbt-core keeps only the version level
         // unrendered (`core/dbt/contracts/files.py:331-338`) and the model level rendered; we
-        // deliberately diverge — see `.agents/state-modified-conformance.md` § "Versioned models".
+        // deliberately diverge — see `.agents/skills/state-modified-conformance/SKILL.md` § "Versioned models".
         //
         // TODO (deferred, not a bug here): a real dbt-core manifest also DOUBLE-APPLIES a
         // version-level list value in this same block — `deep_merge(patch_config_dict,
@@ -909,10 +1020,24 @@ async fn build_model_nodes(
         // (`crates/dbt-cli/tests/dbt_conformance/list/defer_state/test_modified_state.rs`), which
         // pins that Stage 1/Stage 2 already handle a Mantle-produced manifest with the duplicate
         // correctly (suppress-only phantom diff, cleared by Stage 2).
+        let python_schema_yml_config;
+        let schema_yml_config = if dbt_asset.is_python() {
+            let mut config = raw_schema_yml_configs
+                .get(ref_name)
+                .cloned()
+                .unwrap_or_default();
+            config.entry("materialized".to_string()).or_insert_with(|| {
+                dbt_yaml::Value::from(PYTHON_DEFAULT_MATERIALIZATION.to_string())
+            });
+            python_schema_yml_config = config;
+            Some(&python_schema_yml_config)
+        } else {
+            raw_schema_yml_configs.get(ref_name)
+        };
         let unrendered_config = raw_project_configs_by_adapter.unrendered_config(
             alias_adapter,
             &fqn,
-            raw_schema_yml_configs.get(ref_name),
+            schema_yml_config,
             raw_config_call_dict.as_ref(),
             true,
         )?;
@@ -1579,7 +1704,7 @@ fn process_python_models(
     dbt_project: &DbtProject,
     config_resolver: &ProjectConfigResolver<ModelConfig>,
     python_files: Vec<dbt_schemas::state::DbtAsset>,
-    models_properties: &mut BTreeMap<String, MinimalPropertiesEntry>,
+    models_properties: &mut BTreeMap<String, PropertiesEntry>,
     adapter_type: AdapterType,
 ) -> FsResult<Vec<SqlFileRenderResult<ModelConfig, ModelProperties>>> {
     let mut results = Vec::new();
@@ -1686,8 +1811,9 @@ fn process_python_models(
             render_error_deferred: false,
             patch_path,
             macro_dependencies: Vec::new(),
-            // Python models have no Jinja `{{ config(...) }}` call to extract.
-            raw_config_call_dict: None,
+            // dbt-core falls back to the `dbt.config(...)` kwargs for Python models'
+            // unrendered_config (`core/dbt/context/context_config.py`).
+            raw_config_call_dict: python_file_info.raw_config_call_dict,
         };
 
         results.push(python_result);
@@ -1703,7 +1829,7 @@ fn process_python_models(
 fn extract_model_properties(
     env: &Arc<JinjaEnv>,
     base_ctx: &BTreeMap<String, minijinja::Value>,
-    models_properties: &mut BTreeMap<String, MinimalPropertiesEntry>,
+    models_properties: &mut BTreeMap<String, PropertiesEntry>,
     ref_name: &str,
 ) -> FsResult<(Option<ModelProperties>, Option<PathBuf>)> {
     if let Some(mpe) = models_properties.get_mut(ref_name)
@@ -1797,7 +1923,7 @@ fn merge_python_config(
         .and_then(|p| p.config.clone())
         .unwrap_or_default();
     if properties_config.materialized.is_none() {
-        properties_config.materialized = Some(DbtMaterialization::Table);
+        properties_config.materialized = Some(PYTHON_DEFAULT_MATERIALIZATION);
     }
 
     // Python calls fold over a default config, unlike SQL calls; it changes how `+grants` merge.

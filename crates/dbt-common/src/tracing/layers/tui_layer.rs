@@ -31,7 +31,7 @@ use crate::{
     constants::DBT_GENERIC_TESTS_DIR_NAME, tracing::event_classifiers::is_exit_with_status_log,
 };
 use crate::{
-    io_args::{FsCommand, LogFormat, ShowOptions},
+    io_args::{FsCommand, LogFormat, ShowOptions, multi_adapter_enabled},
     tracing::{
         data_provider::DataProvider,
         dbt_metrics::CompatibilityProbe,
@@ -131,6 +131,55 @@ impl AnyTelemetryEvent for TuiAllProcessingNodesGroup {
             .downcast_ref::<Self>()
             .map(|other_ref| std::ptr::eq(self, other_ref))
             .unwrap_or(false)
+    }
+
+    fn has_sensitive_data(&self) -> bool {
+        false
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+
+    fn clone_box(&self) -> Box<dyn AnyTelemetryEvent> {
+        Box::new(*self)
+    }
+
+    fn to_json(&self) -> Result<serde_json::Value, String> {
+        Ok(serde_json::json!({}))
+    }
+}
+
+/// A special non-exported event type for a span during which the TUI layer must not draw
+/// progress bars, because something else writes to the terminal and a bar redraw would erase
+/// or displace its output. For example a browser login that shows a link and asks for a
+/// pasted reply.
+#[derive(Debug, Clone, Copy)]
+pub struct TuiSuspendProgressBars;
+
+impl AnyTelemetryEvent for TuiSuspendProgressBars {
+    fn event_type(&self) -> &'static str {
+        "v1.internal.events.fusion.adapter.TuiSuspendProgressBars"
+    }
+
+    fn event_display_name(&self) -> String {
+        "TuiSuspendProgressBars".to_string()
+    }
+
+    fn record_category(&self) -> TelemetryEventRecType {
+        TelemetryEventRecType::Span
+    }
+
+    fn output_flags(&self) -> TelemetryOutputFlags {
+        TelemetryOutputFlags::OUTPUT_CONSOLE
+    }
+
+    fn event_eq(&self, other: &dyn AnyTelemetryEvent) -> bool {
+        other.as_any().downcast_ref::<Self>().is_some()
     }
 
     fn has_sensitive_data(&self) -> bool {
@@ -286,6 +335,7 @@ fn node_evaluated_progress_status(
             NodeSkipReason::Cached => Some("reused"),
             NodeSkipReason::NoOp => Some("no-op"),
             NodeSkipReason::Upstream
+            | NodeSkipReason::FailFast
             | NodeSkipReason::PhaseSkipped
             | NodeSkipReason::PhaseDisabled
             | NodeSkipReason::Unspecified => Some("skipped"),
@@ -628,6 +678,8 @@ impl TelemetryConsumer for TuiLayer {
                 || span.attributes.is::<HookProcessed>()
                 || span.attributes.is::<GenericOpExecuted>()
                 || span.attributes.is::<GenericOpItemProcessed>()
+                // Must reach the layer at any verbosity: it hides the progress bars.
+                || span.attributes.is::<TuiSuspendProgressBars>()
                 // TOD: This one is also allowed to pass at debug level due to multitude of
                 // tests recording prased messages using `progress` cli arg. Special casing
                 // should be removed and formatting unified with file layer
@@ -662,6 +714,11 @@ impl TelemetryConsumer for TuiLayer {
                     batches: HashMap::default(),
                 });
             }
+        }
+
+        if span.attributes.is::<TuiSuspendProgressBars>() {
+            self.handle_interactive_login_start();
+            return;
         }
 
         // Init skipped test nodes storage
@@ -740,6 +797,11 @@ impl TelemetryConsumer for TuiLayer {
     }
 
     fn on_span_end(&self, span: &SpanEndInfo, data_provider: &mut DataProvider<'_>) {
+        if span.attributes.is::<TuiSuspendProgressBars>() {
+            self.handle_interactive_login_end();
+            return;
+        }
+
         // Handle QueryExecuted events
         if let Some(query_data) = span.attributes.downcast_ref::<QueryExecuted>() {
             self.handle_query_executed(span, query_data);
@@ -1431,7 +1493,10 @@ impl TuiLayer {
         // Determine if the current node is a skipped test
         let is_current_node_skipped_test = (node.node_type() == NodeType::Test
             || node.node_type() == NodeType::UnitTest)
-            && matches!(node.node_skip_reason(), NodeSkipReason::Upstream);
+            && matches!(
+                node.node_skip_reason(),
+                NodeSkipReason::Upstream | NodeSkipReason::FailFast
+            );
 
         // Check if we need to emit pending skipped tests summary before processing current node
         if !is_current_node_skipped_test
@@ -1588,10 +1653,12 @@ impl TuiLayer {
             duration: max_duration,
             // Every member shares the one invocation-wide denominator.
             node_count_total: members.first().and_then(|(node, _)| node.node_count_total),
-            // A group attaches to one model, so its members share an adapter.
+            // Batches are split by adapter, so members share one. Only named when nodes can
+            // run on different adapters.
             adapter: members
                 .first()
-                .and_then(|(node, _)| node.adapter.as_deref()),
+                .and_then(|(node, _)| node.adapter.as_deref())
+                .filter(|_| multi_adapter_enabled()),
             colorize: self.colorize,
         };
 
@@ -2013,6 +2080,18 @@ impl TuiLayer {
 
         // Print immediately to stdout
         self.write_stdout_line(&formatted_message);
+    }
+
+    fn handle_interactive_login_start(&self) {
+        if let Some(progress) = &self.progress {
+            progress.pause();
+        }
+    }
+
+    fn handle_interactive_login_end(&self) {
+        if let Some(progress) = &self.progress {
+            progress.resume();
+        }
     }
 
     fn handle_hook_processed_start(&self, span: &SpanStartInfo, hook: &HookProcessed) {

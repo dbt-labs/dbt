@@ -81,8 +81,11 @@ use dbt_common::{
     tokiofs,
     tracing::dbt_emit::{emit_strict_parse_error, emit_warn_log_from_fs_error},
 };
-use dbt_schemas::schemas::serde::yaml_to_fs_error;
-use dbt_yaml::Value;
+use dbt_schemas::schemas::serde::{into_typed_dyn, yaml_to_fs_error};
+use dbt_yaml::{
+    Value,
+    value::{FieldTransformer, UnusedKeyCallback},
+};
 use minijinja::{constants::CURRENT_SPAN, listener::RenderingEventListener, value::OverlayMap};
 use regex::Regex;
 use serde::{Serialize, de::DeserializeOwned};
@@ -94,6 +97,9 @@ use crate::{
 };
 
 pub use dbt_common::serde_utils::Omissible;
+
+/// Deserializes a whole `dbt_project.yml`
+pub mod project;
 
 /// Deserializes a YAML file into a `Value`, using the file's absolute path for error reporting.
 ///
@@ -193,20 +199,51 @@ where
     T: DeserializeOwned,
     S: MinijinjaContext,
 {
+    into_typed_with_jinja_using(
+        value,
+        should_render_secrets,
+        env,
+        ctx,
+        listeners,
+        dependency_package_name,
+        show_errors_or_warnings,
+        into_typed_dyn::<T>,
+    )
+}
+
+/// The body of [`into_typed_with_jinja`] and
+/// [`project::into_dbt_project_with_jinja`], which differ only in the `typer`
+/// they pass.
+fn into_typed_with_jinja_using<T, S>(
+    value: Value,
+    should_render_secrets: bool,
+    env: &JinjaEnv,
+    ctx: &S,
+    listeners: &[Rc<dyn RenderingEventListener>],
+    dependency_package_name: Option<&str>,
+    show_errors_or_warnings: bool,
+    typer: Typer<T>,
+) -> FsResult<T>
+where
+    S: MinijinjaContext,
+{
     let (res, diagnostics) =
-        into_typed_with_jinja_error(value, should_render_secrets, env, ctx, listeners)?;
+        into_typed_with_jinja_error(value, should_render_secrets, env, ctx, listeners, typer)?;
 
     if show_errors_or_warnings {
-        for warning in diagnostics.typechecking {
-            emit_warn_log_from_fs_error(warning);
-        }
-        for error in diagnostics.recovered {
-            emit_strict_parse_error(error, dependency_package_name);
-        }
+        diagnostics.emit(dependency_package_name);
     }
 
     Ok(res)
 }
+
+/// The last step of every `into_typed_*` function: builds a `T` from a `Value`.
+/// [`into_typed_dyn`] is the one for any `Deserialize` type.
+type Typer<T> = for<'u, 'f> fn(
+    Value,
+    UnusedKeyCallback<'u>,
+    FieldTransformer<'f>,
+) -> Result<T, dbt_yaml::Error>;
 
 /// Renders a Yaml `Value` containing Jinja expressions into a target
 /// `Deserialize` type T.
@@ -227,8 +264,14 @@ where
     T: DeserializeOwned,
     S: MinijinjaContext,
 {
-    let (res, diagnostics) =
-        into_typed_with_jinja_error(value, should_render_secrets, env, ctx, listeners)?;
+    let (res, diagnostics) = into_typed_with_jinja_error(
+        value,
+        should_render_secrets,
+        env,
+        ctx,
+        listeners,
+        into_typed_dyn::<T>,
+    )?;
 
     for warning in diagnostics.typechecking {
         emit_warn_log_from_fs_error(warning);
@@ -252,7 +295,7 @@ pub fn into_typed_with_error<T>(
 where
     T: DeserializeOwned,
 {
-    let (res, errors) = into_typed_internal(value, |_value| Ok(None))?;
+    let (res, errors) = into_typed_internal(value, |_value| Ok(None), into_typed_dyn::<T>)?;
 
     if show_errors_or_warnings {
         for error in errors {
@@ -288,7 +331,7 @@ where
     // Use the identity transform for the 'raw' version of this function.
     let expand_jinja = |_: &Value| Ok(None);
 
-    let (res, errors) = into_typed_internal(value, expand_jinja)?;
+    let (res, errors) = into_typed_internal(value, expand_jinja, into_typed_dyn::<T>)?;
 
     if show_errors_or_warnings {
         for error in errors {
@@ -377,9 +420,9 @@ fn into_typed_with_jinja_error<T, S>(
     env: &JinjaEnv,
     ctx: &S,
     listeners: &[Rc<dyn RenderingEventListener>],
+    typer: Typer<T>,
 ) -> FsResult<(T, JinjaDiagnostics)>
 where
-    T: DeserializeOwned,
     S: MinijinjaContext,
 {
     let mut typechecking = Vec::new();
@@ -394,7 +437,7 @@ where
         _ => Ok(None),
     };
 
-    let (res, recovered) = into_typed_internal(value, jinja_renderer)?;
+    let (res, recovered) = into_typed_internal(value, jinja_renderer, typer)?;
     Ok((
         res,
         JinjaDiagnostics {
@@ -409,26 +452,44 @@ struct JinjaDiagnostics {
     recovered: Vec<FsError>,
 }
 
-fn into_typed_internal<T, F>(value: Value, transform: F) -> FsResult<(T, Vec<FsError>)>
+impl JinjaDiagnostics {
+    fn emit(self, dependency_package_name: Option<&str>) {
+        for warning in self.typechecking {
+            emit_warn_log_from_fs_error(warning);
+        }
+        for error in self.recovered {
+            emit_strict_parse_error(error, dependency_package_name);
+        }
+    }
+}
+
+fn into_typed_internal<T, F>(
+    value: Value,
+    mut transform: F,
+    typer: Typer<T>,
+) -> FsResult<(T, Vec<FsError>)>
 where
-    T: DeserializeOwned,
     F: FnMut(&Value) -> Result<Option<Value>, Box<dyn std::error::Error + 'static + Send + Sync>>,
 {
     let mut warnings: Vec<FsError> = Vec::new();
-    let warn_unused_keys = |path: dbt_yaml::path::Path, key: &Value, _: &Value| {
-        let key_repr = dbt_yaml::to_string(key).unwrap_or_else(|_| "<opaque>".to_string());
-        let path = strip_dunder_fields_from_path(&path.to_string());
-        warnings.push(*fs_err!(
-            code => ErrorCode::UnusedConfigKey,
-            loc => key.span().clone(),
-            "Ignored unexpected key `{:?}`. YAML path: `{}`.", key_repr.trim(), path
-        ))
+    let mut warn_unused_keys = |path: dbt_yaml::path::Path, key: &Value, _: &Value| {
+        warnings.push(*unused_key_error(key, &path.to_string()))
     };
 
-    let res = value
-        .into_typed(warn_unused_keys, transform)
+    let res = typer(value, &mut warn_unused_keys, &mut transform)
         .map_err(|e| yaml_to_fs_error(e, None))?;
     Ok((res, warnings))
+}
+
+/// The error for the key `key` at the YAML path `path`, which nothing reads.
+pub fn unused_key_error(key: &Value, path: &str) -> Box<FsError> {
+    let key_repr = dbt_yaml::to_string(key).unwrap_or_else(|_| "<opaque>".to_string());
+    let path = strip_dunder_fields_from_path(path);
+    fs_err!(
+        code => ErrorCode::UnusedConfigKey,
+        loc => key.span().clone(),
+        "Ignored unexpected key `{:?}`. YAML path: `{}`.", key_repr.trim(), path
+    )
 }
 
 /// Strips any dunder fields (fields of the form `__<something>__`) from a dot-separated path string.

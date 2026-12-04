@@ -131,16 +131,24 @@ pub(crate) fn run_override_sql(
 ) -> AdapterResult<FreshnessTaskResult> {
     let ctx = QueryCtx::default().with_desc("Source freshness override (loaded_at_field/query)");
     let (_resp, agate_table) = adapter.query(&ctx, conn, sql, None, token)?;
+    let epoch_ms = first_timestamp_millis(&agate_table, &semantic_fqn)?;
+    Ok(FreshnessTaskResult::Override(semantic_fqn, epoch_ms))
+}
+
+fn first_timestamp_millis(
+    agate_table: &dbt_agate::AgateTable,
+    semantic_fqn: &str,
+) -> AdapterResult<Option<i64>> {
     let batch = agate_table.original_record_batch();
     if batch.num_rows() == 0 || batch.num_columns() == 0 {
-        return Ok(FreshnessTaskResult::Override(semantic_fqn, None));
+        return Ok(None);
     }
     let col = batch.column(0);
     // A NULL scalar (e.g. `max(loaded_at)` over an empty / all-null column)
     // signals "no freshness info" — same as a 0-row result — so callers can
     // distinguish absence from a real timestamp via the `Option` epoch.
     if col.is_null(0) {
-        return Ok(FreshnessTaskResult::Override(semantic_fqn, None));
+        return Ok(None);
     }
     let epoch_ms = if let Some(ts) = col.as_any().downcast_ref::<TimestampMillisecondArray>() {
         ts.value(0)
@@ -151,12 +159,20 @@ pub(crate) fn run_override_sql(
     } else if let Some(ts) = col.as_any().downcast_ref::<TimestampSecondArray>() {
         ts.value(0) * 1_000
     } else {
-        return Err(AdapterError::new(
-            AdapterErrorKind::UnexpectedResult,
-            format!("freshness override returned non-timestamp first column for {semantic_fqn}"),
-        ));
+        let timestamp = matches!(col.data_type(), arrow_schema::DataType::FixedSizeList(_, 1))
+            .then(|| agate_table.timestamp(0, 0))
+            .flatten()
+            .map(|datetime| datetime.timestamp_millis());
+        timestamp.ok_or_else(|| {
+            AdapterError::new(
+                AdapterErrorKind::UnexpectedResult,
+                format!(
+                    "freshness override returned non-timestamp first column for {semantic_fqn}"
+                ),
+            )
+        })?
     };
-    Ok(FreshnessTaskResult::Override(semantic_fqn, Some(epoch_ms)))
+    Ok(Some(epoch_ms))
 }
 
 pub(crate) fn run_override_query(
@@ -252,6 +268,75 @@ mod tests {
     use dbt_adapter_core::AdapterType;
     use dbt_schemas::dbt_types::RelationType;
     use dbt_schemas::schemas::common::ResolvedQuoting;
+
+    fn timestamp_bound_table(kind: &str, value: Option<(i64, u32, i32)>) -> dbt_agate::AgateTable {
+        use arrow_array::{
+            ArrayRef, FixedSizeListArray, Int32Array, Int64Array, RecordBatch, StructArray,
+            UInt32Array,
+        };
+        use arrow_schema::{DataType, Field};
+
+        let mut fields = vec![
+            Field::new("epoch_second", DataType::Int64, true),
+            Field::new("nano_of_second", DataType::UInt32, true),
+        ];
+        let mut columns: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from(vec![value.map(|value| value.0)])),
+            Arc::new(UInt32Array::from(vec![value.map(|value| value.1)])),
+        ];
+        if kind == "timestamp_tz" {
+            fields.push(Field::new("offset_seconds", DataType::Int32, true));
+            columns.push(Arc::new(Int32Array::from(vec![value.map(|value| value.2)])));
+        }
+        let values = Arc::new(StructArray::new(fields.into(), columns, None));
+        let timestamp = FixedSizeListArray::new(
+            Arc::new(Field::new(
+                format!("{kind}:9"),
+                values.data_type().clone(),
+                true,
+            )),
+            1,
+            values,
+            Some(arrow::buffer::NullBuffer::from(vec![value.is_some()])),
+        );
+        let batch =
+            RecordBatch::try_from_iter([("last_modified", Arc::new(timestamp) as ArrayRef)])
+                .unwrap();
+        dbt_agate::AgateTable::from_record_batch(Arc::new(batch))
+    }
+
+    #[test]
+    fn override_timestamp_bound_keeps_full_range_and_nulls() {
+        let datetime = chrono::NaiveDate::from_ymd_opt(2500, 1, 2)
+            .unwrap()
+            .and_hms_nano_opt(3, 4, 5, 123_456_789)
+            .unwrap()
+            .and_utc();
+        let table = timestamp_bound_table(
+            "timestamp_ntz",
+            Some((datetime.timestamp(), 123_456_789, 0)),
+        );
+        assert_eq!(
+            first_timestamp_millis(&table, "db.raw.source").unwrap(),
+            Some(datetime.timestamp_millis())
+        );
+        let table = timestamp_bound_table("timestamp_ntz", None);
+        assert_eq!(
+            first_timestamp_millis(&table, "db.raw.source").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn override_timestamp_bound_uses_instant_for_offset_values() {
+        for kind in ["timestamp_ltz", "timestamp_tz"] {
+            let table = timestamp_bound_table(kind, Some((-1, 123_456_789, 19_800)));
+            assert_eq!(
+                first_timestamp_millis(&table, "db.raw.source").unwrap(),
+                Some(-877)
+            );
+        }
+    }
 
     fn make_relation() -> Arc<dyn BaseRelation> {
         relation_named("users")

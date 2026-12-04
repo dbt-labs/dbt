@@ -197,6 +197,9 @@ pub enum ErrorCode {
     /// the body), and analysis could not bind its body to infer one, so calls
     /// to it cannot be typed.
     FunctionReturnTypeNotInferred = 1167,
+    /// Selected nodes on a non-default adapter without static analysis, and their downstream
+    /// nodes, are off.
+    StaticAnalysisUnsupportedAdapter = 1171,
 
     // Network/HTTP [1200–1249]
     NetworkError = 1200,
@@ -244,6 +247,7 @@ pub enum ErrorCode {
     BridgeConfig = 1318,
     /// The Bridge service failed internally (SQLSTATE `XXR*`).
     BridgeInternal = 1319,
+    BigqueryTimeoutSecondsNotEnforced = 1320,
 
     // Execution/runtime [1400–1449]
     PlannerFailed = 1400,
@@ -274,6 +278,13 @@ pub enum ErrorCode {
     /// no longer matched the owner that ran it; a reclaim already overwrote
     /// it, so the write would have clobbered the new owner's own result.
     StateStopRejected = 1414,
+    /// A NO-OP's post-hook modified the target table, but the stored
+    /// last-modified was not refreshed because the node has a lag tolerance;
+    /// the node will be rebuilt on the next run.
+    StatePostHookSkippedMetadataUpdate = 1415,
+    /// dbt State could not list the files of a Snowflake stage that a model
+    /// reads, so the stage is treated as modified.
+    StateStageListFailed = 1421,
     /// A unit test running under local compute calls a project function that
     /// local compute cannot execute (a non-SQL language, a non-scalar kind,
     /// overloads, or dependencies on other functions or relations).
@@ -311,6 +322,8 @@ pub enum ErrorCode {
     SelectionOverrideSkipped = 1604,
     /// The nodes actually reported by the run differ from the externally supplied node set.
     SelectionOverrideDivergence = 1605,
+    /// `--empty` could not make a model's SQL read zero rows, so the model was not run.
+    EmptyRewriteFailed = 1606,
 
     // --------------------------------------------------------------------------------------------
     // Checks
@@ -458,15 +471,9 @@ pub enum ErrorCode {
     ExperimentalError = 1900,
     /// A warning an experimental reported. Experimentals never report under any other code.
     ExperimentalWarning = 1901,
-    /// A project gives entries or paths to a reserved experimental type whose experimental is off,
-    /// or that this dbt doesn't have. dbt ignores them.
+    /// A properties file has a top-level key of a kind of node whose feature flag is off. dbt
+    /// ignores what is under it.
     ExperimentalNotEnabled = 1902,
-    /// A project gives entries or paths to an experimental type no one reserved. dbt ignores them.
-    UnknownExperimental = 1903,
-    /// An `experimental-paths` entry overlaps a directory dbt reads, or another experimental's.
-    ExperimentalPathOverlap = 1904,
-    /// An `experimental-paths` entry resolves outside the project that declared it. dbt skips it.
-    ExperimentalPathEscapesProject = 1905,
 
     // --------------------------------------------------------------------------------------------
     // Local execution
@@ -491,12 +498,18 @@ pub enum ErrorCode {
     /// A column whose relation `--infer-schemas` inferred matches more than one
     /// candidate relation, so column lineage through it is incomplete.
     AmbiguousInferredColumn = 3501,
+    /// Column lineage has no rule for a plan node or expression in a node's plan, so that
+    /// node gets no lineage.
+    UnsupportedLineagePlan = 3502,
 
     // --------------------------------------------------------------------------------------------
     // SQL frontend library
     /// The SQL frontend library could not be loaded, or does not speak a
     /// protocol this dbt does.
     FrontendLibraryUnavailable = 3600,
+    /// The settings ask to call the SQL frontend directly, and this dbt is
+    /// built without it: it reaches the frontend only through the library.
+    FrontendNotLinked = 3601,
 
     InvalidDialect = 8998,
     RuntimeError = 8999,
@@ -562,6 +575,14 @@ impl ErrorCode {
 
     pub fn is_bug(&self) -> bool {
         (*self as u16) >= (Self::NotSupported as u16)
+    }
+
+    /// Whether this code is a cancelled operation or task rather than a failure.
+    pub fn is_cancellation(&self) -> bool {
+        matches!(
+            self,
+            ErrorCode::OperationCanceled | ErrorCode::TaskCancelled
+        )
     }
 
     pub fn is_frontend(&self) -> bool {
@@ -804,6 +825,22 @@ mod tests {
         assert_eq!(
             ErrorCode::StateStopRejected.name_and_code(),
             "StateStopRejected (dbt1414)"
+        );
+    }
+
+    #[test]
+    fn state_post_hook_skipped_metadata_update_renders_name_and_code() {
+        assert_eq!(
+            ErrorCode::StatePostHookSkippedMetadataUpdate.name_and_code(),
+            "StatePostHookSkippedMetadataUpdate (dbt1415)"
+        );
+    }
+
+    #[test]
+    fn state_stage_list_failed_renders_name_and_code() {
+        assert_eq!(
+            ErrorCode::StateStageListFailed.name_and_code(),
+            "StateStageListFailed (dbt1421)"
         );
     }
 
