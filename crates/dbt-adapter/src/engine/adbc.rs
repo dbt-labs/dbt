@@ -159,7 +159,7 @@ pub struct AdbcEngine {
     quoting: ResolvedQuoting,
     /// Query comment config
     query_comment: QueryCommentConfig,
-    /// Retry policy for transient query-execution errors (Redshift-only).
+    /// Retry policy for transient query-execution errors.
     query_retry_policy: QueryRetryPolicy,
     /// Type operations (e.g. parsing, formatting) for the dialect this engine is for
     pub type_ops: Arc<dyn TypeOps>,
