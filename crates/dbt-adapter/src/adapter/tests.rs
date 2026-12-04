@@ -996,6 +996,7 @@ mod execute_inner_txn {
     };
     use crate::engine::query_comment::QueryCommentConfig;
     use crate::engine::{AdapterEngine, AdbcEngine, execute_query_with_retry};
+    use crate::response::AdapterResponse;
     use crate::sql_types::DefaultTypeOps;
     use crate::stmt_splitter::DefaultStmtSplitter;
     use dbt_schemas::schemas::relations::SNOWFLAKE_RESOLVED_QUOTING;
@@ -1026,6 +1027,8 @@ mod execute_inner_txn {
         Ok,
         /// The statement is rejected with this SQLSTATE.
         Fail(&'static [u8; 5]),
+        /// The statement is rejected with this vendor code.
+        FailVendorCode(i32),
         /// The statement is accepted but reading its result fails.
         StreamFail,
     }
@@ -1033,7 +1036,11 @@ mod execute_inner_txn {
     #[derive(Default)]
     struct Session {
         executed: Vec<String>,
+        /// How many statements the connection made.
+        statements: usize,
         execute_update_calls: usize,
+        /// Keys passed to `Statement::get_option_string`, in call order.
+        get_option_string_calls: Vec<OptionStatement>,
         discarded: bool,
         script: VecDeque<Step>,
     }
@@ -1041,6 +1048,12 @@ mod execute_inner_txn {
     fn scripted_error(sqlstate: &[u8; 5]) -> Error {
         let mut err = Error::with_message_and_status("boom", Status::Internal);
         err.sqlstate = sqlstate.map(|b| b as _);
+        err
+    }
+
+    fn vendor_code_error(vendor_code: i32) -> Error {
+        let mut err = Error::with_message_and_status("boom", Status::IO);
+        err.vendor_code = vendor_code;
         err
     }
 
@@ -1085,6 +1098,7 @@ mod execute_inner_txn {
                     schema,
                 ))),
                 Step::Fail(sqlstate) => Err(scripted_error(sqlstate)),
+                Step::FailVendorCode(code) => Err(vendor_code_error(code)),
                 Step::StreamFail => Ok(Box::new(FailingReader(schema))),
             }
         }
@@ -1096,6 +1110,14 @@ mod execute_inner_txn {
 
         fn set_option(&mut self, _key: OptionStatement, _value: OptionValue) -> Result<()> {
             Ok(())
+        }
+
+        fn get_option_string(&self, key: OptionStatement) -> Result<String> {
+            // Records the key, so a test can check which options were read.
+            let mut session = self.session.lock().unwrap();
+            session.get_option_string_calls.push(key);
+            // XXX: a mechanism to script the return value can be implemented if a test needs it
+            Ok("a random string".to_string())
         }
 
         fn cancel(&mut self) -> Result<()> {
@@ -1117,6 +1139,7 @@ mod execute_inner_txn {
             }
             match session.script.pop_front() {
                 Some(Step::Fail(sqlstate)) => Err(scripted_error(sqlstate)),
+                Some(Step::FailVendorCode(code)) => Err(vendor_code_error(code)),
                 _ => Ok(Some(0)),
             }
         }
@@ -1139,6 +1162,7 @@ mod execute_inner_txn {
 
     impl Connection for ScriptedConnection {
         fn new_statement(&mut self) -> Result<Box<dyn Statement>> {
+            self.0.lock().unwrap().statements += 1;
             Ok(Box::new(ScriptedStatement {
                 session: Arc::clone(&self.0),
                 sql: String::new(),
@@ -1213,12 +1237,28 @@ mod execute_inner_txn {
     /// Runs `sql` through `execute_inner` on a fresh [`ScriptedConnection`] and returns the result
     /// together with the connection's final state.
     fn run(sql: &str) -> (AdapterResult<()>, Session) {
-        run_on(snowflake_engine(), sql)
+        let (result, session) = run_on(snowflake_engine(), sql);
+        (result.map(|_| ()), session)
     }
 
-    fn run_on(engine: Arc<dyn AdapterEngine>, sql: &str) -> (AdapterResult<()>, Session) {
+    fn run_on(
+        engine: Arc<dyn AdapterEngine>,
+        sql: &str,
+    ) -> (AdapterResult<AdapterResponse>, Session) {
+        run_scripted(engine, sql, &[])
+    }
+
+    /// Like [`run_on`], with the connection following `script`.
+    fn run_scripted(
+        engine: Arc<dyn AdapterEngine>,
+        sql: &str,
+        script: &[Step],
+    ) -> (AdapterResult<AdapterResponse>, Session) {
         let adapter = AdapterImpl::new(Arc::clone(&engine), None);
-        let session = Arc::new(Mutex::new(Session::default()));
+        let session = Arc::new(Mutex::new(Session {
+            script: script.iter().copied().collect(),
+            ..Session::default()
+        }));
         drop_thread_local_connection();
         let mut conn = ConnectionGuard::new(Box::new(ScriptedConnection(Arc::clone(&session))));
         let result = adapter.execute_inner(
@@ -1236,7 +1276,7 @@ mod execute_inner_txn {
         drop(conn);
         let mut session = std::mem::take(&mut *session.lock().unwrap());
         session.discarded = !tlocal_slot_occupied();
-        (result.map(|_| ()), session)
+        (result.map(|(response, _)| response), session)
     }
 
     #[test]
@@ -1338,8 +1378,38 @@ mod execute_inner_txn {
         let engine = engine_with(AdapterType::ClickHouse, false, &[]);
         let (result, session) = run_on(engine, "select 1");
 
-        assert!(result.is_ok());
+        let response = result.expect("the statement should succeed");
         assert_eq!(session.execute_update_calls, 1);
+        assert_eq!(
+            session.get_option_string_calls,
+            [OptionStatement::Other(
+                dbt_adbc::clickhouse::QUERY_ID.to_string()
+            )]
+        );
+        assert_eq!(response.query_id().as_deref(), Some("a random string"));
+    }
+
+    #[test]
+    fn lake_compute_retries_execute_on_the_same_statement() {
+        let engine = engine_with(AdapterType::LakeCompute, false, &[]);
+        // 5003: the connection to the API was lost.
+        let (result, session) = run_scripted(engine, "select 1", &[Step::FailVendorCode(5003)]);
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(session.executed, ["select 1", "select 1"]);
+        assert_eq!(
+            session.statements, 1,
+            "a new statement would submit the query again"
+        );
+    }
+
+    #[test]
+    fn lake_compute_does_not_retry_an_unknown_submission_outcome() {
+        let engine = engine_with(AdapterType::LakeCompute, false, &[]);
+        let (result, session) = run_scripted(engine, "select 1", &[Step::FailVendorCode(5006)]);
+
+        assert!(result.is_err());
+        assert_eq!(session.executed, ["select 1"]);
     }
 
     const USE_TRANSACTIONS: &str = "redshift_use_transactions";
@@ -1532,6 +1602,7 @@ mod execute_inner_txn {
 
         assert!(result.is_err());
         assert_eq!(session.executed, [RETRYABLE_SQL, RETRYABLE_SQL]);
+        assert_eq!(session.statements, 2, "each attempt makes a new statement");
     }
 
     /// What [`run_bridge`] observed.

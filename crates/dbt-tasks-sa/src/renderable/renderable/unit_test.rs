@@ -5742,7 +5742,7 @@ mod tests {
         assert_contains!(result, "UNNEST");
         assert_contains!(result, "STRUCT");
         assert_contains!(result, "CAST(1 AS INT64) AS id");
-        assert_contains!(result, "CAST('Alice' AS STRING) AS name");
+        assert_contains!(result, "CAST('''Alice''' AS STRING) AS name");
         assert_contains!(result, "CAST(true AS BOOL) AS active");
     }
 
@@ -5772,7 +5772,7 @@ mod tests {
         .unwrap();
         assert_contains!(result, "UNNEST");
         assert_contains!(result, "CAST(NULL AS INT64) AS id");
-        assert_contains!(result, "CAST('Test' AS STRING) AS description");
+        assert_contains!(result, "CAST('''Test''' AS STRING) AS description");
     }
 
     #[test]
@@ -5858,10 +5858,10 @@ mod tests {
         )
         .unwrap();
         // Should use appropriate BigQuery types
-        assert_contains!(result, "CAST('2023-01-01' AS DATE) AS date_col");
+        assert_contains!(result, "CAST('''2023-01-01''' AS DATE) AS date_col");
         assert_contains!(
             result,
-            "CAST('2023-01-01 12:00:00' AS DATETIME) AS timestamp_col"
+            "CAST('''2023-01-01 12:00:00''' AS DATETIME) AS timestamp_col"
         );
         assert_contains!(result, "CAST(3.15 AS FLOAT64) AS float_col");
     }
@@ -5909,13 +5909,13 @@ mod tests {
         .unwrap();
 
         for expected in [
-            "CAST('2026-01-01 00:00:00+00:00' AS TIMESTAMP) AS event_timestamp",
-            "CAST('2026-01-01 00:00:00' AS DATETIME) AS local_datetime",
+            "CAST('''2026-01-01 00:00:00+00:00''' AS TIMESTAMP) AS event_timestamp",
+            "CAST('''2026-01-01 00:00:00''' AS DATETIME) AS local_datetime",
             "CAST(42 AS INT64) AS event_id",
-            "CAST('created' AS STRING) AS event_name",
-            "CAST('12.34' AS NUMERIC) AS amount",
+            "CAST('''created''' AS STRING) AS event_name",
+            "CAST('''12.34''' AS NUMERIC) AS amount",
             "CAST([CAST(1 AS INT64), CAST(2 AS INT64)] AS ARRAY<INT64>) AS tag_ids",
-            "CAST(STRUCT(CAST(7 AS INT64) AS id, CAST('alice' AS STRING) AS name) AS STRUCT<id INT64, name STRING>) AS actor",
+            "CAST(STRUCT(CAST(7 AS INT64) AS id, CAST('''alice''' AS STRING) AS name) AS STRUCT<id INT64, name STRING>) AS actor",
         ] {
             assert_contains!(result, expected);
         }
@@ -5931,7 +5931,7 @@ mod tests {
             (YmlValue::null(), "NULL"),
             (
                 YmlValue::string("[2026-01-01, 2026-02-01)".to_string()),
-                "'[2026-01-01, 2026-02-01)'",
+                "'''[2026-01-01, 2026-02-01)'''",
             ),
         ] {
             let rows = vec![BTreeMap::from([("period".to_string(), value)])];
@@ -6018,7 +6018,7 @@ mod tests {
         );
         assert_contains!(
             result,
-            "CAST('2026-01-01 00:00:00+00' AS TIMESTAMP) AS created_at"
+            "CAST('''2026-01-01 00:00:00+00''' AS TIMESTAMP) AS created_at"
         );
         assert_contains!(
             result,
@@ -6095,18 +6095,21 @@ mod tests {
             )
             .unwrap();
 
-            assert_contains!(result, "CAST('123456789.123456789' AS NUMERIC) AS amount");
             assert_contains!(
                 result,
-                "CAST('1.12345678901234567890' AS BIGNUMERIC) AS wide_amount"
+                "CAST('''123456789.123456789''' AS NUMERIC) AS amount"
             );
             assert_contains!(
                 result,
-                "CAST('2026-01-01 00:00:00+00' AS TIMESTAMP) AS item_value"
+                "CAST('''1.12345678901234567890''' AS BIGNUMERIC) AS wide_amount"
             );
             assert_contains!(
                 result,
-                "CAST('2.12345678901234567890' AS BIGNUMERIC) AS amount"
+                "CAST('''2026-01-01 00:00:00+00''' AS TIMESTAMP) AS item_value"
+            );
+            assert_contains!(
+                result,
+                "CAST('''2.12345678901234567890''' AS BIGNUMERIC) AS amount"
             );
             assert_contains!(
                 result,
@@ -6149,10 +6152,10 @@ mod tests {
         )
         .unwrap();
 
-        // Should generate: SELECT CAST(1 AS BIGINT) AS id, CAST('Alice' AS VARCHAR) AS name, CAST(true AS BOOLEAN) AS active
+        // Should generate: SELECT CAST(1 AS BIGINT) AS id, CAST('''Alice''' AS VARCHAR) AS name, CAST(true AS BOOLEAN) AS active
         assert!(result.starts_with("SELECT"));
         assert_contains!(result, "CAST(1 AS BIGINT) AS id");
-        assert_contains!(result, "CAST('Alice' AS VARCHAR) AS name");
+        assert_contains!(result, "CAST('''Alice''' AS VARCHAR) AS name");
         assert_contains!(result, "CAST(true AS BOOLEAN) AS active");
         assert!(!result.contains("UNION ALL")); // Single row shouldn't have UNION ALL
         assert!(!result.contains("VALUES")); // No VALUES clause
@@ -6200,11 +6203,11 @@ mod tests {
 
         // Verify each row's data is present
         assert_contains!(result, "CAST(1 AS BIGINT) AS id");
-        assert_contains!(result, "CAST('Alice' AS VARCHAR) AS name");
+        assert_contains!(result, "CAST('''Alice''' AS VARCHAR) AS name");
         assert_contains!(result, "CAST(2 AS BIGINT) AS id");
-        assert_contains!(result, "CAST('Bob' AS VARCHAR) AS name");
+        assert_contains!(result, "CAST('''Bob''' AS VARCHAR) AS name");
         assert_contains!(result, "CAST(3 AS BIGINT) AS id");
-        assert_contains!(result, "CAST('Charlie' AS VARCHAR) AS name");
+        assert_contains!(result, "CAST('''Charlie''' AS VARCHAR) AS name");
 
         // Verify structure: each SELECT should be on its own line with UNION ALL between
         let lines: Vec<&str> = result.split('\n').collect();
@@ -6313,7 +6316,7 @@ mod tests {
         );
         assert_contains!(
             result,
-            "CAST(NULL AS BIGINT) AS id, CAST('Bob' AS VARCHAR) AS name"
+            "CAST(NULL AS BIGINT) AS id, CAST('''Bob''' AS VARCHAR) AS name"
         );
         assert_contains!(result, "UNION ALL");
     }
@@ -6347,8 +6350,8 @@ mod tests {
         .unwrap();
 
         // "null" type should be converted to "varchar"
-        assert_contains!(result, "CAST('test' AS varchar) AS nullable_col");
-        assert!(!result.contains("CAST('test' AS null)"));
+        assert_contains!(result, "CAST('''test''' AS varchar) AS nullable_col");
+        assert!(!result.contains("CAST('''test''' AS null)"));
     }
 
     #[test]
@@ -6649,7 +6652,7 @@ mod tests {
         );
         assert_contains!(
             result,
-            "CAST(STRUCT(CAST('bar' AS string) AS foo) AS STRUCT<foo string>) AS object_col",
+            "CAST(STRUCT(CAST('''bar''' AS string) AS foo) AS STRUCT<foo string>) AS object_col",
             "object_col should use typed STRUCT with AS aliases"
         );
         assert_contains!(
@@ -6701,7 +6704,7 @@ mod tests {
 
         assert_contains!(
             result,
-            "STRUCT(CAST('A' AS string) AS field1, CAST(1 AS int64) AS field2)",
+            "STRUCT(CAST('''A''' AS string) AS field1, CAST(1 AS int64) AS field2)",
             "a mapping fixture must render as STRUCT(...) with typed fields"
         );
     }
@@ -6751,7 +6754,7 @@ mod tests {
         );
         assert_contains!(
             result,
-            "CAST('hello' AS string) AS name",
+            "CAST('''hello''' AS string) AS name",
             "plain string values must remain quoted"
         );
     }

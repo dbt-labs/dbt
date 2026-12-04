@@ -597,6 +597,16 @@ impl DbtState {
             BTreeMap::new()
         }
     }
+
+    /// The flags of `user_settings.yml` with the root project's `flags:` over them.
+    pub fn flags_with_user_settings(&self) -> BTreeMap<String, minijinja::Value> {
+        let mut flags = crate::schemas::UserSettings::load()
+            .flags
+            .map(crate::schemas::serde::yml_value_to_minijinja_map)
+            .unwrap_or_default();
+        flags.extend(self.root_project_flags());
+        flags
+    }
 }
 
 impl fmt::Display for DbtState {

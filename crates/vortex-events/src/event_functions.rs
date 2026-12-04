@@ -1,6 +1,7 @@
 use dbt_common::collections::SccHashMap;
 use dbt_common::io_args::StaticAnalysisKind;
 use dbt_common::telemetry_command::TelemetryCommand;
+use dbt_common::tracing::invocation::with_invocation;
 use dbt_common::{
     DiscreteEventEmitter, FsResult,
     stats::{ExecutionMetrics, NodeStatus, Stat},
@@ -12,8 +13,8 @@ use dbt_schemas::{
     state::ResolverState,
 };
 use proto_rust::v1::public::events::fusion::{
-    AdapterInfo, AdapterInfoV2, Invocation, InvocationEnv, Login, PackageInstall, ResourceCounts,
-    RunCheck, RunModel, StaticAnalysisInvocation,
+    AdapterInfo, AdapterInfoV2, FlagUsage, Invocation, InvocationEnv, InvocationUsage, Login,
+    PackageInstall, ResourceCounts, RunCheck, RunModel, StaticAnalysisInvocation,
 };
 pub use proto_rust::v1::public::events::fusion::{LoginErrorCode, LoginType};
 use proto_rust::v1::public::fields::core_types::ObservabilityMetric;
@@ -444,6 +445,34 @@ pub fn package_install_event(invocation_id: String, name: String, version: Strin
         version,
         // This field is a toggle to enable enrichment of the message by the Vortex service.
         enrichment: None,
+        common_context: None,
+    };
+
+    let _ = log_proto(message);
+}
+
+/// Sends the flags that the Invocation span carries. Nothing is sent for an invocation that
+/// did not parse a command line, since its span has no flags.
+pub fn invocation_usage_event(invocation_id: String) {
+    let Some(flags) = with_invocation(|invocation| {
+        invocation
+            .flags
+            .iter()
+            .map(|flag| FlagUsage {
+                name: flag.name.clone(),
+                value: flag.value.clone(),
+                user_set: flag.user_set,
+            })
+            .collect::<Vec<_>>()
+    })
+    .filter(|flags| !flags.is_empty()) else {
+        return;
+    };
+
+    let message = InvocationUsage {
+        event_id: Uuid::new_v4().to_string(),
+        invocation_id,
+        flags,
         common_context: None,
     };
 

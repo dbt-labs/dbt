@@ -17,15 +17,17 @@ use crate::auth::OAuthTokenSource;
 use crate::auth::browser_flow::is_retryable_token_error;
 use crate::proto::query_cache::{
     CloneRequest, CloneResponse, ConfirmExecutionRequest, ConfirmExecutionResponse,
-    GetExplainMessagesRequest, GetExplainMessagesResponse, GetUpstreamDependencyChangesRequest,
+    ExtractTableReferencesRequest, ExtractTableReferencesResponse, GetExplainMessagesRequest,
+    GetExplainMessagesResponse, GetUpstreamDependencyChangesRequest,
     GetUpstreamDependencyChangesResponse, RecordExecutionsRequest, RecordExecutionsResponse,
     ResolveDeferredRelationsRequest, SelectorRequest, SelectorResponse, SubmitEnrichedSqlRequest,
     SubmitSqlResponse, SubmitSqlSpeculativeResponse, SubmitTelemetryBatchRequest,
     SubmitTelemetryBatchResponse, SubmitValuesRequest, ValidateClientVersionRequest,
     client_validation_client::ClientValidationClient, execution_client::ExecutionClient,
     explain_client::ExplainClient, selector_service_client::SelectorServiceClient,
-    sql_client::SqlClient,
+    sql_analysis_client::SqlAnalysisClient, sql_client::SqlClient,
 };
+use crate::proto::query_cache::{UpdateExecutionMetadataRequest, UpdateExecutionMetadataResponse};
 use crate::proto::query_cache::{client_telemetry_client::ClientTelemetryClient, clone_client};
 use crate::service_config::{RunCacheServiceConfig, RunCacheServiceConfigError};
 
@@ -399,11 +401,26 @@ pub trait RunCacheServiceClient: Send + Sync {
     ) -> Result<HashMap<String, String>, RunCacheServiceError> {
         Err(RunCacheServiceError::Disabled)
     }
+
+    async fn update_execution_metadata(
+        &self,
+        _request: UpdateExecutionMetadataRequest,
+    ) -> Result<UpdateExecutionMetadataResponse, RunCacheServiceError> {
+        Err(RunCacheServiceError::Disabled)
+    }
+
+    async fn extract_table_references(
+        &self,
+        _request: ExtractTableReferencesRequest,
+    ) -> Result<ExtractTableReferencesResponse, RunCacheServiceError> {
+        Err(RunCacheServiceError::Disabled)
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct GrpcRunCacheServiceClient {
     sql: SqlClient<Channel>,
+    sql_analysis: SqlAnalysisClient<Channel>,
     clone: clone_client::CloneClient<Channel>,
     execution: ExecutionClient<Channel>,
     client_telemetry: ClientTelemetryClient<Channel>,
@@ -449,6 +466,7 @@ impl GrpcRunCacheServiceClient {
 
         Ok(Self {
             sql: SqlClient::new(channel.clone()),
+            sql_analysis: SqlAnalysisClient::new(channel.clone()),
             clone: clone_client::CloneClient::new(channel.clone()),
             execution: ExecutionClient::new(channel.clone()),
             client_telemetry: ClientTelemetryClient::new(channel.clone()),
@@ -710,6 +728,38 @@ impl RunCacheServiceClient for GrpcRunCacheServiceClient {
                 self.state_selector
                     .clone()
                     .get_state_selection(request)
+                    .await,
+            )
+        })
+        .await
+    }
+
+    async fn update_execution_metadata(
+        &self,
+        request: UpdateExecutionMetadataRequest,
+    ) -> Result<UpdateExecutionMetadataResponse, RunCacheServiceError> {
+        self.with_retry(|| async {
+            let request = self.attach(Request::new(request.clone())).await?;
+            self.response(
+                self.execution
+                    .clone()
+                    .update_execution_metadata(request)
+                    .await,
+            )
+        })
+        .await
+    }
+
+    async fn extract_table_references(
+        &self,
+        request: ExtractTableReferencesRequest,
+    ) -> Result<ExtractTableReferencesResponse, RunCacheServiceError> {
+        self.with_retry(|| async {
+            let request = self.attach(Request::new(request.clone())).await?;
+            self.response(
+                self.sql_analysis
+                    .clone()
+                    .extract_table_references(request)
                     .await,
             )
         })
@@ -1002,6 +1052,7 @@ mod tests {
         let channel = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
         GrpcRunCacheServiceClient {
             sql: SqlClient::new(channel.clone()),
+            sql_analysis: SqlAnalysisClient::new(channel.clone()),
             clone: clone_client::CloneClient::new(channel.clone()),
             execution: ExecutionClient::new(channel.clone()),
             client_telemetry: ClientTelemetryClient::new(channel.clone()),
