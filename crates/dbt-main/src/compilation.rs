@@ -2083,15 +2083,17 @@ impl DbtProjectCompilation {
 
             // Log and record the failure here. Returning it would skip this result,
             // and the caller would then mark every selected node as a compilation error.
-            let (display_text, status) = match rendered {
-                Ok(display_text) => (Some(display_text), NodeStatus::Succeeded),
+            // The result carries the error text, as a failed node's result does.
+            let (display_text, status, message) = match rendered {
+                Ok(display_text) => (Some(display_text), NodeStatus::Succeeded, None),
                 Err(err) => {
+                    let message = err.to_string();
                     emit_error_log_from_fs_error(*err);
-                    (None, NodeStatus::Errored)
+                    (None, NodeStatus::Errored, Some(message))
                 }
             };
 
-            let stat = Stat::new(unique_id, start, None, status, None, 1);
+            let stat = Stat::new(unique_id, start, None, status, message, 1);
 
             if let Some(display_text) = display_text
                 && arg.io.should_show(ShowOptions::Data)
