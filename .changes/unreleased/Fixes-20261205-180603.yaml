@@ -1,0 +1,7 @@
+kind: Fixes
+body: Keep a unit test fixture value of "null" in any case as text in a string column, as dbt Core does, instead of rendering it as SQL NULL
+time: 2026-12-05T18:06:04.132601+05:30
+custom:
+    author: SAMARTHJAISWAL
+    issue: "17397"
+    project: dbt-core
