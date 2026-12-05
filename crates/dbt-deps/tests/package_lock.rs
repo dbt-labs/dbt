@@ -53,7 +53,7 @@ async fn a_read_only_lockfile_preserves_the_installed_packages() {
     );
     assert_eq!(fs::read(&lock).unwrap(), old_lock);
     assert_eq!(fs::read_to_string(&installed).unwrap(), first_revision);
-    // No new package, backup or scratch dir is left behind.
+    // No new package or scratch dir is left behind.
     assert_eq!(installed_entries(&project), ["git_pkg"]);
 
     project.try_deps(true).await.unwrap();

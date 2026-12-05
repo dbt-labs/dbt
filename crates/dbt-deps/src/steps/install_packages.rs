@@ -9,12 +9,12 @@ use dbt_common::{ErrorCode, FsError, FsResult, constants::DBT_PACKAGES_LOCK_FILE
 use dbt_schemas::schemas::packages::{DbtPackageLock, DbtPackagesLock};
 use dbt_telemetry::DepsAllPackagesInstalled;
 use dbt_yaml::Verbatim;
-use tempfile::{NamedTempFile, TempDir};
+use tempfile::NamedTempFile;
 
 use crate::context::DepsOperationContext;
 use crate::package_installer::StagedPackage;
 use crate::package_listing::{PackageListing, UnpinnedPackage};
-use crate::utils::{make_tempdir, max_resolve_concurrency, scrub_secret_env_vars};
+use crate::utils::{max_resolve_concurrency, scrub_secret_env_vars};
 
 fn package_lock_needs_scrub(package: &DbtPackageLock) -> bool {
     match package {
@@ -48,8 +48,9 @@ fn scrub_package_lock_for_file(dbt_packages_lock: &mut DbtPackagesLock) {
 }
 
 /// Installs each locked package into its own scratch dir under `packages_install_path`,
-/// then moves each package out of its scratch dir to `<packages_install_path>/<name>`.
-/// Keep the previous packages until their replacements and the new lockfile are published.
+/// stages the new `package-lock.yml`, then moves each package out of its scratch dir to
+/// `<packages_install_path>/<name>` and commits the lockfile.
+/// A failed download or unwritable lockfile leaves the previous packages and `package-lock.yml` unchanged.
 pub async fn install_packages(
     ctx: &DepsOperationContext<'_>,
     dbt_packages_lock: &DbtPackagesLock,
@@ -111,14 +112,19 @@ pub async fn install_packages(
     }
 
     let packages_lock_path = ctx.io.in_dir.join(DBT_PACKAGES_LOCK_FILE);
-    publish_packages(
-        &staged,
-        packages_install_path,
-        &packages_lock_path,
-        &package_lock_str,
-    )?;
+    let lockfile =
+        StagedLockfile::new(&packages_lock_path, &package_lock_str).map_err(lock_write_error)?;
 
-    let installed: HashSet<_> = staged.into_iter().map(|package| package.name).collect();
+    let mut installed = HashSet::new();
+    for package in staged {
+        let target = packages_install_path.join(&package.name);
+        remove_entry(&target)?;
+        stdfs::rename(&package.path, &target)?;
+        installed.insert(package.name);
+    }
+
+    // The new packages are in place, so the lock now describes them.
+    lockfile.commit().map_err(lock_write_error)?;
 
     // Remove packages the lock no longer lists, and scratch dirs left by a killed install.
     for entry in stdfs::read_dir(packages_install_path)? {
@@ -136,103 +142,11 @@ pub async fn install_packages(
     Ok(())
 }
 
-/// Moves the staged packages into place and publishes the lockfile that describes them.
-///
-/// The lockfile is written to a temporary file before any package moves, so a lockfile
-/// that can't be written leaves `packages_install_path` untouched. If a package move or
-/// the final rename of the lockfile fails, the previous packages are restored.
-fn publish_packages(
-    staged: &[StagedPackage],
-    packages_install_path: &Path,
-    lock_path: &Path,
-    lock_contents: &str,
-) -> FsResult<()> {
-    let lockfile = StagedLockfile::new(lock_path, lock_contents).map_err(lock_write_error)?;
-    let backups = make_tempdir(Some(packages_install_path))?;
-    let mut replacements = Vec::with_capacity(staged.len());
-    swap_in(
-        staged,
-        packages_install_path,
-        backups.path(),
-        &mut replacements,
-    )
-    .and_then(|()| lockfile.commit().map_err(lock_write_error))
-    .map_err(|error| roll_back(replacements, backups, error))
-}
-
 fn lock_write_error(error: io::Error) -> Box<FsError> {
     fs_err!(
         ErrorCode::IoError,
         "Failed to write package-lock.yml file: {error}"
     )
-}
-
-/// A package moved to `target`, and where the package it replaced was backed up.
-struct Replacement {
-    target: PathBuf,
-    previous: Option<PathBuf>,
-}
-
-/// Moves each staged package to `<packages_install_path>/<name>`, first moving any
-/// package already there into `backups`. Records every move in `replacements`.
-fn swap_in(
-    staged: &[StagedPackage],
-    packages_install_path: &Path,
-    backups: &Path,
-    replacements: &mut Vec<Replacement>,
-) -> FsResult<()> {
-    for (index, package) in staged.iter().enumerate() {
-        let target = packages_install_path.join(&package.name);
-        // The index keeps the backup names unique if two packages share a name.
-        let previous = back_up(&target, backups.join(format!("{index}-{}", package.name)))?;
-        // Record the move before checking it, so a failed move still restores the backup.
-        let moved = stdfs::rename(&package.path, &target);
-        replacements.push(Replacement { target, previous });
-        moved?;
-    }
-    Ok(())
-}
-
-/// Moves `target` to `backup`, and returns `None` if there's nothing at `target`.
-fn back_up(target: &Path, backup: PathBuf) -> FsResult<Option<PathBuf>> {
-    match fs::rename(target, &backup) {
-        Ok(()) => Ok(Some(backup)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(fs_err!(
-            ErrorCode::IoError,
-            "Failed to back up package '{}': {error}",
-            target.display()
-        )),
-    }
-}
-
-/// Undoes `replacements` in reverse order and returns `error`. If a package can't be
-/// restored, keeps `backups` and adds its location to the error.
-fn roll_back(
-    replacements: Vec<Replacement>,
-    backups: TempDir,
-    error: Box<FsError>,
-) -> Box<FsError> {
-    let mut restore_error = None;
-    for Replacement { target, previous } in replacements.into_iter().rev() {
-        let restored = remove_entry(&target).and_then(|()| match previous {
-            Some(backup) => stdfs::rename(backup, target),
-            None => Ok(()),
-        });
-        if let Err(e) = restored {
-            restore_error.get_or_insert(e);
-        }
-    }
-    let Some(restore_error) = restore_error else {
-        return error;
-    };
-    // The backups are inside the install path, which the next `dbt deps` cleans up.
-    let backup_path = backups.keep();
-    Box::new(error.with_chained_errors(fs_err!(
-        ErrorCode::IoError,
-        "Failed to restore the previous packages. Copy them from '{}' before running dbt deps again, which deletes that directory: {restore_error}",
-        backup_path.display()
-    )))
 }
 
 /// The new lockfile, written beside the old one and published by rename, so a failed
@@ -354,140 +268,63 @@ async fn install_packages_concurrent(
 mod tests {
     use super::*;
 
-    /// An install dir holding `old_pkg` at "v1", and a lockfile beside it.
-    struct Fixture {
-        _root: TempDir,
-        install_path: PathBuf,
-        lock_path: PathBuf,
-    }
+    #[test]
+    fn staged_lockfile_replaces_existing_lockfile_on_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let lock_path = root.path().join("package-lock.yml");
+        fs::write(&lock_path, "old lock").unwrap();
 
-    impl Fixture {
-        fn new() -> Self {
-            let root = tempfile::tempdir().unwrap();
-            let install_path = root.path().join("dbt_packages");
-            fs::create_dir_all(install_path.join("old_pkg")).unwrap();
-            fs::write(install_path.join("old_pkg/version"), "v1").unwrap();
-            let lock_path = root.path().join("package-lock.yml");
-            fs::write(&lock_path, "old lock").unwrap();
-            Self {
-                _root: root,
-                install_path,
-                lock_path,
-            }
-        }
+        let staged = StagedLockfile::new(&lock_path, "new lock").unwrap();
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), "old lock");
 
-        /// Stages `name` at `version`, or a package whose files are missing for `None`.
-        fn stage(&self, name: &str, version: Option<&str>) -> StagedPackage {
-            let scratch = make_tempdir(Some(&self.install_path)).unwrap();
-            let path = scratch.path().join(name);
-            if let Some(version) = version {
-                fs::create_dir(&path).unwrap();
-                fs::write(path.join("version"), version).unwrap();
-            }
-            StagedPackage::for_test(name, path, scratch)
-        }
-
-        fn version(&self, name: &str) -> Option<String> {
-            fs::read_to_string(self.install_path.join(name).join("version")).ok()
-        }
-
-        fn entries(&self) -> Vec<String> {
-            let mut names: Vec<_> = fs::read_dir(&self.install_path)
-                .unwrap()
-                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-                .collect();
-            names.sort();
-            names
-        }
-
-        fn publish(&self, staged: &[StagedPackage]) -> FsResult<()> {
-            publish_packages(staged, &self.install_path, &self.lock_path, "new lock")
-        }
+        staged.commit().unwrap();
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), "new lock");
+        let entries: Vec<_> = fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, ["package-lock.yml"]);
     }
 
     #[test]
-    fn publishing_replaces_the_packages_and_the_lockfile() {
-        let fixture = Fixture::new();
-        let staged = vec![
-            fixture.stage("new_pkg", Some("v1")),
-            fixture.stage("old_pkg", Some("v2")),
-        ];
+    fn staged_lockfile_rejects_a_read_only_lockfile() {
+        let root = tempfile::tempdir().unwrap();
+        let lock_path = root.path().join("package-lock.yml");
+        fs::write(&lock_path, "old lock").unwrap();
 
-        fixture.publish(&staged).unwrap();
-        drop(staged);
-
-        assert_eq!(fixture.version("old_pkg").as_deref(), Some("v2"));
-        assert_eq!(fixture.version("new_pkg").as_deref(), Some("v1"));
-        assert_eq!(fs::read_to_string(&fixture.lock_path).unwrap(), "new lock");
-        assert_eq!(fixture.entries(), ["new_pkg", "old_pkg"]);
-    }
-
-    #[test]
-    fn a_failed_move_restores_every_package_already_moved() {
-        let fixture = Fixture::new();
-        // `new_pkg` and `old_pkg` move before `broken_pkg` fails, so both must be undone.
-        let staged = vec![
-            fixture.stage("new_pkg", Some("v1")),
-            fixture.stage("old_pkg", Some("v2")),
-            fixture.stage("broken_pkg", None),
-        ];
-
-        fixture
-            .publish(&staged)
-            .expect_err("moving broken_pkg should fail");
-        drop(staged);
-
-        assert_eq!(fixture.version("old_pkg").as_deref(), Some("v1"));
-        assert_eq!(fs::read_to_string(&fixture.lock_path).unwrap(), "old lock");
-        assert_eq!(fixture.entries(), ["old_pkg"]);
-    }
-
-    #[test]
-    fn a_read_only_lockfile_fails_before_any_package_moves() {
-        let fixture = Fixture::new();
-        let writable = fs::metadata(&fixture.lock_path).unwrap().permissions();
+        let writable = fs::metadata(&lock_path).unwrap().permissions();
         let mut read_only = writable.clone();
         read_only.set_readonly(true);
-        fs::set_permissions(&fixture.lock_path, read_only).unwrap();
-        let staged = vec![fixture.stage("old_pkg", Some("v2"))];
+        fs::set_permissions(&lock_path, read_only).unwrap();
 
-        let result = fixture.publish(&staged);
+        let result = StagedLockfile::new(&lock_path, "new lock");
         // Windows can't delete a read-only file, so restore access before cleanup.
-        fs::set_permissions(&fixture.lock_path, writable).unwrap();
+        fs::set_permissions(&lock_path, writable).unwrap();
 
-        let error = result.expect_err("the lockfile write should fail");
-
-        assert!(
-            error
-                .to_string()
-                .contains("Failed to write package-lock.yml"),
-            "unexpected error: {error}"
-        );
-        assert!(
-            staged[0].path.is_dir(),
-            "the staged package should not move"
-        );
-        drop(staged);
-        assert_eq!(fixture.version("old_pkg").as_deref(), Some("v1"));
-        assert_eq!(fs::read_to_string(&fixture.lock_path).unwrap(), "old lock");
-        assert_eq!(fixture.entries(), ["old_pkg"]);
+        let error = result
+            .err()
+            .expect("staging over read-only lockfile should fail");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), "old lock");
     }
 
     #[cfg(unix)]
     #[test]
-    fn publishing_keeps_the_lockfile_permissions() {
+    fn staged_lockfile_keeps_existing_permissions() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let fixture = Fixture::new();
-        fs::set_permissions(&fixture.lock_path, fs::Permissions::from_mode(0o640)).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let lock_path = root.path().join("package-lock.yml");
+        fs::write(&lock_path, "old lock").unwrap();
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o640)).unwrap();
 
-        fixture.publish(&[]).unwrap();
-
-        let mode = fs::metadata(&fixture.lock_path)
+        StagedLockfile::new(&lock_path, "new lock")
             .unwrap()
-            .permissions()
-            .mode();
+            .commit()
+            .unwrap();
+
+        let mode = fs::metadata(&lock_path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o640);
-        assert_eq!(fs::read_to_string(&fixture.lock_path).unwrap(), "new lock");
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), "new lock");
     }
 }
