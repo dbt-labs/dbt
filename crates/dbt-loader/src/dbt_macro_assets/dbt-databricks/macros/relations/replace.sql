@@ -29,6 +29,7 @@
   {% endif %}
 
   {% set safe_replace = config.get('use_safer_relation_operations', False) | as_bool  %}
+  {# Table targets raise above; this path is views / MVs, which have no storage provider. #}
   {% set file_format = adapter.resolve_file_format(config) %}
   {% set is_replaceable = existing_relation.type == target_relation.type and existing_relation.can_be_replaced and file_format == "delta" %}
 
