@@ -734,7 +734,7 @@ impl StateArtifacts {
             // real edits to `severity`/`tags`/`phase`. `DbtCheck::has_same_config` compares the
             // rendered config instead. Moving checks to Approach A requires populating
             // `unrendered_config` first, as a prerequisite commit
-            // (see `.agents/state-modified-conformance.md`).
+            // (see `.agents/skills/state-modified-conformance/SKILL.md`).
             NodeType::Exposure
             | NodeType::Analysis
             | NodeType::Macro
@@ -887,11 +887,30 @@ impl StateArtifacts {
         // generate_*_name macros).
         //
         // Missing keys compare as `None`, which intentionally ignores target-only differences.
-        let db_eq = get(current_uc, "database") == get(previous_uc, "database");
-        let schema_eq = get(current_uc, "schema") == get(previous_uc, "schema");
+        //
+        // Fusion before dbt-labs/dbt#17309 left a Python model's `dbt.config(...)` kwargs out of
+        // `unrendered_config`, so a relation key set there is missing only on the previous side.
+        // Compare such a key's rendered value instead; a real new key still changes it.
+        let python_key_missing_from_previous = |key: &str| {
+            previous_node.common().language.as_deref() == Some("python")
+                && current_uc.contains_key(key)
+                && !previous_uc.contains_key(key)
+        };
+        let db_eq = if python_key_missing_from_previous("database") {
+            current_node.base().database == previous_node.base().database
+        } else {
+            get(current_uc, "database") == get(previous_uc, "database")
+        };
+        let schema_eq = if python_key_missing_from_previous("schema") {
+            current_node.base().schema == previous_node.base().schema
+        } else {
+            get(current_uc, "schema") == get(previous_uc, "schema")
+        };
         let current_alias = get(current_uc, "alias");
         let previous_alias = get(previous_uc, "alias");
-        let alias_eq = if current_node.resource_type() == NodeType::Test
+        let alias_eq = if python_key_missing_from_previous("alias") {
+            current_node.base().alias == previous_node.base().alias
+        } else if current_node.resource_type() == NodeType::Test
             && previous_node.resource_type() == NodeType::Test
         {
             test_alias_config_equal(

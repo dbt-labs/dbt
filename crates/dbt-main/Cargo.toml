@@ -62,7 +62,6 @@ astral-tokio-tar = { workspace = true }
 async-compression = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }
-chrono-tz = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 console = { workspace = true }
 dotenvy = { workspace = true }

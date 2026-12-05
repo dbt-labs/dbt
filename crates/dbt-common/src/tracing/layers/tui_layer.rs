@@ -154,6 +154,55 @@ impl AnyTelemetryEvent for TuiAllProcessingNodesGroup {
     }
 }
 
+/// A special non-exported event type for a span during which the TUI layer must not draw
+/// progress bars, because something else writes to the terminal and a bar redraw would erase
+/// or displace its output. For example a browser login that shows a link and asks for a
+/// pasted reply.
+#[derive(Debug, Clone, Copy)]
+pub struct TuiSuspendProgressBars;
+
+impl AnyTelemetryEvent for TuiSuspendProgressBars {
+    fn event_type(&self) -> &'static str {
+        "v1.internal.events.fusion.adapter.TuiSuspendProgressBars"
+    }
+
+    fn event_display_name(&self) -> String {
+        "TuiSuspendProgressBars".to_string()
+    }
+
+    fn record_category(&self) -> TelemetryEventRecType {
+        TelemetryEventRecType::Span
+    }
+
+    fn output_flags(&self) -> TelemetryOutputFlags {
+        TelemetryOutputFlags::OUTPUT_CONSOLE
+    }
+
+    fn event_eq(&self, other: &dyn AnyTelemetryEvent) -> bool {
+        other.as_any().downcast_ref::<Self>().is_some()
+    }
+
+    fn has_sensitive_data(&self) -> bool {
+        false
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+
+    fn clone_box(&self) -> Box<dyn AnyTelemetryEvent> {
+        Box::new(*self)
+    }
+
+    fn to_json(&self) -> Result<serde_json::Value, String> {
+        Ok(serde_json::json!({}))
+    }
+}
+
 /// A special non-exported event type grouping the `NodeProcessed` spans of one aggregated
 /// generic-test query, so the console can report them as a single block. Its close is the
 /// signal that every member of the group has finished.
@@ -629,6 +678,8 @@ impl TelemetryConsumer for TuiLayer {
                 || span.attributes.is::<HookProcessed>()
                 || span.attributes.is::<GenericOpExecuted>()
                 || span.attributes.is::<GenericOpItemProcessed>()
+                // Must reach the layer at any verbosity: it hides the progress bars.
+                || span.attributes.is::<TuiSuspendProgressBars>()
                 // TOD: This one is also allowed to pass at debug level due to multitude of
                 // tests recording prased messages using `progress` cli arg. Special casing
                 // should be removed and formatting unified with file layer
@@ -663,6 +714,11 @@ impl TelemetryConsumer for TuiLayer {
                     batches: HashMap::default(),
                 });
             }
+        }
+
+        if span.attributes.is::<TuiSuspendProgressBars>() {
+            self.handle_interactive_login_start();
+            return;
         }
 
         // Init skipped test nodes storage
@@ -741,6 +797,11 @@ impl TelemetryConsumer for TuiLayer {
     }
 
     fn on_span_end(&self, span: &SpanEndInfo, data_provider: &mut DataProvider<'_>) {
+        if span.attributes.is::<TuiSuspendProgressBars>() {
+            self.handle_interactive_login_end();
+            return;
+        }
+
         // Handle QueryExecuted events
         if let Some(query_data) = span.attributes.downcast_ref::<QueryExecuted>() {
             self.handle_query_executed(span, query_data);
@@ -2019,6 +2080,18 @@ impl TuiLayer {
 
         // Print immediately to stdout
         self.write_stdout_line(&formatted_message);
+    }
+
+    fn handle_interactive_login_start(&self) {
+        if let Some(progress) = &self.progress {
+            progress.pause();
+        }
+    }
+
+    fn handle_interactive_login_end(&self) {
+        if let Some(progress) = &self.progress {
+            progress.resume();
+        }
     }
 
     fn handle_hook_processed_start(&self, span: &SpanStartInfo, hook: &HookProcessed) {

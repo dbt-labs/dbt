@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
@@ -21,24 +22,26 @@ use crate::errors::AdapterError;
 // Thread-local connection.
 //
 // This implementation provides an efficient connection management strategy:
-// 1. Each thread maintains its own connection instance
+// 1. Each thread keeps one connection, or one per adapter type with multi-adapter on
 // 2. Connections are reused across multiple operations within the same thread
 // 3. This approach ensures proper transaction management within a DAG node
 // 4. The ConnectionGuard wrapper ensures connections are returned to the thread-local
 // 5. A connection stays in the slot after a node finishes, so it is found again
 //    by the next node that runs on the same worker
 //
-// The number of live connections is therefore bounded by the number of
-// `dbt-runtime` blocking-pool worker threads, because every connection is
-// created by a worker thread (enforced by the `is_pool_worker` assertion in
-// `AdbcEngine::new_connection`). Blocking I/O on a bounded pool is what limits
-// how much work reaches the warehouse at once, so there is no separate
-// connection-admission gate.
+// The number of parked connections is therefore bounded by the number of
+// `dbt-runtime` blocking-pool worker threads times the number of adapter
+// types, because every connection is created by a worker thread (enforced by
+// the `is_pool_worker` assertion in `AdbcEngine::new_connection`). Blocking
+// I/O on a bounded pool is what limits how much work reaches the warehouse at
+// once, so there is no separate connection-admission gate.
 thread_local! {
     static CONNECTION: pri::TlsConnectionContainer = pri::TlsConnectionContainer::new();
-    // The node that left a transaction open on this thread's connection, if any. A transaction
-    // spans several `execute` calls, so it cannot live in the per-call guard. Whoever retires the
-    // connection must clear it, otherwise a new session would be treated as inside a transaction.
+    // The node that left a transaction open on this thread's Redshift connection, if any. Only
+    // Redshift manages transactions (see `AdapterImpl::manages_transactions`), so one marker per
+    // thread is enough. A transaction spans several `execute` calls, so it cannot live in the
+    // per-call guard. Whoever retires that connection must clear it, otherwise a new session
+    // would be treated as inside a transaction.
     static OPEN_TRANSACTION: RefCell<Option<Option<String>>> = const { RefCell::new(None) };
 }
 
@@ -56,19 +59,43 @@ pub(crate) fn clear_open_transaction() {
     OPEN_TRANSACTION.with(|t| *t.borrow_mut() = None);
 }
 
-/// Drop this thread's cached connection instead of leaving it in the slot, so a
-/// connection left in the wrong scope by a failed `RESET USE` / warehouse
-/// restore can't be handed to the next node scheduled on this thread.
+#[cfg(test)]
+thread_local! {
+    static MULTI_ADAPTER_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_multi_adapter_for_thread(enabled: bool) {
+    MULTI_ADAPTER_OVERRIDE.with(|o| o.set(Some(enabled)));
+}
+
+fn slot_of(adapter_type: AdapterType) -> Option<AdapterType> {
+    #[cfg(test)]
+    if let Some(enabled) = MULTI_ADAPTER_OVERRIDE.with(std::cell::Cell::get) {
+        return enabled.then_some(adapter_type);
+    }
+    dbt_common::io_args::multi_adapter_enabled().then_some(adapter_type)
+}
+
+fn clear_open_transaction_of(adapter_type: AdapterType) {
+    if matches!(slot_of(adapter_type), None | Some(AdapterType::Redshift)) {
+        clear_open_transaction();
+    }
+}
+
+/// Drop every adapter's cached connection on this thread instead of leaving it
+/// in the slot, so a connection left in the wrong scope by a failed `RESET USE`
+/// / warehouse restore can't be handed to the next node scheduled on this thread.
 pub fn drop_thread_local_connection() {
-    if let Some(conn) = CONNECTION.with(|c| c.take()) {
+    for conn in CONNECTION.with(|c| c.take_all()).into_values() {
         emit_connection_close(&*conn);
         drop(conn);
     }
     clear_open_transaction();
 }
 
-/// Close this thread's cached connection. Register it as the `dbt-runtime`
-/// pool's `on_thread_stop` callback so a worker's connection is released when
+/// Close this thread's cached connections. Register it as the `dbt-runtime`
+/// pool's `on_thread_stop` callback so a worker's connections are released when
 /// the worker exits, instead of being leaked by the thread-local destructor.
 ///
 /// A panic while releasing the connection is caught quietly, so a panic hook
@@ -81,30 +108,29 @@ pub fn close_thread_local_connection() {
     }
 }
 
-/// Take this thread's cached connection, if it can be used with `fingerprint`.
+/// Take this thread's cached `adapter_type` connection, if it can be used with
+/// `fingerprint`.
 ///
 /// A cached connection whose config fingerprint doesn't match is dropped, so
 /// connections are only reused among identical connection configurations.
 fn take_tlocal_connection(
+    adapter_type: AdapterType,
     node_id: Option<String>,
     fingerprint: u64,
 ) -> Option<Box<dyn Connection>> {
-    let mut conn = CONNECTION.with(|c| c.take())?;
+    let mut conn = CONNECTION.with(|c| c.take(adapter_type))?;
     if conn.fingerprint() != fingerprint {
-        clear_open_transaction();
+        clear_open_transaction_of(adapter_type);
         return None;
     }
     conn.update_node_id(node_id);
     Some(conn)
 }
 
-/// Whether this thread's slot currently holds a (parked) connection.
+/// Whether this thread's slot currently holds a (parked) connection of any adapter type.
 #[cfg(test)]
 pub(crate) fn tlocal_slot_occupied() -> bool {
-    let conn = CONNECTION.with(|c| c.take());
-    let occupied = conn.is_some();
-    CONNECTION.with(|c| c.replace(conn));
-    occupied
+    !CONNECTION.with(|c| c.is_empty())
 }
 
 /// Borrow the current thread-local connection or create one if it's not set yet.
@@ -119,6 +145,7 @@ pub(crate) fn borrow_tlocal_connection<'a>(
     state: Option<&State>,
     node_id: Option<String>,
 ) -> AdapterResult<ConnectionGuard<'a>> {
+    engine.refresh_platform_credential();
     let config =
         crate::engine::resolve_connection_config(engine.adapter_type(), engine.get_config(), state);
     // Default (no override): reuse the cached fingerprint instead of a real
@@ -143,11 +170,11 @@ pub(crate) fn borrow_tlocal_connection_impl<'a>(
     engine_fingerprint: u64,
     new_connection_fn: impl Fn(Option<&State>, Option<String>) -> AdapterResult<Box<dyn Connection>>,
 ) -> AdapterResult<ConnectionGuard<'a>> {
-    let conn = match take_tlocal_connection(node_id.clone(), engine_fingerprint) {
+    let conn = match take_tlocal_connection(adapter_type, node_id.clone(), engine_fingerprint) {
         Some(conn) => conn,
         None => new_connection_fn(state, node_id)?,
     };
-    let mut guard = ConnectionGuard::new(conn);
+    let mut guard = ConnectionGuard::new(adapter_type, conn);
     // DuckDB connection are cheap to create, but if long-lived, prevent other processes (not
     // other threads!) from connecting to the same database file. Set the guard to not persist in
     // this case, so the connection is dropped immediately after use instead of being returned
@@ -161,15 +188,18 @@ pub(crate) fn borrow_tlocal_connection_impl<'a>(
 /// This ensures that for a single thread, a connection is reused across multiple operations.
 pub struct ConnectionGuard<'a> {
     conn: Option<Box<dyn Connection>>,
+    /// The thread-local entry the connection returns to on drop.
+    adapter_type: AdapterType,
     /// Whether to return the connection to the thread-local on drop.
     persist: bool,
     _phantom: PhantomData<&'a ()>,
 }
 
 impl ConnectionGuard<'_> {
-    pub(crate) fn new(conn: Box<dyn Connection>) -> Self {
+    pub(crate) fn new(adapter_type: AdapterType, conn: Box<dyn Connection>) -> Self {
         Self {
             conn: Some(conn),
+            adapter_type,
             persist: true,
             _phantom: PhantomData,
         }
@@ -204,10 +234,10 @@ impl Drop for ConnectionGuard<'_> {
     fn drop(&mut self) {
         if self.persist {
             let conn = self.conn.take();
-            CONNECTION.with(|c| c.replace(conn));
+            CONNECTION.with(|c| c.replace(self.adapter_type, conn));
         } else if let Some(conn) = self.conn.as_deref() {
             // The session is closed with the connection, which rolls the transaction back.
-            clear_open_transaction();
+            clear_open_transaction_of(self.adapter_type);
             emit_connection_close(conn);
         }
     }
@@ -228,23 +258,28 @@ fn emit_connection_close(conn: &(dyn Connection + 'static)) {
 mod pri {
     use super::*;
 
-    /// A wrapper around a [Connection] stored in thread-local storage
+    /// A wrapper around the [Connection]s stored in thread-local storage: one,
+    /// or one per adapter type with multi-adapter on
     ///
     /// The point of this struct is to avoid calling the `Drop` destructor on
-    /// the wrapped [Connection] during process exit, which dead locks on
+    /// the wrapped [Connection]s during process exit, which dead locks on
     /// Windows. Pool workers that run [`close_thread_local_connection`] on
-    /// exit close their connection before that, so this is only a backstop for
+    /// exit close their connections before that, so this is only a backstop for
     /// a connection still parked when the thread-local is destroyed.
-    pub(super) struct TlsConnectionContainer(RefCell<Option<Box<dyn Connection>>>);
+    pub(super) struct TlsConnectionContainer(
+        RefCell<HashMap<Option<AdapterType>, Box<dyn Connection>>>,
+    );
 
     impl TlsConnectionContainer {
         pub(super) fn new() -> Self {
-            TlsConnectionContainer(RefCell::new(None))
+            TlsConnectionContainer(RefCell::new(HashMap::new()))
         }
 
-        pub(super) fn replace(&self, conn: Option<Box<dyn Connection>>) {
-            let prev = self.take();
-            *self.0.borrow_mut() = conn;
+        pub(super) fn replace(&self, adapter_type: AdapterType, conn: Option<Box<dyn Connection>>) {
+            let prev = self.take(adapter_type);
+            if let Some(conn) = conn {
+                self.0.borrow_mut().insert(slot_of(adapter_type), conn);
+            }
             if let Some(prev_conn) = prev {
                 // We should avoid nested borrows because they mean we are creating more
                 // than one connection when one would be sufficient. But if we reached
@@ -272,14 +307,23 @@ mod pri {
             }
         }
 
-        pub(super) fn take(&self) -> Option<Box<dyn Connection>> {
-            self.0.borrow_mut().take()
+        pub(super) fn take(&self, adapter_type: AdapterType) -> Option<Box<dyn Connection>> {
+            self.0.borrow_mut().remove(&slot_of(adapter_type))
+        }
+
+        pub(super) fn take_all(&self) -> HashMap<Option<AdapterType>, Box<dyn Connection>> {
+            std::mem::take(&mut *self.0.borrow_mut())
+        }
+
+        #[cfg(test)]
+        pub(super) fn is_empty(&self) -> bool {
+            self.0.borrow().is_empty()
         }
     }
 
     impl Drop for TlsConnectionContainer {
         fn drop(&mut self) {
-            std::mem::forget(self.take());
+            std::mem::forget(std::mem::take(self.0.get_mut()));
         }
     }
 
@@ -314,6 +358,7 @@ impl ConnectionFactory for AdapterConnectionFactory {
     type Connection = ConnectionGuard<'static>;
 
     fn new_connection(&self, node_id: Option<&str>) -> Result<Self::Connection, Self::Error> {
+        self.engine.refresh_platform_credential();
         borrow_tlocal_connection_impl(
             self.engine.adapter_type(),
             None,
@@ -342,6 +387,7 @@ mod tests {
     use crate::engine::NoopConnection;
     use crate::sql_types::DefaultTypeOps;
     use crate::stmt_splitter::DefaultStmtSplitter;
+    use adbc_core::options::{OptionDatabase, OptionValue};
     use dbt_schemas::schemas::relations::DEFAULT_RESOLVED_QUOTING;
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -364,7 +410,7 @@ mod tests {
     #[test]
     fn borrow_tlocal_connection_no_override_uses_cached_fingerprint() {
         run_on_fresh_thread(|| {
-            CONNECTION.with(|c| assert!(c.take().is_none()));
+            CONNECTION.with(|c| assert!(c.take(AdapterType::Databricks).is_none()));
             let engine = mock_engine(AdapterType::Databricks);
 
             let guard = borrow_tlocal_connection(engine.as_ref(), None, None).unwrap();
@@ -376,7 +422,7 @@ mod tests {
     #[test]
     fn borrow_tlocal_connection_databricks_override_uses_fingerprint_for_config() {
         run_on_fresh_thread(|| {
-            CONNECTION.with(|c| assert!(c.take().is_none()));
+            CONNECTION.with(|c| assert!(c.take(AdapterType::Databricks).is_none()));
             let backend = crate::adapter::adapter_factory::backend_of(AdapterType::Databricks);
             let auth: Arc<dyn dbt_auth::Auth> = dbt_auth::auth_for_backend(backend).into();
             let config = dbt_auth::AdapterConfig::new(dbt_yaml::Mapping::from_iter([(
@@ -411,10 +457,10 @@ mod tests {
     #[test]
     fn tls_container_stores_tlocal_connections() {
         let c = pri::TlsConnectionContainer::new();
-        assert!(c.take().is_none());
-        c.replace(Some(make_conn()));
-        assert!(c.take().is_some());
-        assert!(c.take().is_none());
+        assert!(c.take(AdapterType::Snowflake).is_none());
+        c.replace(AdapterType::Snowflake, Some(make_conn()));
+        assert!(c.take(AdapterType::Snowflake).is_some());
+        assert!(c.take(AdapterType::Snowflake).is_none());
     }
 
     // A fresh worker thread isolates TLS state, and is also the only place a
@@ -430,7 +476,7 @@ mod tests {
         run_on_fresh_thread(|| {
             // Ensure thread-local starts empty
             CONNECTION.with(|c| {
-                let conn = c.take();
+                let conn = c.take(AdapterType::Snowflake);
                 assert!(conn.is_none());
             });
 
@@ -449,14 +495,14 @@ mod tests {
             assert_eq!(new_connection_calls.load(Ordering::Relaxed), 1);
             CONNECTION.with(|c| {
                 // Connection is taken, so thread-local should be empty
-                assert!(c.take().is_none());
+                assert!(c.take(AdapterType::Snowflake).is_none());
             });
             drop(guard);
             CONNECTION.with(|c| {
                 // Connection should be returned to thread-local after guard is dropped
-                let conn = c.take();
+                let conn = c.take(AdapterType::Snowflake);
                 assert!(conn.is_some());
-                c.replace(conn); // put it back for the next borrow
+                c.replace(AdapterType::Snowflake, conn); // put it back for the next borrow
             });
 
             // The connection stays in the slot once the node that used it is
@@ -541,25 +587,16 @@ mod tests {
     #[test]
     fn drop_thread_local_connection_empties_the_slot() {
         run_on_fresh_thread(|| {
-            // Put a connection in the thread-local
+            set_multi_adapter_for_thread(true);
             CONNECTION.with(|c| {
-                c.replace(Some(make_conn()));
+                c.replace(AdapterType::Snowflake, Some(make_conn()));
+                c.replace(AdapterType::LakeCompute, Some(make_conn()));
             });
-
-            // Ensure the connection is in the thread-local
-            CONNECTION.with(|c| {
-                let conn = c.take();
-                assert!(conn.is_some());
-                c.replace(conn); // put it back
-            });
+            assert!(tlocal_slot_occupied());
 
             drop_thread_local_connection();
 
-            // Ensure thread-local is empty (connection was dropped)
-            CONNECTION.with(|c| {
-                let conn = c.take();
-                assert!(conn.is_none());
-            });
+            assert!(!tlocal_slot_occupied());
         });
     }
 
@@ -596,7 +633,7 @@ mod tests {
         }
     }
 
-    /// Test helper: parks a connection on the only worker of a pool that closes
+    /// Test helper: parks two connections on the only worker of a pool that closes
     /// connections on thread stop, shuts the pool down, and returns how many
     /// were closed. Fails the test if the worker doesn't exit in time.
     fn park_then_shut_down(panic_on_drop: bool) -> usize {
@@ -612,9 +649,16 @@ mod tests {
             closed: Arc::clone(&closed),
             panic_on_drop,
         };
+        let other = DropCountingConnection {
+            closed: Arc::clone(&closed),
+            panic_on_drop: false,
+        };
         futures::executor::block_on(rt.spawn_blocking(move || {
-            let conn: Box<dyn Connection> = Box::new(conn);
-            CONNECTION.with(|c| c.replace(Some(conn)));
+            set_multi_adapter_for_thread(true);
+            CONNECTION.with(|c| {
+                c.replace(AdapterType::Snowflake, Some(Box::new(conn)));
+                c.replace(AdapterType::LakeCompute, Some(Box::new(other)));
+            });
         }))
         .unwrap();
         assert_eq!(closed.load(Ordering::SeqCst), 0, "parked, not closed");
@@ -625,12 +669,105 @@ mod tests {
 
     #[test]
     fn worker_exit_closes_the_parked_connection() {
-        assert_eq!(park_then_shut_down(false), 1);
+        assert_eq!(park_then_shut_down(false), 2);
     }
 
     #[test]
     fn a_panicking_connection_close_does_not_break_shutdown() {
-        assert_eq!(park_then_shut_down(true), 1);
+        assert_eq!(park_then_shut_down(true), 2);
+    }
+
+    #[test]
+    fn retiring_another_adapters_connection_keeps_the_open_transaction() {
+        run_on_fresh_thread(|| {
+            set_multi_adapter_for_thread(true);
+            set_open_transaction(None);
+            for (adapter_type, still_open) in [
+                (AdapterType::Snowflake, true),
+                (AdapterType::Redshift, false),
+            ] {
+                let mut guard = ConnectionGuard::new(adapter_type, make_conn());
+                guard.discard_conn_on_drop();
+                drop(guard);
+                assert_eq!(open_transaction().is_some(), still_open);
+            }
+        });
+    }
+
+    /// A connection tagged with its config fingerprint, like a live one.
+    struct FingerprintedConnection(u64);
+
+    impl Connection for FingerprintedConnection {
+        fn fingerprint(&self) -> u64 {
+            self.0
+        }
+
+        fn set_fingerprint(&mut self, fingerprint: u64) {
+            self.0 = fingerprint;
+        }
+
+        fn new_statement(&mut self) -> adbc_core::error::Result<Box<dyn dbt_adbc::Statement>> {
+            NoopConnection.new_statement()
+        }
+
+        fn cancel(&mut self) -> adbc_core::error::Result<()> {
+            Ok(())
+        }
+
+        fn commit(&mut self) -> adbc_core::error::Result<()> {
+            Ok(())
+        }
+
+        fn rollback(&mut self) -> adbc_core::error::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn platform_opts(token: &str) -> Vec<(OptionDatabase, OptionValue)> {
+        let mut builder = dbt_adbc::database::Builder::new(dbt_adbc::Backend::Snowflake);
+        builder.with_named_option("dbt_cloud.token", token).unwrap();
+        builder
+            .with_named_option("dbt_cloud.host", "ab123.us1.dbt.com")
+            .unwrap();
+        builder
+            .with_named_option("dbt_cloud.account_id", "42")
+            .unwrap();
+        builder.into_iter().collect()
+    }
+
+    #[dbt_runtime::worker_test]
+    fn platform_token_change_keeps_the_parked_connection() {
+        let parked = crate::engine::config_fingerprint(&platform_opts("old-token")).as_u64();
+        CONNECTION.with(|c| {
+            c.replace(
+                AdapterType::Snowflake,
+                Some(Box::new(FingerprintedConnection(parked))),
+            )
+        });
+
+        let after_rotation =
+            crate::engine::config_fingerprint(&platform_opts("new-token")).as_u64();
+        let calls = AtomicU64::new(0);
+        let guard = borrow_tlocal_connection_impl(
+            AdapterType::Snowflake,
+            None,
+            None,
+            after_rotation,
+            |_, _| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok(make_conn())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            0,
+            "parked connection was dropped"
+        );
+        assert_eq!(guard.fingerprint(), parked);
+        drop(guard);
+        drop_thread_local_connection();
     }
 
     // A fingerprint mismatch must discard and recreate the connection — this is
@@ -638,7 +775,7 @@ mod tests {
     #[test]
     fn mismatched_fingerprint_forces_new_connection() {
         run_on_fresh_thread(|| {
-            CONNECTION.with(|c| assert!(c.take().is_none()));
+            CONNECTION.with(|c| assert!(c.take(AdapterType::Databricks).is_none()));
 
             let calls = AtomicU64::new(0);
             let new_connection_fn = |_: Option<&State>, _: Option<String>| {
@@ -649,7 +786,7 @@ mod tests {
             // deliberate mismatch — reused across both scenarios below.
             let mismatched_fingerprint = 42;
 
-            CONNECTION.with(|c| c.replace(Some(make_conn())));
+            CONNECTION.with(|c| c.replace(AdapterType::Databricks, Some(make_conn())));
             let guard = borrow_tlocal_connection_impl(
                 AdapterType::Databricks,
                 None,
@@ -667,7 +804,7 @@ mod tests {
             drop_thread_local_connection();
 
             // A matching fingerprint (0) reuses the cached connection instead.
-            CONNECTION.with(|c| c.replace(Some(make_conn())));
+            CONNECTION.with(|c| c.replace(AdapterType::Databricks, Some(make_conn())));
             let guard = borrow_tlocal_connection_impl(
                 AdapterType::Databricks,
                 None,
@@ -682,6 +819,77 @@ mod tests {
                 "matching thread-local connection should be reused, not recreated"
             );
             drop(guard);
+        });
+    }
+
+    fn adapter_switches_open(multi_adapter: bool) -> Vec<AdapterType> {
+        dbt_runtime::testing::block_on_worker(move || {
+            set_multi_adapter_for_thread(multi_adapter);
+            let opened = RefCell::new(Vec::new());
+            for (adapter_type, fingerprint) in [
+                (AdapterType::Snowflake, 1),
+                (AdapterType::DuckDB, 2),
+                (AdapterType::Snowflake, 1),
+                (AdapterType::LakeCompute, 3),
+                (AdapterType::Snowflake, 1),
+                (AdapterType::LakeCompute, 3),
+            ] {
+                let guard =
+                    borrow_tlocal_connection_impl(adapter_type, None, None, fingerprint, |_, _| {
+                        opened.borrow_mut().push(adapter_type);
+                        Ok(Box::new(FingerprintedConnection(fingerprint)))
+                    })
+                    .unwrap();
+                assert_eq!(
+                    guard.fingerprint(),
+                    fingerprint,
+                    "{adapter_type:?} got another adapter's connection"
+                );
+            }
+            drop_thread_local_connection();
+            opened.into_inner()
+        })
+    }
+
+    // Switching adapters on a worker must not close the other adapter's parked connection.
+    #[test]
+    fn a_worker_keeps_one_connection_per_adapter_type() {
+        assert_eq!(
+            adapter_switches_open(true),
+            [
+                AdapterType::Snowflake,
+                AdapterType::DuckDB,
+                AdapterType::LakeCompute
+            ]
+        );
+    }
+
+    #[test]
+    fn without_multi_adapter_a_worker_keeps_one_connection() {
+        assert_eq!(
+            adapter_switches_open(false),
+            [
+                AdapterType::Snowflake,
+                AdapterType::DuckDB,
+                AdapterType::Snowflake,
+                AdapterType::LakeCompute,
+                AdapterType::Snowflake,
+                AdapterType::LakeCompute
+            ]
+        );
+    }
+
+    #[test]
+    fn without_multi_adapter_retiring_any_connection_clears_the_open_transaction() {
+        run_on_fresh_thread(|| {
+            set_multi_adapter_for_thread(false);
+            for adapter_type in [AdapterType::Snowflake, AdapterType::Redshift] {
+                set_open_transaction(None);
+                let mut guard = ConnectionGuard::new(adapter_type, make_conn());
+                guard.discard_conn_on_drop();
+                drop(guard);
+                assert!(open_transaction().is_none());
+            }
         });
     }
 }

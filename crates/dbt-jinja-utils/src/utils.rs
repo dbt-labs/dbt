@@ -31,19 +31,12 @@ use std::{
 };
 
 use crate::listener::RenderingEventListenerFactory;
+use crate::render_trace::{RenderTrace, RenderTraceListener};
 use minijinja::listener::RenderingEventListener;
 
 use crate::{jinja_environment::JinjaEnv, phases::parse::sql_resource::SqlResource};
 
 pub use dbt_jinja_vars::{DBT_INTERNAL_ENV_VAR_PREFIX, SECRET_ENV_VAR_PREFIX};
-
-/// The version of dbt used in this crate
-///
-/// See: fs/sa/crates/dbt-main/src/dbt_lib.rs:660
-pub const DBT_VERSION: &str = match option_env!("DBT_VERSION") {
-    Some(version) => version,
-    None => env!("CARGO_PKG_VERSION"),
-};
 
 /// A lazy initialized mutex-protected hash map for storing environment variables
 pub static ENV_VARS: LazyLock<Mutex<HashMap<String, String>>> =
@@ -472,8 +465,42 @@ pub fn render_sql(
     listener_factory: &dyn RenderingEventListenerFactory,
     filename: &Path,
 ) -> FsResult<String> {
-    let listeners =
+    render_sql_inner(sql, env, ctx, listener_factory, filename, None)
+}
+
+/// Renders SQL and records provenance without changing its context or output.
+pub fn render_sql_with_trace(
+    sql: &str,
+    env: &JinjaEnv,
+    ctx: &impl Serialize,
+    listener_factory: &dyn RenderingEventListenerFactory,
+    filename: &Path,
+) -> FsResult<RenderTrace> {
+    let trace = Rc::new(RenderTraceListener::new(filename));
+    let rendered = render_sql_inner(
+        sql,
+        env,
+        ctx,
+        listener_factory,
+        filename,
+        Some(trace.clone()),
+    )?;
+    Ok(trace.finish(sql, rendered))
+}
+
+fn render_sql_inner(
+    sql: &str,
+    env: &JinjaEnv,
+    ctx: &impl Serialize,
+    listener_factory: &dyn RenderingEventListenerFactory,
+    filename: &Path,
+    trace: Option<Rc<RenderTraceListener>>,
+) -> FsResult<String> {
+    let mut listeners =
         listener_factory.create_listener_bundle(filename, &CodeLocation::start_of_file(), sql);
+    if let Some(trace) = trace {
+        listeners.push(trace);
+    }
     let result = env
         .env
         .render_named_str_with_tokenizer_listeners(

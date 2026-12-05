@@ -8,6 +8,7 @@ use dbt_common::ErrorCode;
 mod macro_exec;
 
 pub mod adapter;
+pub use dbt_adapter_engine::behavior;
 pub mod cache;
 pub mod catalog_relation;
 pub mod column;
@@ -65,7 +66,6 @@ pub use adapter::AdapterImpl;
 pub use adapter::store::{AdapterBuilder, AdapterStore};
 pub use column::{Column, ColumnBuilder};
 pub use dbt_adapter_core::AdapterType;
-pub use dbt_adapter_sql::ident::quote_identifier;
 pub use errors::AdapterResult;
 pub use macro_exec::{
     convert_macro_result_to_record_batch, execute_macro_with_package,

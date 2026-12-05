@@ -968,6 +968,12 @@ catalogs:
             classify_attach_entry(&parse("path: /data/dl\nis_ducklake: true\nalias: dl2")),
             Some(("dl2".to_string(), "ducklake"))
         );
+        assert_eq!(
+            classify_attach_entry(&parse(
+                "path: quack:localhost:9494\nis_ducklake: true\nalias: lake"
+            )),
+            Some(("lake".to_string(), "ducklake"))
+        );
         // Iceberg takes precedence when an entry is tagged both ways.
         assert_eq!(
             classify_attach_entry(&parse(

@@ -27,7 +27,10 @@ use dbt_common::{
         INSTALLING, VALIDATING, default_index_dir, default_metadata_dir,
     },
     create_info_span, create_root_info_span, force_close_span, fs_err,
-    io_args::{DisplayFormat, EvalArgs, ListOutputFormat, Phases, ShowOptions, SystemArgs},
+    io_args::{
+        DisplayFormat, EvalArgs, ListOutputFormat, Phases, ShowOptions, SystemArgs,
+        project_flag_lookup,
+    },
     node_selector::IndirectSelection,
     path::get_target_write_path,
     pretty_string::{ColoredQuotes, GREEN, RED},
@@ -54,9 +57,10 @@ use dbt_dist::command::execute_get_distribution_info;
 use dbt_docs_server::providers::Backend;
 use dbt_features::feature_stack::FeatureStack;
 use dbt_index_core::backend::DuckDbInfoSchemaBackend;
+use dbt_index_core::info_schema::injected::ResolvedInjectedTable;
 use dbt_index_core::ingest::ingest_state::IngestState;
 use dbt_index_core::ingest::metadata_to_parquet::{apply_delta_direct, has_persisted_state};
-use dbt_index_core::write_info_schema;
+use dbt_index_core::write_info_schema_with_injected;
 use dbt_init::init;
 use dbt_jinja_utils::{
     jinja_environment::JinjaEnv, listener::JinjaTypeCheckingEventListenerFactory,
@@ -91,8 +95,8 @@ use dbt_tasks_core::{
 use dbt_tasks_sa::base_context::build_base_context;
 use dbt_telemetry::ArtifactType;
 use dbt_telemetry::{
-    CompiledCodeInline, GenericOpExecuted, NodeOutcome, NodeSkipReason, ProgressMessage,
-    ShowDataOutput, ShowDataOutputFormat, ShowResult, TestOutcome,
+    CompiledCodeInline, GenericOpExecuted, Invocation, InvocationFlag, NodeOutcome, NodeSkipReason,
+    ProgressMessage, ShowDataOutput, ShowDataOutputFormat, ShowResult, TestOutcome,
 };
 
 use dbt_vortex::vortex_producer_is_running;
@@ -102,13 +106,14 @@ use minijinja::Value;
 use serde_json::{json, to_string_pretty};
 use tracing::Instrument;
 use vortex_events::{
-    RunCheckEventArgs, build_result_string, invocation_end_event, run_check_event,
+    RunCheckEventArgs, build_result_string, invocation_end_event, invocation_usage_event,
+    run_check_event,
 };
 
 use crate::{
     compilation::{
-        DbtCustomScheduleDescription, DbtProjectCompilation, DbtProjectCompilationCacheChanges,
-        DbtRunTasksResult, DbtScheduleDescription, RunTasksError, show_queries_info_schema,
+        DbtCustomScheduleDescription, DbtProjectCompilation, DbtRunTasksResult,
+        DbtScheduleDescription, IncrementalChanges, RunTasksError, show_queries_info_schema,
         update_manifest,
     },
     retry::{RETRIABLE_COMMANDS, RetryState},
@@ -198,6 +203,22 @@ pub async fn execute_fs_and_shutdown(
         .map_err(Into::into)
 }
 
+/// The Invocation span attributes for a parsed command line, with its CLI flags.
+fn cli_invocation_attributes(cli: &Cli, eval_arg: &EvalArgs) -> Invocation {
+    Invocation {
+        flags: cli
+            .arg_usage
+            .iter()
+            .map(|(name, usage)| InvocationFlag {
+                name: name.to_string(),
+                value: usage.value.clone(),
+                user_set: usage.user_set,
+            })
+            .collect(),
+        ..create_invocation_attributes("dbt", eval_arg)
+    }
+}
+
 pub async fn setup_and_execute_fs(
     system_arg: SystemArgs,
     cli: Box<Cli>,
@@ -208,7 +229,7 @@ pub async fn setup_and_execute_fs(
     // Resolve EvalArgs from SystemArgs and Cli. This will create out folders,
     // for commands that need it and canonicalize the paths. May error on invalid paths.
     // If this fails (e.g., not in a dbt project directory), print a concise error and exit 1.
-    let mut eval_arg = cli.to_eval_args(system_arg.clone()).map_err(|e| {
+    let eval_arg = cli.to_eval_args(system_arg.clone()).map_err(|e| {
         // before the logger is initialized, so we print directly to stderr
         eprintln!(
             "{} {}",
@@ -217,17 +238,6 @@ pub async fn setup_and_execute_fs(
         );
         FsError::exit_with_status(1)
     })?;
-
-    // --dirty without --select: synthesize a `seed_id+ path:<added_file>+ ...` selector so the
-    // scheduler runs only the dirty nodes and their descendants — ancestors are loaded
-    // for dep closure but not scheduled. With no cache or nothing dirty, select stays None: the
-    // fast path loads (so runs) nothing, a full parse (e.g. a non-SQL file added) runs everything.
-    if cli.common_args().dirty && eval_arg.select.is_none() {
-        use dbt_metadata::partial_parse::dirty_select_expression;
-        if let Some(expr) = dirty_select_expression(&eval_arg.io) {
-            eval_arg.select = Some(expr);
-        }
-    }
 
     let invocation_id = eval_arg.io.invocation_id.to_string();
     let send_anonymous_usage_stats = eval_arg.io.send_anonymous_usage_stats;
@@ -255,7 +265,7 @@ pub async fn setup_and_execute_fs(
     };
 
     // Create the Invocation span as a new root
-    let invocation_span = create_root_info_span(create_invocation_attributes("dbt", &eval_arg));
+    let invocation_span = create_root_info_span(cli_invocation_attributes(&cli, &eval_arg));
 
     // We are forced to use a mutable argument, because we want to recover artifcats
     // even when execution is short-circuited on Err and thus can't return it as the result type
@@ -313,10 +323,22 @@ pub async fn setup_and_execute_fs(
 is false. This should not happen."
         );
         let result_string = build_result_string(&result);
+        if send_anonymous_usage_stats {
+            // Sent at the end so that every command sends it, also one that does not load
+            // a project. It reads the flags from the span.
+            invocation_span.in_scope(|| invocation_usage_event(invocation_id.clone()));
+        }
+        let node_count = i32::try_from(artifacts_sink.node_count).unwrap_or(i32::MAX);
         tokio::task::spawn_blocking(move || {
             // This blocks on the worker thread until the final batch(es)
             // are sent, so we run it as a blocking tokio task.
-            invocation_end_event(invocation_id, result_string, dbt_distribution, shutdown);
+            invocation_end_event(
+                invocation_id,
+                result_string,
+                node_count,
+                dbt_distribution,
+                shutdown,
+            );
         })
         .instrument(invocation_span.clone())
         .await
@@ -696,7 +718,7 @@ pub async fn execute_setup_and_all_phases(
     emit_version_info(eval_arg, feature_stack.cli.command_name)?;
 
     check_options(cli);
-    let known_flags = feature_stack.experimentals.experimentals.known_flags();
+    let known_flags = feature_stack.injected_kinds.kinds.known_flags();
     if let Err(e) = validate_engine_env_vars(&known_flags) {
         emit_error_log_from_fs_error(*e);
         return Err(FsError::exit_with_status(1));
@@ -741,12 +763,12 @@ pub async fn execute_setup_and_all_phases(
 }
 
 /// Resolves this invocation's feature flags and makes them current. The flags that turn on the
-/// binary's experimentals are known flags too, though they aren't in `dbt_flags::ALL`.
+/// binary's injected kinds are known flags too, though they aren't in `dbt_flags::ALL`.
 fn install_feature_flags(cli_beta_features: &[String], feature_stack: &FeatureStack) {
     let snapshot = dbt_flags::FlagSnapshot::builder()
         .cli(cli_beta_features)
         .build();
-    let known = feature_stack.experimentals.experimentals.known_flags();
+    let known = feature_stack.injected_kinds.kinds.known_flags();
     for warning in snapshot.warnings(&known) {
         emit_warn_log_message(ErrorCode::InvalidConfig, warning);
     }
@@ -943,6 +965,7 @@ impl<'a> AllPhasesExecutor<'a> {
             let cli_for_retry = Cli {
                 command: Command::Core(command_for_retry),
                 common_args,
+                arg_usage: Default::default(),
             };
             self.cli = Cow::Owned(cli_for_retry);
             // `self.arg` was built from the *original* `retry` command, so nothing the
@@ -966,11 +989,7 @@ impl<'a> AllPhasesExecutor<'a> {
     pub async fn load_and_resolve_state(
         &mut self,
         token: &CancellationToken,
-    ) -> FsResult<(
-        DbtProjectCompilation,
-        JinjaEnv,
-        Option<DbtProjectCompilationCacheChanges>,
-    )> {
+    ) -> FsResult<(DbtProjectCompilation, JinjaEnv, Option<IncrementalChanges>)> {
         let event_emitter = self
             .feature_stack
             .as_ref()
@@ -1041,7 +1060,7 @@ impl<'a> AllPhasesExecutor<'a> {
         &mut self,
         compilation: &mut DbtProjectCompilation,
         jinja_env: JinjaEnv,
-        compilation_cache_changes: Option<&DbtProjectCompilationCacheChanges>,
+        incremental_changes: Option<&IncrementalChanges>,
         schedule: Schedule<String>,
         token: &CancellationToken,
     ) -> Result<DbtRunTasksResult, RunTasksError> {
@@ -1053,7 +1072,7 @@ impl<'a> AllPhasesExecutor<'a> {
                 jinja_env,
                 Arc::clone(&self.feature_stack),
                 schedule,
-                compilation_cache_changes,
+                incremental_changes,
                 None,
                 Arc::clone(&self.jinja_type_checking_event_listener_factory)
                     as Arc<dyn JinjaTypeCheckingEventListenerFactory>,
@@ -1324,6 +1343,8 @@ impl<'a> AllPhasesExecutor<'a> {
             let info = show_args.info.clone();
             let inline = show_args.inline.clone();
             let metadata_dir = self.arg.metadata_dir();
+            let tables =
+                crate::metadata::written_injected_tables(&self.feature_stack, &metadata_dir)?;
             let format = self.arg.format;
             let limit = self.arg.limit;
             let token = token.clone();
@@ -1335,6 +1356,7 @@ impl<'a> AllPhasesExecutor<'a> {
                     info.as_deref(),
                     inline.as_deref(),
                     &metadata_dir,
+                    &tables,
                     format,
                     limit,
                     token,
@@ -1353,9 +1375,7 @@ impl<'a> AllPhasesExecutor<'a> {
         // when no metadata/index/catalog flag was passed explicitly. `dbt retry` reconstructs
         // `command` but keeps the `EvalArgs` produced from `Retry`, which never went through
         // `Cli::to_eval_args` and so never got that default. Honor `--no-write-index` the same
-        // way the default does. Do not set `Cli.common_args.write_index`: that turns partial
-        // parse/load on, and a warm `dbt check --select <model>` unique_id-filters checks out
-        // of `ResolverState` (empty success).
+        // way the default does.
         //
         // Read `common_args.write_catalog`/`write_metadata` (raw flags), not `self.arg`'s
         // (derived: `arg.write_metadata` folds in `effective_write_index()` and
@@ -1382,15 +1402,12 @@ impl<'a> AllPhasesExecutor<'a> {
             && !self.arg.generate_info_schema
             && self.cli.common_args.defaults_info_schema()
         {
-            let arg = self.arg.to_mut();
-            arg.write_metadata = true;
-            arg.generate_info_schema = true;
-            arg.generate_info_schema_implied = true;
+            dbt_clap_core::apply_info_schema_default(self.arg.to_mut(), &self.cli.common_args);
         }
         // The invocation record is written from these, not from the flags the run started with.
         self.captured_artifacts.metadata_flags = Some(metadata_flags(&self.arg));
 
-        let (mut compilation, jinja_env, compilation_cache_changes) =
+        let (mut compilation, jinja_env, incremental_changes) =
             self.load_and_resolve_state(token).await?;
         self.captured_artifacts.invocation_facts =
             Some(invocation_facts(&compilation.resolved_state));
@@ -1441,7 +1458,11 @@ impl<'a> AllPhasesExecutor<'a> {
                 "column types will not be populated without `--static-analysis strict`, which also enables column-level lineage."
             };
             emit_warn_log_message(ErrorCode::Generic, format!("{advised_flag}: {advice}"));
-        } else if advise_index_flags && strict_static_analysis && !self.arg.write_lineage {
+        } else if advise_index_flags
+            && strict_static_analysis
+            && !self.arg.write_lineage
+            && !self.cli.common_args.no_write_lineage
+        {
             emit_warn_log_message(
                 ErrorCode::Generic,
                 format!(
@@ -1897,7 +1918,7 @@ impl<'a> AllPhasesExecutor<'a> {
             .run_tasks(
                 &mut compilation,
                 jinja_env,
-                compilation_cache_changes.as_ref(),
+                incremental_changes.as_ref(),
                 schedule.clone(),
                 token,
             )
@@ -1910,6 +1931,7 @@ impl<'a> AllPhasesExecutor<'a> {
                     // selected node as an error below.
                     let (err, has_results) = match run_error {
                         RunTasksError::Cancelled(cancelled) => {
+                            self.captured_artifacts.node_count = cancelled.node_count;
                             self.write_run_results(
                                 &compilation,
                                 &cancelled.stats,
@@ -2006,6 +2028,7 @@ impl<'a> AllPhasesExecutor<'a> {
         // Tasks are done. Release their freed memory before the artifacts are built.
         crate::utils::release_free_heap_memory();
 
+        self.captured_artifacts.node_count = run_task_results.node_count;
         let resolved_state = Arc::clone(&run_task_results.resolved_state);
 
         self.write_run_results(
@@ -2133,6 +2156,10 @@ impl<'a> AllPhasesExecutor<'a> {
             None
         };
 
+        let injected_tables = crate::metadata::resolved_injected_tables(
+            &self.feature_stack,
+            &project_flag_lookup(compilation.root_project().flags.as_ref()),
+        );
         if self.arg.write_metadata && self.arg.command != FsCommand::Show {
             // `compile --write-catalog` fetched its catalog before compiling, for
             // `catalog.json`. Reuse it so the epochs get the warehouse types too (#16514).
@@ -2151,10 +2178,24 @@ impl<'a> AllPhasesExecutor<'a> {
                 &run_task_results,
                 catalog_data.as_ref(),
                 self.feature_stack.index.hooks.as_ref(),
+                &injected_tables,
             )
             .await?;
 
             self.captured_artifacts.catalog = catalog_data;
+        }
+        // A task of an injected node may have added rows to a table that the build injects
+        // into the information schema. When the command did not write the information
+        // schema, the one that exists still gets those tables anew. Only a selected node has
+        // a task that runs: a command that selected no injected node added no row, and
+        // copies no table.
+        let wrote_info_schema = self.arg.write_metadata && self.arg.generate_info_schema;
+        let selected_an_injected_node = schedule
+            .selected_nodes
+            .iter()
+            .any(|unique_id| resolved_state.nodes.injected.contains_key(unique_id));
+        if !wrote_info_schema && self.arg.command != FsCommand::Show && selected_an_injected_node {
+            crate::metadata::refresh_injected_tables(self.arg.as_ref(), &injected_tables);
         }
 
         let map_compiled_sql = self
@@ -2375,7 +2416,12 @@ async fn run_docs_generate(
     // so an artifact set built during the compile would miss it and the site's
     // timings and status surfaces would come up empty — the same reason the ingest
     // above runs twice. Under `--no-compile` this is the only thing that advances it.
-    build_info_schema_for_docs(&metadata_dir, &index_dir, &info_schema_root);
+    build_info_schema_for_docs(
+        &metadata_dir,
+        &index_dir,
+        &info_schema_root,
+        &crate::metadata::published_injected_tables(&feature_stack, &info_schema_root),
+    );
 
     // Nothing to export. Under `--no-compile` that is the expected way to get here;
     // otherwise the compile above ran but wrote nothing. Checked before opening the
@@ -2490,6 +2536,7 @@ fn build_info_schema_for_docs(
     metadata_dir: &std::path::Path,
     index_dir: &std::path::Path,
     info_schema_root: &std::path::Path,
+    tables: &[ResolvedInjectedTable<'_>],
 ) {
     if !metadata_dir.exists() {
         return;
@@ -2499,7 +2546,9 @@ fn build_info_schema_for_docs(
     } else {
         info_schema_root.with_file_name(dbt_common::constants::DBT_INFO_SCHEMA_STAGING_DIR_NAME)
     };
-    if let Err(err) = write_info_schema(metadata_dir, info_schema_root, &staging) {
+    if let Err(err) =
+        write_info_schema_with_injected(metadata_dir, info_schema_root, &staging, tables)
+    {
         emit_warn_log_message(
             ErrorCode::InfoSchemaWriteFailed,
             format!("dbt docs: could not build the information schema: {err}"),
@@ -2554,6 +2603,7 @@ async fn build_index_for_docs(
             ..CompileArgs::default()
         })),
         common_args,
+        arg_usage: Default::default(),
     };
 
     // Built from the docs invocation rather than `from_main`, so an embedder is not
@@ -2670,7 +2720,12 @@ async fn run_docs_serve(
     // metadata epochs into the index and rebuild the information schema from them,
     // so a run since the last `docs generate` is picked up without one.
     ingest_metadata_into_index(&metadata_dir, &index_dir, "dbt docs serve");
-    build_info_schema_for_docs(&metadata_dir, &index_dir, &info_schema_root);
+    build_info_schema_for_docs(
+        &metadata_dir,
+        &index_dir,
+        &info_schema_root,
+        &crate::metadata::published_injected_tables(feature_stack, &info_schema_root),
+    );
 
     let backend: Arc<dyn Backend> =
         Arc::new(match DuckDbInfoSchemaBackend::open(&info_schema_dir) {
@@ -2773,6 +2828,25 @@ pub fn check_options(cli: &Cli) {
         );
     }
 
+    // Partial parse was removed: these flags are still accepted, and do nothing. dbt v2 parses
+    // a whole project faster than dbt v1 parses one partially, which is what the warning says.
+    for (used, flag) in [
+        (common_args.partial_parse, "--partial-parse"),
+        (common_args.partial_load, "--partial-load"),
+        (common_args.dirty, "--dirty"),
+        (common_args.verify_partial_parse, "--verify-partial-parse"),
+        (common_args.verify_partial_load, "--verify-partial-load"),
+    ] {
+        if used {
+            emit_warn_log_message(
+                ErrorCode::DeprecatedOption,
+                format!(
+                    "{flag} is deprecated and has no effect. The parse performance of dbt v2 \
+                     supersedes the partial parsing of dbt v1."
+                ),
+            );
+        }
+    }
     if common_args.partial_parse_file_diff || common_args.no_partial_parse_file_diff {
         emit_warn_log_message(
             ErrorCode::NoLongerSupportedOption,

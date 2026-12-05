@@ -168,19 +168,7 @@ impl AdapterFactory for DefaultAdapterFactory {
     ) -> FsResult<Arc<Adapter>> {
         let adapter_config = AdapterConfig::new(config);
 
-        let behavior_flag_overrides = flags
-            .iter()
-            .map(|(key, value)| {
-                let bool_val = if value.is_true() {
-                    true
-                } else if let Some(s) = value.as_str() {
-                    s == "true" || s.parse::<bool>().unwrap_or(false)
-                } else {
-                    false
-                };
-                (key.clone(), bool_val)
-            })
-            .collect::<BTreeMap<_, _>>();
+        let behavior_flag_overrides = dbt_adapter_engine::behavior::overrides_from_flags(&flags);
 
         let engine = self.create_engine(
             adapter_type,

@@ -13,6 +13,7 @@ class StaticAnalysisOffReason(str, Enum):
     UNABLE_TO_FETCH_SCHEMA = "unabletofetchschema"
     NO_DOWNSTREAM = "nodownstream"
     CUSTOM_MATERIALIZATION = "custommaterialization"
+    UNSUPPORTED_ADAPTER = "unsupportedadapter"
 
 
 @dataclass
