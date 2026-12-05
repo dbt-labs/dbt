@@ -48,7 +48,7 @@ from dbt_common.exceptions import SemverError
 from dbt_common.helper_types import NoValue
 from dbt_common.semver import VersionSpecifier, versions_compatible
 
-from .renderer import DbtProjectYamlRenderer, PackageRenderer
+from .renderer import BaseRenderer, DbtProjectYamlRenderer
 from .selectors import (
     SelectorConfig,
     selector_config_from_data,
@@ -404,7 +404,7 @@ class PartialProject(RenderComponents):
                 exc.path = os.path.join(self.project_root, DBT_PROJECT_FILE_NAME)
             raise
 
-    def render_package_metadata(self, renderer: PackageRenderer) -> ProjectPackageMetadata:
+    def render_package_metadata(self, renderer: BaseRenderer) -> ProjectPackageMetadata:
         packages_data = renderer.render_data(self.packages_dict)
         packages_config = package_config_from_data(packages_data, self.packages_dict)
         if not self.project_name:

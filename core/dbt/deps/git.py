@@ -3,7 +3,7 @@ from typing import Dict, List, Optional
 
 from dbt.clients import git
 from dbt.config.project import PartialProject, Project
-from dbt.config.renderer import PackageRenderer
+from dbt.config.renderer import BaseRenderer
 from dbt.contracts.project import GitPackage, ProjectPackageMetadata
 from dbt.deps.base import PinnedPackage, UnpinnedPackage, get_downloads_path
 from dbt.events.types import DepsScrubbedPackageName, DepsUnpinned, EnsureGitInstalled
@@ -99,9 +99,7 @@ class GitPinnedPackage(GitPackageMixin, PinnedPackage):
             raise
         return os.path.join(get_downloads_path(), dir_)
 
-    def _fetch_metadata(
-        self, project: Project, renderer: PackageRenderer
-    ) -> ProjectPackageMetadata:
+    def _fetch_metadata(self, project: Project, renderer: BaseRenderer) -> ProjectPackageMetadata:
         path = self._checkout()
 
         # raise warning (or error) if this package is not pinned

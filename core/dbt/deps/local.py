@@ -2,7 +2,7 @@ import shutil
 from typing import Dict
 
 from dbt.config.project import PartialProject, Project
-from dbt.config.renderer import PackageRenderer
+from dbt.config.renderer import BaseRenderer
 from dbt.contracts.project import LocalPackage, ProjectPackageMetadata
 from dbt.deps.base import PinnedPackage, UnpinnedPackage
 from dbt.events.types import DepsCreatingLocalSymlink, DepsSymlinkNotAvailable
@@ -44,9 +44,7 @@ class LocalPinnedPackage(LocalPackageMixin, PinnedPackage):
             project.project_root,
         )
 
-    def _fetch_metadata(
-        self, project: Project, renderer: PackageRenderer
-    ) -> ProjectPackageMetadata:
+    def _fetch_metadata(self, project: Project, renderer: BaseRenderer) -> ProjectPackageMetadata:
         partial = PartialProject.from_project_root(self.resolve_path(project))
         return partial.render_package_metadata(renderer)
 
