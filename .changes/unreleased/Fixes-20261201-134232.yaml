@@ -1,0 +1,7 @@
+kind: Fixes
+body: 'BigQuery: read catalog table size and row count from the dataset''s __TABLES__ instead of the region-wide INFORMATION_SCHEMA.TABLE_STORAGE view'
+time: 2026-12-01T13:42:32.563394+09:00
+custom:
+    author: nitta51
+    issue: "17067"
+    project: dbt-core
