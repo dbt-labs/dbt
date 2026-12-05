@@ -31,6 +31,7 @@ from dbt.node_types import AccessType, ModelLanguage, NodeType
 from dbt.parser.common import resource_types_to_schema_file_keys
 from dbt.parser.search import FileBlock
 from dbt_common.clients._jinja_blocks import ExtractWarning
+from dbt_common.contracts.config.base import BaseConfig
 from dbt_common.dataclass_schema import ValidationError
 from dbt_common.utils import deep_merge
 
@@ -424,6 +425,18 @@ class ConfiguredParser(
                             patch_config_dict = deep_merge(
                                 patch_config_dict, unrendered_patch_config
                             )
+                        # The patch's grants are rendered (and deep_merge concatenates them with
+                        # the unrendered ones); keep only the unrendered ones, also when a
+                        # versioned model's version has no config
+                        patch_config_dict = {
+                            **patch_config_dict,
+                            **_unrendered_patch_grants(
+                                patch_file,
+                                schema_key,
+                                parsed_node.name,
+                                getattr(parsed_node, "version", None),
+                            ),
+                        }
 
         # unrendered_config is used to compare the original database/schema/alias
         # values and to handle 'same_config' and 'same_contents' calls
@@ -556,3 +569,20 @@ class SQLParser(ConfiguredParser[FileBlock, FinalNode], Generic[FinalNode]):
 
 class SimpleSQLParser(SQLParser[FinalNode]):
     pass
+
+
+def _unrendered_patch_grants(
+    patch_file: SchemaSourceFile, schema_key: str, name: str, version: Any
+) -> Dict[str, Any]:
+    """Unrendered schema YAML dict_key_append configs (grants). A versioned model's patch merges
+    the model's config with the version's, so their unrendered grants are merged the same way.
+    A Jinja string can't be merged, so grants that are not a dict at every level are left out."""
+    levels = [patch_file.get_unrendered_config(schema_key, name)]
+    if version is not None:
+        levels.append(patch_file.get_unrendered_config(schema_key, name, version))
+    grants = {}
+    for key in BaseConfig.mergebehavior["dict_key_append"]:
+        values = [level[key] for level in levels if level and key in level]
+        if values and all(isinstance(value, dict) for value in values):
+            grants[key] = deep_merge(*values)
+    return grants
