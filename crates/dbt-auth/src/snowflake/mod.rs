@@ -9,8 +9,6 @@ use std::fs;
 use std::sync::Once;
 
 const APP_NAME: &str = "dbt";
-/// Adapter-agnostic env var for the application name dbt reports to the warehouse.
-const APPLICATION_NAME_ENV_VAR: &str = "DBT_APPLICATION_NAME";
 
 // WARNING: Still needs adjustment on what is considered must-have
 const CONNECTION_PARAMS_STR: [&str; 9] = [
@@ -724,7 +722,7 @@ fn apply_connection_args(
             }?;
         }
     }
-    let env_application_name = std::env::var(APPLICATION_NAME_ENV_VAR).ok();
+    let env_application_name = std::env::var("DBT_APPLICATION_NAME").ok();
     let application_name = resolve_application_name(
         config.get_str("application_name"),
         env_application_name.as_deref(),
@@ -794,7 +792,7 @@ impl Auth for SnowflakeAuth {
 mod tests {
     use super::*;
     use crate::NoopAuthWarningPrinter;
-    use crate::test_options::option_str_value;
+    use crate::test_options::{option_str_value, other_option_value};
     use adbc_core::options::OptionDatabase;
     use dbt_yaml::Mapping;
     use dbt_yaml::Value as YmlValue;
@@ -847,13 +845,27 @@ mod tests {
         }
     }
 
-    fn run_config_test(config: Mapping, expected: &[(&str, &str)]) {
-        let auth = SnowflakeAuth {
+    fn configure(config: Mapping) -> database::Builder {
+        SnowflakeAuth {
             warning_printer: Box::new(NoopAuthWarningPrinter),
-        };
-        let auth_result = auth
-            .configure(&AdapterConfig::new(config))
-            .expect("configure");
+        }
+        .configure(&AdapterConfig::new(config))
+        .expect("configure")
+    }
+
+    fn configured_application_name(config: Mapping) -> String {
+        other_option_value(&configure(config), snowflake::APPLICATION_NAME)
+            .expect("application name is always set")
+            .to_owned()
+    }
+
+    fn run_config_test(config: Mapping, expected: &[(&str, &str)]) {
+        let auth_result = configure(config);
+        assert!(
+            other_option_value(&auth_result, snowflake::APPLICATION_NAME).is_some(),
+            "Missing key: {}",
+            snowflake::APPLICATION_NAME
+        );
 
         let mut results = Mapping::default();
 
@@ -864,9 +876,12 @@ mod tests {
                 OptionDatabase::Other(name) => name.to_owned(),
                 _ => continue,
             };
+            // APPLICATION_NAME's value depends on DBT_APPLICATION_NAME in the
+            // environment, so only its presence is checked above.
             if key == snowflake::CLIENT_TIMEOUT
                 || key == snowflake::LOGIN_TIMEOUT
                 || key == snowflake::MAX_RETRY_COUNT
+                || key == snowflake::APPLICATION_NAME
             {
                 continue;
             }
@@ -918,7 +933,6 @@ mod tests {
             (snowflake::ACCOUNT, "A"),
             (snowflake::ROLE, "role"),
             (snowflake::WAREHOUSE, "warehouse"),
-            (snowflake::APPLICATION_NAME, APP_NAME),
             (snowflake::LOG_TRACING, "fatal"),
             (snowflake::REQUEST_TIMEOUT, DEFAULT_REQUEST_TIMEOUT),
         ];
@@ -927,19 +941,42 @@ mod tests {
 
     #[test]
     fn test_application_name_override() {
+        // The profile value wins over DBT_APPLICATION_NAME, so this holds with or without it set.
         let mut config = base_config();
         config.insert("application_name".into(), "custom_app".into());
-        let expected = [
-            ("user", "U"),
-            ("password", "P"),
-            (snowflake::ACCOUNT, "A"),
-            (snowflake::ROLE, "role"),
-            (snowflake::WAREHOUSE, "warehouse"),
-            (snowflake::APPLICATION_NAME, "custom_app"),
-            (snowflake::LOG_TRACING, "fatal"),
-            (snowflake::REQUEST_TIMEOUT, DEFAULT_REQUEST_TIMEOUT),
-        ];
-        run_config_test(config, &expected);
+        assert_eq!(configured_application_name(config), "custom_app");
+    }
+
+    /// Reads and writes the process environment, so it stays out of CI. Run it
+    /// by hand with `cargo nextest run -p dbt-auth --run-ignored only
+    /// application_name_falls_back_to_the_environment`.
+    #[test]
+    #[ignore = "mutates DBT_APPLICATION_NAME in the process environment"]
+    #[allow(clippy::disallowed_methods)]
+    fn application_name_falls_back_to_the_environment() {
+        let mut profile = base_config();
+        profile.insert("application_name".into(), "profile_app".into());
+        let mut empty_profile = base_config();
+        empty_profile.insert("application_name".into(), "".into());
+
+        // SAFETY: ignored test, run by hand on its own.
+        unsafe { std::env::set_var("DBT_APPLICATION_NAME", "env_app") };
+        assert_eq!(configured_application_name(base_config()), "env_app");
+        assert_eq!(configured_application_name(profile), "profile_app");
+        // An empty profile value counts as unset, so the env var applies.
+        assert_eq!(
+            configured_application_name(empty_profile.clone()),
+            "env_app"
+        );
+
+        // An empty env value counts as unset too.
+        unsafe { std::env::set_var("DBT_APPLICATION_NAME", "") };
+        assert_eq!(configured_application_name(base_config()), APP_NAME);
+        assert_eq!(configured_application_name(empty_profile.clone()), APP_NAME);
+
+        unsafe { std::env::remove_var("DBT_APPLICATION_NAME") };
+        assert_eq!(configured_application_name(base_config()), APP_NAME);
+        assert_eq!(configured_application_name(empty_profile), APP_NAME);
     }
 
     #[test]
@@ -988,7 +1025,6 @@ mod tests {
             (snowflake::ACCOUNT, "A"),
             (snowflake::ROLE, "role"),
             (snowflake::WAREHOUSE, "warehouse"),
-            (snowflake::APPLICATION_NAME, APP_NAME),
             (snowflake::LOG_TRACING, "debug"),
             (snowflake::REQUEST_TIMEOUT, DEFAULT_REQUEST_TIMEOUT),
         ];
@@ -1024,7 +1060,6 @@ mod tests {
             (snowflake::ACCOUNT, "A"),
             (snowflake::ROLE, "role"),
             (snowflake::WAREHOUSE, "warehouse"),
-            (snowflake::APPLICATION_NAME, APP_NAME),
             (snowflake::LOG_TRACING, "fatal"),
             (snowflake::REQUEST_TIMEOUT, DEFAULT_REQUEST_TIMEOUT),
         ];
@@ -1041,7 +1076,6 @@ mod tests {
             (snowflake::ACCOUNT, "A"),
             (snowflake::ROLE, "role"),
             (snowflake::WAREHOUSE, "warehouse"),
-            (snowflake::APPLICATION_NAME, APP_NAME),
             (snowflake::LOG_TRACING, "fatal"),
             (snowflake::REQUEST_TIMEOUT, DEFAULT_REQUEST_TIMEOUT),
         ];
@@ -1058,7 +1092,6 @@ mod tests {
             (snowflake::ACCOUNT, "A"),
             (snowflake::ROLE, "role"),
             (snowflake::WAREHOUSE, "warehouse"),
-            (snowflake::APPLICATION_NAME, APP_NAME),
             (snowflake::LOG_TRACING, "fatal"),
             (snowflake::REQUEST_TIMEOUT, "100s"),
         ];
@@ -1075,7 +1108,6 @@ mod tests {
             (snowflake::ACCOUNT, "A"),
             (snowflake::ROLE, "role"),
             (snowflake::WAREHOUSE, "warehouse"),
-            (snowflake::APPLICATION_NAME, APP_NAME),
             (snowflake::LOG_TRACING, "fatal"),
             (snowflake::REQUEST_TIMEOUT, "0s"),
         ];
@@ -1093,7 +1125,6 @@ mod tests {
             (snowflake::ACCOUNT, "A"),
             (snowflake::ROLE, "role"),
             (snowflake::WAREHOUSE, "warehouse"),
-            (snowflake::APPLICATION_NAME, APP_NAME),
             (snowflake::LOG_TRACING, "fatal"),
             (snowflake::REQUEST_TIMEOUT, "0s"),
         ];
@@ -1111,7 +1142,6 @@ mod tests {
             (snowflake::ROLE, "role"),
             (snowflake::WAREHOUSE, "warehouse"),
             (snowflake::PORT, "443"),
-            (snowflake::APPLICATION_NAME, APP_NAME),
             (snowflake::LOG_TRACING, "fatal"),
             (snowflake::REQUEST_TIMEOUT, DEFAULT_REQUEST_TIMEOUT),
         ];
@@ -1128,7 +1158,6 @@ mod tests {
             (snowflake::ACCOUNT, "A"),
             (snowflake::ROLE, "role"),
             (snowflake::WAREHOUSE, "warehouse"),
-            (snowflake::APPLICATION_NAME, APP_NAME),
             (snowflake::LOG_TRACING, "fatal"),
             (snowflake::REQUEST_TIMEOUT, DEFAULT_REQUEST_TIMEOUT),
         ];
@@ -1186,7 +1215,6 @@ mod tests {
                 expected_pem.as_str(),
             ),
             (snowflake::AUTH_TYPE, "auth_jwt"),
-            (snowflake::APPLICATION_NAME, APP_NAME),
             (snowflake::LOG_TRACING, "fatal"),
             (snowflake::REQUEST_TIMEOUT, DEFAULT_REQUEST_TIMEOUT),
         ];
@@ -1213,7 +1241,6 @@ mod tests {
                 expected_pem.as_str(),
             ),
             (snowflake::AUTH_TYPE, "auth_jwt"),
-            (snowflake::APPLICATION_NAME, APP_NAME),
             (snowflake::LOG_TRACING, "fatal"),
             (snowflake::REQUEST_TIMEOUT, DEFAULT_REQUEST_TIMEOUT),
         ];
@@ -1240,7 +1267,6 @@ mod tests {
             (snowflake::WAREHOUSE, "warehouse"),
             (snowflake::JWT_PRIVATE_KEY, temp_path),
             (snowflake::AUTH_TYPE, "auth_jwt"),
-            (snowflake::APPLICATION_NAME, APP_NAME),
             (snowflake::LOG_TRACING, "fatal"),
             (snowflake::REQUEST_TIMEOUT, DEFAULT_REQUEST_TIMEOUT),
         ];
@@ -1276,7 +1302,6 @@ mod tests {
             ),
             (snowflake::JWT_PRIVATE_KEY_PKCS8_PASSWORD, passphrase),
             (snowflake::AUTH_TYPE, "auth_jwt"),
-            (snowflake::APPLICATION_NAME, APP_NAME),
             (snowflake::LOG_TRACING, "fatal"),
             (snowflake::REQUEST_TIMEOUT, DEFAULT_REQUEST_TIMEOUT),
         ];
@@ -1303,7 +1328,6 @@ mod tests {
             (snowflake::ACCOUNT, "A"),
             (snowflake::ROLE, "role"),
             (snowflake::WAREHOUSE, "warehouse"),
-            (snowflake::APPLICATION_NAME, APP_NAME),
             (
                 snowflake::JWT_PRIVATE_KEY_PKCS8_VALUE,
                 expected_pem.as_str(),
@@ -1326,7 +1350,6 @@ mod tests {
             (snowflake::ACCOUNT, "A"),
             (snowflake::ROLE, "role"),
             (snowflake::WAREHOUSE, "warehouse"),
-            (snowflake::APPLICATION_NAME, APP_NAME),
             (snowflake::AUTH_TYPE, snowflake::auth_type::EXTERNAL_BROWSER),
             (snowflake::LOG_TRACING, "fatal"),
             (snowflake::REQUEST_TIMEOUT, DEFAULT_REQUEST_TIMEOUT),
@@ -1353,7 +1376,6 @@ mod tests {
             (snowflake::ACCOUNT, "A"),
             (snowflake::ROLE, "role"),
             (snowflake::WAREHOUSE, "warehouse"),
-            (snowflake::APPLICATION_NAME, APP_NAME),
             (snowflake::AUTH_TYPE, snowflake::auth_type::EXTERNAL_BROWSER),
             (snowflake::LOG_TRACING, "fatal"),
             (snowflake::REQUEST_TIMEOUT, DEFAULT_REQUEST_TIMEOUT),
@@ -1372,7 +1394,6 @@ mod tests {
             (snowflake::ACCOUNT, "A"),
             (snowflake::ROLE, "role"),
             (snowflake::WAREHOUSE, "warehouse"),
-            (snowflake::APPLICATION_NAME, APP_NAME),
             (snowflake::AUTH_TYPE, snowflake::auth_type::EXTERNAL_BROWSER),
             (snowflake::LOG_TRACING, "fatal"),
             (snowflake::REQUEST_TIMEOUT, DEFAULT_REQUEST_TIMEOUT),
@@ -1399,7 +1420,6 @@ mod tests {
             (snowflake::ACCOUNT, "A"),
             (snowflake::ROLE, "role"),
             (snowflake::WAREHOUSE, "warehouse"),
-            (snowflake::APPLICATION_NAME, APP_NAME),
             (snowflake::AUTH_TYPE, snowflake::auth_type::EXTERNAL_BROWSER),
             (snowflake::LOG_TRACING, "fatal"),
             (snowflake::REQUEST_TIMEOUT, DEFAULT_REQUEST_TIMEOUT),
@@ -1419,7 +1439,6 @@ mod tests {
             (snowflake::ACCOUNT, "A"),
             (snowflake::ROLE, "role"),
             (snowflake::WAREHOUSE, "warehouse"),
-            (snowflake::APPLICATION_NAME, APP_NAME),
             (snowflake::AUTH_TYPE, snowflake::auth_type::OAUTH),
             (snowflake::CLIENT_ID, "C"),
             (snowflake::CLIENT_SECRET, "S"),
@@ -1442,7 +1461,6 @@ mod tests {
             (snowflake::ACCOUNT, "A"),
             (snowflake::ROLE, "role"),
             (snowflake::WAREHOUSE, "warehouse"),
-            (snowflake::APPLICATION_NAME, APP_NAME),
             (snowflake::AUTH_TYPE, snowflake::auth_type::OAUTH),
             (snowflake::CLIENT_ID, "C"),
             (snowflake::CLIENT_SECRET, "S"),
@@ -1491,7 +1509,6 @@ mod tests {
             (snowflake::ACCOUNT, "A"),
             (snowflake::ROLE, "role"),
             (snowflake::WAREHOUSE, "warehouse"),
-            (snowflake::APPLICATION_NAME, APP_NAME),
             (snowflake::AUTH_TYPE, snowflake::auth_type::OAUTH),
             (snowflake::CLIENT_ID, "C"),
             (snowflake::CLIENT_SECRET, "S"),
@@ -1570,7 +1587,6 @@ mod tests {
             (snowflake::ACCOUNT, "A"),
             (snowflake::ROLE, "role"),
             (snowflake::WAREHOUSE, "warehouse"),
-            (snowflake::APPLICATION_NAME, APP_NAME),
             (
                 snowflake::AUTH_TYPE,
                 snowflake::auth_type::USERNAME_PASSWORD_MFA,
@@ -1614,7 +1630,6 @@ mod tests {
             (snowflake::ACCOUNT, "A"),
             (snowflake::ROLE, "role"),
             (snowflake::WAREHOUSE, "warehouse"),
-            (snowflake::APPLICATION_NAME, APP_NAME),
             (
                 snowflake::AUTH_TYPE,
                 snowflake::auth_type::USERNAME_PASSWORD_MFA,
@@ -1664,7 +1679,6 @@ mod tests {
             (snowflake::ACCOUNT, "A"),
             (snowflake::ROLE, "role"),
             (snowflake::WAREHOUSE, "warehouse"),
-            (snowflake::APPLICATION_NAME, APP_NAME),
             (snowflake::AUTH_TYPE, snowflake::auth_type::OAUTH),
             (
                 snowflake::AUTH_TOKEN,
@@ -1691,7 +1705,6 @@ mod tests {
             (snowflake::ACCOUNT, "A"),
             (snowflake::ROLE, "role"),
             (snowflake::WAREHOUSE, "warehouse"),
-            (snowflake::APPLICATION_NAME, APP_NAME),
             (snowflake::AUTH_TYPE, snowflake::auth_type::OAUTH),
             (
                 snowflake::AUTH_TOKEN,
@@ -1762,7 +1775,6 @@ mod tests {
             (snowflake::ACCOUNT, "A"),
             (snowflake::ROLE, "role"),
             (snowflake::WAREHOUSE, "warehouse"),
-            (snowflake::APPLICATION_NAME, APP_NAME),
             (snowflake::AUTH_TYPE, snowflake::auth_type::OAUTH),
             (snowflake::AUTH_TOKEN, "jwt"),
             (snowflake::CLIENT_STORE_TEMP_CREDS, "true"),
@@ -1781,7 +1793,6 @@ mod tests {
             (snowflake::ACCOUNT, "A"),
             (snowflake::ROLE, "role"),
             (snowflake::WAREHOUSE, "warehouse"),
-            (snowflake::APPLICATION_NAME, APP_NAME),
             (snowflake::AUTH_TYPE, snowflake::auth_type::OAUTH),
             (snowflake::AUTH_TOKEN, "jwt"),
             (snowflake::CLIENT_STORE_TEMP_CREDS, "true"),
@@ -1805,7 +1816,6 @@ mod tests {
             (snowflake::ACCOUNT, "A"),
             (snowflake::ROLE, "role"),
             (snowflake::WAREHOUSE, "warehouse"),
-            (snowflake::APPLICATION_NAME, APP_NAME),
             (
                 snowflake::AUTH_TYPE,
                 snowflake::auth_type::PROGRAMMATIC_ACCESS_TOKEN,
@@ -1829,7 +1839,6 @@ mod tests {
             (snowflake::ACCOUNT, "A"),
             (snowflake::ROLE, "role"),
             (snowflake::WAREHOUSE, "warehouse"),
-            (snowflake::APPLICATION_NAME, APP_NAME),
             (
                 snowflake::AUTH_TYPE,
                 snowflake::auth_type::PROGRAMMATIC_ACCESS_TOKEN,
@@ -1856,7 +1865,6 @@ mod tests {
             (snowflake::ACCOUNT, "A"),
             (snowflake::ROLE, "role"),
             (snowflake::WAREHOUSE, "warehouse"),
-            (snowflake::APPLICATION_NAME, APP_NAME),
             (
                 snowflake::AUTH_TYPE,
                 snowflake::auth_type::PROGRAMMATIC_ACCESS_TOKEN,
@@ -1911,7 +1919,6 @@ mod tests {
             (snowflake::ACCOUNT, "A"),
             (snowflake::ROLE, "role"),
             (snowflake::WAREHOUSE, "warehouse"),
-            (snowflake::APPLICATION_NAME, "dbt"),
             (
                 snowflake::S3_STAGE_VPCE_DNS_NAME_PARAM_KEY,
                 "my-vpce-endpoint.s3.region.vpce.amazonaws.com",
@@ -1936,7 +1943,6 @@ mod tests {
             (snowflake::ACCOUNT, "A"),
             (snowflake::ROLE, "role"),
             (snowflake::WAREHOUSE, "warehouse"),
-            (snowflake::APPLICATION_NAME, APP_NAME),
             (
                 snowflake::S3_STAGE_VPCE_DNS_NAME_PARAM_KEY,
                 "my-vpce-endpoint.s3.region.vpce.amazonaws.com",
@@ -1960,7 +1966,6 @@ mod tests {
             (snowflake::ACCOUNT, "A"),
             (snowflake::ROLE, "role"),
             (snowflake::WAREHOUSE, "warehouse"),
-            (snowflake::APPLICATION_NAME, "dbt"),
             (snowflake::QUERY_TAG_PARAM_KEY, "custom-query-tag"),
             (snowflake::LOG_TRACING, "fatal"),
             (snowflake::REQUEST_TIMEOUT, DEFAULT_REQUEST_TIMEOUT),
@@ -1983,7 +1988,6 @@ mod tests {
             (snowflake::ACCOUNT, "A"),
             (snowflake::ROLE, "role"),
             (snowflake::WAREHOUSE, "warehouse"),
-            (snowflake::APPLICATION_NAME, "dbt"),
             (snowflake::QUERY_TAG_PARAM_KEY, "custom-query-tag"),
             (snowflake::LOG_TRACING, "fatal"),
             (snowflake::REQUEST_TIMEOUT, DEFAULT_REQUEST_TIMEOUT),
@@ -2002,7 +2006,6 @@ mod tests {
             (snowflake::ACCOUNT, "A"),
             (snowflake::ROLE, "role"),
             (snowflake::WAREHOUSE, "warehouse"),
-            (snowflake::APPLICATION_NAME, "dbt"),
             (snowflake::KEEP_SESSION_ALIVE, "true"),
             (snowflake::LOG_TRACING, "fatal"),
             (snowflake::REQUEST_TIMEOUT, DEFAULT_REQUEST_TIMEOUT),
@@ -2024,7 +2027,6 @@ mod tests {
             (snowflake::ACCOUNT, "A"),
             (snowflake::ROLE, "role"),
             (snowflake::WAREHOUSE, "warehouse"),
-            (snowflake::APPLICATION_NAME, APP_NAME),
             (
                 snowflake::AUTH_TYPE,
                 snowflake::auth_type::WORKLOAD_IDENTITY,
@@ -2047,7 +2049,6 @@ mod tests {
             (snowflake::ACCOUNT, "A"),
             (snowflake::ROLE, "role"),
             (snowflake::WAREHOUSE, "warehouse"),
-            (snowflake::APPLICATION_NAME, APP_NAME),
             (
                 snowflake::AUTH_TYPE,
                 snowflake::auth_type::WORKLOAD_IDENTITY,
@@ -2111,7 +2112,6 @@ mod tests {
             (snowflake::ACCOUNT, "A"),
             (snowflake::ROLE, "role"),
             (snowflake::WAREHOUSE, "warehouse"),
-            (snowflake::APPLICATION_NAME, "dbt"),
             (snowflake::KEEP_SESSION_ALIVE, "true"),
             (snowflake::LOG_TRACING, "fatal"),
             (snowflake::REQUEST_TIMEOUT, DEFAULT_REQUEST_TIMEOUT),
