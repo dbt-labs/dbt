@@ -9,6 +9,8 @@ use std::fs;
 use std::sync::Once;
 
 const APP_NAME: &str = "dbt";
+/// Adapter-agnostic env var for the application name dbt reports to the warehouse.
+const APPLICATION_NAME_ENV_VAR: &str = "DBT_APPLICATION_NAME";
 
 // WARNING: Still needs adjustment on what is considered must-have
 const CONNECTION_PARAMS_STR: [&str; 9] = [
@@ -672,6 +674,19 @@ fn parse_auth<'a>(
     }
 }
 
+/// Resolves the Snowflake application name reported on each session.
+///
+/// The `application_name` profile field takes precedence, followed by the
+/// `DBT_APPLICATION_NAME` environment variable, and finally the default `dbt`.
+/// An empty value on either side counts as not set.
+fn resolve_application_name<'a>(profile: Option<&'a str>, env: Option<&'a str>) -> &'a str {
+    profile
+        .into_iter()
+        .chain(env)
+        .find(|v| !v.is_empty())
+        .unwrap_or(APP_NAME)
+}
+
 fn apply_connection_args(
     config: &AdapterConfig,
     mut builder: DatabaseBuilder,
@@ -709,7 +724,11 @@ fn apply_connection_args(
             }?;
         }
     }
-    let application_name = config.get_str("application_name").unwrap_or(APP_NAME);
+    let env_application_name = std::env::var(APPLICATION_NAME_ENV_VAR).ok();
+    let application_name = resolve_application_name(
+        config.get_str("application_name"),
+        env_application_name.as_deref(),
+    );
     builder.with_named_option(snowflake::APPLICATION_NAME, application_name)?;
 
     // LOGIN_TIMEOUT defaults to 300s,
@@ -957,6 +976,42 @@ mod tests {
             (snowflake::REQUEST_TIMEOUT, DEFAULT_REQUEST_TIMEOUT),
         ];
         run_config_test(config, &expected);
+    }
+
+    #[test]
+    fn test_resolve_application_name_default() {
+        assert_eq!(resolve_application_name(None, None), APP_NAME);
+    }
+
+    #[test]
+    fn test_resolve_application_name_from_env() {
+        assert_eq!(resolve_application_name(None, Some("env_app")), "env_app");
+    }
+
+    #[test]
+    fn test_resolve_application_name_ignores_empty_env() {
+        assert_eq!(resolve_application_name(None, Some("")), APP_NAME);
+    }
+
+    #[test]
+    fn test_resolve_application_name_profile_overrides_env() {
+        assert_eq!(
+            resolve_application_name(Some("custom_app"), Some("env_app")),
+            "custom_app"
+        );
+    }
+
+    #[test]
+    fn test_resolve_application_name_empty_profile_uses_env() {
+        assert_eq!(
+            resolve_application_name(Some(""), Some("env_app")),
+            "env_app"
+        );
+    }
+
+    #[test]
+    fn test_resolve_application_name_empty_profile_and_env() {
+        assert_eq!(resolve_application_name(Some(""), Some("")), APP_NAME);
     }
 
     #[test]
