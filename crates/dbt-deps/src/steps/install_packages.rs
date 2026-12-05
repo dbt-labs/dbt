@@ -1,12 +1,15 @@
 use std::collections::HashSet;
-use std::path::{Component, Path};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write as _};
+use std::path::{Component, Path, PathBuf};
 
 use dbt_common::tracing::dbt_emit::emit_info_log_message;
 use dbt_common::tracing::span_info::find_and_update_span_attrs;
-use dbt_common::{ErrorCode, FsResult, constants::DBT_PACKAGES_LOCK_FILE, fs_err, stdfs};
+use dbt_common::{ErrorCode, FsError, FsResult, constants::DBT_PACKAGES_LOCK_FILE, fs_err, stdfs};
 use dbt_schemas::schemas::packages::{DbtPackageLock, DbtPackagesLock};
 use dbt_telemetry::DepsAllPackagesInstalled;
 use dbt_yaml::Verbatim;
+use tempfile::NamedTempFile;
 
 use crate::context::DepsOperationContext;
 use crate::package_installer::StagedPackage;
@@ -45,8 +48,9 @@ fn scrub_package_lock_for_file(dbt_packages_lock: &mut DbtPackagesLock) {
 }
 
 /// Installs each locked package into its own scratch dir under `packages_install_path`,
-/// then moves each package out of its scratch dir to `<packages_install_path>/<name>`.
-/// A failed download leaves the previous packages and `package-lock.yml` unchanged.
+/// stages the new `package-lock.yml`, then moves each package out of its scratch dir to
+/// `<packages_install_path>/<name>` and commits the lockfile.
+/// A failed download or unwritable lockfile leaves the previous packages and `package-lock.yml` unchanged.
 pub async fn install_packages(
     ctx: &DepsOperationContext<'_>,
     dbt_packages_lock: &DbtPackagesLock,
@@ -107,6 +111,10 @@ pub async fn install_packages(
         check_package_dir_name(&package.name)?;
     }
 
+    let packages_lock_path = ctx.io.in_dir.join(DBT_PACKAGES_LOCK_FILE);
+    let lockfile =
+        StagedLockfile::new(&packages_lock_path, &package_lock_str).map_err(lock_write_error)?;
+
     let mut installed = HashSet::new();
     for package in staged {
         let target = packages_install_path.join(&package.name);
@@ -116,14 +124,7 @@ pub async fn install_packages(
     }
 
     // The new packages are in place, so the lock now describes them.
-    let packages_lock_path = ctx.io.in_dir.join(DBT_PACKAGES_LOCK_FILE);
-    std::fs::write(&packages_lock_path, &package_lock_str).map_err(|e| {
-        fs_err!(
-            ErrorCode::IoError,
-            "Failed to write package-lock.yml file: {}",
-            e,
-        )
-    })?;
+    lockfile.commit().map_err(lock_write_error)?;
 
     // Remove packages the lock no longer lists, and scratch dirs left by a killed install.
     for entry in stdfs::read_dir(packages_install_path)? {
@@ -139,6 +140,82 @@ pub async fn install_packages(
         }
     }
     Ok(())
+}
+
+fn lock_write_error(error: io::Error) -> Box<FsError> {
+    fs_err!(
+        ErrorCode::IoError,
+        "Failed to write package-lock.yml file: {error}"
+    )
+}
+
+/// The new lockfile, written beside the old one and published by rename, so a failed
+/// write never truncates the old lockfile.
+struct StagedLockfile<'a> {
+    file: NamedTempFile,
+    destination: PathBuf,
+    contents: &'a str,
+}
+
+impl<'a> StagedLockfile<'a> {
+    fn new(path: &Path, contents: &'a str) -> io::Result<Self> {
+        // Write through a symlinked lockfile rather than replacing the link.
+        let destination = match path.symlink_metadata() {
+            Ok(metadata) if metadata.file_type().is_symlink() => path.canonicalize()?,
+            Ok(_) => path.to_owned(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => path.to_owned(),
+            Err(error) => return Err(error),
+        };
+        // A rename can replace a read-only lockfile, so refuse one explicitly, even
+        // for root. Opening for write checks access without truncating the file.
+        let permissions = match OpenOptions::new().write(true).open(&destination) {
+            Ok(file) => {
+                let permissions = file.metadata()?.permissions();
+                if permissions.readonly() {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                Some(permissions)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+        let mut builder = tempfile::Builder::new();
+        // Like `fs::write`, create a new lockfile with 0o666 less the umask.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            builder.permissions(fs::Permissions::from_mode(0o666));
+        }
+        let mut file = builder.tempfile_in(parent)?;
+        file.write_all(contents.as_bytes())?;
+        if let Some(permissions) = permissions {
+            file.as_file().set_permissions(permissions)?;
+        }
+        file.as_file().sync_all()?;
+        Ok(Self {
+            file,
+            destination,
+            contents,
+        })
+    }
+
+    fn commit(self) -> io::Result<()> {
+        match self.file.persist(&self.destination) {
+            Ok(_) => Ok(()),
+            // A lockfile bind-mounted on its own, as in a container, can't be replaced by
+            // rename. Write it in place instead, as earlier versions did.
+            Err(error)
+                if matches!(
+                    error.error.kind(),
+                    io::ErrorKind::ResourceBusy | io::ErrorKind::CrossesDevices
+                ) =>
+            {
+                fs::write(&self.destination, self.contents)
+            }
+            Err(error) => Err(error.error),
+        }
+    }
 }
 
 /// A package is installed to `<packages_install_path>/<name>`, and `name` comes from the
@@ -161,7 +238,7 @@ fn remove_entry(path: &Path) -> FsResult<()> {
     match path.symlink_metadata() {
         Ok(metadata) if metadata.is_file() => stdfs::remove_file(path),
         Ok(_) => stdfs::remove_dir_all(path),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(fs_err!(
             ErrorCode::IoError,
             "Failed to read {}: {}",
@@ -185,4 +262,69 @@ async fn install_packages_concurrent(
         );
     }
     Ok(staged)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staged_lockfile_replaces_existing_lockfile_on_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let lock_path = root.path().join("package-lock.yml");
+        fs::write(&lock_path, "old lock").unwrap();
+
+        let staged = StagedLockfile::new(&lock_path, "new lock").unwrap();
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), "old lock");
+
+        staged.commit().unwrap();
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), "new lock");
+        let entries: Vec<_> = fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, ["package-lock.yml"]);
+    }
+
+    #[test]
+    fn staged_lockfile_rejects_a_read_only_lockfile() {
+        let root = tempfile::tempdir().unwrap();
+        let lock_path = root.path().join("package-lock.yml");
+        fs::write(&lock_path, "old lock").unwrap();
+
+        let writable = fs::metadata(&lock_path).unwrap().permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&lock_path, read_only).unwrap();
+
+        let result = StagedLockfile::new(&lock_path, "new lock");
+        // Windows can't delete a read-only file, so restore access before cleanup.
+        fs::set_permissions(&lock_path, writable).unwrap();
+
+        let error = result
+            .err()
+            .expect("staging over read-only lockfile should fail");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), "old lock");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_lockfile_keeps_existing_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let lock_path = root.path().join("package-lock.yml");
+        fs::write(&lock_path, "old lock").unwrap();
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o640)).unwrap();
+
+        StagedLockfile::new(&lock_path, "new lock")
+            .unwrap()
+            .commit()
+            .unwrap();
+
+        let mode = fs::metadata(&lock_path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), "new lock");
+    }
 }
