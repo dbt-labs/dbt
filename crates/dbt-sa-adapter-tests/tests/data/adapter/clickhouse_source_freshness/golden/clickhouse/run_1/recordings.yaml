@@ -1,0 +1,32 @@
+source.test.raw.events_datetime:
+- sequence: 0
+  type: execute
+  sql: |-
+    select
+    toDateTime64(max(loaded_at), 6) as max_loaded_at,
+    toDateTime64(now(), 0) as snapshotted_at
+    from `adapters_clickhouse_source_freshness_loaded_at`.`events_datetime`
+  options:
+    clickhouse.client.query_id: query_rYtR1KHFONxZQn9K
+source.test.raw.events_datetime64:
+- sequence: 0
+  type: execute
+  sql: |-
+    select
+    toDateTime64(max(loaded_at), 6) as max_loaded_at,
+    toDateTime64(now(), 0) as snapshotted_at
+    from `adapters_clickhouse_source_freshness_loaded_at`.`events_datetime64`
+  options:
+    clickhouse.client.query_id: query_FsACu0slqPNwzvMF
+source.test.raw.events_query:
+- sequence: 0
+  type: execute
+  sql: |-
+    with source_query as (
+    select max(loaded_at) from `adapters_clickhouse_source_freshness_loaded_at`.`events_query`
+    )
+    select
+    toDateTime64((select * from source_query), 6) as max_loaded_at,
+    toDateTime64(now(), 0) as snapshotted_at
+  options:
+    clickhouse.client.query_id: query_p8YoUf2yDmwgSrnU

@@ -304,6 +304,75 @@ mod get_columns_in_query {
     }
 }
 
+/// ClickHouse `DateTime` arrives as Arrow `UInt32`, which the freshness check rejects,
+/// so both result columns must be `DateTime64` (dbt-labs/dbt#16714).
+mod freshness {
+    use super::*;
+    use crate::macro_test_harness::executed_sql;
+
+    fn executed(template: &str) -> (String, String) {
+        let harness = build_harness(None);
+        let ctx = BTreeMap::from([
+            (
+                "relation".to_string(),
+                relation_value(&harness, "my_schema", "my_source"),
+            ),
+            ("execute".to_string(), Value::from(true)),
+        ]);
+        let relation = harness
+            .render("{{ relation }}", ctx.clone())
+            .expect("render should succeed");
+        harness
+            .render(template, ctx)
+            .expect("render should succeed");
+        let sql = executed_sql(harness.mock());
+        assert_eq!(sql.len(), 1, "{sql:?}");
+        (relation, normalize(&sql[0]))
+    }
+
+    #[test]
+    fn field_freshness_casts_both_columns() {
+        let (relation, sql) =
+            executed("{{ clickhouse__collect_freshness(relation, 'loaded_at', none) }}");
+
+        assert_eq!(
+            sql,
+            format!(
+                "select toDateTime64(max(loaded_at), 6) as max_loaded_at, \
+                 toDateTime64(now(), 0) as snapshotted_at from {relation}"
+            )
+        );
+    }
+
+    #[test]
+    fn field_freshness_applies_the_filter() {
+        let (relation, sql) =
+            executed("{{ clickhouse__collect_freshness(relation, 'loaded_at', 'id = 1') }}");
+
+        assert_eq!(
+            sql,
+            format!(
+                "select toDateTime64(max(loaded_at), 6) as max_loaded_at, \
+                 toDateTime64(now(), 0) as snapshotted_at from {relation} where id = 1"
+            )
+        );
+    }
+
+    #[test]
+    fn custom_query_freshness_casts_both_columns() {
+        let (_relation, sql) = executed(
+            "{{ clickhouse__collect_freshness_custom_sql(relation, 'select max(ts) from src') }}",
+        );
+
+        assert_eq!(
+            sql,
+            "with source_query as ( select max(ts) from src ) \
+             select toDateTime64((select * from source_query), 6) as max_loaded_at, \
+             toDateTime64(now(), 0) as snapshotted_at"
+        );
+    }
+}
+
 mod persist_docs {
     use super::*;
     use crate::macro_test_harness::executed_sql;

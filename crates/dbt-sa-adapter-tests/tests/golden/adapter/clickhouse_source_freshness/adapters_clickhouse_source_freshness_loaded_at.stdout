@@ -1,0 +1,6 @@
+   dbt-oss 
+   Loading profiles.yml
+debug:warning=static analysis for adapter: ClickHouse is disabled
+   Parsing models/schema.yml
+==================== Execution Summary =====================
+Finished 'run-operation' successfully for target 'clickhouse' [duration]
