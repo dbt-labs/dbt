@@ -3031,6 +3031,7 @@ struct FlagsBlock {
     manage_state: Option<bool>,
     maximum_seed_size_mib: Option<u64>,
     send_anonymous_usage_stats: Option<bool>,
+    fail_fast: Option<bool>,
 }
 
 fn manage_state_from_yaml(path: &Path) -> Option<bool> {
@@ -3060,6 +3061,17 @@ fn validate_manage_state_env() -> FsResult<()> {
     parse_manage_state_env(env::var_os(MANAGE_STATE_ENV).as_deref()).map(|_| ())
 }
 
+/// Read an explicit `DBT_FAIL_FAST` value, if one is set. Returns `None`
+/// when the variable is unset, blank, or not a boolean. Clap already
+/// validates this variable while parsing, so an invalid value cannot
+/// reach here through the real CLI.
+fn parse_fail_fast_env(value: Option<&OsStr>) -> Option<bool> {
+    let value = value.filter(|value| !value.to_string_lossy().trim().is_empty())?;
+    BoolishValueParser::new()
+        .parse_ref(&clap::Command::new("dbt"), None, value)
+        .ok()
+}
+
 fn maximum_seed_size_mib_from_yaml(path: &Path) -> Option<u64> {
     let content = stdfs::read_to_string(path).ok()?;
     let file = dbt_yaml::from_str::<FlagsFile>(&content).ok()?;
@@ -3071,6 +3083,11 @@ fn send_anonymous_usage_stats_from_yaml(path: &Path) -> Option<bool> {
     let file = dbt_yaml::from_str::<FlagsFile>(&content).ok()?;
     file.flags
         .and_then(|flags| flags.send_anonymous_usage_stats)
+}
+fn fail_fast_from_yaml(path: &Path) -> Option<bool> {
+    let content = stdfs::read_to_string(path).ok()?;
+    let file = dbt_yaml::from_str::<FlagsFile>(&content).ok()?;
+    file.flags.and_then(|flags| flags.fail_fast)
 }
 
 const DEFAULT_MAXIMUM_SEED_SIZE_MIB: u64 = 1;
@@ -3091,6 +3108,40 @@ impl CommonArgs {
             user_settings_path(),
             default,
         )
+    }
+    /// Resolve the effective `--fail-fast` value.
+    ///
+    /// Precedence: `--fail-fast` / `--no-fail-fast`, then `DBT_FAIL_FAST`
+    /// (including the `DBT_ENGINE_FAIL_FAST` alias, which is copied onto
+    /// it before parsing), then `flags.fail_fast` in `dbt_project.yml`,
+    /// then false. Callers get an authoritative answer and must not
+    /// re-read the env.
+    pub fn get_fail_fast(&self, project_dir: &Path) -> bool {
+        self.get_fail_fast_with(project_dir, env::var_os("DBT_FAIL_FAST"))
+    }
+
+    fn get_fail_fast_with(&self, project_dir: &Path, fail_fast_env: Option<OsString>) -> bool {
+        if self.no_fail_fast {
+            return false;
+        }
+        if self.fail_fast {
+            return true;
+        }
+        if let Some(env_value) = parse_fail_fast_env(fail_fast_env.as_deref()) {
+            return env_value;
+        }
+        fail_fast_from_yaml(&project_dir.join(DBT_PROJECT_YML)).unwrap_or(false)
+    }
+
+    /// Resolve the effective `--fail-fast` value for this invocation,
+    /// locating `dbt_project.yml` from `--project-dir` or the working
+    /// directory when it is not given.
+    pub fn resolve_fail_fast(&self) -> bool {
+        let project_dir = self
+            .project_dir
+            .clone()
+            .unwrap_or_else(|| determine_project_dir(&[], DBT_PROJECT_YML).unwrap_or_default());
+        self.get_fail_fast(&project_dir)
     }
 
     fn resolve_maximum_seed_size_mib(&self, project_dir: &Path) -> u64 {
@@ -3341,7 +3392,7 @@ impl CommonArgs {
             classify_with_warehouse_tags: self.classify_with_warehouse_tags,
             index_dir: self.index_dir.clone(),
             metadata_dir: self.metadata_dir.clone(),
-            fail_fast: self.fail_fast,
+            fail_fast: self.get_fail_fast(in_dir),
             target_path: self.target_path.clone(),
             empty: self.empty,
             sample: None,
@@ -3998,6 +4049,13 @@ mod tests {
             default,
         )
     }
+    fn get_fail_fast_with_env(
+        common_args: &CommonArgs,
+        project_dir: &Path,
+        env_value: Option<&str>,
+    ) -> bool {
+        common_args.get_fail_fast_with(project_dir, env_value.map(OsString::from))
+    }
 
     #[test]
     fn no_write_index_cancels_the_index() {
@@ -4344,6 +4402,133 @@ mod tests {
             Some(user_settings),
             false
         ));
+    }
+    #[test]
+    fn fail_fast_from_yaml_reads_project_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dbt_project.yml");
+        stdfs::write(&path, "flags:\n  fail_fast: true\n").unwrap();
+        assert_eq!(fail_fast_from_yaml(&path), Some(true));
+        stdfs::write(&path, "flags:\n  fail_fast: false\n").unwrap();
+        assert_eq!(fail_fast_from_yaml(&path), Some(false));
+    }
+
+    #[test]
+    fn fail_fast_from_yaml_missing_returns_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dbt_project.yml");
+        assert!(fail_fast_from_yaml(&path).is_none());
+        stdfs::write(&path, "flags:\n  send_anonymous_usage_stats: false\n").unwrap();
+        assert!(fail_fast_from_yaml(&path).is_none());
+    }
+
+    #[test]
+    fn fail_fast_defaults_to_false() {
+        let project_dir = tempfile::tempdir().unwrap();
+        let common_args = CommonArgs::default();
+
+        assert!(!get_fail_fast_with_env(&common_args, project_dir.path(), None));
+    }
+
+    #[test]
+    fn fail_fast_reads_project_flags() {
+        let project_dir = tempfile::tempdir().unwrap();
+        stdfs::write(
+            project_dir.path().join(DBT_PROJECT_YML),
+            "flags:\n  fail_fast: true\n",
+        )
+        .unwrap();
+        let common_args = CommonArgs::default();
+
+        assert!(get_fail_fast_with_env(&common_args, project_dir.path(), None));
+    }
+
+    #[test]
+    fn fail_fast_cli_overrides_project_flag() {
+        let project_dir = tempfile::tempdir().unwrap();
+        stdfs::write(
+            project_dir.path().join(DBT_PROJECT_YML),
+            "flags:\n  fail_fast: false\n",
+        )
+        .unwrap();
+        let common_args = CommonArgs {
+            fail_fast: true,
+            ..Default::default()
+        };
+
+        assert!(get_fail_fast_with_env(&common_args, project_dir.path(), None));
+    }
+
+    #[test]
+    fn no_fail_fast_overrides_project_flag() {
+        let project_dir = tempfile::tempdir().unwrap();
+        stdfs::write(
+            project_dir.path().join(DBT_PROJECT_YML),
+            "flags:\n  fail_fast: true\n",
+        )
+        .unwrap();
+        let common_args = CommonArgs {
+            no_fail_fast: true,
+            ..Default::default()
+        };
+
+        assert!(!get_fail_fast_with_env(
+            &common_args,
+            project_dir.path(),
+            None
+        ));
+    }
+
+    #[test]
+    fn fail_fast_env_false_overrides_project_flag() {
+        let project_dir = tempfile::tempdir().unwrap();
+        stdfs::write(
+            project_dir.path().join(DBT_PROJECT_YML),
+            "flags:\n  fail_fast: true\n",
+        )
+        .unwrap();
+        let common_args = CommonArgs::default();
+
+        assert!(!get_fail_fast_with_env(
+            &common_args,
+            project_dir.path(),
+            Some("false")
+        ));
+    }
+
+    #[test]
+    fn fail_fast_env_true_overrides_project_flag() {
+        let project_dir = tempfile::tempdir().unwrap();
+        stdfs::write(
+            project_dir.path().join(DBT_PROJECT_YML),
+            "flags:\n  fail_fast: false\n",
+        )
+        .unwrap();
+        let common_args = CommonArgs::default();
+
+        assert!(get_fail_fast_with_env(
+            &common_args,
+            project_dir.path(),
+            Some("true")
+        ));
+    }
+
+    #[test]
+    fn project_fail_fast_reaches_eval_args() {
+        let project_dir = tempfile::tempdir().unwrap();
+        stdfs::write(
+            project_dir.path().join(DBT_PROJECT_YML),
+            "flags:\n  fail_fast: true\n",
+        )
+        .unwrap();
+        let common_args = CommonArgs::default();
+        let eval_args = common_args.to_eval_args(
+            test_system_args(FsCommand::Build),
+            project_dir.path(),
+            project_dir.path(),
+        );
+
+        assert!(eval_args.fail_fast);
     }
 
     /// Guards the clap wiring itself: if `manage_state` regains `env = ...`, the env
