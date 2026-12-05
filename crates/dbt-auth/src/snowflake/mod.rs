@@ -880,11 +880,14 @@ mod tests {
             // Set the same way whatever the config; checked by their own tests.
             // APPLICATION_NAME's value also depends on DBT_APPLICATION_NAME in the
             // environment, so only its presence is checked above.
-            if key == snowflake::CLIENT_TIMEOUT
-                || key == snowflake::LOGIN_TIMEOUT
-                || key == snowflake::MAX_RETRY_COUNT
-                || key == snowflake::LOSSLESS_TIME_UNIT
-                || key == snowflake::APPLICATION_NAME
+            if [
+                snowflake::CLIENT_TIMEOUT,
+                snowflake::LOGIN_TIMEOUT,
+                snowflake::MAX_RETRY_COUNT,
+                snowflake::LOSSLESS_TIME_UNIT,
+                snowflake::APPLICATION_NAME,
+            ]
+            .contains(&key.as_str())
             {
                 continue;
             }
