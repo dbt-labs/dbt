@@ -88,15 +88,16 @@ use dbt_common::{
 };
 use dbt_metadata::file_registry::CompleteStateWithKind;
 use dbt_schemas::{
-    filter::RunFilter,
     schemas::{
-        DbtCommandExecutionArtifacts, Nodes, ResolvedCloudConfig, common::ResolvedQuoting,
-        manifest::DbtManifestV12, profiles::Execute, project::DbtProject,
+        DbtCommandExecutionArtifacts, Nodes, common::ResolvedQuoting, manifest::DbtManifestV12,
+        profiles::Execute, project::DbtProject,
         semantic_layer::semantic_manifest::SemanticManifest,
     },
     state::{DbtPackage, DbtState, IncrementalResolve, Macros, ModelStatus, ResolverState},
     stats::Stats,
 };
+use dbt_schemas_core::dbt_cloud::ResolvedCloudConfig;
+use dbt_schemas_core::filter::RunFilter;
 use dbt_tasks_core::task_runner_hooks::TaskRunnerHooksFactory;
 use dbt_tasks_sa::injected::{InjectedRuns, injected_nodes_with_tasks};
 use dbt_tasks_sa::utils::{

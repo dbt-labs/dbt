@@ -266,8 +266,8 @@ mod tests {
     use super::*;
     use crate::relation::create_relation;
     use dbt_adapter_core::AdapterType;
-    use dbt_schemas::dbt_types::RelationType;
     use dbt_schemas::schemas::common::ResolvedQuoting;
+    use dbt_schemas_core::dbt_types::RelationType;
 
     fn timestamp_bound_table(kind: &str, value: Option<(i64, u32, i32)>) -> dbt_agate::AgateTable {
         use arrow_array::{

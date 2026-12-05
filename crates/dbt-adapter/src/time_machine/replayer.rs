@@ -2,8 +2,8 @@ use minijinja::Value;
 
 use dbt_adapter_core::AdapterType;
 use dbt_common::tracing::dbt_emit::emit_debug_log_message;
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::common::ResolvedQuoting;
+use dbt_schemas_core::dbt_types::RelationType;
 
 use crate::relation::RelationObject;
 use crate::time_machine::AdapterCallEvent;

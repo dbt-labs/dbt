@@ -2,7 +2,7 @@ use dbt_common::constants::DBT_PROJECT_YML;
 use dbt_common::io_args::IoArgs;
 use dbt_common::stdfs;
 use dbt_jinja_utils::jinja_environment::JinjaEnv;
-use dbt_schemas::schemas::packages::{
+use dbt_schemas_core::packages::{
     DbtPackageEntry, DbtPackageLock, DbtPackages, DbtPackagesLock, HubPackage, HubPackageLock,
     LocalPackage, LocalPackageLock, PackageVersion,
 };

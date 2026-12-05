@@ -19,11 +19,11 @@ use serde_with::skip_serializing_none;
 use sha2::{Digest, Sha256};
 use strum::{Display, EnumIter, EnumString};
 
-use crate::dbt_types::RelationType;
 use crate::schemas::dbt_column::{ColumnPropertiesDimensionType, Granularity};
 use crate::schemas::manifest::BigqueryPartitionConfig;
 use crate::schemas::manifest::common::SourceFileMetadata;
 use crate::schemas::semantic_layer::semantic_manifest::SemanticLayerElementConfig;
+use dbt_schemas_core::dbt_types::RelationType;
 
 use super::relations::base::ComponentName;
 use super::serde::{

@@ -10,9 +10,9 @@ use dbt_adapter_sql::literal::escape_string_literal;
 use dbt_adbc::QueryCtx;
 use dbt_common::tracing::dbt_emit::emit_warn_log_message;
 use dbt_common::{AdapterError, AdapterErrorKind, AdapterResult, ErrorCode};
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::common::normalize_quote;
 use dbt_schemas::schemas::relations::base::{BaseRelation, Policy, TableFormat};
+use dbt_schemas_core::dbt_types::RelationType;
 use minijinja::State;
 
 use crate::adapter::adapter_impl::AdapterImpl;

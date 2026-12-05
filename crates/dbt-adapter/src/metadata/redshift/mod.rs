@@ -19,10 +19,10 @@ use dbt_adapter_sql::literal::escape_string_literal;
 use dbt_adbc::*;
 use dbt_common::cancellation::Cancellable;
 use dbt_common::cancellation::CancellationToken;
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::common::ResolvedQuoting;
 use dbt_schemas::schemas::legacy_catalog::*;
 use dbt_schemas::schemas::relations::base::RelationPattern;
+use dbt_schemas_core::dbt_types::RelationType;
 use indexmap::IndexMap;
 
 use std::collections::btree_map::Entry;

@@ -10,12 +10,12 @@ use dbt_common::FsResult;
 use dbt_common::cancellation::CancellationToken;
 use dbt_common::io_args::ReplayMode;
 use dbt_schema_store::SchemaStoreTrait;
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::InternalDbtNodeAttributes;
-use dbt_schemas::schemas::ResolvedCloudConfig;
 use dbt_schemas::schemas::common::ResolvedQuoting;
 use dbt_schemas::schemas::project::QueryComment;
 use dbt_schemas::schemas::relations::base::BaseRelation;
+use dbt_schemas_core::dbt_cloud::ResolvedCloudConfig;
+use dbt_schemas_core::dbt_types::RelationType;
 use minijinja::Value;
 
 use crate::Adapter;

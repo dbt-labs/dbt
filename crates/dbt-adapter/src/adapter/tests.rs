@@ -392,7 +392,7 @@ fn make_mock_adapter(adapter_type: AdapterType) -> Arc<Adapter> {
 #[dbt_runtime::worker_test]
 fn test_completed_routine_listing_is_reused() {
     use crate::relation::do_create_relation;
-    use dbt_schemas::dbt_types::RelationType;
+    use dbt_schemas_core::dbt_types::RelationType;
 
     let adapter = make_mock_adapter(AdapterType::Bigquery);
     let Typed { adapter: concrete } = &adapter.inner else {

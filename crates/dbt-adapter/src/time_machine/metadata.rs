@@ -951,7 +951,7 @@ mod tests {
     use dbt_common::cancellation::CancellationToken;
     use dbt_frontend_common::column_resolution::IdentifierCaseSensitivity;
     #[cfg(feature = "time-machine-replay")]
-    use dbt_schemas::dbt_types::RelationType;
+    use dbt_schemas_core::dbt_types::RelationType;
 
     #[test]
     fn test_schema_result_serialization() {

@@ -915,8 +915,8 @@ mod tests {
         use super::*;
         use crate::metadata::CatalogAndSchema;
         use crate::relation::do_create_relation;
-        use dbt_schemas::dbt_types::RelationType;
         use dbt_schemas::schemas::relations::DEFAULT_RESOLVED_QUOTING;
+        use dbt_schemas_core::dbt_types::RelationType;
 
         fn bq_relation(identifier: &str, relation_type: RelationType) -> Arc<dyn BaseRelation> {
             do_create_relation(
