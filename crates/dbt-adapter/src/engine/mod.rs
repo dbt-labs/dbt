@@ -21,6 +21,7 @@ mod adapter_engine;
 pub use adapter_engine::AdapterEngine;
 
 mod adbc;
+mod session_reuse;
 pub use adbc::AdbcEngine;
 #[cfg(test)]
 pub(crate) use adbc::config_fingerprint;

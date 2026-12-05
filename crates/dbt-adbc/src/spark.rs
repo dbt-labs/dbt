@@ -51,6 +51,11 @@ pub mod livy {
 
     pub const SESSION_TTL: &str = "spark.livy.session_ttl";
 
+    /// Attach to an existing Livy session instead of creating one.
+    pub const SESSION_ID: &str = "spark.livy.session_id";
+    /// Whether closing the connection deletes its Livy session (default `true`).
+    pub const RELEASE_SESSION: &str = "spark.livy.release_session";
+
     /// Path appended to the host to form the Livy endpoint base URL.
     pub const BASE_URL: &str = "spark.livy.base_url";
 
