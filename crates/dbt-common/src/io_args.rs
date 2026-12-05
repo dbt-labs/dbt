@@ -310,6 +310,19 @@ impl FsCommand {
             FsCommand::Compile | FsCommand::Check | FsCommand::Build | FsCommand::Run
         )
     }
+
+    /// Commands that execute nodes against the warehouse, where the thread count
+    /// governs concurrency. This is the same set `RunTasksArgs::is_runnable` uses.
+    pub const fn is_runnable(&self) -> bool {
+        matches!(
+            self,
+            FsCommand::Run
+                | FsCommand::Test
+                | FsCommand::Build
+                | FsCommand::Seed
+                | FsCommand::Snapshot
+        )
+    }
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -2708,5 +2721,27 @@ mod tests {
         assert_eq!(result.len(), 1);
         assert!(result.contains_key("ns"));
         assert_eq!(result["ns"], dbt_yaml::from_str::<Value>("key").unwrap());
+    }
+
+    #[test]
+    fn is_runnable_matches_thread_logging_set() {
+        for command in [
+            FsCommand::Run,
+            FsCommand::Test,
+            FsCommand::Build,
+            FsCommand::Seed,
+            FsCommand::Snapshot,
+        ] {
+            assert!(command.is_runnable(), "{command:?} should log threads");
+        }
+        for command in [
+            FsCommand::Parse,
+            FsCommand::Compile,
+            FsCommand::List,
+            FsCommand::Docs,
+            FsCommand::Deps,
+        ] {
+            assert!(!command.is_runnable(), "{command:?} should not log threads");
+        }
     }
 }
