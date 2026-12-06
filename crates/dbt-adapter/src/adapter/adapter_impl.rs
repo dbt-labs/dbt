@@ -2158,16 +2158,12 @@ impl AdapterImpl {
 
         // platform-specific features.
         match self.adapter_type() {
-            // Hardcharger runs the DuckDB macros, which probe `motherduck`; a Hardcharger
-            // server is never MotherDuck.
-            adapter_type @ (DuckDB | Hardcharger) => match name {
-                "motherduck" => Ok(Some(
-                    adapter_type == DuckDB && duckdb_is_motherduck(self.engine().get_config()),
-                )),
+            DuckDB => match name {
+                "motherduck" => Ok(Some(duckdb_is_motherduck(self.engine().get_config()))),
                 _ => {
                     emit_warn_log_message(
                         ErrorCode::InvalidArgument,
-                        format!("Unrecognized feature: {name} for {adapter_type} adapter"),
+                        format!("Unrecognized feature: {name} for {} adapter", DuckDB),
                     );
                     Ok(None)
                 }
@@ -2179,6 +2175,16 @@ impl AdapterImpl {
                     emit_warn_log_message(
                         ErrorCode::InvalidArgument,
                         format!("Unrecognized feature: {name} for {} adapter", MotherDuck),
+                    );
+                    Ok(None)
+                }
+            },
+            Hardcharger => match name {
+                "motherduck" => Ok(Some(false)),
+                _ => {
+                    emit_warn_log_message(
+                        ErrorCode::InvalidArgument,
+                        format!("Unrecognized feature: {name} for {} adapter", Hardcharger),
                     );
                     Ok(None)
                 }
@@ -7772,7 +7778,7 @@ mod tests {
     }
 
     /// A Hardcharger server is never MotherDuck, while a DuckDB target with an `md:`
-    /// path still is (the two share one `has_feature` arm).
+    /// path still is.
     #[test]
     fn test_has_feature_hardcharger_is_not_motherduck() {
         let env = Environment::new();
