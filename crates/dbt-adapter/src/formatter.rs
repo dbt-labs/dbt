@@ -157,7 +157,10 @@ pub fn push_value_as_sql_literal(adapter_type: AdapterType, value: &Value, resul
 /// DuckDB, `%s` otherwise. Backs the `get_binding_char` adapter method.
 pub fn binding_char(adapter_type: AdapterType) -> &'static str {
     match adapter_type {
-        AdapterType::Fabric | AdapterType::DuckDB | AdapterType::MotherDuck => "?",
+        AdapterType::Fabric
+        | AdapterType::DuckDB
+        | AdapterType::MotherDuck
+        | AdapterType::Hardcharger => "?",
         _ => "%s",
     }
 }

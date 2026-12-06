@@ -1,0 +1,7 @@
+kind: Features
+body: 'Add a Hardcharger adapter (`type: hardcharger`): a DuckDB 2.0 server, loaded from the system `adbc_driver_hardcharger` ADBC driver. It shares DuckDB''s SQL dialect and inherits the `dbt-duckdb` macro package.'
+time: 2026-12-06T15:37:38.353722-05:00
+custom:
+    author: prmoore77
+    issue: "17429"
+    project: dbt-core

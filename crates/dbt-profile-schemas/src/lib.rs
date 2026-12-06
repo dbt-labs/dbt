@@ -8,6 +8,7 @@ mod databricks_config;
 mod duckdb_config;
 mod exasol_config;
 mod fabric_config;
+mod hardcharger_config;
 mod postgres_config;
 mod redshift_config;
 mod snowflake_config;
@@ -130,6 +131,11 @@ impl ProfileSetup {
                 Ok(DbConfig::LakeCompute(Box::new(lake_compute_config(
                     existing.map(|c| c.as_ref()),
                 ))))
+            }
+            Hardcharger => {
+                let c0 = unwrap_db_config!(Hardcharger);
+                let c1 = hardcharger_config::setup_hardcharger_profile(c0.map(Box::as_ref))?;
+                Ok(DbConfig::Hardcharger(c1))
             }
             MotherDuck => {
                 let _c0 = unwrap_db_config!(MotherDuck);

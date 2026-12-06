@@ -46,6 +46,7 @@ pub mod athena;
 pub mod bigquery;
 pub mod clickhouse;
 pub mod databricks;
+pub mod hardcharger;
 pub mod lake_compute;
 pub mod motherduck;
 pub mod redshift;

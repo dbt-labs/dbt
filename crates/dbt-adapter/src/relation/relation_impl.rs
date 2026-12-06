@@ -2916,6 +2916,11 @@ mod tests {
         }
 
         #[test]
+        fn hardcharger() {
+            assert_quoted_matches_v1(AdapterType::Hardcharger);
+        }
+
+        #[test]
         fn lakecompute() {
             assert_quoted_matches_v1(AdapterType::LakeCompute);
         }

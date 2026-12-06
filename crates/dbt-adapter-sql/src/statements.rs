@@ -152,7 +152,8 @@ pub fn is_update_statement(sql: &str, adapter_type: AdapterType) -> bool {
         | AdapterType::Dremio
         | AdapterType::Oracle
         | AdapterType::LakeCompute
-        | AdapterType::MotherDuck => false,
+        | AdapterType::MotherDuck
+        | AdapterType::Hardcharger => false,
     }
 }
 
@@ -328,6 +329,7 @@ mod tests {
             AdapterType::Postgres,
             AdapterType::DuckDB,
             AdapterType::MotherDuck,
+            AdapterType::Hardcharger,
         ] {
             assert!(!is_update_statement(
                 "CREATE TABLE foo (id int)",

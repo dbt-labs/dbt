@@ -95,6 +95,8 @@ pub enum AdapterType {
     LakeCompute,
     /// MotherDuck
     MotherDuck,
+    /// Hardcharger
+    Hardcharger,
 }
 
 impl AdapterType {
@@ -134,7 +136,7 @@ pub fn quote_char(adapter_type: AdapterType) -> char {
         Redshift => '"',
         Postgres | Salesforce => '"',
         Fabric => '"',
-        DuckDB | LakeCompute | MotherDuck => '"',
+        DuckDB | LakeCompute | MotherDuck | Hardcharger => '"',
         Athena | Trino | Starburst => '"',
         Datafusion => '"',
         // https://clickhouse.com/docs/sql-reference/syntax#identifiers
@@ -197,6 +199,7 @@ mod tests {
             ("dAtafusion", AdapterType::Datafusion),
             ("lAkecompute", AdapterType::LakeCompute),
             ("mOtherduck", AdapterType::MotherDuck),
+            ("hArdcharger", AdapterType::Hardcharger),
         ];
         for (input, expected) in cases {
             let res = input.parse::<AdapterType>();
@@ -291,6 +294,7 @@ mod tests {
                 (AdapterType::Oracle, "oracle"),
                 (AdapterType::LakeCompute, "lakecompute"),
                 (AdapterType::MotherDuck, "motherduck"),
+                (AdapterType::Hardcharger, "hardcharger"),
             ]
         );
     }
@@ -319,6 +323,7 @@ mod tests {
             AdapterType::Datafusion,
             AdapterType::Exasol,
             AdapterType::MotherDuck,
+            AdapterType::Hardcharger,
         ] {
             assert_eq!(quote_char(adapter_type), '"', "{adapter_type:?}");
         }

@@ -308,6 +308,7 @@ impl ProfileSetup {
             AdapterType::ClickHouse,
             AdapterType::DuckDB,
             AdapterType::Exasol,
+            AdapterType::Hardcharger,
             AdapterType::Postgres,
             AdapterType::Redshift,
             AdapterType::Fabric,

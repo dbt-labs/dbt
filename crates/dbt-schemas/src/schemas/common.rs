@@ -1074,6 +1074,15 @@ pub fn constraint_support(
         (DuckDB, Check) => NotSupported,
         (DuckDB, Custom) => NotSupported,
 
+        // Hardcharger
+        // https://github.com/gizmodata/dbt-hardcharger/blob/0cd4fa055b156aeb76d3b99f5264383dc8eb92db/dbt/adapters/hardcharger/impl.py#L276-L282
+        (Hardcharger, NotNull) => Enforced,
+        (Hardcharger, ForeignKey) => Enforced,
+        (Hardcharger, Unique) => Enforced,
+        (Hardcharger, PrimaryKey) => Enforced,
+        (Hardcharger, Check) => Enforced,
+        (Hardcharger, Custom) => NotSupported,
+
         // Lake compute - follows DuckDB
         (LakeCompute, NotNull) => Enforced,
         (LakeCompute, ForeignKey) => Enforced,
@@ -2189,6 +2198,29 @@ mod tests {
 
     use super::*;
     use minijinja::value::Value as MinijinjaValue;
+
+    /// dbt-hardcharger's CONSTRAINT_SUPPORT enforces every constraint type it lists,
+    /// unlike DuckDB's (unique and primary key not enforced, check not supported).
+    #[test]
+    fn hardcharger_constraint_support_matches_the_python_adapter() {
+        for ct in [
+            ConstraintType::NotNull,
+            ConstraintType::ForeignKey,
+            ConstraintType::Unique,
+            ConstraintType::PrimaryKey,
+            ConstraintType::Check,
+        ] {
+            assert_eq!(
+                constraint_support(AdapterType::Hardcharger, ct),
+                Some(ConstraintSupport::Enforced),
+                "{ct:?}"
+            );
+        }
+        assert_eq!(
+            constraint_support(AdapterType::Hardcharger, ConstraintType::Custom),
+            Some(ConstraintSupport::NotSupported)
+        );
+    }
     use std::io::Cursor;
 
     // ---- Seed file hashing (configurable MAXIMUM_SEED_SIZE_MIB, dbt-core PR 13033) ----
