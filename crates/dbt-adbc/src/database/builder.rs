@@ -472,18 +472,17 @@ mod tests {
             .with_username("alice")
             .with_password("secret");
 
-        let options = builder.into_iter().collect::<Vec<_>>();
-        assert_eq!(options.len(), 3);
-
-        assert_eq!(options[0].0, OptionDatabase::Uri);
-        assert_eq!(
-            option_string(&options[0].1),
-            "hardcharger://db.example:31337"
-        );
-        assert_eq!(options[1].0, OptionDatabase::Username);
-        assert_eq!(option_string(&options[1].1), "alice");
-        assert_eq!(options[2].0, OptionDatabase::Password);
-        assert_eq!(option_string(&options[2].1), "secret");
+        let options = builder
+            .into_iter()
+            .map(|(name, value)| (name, option_string(&value).to_owned()))
+            .collect::<Vec<_>>();
+        let expected = [
+            (OptionDatabase::Uri, "hardcharger://db.example:31337"),
+            (OptionDatabase::Username, "alice"),
+            (OptionDatabase::Password, "secret"),
+        ]
+        .map(|(name, value)| (name, value.to_owned()));
+        assert_eq!(options, expected);
     }
 
     #[test]

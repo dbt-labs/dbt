@@ -1076,11 +1076,7 @@ pub fn constraint_support(
 
         // Hardcharger
         // https://github.com/gizmodata/dbt-hardcharger/blob/0cd4fa055b156aeb76d3b99f5264383dc8eb92db/dbt/adapters/hardcharger/impl.py#L276-L282
-        (Hardcharger, NotNull) => Enforced,
-        (Hardcharger, ForeignKey) => Enforced,
-        (Hardcharger, Unique) => Enforced,
-        (Hardcharger, PrimaryKey) => Enforced,
-        (Hardcharger, Check) => Enforced,
+        (Hardcharger, NotNull | ForeignKey | Unique | PrimaryKey | Check) => Enforced,
         (Hardcharger, Custom) => NotSupported,
 
         // Lake compute - follows DuckDB

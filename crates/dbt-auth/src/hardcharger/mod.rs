@@ -254,11 +254,9 @@ fn parse_credentials(config: &AdapterConfig) -> (Option<Cow<'_, str>>, Option<Co
 /// the sign-in are refused before anything is sent to the server.
 // https://github.com/gizmodata/dbt-hardcharger/blob/0cd4fa055b156aeb76d3b99f5264383dc8eb92db/dbt/adapters/hardcharger/connections.py#L150-L180
 fn parse_auth_type<'a>(config: &'a AdapterConfig) -> Result<Cow<'a, str>, AuthError> {
-    let (username, password) = parse_credentials(config);
-    let token = get_non_empty(config, "token");
     let auth_type = match get_non_empty(config, "auth_type") {
         Some(auth_type) => auth_type,
-        None if token.is_some() => Cow::Borrowed(AUTH_TYPE_TOKEN),
+        None if get_non_empty(config, "token").is_some() => Cow::Borrowed(AUTH_TYPE_TOKEN),
         None => Cow::Borrowed(AUTH_TYPE_PASSWORD),
     };
     if !AUTH_TYPES.contains(&auth_type.as_ref()) {
@@ -267,23 +265,49 @@ fn parse_auth_type<'a>(config: &'a AdapterConfig) -> Result<Cow<'a, str>, AuthEr
             AUTH_TYPES.join(", ")
         )));
     }
-    if auth_type != AUTH_TYPE_PASSWORD && (username.is_some() || password.is_some()) {
-        return Err(AuthError::config(format!(
-            "Hardcharger auth_type '{auth_type}' signs in without a user name and password: \
-             remove 'username' and 'password' from the profile"
-        )));
-    }
-    if auth_type != AUTH_TYPE_TOKEN && token.is_some() {
-        return Err(AuthError::config(format!(
-            "Hardcharger auth_type '{auth_type}' takes no 'token'"
-        )));
-    }
-    if auth_type != AUTH_TYPE_EXTERNAL && get_non_empty(config, "oauth_browser").is_some() {
-        return Err(AuthError::config(
-            "Hardcharger 'oauth_browser' is for auth_type 'external'",
-        ));
-    }
+    refuse_contradicting_settings(config, &auth_type)?;
     Ok(auth_type)
+}
+
+/// Refuses profile settings that only another `auth_type` uses.
+fn refuse_contradicting_settings(config: &AdapterConfig, auth_type: &str) -> Result<(), AuthError> {
+    let (username, password) = parse_credentials(config);
+    refuse_unless(
+        auth_type,
+        AUTH_TYPE_PASSWORD,
+        username.is_some() || password.is_some(),
+        || {
+            format!(
+                "Hardcharger auth_type '{auth_type}' signs in without a user name and password: \
+                 remove 'username' and 'password' from the profile"
+            )
+        },
+    )?;
+    refuse_unless(
+        auth_type,
+        AUTH_TYPE_TOKEN,
+        get_non_empty(config, "token").is_some(),
+        || format!("Hardcharger auth_type '{auth_type}' takes no 'token'"),
+    )?;
+    refuse_unless(
+        auth_type,
+        AUTH_TYPE_EXTERNAL,
+        get_non_empty(config, "oauth_browser").is_some(),
+        || "Hardcharger 'oauth_browser' is for auth_type 'external'".to_string(),
+    )
+}
+
+/// An error when a setting is `present` and `auth_type` is not the one it belongs to.
+fn refuse_unless(
+    auth_type: &str,
+    belongs_to: &str,
+    present: bool,
+    message: impl FnOnce() -> String,
+) -> Result<(), AuthError> {
+    if present && auth_type != belongs_to {
+        return Err(AuthError::config(message()));
+    }
+    Ok(())
 }
 
 /// A sign-in other than `client_certificate`.
@@ -492,6 +516,39 @@ mod tests {
         })
     }
 
+    /// Every sign-in option the builder carries, so a test compares them all at once
+    /// and an option that should be absent is checked too.
+    #[derive(Debug, Default, PartialEq)]
+    struct SignInOptions<'a> {
+        username: Option<String>,
+        password: Option<String>,
+        auth_type: Option<&'a str>,
+        access_token: Option<&'a str>,
+        oauth_browser: Option<&'a str>,
+        tls_client_cert: Option<&'a str>,
+        tls_client_key: Option<&'a str>,
+    }
+
+    fn sign_in_options(builder: &DatabaseBuilder) -> SignInOptions<'_> {
+        SignInOptions {
+            username: option_value(builder, OptionDatabase::Username),
+            password: option_value(builder, OptionDatabase::Password),
+            auth_type: other_option_value(builder, options::AUTH_TYPE),
+            access_token: other_option_value(builder, options::ACCESS_TOKEN),
+            oauth_browser: other_option_value(builder, options::OAUTH_BROWSER),
+            tls_client_cert: other_option_value(builder, options::TLS_CLIENT_CERT),
+            tls_client_key: other_option_value(builder, options::TLS_CLIENT_KEY),
+        }
+    }
+
+    fn password_sign_in(username: &str, password: &str) -> SignInOptions<'static> {
+        SignInOptions {
+            username: Some(username.to_string()),
+            password: Some(password.to_string()),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn test_defaults_with_required_fields() {
         let builder = configure(Mapping::from_iter([
@@ -504,20 +561,8 @@ mod tests {
             uri_value(&builder),
             "hardcharger://hardcharger.example.com:31337"
         );
-        assert_eq!(
-            option_value(&builder, OptionDatabase::Username).as_deref(),
-            Some("dbt")
-        );
-        assert_eq!(
-            option_value(&builder, OptionDatabase::Password).as_deref(),
-            Some("secret")
-        );
-        for option in [
-            options::AUTH_TYPE,
-            options::ACCESS_TOKEN,
-            options::TLS_SKIP_VERIFY,
-            options::TLS_ROOT_CERTS,
-        ] {
+        assert_eq!(sign_in_options(&builder), password_sign_in("dbt", "secret"));
+        for option in [options::TLS_SKIP_VERIFY, options::TLS_ROOT_CERTS] {
             assert!(other_option_value(&builder, option).is_none(), "{option}");
         }
     }
@@ -604,12 +649,8 @@ tls: false
             ("pass".into(), "alias_pass".into()),
         ]));
         assert_eq!(
-            option_value(&builder, OptionDatabase::Username).as_deref(),
-            Some("alias_user")
-        );
-        assert_eq!(
-            option_value(&builder, OptionDatabase::Password).as_deref(),
-            Some("alias_pass")
+            sign_in_options(&builder),
+            password_sign_in("alias_user", "alias_pass")
         );
     }
 
@@ -619,10 +660,7 @@ tls: false
             ("host".into(), "localhost".into()),
             ("username".into(), "dbt".into()),
         ]));
-        assert_eq!(
-            option_value(&builder, OptionDatabase::Password).as_deref(),
-            Some("")
-        );
+        assert_eq!(sign_in_options(&builder), password_sign_in("dbt", ""));
     }
 
     #[test]
@@ -719,12 +757,12 @@ tls: false
             ("token".into(), "a-token".into()),
         ]));
         assert_eq!(
-            other_option_value(&builder, options::ACCESS_TOKEN),
-            Some("a-token")
+            sign_in_options(&builder),
+            SignInOptions {
+                access_token: Some("a-token"),
+                ..Default::default()
+            }
         );
-        assert!(other_option_value(&builder, options::AUTH_TYPE).is_none());
-        assert!(option_value(&builder, OptionDatabase::Username).is_none());
-        assert!(option_value(&builder, OptionDatabase::Password).is_none());
 
         let err = configure_err(Mapping::from_iter([
             ("host".into(), "localhost".into()),
@@ -742,18 +780,14 @@ tls: false
             ("tls_client_key".into(), PEM.into()),
         ]));
         assert_eq!(
-            other_option_value(&builder, options::AUTH_TYPE),
-            Some("client_certificate")
+            sign_in_options(&builder),
+            SignInOptions {
+                auth_type: Some("client_certificate"),
+                tls_client_cert: Some(PEM),
+                tls_client_key: Some(PEM),
+                ..Default::default()
+            }
         );
-        assert_eq!(
-            other_option_value(&builder, options::TLS_CLIENT_CERT),
-            Some(PEM)
-        );
-        assert_eq!(
-            other_option_value(&builder, options::TLS_CLIENT_KEY),
-            Some(PEM)
-        );
-        assert!(option_value(&builder, OptionDatabase::Username).is_none());
 
         let err = configure_err(Mapping::from_iter([
             ("host".into(), "localhost".into()),
@@ -774,17 +808,12 @@ tls: false
             ("tls_client_key".into(), PEM.into()),
         ]));
         assert_eq!(
-            option_value(&builder, OptionDatabase::Username).as_deref(),
-            Some("dbt")
-        );
-        assert!(other_option_value(&builder, options::AUTH_TYPE).is_none());
-        assert_eq!(
-            other_option_value(&builder, options::TLS_CLIENT_CERT),
-            Some(PEM)
-        );
-        assert_eq!(
-            other_option_value(&builder, options::TLS_CLIENT_KEY),
-            Some(PEM)
+            sign_in_options(&builder),
+            SignInOptions {
+                tls_client_cert: Some(PEM),
+                tls_client_key: Some(PEM),
+                ..password_sign_in("dbt", "secret")
+            }
         );
     }
 
@@ -797,15 +826,13 @@ tls: false
         ]);
         let builder = configure(config.clone());
         assert_eq!(
-            other_option_value(&builder, options::AUTH_TYPE),
-            Some("external")
+            sign_in_options(&builder),
+            SignInOptions {
+                auth_type: Some("external"),
+                oauth_browser: Some("none"),
+                ..Default::default()
+            }
         );
-        assert_eq!(
-            other_option_value(&builder, options::OAUTH_BROWSER),
-            Some("none")
-        );
-        assert!(option_value(&builder, OptionDatabase::Username).is_none());
-        assert!(option_value(&builder, OptionDatabase::Password).is_none());
         assert!(auth().is_interactive_auth(&AdapterConfig::new(config)));
     }
 

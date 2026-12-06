@@ -752,10 +752,20 @@ mod sanitize_tests {
 
     #[test]
     fn hardcharger_sanitize_matches_duckdb() {
-        let s = |n: &str| sanitize_identifier(n, AdapterType::Hardcharger);
-        assert_eq!(s("foo\";DROP TABLE bar;--"), "fooDROPTABLEbar");
-        assert_eq!(s("my.catalog.name"), "mycatalogname");
-        assert_eq!(s("café—x"), "cafx");
+        for name in [
+            "foo\";DROP TABLE bar;--",
+            "my.catalog.name",
+            "'); DROP",
+            "a b\tc\n",
+            "under_score123",
+            "café—x",
+        ] {
+            assert_eq!(
+                sanitize_identifier(name, AdapterType::Hardcharger),
+                sanitize_identifier(name, AdapterType::DuckDB),
+                "{name:?}"
+            );
+        }
     }
 }
 

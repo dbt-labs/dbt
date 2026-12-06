@@ -3453,20 +3453,33 @@ threads: 4
         let DbConfig::Hardcharger(hardcharger) = &config else {
             panic!("expected Hardcharger config");
         };
-        assert_eq!(hardcharger.username.as_deref(), Some("dbt"));
-        assert_eq!(hardcharger.password.as_deref(), Some("secret"));
-        assert_eq!(hardcharger.database.as_deref(), Some("lake"));
-        assert_eq!(hardcharger.tls, Some(false));
+        assert_eq!(
+            **hardcharger,
+            HardchargerDbConfig {
+                host: Some("localhost".to_string()),
+                username: Some("dbt".to_string()),
+                password: Some("secret".to_string()),
+                database: Some("lake".to_string()),
+                tls: Some(false),
+                threads: Some(StringOrInteger::Integer(4)),
+                ..Default::default()
+            }
+        );
 
         let TargetContext::Hardcharger(target) =
             TargetContext::try_from(config).expect("Hardcharger target context")
         else {
             panic!("expected Hardcharger target context");
         };
-        assert_eq!(target.host, "localhost");
-        assert_eq!(target.__common__.database, "lake");
-        assert_eq!(target.__common__.schema, "main");
-        assert_eq!(target.__common__.threads, Some(4));
+        assert_eq!(
+            (
+                target.host.as_str(),
+                target.__common__.database.as_str(),
+                target.__common__.schema.as_str(),
+                target.__common__.threads,
+            ),
+            ("localhost", "lake", "main", Some(4))
+        );
     }
 
     #[test]

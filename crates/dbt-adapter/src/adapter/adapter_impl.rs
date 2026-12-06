@@ -2158,12 +2158,16 @@ impl AdapterImpl {
 
         // platform-specific features.
         match self.adapter_type() {
-            DuckDB => match name {
-                "motherduck" => Ok(Some(duckdb_is_motherduck(self.engine().get_config()))),
+            // Hardcharger runs the DuckDB macros, which probe `motherduck`; a Hardcharger
+            // server is never MotherDuck.
+            adapter_type @ (DuckDB | Hardcharger) => match name {
+                "motherduck" => Ok(Some(
+                    adapter_type == DuckDB && duckdb_is_motherduck(self.engine().get_config()),
+                )),
                 _ => {
                     emit_warn_log_message(
                         ErrorCode::InvalidArgument,
-                        format!("Unrecognized feature: {name} for {} adapter", DuckDB),
+                        format!("Unrecognized feature: {name} for {adapter_type} adapter"),
                     );
                     Ok(None)
                 }
@@ -2175,16 +2179,6 @@ impl AdapterImpl {
                     emit_warn_log_message(
                         ErrorCode::InvalidArgument,
                         format!("Unrecognized feature: {name} for {} adapter", MotherDuck),
-                    );
-                    Ok(None)
-                }
-            },
-            Hardcharger => match name {
-                "motherduck" => Ok(Some(false)),
-                _ => {
-                    emit_warn_log_message(
-                        ErrorCode::InvalidArgument,
-                        format!("Unrecognized feature: {name} for {} adapter", Hardcharger),
                     );
                     Ok(None)
                 }
@@ -7775,6 +7769,27 @@ mod tests {
         ]);
         let adapter = AdapterImpl::new(build_engine(Redshift, config), None);
         assert!(adapter.verify_database("otherdb".to_string()).is_ok());
+    }
+
+    /// A Hardcharger server is never MotherDuck, while a DuckDB target with an `md:`
+    /// path still is (the two share one `has_feature` arm).
+    #[test]
+    fn test_has_feature_hardcharger_is_not_motherduck() {
+        let env = Environment::new();
+        let state = State::new_for_env(&env);
+        let hardcharger = AdapterImpl::new(build_engine(Hardcharger, Mapping::new()), None);
+        let motherduck_via_duckdb = AdapterImpl::new(engine(DuckDB), None);
+        for (adapter, name, expected) in [
+            (&hardcharger, "motherduck", Some(false)),
+            (&hardcharger, "transactions", Some(true)),
+            (&hardcharger, "no_such_feature", None),
+            (&motherduck_via_duckdb, "motherduck", Some(true)),
+        ] {
+            let result = adapter
+                .has_feature(&state, name, CancellationToken::never_cancels())
+                .unwrap();
+            assert_eq!(result, expected, "{} {name}", adapter.adapter_type());
+        }
     }
 
     #[test]

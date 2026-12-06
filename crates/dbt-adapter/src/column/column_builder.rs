@@ -60,8 +60,8 @@ impl ColumnBuilder {
                 numeric_precision,
                 numeric_scale,
             ),
-            DuckDB => Column::new_boxed(
-                DuckDB,
+            DuckDB | Hardcharger => Column::new_boxed(
+                self.adapter_type,
                 name,
                 dtype,
                 char_size,
@@ -78,14 +78,6 @@ impl ColumnBuilder {
             ),
             MotherDuck => Column::new_boxed(
                 MotherDuck,
-                name,
-                dtype,
-                char_size,
-                numeric_precision,
-                numeric_scale,
-            ),
-            Hardcharger => Column::new_boxed(
-                Hardcharger,
                 name,
                 dtype,
                 char_size,
