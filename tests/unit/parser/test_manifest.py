@@ -25,6 +25,7 @@ from dbt.parser.manifest import (
     _warn_for_unused_resource_config_paths,
     extended_mashumaro_encoder,
     extended_msgpack_encoder,
+    update_semantic_models_for_defer,
     version_to_str,
 )
 from dbt.parser.read_files import FileDiff
@@ -357,6 +358,76 @@ class TestUpdateSemanticModel:
             schema_name="schema",
             database="db",
         )
+
+
+class TestUpdateSemanticModelsForDefer:
+    """Tests for update_semantic_models_for_defer."""
+
+    @pytest.fixture
+    def mock_semantic_model(self):
+        mock_semantic_model = MagicMock()
+        mock_semantic_model.depends_on_nodes = ["model.pkg.my_model"]
+        mock_semantic_model.node_relation = "original"
+        return mock_semantic_model
+
+    @pytest.fixture
+    def mock_manifest(self, mock_semantic_model):
+        mock_defer_relation = MagicMock()
+        mock_defer_relation.relation_name = '"prod"."schema"."my_model"'
+        mock_defer_relation.alias = "my_model"
+        mock_defer_relation.schema = "prod_schema"
+        mock_defer_relation.database = "prod"
+        mock_node = MagicMock()
+        mock_node.defer_relation = mock_defer_relation
+        mock_manifest = MagicMock()
+        mock_manifest.nodes = {"model.pkg.my_model": mock_node}
+        mock_manifest.semantic_models = {"semantic_model.pkg.sm": mock_semantic_model}
+        return mock_manifest
+
+    @patch("dbt.parser.manifest.should_defer_to_state", return_value=True)
+    def test_node_relation_uses_defer_relation_when_deferring(
+        self, mock_should_defer, mock_manifest, mock_semantic_model
+    ):
+        # arrange
+        mock_config = MagicMock()
+
+        # act
+        update_semantic_models_for_defer(mock_manifest, mock_config)
+
+        # assert
+        assert mock_semantic_model.node_relation == NodeRelation(
+            relation_name='"prod"."schema"."my_model"',
+            alias="my_model",
+            schema_name="prod_schema",
+            database="prod",
+        )
+
+    @patch("dbt.parser.manifest.should_defer_to_state", return_value=False)
+    def test_node_relation_unchanged_when_not_deferring(
+        self, mock_should_defer, mock_manifest, mock_semantic_model
+    ):
+        # arrange
+        mock_config = MagicMock()
+
+        # act
+        update_semantic_models_for_defer(mock_manifest, mock_config)
+
+        # assert
+        assert mock_semantic_model.node_relation == "original"
+
+    @patch("dbt.parser.manifest.should_defer_to_state", return_value=True)
+    def test_semantic_model_without_dependencies_is_skipped(
+        self, mock_should_defer, mock_manifest, mock_semantic_model
+    ):
+        # arrange
+        mock_semantic_model.depends_on_nodes = []
+
+        # act
+        update_semantic_models_for_defer(mock_manifest, MagicMock())
+
+        # assert
+        assert mock_semantic_model.node_relation == "original"
+        mock_should_defer.assert_not_called()
 
 
 class TestExtendedMsgpackEncoder:
