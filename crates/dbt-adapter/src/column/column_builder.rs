@@ -28,7 +28,7 @@ impl ColumnBuilder {
             Databricks | Spark => Self::build_databricks(field, type_ops),
             Redshift => Ok(Self::build_redshift(field, type_ops)),
             // These adapters have always been tagged as Postgres columns here;
-            // keep that as-is for them.
+            // keep that as-is for them. TODO: fix, carefully, in the future.
             Postgres | Salesforce | DuckDB | LakeCompute => {
                 Self::build_postgres_like(Postgres, field, type_ops)
             }
@@ -509,8 +509,6 @@ impl ColumnBuilder {
         }
 
         let (numeric_precision, numeric_scale) = {
-            // Precision/scale follow the Postgres rules for every adapter built
-            // here (integers get scale 0); only the column's adapter tag varies.
             let precision_scale =
                 sql_types::numeric_precision_scale(AdapterType::Postgres, data_type_ref)
                     .ok()

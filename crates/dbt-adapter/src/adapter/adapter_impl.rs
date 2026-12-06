@@ -392,8 +392,6 @@ impl AdapterImpl {
                             as Box<dyn MetadataAdapter>,
                         Postgres => Box::new(PostgresMetadataAdapter::new(engine))
                             as Box<dyn MetadataAdapter>,
-                        // GizmoSQL is a DuckDB server: the same information_schema
-                        // and duckdb_*() catalog functions are available remotely.
                         DuckDB | LakeCompute | GizmoSQL => {
                             Box::new(DuckDBMetadataAdapter::new(engine)) as Box<dyn MetadataAdapter>
                         }
@@ -816,10 +814,7 @@ impl AdapterImpl {
             //
             // Lake compute: also supports batching
             Bigquery | DuckDB | LakeCompute => vec![sql],
-            // Everything else is split into single statements. That includes
-            // GizmoSQL even though it runs DuckDB: Flight SQL executes one
-            // statement per request, and its connections are pooled per thread,
-            // so temp tables stay visible across calls without batching.
+            GizmoSQL => splitter.split(sql, adapter_type),
             _ => splitter.split(sql, adapter_type),
         };
         // Filter out empty and comment-only statements.
@@ -1928,12 +1923,18 @@ impl AdapterImpl {
 
         // platform-specific features.
         match self.adapter_type() {
-            // GizmoSQL runs the DuckDB macros, which probe `motherduck`; a GizmoSQL
-            // server is never MotherDuck.
-            adapter_type @ (DuckDB | GizmoSQL) => match name {
-                "motherduck" => Ok(Some(
-                    adapter_type == DuckDB && duckdb_is_motherduck(self.engine().get_config()),
-                )),
+            adapter_type @ DuckDB => match name {
+                "motherduck" => Ok(Some(duckdb_is_motherduck(self.engine().get_config()))),
+                _ => {
+                    emit_warn_log_message(
+                        ErrorCode::InvalidArgument,
+                        format!("Unrecognized feature: {name} for {adapter_type} adapter"),
+                    );
+                    Ok(None)
+                }
+            },
+            adapter_type @ GizmoSQL => match name {
+                "motherduck" => Ok(Some(false)),
                 _ => {
                     emit_warn_log_message(
                         ErrorCode::InvalidArgument,

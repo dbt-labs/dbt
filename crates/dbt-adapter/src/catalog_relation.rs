@@ -688,7 +688,6 @@ impl CatalogRelation {
             AdapterType::Bigquery => BIGQUERY_ATTR,
             AdapterType::Databricks => DATABRICKS_ATTR,
             AdapterType::Snowflake => SNOWFLAKE_ATTR,
-            // Lake compute and GizmoSQL model configs surface the same way DuckDB's do.
             AdapterType::DuckDB | AdapterType::LakeCompute | AdapterType::GizmoSQL => DUCKDB_ATTR,
             _ => return None,
         };
@@ -729,7 +728,6 @@ impl CatalogRelation {
             AdapterType::Bigquery => BIGQUERY_ATTR,
             AdapterType::Databricks => DATABRICKS_ATTR,
             AdapterType::Snowflake => SNOWFLAKE_ATTR,
-            // Lake compute and GizmoSQL model configs surface the same way DuckDB's do.
             AdapterType::DuckDB | AdapterType::LakeCompute | AdapterType::GizmoSQL => DUCKDB_ATTR,
             _ => return None,
         };
@@ -1145,8 +1143,6 @@ fn from_model_config_and_catalogs_default(
             }
         }
         // Lake compute behaves as DuckDB-backed for relation-building purposes.
-        // GizmoSQL is a remote DuckDB and shares DuckDB's macros, which read
-        // `duckdb_write_strategy` off this relation.
         AdapterType::DuckDB | AdapterType::LakeCompute | AdapterType::GizmoSQL => {
             match model_catalog_name(model, adapter_type) {
                 None => return Ok(CatalogRelation::default_catalog_relation_duckdb()),
