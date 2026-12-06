@@ -3326,8 +3326,10 @@ fn create_values(
             // todo: this is a hack to handle null values in a more robust way, but maybe we should only allows this if the column is nullable?
             // Emit a null if the value is:
             // - `NULL` (actually null)
-            // - "null" (string)
+            // - "null" (string, any case, but only if *not* string typed)
             // - ""     (empty string, but only if *not* string typed)
+            // A string column keeps "null" as text, as dbt Core does, so a
+            // fixture can hold the real value 'null'.
             let is_string_typed = matches!(
                 ref_type,
                 DataType::Utf8
@@ -3337,10 +3339,10 @@ fn create_values(
                     | DataType::LargeBinary
             );
             if row_value.is_null()
-                || row_value.is_string() && (row_value.as_str().unwrap()).to_lowercase() == "null"
-                || row_value.is_string()
-                    && row_value.as_str().unwrap().is_empty()
-                    && !is_string_typed
+                || !is_string_typed
+                    && row_value
+                        .as_str()
+                        .is_some_and(|value| value.is_empty() || value.eq_ignore_ascii_case("null"))
             {
                 enriched_row.push(YmlValue::null());
             } else {
@@ -5919,6 +5921,32 @@ mod tests {
         ] {
             assert_contains!(result, expected);
         }
+    }
+
+    #[test]
+    fn test_create_values_keeps_null_text_in_string_columns() {
+        let type_ops = DefaultTypeOps::new(AdapterType::DuckDB);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("c", DataType::Utf8, true),
+            Field::new("n", DataType::Int64, true),
+        ]));
+        let rows: Vec<BTreeMap<String, YmlValue>> =
+            dbt_yaml::from_str("- {c: 'Null', n: 'null'}\n- {c: 'NULL', n: 'NULL'}").unwrap();
+
+        let sql = create_values(
+            &schema,
+            &rows,
+            AdapterType::DuckDB,
+            &type_ops,
+            None,
+            "fixture_input",
+            false,
+        )
+        .unwrap();
+
+        assert_contains!(sql, "'Null'");
+        assert_contains!(sql, "'NULL'");
+        assert!(!sql.contains("'null'"), "{sql}");
     }
 
     #[test]
