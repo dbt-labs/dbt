@@ -297,3 +297,66 @@ fn load_csv_rows_forwards_seed_path_from_adapter() {
         Some(SEED_PATH)
     );
 }
+
+// ---------------------------------------------------------------------------
+// _bigquery__get_table_shards_sql (catalog)
+// ---------------------------------------------------------------------------
+
+fn render_table_shards_sql() -> String {
+    let harness = build_harness();
+    let db_schema = Value::from_serialize(BTreeMap::from([
+        ("database", "test-db"),
+        ("schema", "test_schema"),
+        ("identifier", "us"),
+    ]));
+    let rendered = harness
+        .render(
+            "{{ _bigquery__get_table_shards_sql(db_schema) }}",
+            BTreeMap::from([("db_schema".to_string(), db_schema)]),
+        )
+        .expect("catalog table shards SQL should render");
+    rendered.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn catalog_table_shards_reads_size_and_rows_from_dataset_tables() {
+    // The region-scoped INFORMATION_SCHEMA.TABLE_STORAGE view scans every table in the
+    // region for each catalog query, needs project-level permissions, must be enabled
+    // per project and lags behind new tables (#17067). Like dbt-bigquery, read size
+    // and row count from the dataset-scoped `__TABLES__` meta-table instead.
+    let sql = render_table_shards_sql();
+
+    assert!(
+        sql.contains(
+            "left join `test-db`.`test_schema`.__TABLES__ dataset_tables \
+             on dataset_tables.project_id = info_tables.table_catalog \
+             and dataset_tables.dataset_id = info_tables.table_schema \
+             and dataset_tables.table_id = info_tables.table_name"
+        ),
+        "catalog should join the dataset's __TABLES__, got: {sql}"
+    );
+    assert!(
+        !sql.contains("TABLE_STORAGE") && !sql.contains("region-"),
+        "catalog should not read region-scoped TABLE_STORAGE, got: {sql}"
+    );
+}
+
+#[test]
+fn catalog_table_shards_keeps_view_size_and_rows_null() {
+    // `__TABLES__` reports 0 bytes and 0 rows for views, while TABLE_STORAGE has no
+    // row for them; keep them null so the catalog output does not change.
+    let sql = render_table_shards_sql();
+
+    assert!(
+        sql.contains(
+            "if(info_tables.table_type = 'VIEW', null, dataset_tables.size_bytes) as size_bytes"
+        ),
+        "view size should stay null, got: {sql}"
+    );
+    assert!(
+        sql.contains(
+            "if(info_tables.table_type = 'VIEW', null, dataset_tables.row_count) as row_count"
+        ),
+        "view row count should stay null, got: {sql}"
+    );
+}

@@ -8,7 +8,6 @@
     They are not reached by dbt-core (1.x), which runs the upstream catalog flow.
 #}
 {% macro _bigquery__get_table_shards_sql(db_schema) %}
-    {% set region = "region-%s"|format(db_schema.identifier)%}
     select
         info_tables.table_catalog as table_catalog,
         info_tables.table_schema as table_schema,
@@ -19,8 +18,9 @@
         info_tables.table_type as table_type,
         info_tables.table_type = 'BASE TABLE' as is_table,
         JSON_VALUE(table_description.option_value) as table_comment,
-        table_storage.total_logical_bytes as size_bytes,
-        table_storage.total_rows as row_count
+        -- `__TABLES__` reports 0 for views; keep them null, since views have no storage
+        if(info_tables.table_type = 'VIEW', null, dataset_tables.size_bytes) as size_bytes,
+        if(info_tables.table_type = 'VIEW', null, dataset_tables.row_count) as row_count
     from `{{ db_schema.database }}`.`{{ db_schema.schema }}`.INFORMATION_SCHEMA.TABLES info_tables
     left join `{{ db_schema.database }}`.`{{ db_schema.schema }}`.INFORMATION_SCHEMA.MATERIALIZED_VIEWS materialized_views
         on materialized_views.table_catalog = info_tables.table_catalog
@@ -31,10 +31,10 @@
         and table_description.table_schema = info_tables.table_schema
         and table_description.table_name = info_tables.table_name
         and table_description.option_name = 'description'
-    left join `{{ db_schema.database }}`.`{{ region }}`.INFORMATION_SCHEMA.TABLE_STORAGE table_storage
-        on table_storage.table_catalog = info_tables.table_catalog
-        and table_storage.table_schema = info_tables.table_schema
-        and table_storage.table_name = info_tables.table_name
+    left join `{{ db_schema.database }}`.`{{ db_schema.schema }}`.__TABLES__ dataset_tables
+        on dataset_tables.project_id = info_tables.table_catalog
+        and dataset_tables.dataset_id = info_tables.table_schema
+        and dataset_tables.table_id = info_tables.table_name
 {% endmacro %}
 
 
