@@ -1,0 +1,6 @@
+kind: Fixes
+body: Preserve on-run-start hook errors when a build skips saved queries.
+time: 2026-12-07T12:30:23.342049162+05:30
+custom:
+    Author: barkya28
+    Issue: "17431"
