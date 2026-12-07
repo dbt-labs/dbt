@@ -537,16 +537,8 @@ impl AdbcDriver {
 
         match final_strategy {
             CdnCache => Self::try_load_driver_through_cdn_cache(backend, adbc_version),
-            System(None) if backend.adbc_manifest_name().is_some() => {
-                Self::try_load_driver_from_manifest_then_library(backend, adbc_version)
-            }
             System(library_name) => {
-                let name = match library_name.as_ref() {
-                    Some(name) => name,
-                    // Safe to unwrap because it's an ADBC backend
-                    None => backend.adbc_library_name().unwrap(),
-                };
-                Self::try_load_driver_from_name(backend, name, LOAD_FLAG_DEFAULT, adbc_version)
+                Self::try_load_driver_from_system(backend, library_name.as_deref(), adbc_version)
             }
             SystemThenCdnCache => {
                 // Safe to unwrap because it's an ADBC backend and non-CDN backends were already
@@ -577,6 +569,30 @@ Second error:\n\
                 let load_flags = 0;
                 Self::try_load_driver_from_name(backend, name, load_flags, adbc_version)
             }
+        }
+    }
+
+    /// Load the driver using the [LoadStrategy::System] strategy: by the given library
+    /// name, else by the backend's manifest name (if any) and then its library name.
+    fn try_load_driver_from_system(
+        backend: Backend,
+        library_name: Option<&str>,
+        adbc_version: AdbcVersion,
+    ) -> Result<ManagedAdbcDriver> {
+        match (library_name, backend.adbc_manifest_name()) {
+            (Some(name), _) => {
+                Self::try_load_driver_from_name(backend, name, LOAD_FLAG_DEFAULT, adbc_version)
+            }
+            (None, Some(_)) => {
+                Self::try_load_driver_from_manifest_then_library(backend, adbc_version)
+            }
+            // Safe to unwrap because it's an ADBC backend
+            (None, None) => Self::try_load_driver_from_name(
+                backend,
+                backend.adbc_library_name().unwrap(),
+                LOAD_FLAG_DEFAULT,
+                adbc_version,
+            ),
         }
     }
 
