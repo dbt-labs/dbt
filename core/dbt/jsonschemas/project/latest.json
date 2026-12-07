@@ -3027,6 +3027,17 @@
             "null"
           ]
         },
+        "+external_libraries": {
+          "description": "BigQuery JavaScript UDFs only: GCS URIs of JavaScript libraries to load, rendered as `OPTIONS (library=[...])` on `CREATE FUNCTION ... LANGUAGE js`.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StringOrArrayOfStrings"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "+grants": {
           "$ref": "#/definitions/GrantConfig"
         },
