@@ -2670,7 +2670,7 @@ def patch_v2_semantic_manifest_relations(manifest: Manifest, target_path: str) -
     """Updates semantic model relations in the v2 parser's `semantic_manifest.json`
     to match relations in the manifest.
 
-    This is needed to correctly apply semantic models' relations is case if they were deferred in the manifest.
+    This is needed to correctly apply semantic models' relations in case if they were deferred in the manifest.
     v2 parser may not defer these relations correctly. Only `node_relation` fields are updated, the semantic manifest
     file is rewritten only if anything is actually updated.
     """
@@ -2686,23 +2686,43 @@ def patch_v2_semantic_manifest_relations(manifest: Manifest, target_path: str) -
     semantic_manifest = read_json(path)
     is_changed = False
     for semantic_model in semantic_manifest.get("semantic_models", []):
-        manifest_relation = relations_by_name.get(semantic_model.get("name"))
-        sm_relation = semantic_model.get("node_relation")
-        if manifest_relation is None or sm_relation is None:
-            continue
-        updated_fields = {
-            "alias": manifest_relation.alias,
-            "schema_name": manifest_relation.schema_name,
-            "database": manifest_relation.database,
-            "relation_name": manifest_relation.relation_name,
-        }
-        for key, value in updated_fields.items():
-            if sm_relation.get(key) != value:
-                sm_relation[key] = value
-                is_changed = True
+        is_changed |= _patch_semantic_model_relation(semantic_model, relations_by_name)
 
     if is_changed:
         write_file(path, json.dumps(semantic_manifest))
+
+
+def _patch_semantic_model_relation(
+    semantic_model: Dict[str, Any], relations_by_name: Dict[str, NodeRelation]
+) -> bool:
+    """Updates `node_relation` of a semantic model from `semantic_manifest.json`.
+
+    Returns True if any field was changed.
+    """
+    manifest_relation = relations_by_name.get(semantic_model.get("name", ""))
+    sm_relation = semantic_model.get("node_relation")
+    if manifest_relation is None or sm_relation is None:
+        return False
+    return _copy_relation_fields(manifest_relation, sm_relation)
+
+
+def _copy_relation_fields(manifest_relation: NodeRelation, sm_relation: Dict[str, Any]) -> bool:
+    """Copies the relation fields of the manifest relation into a raw relation dict.
+
+    Returns True if any field was changed.
+    """
+    updated_fields = {
+        "alias": manifest_relation.alias,
+        "schema_name": manifest_relation.schema_name,
+        "database": manifest_relation.database,
+        "relation_name": manifest_relation.relation_name,
+    }
+    is_changed = False
+    for key, value in updated_fields.items():
+        if sm_relation.get(key) != value:
+            sm_relation[key] = value
+            is_changed = True
+    return is_changed
 
 
 def write_semantic_manifest(manifest: Manifest, target_path: str) -> None:
