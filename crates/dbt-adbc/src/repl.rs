@@ -33,6 +33,7 @@ fn parse_backend(s: &str) -> Result<Backend> {
         "athena" => Ok(Backend::Athena),
         "clickhouse" => Ok(Backend::ClickHouse),
         "exasol" => Ok(Backend::Exasol),
+        "mariadb" => Ok(Backend::MariaDB),
         "motherduck" => Ok(Backend::MotherDuck),
         _ => Err(Error::with_message_and_status(
             format!("Unsupported backend: {s}"),
