@@ -366,6 +366,11 @@ pub enum MetadataCallArgs {
         /// List of relation FQNs being queried
         relations: Vec<String>,
     },
+    /// Arguments for stage_last_modified
+    StageLastModified {
+        /// The `LIST` statement of each stage
+        list_statements: Vec<String>,
+    },
 }
 
 /// A (catalog, schema) pair for serialization.
@@ -419,6 +424,11 @@ impl RecordingHeader {
             invocation_command: None,
             metadata: serde_json::Map::new(),
         }
+    }
+
+    /// `recorded_at` parsed as an instant.
+    pub fn recorded_at_utc(&self) -> Result<chrono::DateTime<chrono::Utc>, chrono::ParseError> {
+        chrono::DateTime::parse_from_rfc3339(&self.recorded_at).map(|at| at.to_utc())
     }
 
     /// Set the invocation command for this recording header.

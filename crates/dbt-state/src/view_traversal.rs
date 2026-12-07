@@ -5,26 +5,45 @@
 //! parsed via `SourcesExtractor::extract_upstreams` to extract upstream
 //! references; new references become the next BFS frontier.
 //!
-//! Concurrency: in-flight fetches run as `tokio::task::JoinSet` tasks; the
-//! orchestrator awaits one outcome at a time. Within a single call,
-//! `seen_fqns` deduplicates queue entries; across calls, the long-lived
-//! `cache` deduplicates already-resolved keys. Two concurrent calls that
-//! both miss the cache for the same key may both fetch — accepted as a
-//! simplification.
+//! Concurrency: in-flight fetches and parses run as `tokio::task::JoinSet`
+//! tasks; the orchestrator awaits one outcome at a time. Within a single call,
+//! `seen_fqns` deduplicates queue entries. Across calls, the long-lived
+//! `cache` deduplicates work:
+//!
+//! - A key in the cache is not fetched again. Two concurrent calls that both
+//!   miss the cache for the same key may both fetch it; the first lookup
+//!   stored wins, and the other call uses it.
+//! - Each view's DDL is parsed at most once per cached definition, however
+//!   many calls reach it.
+//! - Parsing a large view can allocate many times the size of its DDL, so at
+//!   most [`MAX_CONCURRENT_VIEW_PARSES`] parses run at a time, on the blocking
+//!   pool.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use dashmap::DashMap;
 use dbt_adapter::AdapterType;
 use dbt_adapter::errors::{AdapterError, AdapterErrorKind, AdapterResult};
 use dbt_adapter::metadata::{MetadataAdapter, ViewDefinition};
 use dbt_common::cancellation::{Cancellable, CancellationToken};
+use dbt_common::collections::SccHashMap;
+use dbt_common::sources_extractor::{ExtractedUpstreams, SourcesExtractor};
 use dbt_frontend_common::FullyQualifiedName;
-use dbt_frontend_common::sources_extractor::SourcesExtractor;
 use dbt_schemas::schemas::relations::base::BaseRelation;
+use futures::FutureExt as _;
+use futures::future::{BoxFuture, Shared};
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tracing::Instrument as _;
+
+use crate::stage::{StageDependency, stage_dependencies};
+
+/// The most view definitions parsed at the same time by one traverser.
+///
+/// Parsing is CPU-bound and its peak memory grows with the size and nesting
+/// of the SQL: a large view can need gigabytes. Without a bound, every runtime
+/// worker can parse a large view at once.
+pub const MAX_CONCURRENT_VIEW_PARSES: usize = 2;
 
 /// The result of a recursive view-definition traversal.
 #[derive(Debug, Clone)]
@@ -51,13 +70,24 @@ pub struct ViewTraversalResult {
 
     /// A subset of `seen_tables` whose view definitions could not be fetched.
     pub unresolvable_tables: BTreeSet<String>,
+
+    /// Raw text of references skipped because they are not tables (for
+    /// example, Snowflake user and table stages or table-valued function
+    /// names); nothing can check their freshness.
+    pub unsupported_references: BTreeSet<String>,
+
+    /// Snowflake named stages read by the traversed views, keyed by
+    /// dependency name. Stages have no view definition; they are leaves, but
+    /// are not in `seen_tables` because they are not relations.
+    pub stages: BTreeMap<String, StageDependency>,
 }
 
 /// Drives recursive, concurrent traversal of view definitions across a
 /// `MetadataAdapter`.
 ///
 /// Owns the long-lived deduplication cache. Each call to `traverse()` reuses
-/// the cache, so a view fetched on one call is not re-fetched on a later one.
+/// the cache, so a view fetched on one call is not fetched again on a later
+/// one, and a cached view is parsed once.
 ///
 /// A traverser is `MetadataAdapter`-agnostic — pass any adapter that
 /// implements `fetch_view_definitions_inner`. Adapters that haven't been
@@ -70,17 +100,62 @@ pub struct ViewDefinitionTraverser {
 
     /// Long-lived deduplication cache. Lives for the lifetime of the
     /// traverser; reused across every `traverse()` call.
-    cache: Arc<DashMap<String, CachedViewLookup>>,
+    cache: Arc<SccHashMap<String, CachedViewLookup>>,
+
+    /// Bounds the number of concurrent view parses.
+    parse_permits: Arc<Semaphore>,
 }
 
-#[derive(Clone, Debug)]
+/// A view definition with its upstream references, parsed on first use.
+struct CachedView {
+    definition: ViewDefinition,
+    /// The parse, once started. It runs as a detached task, so its result is
+    /// kept even if every call that awaits it is dropped.
+    parse: OnceLock<ParseFuture>,
+}
+
+type ParseFuture = Shared<BoxFuture<'static, AdapterResult<Arc<ViewUpstreams>>>>;
+
+impl CachedView {
+    fn new(definition: ViewDefinition) -> Arc<Self> {
+        Arc::new(Self {
+            definition,
+            parse: OnceLock::new(),
+        })
+    }
+
+    /// The parsed upstreams, if the parse is complete.
+    fn upstreams(&self) -> Option<&AdapterResult<Arc<ViewUpstreams>>> {
+        self.parse.get().and_then(Shared::peek)
+    }
+}
+
+/// The references parsed from one view definition.
+#[derive(Default)]
+struct ViewUpstreams {
+    /// Upstream tables and views, as relations keyed like seed relations.
+    relations: Vec<Arc<dyn BaseRelation>>,
+    /// References that are not tables and can't be checked for updates
+    /// (user and table stages, table-valued functions).
+    unsupported_references: BTreeSet<String>,
+    /// Snowflake named stages, keyed by dependency name.
+    stages: BTreeMap<String, StageDependency>,
+}
+
+#[derive(Clone)]
 enum CachedViewLookup {
-    View(Arc<ViewDefinition>),
+    View(Arc<CachedView>),
     NotView,
     Unresolvable,
 }
 
-type FetchTaskResult = (Vec<Arc<ViewDefinition>>, BTreeSet<String>);
+/// The outcome of one in-flight task of a `traverse()` call.
+enum TaskOutcome {
+    /// Lookups from a fetch.
+    Resolved(Vec<(String, CachedViewLookup)>),
+    /// The view's upstreams are parsed.
+    Parsed(Arc<CachedView>),
+}
 
 impl ViewDefinitionTraverser {
     /// Create a traverser bound to the given adapter, with an empty cache.
@@ -91,7 +166,8 @@ impl ViewDefinitionTraverser {
         Self {
             adapter,
             sources_extractor,
-            cache: Arc::new(DashMap::new()),
+            cache: Arc::new(SccHashMap::default()),
+            parse_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_VIEW_PARSES)),
         }
     }
 
@@ -102,9 +178,9 @@ impl ViewDefinitionTraverser {
     /// Intended for selected view models in the current run, whose
     /// compiled SQL is locally available and authoritative.
     pub fn insert_view_definition(&self, view_def: ViewDefinition) {
-        self.cache.insert(
+        self.cache.upsert_sync(
             view_def.fqn.clone(),
-            CachedViewLookup::View(Arc::new(view_def)),
+            CachedViewLookup::View(CachedView::new(view_def)),
         );
     }
 
@@ -114,101 +190,89 @@ impl ViewDefinitionTraverser {
     /// `SourcesExtractor` to extract upstream references and continues the
     /// traversal with those as the next BFS frontier.
     ///
+    /// Relations whose `semantic_fqn()` is in `terminal_fqns` are recorded as
+    /// leaves (in `seen_tables` / `leaf_relations`) without fetching or
+    /// expanding their definition, wherever they appear in the traversal.
+    /// Terminal status is per call: it is never written to the shared cache.
+    ///
     /// Sequential `traverse()` calls reuse the cache, so a view fetched on one
     /// call is not re-fetched on a later one. Two concurrent calls that race
-    /// on the same uncached key may both fetch.
+    /// on the same uncached key may both fetch; each cached view is parsed
+    /// once.
     pub async fn traverse(
         &self,
         relations: &[Arc<dyn BaseRelation>],
+        terminal_fqns: &BTreeSet<String>,
         token: CancellationToken,
     ) -> AdapterResult<ViewTraversalResult> {
-        let adapter_type = self.adapter.adapter_type();
-        let mut seen_fqns: BTreeSet<String> = BTreeSet::new();
-        let mut seen_relations: BTreeMap<String, Arc<dyn BaseRelation>> = BTreeMap::new();
-        let mut view_definitions: BTreeMap<String, Arc<ViewDefinition>> = BTreeMap::new();
-        let mut unresolvable_tables: BTreeSet<String> = BTreeSet::new();
-        let mut queue: VecDeque<Arc<dyn BaseRelation>> = relations.iter().cloned().collect();
-        let mut inflight: JoinSet<AdapterResult<FetchTaskResult>> = JoinSet::new();
+        let mut traversal = Traversal {
+            traverser: self,
+            adapter_type: self.adapter.adapter_type(),
+            terminal_fqns,
+            token,
+            seen_fqns: BTreeSet::new(),
+            seen_relations: BTreeMap::new(),
+            view_definitions: BTreeMap::new(),
+            unresolvable_tables: BTreeSet::new(),
+            unsupported_references: BTreeSet::new(),
+            stages: BTreeMap::new(),
+            queue: relations.iter().cloned().collect(),
+            to_fetch: Vec::new(),
+            inflight: JoinSet::new(),
+        };
+        traversal.run().await?;
+        Ok(traversal.into_result())
+    }
+}
 
+/// The state of one `traverse()` call.
+struct Traversal<'a> {
+    traverser: &'a ViewDefinitionTraverser,
+    adapter_type: AdapterType,
+    terminal_fqns: &'a BTreeSet<String>,
+    token: CancellationToken,
+    seen_fqns: BTreeSet<String>,
+    seen_relations: BTreeMap<String, Arc<dyn BaseRelation>>,
+    view_definitions: BTreeMap<String, Arc<CachedView>>,
+    unresolvable_tables: BTreeSet<String>,
+    unsupported_references: BTreeSet<String>,
+    stages: BTreeMap<String, StageDependency>,
+    queue: VecDeque<Arc<dyn BaseRelation>>,
+    /// Cache misses not yet submitted for fetching.
+    to_fetch: Vec<Arc<dyn BaseRelation>>,
+    inflight: JoinSet<AdapterResult<TaskOutcome>>,
+}
+
+impl Traversal<'_> {
+    async fn run(&mut self) -> AdapterResult<()> {
         loop {
             // 1. Drain the queue, classifying each relation against the cache.
-            let mut to_fetch: Vec<Arc<dyn BaseRelation>> = Vec::new();
-            while let Some(rel) = queue.pop_front() {
+            while let Some(rel) = self.queue.pop_front() {
                 let fqn = rel.semantic_fqn();
-                if !seen_fqns.insert(fqn.clone()) {
+                if !self.seen_fqns.insert(fqn.clone()) {
                     continue;
                 }
-                seen_relations
+                self.seen_relations
                     .entry(fqn.clone())
                     .or_insert_with(|| Arc::clone(&rel));
-                let cached = self.cache.get(&fqn).map(|e| e.value().clone());
-                match cached {
-                    Some(CachedViewLookup::View(view_def)) => record_and_enqueue(
-                        adapter_type,
-                        &mut view_definitions,
-                        &mut queue,
-                        &seen_fqns,
-                        &view_def,
-                        self.sources_extractor.as_ref(),
-                    )?,
-                    Some(CachedViewLookup::NotView) => { /* leaf: not a view, skip. */ }
-                    Some(CachedViewLookup::Unresolvable) => {
-                        unresolvable_tables.insert(fqn);
-                    }
-                    None => to_fetch.push(rel),
+                if self.terminal_fqns.contains(&fqn) {
+                    continue;
+                }
+                match self.traverser.cache.read_sync(&fqn, |_, e| e.clone()) {
+                    Some(lookup) => self.apply(fqn, lookup)?,
+                    None => self.to_fetch.push(rel),
                 }
             }
 
             // 2. Submit one batched fetch task for everything not in cache.
-            if !to_fetch.is_empty() {
-                let adapter = self.adapter.clone();
-                let cache = self.cache.clone();
-                let token_clone = token.clone();
-                inflight.spawn(
-                    async move {
-                        let fqns: Vec<String> = to_fetch.iter().map(|r| r.semantic_fqn()).collect();
-                        let res = adapter.fetch_view_definitions(&to_fetch, token_clone).await;
-                        match res {
-                            Ok(view_defs) => {
-                                let mut by_fqn: HashMap<String, ViewDefinition> = view_defs
-                                    .definitions
-                                    .into_iter()
-                                    .map(|v| (v.fqn.clone(), v))
-                                    .collect();
-                                let mut fetched_views: Vec<Arc<ViewDefinition>> = Vec::new();
-                                let mut unresolvable = BTreeSet::new();
-                                for fqn in fqns {
-                                    if let Some(view_def) = by_fqn.remove(&fqn) {
-                                        let arc = Arc::new(view_def);
-                                        cache.insert(fqn, CachedViewLookup::View(Arc::clone(&arc)));
-                                        fetched_views.push(arc);
-                                    } else if view_defs.unresolvable.contains(&fqn) {
-                                        cache.insert(fqn.clone(), CachedViewLookup::Unresolvable);
-                                        unresolvable.insert(fqn);
-                                    } else {
-                                        cache.insert(fqn, CachedViewLookup::NotView);
-                                    }
-                                }
-                                Ok((fetched_views, unresolvable))
-                            }
-                            Err(cancellable) => Err(match cancellable {
-                                Cancellable::Error(e) => e,
-                                Cancellable::Cancelled => AdapterError::new(
-                                    AdapterErrorKind::Cancelled,
-                                    "fetch cancelled",
-                                ),
-                            }),
-                        }
-                    }
-                    .in_current_span(),
-                );
-            }
+            self.spawn_fetch();
 
             // 3. Wait for at least one in-flight task; loop until done.
-            if inflight.is_empty() && queue.is_empty() {
-                break;
+            if self.inflight.is_empty() && self.queue.is_empty() {
+                return Ok(());
             }
-            let (views, unresolvable) = inflight
+            let outcome = self
+                .inflight
                 .join_next()
                 .await
                 .expect("inflight non-empty due to check above")
@@ -218,49 +282,239 @@ impl ViewDefinitionTraverser {
                         format!("BFS worker panicked: {e}"),
                     )
                 })??;
-
-            unresolvable_tables.extend(unresolvable);
-            for v in views {
-                record_and_enqueue(
-                    adapter_type,
-                    &mut view_definitions,
-                    &mut queue,
-                    &seen_fqns,
-                    &v,
-                    self.sources_extractor.as_ref(),
-                )?;
+            match outcome {
+                TaskOutcome::Resolved(lookups) => {
+                    for (fqn, lookup) in lookups {
+                        self.apply(fqn, lookup)?;
+                    }
+                }
+                TaskOutcome::Parsed(view) => self.record_upstreams(&view)?,
             }
         }
+    }
 
-        let view_keys: BTreeSet<String> = view_definitions.keys().cloned().collect();
-        let seen_tables: BTreeSet<String> = seen_fqns
+    /// Record a resolved lookup. A view's upstreams are enqueued once parsed.
+    fn apply(&mut self, fqn: String, lookup: CachedViewLookup) -> AdapterResult<()> {
+        match lookup {
+            CachedViewLookup::View(view) => {
+                self.view_definitions
+                    .insert(view.definition.fqn.clone(), Arc::clone(&view));
+                if view.upstreams().is_some() {
+                    self.record_upstreams(&view)?;
+                } else {
+                    self.spawn_parse(view);
+                }
+            }
+            CachedViewLookup::NotView => { /* leaf: not a view, skip. */ }
+            CachedViewLookup::Unresolvable => {
+                self.unresolvable_tables.insert(fqn);
+            }
+        }
+        Ok(())
+    }
+
+    /// Enqueue the newly-seen upstream references of a parsed view.
+    fn record_upstreams(&mut self, view: &CachedView) -> AdapterResult<()> {
+        let upstreams = match view.upstreams() {
+            Some(Ok(upstreams)) => Arc::clone(upstreams),
+            Some(Err(err)) => return Err(err.clone()),
+            None => {
+                return Err(AdapterError::new(
+                    AdapterErrorKind::Internal,
+                    format!("upstreams of view {} are not parsed", view.definition.fqn),
+                ));
+            }
+        };
+        self.unsupported_references
+            .extend(upstreams.unsupported_references.iter().cloned());
+        self.stages.extend(
+            upstreams
+                .stages
+                .iter()
+                .map(|(name, stage)| (name.clone(), stage.clone())),
+        );
+        for rel in &upstreams.relations {
+            if !self.seen_fqns.contains(&rel.semantic_fqn()) {
+                self.queue.push_back(Arc::clone(rel));
+            }
+        }
+        Ok(())
+    }
+
+    /// Parse the view's upstreams once, under a parse permit, on the
+    /// blocking pool. Calls that reach the same view wait for that parse.
+    fn spawn_parse(&mut self, view: Arc<CachedView>) {
+        let parse = view
+            .parse
+            .get_or_init(|| {
+                let adapter_type = self.adapter_type;
+                let sources_extractor = Arc::clone(&self.traverser.sources_extractor);
+                let permits = Arc::clone(&self.traverser.parse_permits);
+                let parsed = Arc::clone(&view);
+                let panicked = |e: tokio::task::JoinError| {
+                    Err(AdapterError::new(
+                        AdapterErrorKind::Internal,
+                        format!("view DDL parse task failed: {e}"),
+                    ))
+                };
+                // Not in the caller's span: the parse is shared by every call
+                // that reaches the view and can outlive the caller, and a
+                // span stays open until all of its tasks end.
+                tokio::spawn(async move {
+                    let permit = permits
+                        .acquire_owned()
+                        .await
+                        .expect("parse semaphore is never closed");
+                    tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        parse_view_upstreams(
+                            adapter_type,
+                            &parsed.definition,
+                            sources_extractor.as_ref(),
+                        )
+                    })
+                    .await
+                    .unwrap_or_else(panicked)
+                })
+                .map(move |joined| joined.unwrap_or_else(panicked))
+                .boxed()
+                .shared()
+            })
+            .clone();
+        self.inflight.spawn(
+            async move {
+                // `record_upstreams` reads the result from the view.
+                let _ = parse.await;
+                Ok(TaskOutcome::Parsed(view))
+            }
+            .in_current_span(),
+        );
+    }
+
+    /// Submit one batched fetch for every cache miss.
+    fn spawn_fetch(&mut self) {
+        if self.to_fetch.is_empty() {
+            return;
+        }
+        let relations = std::mem::take(&mut self.to_fetch);
+        let adapter = Arc::clone(&self.traverser.adapter);
+        let cache = Arc::clone(&self.traverser.cache);
+        let token = self.token.clone();
+        self.inflight.spawn(
+            async move {
+                let view_defs = adapter
+                    .fetch_view_definitions(&relations, token)
+                    .await
+                    .map_err(|cancellable| match cancellable {
+                        Cancellable::Error(e) => e,
+                        Cancellable::Cancelled => {
+                            AdapterError::new(AdapterErrorKind::Cancelled, "fetch cancelled")
+                        }
+                    })?;
+                let mut by_fqn: HashMap<String, ViewDefinition> = view_defs
+                    .definitions
+                    .into_iter()
+                    .map(|v| (v.fqn.clone(), v))
+                    .collect();
+                let mut resolved = Vec::with_capacity(relations.len());
+                for rel in relations {
+                    let fqn = rel.semantic_fqn();
+                    let lookup = if let Some(view_def) = by_fqn.remove(&fqn) {
+                        CachedViewLookup::View(CachedView::new(view_def))
+                    } else if view_defs.unresolvable.contains(&fqn) {
+                        CachedViewLookup::Unresolvable
+                    } else {
+                        CachedViewLookup::NotView
+                    };
+                    // Keep a lookup another call stored first, such as a
+                    // compiled definition inserted during the fetch, so a
+                    // cached view is never replaced and parsed again.
+                    let lookup = cache
+                        .entry_async(fqn.clone())
+                        .await
+                        .or_insert(lookup)
+                        .get()
+                        .clone();
+                    resolved.push((fqn, lookup));
+                }
+                Ok(TaskOutcome::Resolved(resolved))
+            }
+            .in_current_span(),
+        );
+    }
+
+    fn into_result(self) -> ViewTraversalResult {
+        let view_keys: BTreeSet<String> = self.view_definitions.keys().cloned().collect();
+        let seen_tables: BTreeSet<String> = self
+            .seen_fqns
             .into_iter()
             .filter(|fqn| !view_keys.contains(fqn))
             .collect();
         // `seen_relations` is already keyed by `semantic_fqn()` (the BFS dedup
         // key), which matches `seen_tables` and the request builder's
         // `parser_seen_relations` convention. Filter to non-view leaves.
-        let leaf_relations: BTreeMap<String, Arc<dyn BaseRelation>> = seen_relations
+        let leaf_relations: BTreeMap<String, Arc<dyn BaseRelation>> = self
+            .seen_relations
             .into_iter()
             .filter(|(fqn, _)| seen_tables.contains(fqn))
             .collect();
-        Ok(ViewTraversalResult {
-            view_definitions: view_definitions
+        ViewTraversalResult {
+            view_definitions: self
+                .view_definitions
                 .into_iter()
-                .map(|(k, v)| (k, (*v).clone()))
+                .map(|(k, v)| (k, v.definition.clone()))
                 .collect(),
             seen_tables,
             leaf_relations,
-            unresolvable_tables,
-        })
+            unresolvable_tables: self.unresolvable_tables,
+            unsupported_references: self.unsupported_references,
+            stages: self.stages,
+        }
     }
+}
+
+/// Parse a view definition into its upstream relations and its references
+/// that are not tables.
+fn parse_view_upstreams(
+    adapter_type: AdapterType,
+    view_def: &ViewDefinition,
+    sources_extractor: &dyn SourcesExtractor,
+) -> AdapterResult<Arc<ViewUpstreams>> {
+    let extracted = extract_referenced_tables(adapter_type, view_def, sources_extractor)?;
+    let mut unsupported_references = extracted.table_functions.clone();
+    // A stage in a view is qualified with the view's defaults
+    let stages = stage_dependencies(
+        adapter_type,
+        &extracted,
+        &view_def.default_catalog,
+        &view_def.default_schema,
+        &mut unsupported_references,
+    );
+    let mut upstreams = ViewUpstreams {
+        relations: Vec::with_capacity(extracted.tables.len()),
+        unsupported_references,
+        stages,
+    };
+    for ref_fqn in extracted.tables.into_iter().map(|nr| nr.into_inner()) {
+        if is_snowflake_stage_reference(adapter_type, &ref_fqn) {
+            continue;
+        }
+        // `ref_fqn` is a `FullyQualifiedName` with separate catalog/schema/table
+        // identifiers. Build a synthetic `BaseRelation` from those parts so
+        // the cache key derives from `semantic_fqn()`, matching seed relations.
+        match synthetic_relation_from_parts(&ref_fqn, adapter_type) {
+            Ok(rel) => upstreams.relations.push(rel),
+            Err(e) => unreachable!("synthetic relation construction should not fail: {e}"),
+        }
+    }
+    Ok(Arc::new(upstreams))
 }
 
 /// Parse `view_def.definition` and return the qualified upstream references.
 ///
 /// Routes through `SourcesExtractor::extract_upstreams`, using `adapter_type`
 /// (which carries the dialect) and `view_def.default_catalog` /
-/// `view_def.default_schema`. Returns each upstream reference as a
+/// `view_def.default_schema`. Returns each upstream table reference as a
 /// `FullyQualifiedName` (parsed catalog/schema/table parts), not a stringified
 /// form.
 ///
@@ -275,7 +529,7 @@ fn extract_referenced_tables(
     adapter_type: AdapterType,
     view_def: &ViewDefinition,
     sources_extractor: &dyn SourcesExtractor,
-) -> AdapterResult<BTreeSet<FullyQualifiedName>> {
+) -> AdapterResult<ExtractedUpstreams> {
     sources_extractor
         .extract_upstreams(
             adapter_type,
@@ -290,38 +544,16 @@ fn extract_referenced_tables(
                 format!("failed to extract source tables from view DDL: {e}"),
             )
         })
-        .map(|upstreams| upstreams.into_iter().map(|nr| nr.into_inner()).collect())
 }
 
-/// Record a fetched view in the result map and enqueue any newly-seen
-/// upstream references onto the BFS queue.
+/// Whether `fqn` names a Snowflake stage rather than a table.
 ///
-/// `seen_tables` is consulted (read-only) to avoid pushing duplicates; the
-/// queue-drain step is responsible for actually inserting into `seen_tables`.
-fn record_and_enqueue(
-    adapter_type: AdapterType,
-    view_definitions: &mut BTreeMap<String, Arc<ViewDefinition>>,
-    queue: &mut VecDeque<Arc<dyn BaseRelation>>,
-    seen_tables: &BTreeSet<String>,
-    view_def: &Arc<ViewDefinition>,
-    sources_extractor: &dyn SourcesExtractor,
-) -> AdapterResult<()> {
-    view_definitions.insert(view_def.fqn.clone(), Arc::clone(view_def));
-    let refs = extract_referenced_tables(adapter_type, view_def, sources_extractor)?;
-    for ref_fqn in refs {
-        // `ref_fqn` is a `FullyQualifiedName` with separate catalog/schema/table
-        // identifiers. Build a synthetic `BaseRelation` from those parts so
-        // the cache key derives from `semantic_fqn()`, matching seed relations.
-        match synthetic_relation_from_parts(&ref_fqn, adapter_type) {
-            Ok(rel) => {
-                if !seen_tables.contains(&rel.semantic_fqn()) {
-                    queue.push_back(rel);
-                }
-            }
-            Err(e) => unreachable!("synthetic relation construction should not fail: {e}"),
-        };
-    }
-    Ok(())
+/// The `SourcesExtractor` boundary returns plain names, so a stage is
+/// recognizable only by its leading `@` (an unquoted Snowflake identifier
+/// cannot start with `@`). Other engines give `@` other meanings, so only
+/// Snowflake references are checked.
+pub fn is_snowflake_stage_reference(adapter_type: AdapterType, fqn: &FullyQualifiedName) -> bool {
+    adapter_type == AdapterType::Snowflake && fqn.table().name().starts_with('@')
 }
 
 /// Build a synthetic `Arc<dyn BaseRelation>` from the parsed parts of a
@@ -361,12 +593,17 @@ mod tests {
     use dbt_adapter_core::ExecutionPhase;
     use dbt_common::AsyncAdapterResult;
     use dbt_common::cancellation::CancellationToken;
+    use dbt_common::sources_extractor::ExtractedUpstreams;
+    use dbt_frontend_common::error::FrontendResult;
+    use dbt_frontend_common::named_reference::NamedReference;
+    use dbt_frontend_common::stage_ref::StageReference;
     use dbt_schemas::schemas::common::ResolvedQuoting;
     use dbt_schemas::schemas::legacy_catalog::{CatalogTable, ColumnMetadata};
     use dbt_schemas::schemas::relations::base::{BaseRelation, RelationPattern};
     use dbt_tasks_sa::sources_extractor::DefaultSourcesExtractor;
     use parking_lot::Mutex as PlMutex;
     use std::collections::{BTreeMap, BTreeSet, HashMap};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct MockAdapter {
         graph: HashMap<String, Option<String>>,
@@ -374,6 +611,8 @@ mod tests {
         call_counts: Arc<PlMutex<HashMap<String, usize>>>,
         latency_ms: u64,
         errors: HashMap<String, String>,
+        /// Fetches of this key wait here until the barrier is full.
+        barrier: Option<(String, Arc<tokio::sync::Barrier>)>,
     }
 
     impl MockAdapter {
@@ -384,7 +623,14 @@ mod tests {
                 call_counts: Arc::new(PlMutex::new(HashMap::new())),
                 latency_ms: 0,
                 errors: HashMap::new(),
+                barrier: None,
             }
+        }
+
+        /// Hold each fetch of `fqn` until `n` fetches of it are running.
+        fn with_barrier(mut self, fqn: String, n: usize) -> Self {
+            self.barrier = Some((fqn, Arc::new(tokio::sync::Barrier::new(n))));
+            self
         }
 
         #[allow(dead_code)]
@@ -480,8 +726,16 @@ mod tests {
             let errors = self.errors.clone();
             let unresolvable = self.unresolvable.clone();
             let fqns: Vec<String> = relations.iter().map(|r| r.semantic_fqn()).collect();
+            let barrier = self
+                .barrier
+                .as_ref()
+                .filter(|(fqn, _)| fqns.contains(fqn))
+                .map(|(_, barrier)| Arc::clone(barrier));
 
             Box::pin(async move {
+                if let Some(barrier) = barrier {
+                    barrier.wait().await;
+                }
                 if latency > 0 {
                     tokio::time::sleep(std::time::Duration::from_millis(latency)).await;
                 }
@@ -551,7 +805,8 @@ mod tests {
             default_schema: "S".to_string(),
         };
         let refs = extract_referenced_tables(AdapterType::Snowflake, &v, &DefaultSourcesExtractor)
-            .expect("parse ok");
+            .expect("parse ok")
+            .tables;
         assert!(refs.is_empty(), "expected no upstream refs, got {refs:?}");
     }
 
@@ -565,7 +820,8 @@ mod tests {
             default_schema: "S".to_string(),
         };
         let refs = extract_referenced_tables(AdapterType::Snowflake, &v, &DefaultSourcesExtractor)
-            .expect("parse ok");
+            .expect("parse ok")
+            .tables;
         // The unqualified `upstream_t` must come back qualified against the
         // view's default catalog/schema. Snowflake normalizes unquoted
         // identifiers to uppercase.
@@ -587,7 +843,11 @@ mod tests {
             ViewDefinitionTraverser::new(Arc::clone(&adapter), Arc::new(DefaultSourcesExtractor));
 
         let result = traverser
-            .traverse(&[rel("V")], CancellationToken::never_cancels())
+            .traverse(
+                &[rel("V")],
+                &BTreeSet::new(),
+                CancellationToken::never_cancels(),
+            )
             .await
             .expect("ok");
 
@@ -616,7 +876,11 @@ mod tests {
             ViewDefinitionTraverser::new(Arc::clone(&adapter), Arc::new(DefaultSourcesExtractor));
 
         let result = traverser
-            .traverse(&[rel("V1")], CancellationToken::never_cancels())
+            .traverse(
+                &[rel("V1")],
+                &BTreeSet::new(),
+                CancellationToken::never_cancels(),
+            )
             .await
             .expect("ok");
 
@@ -642,9 +906,10 @@ mod tests {
             default_schema: "S".to_string(),
         };
         let refs = extract_referenced_tables(AdapterType::Snowflake, &v, &DefaultSourcesExtractor)
-            .expect("parse ok");
+            .expect("parse ok")
+            .tables;
         assert_eq!(refs.len(), 1);
-        let parsed = refs.into_iter().next().unwrap();
+        let parsed = refs.into_iter().next().unwrap().into_inner();
         let r2 =
             synthetic_relation_from_parts(&parsed, AdapterType::Snowflake).expect("synthetic ok");
         assert_eq!(original_fqn, r2.semantic_fqn());
@@ -671,7 +936,11 @@ mod tests {
         let traverser = ViewDefinitionTraverser::new(adapter, Arc::new(DefaultSourcesExtractor));
 
         let result = traverser
-            .traverse(&[rel("V1")], CancellationToken::never_cancels())
+            .traverse(
+                &[rel("V1")],
+                &BTreeSet::new(),
+                CancellationToken::never_cancels(),
+            )
             .await
             .expect("ok");
 
@@ -699,7 +968,11 @@ mod tests {
         // Wrap in a timeout to fail fast.
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            traverser.traverse(&[rel("V1")], CancellationToken::never_cancels()),
+            traverser.traverse(
+                &[rel("V1")],
+                &BTreeSet::new(),
+                CancellationToken::never_cancels(),
+            ),
         )
         .await
         .expect("traverse timed out — cycle not terminated")
@@ -722,11 +995,19 @@ mod tests {
         let traverser = ViewDefinitionTraverser::new(adapter, Arc::new(DefaultSourcesExtractor));
 
         traverser
-            .traverse(&[rel("V1")], CancellationToken::never_cancels())
+            .traverse(
+                &[rel("V1")],
+                &BTreeSet::new(),
+                CancellationToken::never_cancels(),
+            )
             .await
             .expect("ok");
         traverser
-            .traverse(&[rel("V1")], CancellationToken::never_cancels())
+            .traverse(
+                &[rel("V1")],
+                &BTreeSet::new(),
+                CancellationToken::never_cancels(),
+            )
             .await
             .expect("ok");
 
@@ -744,14 +1025,22 @@ mod tests {
         let traverser = ViewDefinitionTraverser::new(adapter, Arc::new(DefaultSourcesExtractor));
 
         let first = traverser
-            .traverse(&[rel("SECURE_VIEW")], CancellationToken::never_cancels())
+            .traverse(
+                &[rel("SECURE_VIEW")],
+                &BTreeSet::new(),
+                CancellationToken::never_cancels(),
+            )
             .await
             .expect("first traversal");
         assert!(first.seen_tables.contains(&secure_view));
         assert!(first.unresolvable_tables.contains(&secure_view));
 
         let second = traverser
-            .traverse(&[rel("SECURE_VIEW")], CancellationToken::never_cancels())
+            .traverse(
+                &[rel("SECURE_VIEW")],
+                &BTreeSet::new(),
+                CancellationToken::never_cancels(),
+            )
             .await
             .expect("second traversal");
         assert!(second.seen_tables.contains(&secure_view));
@@ -770,7 +1059,11 @@ mod tests {
         let traverser = ViewDefinitionTraverser::new(adapter, Arc::new(DefaultSourcesExtractor));
 
         let err = traverser
-            .traverse(&[rel("V1")], CancellationToken::never_cancels())
+            .traverse(
+                &[rel("V1")],
+                &BTreeSet::new(),
+                CancellationToken::never_cancels(),
+            )
             .await
             .expect_err("expected error");
 
@@ -794,7 +1087,11 @@ mod tests {
         });
 
         let result = traverser
-            .traverse(&[rel("V1")], CancellationToken::never_cancels())
+            .traverse(
+                &[rel("V1")],
+                &BTreeSet::new(),
+                CancellationToken::never_cancels(),
+            )
             .await
             .expect("ok");
 
@@ -814,7 +1111,11 @@ mod tests {
         let traverser = ViewDefinitionTraverser::new(adapter, Arc::new(DefaultSourcesExtractor));
 
         traverser
-            .traverse(&[rel("V1")], CancellationToken::never_cancels())
+            .traverse(
+                &[rel("V1")],
+                &BTreeSet::new(),
+                CancellationToken::never_cancels(),
+            )
             .await
             .expect("ok");
         assert_eq!(mock.count_for(&v1), 1);
@@ -828,7 +1129,11 @@ mod tests {
         });
 
         let result = traverser
-            .traverse(&[rel("V1")], CancellationToken::never_cancels())
+            .traverse(
+                &[rel("V1")],
+                &BTreeSet::new(),
+                CancellationToken::never_cancels(),
+            )
             .await
             .expect("ok");
         assert_eq!(result.view_definitions[&v1].definition, "SELECT 'compiled'");
@@ -858,7 +1163,11 @@ mod tests {
         });
 
         let result = traverser
-            .traverse(&[rel("D")], CancellationToken::never_cancels())
+            .traverse(
+                &[rel("D")],
+                &BTreeSet::new(),
+                CancellationToken::never_cancels(),
+            )
             .await
             .expect("ok");
 
@@ -868,6 +1177,155 @@ mod tests {
         assert!(result.seen_tables.contains(&t));
         assert_eq!(mock.count_for(&v), 0, "V must not be fetched");
         assert_eq!(mock.count_for(&t), 1, "T fetched once as leaf");
+    }
+
+    #[dbt_runtime::test]
+    async fn terminal_view_is_a_leaf_and_not_fetched() {
+        let v = rel("V").semantic_fqn();
+        let t = rel("T").semantic_fqn();
+
+        let mut graph = HashMap::new();
+        graph.insert(v.clone(), Some("SELECT * FROM T".to_string()));
+        graph.insert(t.clone(), None);
+
+        let mock = Arc::new(MockAdapter::new(graph));
+        let adapter: Arc<dyn MetadataAdapter> = mock.clone();
+        let traverser = ViewDefinitionTraverser::new(adapter, Arc::new(DefaultSourcesExtractor));
+
+        let result = traverser
+            .traverse(
+                &[rel("V")],
+                &BTreeSet::from([v.clone()]),
+                CancellationToken::never_cancels(),
+            )
+            .await
+            .expect("ok");
+
+        assert!(result.view_definitions.is_empty());
+        assert_eq!(result.seen_tables, BTreeSet::from([v.clone()]));
+        assert!(result.leaf_relations.contains_key(&v));
+        assert_eq!(mock.count_for(&v), 0, "terminal V must not be fetched");
+        assert_eq!(
+            mock.count_for(&t),
+            0,
+            "T behind terminal V must not be visited"
+        );
+    }
+
+    #[dbt_runtime::test]
+    async fn nested_terminal_view_is_a_leaf_and_not_expanded() {
+        let v1 = rel("V1").semantic_fqn();
+        let v2 = rel("V2").semantic_fqn();
+        let t1 = rel("T1").semantic_fqn();
+        let t2 = rel("T2").semantic_fqn();
+
+        let mut graph = HashMap::new();
+        graph.insert(
+            v1.clone(),
+            Some("SELECT * FROM V2 JOIN T1 ON TRUE".to_string()),
+        );
+        graph.insert(v2.clone(), Some("SELECT * FROM T2".to_string()));
+        graph.insert(t1.clone(), None);
+        graph.insert(t2.clone(), None);
+
+        let mock = Arc::new(MockAdapter::new(graph));
+        let adapter: Arc<dyn MetadataAdapter> = mock.clone();
+        let traverser = ViewDefinitionTraverser::new(adapter, Arc::new(DefaultSourcesExtractor));
+
+        let result = traverser
+            .traverse(
+                &[rel("V1")],
+                &BTreeSet::from([v2.clone()]),
+                CancellationToken::never_cancels(),
+            )
+            .await
+            .expect("ok");
+
+        assert_eq!(
+            result
+                .view_definitions
+                .keys()
+                .cloned()
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([v1.clone()])
+        );
+        assert_eq!(result.seen_tables, BTreeSet::from([v2.clone(), t1.clone()]));
+        assert_eq!(mock.count_for(&v2), 0, "terminal V2 must not be fetched");
+        assert_eq!(
+            mock.count_for(&t2),
+            0,
+            "T2 behind terminal V2 must not be visited"
+        );
+    }
+
+    #[dbt_runtime::test]
+    async fn terminal_status_is_not_cached_across_calls() {
+        let v = rel("V").semantic_fqn();
+        let t = rel("T").semantic_fqn();
+
+        let mut graph = HashMap::new();
+        graph.insert(v.clone(), Some("SELECT * FROM T".to_string()));
+        graph.insert(t.clone(), None);
+
+        let mock = Arc::new(MockAdapter::new(graph));
+        let adapter: Arc<dyn MetadataAdapter> = mock.clone();
+        let traverser = ViewDefinitionTraverser::new(adapter, Arc::new(DefaultSourcesExtractor));
+
+        traverser
+            .traverse(
+                &[rel("V")],
+                &BTreeSet::from([v.clone()]),
+                CancellationToken::never_cancels(),
+            )
+            .await
+            .expect("ok");
+        let result = traverser
+            .traverse(
+                &[rel("V")],
+                &BTreeSet::new(),
+                CancellationToken::never_cancels(),
+            )
+            .await
+            .expect("ok");
+
+        // Without the terminal set, V is expanded as usual.
+        assert!(result.view_definitions.contains_key(&v));
+        assert_eq!(result.seen_tables, BTreeSet::from([t.clone()]));
+    }
+
+    #[dbt_runtime::test]
+    async fn cached_view_is_still_terminal() {
+        let v = rel("V").semantic_fqn();
+        let t = rel("T").semantic_fqn();
+
+        let mut graph = HashMap::new();
+        graph.insert(v.clone(), Some("SELECT * FROM T".to_string()));
+        graph.insert(t.clone(), None);
+
+        let mock = Arc::new(MockAdapter::new(graph));
+        let adapter: Arc<dyn MetadataAdapter> = mock.clone();
+        let traverser = ViewDefinitionTraverser::new(adapter, Arc::new(DefaultSourcesExtractor));
+
+        // A traversal without terminals caches V's definition.
+        traverser
+            .traverse(
+                &[rel("V")],
+                &BTreeSet::new(),
+                CancellationToken::never_cancels(),
+            )
+            .await
+            .expect("ok");
+        let result = traverser
+            .traverse(
+                &[rel("V")],
+                &BTreeSet::from([v.clone()]),
+                CancellationToken::never_cancels(),
+            )
+            .await
+            .expect("ok");
+
+        assert!(result.view_definitions.is_empty());
+        assert_eq!(result.seen_tables, BTreeSet::from([v.clone()]));
     }
 
     #[dbt_runtime::test(flavor = "multi_thread", worker_threads = 2)]
@@ -884,7 +1342,11 @@ mod tests {
         // CancellationTokenSource lets us actually cancel.
         let source = dbt_common::cancellation::CancellationTokenSource::new();
         let token = source.token();
-        let handle = tokio::spawn(async move { traverser.traverse(&[rel("V1")], token).await });
+        let handle = tokio::spawn(async move {
+            traverser
+                .traverse(&[rel("V1")], &BTreeSet::new(), token)
+                .await
+        });
 
         // Give the task a moment to spawn the fetch, then cancel.
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -900,5 +1362,621 @@ mod tests {
             "elapsed: {elapsed:?}"
         );
         let _ = result; // either Err(cancelled) or Ok depending on timing — both acceptable
+    }
+
+    /// Returns a stage only as a table named by its location, without stage
+    /// details, like an extractor that doesn't report stages.
+    struct StageExtractor;
+
+    impl SourcesExtractor for StageExtractor {
+        fn extract_upstreams(
+            &self,
+            _adapter_type: AdapterType,
+            _sql: &str,
+            _default_catalog: &str,
+            _default_schema: &str,
+            _quoted_name_ignore_case: bool,
+        ) -> FrontendResult<ExtractedUpstreams> {
+            Ok(vec![NamedReference::new(
+                FullyQualifiedName::new("DB", "S", "@S.STG"),
+                false,
+            )]
+            .into())
+        }
+
+        fn extract_standalone_expression_upstreams(
+            &self,
+            adapter_type: AdapterType,
+            sql: &str,
+            default_catalog: &str,
+            default_schema: &str,
+            quoted_name_ignore_case: bool,
+        ) -> FrontendResult<ExtractedUpstreams> {
+            self.extract_upstreams(
+                adapter_type,
+                sql,
+                default_catalog,
+                default_schema,
+                quoted_name_ignore_case,
+            )
+        }
+    }
+
+    #[test]
+    fn is_snowflake_stage_reference_detects_leading_at_on_snowflake_only() {
+        let stage = FullyQualifiedName::new("DB", "S", "@S.STG");
+        assert!(is_snowflake_stage_reference(AdapterType::Snowflake, &stage));
+        assert!(!is_snowflake_stage_reference(
+            AdapterType::Snowflake,
+            &FullyQualifiedName::new("DB", "S", "STG")
+        ));
+        assert!(!is_snowflake_stage_reference(
+            AdapterType::Databricks,
+            &stage
+        ));
+    }
+
+    fn stage_graph() -> (String, Arc<MockAdapter>) {
+        let v1 = rel("V1").semantic_fqn();
+        let mut graph = HashMap::new();
+        graph.insert(v1.clone(), Some("SELECT $1 FROM @s.stg".to_string()));
+        (v1, Arc::new(MockAdapter::new(graph)))
+    }
+
+    #[dbt_runtime::test]
+    async fn view_over_stage_reports_unsupported_reference() {
+        let (_, mock) = stage_graph();
+        let adapter: Arc<dyn MetadataAdapter> = mock.clone();
+        let traverser = ViewDefinitionTraverser::new(adapter, Arc::new(StageExtractor));
+
+        let result = traverser
+            .traverse(
+                &[rel("V1")],
+                &BTreeSet::new(),
+                CancellationToken::never_cancels(),
+            )
+            .await
+            .expect("ok");
+
+        assert_eq!(
+            result.unsupported_references,
+            BTreeSet::from(["@S.STG".to_string()])
+        );
+        assert!(result.seen_tables.is_empty());
+        assert!(result.unresolvable_tables.is_empty());
+        assert!(
+            mock.call_counts.lock().keys().all(|k| !k.contains('@')),
+            "stage reference was fetched"
+        );
+    }
+
+    #[dbt_runtime::test]
+    async fn stage_in_cached_view_is_reported_again() {
+        let (v1, mock) = stage_graph();
+        let adapter: Arc<dyn MetadataAdapter> = mock.clone();
+        let traverser = ViewDefinitionTraverser::new(adapter, Arc::new(StageExtractor));
+
+        for _ in 0..2 {
+            let result = traverser
+                .traverse(
+                    &[rel("V1")],
+                    &BTreeSet::new(),
+                    CancellationToken::never_cancels(),
+                )
+                .await
+                .expect("ok");
+            assert_eq!(
+                result.unsupported_references,
+                BTreeSet::from(["@S.STG".to_string()])
+            );
+        }
+        assert_eq!(mock.count_for(&v1), 1, "V1 fetched more than once");
+    }
+
+    /// Returns the given stages, each also as a table named by its location,
+    /// like the SQL frontend does.
+    struct StageDetailsExtractor(Vec<StageReference>);
+
+    impl SourcesExtractor for StageDetailsExtractor {
+        fn extract_upstreams(
+            &self,
+            _adapter_type: AdapterType,
+            _sql: &str,
+            default_catalog: &str,
+            default_schema: &str,
+            _quoted_name_ignore_case: bool,
+        ) -> FrontendResult<ExtractedUpstreams> {
+            Ok(ExtractedUpstreams {
+                tables: self
+                    .0
+                    .iter()
+                    .map(|stage| {
+                        NamedReference::new(
+                            FullyQualifiedName::new(
+                                default_catalog,
+                                default_schema,
+                                &stage.location,
+                            ),
+                            false,
+                        )
+                    })
+                    .collect(),
+                stages: self.0.iter().cloned().collect(),
+                ..Default::default()
+            })
+        }
+
+        fn extract_standalone_expression_upstreams(
+            &self,
+            adapter_type: AdapterType,
+            sql: &str,
+            default_catalog: &str,
+            default_schema: &str,
+            quoted_name_ignore_case: bool,
+        ) -> FrontendResult<ExtractedUpstreams> {
+            self.extract_upstreams(
+                adapter_type,
+                sql,
+                default_catalog,
+                default_schema,
+                quoted_name_ignore_case,
+            )
+        }
+    }
+
+    #[dbt_runtime::test]
+    async fn view_over_named_stage_reports_stage_dependency() {
+        let (v1, mock) = stage_graph();
+        let adapter: Arc<dyn MetadataAdapter> = mock.clone();
+        let traverser = ViewDefinitionTraverser::new(
+            adapter,
+            Arc::new(StageDetailsExtractor(vec![StageReference {
+                location: "@stg/2024/".to_string(),
+                pattern: Some(".*csv".to_string()),
+            }])),
+        );
+
+        for _ in 0..2 {
+            let result = traverser
+                .traverse(
+                    &[rel("V1")],
+                    &BTreeSet::new(),
+                    CancellationToken::never_cancels(),
+                )
+                .await
+                .expect("ok");
+
+            // An unqualified stage in a view is qualified with the view's defaults
+            let stage = r#"@"DB"."S"."STG"/2024/ (PATTERN => '.*csv')"#;
+            assert_eq!(result.stages.keys().collect::<Vec<_>>(), [stage]);
+            assert_eq!(
+                result.stages[stage].list_sql,
+                r#"LIST @"DB"."S"."STG"/2024/ PATTERN = '.*csv'"#
+            );
+            assert!(result.unsupported_references.is_empty());
+            assert!(result.seen_tables.is_empty());
+        }
+        assert_eq!(mock.count_for(&v1), 1, "V1 fetched more than once");
+        assert!(
+            mock.call_counts.lock().keys().all(|k| !k.contains('@')),
+            "stage reference was fetched"
+        );
+    }
+
+    #[dbt_runtime::test]
+    async fn view_over_user_stage_reports_unsupported_reference() {
+        let (_, mock) = stage_graph();
+        let adapter: Arc<dyn MetadataAdapter> = mock.clone();
+        let traverser = ViewDefinitionTraverser::new(
+            adapter,
+            Arc::new(StageDetailsExtractor(vec![StageReference {
+                location: "@~/f.csv".to_string(),
+                pattern: None,
+            }])),
+        );
+
+        let result = traverser
+            .traverse(
+                &[rel("V1")],
+                &BTreeSet::new(),
+                CancellationToken::never_cancels(),
+            )
+            .await
+            .expect("ok");
+
+        assert!(result.stages.is_empty());
+        assert_eq!(
+            result.unsupported_references,
+            BTreeSet::from(["@~/f.csv".to_string()])
+        );
+    }
+
+    /// Returns one table-valued function and no tables.
+    struct TableFunctionExtractor(&'static str);
+
+    impl SourcesExtractor for TableFunctionExtractor {
+        fn extract_upstreams(
+            &self,
+            _adapter_type: AdapterType,
+            _sql: &str,
+            _default_catalog: &str,
+            _default_schema: &str,
+            _quoted_name_ignore_case: bool,
+        ) -> FrontendResult<ExtractedUpstreams> {
+            Ok(ExtractedUpstreams {
+                table_functions: BTreeSet::from([self.0.to_string()]),
+                ..Default::default()
+            })
+        }
+
+        fn extract_standalone_expression_upstreams(
+            &self,
+            adapter_type: AdapterType,
+            sql: &str,
+            default_catalog: &str,
+            default_schema: &str,
+            quoted_name_ignore_case: bool,
+        ) -> FrontendResult<ExtractedUpstreams> {
+            self.extract_upstreams(
+                adapter_type,
+                sql,
+                default_catalog,
+                default_schema,
+                quoted_name_ignore_case,
+            )
+        }
+    }
+
+    #[dbt_runtime::test]
+    async fn view_over_table_function_reports_unsupported_reference() {
+        let (_, mock) = stage_graph();
+        let adapter: Arc<dyn MetadataAdapter> = mock.clone();
+        let traverser = ViewDefinitionTraverser::new(
+            adapter,
+            Arc::new(TableFunctionExtractor("table_changes")),
+        );
+
+        let result = traverser
+            .traverse(
+                &[rel("V1")],
+                &BTreeSet::new(),
+                CancellationToken::never_cancels(),
+            )
+            .await
+            .expect("ok");
+
+        assert_eq!(
+            result.unsupported_references,
+            BTreeSet::from(["table_changes".to_string()])
+        );
+    }
+
+    #[dbt_runtime::test]
+    async fn view_over_pure_generator_has_no_unsupported_reference() {
+        let v1 = rel("V1").semantic_fqn();
+        let mut graph = HashMap::new();
+        graph.insert(
+            v1,
+            Some("SELECT * FROM TABLE(GENERATOR(ROWCOUNT => 10))".to_string()),
+        );
+        let adapter: Arc<dyn MetadataAdapter> = Arc::new(MockAdapter::new(graph));
+        let traverser = ViewDefinitionTraverser::new(adapter, Arc::new(DefaultSourcesExtractor));
+
+        let result = traverser
+            .traverse(
+                &[rel("V1")],
+                &BTreeSet::new(),
+                CancellationToken::never_cancels(),
+            )
+            .await
+            .expect("ok");
+
+        assert!(result.unsupported_references.is_empty());
+    }
+
+    /// Counts parses, and the most parses running at once.
+    #[derive(Default)]
+    struct CountingExtractor {
+        calls: AtomicUsize,
+        running: AtomicUsize,
+        max_running: AtomicUsize,
+    }
+
+    impl SourcesExtractor for CountingExtractor {
+        fn extract_upstreams(
+            &self,
+            adapter_type: AdapterType,
+            sql: &str,
+            default_catalog: &str,
+            default_schema: &str,
+            quoted_name_ignore_case: bool,
+        ) -> FrontendResult<ExtractedUpstreams> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let running = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_running.fetch_max(running, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            self.running.fetch_sub(1, Ordering::SeqCst);
+            DefaultSourcesExtractor.extract_upstreams(
+                adapter_type,
+                sql,
+                default_catalog,
+                default_schema,
+                quoted_name_ignore_case,
+            )
+        }
+
+        fn extract_standalone_expression_upstreams(
+            &self,
+            adapter_type: AdapterType,
+            sql: &str,
+            default_catalog: &str,
+            default_schema: &str,
+            quoted_name_ignore_case: bool,
+        ) -> FrontendResult<ExtractedUpstreams> {
+            self.extract_upstreams(
+                adapter_type,
+                sql,
+                default_catalog,
+                default_schema,
+                quoted_name_ignore_case,
+            )
+        }
+    }
+
+    /// V1 -> V2 -> T1, as a graph and the fqns of V1, V2 and T1.
+    fn chain_graph() -> (HashMap<String, Option<String>>, [String; 3]) {
+        let v1 = rel("V1").semantic_fqn();
+        let v2 = rel("V2").semantic_fqn();
+        let t1 = rel("T1").semantic_fqn();
+        let mut graph = HashMap::new();
+        graph.insert(v1.clone(), Some("SELECT * FROM V2".to_string()));
+        graph.insert(v2.clone(), Some("SELECT * FROM T1".to_string()));
+        graph.insert(t1.clone(), None);
+        (graph, [v1, v2, t1])
+    }
+
+    #[dbt_runtime::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn each_view_is_parsed_once_across_concurrent_and_later_calls() {
+        let (graph, fqns) = chain_graph();
+        // The barrier holds every fetch of V1 until all 8 calls fetch it, so
+        // the calls fetch V1 concurrently; they must still share one parse.
+        let mock = Arc::new(MockAdapter::new(graph).with_barrier(fqns[0].clone(), 8));
+        let adapter: Arc<dyn MetadataAdapter> = mock.clone();
+        let extractor = Arc::new(CountingExtractor::default());
+        let traverser = Arc::new(ViewDefinitionTraverser::new(adapter, extractor.clone()));
+
+        let calls = (0..8).map(|_| {
+            let traverser = Arc::clone(&traverser);
+            tokio::spawn(async move {
+                traverser
+                    .traverse(
+                        &[rel("V1")],
+                        &BTreeSet::new(),
+                        CancellationToken::never_cancels(),
+                    )
+                    .await
+            })
+        });
+        for result in futures::future::join_all(calls).await {
+            assert_eq!(
+                result
+                    .expect("join")
+                    .expect("traverse")
+                    .view_definitions
+                    .len(),
+                2
+            );
+        }
+        traverser
+            .traverse(
+                &[rel("V1")],
+                &BTreeSet::new(),
+                CancellationToken::never_cancels(),
+            )
+            .await
+            .expect("traverse");
+        assert_eq!(mock.count_for(&fqns[0]), 8, "V1 fetched by every call");
+        assert_eq!(
+            extractor.calls.load(Ordering::SeqCst),
+            2,
+            "V1 and V2 once each"
+        );
+    }
+
+    #[dbt_runtime::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parses_are_bounded() {
+        let mut graph = HashMap::new();
+        let roots: Vec<_> = (0..12).map(|i| rel(&format!("V{i}"))).collect();
+        for root in &roots {
+            graph.insert(root.semantic_fqn(), Some("SELECT 1".to_string()));
+        }
+        let adapter: Arc<dyn MetadataAdapter> = Arc::new(MockAdapter::new(graph));
+        let extractor = Arc::new(CountingExtractor::default());
+        let traverser = Arc::new(ViewDefinitionTraverser::new(adapter, extractor.clone()));
+
+        // The bound is per traverser, across concurrent calls: split the
+        // views over 4 calls.
+        let calls = roots.chunks(3).map(|chunk| {
+            spawn_traverse(
+                &traverser,
+                chunk.to_vec(),
+                CancellationToken::never_cancels(),
+            )
+        });
+        for result in futures::future::join_all(calls).await {
+            assert_eq!(
+                result
+                    .expect("join")
+                    .expect("traverse")
+                    .view_definitions
+                    .len(),
+                3
+            );
+        }
+
+        assert_eq!(extractor.calls.load(Ordering::SeqCst), roots.len());
+        let max_running = extractor.max_running.load(Ordering::SeqCst);
+        assert!(
+            max_running <= MAX_CONCURRENT_VIEW_PARSES,
+            "{max_running} parses ran at once"
+        );
+    }
+
+    #[dbt_runtime::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn insert_during_fetch_is_kept() {
+        let v1 = rel("V1").semantic_fqn();
+        let mut graph = HashMap::new();
+        graph.insert(v1.clone(), Some("SELECT 'remote'".to_string()));
+        let mock = Arc::new(MockAdapter::new(graph).with_latency(1000));
+        let adapter: Arc<dyn MetadataAdapter> = mock.clone();
+        let traverser = Arc::new(ViewDefinitionTraverser::new(
+            adapter,
+            Arc::new(DefaultSourcesExtractor),
+        ));
+
+        let fetching = {
+            let traverser = Arc::clone(&traverser);
+            tokio::spawn(async move {
+                traverser
+                    .traverse(
+                        &[rel("V1")],
+                        &BTreeSet::new(),
+                        CancellationToken::never_cancels(),
+                    )
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        traverser.insert_view_definition(ViewDefinition {
+            fqn: v1.clone(),
+            definition: "SELECT 'compiled'".to_string(),
+            dialect: AdapterType::Snowflake,
+            default_catalog: "DB".to_string(),
+            default_schema: "S".to_string(),
+        });
+        let fetched = fetching.await.expect("join").expect("traverse");
+        assert_eq!(
+            fetched.view_definitions[&v1].definition,
+            "SELECT 'compiled'"
+        );
+
+        let result = traverser
+            .traverse(
+                &[rel("V1")],
+                &BTreeSet::new(),
+                CancellationToken::never_cancels(),
+            )
+            .await
+            .expect("traverse");
+        assert_eq!(result.view_definitions[&v1].definition, "SELECT 'compiled'");
+        assert_eq!(mock.count_for(&v1), 1);
+    }
+
+    /// Spawn a `traverse()` of `roots` on its own task.
+    fn spawn_traverse(
+        traverser: &Arc<ViewDefinitionTraverser>,
+        roots: Vec<Arc<dyn BaseRelation>>,
+        token: CancellationToken,
+    ) -> tokio::task::JoinHandle<AdapterResult<ViewTraversalResult>> {
+        let traverser = Arc::clone(traverser);
+        tokio::spawn(async move { traverser.traverse(&roots, &BTreeSet::new(), token).await })
+    }
+
+    #[dbt_runtime::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parse_survives_an_aborted_call() {
+        let v1 = rel("V1").semantic_fqn();
+        let mut graph = HashMap::new();
+        graph.insert(v1.clone(), Some("SELECT 1".to_string()));
+        let adapter: Arc<dyn MetadataAdapter> = Arc::new(MockAdapter::new(graph));
+        let extractor = Arc::new(CountingExtractor::default());
+        let traverser = Arc::new(ViewDefinitionTraverser::new(adapter, extractor.clone()));
+
+        // `CountingExtractor` sleeps 20 ms per parse: abort during it.
+        let first = spawn_traverse(
+            &traverser,
+            vec![rel("V1")],
+            CancellationToken::never_cancels(),
+        );
+        while extractor.calls.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        first.abort();
+
+        let result = traverser
+            .traverse(
+                &[rel("V1")],
+                &BTreeSet::new(),
+                CancellationToken::never_cancels(),
+            )
+            .await
+            .expect("traverse");
+        assert!(result.view_definitions.contains_key(&v1));
+        assert_eq!(extractor.calls.load(Ordering::SeqCst), 1, "V1 parsed again");
+    }
+
+    /// Fails every parse, and counts them.
+    #[derive(Default)]
+    struct FailingExtractor {
+        calls: AtomicUsize,
+    }
+
+    impl SourcesExtractor for FailingExtractor {
+        fn extract_upstreams(
+            &self,
+            _adapter_type: AdapterType,
+            _sql: &str,
+            _default_catalog: &str,
+            _default_schema: &str,
+            _quoted_name_ignore_case: bool,
+        ) -> FrontendResult<ExtractedUpstreams> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(Box::new(
+                dbt_frontend_common::error::FrontendError::new_unexpected("bad ddl".to_string()),
+            ))
+        }
+
+        fn extract_standalone_expression_upstreams(
+            &self,
+            adapter_type: AdapterType,
+            sql: &str,
+            default_catalog: &str,
+            default_schema: &str,
+            quoted_name_ignore_case: bool,
+        ) -> FrontendResult<ExtractedUpstreams> {
+            self.extract_upstreams(
+                adapter_type,
+                sql,
+                default_catalog,
+                default_schema,
+                quoted_name_ignore_case,
+            )
+        }
+    }
+
+    #[dbt_runtime::test]
+    async fn parse_error_is_returned_to_later_calls() {
+        let v1 = rel("V1").semantic_fqn();
+        let mut graph = HashMap::new();
+        graph.insert(v1.clone(), Some("SELECT 1".to_string()));
+        let adapter: Arc<dyn MetadataAdapter> = Arc::new(MockAdapter::new(graph));
+        let extractor = Arc::new(FailingExtractor::default());
+        let traverser = ViewDefinitionTraverser::new(adapter, extractor.clone());
+
+        for _ in 0..2 {
+            let err = traverser
+                .traverse(
+                    &[rel("V1")],
+                    &BTreeSet::new(),
+                    CancellationToken::never_cancels(),
+                )
+                .await
+                .expect_err("expected parse error");
+            assert!(
+                err.to_string()
+                    .contains("failed to extract source tables from view DDL"),
+                "got: {err}"
+            );
+        }
+        assert_eq!(extractor.calls.load(Ordering::SeqCst), 1);
     }
 }

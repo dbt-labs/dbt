@@ -2,11 +2,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use dbt_adapter::Adapter;
 use dbt_adapter::cache::hydrate_relation_cache_if_not_already_cached;
 use dbt_adapter::errors::into_fs_error;
 use dbt_adapter::metadata::CatalogAndSchema;
 use dbt_adapter::relation::{create_relation, create_relation_from_node};
+use dbt_adapter::{Adapter, AdapterStore};
 use dbt_adapter_core::AdapterType;
 use dbt_common::create_info_span;
 use dbt_common::io_args::EvalArgs;
@@ -14,7 +14,9 @@ use dbt_common::io_args::FsCommand;
 use dbt_common::node_selector::SelectionCriteria;
 use dbt_common::node_selector::{MethodName, selectors_require_manifest};
 use dbt_common::static_analysis::is_strict_static_analysis;
-use dbt_common::tracing::dbt_emit::{emit_trace_log_message, emit_warn_log_message};
+use dbt_common::tracing::dbt_emit::{
+    emit_debug_log_message, emit_trace_log_message, emit_warn_log_message,
+};
 use dbt_common::tracing::span_info::SpanStatusRecorder as _;
 use dbt_common::{ErrorCode, FsResult};
 use dbt_dag::schedule::Schedule;
@@ -32,6 +34,7 @@ use dbt_schemas::schemas::semantic_layer::semantic_manifest::SemanticManifest;
 use dbt_schemas::schemas::{InternalDbtNode, InternalDbtNodeAttributes};
 use dbt_schemas::state::{NodeResolverTracker, ResolverState};
 use dbt_state::run_cache_defer::RunCacheProfileResolver;
+use dbt_tasks_core::context::schema_warehouse_adapter_type;
 use dbt_tasks_core::run_cache_lifecycle::RunCacheLifecycle;
 use dbt_telemetry::{ExecutionPhase, NodeType, PhaseExecuted};
 
@@ -68,7 +71,7 @@ impl DeferState {
     // Phase 2 (defer_sa_upstreams): SA-dependent upstream deferral based on SA strictness
     pub async fn load(
         arg: &EvalArgs,
-        adapter: Arc<Adapter>,
+        adapter_store: &AdapterStore,
         schedule: &Schedule<String>,
         resolved_state: &mut ResolverState,
         jinja_env: &JinjaEnv,
@@ -160,7 +163,8 @@ impl DeferState {
         }
 
         let deferred: HashMap<CanonicalFqn, String> = if let Some(ref mut nodes) = nodes {
-            let deferred = defer_common(arg, resolved_state, nodes, schedule, &adapter).await?;
+            let deferred =
+                defer_common(arg, resolved_state, nodes, schedule, adapter_store).await?;
             rewrite_recorded_relation_calls_with_deferral(resolved_state, &deferred.relation_remap);
             deferred.deferred_unique_ids
         } else {
@@ -211,17 +215,17 @@ fn is_deferrable(
     defer_nodes: &Nodes,
 ) -> Option<String> {
     let unique_id = node.unique_id();
-    if (resolver_nodes.models.contains_key(&unique_id)
-        || resolver_nodes.seeds.contains_key(&unique_id)
-        || resolver_nodes.snapshots.contains_key(&unique_id)
-        || resolver_nodes.functions.contains_key(&unique_id))
-        && (defer_nodes.models.contains_key(&unique_id)
-            || defer_nodes.seeds.contains_key(&unique_id)
-            || defer_nodes.snapshots.contains_key(&unique_id)
-            || defer_nodes.functions.contains_key(&unique_id))
+    if (resolver_nodes.models.contains_key(unique_id)
+        || resolver_nodes.seeds.contains_key(unique_id)
+        || resolver_nodes.snapshots.contains_key(unique_id)
+        || resolver_nodes.functions.contains_key(unique_id))
+        && (defer_nodes.models.contains_key(unique_id)
+            || defer_nodes.seeds.contains_key(unique_id)
+            || defer_nodes.snapshots.contains_key(unique_id)
+            || defer_nodes.functions.contains_key(unique_id))
         && !matches!(node.materialized(), DbtMaterialization::Ephemeral)
     {
-        Some(unique_id)
+        Some(unique_id.to_string())
     } else {
         None
     }
@@ -236,11 +240,11 @@ pub async fn defer_common(
     resolver_state: &mut ResolverState,
     defer_nodes: &mut Nodes,
     schedule: &Schedule<String>,
-    adapter: &Arc<Adapter>,
+    adapter_store: &AdapterStore,
 ) -> FsResult<DeferralUpdate> {
     let span = create_info_span(PhaseExecuted::start_general(ExecutionPhase::DeferHydration));
 
-    defer_common_inner(arg, resolver_state, defer_nodes, schedule, adapter)
+    defer_common_inner(arg, resolver_state, defer_nodes, schedule, adapter_store)
         .instrument(span.clone())
         .await
         .record_status(&span)
@@ -251,8 +255,9 @@ async fn defer_common_inner(
     resolver_state: &mut ResolverState,
     defer_nodes: &mut Nodes,
     schedule: &Schedule<String>,
-    adapter: &Arc<Adapter>,
+    adapter_store: &AdapterStore,
 ) -> FsResult<DeferralUpdate> {
+    let adapter = adapter_store.run_adapter()?;
     // Handle compare command specially
     if arg.command == FsCommand::Extension("compare") {
         let mut refs_to_update = BTreeSet::new();
@@ -268,7 +273,7 @@ async fn defer_common_inner(
             &refs_to_update,
             defer_nodes,
             resolver_state,
-            adapter,
+            &adapter,
             schedule,
         )?;
 
@@ -330,15 +335,19 @@ async fn defer_common_inner(
 
     // Apply favor_state filtering
     if !arg.favor_state {
-        refs_to_update =
-            filter_by_relation_availability(&refs_to_update, resolver_state, adapter).await;
+        refs_to_update = filter_by_relation_availability_per_adapter(
+            &refs_to_update,
+            resolver_state,
+            adapter_store,
+        )
+        .await?;
     }
 
     let deferred = update_refs_and_sources_with_deferral(
         &refs_to_update,
         defer_nodes,
         resolver_state,
-        adapter,
+        &adapter,
         schedule,
     )?;
 
@@ -353,12 +362,13 @@ pub async fn defer_sa_upstreams(
     defer_nodes: &mut Nodes,
     deferred: &mut HashMap<CanonicalFqn, String>,
     schedule: &Schedule<String>,
-    adapter: &Arc<Adapter>,
+    adapter_store: &AdapterStore,
 ) -> FsResult<HashMap<CanonicalFqn, Arc<dyn BaseRelation>>> {
     if arg.command != FsCommand::Compile {
         // Only compile commands need SA-dependent deferral
         return Ok(HashMap::new());
     }
+    let adapter = adapter_store.run_adapter()?;
     let mut refs_to_update = BTreeSet::new();
 
     // Build a set of already-deferred unique IDs for O(1) lookups
@@ -436,8 +446,12 @@ pub async fn defer_sa_upstreams(
 
     // Apply favor_state filtering for phase 2 candidates
     if !arg.favor_state && !refs_to_update.is_empty() {
-        refs_to_update =
-            filter_by_relation_availability(&refs_to_update, resolver_state, adapter).await;
+        refs_to_update = filter_by_relation_availability_per_adapter(
+            &refs_to_update,
+            resolver_state,
+            adapter_store,
+        )
+        .await?;
     }
 
     // Update refs and extend deferred map
@@ -446,7 +460,7 @@ pub async fn defer_sa_upstreams(
             &refs_to_update,
             defer_nodes,
             resolver_state,
-            adapter,
+            &adapter,
             schedule,
         )?;
         deferred.extend(new_deferred.deferred_unique_ids);
@@ -454,6 +468,72 @@ pub async fn defer_sa_upstreams(
     }
 
     Ok(HashMap::new())
+}
+
+/// [`filter_by_relation_availability`] once per adapter, each candidate through the adapter that
+/// reads its relation.
+async fn filter_by_relation_availability_per_adapter(
+    refs_to_update: &BTreeSet<String>,
+    resolver_state: &ResolverState,
+    adapter_store: &AdapterStore,
+) -> FsResult<BTreeSet<String>> {
+    let adapter = adapter_store.run_adapter()?;
+    // A run adapter that lists nothing (mock, sidecar) means this run does not check relations.
+    if adapter.metadata_adapter().is_none() {
+        return Ok(filter_by_relation_availability(refs_to_update, resolver_state, &adapter).await);
+    }
+    let mut to_defer = BTreeSet::new();
+    // Sequential on purpose: every group's progress bar uses the same operation id.
+    for (adapter_type, group) in group_by_availability_adapter(
+        refs_to_update,
+        &resolver_state.nodes,
+        adapter.adapter_type(),
+        adapter_store.declared(),
+    ) {
+        // An adapter that cannot be built answers nothing, as a failed listing does.
+        let group_adapter = match adapter_store.get(adapter_type) {
+            Ok(group_adapter) => group_adapter,
+            Err(err) => {
+                emit_debug_log_message(format!(
+                    "Deferral candidates on adapter '{adapter_type}' were not checked: {err}"
+                ));
+                continue;
+            }
+        };
+        to_defer
+            .extend(filter_by_relation_availability(&group, resolver_state, &group_adapter).await);
+    }
+    Ok(to_defer)
+}
+
+/// Candidates by the adapter that reads their relation, the run adapter's group first and then
+/// declaration order. A type the target does not declare stays with the run adapter.
+fn group_by_availability_adapter(
+    refs_to_update: &BTreeSet<String>,
+    nodes: &Nodes,
+    run_adapter: AdapterType,
+    declared: &[AdapterType],
+) -> Vec<(AdapterType, BTreeSet<String>)> {
+    let mut groups: HashMap<AdapterType, BTreeSet<String>> = HashMap::new();
+    for dep_id in refs_to_update {
+        let Some(node) = nodes.get_node(dep_id) else {
+            continue;
+        };
+        let adapter_type = schema_warehouse_adapter_type(node, run_adapter);
+        let adapter_type = if declared.contains(&adapter_type) {
+            adapter_type
+        } else {
+            run_adapter
+        };
+        groups
+            .entry(adapter_type)
+            .or_default()
+            .insert(dep_id.clone());
+    }
+    std::iter::once(run_adapter)
+        .chain(declared.iter().copied().filter(|t| *t != run_adapter))
+        .filter_map(|t| groups.remove(&t).map(|group| (t, group)))
+        .collect()
 }
 
 /// Helper to filter refs_to_update by relation availability (favor_state=false logic).
@@ -1804,5 +1884,59 @@ mod tests {
         let result = DeferState::collect_auto_defer_unselected_node_ids(&nodes, &schedule);
 
         assert_eq!(result, BTreeSet::from([frontier_id]));
+    }
+
+    #[test]
+    fn test_availability_groups_follow_each_candidates_adapter() {
+        let model_on = |name: &str, adapter: AdapterType| -> Arc<DbtModel> {
+            Arc::new(DbtModel {
+                __common_attr__: create_common_attr(name),
+                __base_attr__: {
+                    let mut base = create_base_attr(name);
+                    base.adapter = adapter;
+                    base
+                },
+                ..Default::default()
+            })
+        };
+        let ids = |names: &[&str]| -> BTreeSet<String> {
+            names.iter().map(|name| name.to_string()).collect()
+        };
+
+        let mut nodes = Nodes::default();
+        for (name, adapter) in [
+            ("sf", AdapterType::Snowflake),
+            ("duck", AdapterType::DuckDB),
+            ("lc", AdapterType::LakeCompute),
+            ("bq", AdapterType::Bigquery),
+        ] {
+            nodes.models.insert(name.into(), model_on(name, adapter));
+        }
+
+        assert_eq!(
+            group_by_availability_adapter(
+                &ids(&["bq", "duck", "lc", "missing", "sf"]),
+                &nodes,
+                AdapterType::Snowflake,
+                &[
+                    AdapterType::DuckDB,
+                    AdapterType::Snowflake,
+                    AdapterType::LakeCompute
+                ],
+            ),
+            vec![
+                (AdapterType::Snowflake, ids(&["bq", "lc", "sf"])),
+                (AdapterType::DuckDB, ids(&["duck"])),
+            ]
+        );
+        assert_eq!(
+            group_by_availability_adapter(
+                &ids(&["sf"]),
+                &nodes,
+                AdapterType::Snowflake,
+                &[AdapterType::Snowflake],
+            ),
+            vec![(AdapterType::Snowflake, ids(&["sf"]))]
+        );
     }
 }

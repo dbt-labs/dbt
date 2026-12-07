@@ -19,6 +19,14 @@ NOTE(felipecrv): the plan is to move `dbt-adapter/src/engine` here once the
 circular dependencies within `dbt-adapter` are worked out into a stand-alone
 layer.
 
+## MotherDuck transport
+
+MotherDuck is reached over the Postgres wire protocol, so requests and results are
+byte-encoded for that protocol. That is only the transport to the MotherDuck
+instance that receives them (a "duckling", usually one per account). It does not
+change what anything is logically: MotherDuck is DuckDB, so don't describe it as a
+separate "endpoint".
+
 ## Dependency DAG
 
 Arrows point from a crate to the crates it depends on.

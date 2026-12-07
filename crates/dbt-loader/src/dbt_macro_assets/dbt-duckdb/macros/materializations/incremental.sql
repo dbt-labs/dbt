@@ -43,7 +43,7 @@
     {%- if batch_ctx and batch_ctx.get('event_time_start') -%}
         {%- set batch_id = batch_ctx.get('event_time_start') | string | replace('-', '') | replace(':', '') | replace(' ', '_') | replace('+', '') -%}
     {%- endif -%}
-    {% set temp_relation = temp_relation.incorporate(path=adapter.get_temp_relation_path(this, batch_id)) %}
+    {% set temp_relation = temp_relation.incorporate(path=adapter.get_incremental_staging_path(this, batch_id)) %}
     {% do run_query(create_schema(temp_relation)) %}
     {# DIVERGENCE: Fusion uses adapter.has_feature("transactions"); v1 dbt-duckdb exposes
        adapter.disable_transactions (note inverted polarity). Gate on dbt_version. #}
@@ -73,6 +73,23 @@
     {% endif %}
 
     {% set dest_columns = process_schema_changes(on_schema_change, temp_relation, existing_relation) %}
+
+    {% if on_schema_change == 'ignore' %}
+      {% set schema_changes = check_for_schema_changes(temp_relation, existing_relation) %}
+      {% set removed_columns = schema_changes['target_not_in_source'] | map(attribute='name') | list %}
+      {% if removed_columns | length > 0 %}
+        {% set fail_msg %}
+            The model no longer selects columns that exist in {{ existing_relation }}: {{ removed_columns }}
+            With `on_schema_change: 'ignore'` the incremental insert still writes every target column, so it would fail.
+            They can be reconciled in several ways:
+              - set the `on_schema_change` config to sync_all_columns to drop the removed columns from the target.
+              - Re-run the incremental model with `full_refresh: True` to rebuild the target.
+              - select the removed columns in the model again.
+        {% endset %}
+        {% do exceptions.raise_compiler_error(fail_msg) %}
+      {% endif %}
+      {% set dest_columns = schema_changes['target_columns'] %}
+    {% endif %}
 
     {% if not dest_columns %}
       {% set dest_columns = adapter.get_columns_in_relation(existing_relation) %}

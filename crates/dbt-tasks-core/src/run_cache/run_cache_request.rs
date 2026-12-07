@@ -6,7 +6,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use dbt_adapter::relation::create_relation_from_node;
@@ -22,20 +22,22 @@ use dbt_schemas::schemas::{
     DbtModel, DbtSeed, DbtSnapshot, DbtTest, InternalDbtNode, InternalDbtNodeAttributes,
     macros::DbtMacro,
 };
+use dbt_schemas::state::DbtRuntimeConfig;
 use dbt_state::hash::node_state_hashes;
 use dbt_state::materialization;
 use dbt_state::proto::query_cache::{
     DbtNodeState, QueryDependency, StaleUpstreamPolicy, SubmitEnrichedSqlRequest,
-    SubmitValuesRequest, TableModifiedInfo, TableProperties,
+    SubmitValuesRequest, TableModifiedInfo, TableProperties, TableSchema,
 };
 use dbt_state::request_builder::{
     ExecutionTypeInput, NodeIdentity, RequestBuildError, SemanticExtraConfig, SemanticExtras,
     SubmitEnrichedSqlRequestInput, SubmitValuesRequestInput, execution_type_from_input,
-    seed_semantic_extras, sql_semantic_extras,
+    seed_semantic_extras, sql_semantic_extras, target_table_missing,
 };
 use dbt_telemetry::NodeType;
 use serde::Serialize;
 use serde_json::Value;
+use std::sync::Arc;
 
 use crate::context::TaskRunnerCtx;
 
@@ -53,6 +55,11 @@ const MICROBATCH_EVENT_TIME_END_KEY: &str = "__microbatch_event_time_end";
 /// target table, even when the query result is otherwise unchanged.
 const PERSISTED_DOCS_HASH_KEY: &str = "__persisted_docs_hash";
 
+/// Semantic-extras key holding the sorted JSON list of a model's or snapshot's dependencies.
+/// dbt State strips SQL comments, so a `-- depends_on: {{ ref(..) }}` hint is invisible to it;
+/// hashing dbt's own dependency list makes adding, removing or changing a hint trigger a rebuild.
+const DEPENDS_ON_KEY: &str = "__depends_on";
+
 #[derive(Clone, Debug)]
 pub struct DbtProjectInfo {
     pub active_profile_name: String,
@@ -61,6 +68,9 @@ pub struct DbtProjectInfo {
     pub project_id: Option<String>, // dbt cloud project id; only present if dbt cloud is in use
     pub project_root: DbtPath,
     pub table_namespace: Option<String>,
+    /// Source of the `var()` values folded into the configs hash for nodes that compare
+    /// unrendered code.
+    pub runtime_config: Arc<DbtRuntimeConfig>,
 }
 
 impl From<&TaskRunnerCtx> for DbtProjectInfo {
@@ -82,6 +92,7 @@ impl From<&TaskRunnerCtx> for DbtProjectInfo {
             project_id,
             project_root,
             table_namespace: profile.default_db_config().get_adapter_unique_id(),
+            runtime_config: value.inner.runtime_config.clone(),
         }
     }
 }
@@ -109,6 +120,9 @@ pub struct SqlRunCacheRequestContext {
     pub clone_time_travel_limit: Option<i64>,
     pub clone_table_properties: Option<TableProperties>,
     pub clone_chain_depth_limit: Option<i64>,
+    pub allow_clones: Option<bool>,
+    pub is_defer_to_profile: bool,
+    pub defer_enabled: bool,
     pub default_schema: String,
     /// How the service should aggregate per-dependency freshness checks for
     /// this request. Derived from the model's
@@ -118,6 +132,16 @@ pub struct SqlRunCacheRequestContext {
     /// run. Folded into the model-level cache key so an unchanged window no-ops
     /// and a different window executes. `None` for non-microbatch nodes.
     pub microbatch_window: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    /// Resolved `compare_selected_columns` (column-aware reuse). Always false
+    /// for views.
+    pub compare_selected_columns: bool,
+    /// Schemas of the edge tables the SQL reads. Empty unless
+    /// `compare_selected_columns` is set on a non-speculative submit that asks
+    /// for decisions.
+    pub table_schemas: Vec<TableSchema>,
+    /// Whether the target relation exists. `None` when unknown, and for
+    /// speculative requests and nodes without a target table.
+    pub target_exists: Option<bool>,
     pub dbt_project_info: DbtProjectInfo,
 }
 
@@ -133,6 +157,10 @@ pub struct SeedRunCacheRequestContext {
     pub clone_time_travel_limit: Option<i64>,
     pub clone_table_properties: Option<TableProperties>,
     pub clone_chain_depth_limit: Option<i64>,
+    pub allow_clones: Option<bool>,
+    pub is_defer_to_profile: bool,
+    pub defer_enabled: bool,
+    pub compare_unrendered_code: bool,
     pub dbt_project_info: DbtProjectInfo,
 }
 
@@ -141,6 +169,7 @@ pub fn build_model_sql_request<'a>(
     context: SqlRunCacheRequestContext,
     materialization_resolver: &MaterializationResolver,
     macro_resolver: impl Fn(&str) -> Option<&'a DbtMacro>,
+    node_resolver: impl Fn(&str) -> Option<&'a dyn InternalDbtNodeAttributes>,
 ) -> FsResult<SubmitEnrichedSqlRequest> {
     let execution_type = execution_type_from_input(&model_execution_type_input(
         model,
@@ -166,9 +195,16 @@ pub fn build_model_sql_request<'a>(
         );
     }
 
-    let node_state = build_node_state(model, &context.dbt_project_info, macro_resolver)
-        .map_err(request_build_error)?;
+    let node_state = build_node_state(
+        model,
+        &context.dbt_project_info,
+        context.compare_unrendered_code,
+        macro_resolver,
+    )
+    .map_err(request_build_error)?;
     semantic_extras.extend(node_state_semantic_extras(&node_state));
+    semantic_extras
+        .extend(depends_on_semantic_extras(model, node_resolver).map_err(request_build_error)?);
 
     Ok(
         build_sql_request_input(model, context, execution_type, semantic_extras, node_state)?
@@ -179,6 +215,7 @@ pub fn build_model_sql_request<'a>(
 fn build_node_state<'a, 'b>(
     node: &'a dyn InternalDbtNodeAttributes,
     project_info: &'b DbtProjectInfo,
+    include_runtime_vars: bool,
     macro_resolver: impl Fn(&str) -> Option<&'a DbtMacro>,
 ) -> Result<DbtNodeState, RequestBuildError> {
     // this is to match what Python submits
@@ -193,7 +230,12 @@ fn build_node_state<'a, 'b>(
         _ => "unspecified",
     };
 
-    let hashes = node_state_hashes(node, &project_info.project_root, macro_resolver)?;
+    let hashes = node_state_hashes(
+        node,
+        &project_info.project_root,
+        macro_resolver,
+        include_runtime_vars.then(|| project_info.runtime_config.as_ref()),
+    )?;
 
     let node_state = DbtNodeState {
         node_unique_id: node.common().unique_id.clone(),
@@ -258,6 +300,7 @@ pub fn build_snapshot_sql_request<'a>(
     snapshot: &'a DbtSnapshot,
     context: SqlRunCacheRequestContext,
     macro_resolver: impl Fn(&str) -> Option<&'a DbtMacro>,
+    node_resolver: impl Fn(&str) -> Option<&'a dyn InternalDbtNodeAttributes>,
 ) -> FsResult<SubmitEnrichedSqlRequest> {
     let execution_type = execution_type_from_input(&snapshot_execution_type_input(
         snapshot,
@@ -271,9 +314,16 @@ pub fn build_snapshot_sql_request<'a>(
     )
     .map_err(request_build_error)?;
 
-    let node_state = build_node_state(snapshot, &context.dbt_project_info, macro_resolver)
-        .map_err(request_build_error)?;
+    let node_state = build_node_state(
+        snapshot,
+        &context.dbt_project_info,
+        context.compare_unrendered_code,
+        macro_resolver,
+    )
+    .map_err(request_build_error)?;
     semantic_extras.extend(node_state_semantic_extras(&node_state));
+    semantic_extras
+        .extend(depends_on_semantic_extras(snapshot, node_resolver).map_err(request_build_error)?);
 
     Ok(build_sql_request_input(
         snapshot,
@@ -299,8 +349,13 @@ pub fn build_test_sql_request<'a>(
     )
     .map_err(request_build_error)?;
 
-    let node_state = build_node_state(test, &context.dbt_project_info, macro_resolver)
-        .map_err(request_build_error)?;
+    let node_state = build_node_state(
+        test,
+        &context.dbt_project_info,
+        context.compare_unrendered_code,
+        macro_resolver,
+    )
+    .map_err(request_build_error)?;
     semantic_extras.extend(node_state_semantic_extras(&node_state));
 
     // Mirrors dbt-core's `_build_submit_enriched_sql_request` (run_cache.py
@@ -326,15 +381,20 @@ pub fn build_seed_values_request<'a>(
         seed_semantic_extras(&seed_semantic_extra_config(seed).map_err(request_build_error)?)
             .map_err(request_build_error)?;
 
-    let node_state = build_node_state(seed, &context.dbt_project_info, macro_resolver)
-        .map_err(request_build_error)?;
+    let node_state = build_node_state(
+        seed,
+        &context.dbt_project_info,
+        context.compare_unrendered_code,
+        macro_resolver,
+    )
+    .map_err(request_build_error)?;
     semantic_extras.extend(node_state_semantic_extras(&node_state));
     let values_hash = node_state.node_hash.clone();
 
     Ok(SubmitValuesRequestInput {
         target_table: target_table_for_node(context.adapter_type, seed)?,
         dialect: context.dialect,
-        default_catalog: seed.database(),
+        default_catalog: seed.database().to_string(),
         values_hash,
         semantic_extras,
         last_modified_epoch: context.last_modified_epoch,
@@ -344,6 +404,9 @@ pub fn build_seed_values_request<'a>(
         clone_chain_depth_limit: context.clone_chain_depth_limit,
         dbt_node_state: Some(node_state),
         table_namespace: context.dbt_project_info.table_namespace,
+        allow_clones: context.allow_clones,
+        is_defer_to_profile: context.is_defer_to_profile,
+        defer_enabled: context.defer_enabled,
     }
     .into_proto())
 }
@@ -498,6 +561,33 @@ pub fn seed_semantic_extra_config(
     seed_config_semantic_extra_config(&seed.deprecated_config)
 }
 
+/// Hash dbt's own dependency list for models and snapshots (see [`DEPENDS_ON_KEY`]).
+/// Recurses into ephemeral model dependencies, because dbt records an inlined ephemeral's
+/// hints on the ephemeral rather than on its consumer. Mirrors the Python client.
+fn depends_on_semantic_extras<'a>(
+    node: &dyn InternalDbtNodeAttributes,
+    node_resolver: impl Fn(&str) -> Option<&'a dyn InternalDbtNodeAttributes>,
+) -> Result<SemanticExtras, RequestBuildError> {
+    let mut extras = SemanticExtras::new();
+    let mut deps: BTreeSet<String> = BTreeSet::new();
+    let mut stack: Vec<String> = node.base().depends_on.nodes.clone();
+    while let Some(id) = stack.pop() {
+        if !deps.insert(id.clone()) {
+            continue;
+        }
+        if let Some(dep) = node_resolver(&id)
+            && dep.resource_type() == NodeType::Model
+            && dep.base().materialized == DbtMaterialization::Ephemeral
+        {
+            stack.extend(dep.base().depends_on.nodes.iter().cloned());
+        }
+    }
+    if !deps.is_empty() {
+        extras.insert(DEPENDS_ON_KEY.to_owned(), serde_json::to_string(&deps)?);
+    }
+    Ok(extras)
+}
+
 fn node_state_semantic_extras(node_state: &DbtNodeState) -> SemanticExtras {
     let mut extras = SemanticExtras::new();
 
@@ -533,7 +623,7 @@ fn build_sql_request_input(
     Ok(SubmitEnrichedSqlRequestInput {
         target_table: Some(target_table_for_node(context.adapter_type, node)?),
         dialect: context.dialect,
-        default_catalog: node.database(),
+        default_catalog: node.database().to_string(),
         default_schema: Some(context.default_schema),
         execution_type,
         sql: context.sql,
@@ -552,6 +642,17 @@ fn build_sql_request_input(
         compare_unrendered_code: context.compare_unrendered_code,
         table_namespace: context.dbt_project_info.table_namespace,
         ignore_external_modifications: context.ignore_external_modifications,
+        allow_clones: context.allow_clones,
+        is_defer_to_profile: context.is_defer_to_profile,
+        defer_enabled: context.defer_enabled,
+        target_table_missing: target_table_missing(
+            context.compare_selected_columns,
+            execution_type,
+            context.microbatch_window.is_some(),
+            context.target_exists,
+        ),
+        table_schemas: context.table_schemas,
+        compare_selected_columns: context.compare_selected_columns,
     })
 }
 
@@ -860,7 +961,8 @@ mod tests {
         CommonAttributes, DbtModelAttr, DbtSeedAttr, DbtSnapshotAttr, DbtTestAttr,
         IntrospectionKind, NodeBaseAttributes,
     };
-    use dbt_state::proto::query_cache::ModelExecutionType;
+    use dbt_state::proto::query_cache::table_modified_info::DependencyKind;
+    use dbt_state::proto::query_cache::{ColumnInfo, ModelExecutionType, TableSchema};
     use dbt_state::request_builder::execution_type_from_input;
     use dbt_yaml::Spanned;
     use indexmap::IndexMap;
@@ -896,6 +998,7 @@ mod tests {
             project_id: None,
             project_root: "dummy-project-root".into(),
             table_namespace: Some("adapter-unique-id".to_owned()),
+            runtime_config: Arc::new(DbtRuntimeConfig::default()),
         }
     }
 
@@ -1019,6 +1122,7 @@ mod tests {
             tables: vec![TableModifiedInfo {
                 name: "raw.orders".to_string(),
                 last_modified_epoch: Some(123),
+                kind: DependencyKind::Unknown as i32,
             }],
             query_dependencies: vec![],
             freshness_tolerance_seconds: 2700,
@@ -1033,7 +1137,13 @@ mod tests {
             default_schema: "marts".to_string(),
             stale_upstream_policy: StaleUpstreamPolicy::Any,
             microbatch_window: None,
+            compare_selected_columns: false,
+            table_schemas: Vec::new(),
+            target_exists: None,
             dbt_project_info: make_project_info(),
+            allow_clones: Some(true),
+            is_defer_to_profile: false,
+            defer_enabled: false,
         }
     }
 
@@ -1042,9 +1152,14 @@ mod tests {
         let model = make_model(DbtMaterialization::Incremental);
         let mut context = sql_context(false);
         context.ignore_external_modifications = true;
-        let request =
-            build_model_sql_request(&model, context, &test_materialization_resolver(), |_| None)
-                .unwrap();
+        let request = build_model_sql_request(
+            &model,
+            context,
+            &test_materialization_resolver(),
+            |_| None,
+            |_| None,
+        )
+        .unwrap();
 
         assert_eq!(
             request.target_table.as_deref(),
@@ -1081,6 +1196,52 @@ mod tests {
     }
 
     #[test]
+    fn model_request_sets_target_table_missing_for_incremental_first_run() {
+        let schemas = vec![TableSchema {
+            name: "raw.orders".to_string(),
+            columns: vec![ColumnInfo {
+                name: "ID".to_string(),
+                r#type: "NUMBER(38,0)".to_string(),
+            }],
+        }];
+        let first_run_context = || {
+            let mut context = sql_context(false);
+            context.compare_selected_columns = true;
+            context.table_schemas = schemas.clone();
+            context.target_exists = Some(false);
+            context
+        };
+
+        let incremental = make_model(DbtMaterialization::Incremental);
+        let request = build_model_sql_request(
+            &incremental,
+            first_run_context(),
+            &test_materialization_resolver(),
+            |_| None,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(request.execution_type, ModelExecutionType::Merge as i32);
+        assert!(request.target_table_missing);
+        assert!(request.compare_selected_columns);
+        assert_eq!(request.table_schemas, schemas);
+
+        let table = make_model(DbtMaterialization::Table);
+        let request = build_model_sql_request(
+            &table,
+            first_run_context(),
+            &test_materialization_resolver(),
+            |_| None,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(request.execution_type, ModelExecutionType::Full as i32);
+        assert!(!request.target_table_missing);
+        assert!(request.compare_selected_columns);
+        assert_eq!(request.table_schemas, schemas);
+    }
+
+    #[test]
     fn model_request_includes_persisted_docs_hash_when_persist_docs_is_enabled() {
         for (columns, relation, has_persisted_docs_hash) in [
             (None, None, false),
@@ -1095,6 +1256,7 @@ mod tests {
                 &model,
                 sql_context(false),
                 &test_materialization_resolver(),
+                |_| None,
                 |_| None,
             )
             .unwrap();
@@ -1124,9 +1286,14 @@ mod tests {
         let mut context = sql_context(false);
         context.microbatch_window = Some((start, end));
 
-        let request =
-            build_model_sql_request(&model, context, &test_materialization_resolver(), |_| None)
-                .unwrap();
+        let request = build_model_sql_request(
+            &model,
+            context,
+            &test_materialization_resolver(),
+            |_| None,
+            |_| None,
+        )
+        .unwrap();
 
         // Raw ISO-8601 strings (not JSON-encoded, so no surrounding quotes),
         // matching the dbt-core plugin so both engines hash the window the same.
@@ -1153,6 +1320,7 @@ mod tests {
             &model,
             sql_context(false),
             &test_materialization_resolver(),
+            |_| None,
             |_| None,
         )
         .unwrap();
@@ -1181,6 +1349,7 @@ mod tests {
                 &model,
                 sql_context(false),
                 &test_materialization_resolver(),
+                |_| None,
                 |_| None,
             )
             .unwrap();
@@ -1213,6 +1382,7 @@ mod tests {
             sql_context(false),
             &test_materialization_resolver(),
             |_| None,
+            |_| None,
         )
         .unwrap();
 
@@ -1242,6 +1412,7 @@ mod tests {
             sql_context(true),
             &test_materialization_resolver(),
             |_| None,
+            |_| None,
         )
         .unwrap();
 
@@ -1255,6 +1426,7 @@ mod tests {
             &model,
             sql_context(true),
             &test_materialization_resolver(),
+            |_| None,
             |_| None,
         )
         .unwrap();
@@ -1281,7 +1453,8 @@ mod tests {
             );
 
             let request =
-                build_model_sql_request(&model, sql_context(false), &resolver, |_| None).unwrap();
+                build_model_sql_request(&model, sql_context(false), &resolver, |_| None, |_| None)
+                    .unwrap();
             assert_eq!(
                 request.execution_type,
                 ModelExecutionType::DbtCustom as i32,
@@ -1310,6 +1483,7 @@ mod tests {
             sql_context(false),
             &test_materialization_resolver(),
             |_| None,
+            |_| None,
         )
         .unwrap();
 
@@ -1334,6 +1508,7 @@ mod tests {
                 &model,
                 sql_context(false),
                 &test_materialization_resolver(),
+                |_| None,
                 |_| None,
             )
             .unwrap();
@@ -1402,6 +1577,7 @@ mod tests {
             sql_context(false),
             &test_materialization_resolver(),
             |_| None,
+            |_| None,
         )
         .unwrap();
 
@@ -1412,7 +1588,8 @@ mod tests {
     fn snapshot_request_uses_full_execution_type_during_full_refresh() {
         let snapshot = make_snapshot();
 
-        let request = build_snapshot_sql_request(&snapshot, sql_context(false), |_| None).unwrap();
+        let request =
+            build_snapshot_sql_request(&snapshot, sql_context(false), |_| None, |_| None).unwrap();
         assert_eq!(request.execution_type, ModelExecutionType::Snapshot as i32);
         assert_eq!(
             request.target_table.as_deref(),
@@ -1421,7 +1598,8 @@ mod tests {
 
         // A full-refreshed snapshot rewrites its target wholesale, so it is
         // submitted as FULL rather than SNAPSHOT.
-        let request = build_snapshot_sql_request(&snapshot, sql_context(true), |_| None).unwrap();
+        let request =
+            build_snapshot_sql_request(&snapshot, sql_context(true), |_| None, |_| None).unwrap();
         assert_eq!(request.execution_type, ModelExecutionType::Full as i32);
     }
 
@@ -1437,7 +1615,8 @@ mod tests {
             snapshot.__base_attr__.persist_docs = Some(PersistDocsConfig { columns, relation });
 
             let request =
-                build_snapshot_sql_request(&snapshot, sql_context(false), |_| None).unwrap();
+                build_snapshot_sql_request(&snapshot, sql_context(false), |_| None, |_| None)
+                    .unwrap();
 
             assert_eq!(
                 request
@@ -1454,7 +1633,7 @@ mod tests {
         let mut test = make_test();
         test.__base_attr__.schema = "ANALYTICS".to_string();
         let mut context = sql_context(false);
-        context.default_schema = test.schema();
+        context.default_schema = test.schema().to_string();
 
         let request = build_test_sql_request(&test, context, |_| None).unwrap();
 
@@ -1492,6 +1671,10 @@ mod tests {
                 clone_table_properties: None,
                 clone_chain_depth_limit: Some(1),
                 dbt_project_info: project_info,
+                allow_clones: Some(true),
+                is_defer_to_profile: false,
+                defer_enabled: true,
+                compare_unrendered_code: false,
             },
             |_| None,
         )
@@ -1505,7 +1688,7 @@ mod tests {
                 .exists()
         );
 
-        let node_state_hashes = node_state_hashes(&seed, &project_root, |_| None).unwrap();
+        let node_state_hashes = node_state_hashes(&seed, &project_root, |_| None, None).unwrap();
 
         assert_eq!(request.target_table, r#""analytics"."marts"."cities""#);
         assert_eq!(request.default_catalog, "analytics");
@@ -1556,6 +1739,10 @@ mod tests {
                     clone_table_properties: None,
                     clone_chain_depth_limit: None,
                     dbt_project_info: project_info,
+                    allow_clones: Some(true),
+                    is_defer_to_profile: false,
+                    defer_enabled: true,
+                    compare_unrendered_code: false,
                 },
                 |_| None,
             )
@@ -1610,6 +1797,7 @@ mod tests {
             &model,
             sql_context(false),
             &test_materialization_resolver(),
+            |_| None,
             |_| None,
         )
         .unwrap();
@@ -1673,6 +1861,7 @@ mod tests {
             sql_context(false),
             &test_materialization_resolver(),
             |_| None,
+            |_| None,
         )
         .unwrap();
 
@@ -1698,6 +1887,7 @@ mod tests {
             sql_context(false),
             &test_materialization_resolver(),
             |_| None,
+            |_| None,
         )
         .unwrap();
 
@@ -1716,7 +1906,8 @@ mod tests {
             .__warehouse_specific_config__
             .transient = Some(true);
 
-        let request = build_snapshot_sql_request(&snapshot, sql_context(false), |_| None).unwrap();
+        let request =
+            build_snapshot_sql_request(&snapshot, sql_context(false), |_| None, |_| None).unwrap();
 
         assert_eq!(request.semantic_extras.get("unique_key").unwrap(), "\"id\"");
         assert_eq!(
@@ -1759,5 +1950,110 @@ mod tests {
         // Data tests always submit with target_table=None (see build_test_sql_request).
         assert!(request.target_table.is_none());
         assert_eq!(request.table_namespace(), "adapter-unique-id");
+    }
+
+    fn depends_on_of(request: &SubmitEnrichedSqlRequest) -> Option<String> {
+        request.semantic_extras.get(DEPENDS_ON_KEY).cloned()
+    }
+
+    fn model_with_deps(deps: &[&str]) -> DbtModel {
+        let mut model = make_model(DbtMaterialization::Table);
+        model.__base_attr__.depends_on.nodes = deps.iter().map(|d| d.to_string()).collect();
+        model
+    }
+
+    fn model_request<'a>(
+        model: &'a DbtModel,
+        resolver: impl Fn(&str) -> Option<&'a DbtModel>,
+    ) -> SubmitEnrichedSqlRequest {
+        build_model_sql_request(
+            model,
+            sql_context(false),
+            &test_materialization_resolver(),
+            |_| None,
+            |id| resolver(id).map(|n| n as &dyn InternalDbtNodeAttributes),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn depends_on_absent_without_deps() {
+        let model = model_with_deps(&[]);
+        assert_eq!(depends_on_of(&model_request(&model, |_| None)), None);
+    }
+
+    #[test]
+    fn depends_on_is_sorted_and_order_independent() {
+        let a = model_request(&model_with_deps(&["model.p.b", "model.p.a"]), |_| None);
+        let b = model_request(&model_with_deps(&["model.p.a", "model.p.b"]), |_| None);
+        assert_eq!(
+            depends_on_of(&a).as_deref(),
+            Some(r#"["model.p.a","model.p.b"]"#)
+        );
+        assert_eq!(depends_on_of(&a), depends_on_of(&b));
+    }
+
+    #[test]
+    fn depends_on_changes_with_add_remove_replace() {
+        let base = depends_on_of(&model_request(&model_with_deps(&["model.p.a"]), |_| None));
+        let added = depends_on_of(&model_request(
+            &model_with_deps(&["model.p.a", "model.p.b"]),
+            |_| None,
+        ));
+        let removed = depends_on_of(&model_request(&model_with_deps(&[]), |_| None));
+        let replaced = depends_on_of(&model_request(&model_with_deps(&["model.p.c"]), |_| None));
+        assert_ne!(base, added);
+        assert_ne!(base, removed);
+        assert_ne!(base, replaced);
+    }
+
+    #[test]
+    fn depends_on_recurses_only_into_ephemeral_models() {
+        let mut eph = make_model(DbtMaterialization::Ephemeral);
+        eph.__base_attr__.depends_on.nodes = vec!["model.p.deep".into(), "model.p.eph".into()];
+        let mut tbl = make_model(DbtMaterialization::Table);
+        tbl.__base_attr__.depends_on.nodes = vec!["model.p.hidden".into()];
+        let model = model_with_deps(&["model.p.eph", "model.p.tbl"]);
+        let request = model_request(&model, |id| match id {
+            "model.p.eph" => Some(&eph),
+            "model.p.tbl" => Some(&tbl),
+            _ => None,
+        });
+        assert_eq!(
+            depends_on_of(&request).as_deref(),
+            Some(r#"["model.p.deep","model.p.eph","model.p.tbl"]"#)
+        );
+    }
+
+    #[test]
+    fn depends_on_terminates_on_ephemeral_cycle() {
+        let mut eph = make_model(DbtMaterialization::Ephemeral);
+        eph.__base_attr__.depends_on.nodes = vec!["model.p.eph".into()];
+        let model = model_with_deps(&["model.p.eph", "model.p.eph"]);
+        let request = model_request(&model, |id| (id == "model.p.eph").then_some(&eph));
+        assert_eq!(
+            depends_on_of(&request).as_deref(),
+            Some(r#"["model.p.eph"]"#)
+        );
+    }
+
+    #[test]
+    fn depends_on_present_for_snapshot() {
+        let mut snapshot = make_snapshot();
+        snapshot.__base_attr__.depends_on.nodes = vec!["source.p.s.t".into()];
+        let request =
+            build_snapshot_sql_request(&snapshot, sql_context(false), |_| None, |_| None).unwrap();
+        assert_eq!(
+            depends_on_of(&request).as_deref(),
+            Some(r#"["source.p.s.t"]"#)
+        );
+    }
+
+    #[test]
+    fn depends_on_absent_for_tests() {
+        let mut test = make_test();
+        test.__base_attr__.depends_on.nodes = vec!["model.p.a".into()];
+        let request = build_test_sql_request(&test, sql_context(false), |_| None).unwrap();
+        assert_eq!(depends_on_of(&request), None);
     }
 }

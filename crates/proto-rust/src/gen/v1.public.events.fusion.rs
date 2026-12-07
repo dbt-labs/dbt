@@ -168,6 +168,12 @@ pub struct Invocation {
     pub common_context: ::core::option::Option<
         super::super::common::vortex_telemetry_contexts::VortexTelemetryCommonContext,
     >,
+    /// The number of selected nodes that the invocation runs, not counting
+    /// ephemeral models. This includes seeds, snapshots, data tests, unit tests
+    /// and skipped nodes, the same as dbt Core's RunModel `total`. Set only on
+    /// the end event. 0 when the command does not run nodes.
+    #[prost(int32, tag = "13")]
+    pub node_count: i32,
 }
 impl ::prost::Name for Invocation {
     const NAME: &'static str = "Invocation";
@@ -333,6 +339,12 @@ pub struct ResourceCounts {
     pub common_context: ::core::option::Option<
         super::super::common::vortex_telemetry_contexts::VortexTelemetryCommonContext,
     >,
+    /// total count of checks (project quality checks under `checks/`) in the project.
+    #[prost(int32, tag = "20")]
+    pub checks: i32,
+    /// total count of enabled functions (user-defined functions) in the project.
+    #[prost(int32, tag = "21")]
+    pub functions: i32,
 }
 impl ::prost::Name for ResourceCounts {
     const NAME: &'static str = "ResourceCounts";
@@ -348,7 +360,7 @@ impl ::prost::Name for ResourceCounts {
 /// it determines it does not need to be run. The Account Identifier and Project Identifier
 /// can be found by joining this message on the Invocation message specified in the invocation_id
 /// field.
-#[derive(::serde::Serialize)]
+#[derive(::serde::Serialize, ::serde::Deserialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RunModel {
     /// This field is a toggle to enable enrichment of the message by the Vortex service.
@@ -363,12 +375,6 @@ pub struct RunModel {
     /// start of the fusion process.
     #[prost(string, tag = "3")]
     pub invocation_id: ::prost::alloc::string::String,
-    /// the numerical index of that model with respect to the total models being run
-    #[prost(int32, tag = "4")]
-    pub index: i32,
-    /// the total number of models being run in this invocation
-    #[prost(int32, tag = "5")]
-    pub total: i32,
     /// the time it took for a model to execute in seconds. This should mirror what
     /// is displayed in the dbt output logs next to each model.
     #[prost(double, tag = "6")]
@@ -444,6 +450,51 @@ pub struct RunModel {
     /// where the node was executed. one of "remote", "local", or "lake_compute".
     #[prost(string, tag = "25")]
     pub compute_mode: ::prost::alloc::string::String,
+    /// number of rows affected by the model's main statement. Unset when unknown
+    /// (distinct from 0).
+    #[prost(int64, optional, tag = "26")]
+    pub rows_affected: ::core::option::Option<i64>,
+    /// the snapshot config strategy (ex. "timestamp", "check"). empty string for
+    /// non-snapshot nodes.
+    #[prost(string, tag = "27")]
+    pub snapshot_strategy: ::prost::alloc::string::String,
+    /// bytes processed, per the BigQuery adapter response. Unset for other adapters.
+    #[prost(int64, optional, tag = "28")]
+    pub bytes_processed: ::core::option::Option<i64>,
+    /// bytes billed, per the BigQuery adapter response. Unset for other adapters.
+    #[prost(int64, optional, tag = "29")]
+    pub bytes_billed: ::core::option::Option<i64>,
+    /// slot milliseconds used, per the BigQuery adapter response. Unset for other adapters.
+    #[prost(int64, optional, tag = "30")]
+    pub slot_ms: ::core::option::Option<i64>,
+    /// the adapter type the node ran on (ex. "snowflake", "databricks"). this is
+    /// the node's +adapter config if it sets one, else the target's adapter type.
+    #[prost(string, tag = "31")]
+    pub adapter_type: ::prost::alloc::string::String,
+    /// whether the data test stores its failing rows (`store_failures`). false
+    /// for nodes that are not data tests.
+    #[prost(bool, tag = "32")]
+    pub store_failures: bool,
+    /// whether the model has at least one model-level or column-level constraint.
+    /// false for nodes that are not models.
+    #[prost(bool, tag = "33")]
+    pub has_constraints: bool,
+    /// whether the node has at least one `ref` to a public model in an upstream
+    /// project (a cross-project ref). a `ref` to a model in an installed package
+    /// does not count.
+    #[prost(bool, tag = "34")]
+    pub has_cross_project_ref: bool,
+    /// whether the node depends on at least one node that `--defer` resolved
+    /// from the state manifest and not from the current run.
+    #[prost(bool, tag = "35")]
+    pub has_deferred_ref: bool,
+    /// the static analysis level the node ran with: "strict", "baseline" or
+    /// "off". it can differ from the level the node configures because of its
+    /// upstream nodes. the same values as
+    /// StaticAnalysisInvocation.max_static_analysis_level. empty string when the
+    /// node had no static analysis level.
+    #[prost(string, tag = "36")]
+    pub static_analysis: ::prost::alloc::string::String,
 }
 impl ::prost::Name for RunModel {
     const NAME: &'static str = "RunModel";
@@ -614,6 +665,150 @@ impl ::prost::Name for StaticAnalysisInvocation {
     }
     fn type_url() -> ::prost::alloc::string::String {
         "/v1.public.events.fusion.StaticAnalysisInvocation".into()
+    }
+}
+/// RunCheck is emitted once per project quality check on `dbt check`, `dbt build` and
+/// `dbt retry`, including checks that did not run (`--skip-checks`, or no project
+/// metadata to read), which report status "skipped". Checks run before the task graph
+/// is built, so they do not produce a RunModel event. The command, Account Identifier
+/// and Project Identifier can be found by joining this message on the Invocation
+/// message specified in the invocation_id field.
+#[derive(::serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RunCheck {
+    /// This field is a toggle to enable enrichment of the message by the Vortex service.
+    #[prost(message, optional, tag = "1")]
+    pub enrichment: ::core::option::Option<
+        super::super::super::events::vortex::VortexMessageEnrichment,
+    >,
+    /// Unique identifier for this event (UUID). Required.
+    #[prost(string, tag = "2")]
+    pub event_id: ::prost::alloc::string::String,
+    /// A foreign key to the Invocation message that was emitted at the
+    /// start of the fusion process. Required.
+    #[prost(string, tag = "3")]
+    pub invocation_id: ::prost::alloc::string::String,
+    /// MD5 hash of the check's unique_id. Required.
+    #[prost(string, tag = "4")]
+    pub check_id: ::prost::alloc::string::String,
+    /// The check's verdict: "pass", "fail", "warn", "error" or "skipped". Required.
+    #[prost(string, tag = "5")]
+    pub status: ::prost::alloc::string::String,
+    /// The check's configured severity: "error" or "warn".
+    #[prost(string, tag = "6")]
+    pub severity: ::prost::alloc::string::String,
+    /// Number of violation rows the check returned. Unset when the check was not
+    /// evaluated (status "error" or "skipped").
+    #[prost(int64, optional, tag = "7")]
+    pub violations: ::core::option::Option<i64>,
+    /// Wall time for the check's query and evaluation, in seconds. Zero when the
+    /// check never ran.
+    #[prost(double, tag = "8")]
+    pub execution_time: f64,
+    /// Why the check was skipped or could not be evaluated. Empty for "pass", "fail"
+    /// and "warn". The valid values for this are:
+    ///
+    ///   skip_checks_flag          skipped: run with --skip-checks
+    ///   metadata_unavailable      skipped or error: no project metadata to read
+    ///   empty_selection           skipped: the selection held no nodes the check reports on
+    ///   adapter_failed            error: the project metadata could not be opened
+    ///   no_compiled_sql           error: the check has no rendered SQL
+    ///   query_failed              error: the check's SQL failed
+    ///   selection_filter_invalid  error: a selection_filter_on column is not in the check's output
+    ///   evaluation_failed         error: the check's rows could not be evaluated
+    ///
+    #[prost(string, tag = "9")]
+    pub reason: ::prost::alloc::string::String,
+    /// How a node selection (--select / --exclude) bore on the check's rows. The valid
+    /// values for this are:
+    ///
+    ///   none     no selection, or a retry (which never scopes checks)
+    ///   applied  the selection scoped the check's rows
+    ///   ignored  a selection was given, but the check reports on the whole project: it
+    ///            sets selection_filter_on: none, or outputs no unique_id column
+    ///   unknown  a selection was given, but the check never produced rows to scope
+    ///
+    #[prost(string, tag = "10")]
+    pub selection: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "11")]
+    pub common_context: ::core::option::Option<
+        super::super::common::vortex_telemetry_contexts::VortexTelemetryCommonContext,
+    >,
+}
+impl ::prost::Name for RunCheck {
+    const NAME: &'static str = "RunCheck";
+    const PACKAGE: &'static str = "v1.public.events.fusion";
+    fn full_name() -> ::prost::alloc::string::String {
+        "v1.public.events.fusion.RunCheck".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/v1.public.events.fusion.RunCheck".into()
+    }
+}
+/// InvocationUsage is emitted once per invocation that loads a project, after the
+/// project resolves. It reports the resolved flags of the run. The command and
+/// version can be found by joining this message on the Invocation message
+/// specified in the invocation_id field.
+///
+/// Values that can name a customer (selectors, paths, target and profile names,
+/// var values, SQL) are never sent. See FlagUsage.value.
+#[derive(::serde::Serialize, ::serde::Deserialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct InvocationUsage {
+    /// Unique identifier for this event (UUID). Required.
+    #[prost(string, tag = "1")]
+    pub event_id: ::prost::alloc::string::String,
+    /// A foreign key to the Invocation message that was emitted at the
+    /// start of the fusion process. Required.
+    #[prost(string, tag = "2")]
+    pub invocation_id: ::prost::alloc::string::String,
+    /// CLI flags and dbt_project.yml `flags:` entries that have a value, with
+    /// defaults and behavior change flags included. One entry per flag.
+    #[prost(message, repeated, tag = "3")]
+    pub flags: ::prost::alloc::vec::Vec<FlagUsage>,
+    #[prost(message, optional, tag = "4")]
+    pub common_context: ::core::option::Option<
+        super::super::common::vortex_telemetry_contexts::VortexTelemetryCommonContext,
+    >,
+}
+impl ::prost::Name for InvocationUsage {
+    const NAME: &'static str = "InvocationUsage";
+    const PACKAGE: &'static str = "v1.public.events.fusion";
+    fn full_name() -> ::prost::alloc::string::String {
+        "v1.public.events.fusion.InvocationUsage".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/v1.public.events.fusion.InvocationUsage".into()
+    }
+}
+/// One resolved flag in an InvocationUsage event.
+#[derive(::serde::Serialize, ::serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct FlagUsage {
+    /// The flag name: the CLI arg id (e.g. "fail_fast", "static_analysis") or the
+    /// dbt_project.yml `flags:` key. Required.
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    /// The resolved value as text, e.g. "true", "4" or "strict". For list and map
+    /// flags such as `--vars` and `--warn-error-options`, the number of entries.
+    /// For selectors, paths, and target and profile names, "h:" and the SHA-256
+    /// hex of each value, joined with ",". Empty for ids, URLs and credentials,
+    /// whose values are never sent.
+    #[prost(string, tag = "2")]
+    pub value: ::prost::alloc::string::String,
+    /// True when the flag was set on the command line, in an environment variable
+    /// or in dbt_project.yml. False when the default applies.
+    #[prost(bool, tag = "3")]
+    pub user_set: bool,
+}
+impl ::prost::Name for FlagUsage {
+    const NAME: &'static str = "FlagUsage";
+    const PACKAGE: &'static str = "v1.public.events.fusion";
+    fn full_name() -> ::prost::alloc::string::String {
+        "v1.public.events.fusion.FlagUsage".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/v1.public.events.fusion.FlagUsage".into()
     }
 }
 #[derive(::serde::Serialize, ::serde::Deserialize)]

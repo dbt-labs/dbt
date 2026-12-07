@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use dbt_adapter::Adapter;
+use dbt_adapter::AdapterStore;
 use dbt_adapter::engine::SidecarClient;
 use dbt_common::cancellation::CancellationToken;
 use dbt_common::io_args::{EvalArgs, StaticAnalysisKind};
@@ -11,7 +11,8 @@ use dbt_common::tracing::dbt_emit::emit_warn_log_message;
 use dbt_common::{ErrorCode, FsResult};
 use dbt_compilation::config::CompilationConfig;
 use dbt_compilation::schema_hydration::{
-    SchemaHydrationState, SchemaHydrator, SchemaHydratorFactory,
+    SchemaHydrationScope, SchemaHydrationState, SchemaHydrator, SchemaHydratorFactory,
+    hydrate_selected_get_relations, should_hydrate_schemas,
 };
 use dbt_dag::schedule::Schedule;
 use dbt_defer::DeferState;
@@ -128,7 +129,7 @@ impl StaticAnalysisBuckets for NoopStaticAnalysisBuckets {
 /// explicit `--defer`/`--state` flags, including SA-dependent upstream
 /// deferral for introspective (Execute/Unknown) nodes.
 pub struct DefaultSchemaHydrator {
-    adapter: Arc<Adapter>,
+    adapter_store: Arc<AdapterStore>,
 }
 
 #[async_trait::async_trait]
@@ -138,7 +139,7 @@ impl SchemaHydrator for DefaultSchemaHydrator {
         arg: &EvalArgs,
         schedule: &Schedule<String>,
         resolved_state: &mut ResolverState,
-        _schema_hydration_state: &mut SchemaHydrationState,
+        schema_hydration_state: &mut SchemaHydrationState,
         defer_state: &mut DeferState,
         token: CancellationToken,
     ) -> FsResult<Box<dyn StaticAnalysisBuckets>> {
@@ -161,7 +162,7 @@ impl SchemaHydrator for DefaultSchemaHydrator {
                 defer_nodes,
                 &mut defer_state.deferred_unique_ids,
                 schedule,
-                &self.adapter,
+                &self.adapter_store,
             )
             .await?;
             token.check_cancellation()?;
@@ -169,6 +170,18 @@ impl SchemaHydrator for DefaultSchemaHydrator {
                 resolved_state,
                 &relation_remap,
             );
+        }
+
+        if should_hydrate_schemas(arg) {
+            hydrate_selected_get_relations(
+                &self.adapter_store,
+                schedule,
+                resolved_state,
+                schema_hydration_state,
+                SchemaHydrationScope::Full,
+                arg.infer_schemas_and_typeless,
+            )
+            .await;
         }
 
         Ok(Box::new(DefaultStaticAnalysisBuckets::new(
@@ -184,13 +197,13 @@ pub struct DefaultSchemaHydratorFactory;
 impl SchemaHydratorFactory for DefaultSchemaHydratorFactory {
     fn create(
         &self,
-        adapter: Arc<Adapter>,
+        adapter_store: Arc<AdapterStore>,
         _execute_mode: dbt_schemas::schemas::profiles::Execute,
         _compilation_config: CompilationConfig,
         _schema_store: Arc<SchemaStore>,
         _sidecar_client: Option<Arc<dyn SidecarClient>>,
         _metricflow_server_client: Option<Arc<dyn MetricflowClient>>,
     ) -> Box<dyn SchemaHydrator> {
-        Box::new(DefaultSchemaHydrator { adapter })
+        Box::new(DefaultSchemaHydrator { adapter_store })
     }
 }

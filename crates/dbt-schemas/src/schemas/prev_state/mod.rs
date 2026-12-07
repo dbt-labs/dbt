@@ -556,9 +556,9 @@ impl StateArtifacts {
             // Macro modification is checked by iteraring through depends_on.macros
             // for each node and checking if the dependent macros are modified.
             Some(ModificationType::Macros) => self.check_modified_macros(node, current_nodes),
-            Some(ModificationType::Contract) => self.check_contract_modified(node),
+            Some(ModificationType::Contract) => self.check_contract_modified(node, adapter_type),
             Some(ModificationType::Any) | None => {
-                self.check_contract_modified(node)
+                self.check_contract_modified(node, adapter_type)
                     || self.check_configs_modified(node, adapter_type)
                     || self.check_relation_modified(node)
                     || self.check_persisted_descriptions_modified(node)
@@ -734,7 +734,7 @@ impl StateArtifacts {
             // real edits to `severity`/`tags`/`phase`. `DbtCheck::has_same_config` compares the
             // rendered config instead. Moving checks to Approach A requires populating
             // `unrendered_config` first, as a prerequisite commit
-            // (see `.agents/state-modified-conformance.md`).
+            // (see `.agents/skills/state-modified-conformance/SKILL.md`).
             NodeType::Exposure
             | NodeType::Analysis
             | NodeType::Macro
@@ -742,6 +742,10 @@ impl StateArtifacts {
             | NodeType::Metric
             | NodeType::SavedQuery
             | NodeType::Check => !current_node.has_same_config(previous_node, adapter_type),
+
+            // Experimental nodes are not written to the manifest, so there is never a previous node
+            // to compare, and `state:` methods never select them. Listed for exhaustiveness.
+            NodeType::Experimental => !current_node.has_same_config(previous_node, adapter_type),
 
             // Never returned by any `InternalDbtNode::resource_type()` impl (see nodes.rs) —
             // `DocsMacro`/`Operation` describe non-node telemetry concepts and `Unspecified` is a
@@ -883,11 +887,30 @@ impl StateArtifacts {
         // generate_*_name macros).
         //
         // Missing keys compare as `None`, which intentionally ignores target-only differences.
-        let db_eq = get(current_uc, "database") == get(previous_uc, "database");
-        let schema_eq = get(current_uc, "schema") == get(previous_uc, "schema");
+        //
+        // Fusion before dbt-labs/dbt#17309 left a Python model's `dbt.config(...)` kwargs out of
+        // `unrendered_config`, so a relation key set there is missing only on the previous side.
+        // Compare such a key's rendered value instead; a real new key still changes it.
+        let python_key_missing_from_previous = |key: &str| {
+            previous_node.common().language.as_deref() == Some("python")
+                && current_uc.contains_key(key)
+                && !previous_uc.contains_key(key)
+        };
+        let db_eq = if python_key_missing_from_previous("database") {
+            current_node.base().database == previous_node.base().database
+        } else {
+            get(current_uc, "database") == get(previous_uc, "database")
+        };
+        let schema_eq = if python_key_missing_from_previous("schema") {
+            current_node.base().schema == previous_node.base().schema
+        } else {
+            get(current_uc, "schema") == get(previous_uc, "schema")
+        };
         let current_alias = get(current_uc, "alias");
         let previous_alias = get(previous_uc, "alias");
-        let alias_eq = if current_node.resource_type() == NodeType::Test
+        let alias_eq = if python_key_missing_from_previous("alias") {
+            current_node.base().alias == previous_node.base().alias
+        } else if current_node.resource_type() == NodeType::Test
             && previous_node.resource_type() == NodeType::Test
         {
             test_alias_config_equal(
@@ -934,7 +957,11 @@ impl StateArtifacts {
         )
     }
 
-    fn check_contract_modified(&self, current_node: &dyn InternalDbtNode) -> bool {
+    fn check_contract_modified(
+        &self,
+        current_node: &dyn InternalDbtNode,
+        adapter_type: AdapterType,
+    ) -> bool {
         // Get the previous node from the manifest (unique_id first, then test signature fallback).
         let Some(previous_node) = self.previous_node_for(current_node) else {
             // If previous node doesn't exist, consider it modified.
@@ -945,7 +972,7 @@ impl StateArtifacts {
             current_node.as_any().downcast_ref::<DbtModel>(),
             previous_node.as_any().downcast_ref::<DbtModel>(),
         ) {
-            let is_same_contract = current_model.same_contract(previous_model);
+            let is_same_contract = current_model.same_contract(previous_model, adapter_type);
             if !is_same_contract {
                 log_state_mod_diff(
                     &current_node.common().unique_id,
@@ -967,6 +994,20 @@ impl StateArtifacts {
     }
 
     fn check_body_modified(&self, current_node: &dyn InternalDbtNode) -> bool {
+        // Unit tests have no body comparison, in the same way they have no config comparison (see
+        // `check_configs_modified`). dbt-core's `UnitTestDefinition` extends `GraphNode` and
+        // defines no `same_body`, so `check_modified_factory("same_body")` takes its `hasattr`
+        // else-branch and returns False (dbt-mantle core/dbt/graph/selector_methods.py:759):
+        // `state:modified.body` never selects a unit test there.
+        //
+        // Without this guard, unit tests fall through to the default `has_same_body`, which
+        // compares `checksum`. Fusion leaves a unit test's checksum empty while dbt-core writes a
+        // sha256 over model/versions/given/expect/overrides, so every unit test looked body-modified
+        // against a state manifest written by dbt 1.x. See dbt-labs/dbt#16449.
+        if current_node.resource_type() == NodeType::UnitTest {
+            return false;
+        }
+
         // Get the previous node from the manifest (unique_id first, then test signature fallback).
         let Some(previous_node) = self.previous_node_for(current_node) else {
             // If previous node doesn't exist, consider it modified.
@@ -1301,7 +1342,7 @@ mod tests {
             attached_node: Some(attached_node.to_string()),
             test_metadata: Some(TestMetadata {
                 name: test_name.to_string(),
-                kwargs: BTreeMap::default(),
+                kwargs: Default::default(),
                 namespace: None,
             }),
             ..DbtTestAttr::default()
@@ -2329,6 +2370,14 @@ mod tests {
                 }),
             ),
             (
+                "external_libraries",
+                ExcludeKind::Relevant,
+                Box::new(|n| {
+                    n.deprecated_config.external_libraries =
+                        Some(vec!["gs://bucket/lib.js".to_string()])
+                }),
+            ),
+            (
                 "snowflake",
                 ExcludeKind::Relevant,
                 Box::new(|n| {
@@ -2561,8 +2610,14 @@ mod tests {
                         execute_hooks_on_any_reuse: None,
                         compare_unrendered_code: None,
                         ignore_external_modifications: None,
+                        compare_selected_columns: None,
                     })
                 }),
+            ),
+            (
+                "table_format",
+                ExcludeKind::Relevant,
+                Box::new(|n| n.deprecated_config.table_format = Some("iceberg".to_string())),
             ),
             // --- parity-excludes: dbt-core's `CompareBehavior.Exclude` on `NodeAndTestConfig` ---
             (
@@ -2674,7 +2729,7 @@ mod tests {
             (
                 "begin",
                 ExcludeKind::Relevant,
-                Box::new(|n| n.deprecated_config.begin = dbt_yaml::Timestamp::parse("2024-01-01")),
+                Box::new(|n| n.deprecated_config.begin = Some("2024-01-01".to_string())),
             ),
             (
                 "persist_docs",
@@ -2837,6 +2892,7 @@ mod tests {
                         execute_hooks_on_any_reuse: None,
                         compare_unrendered_code: None,
                         ignore_external_modifications: None,
+                        compare_selected_columns: None,
                     })
                 }),
             ),

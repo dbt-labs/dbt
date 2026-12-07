@@ -4,6 +4,7 @@ use dbt_common::path::DbtPath;
 use dbt_common::tracing::dbt_emit::emit_warn_log_message;
 use dbt_jinja_utils::jinja_environment::JinjaEnv;
 use indexmap::IndexMap;
+use minijinja::dispatch_object::get_parent_adapter;
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
@@ -317,12 +318,8 @@ async fn collect_packages(
 pub fn internal_package_names(adapter_type: AdapterType) -> Vec<String> {
     let adapter_package = format!("dbt-{adapter_type}");
     let mut packages = vec!["dbt-adapters".to_string(), adapter_package];
-    match adapter_type {
-        AdapterType::Redshift => packages.push("dbt-postgres".to_string()),
-        AdapterType::Databricks => packages.push("dbt-spark".to_string()),
-        AdapterType::LakeCompute => packages.push("dbt-duckdb".to_string()),
-        AdapterType::GizmoSQL => packages.push("dbt-duckdb".to_string()),
-        _ => {}
+    if let Some(parent) = get_parent_adapter(adapter_type.as_ref()) {
+        packages.push(format!("dbt-{parent}"));
     }
     packages
 }
@@ -430,13 +427,17 @@ pub fn construct_internal_packages(
                     package_dir_name
                 )
             })?;
-        let parsed: DbtProject = dbt_yaml::from_str(&yml_content).map_err(|e| {
-            fs_err!(
-                ErrorCode::InvalidConfig,
-                "Failed to parse internal dbt_project.yml: {}",
-                e
-            )
-        })?;
+        let mut parsed = dbt_yaml::from_str(&yml_content)
+            .and_then(DbtProject::from_yml_value)
+            .map_err(|e| {
+                fs_err!(
+                    ErrorCode::InvalidConfig,
+                    "Failed to parse internal dbt_project.yml: {}",
+                    e
+                )
+            })?;
+        // Project flags only apply from the root project.
+        parsed.flags = None;
         let dbt_project = build_internal_dbt_project(parsed)?;
         let project_name = dbt_project.name.clone();
 
@@ -568,6 +569,14 @@ fn fill_default(paths: &mut Option<Vec<String>>, defaults: &[&str]) {
 #[cfg(test)]
 mod internal_package_union_tests {
     use super::*;
+
+    #[test]
+    fn motherduck_loads_only_its_own_package() {
+        assert_eq!(
+            internal_package_names(AdapterType::MotherDuck),
+            ["dbt-adapters", "dbt-motherduck"]
+        );
+    }
 
     /// The union is over each adapter's *transitive closure*, so lake compute
     /// drags in `dbt-duckdb` via the inheritance table just as it does on its own.

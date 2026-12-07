@@ -1,5 +1,5 @@
 use crate::adapter::adapter_impl::AdapterImpl;
-use crate::connection::AdapterConnectionFactory;
+use crate::connection::{AdapterConnectionFactory, ConnectionGuard};
 use crate::errors::*;
 use crate::metadata::CatalogAndSchema;
 use crate::metadata::freshness_overrides::{
@@ -7,27 +7,30 @@ use crate::metadata::freshness_overrides::{
 };
 use crate::metadata::*;
 use crate::query_ctx::query_ctx_from_state;
-use crate::record_batch::{RecordBatchExt, StructArrayExt};
+use crate::record_batch::StructArrayExt;
 use crate::relation::Relation;
 use crate::time_machine::{
     args_freshness, args_freshness_with_overrides, global_replayer,
     with_time_machine_metadata_wrapper,
 };
 use crate::{AdapterEngine, AdapterResult};
+use dbt_adapter_engine::record_batch::RecordBatchExt;
 
 use arrow_array::*;
 use arrow_schema::*;
 use dbt_adapter_core::AdapterType;
 use dbt_adapter_core::ExecutionPhase;
 use dbt_adapter_engine::MapReduce;
+use dbt_adapter_sql::ident::bigquery::Ident;
+use dbt_adapter_sql::ident::bigquery::is_sys_identifier;
 use dbt_adbc::*;
 use dbt_common::cancellation::Cancellable;
 use dbt_common::cancellation::CancellationToken;
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::common::normalize_quote;
 use dbt_schemas::schemas::dbt_column::DbtColumn;
 use dbt_schemas::schemas::legacy_catalog::*;
 use dbt_schemas::schemas::relations::base::*;
+use dbt_schemas_core::dbt_types::RelationType;
 use indexmap::IndexMap;
 use minijinja::State;
 
@@ -55,7 +58,7 @@ pub const BIGQUERY_PSEUDOCOLUMNS: [&str; 7] = [
 pub fn list_relations(
     engine: &dyn AdapterEngine,
     ctx: &QueryCtx,
-    conn: &'_ mut dyn Connection,
+    conn: &mut ConnectionGuard<'_>,
     db_schema: &CatalogAndSchema,
     token: CancellationToken,
 ) -> AdapterResult<Vec<Arc<dyn BaseRelation>>> {
@@ -77,7 +80,7 @@ pub fn list_relations(
 fn list_relations_via_information_schema(
     engine: &dyn AdapterEngine,
     ctx: &QueryCtx,
-    conn: &'_ mut dyn Connection,
+    conn: &mut ConnectionGuard<'_>,
     db_schema: &CatalogAndSchema,
     token: CancellationToken,
 ) -> AdapterResult<Vec<Arc<dyn BaseRelation>>> {
@@ -91,7 +94,7 @@ FROM
     {db_schema}.INFORMATION_SCHEMA.TABLES"
     );
 
-    let batch = engine.execute(None, conn, ctx, &sql, token)?;
+    let batch = engine.execute(None, conn.as_mut(), ctx, &sql, token)?;
     let table_names = batch.column_values::<StringArray>("table_name")?;
     let table_schemas = batch.column_values::<StringArray>("table_schema")?;
     let table_catalogs = batch.column_values::<StringArray>("table_catalog")?;
@@ -103,7 +106,8 @@ FROM
         let schema = table_schemas.value(i);
         let identifier = table_names.value(i);
         let relation_type =
-            RelationType::from_adapter_type(AdapterType::Bigquery, table_types.value(i));
+            RelationType::from_adapter_type(AdapterType::Bigquery, table_types.value(i))
+                .map_err(|e| AdapterError::new(AdapterErrorKind::Internal, e.to_string()))?;
 
         result.push(Arc::new(
             Relation::new(
@@ -122,7 +126,7 @@ FROM
 pub fn list_routines(
     engine: &dyn AdapterEngine,
     ctx: &QueryCtx,
-    conn: &'_ mut dyn Connection,
+    conn: &mut ConnectionGuard<'_>,
     db_schema: &CatalogAndSchema,
     token: CancellationToken,
 ) -> AdapterResult<Vec<Arc<dyn BaseRelation>>> {
@@ -138,7 +142,7 @@ WHERE
     routine_type != 'PROCEDURE'"
     );
 
-    let batch = engine.execute(None, conn, ctx, &sql, token)?;
+    let batch = engine.execute(None, conn.as_mut(), ctx, &sql, token)?;
     let table_names = batch.column_values::<StringArray>("table_name")?;
     let table_schemas = batch.column_values::<StringArray>("table_schema")?;
     let table_catalogs = batch.column_values::<StringArray>("table_catalog")?;
@@ -150,7 +154,8 @@ WHERE
         let schema = table_schemas.value(i);
         let identifier = table_names.value(i);
         let relation_type =
-            RelationType::from_adapter_type(AdapterType::Bigquery, table_types.value(i));
+            RelationType::from_adapter_type(AdapterType::Bigquery, table_types.value(i))
+                .map_err(|e| AdapterError::new(AdapterErrorKind::Internal, e.to_string()))?;
 
         result.push(Arc::new(
             Relation::new(
@@ -193,7 +198,7 @@ where
 
 fn list_relations_via_adbc(
     engine: &dyn AdapterEngine,
-    conn: &'_ mut dyn Connection,
+    conn: &mut ConnectionGuard<'_>,
     db_schema: &CatalogAndSchema,
 ) -> AdapterResult<Vec<Arc<dyn BaseRelation>>> {
     // The driver expects unquoted values, so regardless of the adapter's config
@@ -275,7 +280,8 @@ fn list_relations_via_adbc(
     for j in 0..tables_struct.len() {
         let identifier = table_names.value(j);
         let relation_type =
-            RelationType::from_adapter_type(AdapterType::Bigquery, table_types.value(j));
+            RelationType::from_adapter_type(AdapterType::Bigquery, table_types.value(j))
+                .map_err(|e| AdapterError::new(AdapterErrorKind::Internal, e.to_string()))?;
 
         result.push(Arc::new(
             Relation::new(
@@ -676,34 +682,43 @@ fn qualifier_options_for_info_schema_view(
 ///       the specific requirements for the given view name since this is only used to
 ///       fetch the view schema, so the specific location doesn't really matter.
 pub(crate) fn generate_system_table_fqn(
-    dataset: &str,
+    dataset: &dbt_adapter_sql::ident::Ident,
     view_name: &str,
     user_preferred_region: Option<&str>,
 ) -> String {
-    let sys_identifier = view_name.to_uppercase();
+    let dataset = dataset.display(AdapterType::Bigquery);
+    let uppercase_view_name = view_name.to_uppercase();
+    let qualifier_options = qualifier_options_for_info_schema_view(&uppercase_view_name);
+    let sys_ident = if is_sys_identifier(&uppercase_view_name) {
+        Ident::plain(uppercase_view_name)
+    } else {
+        Ident::from_unquoted(uppercase_view_name)
+    };
+    let region_ident = |region: &str| Ident::new(format!("region-{region}"));
 
-    match qualifier_options_for_info_schema_view(&sys_identifier) {
+    match qualifier_options {
         Some(qualifier_option) => match qualifier_option.requirement {
             QualifierRequirement::RegionOnly => {
-                let region = user_preferred_region.unwrap_or("us");
-                format!("`region-{region}`.INFORMATION_SCHEMA.{sys_identifier}")
+                let region = region_ident(user_preferred_region.unwrap_or("us"));
+                format!("{region}.INFORMATION_SCHEMA.{sys_ident}")
             }
             QualifierRequirement::DatasetOnly => {
-                format!("{dataset}.INFORMATION_SCHEMA.{sys_identifier}")
+                format!("{dataset}.INFORMATION_SCHEMA.{sys_ident}")
             }
             QualifierRequirement::DatasetOrRegion => {
                 // respect user's location preferences by querying the region directly if
                 // possible
                 match user_preferred_region {
-                    None => format!("{dataset}.INFORMATION_SCHEMA.{sys_identifier}"),
+                    None => format!("{dataset}.INFORMATION_SCHEMA.{sys_ident}"),
                     Some(region) => {
-                        format!("`region-{region}`.INFORMATION_SCHEMA.{sys_identifier}")
+                        let region = region_ident(region);
+                        format!("{region}.INFORMATION_SCHEMA.{sys_ident}")
                     }
                 }
             }
         },
         // This is technically an error, but we'll just let it fail when querying BQ
-        None => format!("INFORMATION_SCHEMA.{sys_identifier}"),
+        None => format!("INFORMATION_SCHEMA.{sys_ident}"),
     }
 }
 
@@ -718,9 +733,10 @@ pub fn build_relation_clauses_bigquery(
         let dataset = rel.schema_as_resolved_str()?;
         let table = rel.identifier_as_resolved_str()?;
 
-        // Backtick-quote the project so dotted/dashed project IDs parse as
-        // a single identifier in `<db>.__TABLES__`.
-        let db_key = format!("`{project}`.{dataset}");
+        let project = Ident::from_unquoted(project.into_owned());
+        let dataset = Ident::new(dataset);
+        let table = dbt_adapter_sql::literal::escape_string_literal(&table, AdapterType::Bigquery);
+        let db_key = format!("{project}.{dataset}");
 
         where_by_db
             .entry(db_key.clone())
@@ -753,9 +769,11 @@ fn build_tables_freshness_query(database: &str, where_clauses: &[String]) -> Str
 }
 
 fn build_schema_freshness_query(database: &str, schema: &str) -> String {
+    let database = Ident::from_unquoted(database);
+    let schema = Ident::from_unquoted(schema);
     build_external_table_freshness_query(
-        &format!("`{database}`.`{schema}`.__TABLES__"),
-        &format!("`{database}`.`{schema}`.INFORMATION_SCHEMA.TABLES"),
+        &format!("{database}.{schema}.__TABLES__"),
+        &format!("{database}.{schema}.INFORMATION_SCHEMA.TABLES"),
         "",
     )
 }
@@ -780,7 +798,7 @@ fn build_external_table_freshness_query(
 
 fn query_tables_freshness(
     adapter: &AdapterImpl,
-    conn: &mut dyn Connection,
+    conn: &mut ConnectionGuard<'_>,
     database: &str,
     where_clauses: &[String],
     token: CancellationToken,
@@ -822,7 +840,7 @@ fn accumulate_tables_freshness_from_batch(
 
 fn run_bulk_tables_freshness(
     adapter: &AdapterImpl,
-    conn: &mut dyn Connection,
+    conn: &mut ConnectionGuard<'_>,
     relations: &[Arc<dyn BaseRelation>],
     token: CancellationToken,
 ) -> AdapterResult<BTreeMap<String, MetadataFreshness>> {
@@ -858,7 +876,7 @@ fn bulk_freshness_tasks_from_relations(
 
 fn run_freshness_task(
     adapter: &AdapterImpl,
-    conn: &mut dyn Connection,
+    conn: &mut ConnectionGuard<'_>,
     task: &FreshnessTask,
     token: CancellationToken,
 ) -> AdapterResult<FreshnessTaskResult> {
@@ -876,16 +894,17 @@ fn run_freshness_task(
 /// Render the SQL for fetching view definitions from
 /// `<project>.<dataset>.INFORMATION_SCHEMA.VIEWS` for a list of table identifiers.
 ///
-/// Both `project` and `dataset` are wrapped in backticks unconditionally — BQ
-/// requires them for identifiers containing `-`, and unconditional quoting is
-/// simpler than detecting the "needs quotes" case.
-///
-/// Identifiers are interpolated into a `IN ('...', '...')` list with `'`
-/// escaped to `''` defensively.
 fn build_views_query(project: &str, dataset: &str, identifiers: &[String]) -> String {
+    let project = Ident::from_unquoted(project);
+    let dataset = Ident::from_unquoted(dataset);
     let literals = identifiers
         .iter()
-        .map(|id| format!("'{}'", id.replace('\'', "''")))
+        .map(|id| {
+            format!(
+                "'{}'",
+                dbt_adapter_sql::literal::escape_string_literal(id, AdapterType::Bigquery)
+            )
+        })
         .collect::<Vec<_>>()
         .join(", ");
 
@@ -895,7 +914,7 @@ fn build_views_query(project: &str, dataset: &str, identifiers: &[String]) -> St
     table_schema,
     table_name,
     view_definition
-FROM `{project}`.`{dataset}`.INFORMATION_SCHEMA.VIEWS
+FROM {project}.{dataset}.INFORMATION_SCHEMA.VIEWS
 WHERE table_name IN ({literals})"
     )
 }
@@ -920,7 +939,7 @@ impl BigqueryMetadataAdapter {
         let factory = Box::new(AdapterConnectionFactory::new(self.adapter.engine().clone()));
         let adapter_for_map = self.adapter.clone();
         let token_clone = token.clone();
-        let map_f = move |conn: &mut dyn Connection, task: &FreshnessTask| {
+        let map_f = move |conn: &mut ConnectionGuard<'_>, task: &FreshnessTask| {
             run_freshness_task(&adapter_for_map, conn, task, token_clone.clone())
         };
         let reduce_f = move |acc: &mut Acc,
@@ -1294,7 +1313,7 @@ impl MetadataAdapter for BigqueryMetadataAdapter {
 
         let adapter = self.adapter.clone();
         let token_clone = token.clone();
-        let map_f = move |conn: &'_ mut dyn Connection,
+        let map_f = move |conn: &mut ConnectionGuard<'_>,
                           relation: &Arc<dyn BaseRelation>|
               -> AdapterResult<Arc<Schema>> {
             let project = relation.database_as_resolved_str()?;
@@ -1446,7 +1465,7 @@ impl MetadataAdapter for BigqueryMetadataAdapter {
         let adapter = self.adapter.clone();
         let token_clone = token.clone();
 
-        let map_f = move |conn: &'_ mut dyn Connection,
+        let map_f = move |conn: &mut ConnectionGuard<'_>,
                           db_schema: &CatalogAndSchema|
               -> AdapterResult<Vec<Arc<dyn BaseRelation>>> {
             // Deviation from core: we cannot use `list_tables` as this is not supported from ADBC
@@ -1504,9 +1523,10 @@ impl MetadataAdapter for BigqueryMetadataAdapter {
             return Box::pin(async { Ok(ViewDefinitionFetchResult::default()) });
         }
 
-        let mut by_triple: HashMap<(String, String, String), Arc<dyn BaseRelation>> =
-            HashMap::new();
-        let mut by_dataset: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+        type Triple = (String, String, String);
+        type Dataset = (String, String);
+        let mut by_triple: HashMap<Triple, Arc<dyn BaseRelation>> = HashMap::new();
+        let mut by_dataset: BTreeMap<Dataset, Vec<String>> = BTreeMap::new();
 
         for rel in relations {
             let project = match rel.database_as_resolved_str() {
@@ -1537,19 +1557,19 @@ impl MetadataAdapter for BigqueryMetadataAdapter {
                     dataset.to_lowercase(),
                     table.to_lowercase(),
                 ),
-                rel.clone(),
+                Arc::clone(rel),
             );
             by_dataset
-                .entry((project, dataset))
+                .entry((project.into_owned(), dataset.into_owned()))
                 .or_default()
-                .push(table);
+                .push(table.into());
         }
 
         let factory = Box::new(AdapterConnectionFactory::new(self.adapter.engine().clone()));
 
         let adapter = self.adapter.clone();
         let token_clone = token.clone();
-        let map_f = move |conn: &'_ mut dyn Connection,
+        let map_f = move |conn: &mut ConnectionGuard<'_>,
                           key: &((String, String), Vec<String>)|
               -> AdapterResult<Arc<RecordBatch>> {
             let ((project, dataset), identifiers) = key;
@@ -1692,7 +1712,9 @@ impl MetadataAdapter for BigqueryMetadataAdapter {
         type Acc = BTreeMap<String, MetadataFreshness>;
 
         let token_clone = token.clone();
-        let map_f = move |conn: &mut dyn Connection, _: &()| -> AdapterResult<Arc<RecordBatch>> {
+        let map_f = move |conn: &mut ConnectionGuard<'_>,
+                          _: &()|
+              -> AdapterResult<Arc<RecordBatch>> {
             let ctx = QueryCtx::default().with_desc("Extracting freshness from information schema");
             let (_, agate) = adapter.query(&ctx, &mut *conn, &sql, None, token_clone.clone())?;
             Ok(agate.original_record_batch())
@@ -1799,48 +1821,48 @@ fn classify_listing_failure(e: &AdapterError) -> ListingFailure {
 }
 
 /// Fallback when object is not found in `INFORMATION_SCHEMA.TABLES`
+fn bigquery_routine_fallback_sql(database: &str, schema: &str, identifier: &str) -> String {
+    let database = Ident::from_unquoted(database);
+    let schema = Ident::from_unquoted(schema);
+    let identifier =
+        dbt_adapter_sql::literal::escape_string_literal(identifier, AdapterType::Bigquery);
+    format!(
+        "SELECT routine_catalog AS table_catalog,
+                    routine_schema AS table_schema,
+                    routine_name AS table_name,
+                    routine_type AS table_type
+                FROM {database}.{schema}.INFORMATION_SCHEMA.ROUTINES
+                 WHERE routine_name = '{identifier}'
+                    AND routine_type != 'PROCEDURE';"
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn get_relation_routine_fallback(
     adapter: &AdapterImpl,
     state: &State,
-    conn: &'_ mut dyn Connection,
+    conn: &mut ConnectionGuard<'_>,
     database: &str,
     schema: &str,
     identifier: &str,
     token: CancellationToken,
 ) -> AdapterResult<Option<Box<dyn BaseRelation>>> {
-    let query_database = if adapter.quoting().database {
-        adapter.quote(database)
-    } else {
-        database.to_string()
-    };
-    let query_schema = if adapter.quoting().schema {
-        adapter.quote(schema)
-    } else {
-        schema.to_string()
-    };
     let query_identifier = if adapter.quoting().identifier {
         identifier.to_string()
     } else {
         identifier.to_lowercase()
     };
 
-    let escaped_identifier =
-        dbt_adapter_sql::ident::escape_string_literal(&query_identifier, AdapterType::Bigquery);
-    let routines_sql = format!(
-        "SELECT routine_catalog AS table_catalog,
-                    routine_schema AS table_schema,
-                    routine_name AS table_name,
-                    routine_type AS table_type
-                FROM {query_database}.{query_schema}.INFORMATION_SCHEMA.ROUTINES
-                 WHERE routine_name = '{escaped_identifier}'
-                    AND routine_type != 'PROCEDURE';"
-    );
+    let routines_sql = bigquery_routine_fallback_sql(database, schema, &query_identifier);
 
     let ctx = query_ctx_from_state(state)?.with_desc("get_relation routines fallback");
-    let result = adapter
-        .engine()
-        .execute(Some(state), conn, &ctx, &routines_sql, token.clone());
+    let result = adapter.engine().execute(
+        Some(state),
+        conn.as_mut(),
+        &ctx,
+        &routines_sql,
+        token.clone(),
+    );
     let batch = match result {
         Ok(batch) => batch,
         Err(err)
@@ -1858,9 +1880,17 @@ pub fn get_relation_routine_fallback(
     };
 
     // BigQuery-only metadata not covered by the generic fallback.
-    let location = adapter.get_dataset_location(state, conn, &relation, token)?;
+    let location = adapter.get_dataset_location(state, conn.as_mut(), &relation, token)?;
     relation.location = location;
     Ok(Some(Box::new(relation)))
+}
+
+/// A dataset whose name starts with `_` is hidden, and BigQuery listing omits it.
+///
+/// In Core, `list_datasets` is called without the `include_all` parameter.
+/// Reference: https://github.com/dbt-labs/dbt-adapters/blob/860da89225e2ecf1bf47038f5ac40d4eaa4019a2/dbt-bigquery/src/dbt/adapters/bigquery/connections.py#L619
+pub(crate) fn is_hidden_dataset(name: &str) -> bool {
+    name.starts_with('_')
 }
 
 /// BigQuery surfaces access-control failures as googleapi HTTP 403 errors.
@@ -1880,7 +1910,10 @@ fn is_bigquery_permission_error(e: &AdapterError) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use dbt_adapter_engine::cow::uppercase;
+
     use super::*;
+    use crate::stmt_splitter::{DefaultStmtSplitter, StmtSplitter};
 
     fn bq_rel(project: &str, dataset: &str, table: &str) -> Arc<dyn BaseRelation> {
         use crate::relation::Relation;
@@ -2124,11 +2157,19 @@ mod tests {
     fn test_generate_system_table_fqn_always_dataset_only() {
         let dataset_only_view = "PARTITIONS";
         assert_eq!(
-            generate_system_table_fqn("`my-project`", dataset_only_view, None),
+            generate_system_table_fqn(
+                &Ident::new("my-project").into_inner(),
+                dataset_only_view,
+                None
+            ),
             "`my-project`.INFORMATION_SCHEMA.PARTITIONS"
         );
         assert_eq!(
-            generate_system_table_fqn("`my-project`", dataset_only_view, Some("eu")),
+            generate_system_table_fqn(
+                &Ident::new("my-project").into_inner(),
+                dataset_only_view,
+                Some("eu")
+            ),
             "`my-project`.INFORMATION_SCHEMA.PARTITIONS"
         );
     }
@@ -2143,12 +2184,20 @@ mod tests {
         let dataset_or_region_view = "TABLES";
 
         assert_eq!(
-            generate_system_table_fqn("`my_dataset`", dataset_or_region_view, None),
+            generate_system_table_fqn(
+                &Ident::from_unquoted("my_dataset").into_inner(),
+                dataset_or_region_view,
+                None
+            ),
             "`my_dataset`.INFORMATION_SCHEMA.TABLES"
         );
         // prefer user's region settings if specified
         assert_eq!(
-            generate_system_table_fqn("`my_dataset`", dataset_or_region_view, Some("eu")),
+            generate_system_table_fqn(
+                &Ident::from_unquoted("my_dataset").into_inner(),
+                dataset_or_region_view,
+                Some("eu")
+            ),
             "`region-eu`.INFORMATION_SCHEMA.TABLES"
         );
     }
@@ -2164,13 +2213,64 @@ mod tests {
 
         // use US as the default region if the user hasn't specified one
         assert_eq!(
-            generate_system_table_fqn("`my_dataset`", region_only_view, None),
+            generate_system_table_fqn(
+                &Ident::from_unquoted("my_dataset").into_inner(),
+                region_only_view,
+                None
+            ),
             "`region-us`.INFORMATION_SCHEMA.JOBS"
         );
         // prefer user's region settings if specified
         assert_eq!(
-            generate_system_table_fqn("`my_dataset`", region_only_view, Some("eu")),
+            generate_system_table_fqn(
+                &Ident::from_unquoted("my_dataset").into_inner(),
+                region_only_view,
+                Some("eu")
+            ),
             "`region-eu`.INFORMATION_SCHEMA.JOBS"
+        );
+    }
+
+    #[test]
+    fn generate_system_table_fqn_quotes_empty_and_keyword_view_names() {
+        assert_eq!(
+            generate_system_table_fqn(&Ident::from_unquoted("dataset").into_inner(), "", None),
+            "INFORMATION_SCHEMA.``"
+        );
+        assert_eq!(
+            generate_system_table_fqn(
+                &Ident::from_unquoted("dataset").into_inner(),
+                "select",
+                None
+            ),
+            "INFORMATION_SCHEMA.`SELECT`"
+        );
+    }
+
+    #[test]
+    fn generate_system_table_fqn_quotes_unknown_view_and_region() {
+        let fqn = generate_system_table_fqn(
+            &Ident::from_unquoted("dataset").into_inner(),
+            r"unknown\`; SELECT 1; --",
+            Some(r"eu\`; SELECT 2; --"),
+        );
+        let sql = format!("SELECT * FROM {fqn} LIMIT 0");
+
+        assert!(fqn.contains(r"INFORMATION_SCHEMA.`UNKNOWN\\\`; SELECT 1; --`"));
+        assert_eq!(
+            DefaultStmtSplitter.split(&sql, AdapterType::Bigquery),
+            vec![sql.as_str()]
+        );
+
+        let region_fqn = generate_system_table_fqn(
+            &Ident::from_unquoted("dataset").into_inner(),
+            "JOBS",
+            Some(r"eu\`; SELECT 2; --"),
+        );
+        let region_sql = format!("SELECT * FROM {region_fqn} LIMIT 0");
+        assert_eq!(
+            DefaultStmtSplitter.split(&region_sql, AdapterType::Bigquery),
+            vec![region_sql.as_str()]
         );
     }
 
@@ -2318,8 +2418,20 @@ mod tests {
 
     #[test]
     fn build_views_query_escapes_single_quotes_in_identifiers() {
-        let sql = build_views_query("p", "d", &["weird'name".to_string()]);
-        assert!(sql.contains("'weird''name'"), "got: {sql}");
+        let sql = build_views_query(
+            r"p\`roject",
+            r"d\`ataset",
+            &[r"weird\'; SELECT 1; --".to_string()],
+        );
+        assert!(
+            sql.contains(r"FROM `p\\\`roject`.`d\\\`ataset`"),
+            "got: {sql}"
+        );
+        assert!(sql.contains(r"'weird\\\'; SELECT 1; --'"), "got: {sql}");
+        assert_eq!(
+            DefaultStmtSplitter.split(&sql, AdapterType::Bigquery),
+            vec![sql.as_str()]
+        );
     }
 
     /// https://github.com/dbt-labs/dbt-fusion/issues/1450:
@@ -2344,6 +2456,38 @@ mod tests {
     }
 
     #[test]
+    fn build_relation_clauses_bigquery_escapes_identifiers_and_table_literal() {
+        let rel = bq_rel(r"project\`id", r"dataset\`id", r"T\'; SELECT 1; --");
+
+        let (where_by_db, _) = build_relation_clauses_bigquery(std::slice::from_ref(&rel)).unwrap();
+        let (db_key, predicates) = where_by_db.first_key_value().unwrap();
+        let sql = build_tables_freshness_query(db_key, predicates);
+
+        assert_eq!(db_key, r"`project\\\`id`.`dataset\\\`id`");
+        assert!(sql.contains(r"table_id = 'T\\\'; SELECT 1; --'"));
+        assert_eq!(
+            DefaultStmtSplitter.split(&sql, AdapterType::Bigquery),
+            vec![sql.trim_end_matches(';')]
+        );
+    }
+
+    #[test]
+    fn bigquery_routine_fallback_sql_escapes_identifiers_and_name_literal() {
+        let sql = bigquery_routine_fallback_sql(
+            r"project\`id",
+            r"dataset\`id",
+            r"routine\'; SELECT 1; --",
+        );
+
+        assert!(sql.contains(r"FROM `project\\\`id`.`dataset\\\`id`.INFORMATION_SCHEMA"));
+        assert!(sql.contains(r"routine_name = 'routine\\\'; SELECT 1; --'"));
+        assert_eq!(
+            DefaultStmtSplitter.split(&sql, AdapterType::Bigquery),
+            vec![sql.trim_end_matches(';')]
+        );
+    }
+
+    #[test]
     fn tables_freshness_query_nulls_external_last_altered() {
         let sql =
             build_tables_freshness_query("`my-project`.analytics", &["table_id = 'orders'".into()]);
@@ -2359,11 +2503,20 @@ mod tests {
 
     #[test]
     fn schema_freshness_query_nulls_external_last_altered() {
-        let sql = build_schema_freshness_query("my-project", "analytics");
+        let sql = build_schema_freshness_query(
+            r"my\`project; SELECT 1; --",
+            r"ana\`lytics; SELECT 2; --",
+        );
 
         assert!(
-            sql.contains("`my-project`.`analytics`.INFORMATION_SCHEMA.TABLES"),
+            sql.contains(
+                r"`my\\\`project; SELECT 1; --`.`ana\\\`lytics; SELECT 2; --`.INFORMATION_SCHEMA.TABLES"
+            ),
             "got: {sql}"
+        );
+        assert_eq!(
+            DefaultStmtSplitter.split(&sql, AdapterType::Bigquery),
+            vec![sql.as_str()]
         );
         assert!(sql.contains("table_type = 'EXTERNAL'"), "got: {sql}");
         assert!(
@@ -2504,9 +2657,9 @@ mod tests {
 
         let column = batch.column_by_name("table_type").unwrap();
         let string_array = column.as_any().downcast_ref::<StringArray>().unwrap();
-        let relation_type_name = string_array.value(0).to_uppercase();
+        let relation_type_name = uppercase(string_array.value(0).into());
         let relation_type =
-            RelationType::from_adapter_type(AdapterType::Bigquery, &relation_type_name);
+            RelationType::from_adapter_type(AdapterType::Bigquery, &relation_type_name).unwrap();
 
         assert_eq!(relation_type, RelationType::Function);
     }

@@ -150,6 +150,93 @@ fn source_columns_live_only_on_sources() {
     }
 }
 
+/// Columns that apply only to models, `materialized` among them, are on no other
+/// node table. `ai_context` is on no table: nothing fills it.
+#[test]
+fn model_only_columns_live_only_on_models() {
+    const MODEL_ONLY: &[&str] = &[
+        "materialized",
+        "incremental_strategy",
+        "on_schema_change",
+        "contract_enforced",
+        "version",
+        "latest_version",
+        "deprecation_date",
+        "constraints",
+        "primary_key",
+        "time_spine",
+        "classifiers",
+    ];
+    for table in INFO_SCHEMA {
+        let node_table = matches!(table.src, Src::Table("nodes"));
+        for col in table.cols {
+            assert_ne!(col.out, "ai_context", "{}", table.qualified_name());
+            assert!(
+                !node_table || table.name == "models" || !MODEL_ONLY.contains(&col.out),
+                "{} must not carry the model-only column {}",
+                table.qualified_name(),
+                col.out
+            );
+        }
+    }
+}
+
+/// Every node table that is a table in the warehouse has a grain.
+#[test]
+fn grains_live_on_relation_tables() {
+    const GRAINS: &[&str] = &["grain", "grain_declared", "grain_tested", "grain_inferred"];
+    const WITH_GRAIN: &[&str] = &["models", "seeds", "snapshots", "sources"];
+    for table in INFO_SCHEMA {
+        if !matches!(table.src, Src::Table("nodes")) {
+            continue;
+        }
+        for grain in GRAINS {
+            let has = table.cols.iter().any(|col| col.out == *grain);
+            assert_eq!(
+                has,
+                WITH_GRAIN.contains(&table.name),
+                "{} {grain}",
+                table.qualified_name()
+            );
+        }
+    }
+}
+
+/// A hook is SQL and its phase. Its only tag is its phase, so `phase`, the
+/// first tag as text, takes the place of `tags`.
+#[test]
+fn hooks_carry_their_sql_and_phase() {
+    let hooks = INFO_SCHEMA
+        .iter()
+        .find(|t| t.name == "hooks")
+        .expect("hooks");
+    let cols: Vec<&str> = hooks.cols.iter().map(|c| c.out).collect();
+    assert_eq!(
+        cols,
+        [
+            "unique_id",
+            "name",
+            "resource_type",
+            "package_name",
+            "original_file_path",
+            "fqn",
+            "node_language",
+            "raw_code",
+            "phase",
+            "compiled_code",
+            "compiled_path",
+            "ingested_at",
+        ]
+    );
+    let phase = hooks.cols.iter().find(|c| c.out == "phase").unwrap();
+    assert!(phase.first && phase.src == "tags");
+    let out = out_schema(hooks).unwrap();
+    assert_eq!(
+        out.field_with_name("phase").unwrap().data_type(),
+        &arrow_schema::DataType::Utf8
+    );
+}
+
 /// Columns the schema retires must not survive anywhere under their old name.
 #[test]
 fn retired_columns_are_gone() {
@@ -183,6 +270,9 @@ fn retired_columns_are_gone() {
         "depends_on_macros",
         "supported_languages",
         "project_id",
+        // Never written: no producer exists.
+        "layer_inferred",
+        "search_text",
     ];
     for table in INFO_SCHEMA {
         for col in table.cols {
@@ -203,8 +293,7 @@ fn retired_columns_are_gone() {
     }
 }
 
-/// `from_*`/`to_*` are retired on lineage but are the *new* names on semantic
-/// relationships, so this pair has to be checked per table rather than globally.
+/// `from_*`/`to_*` are retired on lineage.
 #[test]
 fn lineage_uses_parent_child_naming() {
     let lineage = INFO_SCHEMA
@@ -233,23 +322,6 @@ fn lineage_uses_parent_child_naming() {
         assert!(
             names.contains(&expected),
             "column_lineage missing {expected}"
-        );
-    }
-
-    let rel = INFO_SCHEMA
-        .iter()
-        .find(|t| t.name == "semantic_relationships")
-        .expect("semantic_relationships");
-    let names: Vec<&str> = rel.cols.iter().map(|c| c.out).collect();
-    for expected in [
-        "from_node_unique_id",
-        "to_node_unique_id",
-        "from_column_names",
-        "to_column_names",
-    ] {
-        assert!(
-            names.contains(&expected),
-            "semantic_relationships missing {expected}"
         );
     }
 }
@@ -406,6 +478,10 @@ fn removed_tables_are_absent() {
         "test_metadata",
         "docs",
         "graph_nodes",
+        // Always empty: nothing writes them.
+        "semantic_relationships",
+        "classifiers",
+        "diagnostics",
     ];
     for table in INFO_SCHEMA {
         assert!(
@@ -421,7 +497,7 @@ fn removed_tables_are_absent() {
 // without needing a dbt run or a metadata directory.
 
 /// A source-shaped node row with every non-nullable field populated.
-fn node_row(unique_id: &str, name: &str, resource_type: &str) -> Value {
+pub(super) fn node_row(unique_id: &str, name: &str, resource_type: &str) -> Value {
     json!({
         "unique_id": unique_id,
         "name": name,
@@ -446,7 +522,7 @@ fn node_row(unique_id: &str, name: &str, resource_type: &str) -> Value {
     })
 }
 
-fn write_source(dir: &Path, table: &str, rows: &[Value]) {
+pub(super) fn write_source(dir: &Path, table: &str, rows: &[Value]) {
     let prefix =
         if crate::db::DBT_RT_TABLES.contains(&table) && !crate::db::DBT_TABLES.contains(&table) {
             "dbt_rt"
@@ -508,7 +584,7 @@ fn resource_types_split_into_their_own_tables() {
             node_row("snapshot.pkg.snap", "snap", "snapshot"),
         ],
     );
-    super::project_all(staging.path(), out.path()).unwrap();
+    super::project_all(staging.path(), staging.path(), out.path(), false).unwrap();
 
     assert_eq!(out_rows(out.path(), "dbt.models.parquet").len(), 2);
     assert_eq!(out_rows(out.path(), "dbt.seeds.parquet").len(), 1);
@@ -536,17 +612,11 @@ fn node_columns_are_renamed_and_carry_their_data() {
     row["access_level"] = json!("public");
     row["group_name"] = json!("finance");
     row["patch_path"] = json!("models/schema.yml");
-    row["table_role"] = json!("dimension");
     write_source(staging.path(), "nodes", &[row]);
-    super::project_all(staging.path(), out.path()).unwrap();
+    super::project_all(staging.path(), staging.path(), out.path(), false).unwrap();
 
     let cols = out_columns(out.path(), "dbt.models.parquet");
-    for new in [
-        "access",
-        "group",
-        "properties_yml_file_path",
-        "layer_inferred",
-    ] {
+    for new in ["access", "group", "properties_yml_file_path"] {
         assert!(cols.contains(&new.to_string()), "missing {new}");
     }
     for old in [
@@ -554,6 +624,8 @@ fn node_columns_are_renamed_and_carry_their_data() {
         "group_name",
         "patch_path",
         "table_role",
+        "layer_inferred",
+        "search_text",
         "checksum",
     ] {
         assert!(!cols.contains(&old.to_string()), "still has {old}");
@@ -567,7 +639,6 @@ fn node_columns_are_renamed_and_carry_their_data() {
         rows[0]["properties_yml_file_path"],
         json!("models/schema.yml")
     );
-    assert_eq!(rows[0]["layer_inferred"], json!("dimension"));
 }
 
 /// A test with no generic-test detail must survive the join. An inner join
@@ -581,27 +652,37 @@ fn data_tests_keeps_tests_without_detail() {
         "nodes",
         &[
             node_row("test.pkg.generic", "generic", "test"),
+            node_row("test.pkg.source_generic", "source_generic", "test"),
             node_row("test.pkg.singular", "singular", "test"),
         ],
     );
     write_source(
         staging.path(),
         "test_metadata",
-        &[json!({
-            "unique_id": "test.pkg.generic",
-            "test_name": "not_null",
-            "test_namespace": "dbt_utils",
-            "attached_node": "model.pkg.a",
-            "test_where": "id > 0",
-            "test_limit": 10,
-            "kwargs": "{\"column_name\":\"id\"}",
-            "ingested_at": "2026-08-21T00:00:00Z",
-        })],
+        &[
+            json!({
+                "unique_id": "test.pkg.generic",
+                "test_name": "not_null",
+                "test_namespace": "dbt_utils",
+                "attached_node": "model.pkg.a",
+                "test_where": "id > 0",
+                "test_limit": 10,
+                "kwargs": "{\"column_name\":\"id\"}",
+                "ingested_at": "2026-08-21T00:00:00Z",
+            }),
+            json!({
+                "unique_id": "test.pkg.source_generic",
+                "test_name": "relationships",
+                "attached_node": "source.pkg.raw.orders",
+                "kwargs": "{\"field\":\"id\"}",
+                "ingested_at": "2026-08-21T00:00:00Z",
+            }),
+        ],
     );
-    super::project_all(staging.path(), out.path()).unwrap();
+    super::project_all(staging.path(), staging.path(), out.path(), false).unwrap();
 
     let rows = out_rows(out.path(), "dbt.data_tests.parquet");
-    assert_eq!(rows.len(), 2, "the singular test must not be dropped");
+    assert_eq!(rows.len(), 3, "the singular test must not be dropped");
 
     let generic = rows.iter().find(|r| r["name"] == json!("generic")).unwrap();
     // Node-level and detail columns on the same row, under their new names.
@@ -612,6 +693,12 @@ fn data_tests_keeps_tests_without_detail() {
     assert_eq!(generic["where"], json!("id > 0"));
     assert_eq!(generic["limit"], json!(10));
     assert_eq!(generic["arguments"], json!("{\"column_name\":\"id\"}"));
+
+    let source = rows
+        .iter()
+        .find(|r| r["name"] == json!("source_generic"))
+        .unwrap();
+    assert_eq!(source["node_unique_id"], json!("source.pkg.raw.orders"));
 
     let singular = rows
         .iter()
@@ -656,7 +743,7 @@ fn dag_nodes_spans_the_whole_graph() {
             "ingested_at": "2026-08-21T00:00:00Z",
         })],
     );
-    super::project_all(staging.path(), out.path()).unwrap();
+    super::project_all(staging.path(), staging.path(), out.path(), false).unwrap();
 
     let rows = out_rows(out.path(), "dbt.dag_nodes.parquet");
     let ids: Vec<&str> = rows
@@ -731,7 +818,7 @@ fn relations_pivots_the_catalog_stats() {
         ],
     );
 
-    super::project_all(staging.path(), out.path()).unwrap();
+    super::project_all(staging.path(), staging.path(), out.path(), false).unwrap();
     let rows = out_rows(out.path(), "dbt_rt.relations.parquet");
     assert_eq!(rows.len(), 2, "one row per catalogued relation");
 
@@ -766,19 +853,18 @@ fn relations_pivots_the_catalog_stats() {
 fn operations_land_in_hooks() {
     let staging = tempfile::tempdir().unwrap();
     let out = tempfile::tempdir().unwrap();
+    let mut hook = node_row(
+        "operation.pkg.pkg-on-run-start-0",
+        "pkg-on-run-start-0",
+        "operation",
+    );
+    hook["tags"] = json!(["on-run-start"]);
     write_source(
         staging.path(),
         "nodes",
-        &[
-            node_row(
-                "operation.pkg.pkg-on-run-start-0",
-                "pkg-on-run-start-0",
-                "operation",
-            ),
-            node_row("model.pkg.a", "a", "model"),
-        ],
+        &[hook, node_row("model.pkg.a", "a", "model")],
     );
-    super::project_all(staging.path(), out.path()).unwrap();
+    super::project_all(staging.path(), staging.path(), out.path(), false).unwrap();
 
     let hooks = out_rows(out.path(), "dbt.hooks.parquet");
     assert_eq!(hooks.len(), 1);
@@ -786,10 +872,12 @@ fn operations_land_in_hooks() {
         hooks[0]["unique_id"],
         json!("operation.pkg.pkg-on-run-start-0")
     );
+    assert_eq!(hooks[0]["phase"], json!("on-run-start"));
+    assert!(hooks[0].get("tags").is_none());
     assert_eq!(out_rows(out.path(), "dbt.models.parquet").len(), 1);
 }
 
-/// `dbt.packages` is one row per installed package name.
+/// `dbt.packages` is one row per installed package, with its lock details.
 #[test]
 fn packages_is_one_row_per_installed_package() {
     let staging = tempfile::tempdir().unwrap();
@@ -804,11 +892,13 @@ fn packages_is_one_row_per_installed_package() {
             }),
             json!({
                 "package_name": "dbt_utils",
+                "package_source": "hub",
+                "version": "1.3.0",
                 "ingested_at": "2026-08-21T00:00:00Z",
             }),
         ],
     );
-    super::project_all(staging.path(), out.path()).unwrap();
+    super::project_all(staging.path(), staging.path(), out.path(), false).unwrap();
 
     let rows = out_rows(out.path(), "dbt.packages.parquet");
     assert_eq!(rows.len(), 2);
@@ -817,7 +907,12 @@ fn packages_is_one_row_per_installed_package() {
         .map(|r| r["package_name"].as_str().unwrap())
         .collect();
     assert!(names.contains(&"pkg"));
-    assert!(names.contains(&"dbt_utils"));
+    let utils = rows
+        .iter()
+        .find(|r| r["package_name"] == "dbt_utils")
+        .unwrap();
+    assert_eq!(utils["package_source"], "hub");
+    assert_eq!(utils["version"], "1.3.0");
 }
 
 /// `project_vars` is projected, not assembled: the ingest already writes one row
@@ -844,7 +939,7 @@ fn project_vars_is_projected_row_for_row() {
         json!({"project_name": "dbt_utils", "var_name": "region", "var_value": "apac", "ingested_at": "2026-08-21T00:00:00Z"}),
     ];
     write_source(staging.path(), "project_vars", &rows);
-    super::project_all(staging.path(), out.path()).unwrap();
+    super::project_all(staging.path(), staging.path(), out.path(), false).unwrap();
 
     let got = out_rows(out.path(), "dbt.project_vars.parquet");
     let triple = |r: &Value| {
@@ -877,7 +972,7 @@ fn column_lineage_is_renamed() {
             "ingested_at": "2026-08-21T00:00:00Z",
         })],
     );
-    super::project_all(staging.path(), out.path()).unwrap();
+    super::project_all(staging.path(), staging.path(), out.path(), false).unwrap();
 
     let rows = out_rows(out.path(), "dbt.column_lineage.parquet");
     assert_eq!(rows.len(), 1);
@@ -892,7 +987,7 @@ fn column_lineage_is_renamed() {
 fn every_table_is_written_even_when_empty() {
     let staging = tempfile::tempdir().unwrap();
     let out = tempfile::tempdir().unwrap();
-    super::project_all(staging.path(), out.path()).unwrap();
+    super::project_all(staging.path(), staging.path(), out.path(), false).unwrap();
     super::views::write_views_sql(out.path()).unwrap();
 
     for table in INFO_SCHEMA {
@@ -934,7 +1029,7 @@ fn out_kv(dir: &Path, file: &str) -> Vec<(String, Option<String>)> {
 fn every_file_carries_the_version_in_its_metadata() {
     let staging = tempfile::tempdir().unwrap();
     let out = tempfile::tempdir().unwrap();
-    super::project_all(staging.path(), out.path()).unwrap();
+    super::project_all(staging.path(), staging.path(), out.path(), false).unwrap();
 
     let want = super::INFO_SCHEMA_VERSION.to_string();
     for table in INFO_SCHEMA {
@@ -965,7 +1060,7 @@ fn project_carries_the_schema_version() {
             "ingested_at": "2026-08-21T00:00:00Z",
         })],
     );
-    super::project_all(staging.path(), out.path()).unwrap();
+    super::project_all(staging.path(), staging.path(), out.path(), false).unwrap();
 
     let rows = out_rows(out.path(), "dbt.project.parquet");
     assert_eq!(rows.len(), 1);
@@ -1124,4 +1219,116 @@ fn bench_external_corpus_stage_attribution() {
         }
         Err(e) => eprintln!("COPY skipped: {e}"),
     }
+}
+
+/// Both full materializers must publish the same latest rows,
+/// including ordered nested events and the source filename (not an epoch filename).
+#[test]
+fn render_traces_materializers_agree_on_latest_rows() {
+    use dbt_metadata_parquet::render_traces::{
+        RenderTraceEventRow, RenderTraceRow, write_render_traces,
+    };
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    let metadata = tempfile::tempdir().unwrap();
+    let output = tempfile::tempdir().unwrap();
+    let staging = tempfile::tempdir().unwrap();
+    let dir = metadata.path().join("compile/render_traces");
+    let trace = |id: &str, stamp| RenderTraceRow {
+        protocol_version: 2,
+        ingested_at: stamp,
+        dbt_version: "test".into(),
+        invocation_id: format!("invocation-{stamp}"),
+        unique_id: id.into(),
+        filename: "models/source.sql".into(),
+        source_path: "models/source.sql".into(),
+        render_stage: "jinja_before_ephemeral_injection".into(),
+        source: "select {{ 1 }}".into(),
+        rendered: "select 1".into(),
+        events: vec![RenderTraceEventRow {
+            kind: "expression".into(),
+            source_start: 7,
+            source_end: 14,
+            rendered_start: 7,
+            rendered_end: 8,
+        }],
+    };
+    let expected = vec![trace("model.keep", 10), trace("model.update", 20)];
+    write_render_traces(
+        &dir,
+        vec![trace("model.keep", 10), trace("model.update", 20)],
+        &HashSet::new(),
+        None,
+    )
+    .unwrap();
+    // A later epoch can contain an older timestamp; ingestion time wins.
+    write_render_traces(&dir, vec![trace("model.update", 5)], &HashSet::new(), None).unwrap();
+    let read = || {
+        let path = output.path().join("v1/dbt.render_traces.parquet");
+        let reader = ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(path).unwrap())
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut rows: Vec<RenderTraceRow> = reader
+            .flat_map(|batch| {
+                serde_arrow::from_record_batch::<Vec<RenderTraceRow>>(&batch.unwrap()).unwrap()
+            })
+            .collect();
+        rows.sort_by(|a, b| a.unique_id.cmp(&b.unique_id));
+        rows
+    };
+    super::write_info_schema_with_render_traces(
+        super::Materializer::Arrow,
+        metadata.path(),
+        output.path(),
+        staging.path(),
+        true,
+    )
+    .unwrap();
+    assert_eq!(read(), expected);
+    super::write_info_schema_with_render_traces(
+        super::Materializer::Arrow,
+        metadata.path(),
+        output.path(),
+        staging.path(),
+        false,
+    )
+    .unwrap();
+    assert!(
+        read().is_empty(),
+        "flag-off publication must not expose retained epochs"
+    );
+    if crate::db::Db::open_memory().is_ok() {
+        super::write_info_schema_with_render_traces(
+            super::Materializer::Copy,
+            metadata.path(),
+            output.path(),
+            staging.path(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(read(), expected);
+        super::write_info_schema_with_render_traces(
+            super::Materializer::Copy,
+            metadata.path(),
+            output.path(),
+            staging.path(),
+            false,
+        )
+        .unwrap();
+        assert!(
+            read().is_empty(),
+            "COPY must also gate retained trace publication"
+        );
+    }
+    // A failed recomputation invalidates only its old trace, including publicly.
+    write_render_traces(&dir, vec![], &HashSet::from(["model.update".into()]), None).unwrap();
+    super::write_info_schema_with_render_traces(
+        super::Materializer::Arrow,
+        metadata.path(),
+        output.path(),
+        staging.path(),
+        true,
+    )
+    .unwrap();
+    assert_eq!(read(), vec![trace("model.keep", 10)]);
 }

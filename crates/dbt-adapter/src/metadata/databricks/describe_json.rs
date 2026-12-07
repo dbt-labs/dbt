@@ -17,8 +17,8 @@ use crate::macro_exec::{convert_macro_result_to_record_batch, execute_macro_with
 use crate::metadata::databricks::dbr_capabilities::{
     DbrCapability, DbrComputeContext, has_capability,
 };
-use crate::record_batch::RecordBatchExt;
 use crate::relation::RelationObject;
+use dbt_adapter_engine::record_batch::RecordBatchExt;
 
 /// One `(constraint_name, column_name)` pair of a PRIMARY KEY constraint.
 ///
@@ -701,7 +701,7 @@ mod tests {
     use std::sync::Arc;
 
     use dbt_adapter_core::AdapterType;
-    use dbt_schemas::dbt_types::RelationType;
+    use dbt_schemas_core::dbt_types::RelationType;
     use serde_json::json;
 
     use crate::metadata::databricks::version::EngineVersion;

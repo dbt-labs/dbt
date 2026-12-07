@@ -17,9 +17,7 @@ use dbt_adapter::{
 };
 use dbt_adbc::Backend;
 use dbt_common::{
-    cancellation::CancellationToken,
-    io_args::{FsCommand, ReplayMode},
-    path::DbtPath,
+    cancellation::CancellationToken, io_args::ReplayMode, path::DbtPath,
     tracing::TracingConfigProvider,
 };
 use dbt_error::{ErrorCode, FsResult, fs_err};
@@ -32,17 +30,17 @@ use dbt_loader::{
     load,
     loader_hooks::LoaderHooks,
 };
-use dbt_metadata::parse_cache::{
-    PreviousResolvedState, add_all_unchanged_nodes,
-    determine_cache_state_from_previous_previous_resolved_nodes, drop_all_unchanged_nodes,
+use dbt_metadata::incremental_resolve::{
+    PreviousResolvedState, add_all_unchanged_nodes, drop_all_unchanged_nodes,
+    plan_incremental_resolve,
 };
 use dbt_parser::args::ResolveArgs;
+use dbt_parser::resolve::resolvable_node::ResolvableNodes;
 use dbt_parser::resolver_hooks::ResolverHooks;
 use dbt_schema_store::SchemaStoreTrait;
 use dbt_schemas::{
     dbt_utils::resolve_package_quoting,
     schemas::{
-        ResolvedCloudConfig,
         common::{DbtQuoting, ResolvedQuoting},
         macros::build_macro_units,
         profiles::{DbConfig, Execute},
@@ -50,10 +48,11 @@ use dbt_schemas::{
         relations::DEFAULT_RESOLVED_QUOTING,
     },
     state::{
-        CacheState, DbtPackage, DbtState, GetColumnsInRelationCalls, GetRelationCalls,
+        DbtPackage, DbtState, GetColumnsInRelationCalls, GetRelationCalls, IncrementalResolve,
         PatternedDanglingSources, ResolverState, ResourcePathKind,
     },
 };
+use dbt_schemas_core::dbt_cloud::ResolvedCloudConfig;
 use fs_deps::private_package::PrivatePackageResolver;
 
 /// `Clone` so the adapter-store builder closure can own a handle: every field is
@@ -76,7 +75,7 @@ pub enum AdapterConnectionMode {
     Offline,
 }
 
-/// Phase 1: Load and hydrate cache with optional previous state for incremental compilation
+/// Phase 1: Load, with the state before it for an incremental compilation
 async fn load_phase(
     config: CompilationConfig,
     mut load_args: LoadArgs,
@@ -123,10 +122,11 @@ async fn resolve_phase(
     loaded_project: &DbtLoadedProject,
     resolve_args: ResolveArgs,
     invocation_args: &dbt_jinja_utils::invocation_args::InvocationArgs,
-    cache_state: Option<&CacheState>,
+    incremental: Option<&IncrementalResolve>,
     token: &CancellationToken,
     jinja_type_checking_event_listener_factory: Arc<dyn JinjaTypeCheckingEventListenerFactory>,
     resolver_hooks: Arc<dyn ResolverHooks>,
+    resolvable_nodes: ResolvableNodes,
 ) -> FsResult<(ResolverState, Arc<JinjaEnv>)> {
     use dbt_parser::resolver::resolve;
     use dbt_schemas::state::ResolvedNodes;
@@ -134,11 +134,15 @@ async fn resolve_phase(
     let io = &resolve_args.io;
     let dbt_state = loaded_project.dbt_state.clone();
 
-    // Drop unchanged nodes for build cache and incremental
-    let dbt_state = if let Some(cache) = cache_state {
-        // only clone if we have a cache state
+    // An incremental resolve sees only the files that changed.
+    let dbt_state = if let Some(incremental) = incremental {
+        // only clone for an incremental resolve
         let mut dbt_state = dbt_state.as_ref().clone();
-        drop_all_unchanged_nodes(io, &mut dbt_state, &cache.file_changes.unimpacted_files);
+        drop_all_unchanged_nodes(
+            io,
+            &mut dbt_state,
+            &incremental.file_changes.unimpacted_files,
+        );
         Arc::new(dbt_state)
     } else {
         dbt_state
@@ -151,31 +155,31 @@ async fn resolve_phase(
         disabled_nodes,
         macros,
         operations: _,
-    } = cache_state
+    } = incremental
         .map(|c| c.unimpacted_resolved_nodes.clone())
         .unwrap_or_default();
 
-    let get_relation_calls = if let Some(cache) = cache_state {
-        cache.unimpacted_get_relation_calls.clone()
+    let get_relation_calls = if let Some(incremental) = incremental {
+        incremental.unimpacted_get_relation_calls.clone()
     } else {
         GetRelationCalls::default()
     };
 
-    let get_columns_in_relation_calls = if let Some(cache) = cache_state {
-        cache.unimpacted_get_columns_in_relation_calls.clone()
+    let get_columns_in_relation_calls = if let Some(incremental) = incremental {
+        incremental.unimpacted_get_columns_in_relation_calls.clone()
     } else {
         GetColumnsInRelationCalls::default()
     };
 
-    let patterned_dangling_sources = if let Some(cache) = cache_state {
-        cache.unimpacted_patterned_dangling_sources.clone()
+    let patterned_dangling_sources = if let Some(incremental) = incremental {
+        incremental.unimpacted_patterned_dangling_sources.clone()
     } else {
         PatternedDanglingSources::default()
     };
 
     // Call the actual resolver
     let (mut resolved_state, jinja_env) = resolve(
-        &resolve_args,
+        resolve_args,
         invocation_args,
         dbt_state.clone(),
         macros,
@@ -187,12 +191,13 @@ async fn resolve_phase(
         token,
         jinja_type_checking_event_listener_factory,
         resolver_hooks,
+        resolvable_nodes,
         loaded_project.jinja_factory.clone(),
     )
     .await?;
-    // Add unchanged nodes back if we have cache
-    if let Some(cache) = cache_state {
-        add_all_unchanged_nodes(&mut resolved_state, &cache.unimpacted_resolved_nodes);
+    // Add the unchanged nodes back.
+    if let Some(incremental) = incremental {
+        add_all_unchanged_nodes(&mut resolved_state, &incremental.unimpacted_resolved_nodes);
     }
 
     Ok((resolved_state, jinja_env))
@@ -314,7 +319,7 @@ async fn compute_file_changeset(
                 let Some(prev_timestamp) = prev_fs.get(current.0.as_path()) else {
                     return Err(fs_err!(
                         ErrorCode::CacheError,
-                        "File '{}' appeared in package '{}' (not in previous cache)",
+                        "File '{}' appeared in package '{}' (not in the compilation before)",
                         current.0.display(),
                         current_package.dbt_project.name
                     ));
@@ -367,40 +372,35 @@ async fn compute_file_changeset(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn try_load_cache_state_and_changeset_by_last_write(
+async fn changes_by_last_write(
     io: &IoArgs,
     prev_dbt_state: &DbtState,
     prev_resolved_state: &ResolverState,
     dbt_state: &DbtState,
     token: &CancellationToken,
-) -> FsResult<Option<CacheState>> {
-    // Incremental compilation - compute changeset and cache state
+) -> FsResult<Option<IncrementalResolve>> {
+    // Incremental compilation: the changeset, then what the resolve can reuse.
     let changeset = compute_file_changeset(prev_dbt_state, dbt_state, token).await?;
 
     let prev_resolved_state = PreviousResolvedState::from_resolved_state(prev_resolved_state);
 
-    let cache = determine_cache_state_from_previous_previous_resolved_nodes(
-        io,
-        prev_resolved_state,
-        &changeset.changed,
-        dbt_state,
-    )?;
+    let incremental =
+        plan_incremental_resolve(io, prev_resolved_state, &changeset.changed, dbt_state)?;
 
-    if let Some(cache) = cache {
-        Ok(Some(cache))
+    if let Some(incremental) = incremental {
+        Ok(Some(incremental))
     } else {
         Ok(None)
     }
 }
 
-/// Loads the cache state from previous resolved state (LSP/incremental path).
-async fn load_cache(
+/// What a resolve can reuse from the previous resolved state (LSP/incremental path).
+async fn changes_since_previous(
     loaded_project: &DbtLoadedProject,
-    _cache_command: FsCommand,
     io: &IoArgs,
     prev_resolved_state: Option<(&DbtLoadedProject, &ResolverState)>,
     token: &CancellationToken,
-) -> FsResult<Option<CacheState>> {
+) -> FsResult<Option<IncrementalResolve>> {
     if let Some((prev_loaded_project, prev_resolved_state)) = prev_resolved_state {
         if !io.out_dir.exists() {
             return Err(fs_err!(
@@ -410,7 +410,7 @@ async fn load_cache(
         }
 
         let prev_dbt_state = prev_loaded_project.dbt_state();
-        if let Some(cache_state) = try_load_cache_state_and_changeset_by_last_write(
+        if let Some(incremental) = changes_by_last_write(
             io,
             &prev_dbt_state,
             prev_resolved_state,
@@ -419,7 +419,7 @@ async fn load_cache(
         )
         .await?
         {
-            Ok(Some(cache_state))
+            Ok(Some(incremental))
         } else {
             Ok(None)
         }
@@ -542,15 +542,7 @@ impl DbtLoadedProject {
             build_macro_units(&macros.macros, &io.in_dir),
             dbt_state.vars.clone(),
             dbt_state.cli_vars.clone(),
-            {
-                // user_settings.yml is lowest-precedence; project flags override it
-                let mut flags = dbt_schemas::schemas::UserSettings::load()
-                    .flags
-                    .map(dbt_schemas::schemas::serde::yml_value_to_minijinja_map)
-                    .unwrap_or_default();
-                flags.extend(dbt_state.root_project_flags());
-                flags
-            },
+            dbt_state.flags_with_user_settings(),
             dbt_state.run_started_at,
             invocation_args,
             dbt_state
@@ -563,33 +555,34 @@ impl DbtLoadedProject {
         )
     }
 
-    pub async fn load_cache(
+    pub async fn changes_since_previous(
         &self,
-        cache_command: FsCommand,
         io: &IoArgs,
         prev_resolved_state: Option<(&DbtLoadedProject, &ResolverState)>,
         token: &CancellationToken,
-    ) -> FsResult<Option<CacheState>> {
-        load_cache(self, cache_command, io, prev_resolved_state, token).await
+    ) -> FsResult<Option<IncrementalResolve>> {
+        changes_since_previous(self, io, prev_resolved_state, token).await
     }
 
     pub async fn resolve(
         &self,
         resolve_args: ResolveArgs,
         invocation_args: &dbt_jinja_utils::invocation_args::InvocationArgs,
-        cache_state: Option<&CacheState>,
+        incremental: Option<&IncrementalResolve>,
         token: &CancellationToken,
         jinja_type_checking_event_listener_factory: Arc<dyn JinjaTypeCheckingEventListenerFactory>,
         resolver_hooks: Arc<dyn ResolverHooks>,
+        resolvable_nodes: ResolvableNodes,
     ) -> FsResult<(ResolverState, Arc<JinjaEnv>)> {
         resolve_phase(
             self,
             resolve_args,
             invocation_args,
-            cache_state,
+            incremental,
             token,
             jinja_type_checking_event_listener_factory,
             resolver_hooks,
+            resolvable_nodes,
         )
         .await
     }
@@ -611,7 +604,7 @@ impl DbtLoadedProject {
         sidecar_client: Option<Arc<dyn SidecarClient>>,
         execute: Execute,
         connection_mode: AdapterConnectionMode,
-    ) -> FsResult<Arc<AdapterStore>> {
+    ) -> FsResult<AdapterStore> {
         // Each declared adapter's `DbConfig`, cloned because the builder closure has
         // to be `'static` and so cannot hold `resolved_state`. Cloned rather than
         // *rendered* to a mapping here: rendering is fallible, and doing it up front
@@ -629,14 +622,16 @@ impl DbtLoadedProject {
 
         let project = self.clone();
         let flags = Self::flags_from_env(jinja_env)?;
-        // The *authored* `quoting:` block, not `resolved_state.root_project_quoting`.
-        // The latter has already had its unset fields filled from the default
-        // adapter's policy, so handing it to a non-default adapter of another type
-        // silently applies the wrong one -- quote-everything to an adapter that
-        // does not quote renders identifiers it then cannot find. Each adapter
-        // resolves the same authored block against its own defaults instead, which
-        // is what `resolve_package_quoting` is field-wise for.
-        let authored_quoting = *self.dbt_state.root_project().quoting;
+        // Match relation naming and parse-time API factories for each declared adapter.
+        let root_project = self.dbt_state.root_project();
+        let mut authored_quoting = dbt_schemas::schemas::project::authored_quoting_per_adapter(
+            root_project.adapters.as_ref(),
+            &resolved_state.dbt_profile.adapters,
+            default_adapter,
+            *root_project.quoting,
+        );
+        // Default-adapter API factories retain the parse environment's top-level policy.
+        authored_quoting.insert(default_adapter, root_project.quoting.unwrap_or_default());
         let query_comment = resolved_state.runtime_config.inner.query_comment.clone();
         let cloud_config = self.dbt_cloud_config().cloned();
         // One budget for every adapter for now; per-adapter threads is a follow-up.
@@ -654,28 +649,7 @@ impl DbtLoadedProject {
                     )
                 })?
                 .1;
-            // `lake_compute`, when configured as a secondary (non-default) adapter,
-            // inherits `database`/`schema` from the default adapter instead of
-            // requiring its own. `threads` is already shared across every adapter
-            // via the `threads` parameter passed to `build_adapter` below, so it
-            // needs no handling here. See fs#13653.
-            let resolved_config = if let DbConfig::LakeCompute(lake_compute) = matched_config {
-                let mut lake_compute = lake_compute.clone();
-                if lake_compute.database.is_none() || lake_compute.schema.is_none() {
-                    let default_config = configs
-                        .iter()
-                        .find(|(t, _)| *t == default_adapter)
-                        .map(|(_, c)| c);
-                    if lake_compute.database.is_none() {
-                        lake_compute.database =
-                            default_config.and_then(|c| c.get_database().cloned());
-                    }
-                    if lake_compute.schema.is_none() {
-                        lake_compute.schema = default_config.and_then(|c| c.get_schema().cloned());
-                    }
-                }
-                DbConfig::LakeCompute(lake_compute)
-            } else if let DbConfig::Snowflake(snowflake) = matched_config {
+            let resolved_config = if let DbConfig::Snowflake(snowflake) = matched_config {
                 // dbt-auth has no notion of self_signed_jwt; the connection
                 // it builds is identical to keypair's either way.
                 let mut snowflake = snowflake.clone();
@@ -692,7 +666,9 @@ impl DbtLoadedProject {
                     "could not read the '{adapter_type}' connection: {e}"
                 )
             })?;
-            let quoting = resolve_package_quoting(authored_quoting, adapter_type).try_into()?;
+            let quoting =
+                resolve_package_quoting(authored_quoting.get(&adapter_type).copied(), adapter_type)
+                    .try_into()?;
             project.build_adapter(
                 adapter_type,
                 db_config,
@@ -710,11 +686,7 @@ impl DbtLoadedProject {
             )
         });
 
-        Ok(Arc::new(AdapterStore::new(
-            declared,
-            default_adapter,
-            build,
-        )?))
+        AdapterStore::new(declared, default_adapter, build)
     }
 
     /// The target's default adapter.
@@ -808,7 +780,10 @@ impl DbtLoadedProject {
             !introspect_enabled || matches!(execute, Execute::Sidecar | Execute::Service);
         let offline = connection_mode == AdapterConnectionMode::Offline;
         let use_local_mock_adapter = offline || (executes_locally && !is_mantle_replay);
-        let adapter = if matches!(adapter_type, AdapterType::DuckDB | AdapterType::LakeCompute) {
+        let adapter = if matches!(
+            adapter_type,
+            AdapterType::DuckDB | AdapterType::LakeCompute | AdapterType::MotherDuck
+        ) {
             adapter_factory
                 .create_adapter(
                     adapter_type,
@@ -912,7 +887,7 @@ impl DbtLoadedProject {
             DEFAULT_RESOLVED_QUOTING,
             None,
             token,
-            None, // cloud_config — debug only runs `select 1`, no cloud connection needed
+            self.dbt_cloud_config(),
             None, // threads
         )
     }

@@ -60,26 +60,42 @@
 //! - `Cache`: internal bookkeeping (no DB I/O)
 //! - `Pure`: local computation (no I/O at all)
 
+use std::path::Path;
 use std::{io, sync::Arc};
 
 use dbt_common::cancellation::CancellationToken;
+use dbt_common::io_args::{ReplayMode as InvocationReplayMode, TimeMachineMode};
+use dbt_common::{ErrorCode, FsResult, fs_err};
 use parking_lot::Mutex;
 use tokio::task::JoinHandle;
 
 pub mod engine;
 pub mod event;
 pub mod event_recorder;
+#[cfg(feature = "time-machine-replay")]
 pub mod event_replay;
 pub mod metadata;
+pub mod replay_types;
+#[cfg(feature = "time-machine-replay")]
+pub mod replayer;
+#[cfg(not(feature = "time-machine-replay"))]
+#[path = "replayer_disabled.rs"]
+pub mod replayer;
 pub mod semantic;
 pub mod serde;
 pub mod serializable;
 pub(crate) mod serializable_impls;
+#[cfg(feature = "time-machine-replay")]
 pub(crate) mod validation;
 pub mod writer;
 
+/// Serializes tests that touch the global recorder/replayer.
+#[cfg(test)]
+pub(crate) static TIME_MACHINE_TEST_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
 // Re-export commonly used types
-pub use engine::{EventReplayer, ReplayCallError, ReplayerStats, TimeMachine};
+pub use engine::{ReplayCallError, ReplayerStats, TimeMachine};
 pub use event::{
     AdapterCallEvent, CacheInvalidationEvent, CatalogSchema, CatalogSchemas, MetadataCallArgs,
     MetadataCallEvent, NodeIndex, RecordedCachedTestResult, RecordedEvent,
@@ -87,9 +103,10 @@ pub use event::{
     SaoEvent, SaoStatus,
 };
 pub use event_recorder::EventRecorder;
-pub use event_replay::{
-    Recording, ReplayDifference, ReplayError, ReplayMode, ReplayResult, validate_replay,
-};
+#[cfg(feature = "time-machine-replay")]
+pub use event_replay::{Recording, ReplayDifference, ReplayResult, validate_replay};
+pub use replay_types::{ReplayError, ReplayMode};
+pub use replayer::EventReplayer;
 pub use serializable_impls::{batches_to_ipc_base64, ipc_base64_to_batches};
 
 // Re-export time machine ordering type and provide conversion
@@ -108,7 +125,7 @@ pub use metadata::{
     args_fetch_view_definitions, args_freshness, args_freshness_all_in_schema,
     args_freshness_with_overrides, args_list_relations_in_parallel, args_list_relations_schemas,
     args_list_relations_schemas_by_patterns, args_list_udfs, args_relations_exist,
-    with_time_machine_metadata_wrapper,
+    args_stage_last_modified, with_time_machine_metadata_wrapper,
 };
 pub use semantic::SemanticCategory;
 pub use serde::{
@@ -230,8 +247,42 @@ pub fn global_replayer() -> Option<Arc<EventReplayer>> {
     GLOBAL_REPLAYER.lock().as_ref().map(Arc::clone)
 }
 
+pub fn replay_available() -> bool {
+    cfg!(feature = "time-machine-replay")
+}
+
 pub fn is_replaying() -> bool {
     GLOBAL_REPLAYER.lock().is_some()
+}
+
+/// Pin the Jinja `modules.datetime` clock to the recording's start time when replaying, so
+/// wall-clock-derived SQL renders as it did at record time. No-op for any other mode.
+///
+/// Call before any project Jinja is rendered.
+pub fn prepare_replay(replay: Option<&InvocationReplayMode>) -> FsResult<()> {
+    let Some(InvocationReplayMode::FsTimeMachine(TimeMachineMode::Replay(config))) = replay else {
+        return Ok(());
+    };
+    freeze_jinja_clock(&config.artifact_path).map_err(|e| {
+        fs_err!(
+            ErrorCode::Generic,
+            "Failed to load time machine recording from '{}': {}",
+            config.artifact_path.display(),
+            e
+        )
+    })
+}
+
+fn freeze_jinja_clock(recording_dir: &Path) -> Result<(), ReplayError> {
+    let header = replay_types::read_recording_header(recording_dir)?;
+    let recorded_at = header.recorded_at_utc().map_err(|e| {
+        ReplayError::InvalidFormat(format!(
+            "header.json recorded_at '{}' is not RFC 3339: {}",
+            header.recorded_at, e
+        ))
+    })?;
+    minijinja_contrib::modules::py_datetime::freeze_now(Some(recorded_at));
+    Ok(())
 }
 
 /// Handle for the global replay session.

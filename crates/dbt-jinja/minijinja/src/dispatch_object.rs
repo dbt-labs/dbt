@@ -194,62 +194,19 @@ impl DispatchObject {
     // Update the get_search_packages method to better match Python's logic
     fn get_search_packages(&self, state: &State<'_, '_>) -> Vec<Option<String>> {
         let root_package = state.env().get_root_package_name();
-
-        match &self.package_name {
-            None => {
-                // When no namespace is specified, return [None]
-                vec![None]
-            }
-            Some(namespace) => {
-                // First check macro_dispatch_order (custom search order)
-                // TODO @venkaa28: I (@akbog) moved the lookup here from the environment
-                // since there was only a single call site for it. However, I don't like that
-                // this would default to empty in the previous implementation.
-                let macro_dispatch_order = {
-                    let value = state.lookup(MACRO_DISPATCH_ORDER, &[]).unwrap_or_default();
-                    let mut value_map = ValueMap::new();
-
-                    if let Ok(keys) = value.try_iter() {
-                        for key in keys {
-                            if let Ok(val) = value.get_item(&key) {
-                                // Convert key to string if needed
-                                value_map.insert(key, val);
-                            }
-                        }
-                    }
-
-                    Arc::new(value_map)
-                };
-                if let Some(order) = macro_dispatch_order.get(&Value::from(namespace.as_str())) {
-                    // Use configured order
-                    order
-                        .downcast_object::<Vec<String>>()
-                        .unwrap_or_else(|| Arc::new(vec![]))
-                        .as_ref()
-                        .iter()
-                        .map(|s| Some(s.clone()))
-                        .collect()
-                } else {
-                    // namespaced dispatch looks if the namespace is a dependency of the root project (all packages)
-                    #[allow(clippy::incompatible_msrv)]
-                    let is_dependency = THREAD_LOCAL_DEPENDENCIES
-                        .get()
-                        .unwrap()
-                        .lock()
-                        .unwrap()
-                        .contains(namespace);
-                    if is_dependency {
-                        // For dependencies without explicit order check the root package first, then the namespace
-                        vec![Some(root_package), Some(namespace.clone())]
-                    } else {
-                        // Default case when namespace is specified, no search order, and the namespace
-                        // is not a dependency of the current package
-                        // Match dbt's behavior of returning [None]
-                        vec![None]
-                    }
-                }
-            }
-        }
+        dispatch_search_packages(
+            self.package_name.as_deref(),
+            &root_package,
+            &state.lookup(MACRO_DISPATCH_ORDER, &[]).unwrap_or_default(),
+            |namespace| {
+                THREAD_LOCAL_DEPENDENCIES
+                    .get()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .contains(namespace)
+            },
+        )
     }
 
     fn execute_template(
@@ -341,7 +298,50 @@ impl DispatchObject {
         // `template_state` rather than the original caller state.
         template_state.pending_call_site = state.pending_call_site.clone();
 
+        for listener in listeners {
+            listener.on_macro_dependency(template_name);
+        }
+
         func.call(&template_state, &args, listeners).map(Some)
+    }
+}
+
+pub(crate) fn dispatch_search_packages(
+    namespace: Option<&str>,
+    root_package: &str,
+    dispatch_order: &Value,
+    is_dependency: impl Fn(&str) -> bool,
+) -> Vec<Option<String>> {
+    let Some(namespace) = namespace else {
+        return vec![None];
+    };
+    if let Ok(order) = dispatch_order.get_item(&Value::from(namespace)) {
+        if !order.is_undefined() {
+            return order
+                .downcast_object::<Vec<String>>()
+                .unwrap_or_default()
+                .iter()
+                .cloned()
+                .map(Some)
+                .collect();
+        }
+    }
+    if is_dependency(namespace) {
+        vec![Some(root_package.to_string()), Some(namespace.to_string())]
+    } else {
+        vec![None]
+    }
+}
+
+/// Returns the parent adapter used for macro inheritance.
+pub fn get_parent_adapter(dialect: &str) -> Option<&'static str> {
+    match dialect {
+        "redshift" => Some("postgres"),
+        "databricks" => Some("spark"),
+        // Lake compute defines no macros of its own.
+        "lakecompute" => Some("duckdb"),
+        "gizmosql" => Some("duckdb"),
+        _ => None,
     }
 }
 
@@ -352,18 +352,8 @@ pub fn get_adapter_prefixes(dialect: &str) -> Vec<String> {
     // Current adapter
     prefixes.push(dialect.to_string());
 
-    // Add parent adapters
-    match dialect {
-        "redshift" => prefixes.push("postgres".to_string()),
-        "databricks" => prefixes.push("spark".to_string()),
-        // `AdapterType::LakeCompute` renders as `lakecompute`; lake compute defines no
-        // macros of its own and inherits DuckDB's.
-        "lakecompute" => prefixes.push("duckdb".to_string()),
-        // GizmoSQL is a DuckDB-backed server: `gizmosql__` macros override only what
-        // differs from DuckDB, and everything else falls through to `duckdb__`.
-        "gizmosql" => prefixes.push("duckdb".to_string()),
-        // Add other adapter hierarchies as needed
-        _ => {}
+    if let Some(parent) = get_parent_adapter(dialect) {
+        prefixes.push(parent.to_string());
     }
 
     // Always add default as last fallback
@@ -422,16 +412,8 @@ pub fn get_internal_packages(dialect: &str) -> Vec<String> {
 
     internal_packages.push(format!("dbt_{dialect}"));
 
-    // Add parent packages
-    match dialect {
-        "redshift" => internal_packages.push("dbt_postgres".to_string()),
-        "databricks" => internal_packages.push("dbt_spark".to_string()),
-        // See `get_adapter_prefixes`: lake compute has no macro package of its own.
-        "lakecompute" => internal_packages.push("dbt_duckdb".to_string()),
-        // See `get_adapter_prefixes`: GizmoSQL inherits DuckDB's macro package.
-        "gizmosql" => internal_packages.push("dbt_duckdb".to_string()),
-        // Add other adapter hierarchies as needed
-        _ => {}
+    if let Some(parent) = get_parent_adapter(dialect) {
+        internal_packages.push(format!("dbt_{parent}"));
     }
     internal_packages.push("dbt".to_string());
 
@@ -540,6 +522,23 @@ fn macro_namespace_template_candidates(
     }
 
     candidates
+}
+
+#[cfg(test)]
+mod adapter_inheritance_tests {
+    use super::*;
+
+    #[test]
+    fn motherduck_does_not_search_duckdb() {
+        assert_eq!(
+            get_adapter_prefixes("motherduck"),
+            ["motherduck", "default"]
+        );
+        assert_eq!(
+            get_internal_packages("motherduck"),
+            ["dbt_motherduck", "dbt"]
+        );
+    }
 }
 
 #[cfg(test)]

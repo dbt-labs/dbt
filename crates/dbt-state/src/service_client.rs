@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use dbt_common::ErrorCode;
@@ -15,16 +15,20 @@ use tonic::{
 
 use crate::auth::OAuthTokenSource;
 use crate::auth::browser_flow::is_retryable_token_error;
+use crate::failure_breaker::{FailureBreaker, Outcome};
 use crate::proto::query_cache::{
     CloneRequest, CloneResponse, ConfirmExecutionRequest, ConfirmExecutionResponse,
-    GetExplainMessagesRequest, GetExplainMessagesResponse, RecordExecutionsRequest,
-    RecordExecutionsResponse, ResolveDeferredRelationsRequest, SelectorRequest, SelectorResponse,
-    SubmitEnrichedSqlRequest, SubmitSqlResponse, SubmitSqlSpeculativeResponse,
-    SubmitTelemetryBatchRequest, SubmitTelemetryBatchResponse, SubmitValuesRequest,
-    ValidateClientVersionRequest, client_validation_client::ClientValidationClient,
-    execution_client::ExecutionClient, explain_client::ExplainClient,
-    selector_service_client::SelectorServiceClient, sql_client::SqlClient,
+    ExtractTableReferencesRequest, ExtractTableReferencesResponse, GetExplainMessagesRequest,
+    GetExplainMessagesResponse, GetUpstreamDependencyChangesRequest,
+    GetUpstreamDependencyChangesResponse, RecordExecutionsRequest, RecordExecutionsResponse,
+    ResolveDeferredRelationsRequest, SelectorRequest, SelectorResponse, SubmitEnrichedSqlRequest,
+    SubmitSqlResponse, SubmitSqlSpeculativeResponse, SubmitTelemetryBatchRequest,
+    SubmitTelemetryBatchResponse, SubmitValuesRequest, ValidateClientVersionRequest,
+    client_validation_client::ClientValidationClient, execution_client::ExecutionClient,
+    explain_client::ExplainClient, selector_service_client::SelectorServiceClient,
+    sql_analysis_client::SqlAnalysisClient, sql_client::SqlClient,
 };
+use crate::proto::query_cache::{UpdateExecutionMetadataRequest, UpdateExecutionMetadataResponse};
 use crate::proto::query_cache::{client_telemetry_client::ClientTelemetryClient, clone_client};
 use crate::service_config::{RunCacheServiceConfig, RunCacheServiceConfigError};
 
@@ -152,6 +156,23 @@ impl RunCacheServiceError {
     pub fn is_retryable_transport(&self) -> bool {
         self.is_transient_transport_rpc()
             || matches!(self, Self::Rpc(status) if status.code() == tonic::Code::Unavailable)
+    }
+
+    /// Whether a failed request counts toward the fail-open breaker: the
+    /// service timed out or could not be reached. tonic reports its own client
+    /// timeout (`Endpoint::timeout`) as `Cancelled` with "Timeout expired".
+    pub fn counts_as_unavailable(&self) -> bool {
+        match self {
+            Self::Rpc(status) => {
+                matches!(
+                    status.code(),
+                    tonic::Code::Unavailable | tonic::Code::DeadlineExceeded
+                ) || self.is_transient_transport_rpc()
+                    || (status.code() == tonic::Code::Cancelled
+                        && status.message().contains("Timeout expired"))
+            }
+            _ => false,
+        }
     }
 
     /// Returns `true` when this error should permanently disable the client
@@ -379,6 +400,12 @@ pub trait RunCacheServiceClient: Send + Sync {
     ) -> Result<GetExplainMessagesResponse, RunCacheServiceError> {
         Err(RunCacheServiceError::Disabled)
     }
+    async fn get_upstream_dependency_changes(
+        &self,
+        _request: GetUpstreamDependencyChangesRequest,
+    ) -> Result<GetUpstreamDependencyChangesResponse, RunCacheServiceError> {
+        Err(RunCacheServiceError::Disabled)
+    }
     async fn get_state_selection(
         &self,
         _request: SelectorRequest,
@@ -392,11 +419,26 @@ pub trait RunCacheServiceClient: Send + Sync {
     ) -> Result<HashMap<String, String>, RunCacheServiceError> {
         Err(RunCacheServiceError::Disabled)
     }
+
+    async fn update_execution_metadata(
+        &self,
+        _request: UpdateExecutionMetadataRequest,
+    ) -> Result<UpdateExecutionMetadataResponse, RunCacheServiceError> {
+        Err(RunCacheServiceError::Disabled)
+    }
+
+    async fn extract_table_references(
+        &self,
+        _request: ExtractTableReferencesRequest,
+    ) -> Result<ExtractTableReferencesResponse, RunCacheServiceError> {
+        Err(RunCacheServiceError::Disabled)
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct GrpcRunCacheServiceClient {
     sql: SqlClient<Channel>,
+    sql_analysis: SqlAnalysisClient<Channel>,
     clone: clone_client::CloneClient<Channel>,
     execution: ExecutionClient<Channel>,
     client_telemetry: ClientTelemetryClient<Channel>,
@@ -406,6 +448,8 @@ pub struct GrpcRunCacheServiceClient {
     auth: RunCacheAuth,
     metadata: RunCacheClientMetadata,
     disabled: Arc<AtomicBool>,
+    /// Disables the client for the rest of the run after repeated failed requests.
+    breaker: Arc<FailureBreaker>,
     /// Total attempts per request on transient transport failures, clamped to
     /// [`GRPC_MAX_ATTEMPTS_CAP`]. `1` disables retries.
     max_attempts: u32,
@@ -442,6 +486,7 @@ impl GrpcRunCacheServiceClient {
 
         Ok(Self {
             sql: SqlClient::new(channel.clone()),
+            sql_analysis: SqlAnalysisClient::new(channel.clone()),
             clone: clone_client::CloneClient::new(channel.clone()),
             execution: ExecutionClient::new(channel.clone()),
             client_telemetry: ClientTelemetryClient::new(channel.clone()),
@@ -451,6 +496,10 @@ impl GrpcRunCacheServiceClient {
             auth,
             metadata,
             disabled: Arc::new(AtomicBool::new(false)),
+            breaker: Arc::new(FailureBreaker::new(
+                config.max_consecutive_failures,
+                config.min_failure_span,
+            )),
             max_attempts: config.max_attempts.clamp(1, GRPC_MAX_ATTEMPTS_CAP),
             initial_backoff: RETRY_INITIAL_BACKOFF,
         })
@@ -485,6 +534,40 @@ impl GrpcRunCacheServiceClient {
         }
     }
 
+    /// Observes one logical call (all retry attempts included) for the
+    /// failure breaker. Once it trips, the client is disabled for the rest of
+    /// the run; the triggering error is still returned unchanged.
+    async fn observed<T, Fut>(&self, fut: Fut) -> Result<T, RunCacheServiceError>
+    where
+        Fut: Future<Output = Result<T, RunCacheServiceError>>,
+    {
+        let started = Instant::now();
+        let result = fut.await;
+        let ended = Instant::now();
+        let outcome = match &result {
+            Ok(_) => Outcome::Success,
+            Err(RunCacheServiceError::Disabled) => Outcome::Ignored,
+            Err(err) if err.counts_as_unavailable() => Outcome::Counted,
+            Err(_) => Outcome::Ignored,
+        };
+        if let Some(count) = self.breaker.record(started, ended, outcome)
+            && !self.disabled.swap(true, Ordering::AcqRel)
+        {
+            let last = match &result {
+                Err(RunCacheServiceError::Rpc(status)) => format!("{:?}", status.code()),
+                _ => "unknown".to_string(),
+            };
+            emit_warn_log_message(
+                ErrorCode::StateServiceUnavailable,
+                format!(
+                    "dbt State service disabled for the rest of this run after {count} \
+                     consecutive failed requests (last error: {last}); executing normally"
+                ),
+            );
+        }
+        result
+    }
+
     async fn attach<T>(&self, request: Request<T>) -> Result<Request<T>, RunCacheServiceError> {
         self.before_request()?;
         let result = match self.auth.attach(request).await {
@@ -516,20 +599,23 @@ impl GrpcRunCacheServiceClient {
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T, RunCacheServiceError>>,
     {
-        let mut remaining = self.max_attempts.max(1);
-        let mut backoff = self.initial_backoff;
-        loop {
-            remaining -= 1;
-            match attempt().await {
-                Err(err) if remaining > 0 && err.is_retryable_transport() => {
-                    tokio::time::sleep(backoff).await;
-                    backoff = backoff
-                        .saturating_mul(RETRY_BACKOFF_MULTIPLIER)
-                        .min(RETRY_MAX_BACKOFF);
+        self.observed(async {
+            let mut remaining = self.max_attempts.max(1);
+            let mut backoff = self.initial_backoff;
+            loop {
+                remaining -= 1;
+                match attempt().await {
+                    Err(err) if remaining > 0 && err.is_retryable_transport() => {
+                        tokio::time::sleep(backoff).await;
+                        backoff = backoff
+                            .saturating_mul(RETRY_BACKOFF_MULTIPLIER)
+                            .min(RETRY_MAX_BACKOFF);
+                    }
+                    other => return other,
                 }
-                other => return other,
             }
-        }
+        })
+        .await
     }
 }
 
@@ -582,13 +668,16 @@ impl RunCacheServiceClient for GrpcRunCacheServiceClient {
         // dependency prefetch is still in flight to shave latency, so blocking on
         // retry backoff would defeat its purpose. A transient failure here just
         // falls back to the authoritative `submit_enriched_sql`, which is retried.
-        let request = self.attach(Request::new(request)).await?;
-        Ok(self
-            .sql
-            .clone()
-            .submit_enriched_sql_speculative(request)
-            .await?
-            .into_inner())
+        self.observed(async {
+            let request = self.attach(Request::new(request)).await?;
+            Ok(self
+                .sql
+                .clone()
+                .submit_enriched_sql_speculative(request)
+                .await?
+                .into_inner())
+        })
+        .await
     }
 
     async fn submit_values(
@@ -662,17 +751,37 @@ impl RunCacheServiceClient for GrpcRunCacheServiceClient {
         .await
     }
 
+    async fn get_upstream_dependency_changes(
+        &self,
+        request: GetUpstreamDependencyChangesRequest,
+    ) -> Result<GetUpstreamDependencyChangesResponse, RunCacheServiceError> {
+        self.with_retry(|| async {
+            let request = self.attach(Request::new(request.clone())).await?;
+            self.response(
+                self.explain
+                    .clone()
+                    .get_upstream_dependency_changes(request)
+                    .await,
+            )
+        })
+        .await
+    }
+
     async fn resolve_deferred_relations(
         &self,
         request: ResolveDeferredRelationsRequest,
     ) -> Result<HashMap<String, String>, RunCacheServiceError> {
-        let request = self.attach(Request::new(request)).await?;
-        let response = self.response(
-            self.execution
-                .clone()
-                .resolve_deferred_relations(request)
-                .await,
-        )?;
+        let response = self
+            .observed(async {
+                let request = self.attach(Request::new(request)).await?;
+                self.response(
+                    self.execution
+                        .clone()
+                        .resolve_deferred_relations(request)
+                        .await,
+                )
+            })
+            .await?;
 
         Ok(response.fqn_by_unique_id)
     }
@@ -687,6 +796,38 @@ impl RunCacheServiceClient for GrpcRunCacheServiceClient {
                 self.state_selector
                     .clone()
                     .get_state_selection(request)
+                    .await,
+            )
+        })
+        .await
+    }
+
+    async fn update_execution_metadata(
+        &self,
+        request: UpdateExecutionMetadataRequest,
+    ) -> Result<UpdateExecutionMetadataResponse, RunCacheServiceError> {
+        self.with_retry(|| async {
+            let request = self.attach(Request::new(request.clone())).await?;
+            self.response(
+                self.execution
+                    .clone()
+                    .update_execution_metadata(request)
+                    .await,
+            )
+        })
+        .await
+    }
+
+    async fn extract_table_references(
+        &self,
+        request: ExtractTableReferencesRequest,
+    ) -> Result<ExtractTableReferencesResponse, RunCacheServiceError> {
+        self.with_retry(|| async {
+            let request = self.attach(Request::new(request.clone())).await?;
+            self.response(
+                self.sql_analysis
+                    .clone()
+                    .extract_table_references(request)
                     .await,
             )
         })
@@ -914,7 +1055,7 @@ mod tests {
             oauth_client_secret: None,
             oauth_token_url: DEFAULT_OAUTH_TOKEN_URL.to_string(),
             oauth_auth_url: DEFAULT_OAUTH_AUTH_URL.to_string(),
-            timeout: Duration::from_secs(60),
+            timeout: Duration::from_secs(30),
             ..RunCacheServiceConfig::disabled()
         };
 
@@ -979,6 +1120,7 @@ mod tests {
         let channel = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
         GrpcRunCacheServiceClient {
             sql: SqlClient::new(channel.clone()),
+            sql_analysis: SqlAnalysisClient::new(channel.clone()),
             clone: clone_client::CloneClient::new(channel.clone()),
             execution: ExecutionClient::new(channel.clone()),
             client_telemetry: ClientTelemetryClient::new(channel.clone()),
@@ -988,9 +1130,97 @@ mod tests {
             auth: RunCacheAuth::None,
             metadata: RunCacheClientMetadata::default(),
             disabled: Arc::new(AtomicBool::new(false)),
+            breaker: Arc::new(FailureBreaker::new(3, Duration::ZERO)),
             max_attempts,
             initial_backoff: Duration::ZERO,
         }
+    }
+
+    #[test]
+    fn counts_as_unavailable_classification() {
+        let rpc = |s: tonic::Status| RunCacheServiceError::Rpc(s);
+        assert!(rpc(tonic::Status::unavailable("x")).counts_as_unavailable());
+        assert!(rpc(tonic::Status::deadline_exceeded("x")).counts_as_unavailable());
+        assert!(rpc(tonic::Status::unknown("transport error")).counts_as_unavailable());
+        assert!(rpc(tonic::Status::cancelled("Timeout expired")).counts_as_unavailable());
+        assert!(!rpc(tonic::Status::cancelled("client went away")).counts_as_unavailable());
+        assert!(!rpc(tonic::Status::internal("boom")).counts_as_unavailable());
+        assert!(!RunCacheServiceError::Disabled.counts_as_unavailable());
+    }
+
+    #[dbt_runtime::test]
+    async fn retried_call_counts_as_one_failure_and_trips_after_three() {
+        let client = lazy_test_client(3);
+        for i in 0..3 {
+            assert!(!client.is_disabled(), "disabled early at call {i}");
+            let mut attempts = 0;
+            let result: Result<(), _> = client
+                .with_retry(|| {
+                    attempts += 1;
+                    async {
+                        Err(RunCacheServiceError::Rpc(tonic::Status::unavailable(
+                            "down",
+                        )))
+                    }
+                })
+                .await;
+            assert!(matches!(result, Err(RunCacheServiceError::Rpc(_))));
+            assert_eq!(attempts, 3);
+        }
+        assert!(client.is_disabled());
+        assert!(matches!(
+            client.before_request(),
+            Err(RunCacheServiceError::Disabled)
+        ));
+    }
+
+    #[dbt_runtime::test]
+    async fn disabled_results_and_other_errors_do_not_count() {
+        let client = lazy_test_client(1);
+        for _ in 0..5 {
+            let _: Result<(), _> = client
+                .observed(async { Err(RunCacheServiceError::Disabled) })
+                .await;
+            let _: Result<(), _> = client
+                .observed(async { Err(RunCacheServiceError::Rpc(tonic::Status::internal("x"))) })
+                .await;
+        }
+        assert!(!client.is_disabled());
+    }
+
+    #[dbt_runtime::test]
+    async fn unauthenticated_still_disables_on_first_error() {
+        let client = lazy_test_client(1);
+        let _ = client.after_request::<()>(Err(RunCacheServiceError::Rpc(
+            tonic::Status::unauthenticated("no"),
+        )));
+        assert!(client.is_disabled());
+    }
+
+    #[dbt_runtime::test]
+    async fn real_client_timeout_counts_as_unavailable() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _hold = tokio::spawn(async move {
+            let mut conns = Vec::new();
+            while let Ok((conn, _)) = listener.accept().await {
+                conns.push(conn);
+            }
+        });
+        let channel = Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .timeout(Duration::from_millis(100))
+            .connect_lazy();
+        let status = ClientValidationClient::new(channel)
+            .validate_client_version(Request::new(ValidateClientVersionRequest {
+                dbt_run_cache_version: "x".to_string(),
+            }))
+            .await
+            .unwrap_err();
+        assert!(
+            RunCacheServiceError::Rpc(status.clone()).counts_as_unavailable(),
+            "unexpected status: {status:?}"
+        );
     }
 
     #[dbt_runtime::test]

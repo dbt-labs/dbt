@@ -10,18 +10,19 @@ use dbt_common::FsResult;
 use dbt_common::cancellation::CancellationToken;
 use dbt_common::io_args::ReplayMode;
 use dbt_schema_store::SchemaStoreTrait;
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::InternalDbtNodeAttributes;
-use dbt_schemas::schemas::ResolvedCloudConfig;
 use dbt_schemas::schemas::common::ResolvedQuoting;
 use dbt_schemas::schemas::project::QueryComment;
 use dbt_schemas::schemas::relations::base::BaseRelation;
+use dbt_schemas_core::dbt_cloud::ResolvedCloudConfig;
+use dbt_schemas_core::dbt_types::RelationType;
 use minijinja::Value;
 
 use crate::Adapter;
 use crate::AdapterEngine;
 use crate::cache::RelationCache;
 use crate::engine::AdbcEngine;
+use crate::engine::RecordReplayEngine;
 use crate::engine::query_comment::QueryCommentConfig;
 use crate::relation::do_create_relation;
 use crate::sql_types::TypeOpsFactory;
@@ -46,10 +47,11 @@ pub fn backend_of(adapter_type: AdapterType) -> Backend {
         AdapterType::GizmoSQL => Backend::GizmoSQL,
         AdapterType::Starburst => todo!("Starburst"),
         AdapterType::Athena => Backend::Athena,
-        AdapterType::Trino => todo!("Trino"),
+        AdapterType::Trino => Backend::Trino,
         AdapterType::Dremio => todo!("Dremio"),
         AdapterType::Oracle => todo!("Oracle"),
         AdapterType::Datafusion => todo!("Datafusion"),
+        AdapterType::MotherDuck => Backend::MotherDuck,
     }
 }
 
@@ -92,6 +94,7 @@ impl DefaultAdapterFactory {
         adapter_type: AdapterType,
         adapter_config: AdapterConfig,
         type_ops_factory: Arc<dyn TypeOpsFactory>,
+        replay_mode: Option<&ReplayMode>,
         quoting: ResolvedQuoting,
         query_comment: Option<QueryComment>,
         behavior_flag_overrides: BTreeMap<String, bool>,
@@ -103,12 +106,26 @@ impl DefaultAdapterFactory {
         let stmt_splitter = self.stmt_splitter();
         let type_ops = type_ops_factory.create(adapter_type);
         let relation_cache = Arc::new(RelationCache::default());
-
-        let query_comment =
-            QueryCommentConfig::from_query_comment(query_comment, adapter_type, true, cloud_config);
         let dbt_cloud_project_id = cloud_config.and_then(|c| c.project_id.clone());
 
-        let engine = Arc::new(AdbcEngine::new(
+        let query_comment = match replay_mode {
+            Some(ReplayMode::FsReplay(_) | ReplayMode::FsRecord(_)) => {
+                QueryCommentConfig::from_query_comment(
+                    query_comment,
+                    adapter_type,
+                    false,
+                    cloud_config,
+                )
+            }
+            _ => QueryCommentConfig::from_query_comment(
+                query_comment,
+                adapter_type,
+                true,
+                cloud_config,
+            ),
+        };
+
+        let inner = Arc::new(AdbcEngine::new(
             adapter_type,
             auth,
             adapter_config,
@@ -121,6 +138,16 @@ impl DefaultAdapterFactory {
             threads,
             dbt_cloud_project_id,
         ));
+
+        let engine: Arc<dyn AdapterEngine> = match replay_mode {
+            Some(ReplayMode::FsReplay(path)) => {
+                Arc::new(RecordReplayEngine::replay(inner, path.clone(), None))
+            }
+            Some(ReplayMode::FsRecord(path)) => {
+                Arc::new(RecordReplayEngine::record(inner, path.clone()))
+            }
+            _ => inner,
+        };
         Ok(engine)
     }
 }
@@ -131,7 +158,7 @@ impl AdapterFactory for DefaultAdapterFactory {
         adapter_type: AdapterType,
         config: dbt_yaml::Mapping,
         type_ops_factory: Arc<dyn TypeOpsFactory>,
-        _replay_mode: Option<ReplayMode>,
+        replay_mode: Option<ReplayMode>,
         flags: BTreeMap<String, Value>,
         schema_cache: Option<Arc<dyn SchemaStoreTrait>>,
         quoting: ResolvedQuoting,
@@ -142,24 +169,13 @@ impl AdapterFactory for DefaultAdapterFactory {
     ) -> FsResult<Arc<Adapter>> {
         let adapter_config = AdapterConfig::new(config);
 
-        let behavior_flag_overrides = flags
-            .iter()
-            .map(|(key, value)| {
-                let bool_val = if value.is_true() {
-                    true
-                } else if let Some(s) = value.as_str() {
-                    s == "true" || s.parse::<bool>().unwrap_or(false)
-                } else {
-                    false
-                };
-                (key.clone(), bool_val)
-            })
-            .collect::<BTreeMap<_, _>>();
+        let behavior_flag_overrides = dbt_adapter_engine::behavior::overrides_from_flags(&flags);
 
         let engine = self.create_engine(
             adapter_type,
             AdapterConfig::new(adapter_config.repr().clone()),
             type_ops_factory,
+            replay_mode.as_ref(),
             quoting,
             query_comment,
             behavior_flag_overrides,
@@ -182,8 +198,8 @@ impl AdapterFactory for DefaultAdapterFactory {
         node: &dyn InternalDbtNodeAttributes,
         adapter_type: AdapterType,
     ) -> Result<Box<dyn BaseRelation>, minijinja::Error> {
-        let database = node.database();
-        let schema = node.schema();
+        let database = node.database().to_string();
+        let schema = node.schema().to_string();
         let identifier = node.base().alias.clone();
         let relation_type = RelationType::from(node.materialized());
         let custom_quoting = node.quoting();

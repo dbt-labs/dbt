@@ -31,12 +31,12 @@ dbt-jinja-ctx = { workspace = true }
 dbt-jinja-filters = { workspace = true }
 dbt-jinja-vars = { workspace = true }
 dbt-schemas = { workspace = true }
+dbt-schemas-core = { workspace = true }
 dbt-telemetry = { workspace = true }
 
 arrow = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }
-dashmap = { workspace = true }
 dbt-yaml = { workspace = true }
 indexmap = { workspace = true, features = ["serde"] }
 itertools = { workspace = true }

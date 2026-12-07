@@ -194,7 +194,7 @@ fn as_auth_type(value: FieldValue) -> Option<String> {
     }
 }
 
-pub fn setup_gizmosql_profile(
+pub(crate) fn setup_gizmosql_profile(
     existing_config: Option<&GizmoSQLDbConfig>,
 ) -> FsResult<Box<GizmoSQLDbConfig>> {
     let default_config = GizmoSQLDbConfig::default();

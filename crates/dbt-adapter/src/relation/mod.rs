@@ -15,6 +15,7 @@ mod relation_impl;
 pub use relation_impl::{Relation, RelationStatic};
 
 mod relation_object;
+pub use relation_object::apply_clickhouse_node_config;
 pub use relation_object::{
     RelationObject, StaticBaseRelation, StaticBaseRelationObject, canonical_relation_parts,
     create_relation, create_relation_from_node, create_relation_from_source, do_create_relation,
@@ -30,11 +31,9 @@ pub(crate) mod test_helpers;
 #[cfg(test)]
 mod tests {
     use chrono::{DateTime, NaiveDate, Utc};
-    use dbt_schemas::dbt_types::RelationType;
-    use dbt_schemas::{
-        filter::{RunFilter, Sample},
-        schemas::{common::ResolvedQuoting, relations::base::BaseRelation as _},
-    };
+    use dbt_schemas::schemas::{common::ResolvedQuoting, relations::base::BaseRelation as _};
+    use dbt_schemas_core::dbt_types::RelationType;
+    use dbt_schemas_core::filter::{RunFilter, Sample};
 
     use crate::AdapterType;
 
@@ -65,6 +64,7 @@ mod tests {
 
         let run_filter = RunFilter {
             empty: false,
+            empty_marker: false,
             sample: Some(sample),
         };
         let event_time = Some("created_at".to_string());
@@ -101,6 +101,7 @@ mod tests {
 
         let run_filter = RunFilter {
             empty: false,
+            empty_marker: false,
             sample: Some(Sample {
                 start: Some(DateTime::<Utc>::from_naive_utc_and_offset(start, Utc)),
                 end: Some(DateTime::<Utc>::from_naive_utc_and_offset(end, Utc)),
@@ -144,6 +145,7 @@ mod tests {
 
         let run_filter = RunFilter {
             empty: false,
+            empty_marker: false,
             sample: Some(sample),
         };
         let event_time = Some("created_at".to_string());
@@ -181,6 +183,7 @@ mod tests {
 
         let run_filter = RunFilter {
             empty: false,
+            empty_marker: false,
             sample: Some(sample),
         };
         let event_time = Some("created_at".to_string());
@@ -218,6 +221,7 @@ mod tests {
 
         let run_filter = RunFilter {
             empty: false,
+            empty_marker: false,
             sample: Some(sample),
         };
         let event_time = Some("created_at".to_string());
@@ -276,6 +280,7 @@ mod tests {
 
         let run_filter = RunFilter {
             empty: false,
+            empty_marker: false,
             sample: Some(sample),
         };
         let event_time = Some("created_at".to_string());

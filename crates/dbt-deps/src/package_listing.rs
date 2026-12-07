@@ -10,8 +10,8 @@ use dbt_common::{FsError, tracing::dbt_emit::emit_info_log_message};
 use dbt_jinja_utils::{
     jinja_environment::JinjaEnv, phases::load::LoadContext, serde::into_typed_with_jinja,
 };
-use dbt_schemas::schemas::ResolvedCloudConfig;
-use dbt_schemas::schemas::packages::{
+use dbt_schemas_core::dbt_cloud::ResolvedCloudConfig;
+use dbt_schemas_core::packages::{
     DbtPackageEntry, DbtPackages, DbtPackagesLock, GitPackage, HubPackage, LocalPackage,
     PrivatePackage, PrivatePackageProvider, TarballPackage,
 };
@@ -303,7 +303,7 @@ impl<'a> PackageListing<'a> {
                     Entry::Vacant(entry) => {
                         entry.insert(UnpinnedPackage::Local(LocalUnpinnedPackage {
                             local: full_path,
-                            name: Some(dbt_project.name),
+                            name: dbt_project.name,
                         }));
                     }
                 }
@@ -507,7 +507,7 @@ impl<'a> PackageListing<'a> {
                 )?;
             }
             UnpinnedPackage::Local(local_package) => {
-                let pinned_package = LocalPinnedPackage::try_from(local_package.clone())?;
+                let pinned_package = LocalPinnedPackage::from(local_package.clone());
                 if let Some(existing_local_unpinned_package) =
                     self.packages.get_mut(&pinned_package.name)
                 {
@@ -537,7 +537,7 @@ impl<'a> PackageListing<'a> {
                         pinned_package.name.to_string(),
                         UnpinnedPackage::Local(LocalUnpinnedPackage {
                             local: pinned_package.local,
-                            name: Some(pinned_package.name.clone()),
+                            name: pinned_package.name.clone(),
                         }),
                     );
                 }
@@ -767,7 +767,7 @@ mod tests {
         use super::*;
         use async_trait::async_trait;
         use dbt_jinja_utils::phases::load::init::initialize_load_profile_jinja_environment;
-        use dbt_schemas::schemas::packages::{DbtPackageLock, PrivatePackageLock};
+        use dbt_schemas_core::packages::{DbtPackageLock, PrivatePackageLock};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         /// Fake [`PrivatePackageResolver`] used to test batching behavior

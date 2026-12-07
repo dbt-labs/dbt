@@ -5,10 +5,10 @@
     the dbt client's machine, and grants are not supported.
 #}
 
-{#-- Seeds: `duckdb__load_csv_rows` fast-paths through `COPY ... FROM '<local
-     seed file>'`, which only works when DuckDB runs in-process. The GizmoSQL
-     server has no access to the client's filesystem, so use the default
-     batched `insert ... values` loader instead. --#}
+{#-- Seeds: `duckdb__load_csv_rows` loads through `adapter.load_dataframe` or a
+     `COPY ... FROM '<local seed file>'`, neither of which reaches a GizmoSQL
+     server, which cannot read the client's files. Use the default batched
+     `insert ... values` loader instead. --#}
 {% macro gizmosql__load_csv_rows(model, agate_table) %}
     {{ return(default__load_csv_rows(model, agate_table)) }}
 {% endmacro %}
@@ -18,10 +18,4 @@
     {% if grant_config %}
       {{ adapter.warn_once('Grants for relations are not supported by GizmoSQL') }}
     {% endif %}
-{% endmacro %}
-
-{#-- `duckdb__get_binding_char` reaches into a DuckDB-only adapter method. dbt v2
-     inlines seed values as SQL literals, splitting on the `%s` placeholder. --#}
-{% macro gizmosql__get_binding_char() %}
-  {{ return('%s') }}
 {% endmacro %}

@@ -10,14 +10,15 @@ mod config;
 // Database-specific auth implementations
 mod athena;
 mod bigquery;
+#[cfg(test)]
+mod bridge;
 mod clickhouse;
 mod databricks;
 mod duckdb;
 mod exasol;
-#[cfg(test)]
-mod flock;
 mod gizmosql;
 mod lake_compute;
+mod motherduck;
 mod postgres;
 mod redshift;
 mod salesforce;
@@ -28,7 +29,9 @@ mod sqlserver;
 mod test_options;
 
 pub use config::AdapterConfig;
-pub use duckdb::init::{DuckDbTarget, generate_duckdb_init_sql};
+pub use duckdb::init::{
+    DuckDbTarget, Settings as DuckDbSettings, generate_duckdb_init_sql, motherduck_saas_mode_query,
+};
 
 pub trait AuthWarningPrinter: Send + Sync {
     fn warn(&self, message: &str);
@@ -47,6 +50,11 @@ pub trait Auth: Send + Sync {
 
     /// Configure the XDBC database builder.
     fn configure(&self, config: &AdapterConfig) -> Result<database::Builder, AuthError>;
+
+    /// Whether connecting with `config` waits on the user at the terminal. Defaults to `false`.
+    fn is_interactive_auth(&self, _config: &AdapterConfig) -> bool {
+        false
+    }
 }
 
 /// Macro used to structure the AdapterConfig -> database::Builder pipeline
@@ -88,6 +96,8 @@ pub fn auth_for_backend_with_warnings(
         Backend::ClickHouse => Box::new(clickhouse::ClickHouseAuth::new(warning_printer)),
         Backend::Athena => Box::new(athena::AthenaAuth::new(warning_printer)),
         Backend::Exasol => Box::new(exasol::ExasolAuth::new(warning_printer)),
+        Backend::Trino => unimplemented!("trino backend authentication"),
+        Backend::MotherDuck => Box::new(motherduck::MotherDuckAuth::new(warning_printer)),
         Backend::GizmoSQL => Box::new(gizmosql::GizmoSQLAuth::new(warning_printer)),
         Backend::Generic { .. } => unimplemented!("generic backend authentication"),
     }

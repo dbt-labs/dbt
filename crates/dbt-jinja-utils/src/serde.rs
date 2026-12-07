@@ -81,9 +81,12 @@ use dbt_common::{
     tokiofs,
     tracing::dbt_emit::{emit_strict_parse_error, emit_warn_log_from_fs_error},
 };
-use dbt_schemas::schemas::serde::yaml_to_fs_error;
-use dbt_yaml::Value;
-use minijinja::{constants::CURRENT_SPAN, listener::RenderingEventListener};
+use dbt_schemas::schemas::serde::{into_typed_dyn, yaml_to_fs_error};
+use dbt_yaml::{
+    Value,
+    value::{FieldTransformer, UnusedKeyCallback},
+};
+use minijinja::{constants::CURRENT_SPAN, listener::RenderingEventListener, value::OverlayMap};
 use regex::Regex;
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -94,6 +97,9 @@ use crate::{
 };
 
 pub use dbt_common::serde_utils::Omissible;
+
+/// Deserializes a whole `dbt_project.yml`
+pub mod project;
 
 /// Deserializes a YAML file into a `Value`, using the file's absolute path for error reporting.
 ///
@@ -135,21 +141,30 @@ pub trait MinijinjaContext: Serialize {
     fn with_yaml_span(&self, span: &dbt_yaml::Span) -> Option<Box<Self>>;
 }
 
+fn current_span_value(span: &dbt_yaml::Span) -> minijinja::Value {
+    minijinja::Value::from_serialize(minijinja::compiler::tokens::Span {
+        start_line: span.start.line() as u32,
+        start_col: span.start.column() as u32,
+        start_offset: span.start.index() as u32,
+        end_line: span.end.line() as u32,
+        end_col: span.end.column() as u32,
+        end_offset: span.end.index() as u32,
+    })
+}
+
 impl MinijinjaContext for BTreeMap<String, minijinja::Value> {
     fn with_yaml_span(&self, span: &dbt_yaml::Span) -> Option<Box<Self>> {
         let mut ctx = self.clone();
-        let minijinja_span = minijinja::compiler::tokens::Span {
-            start_line: span.start.line() as u32,
-            start_col: span.start.column() as u32,
-            start_offset: span.start.index() as u32,
-            end_line: span.end.line() as u32,
-            end_col: span.end.column() as u32,
-            end_offset: span.end.index() as u32,
-        };
-        ctx.insert(
-            CURRENT_SPAN.to_string(),
-            minijinja::Value::from_serialize(minijinja_span),
-        );
+        ctx.insert(CURRENT_SPAN.to_string(), current_span_value(span));
+        Some(Box::new(ctx))
+    }
+}
+
+/// Layers the span over the overlay's base instead of copying the base.
+impl MinijinjaContext for OverlayMap {
+    fn with_yaml_span(&self, span: &dbt_yaml::Span) -> Option<Box<Self>> {
+        let mut ctx = self.clone();
+        ctx.insert(CURRENT_SPAN, current_span_value(span));
         Some(Box::new(ctx))
     }
 }
@@ -184,20 +199,51 @@ where
     T: DeserializeOwned,
     S: MinijinjaContext,
 {
+    into_typed_with_jinja_using(
+        value,
+        should_render_secrets,
+        env,
+        ctx,
+        listeners,
+        dependency_package_name,
+        show_errors_or_warnings,
+        into_typed_dyn::<T>,
+    )
+}
+
+/// The body of [`into_typed_with_jinja`] and
+/// [`project::into_dbt_project_with_jinja`], which differ only in the `typer`
+/// they pass.
+fn into_typed_with_jinja_using<T, S>(
+    value: Value,
+    should_render_secrets: bool,
+    env: &JinjaEnv,
+    ctx: &S,
+    listeners: &[Rc<dyn RenderingEventListener>],
+    dependency_package_name: Option<&str>,
+    show_errors_or_warnings: bool,
+    typer: Typer<T>,
+) -> FsResult<T>
+where
+    S: MinijinjaContext,
+{
     let (res, diagnostics) =
-        into_typed_with_jinja_error(value, should_render_secrets, env, ctx, listeners)?;
+        into_typed_with_jinja_error(value, should_render_secrets, env, ctx, listeners, typer)?;
 
     if show_errors_or_warnings {
-        for warning in diagnostics.typechecking {
-            emit_warn_log_from_fs_error(warning);
-        }
-        for error in diagnostics.recovered {
-            emit_strict_parse_error(error, dependency_package_name);
-        }
+        diagnostics.emit(dependency_package_name);
     }
 
     Ok(res)
 }
+
+/// The last step of every `into_typed_*` function: builds a `T` from a `Value`.
+/// [`into_typed_dyn`] is the one for any `Deserialize` type.
+type Typer<T> = for<'u, 'f> fn(
+    Value,
+    UnusedKeyCallback<'u>,
+    FieldTransformer<'f>,
+) -> Result<T, dbt_yaml::Error>;
 
 /// Renders a Yaml `Value` containing Jinja expressions into a target
 /// `Deserialize` type T.
@@ -218,8 +264,14 @@ where
     T: DeserializeOwned,
     S: MinijinjaContext,
 {
-    let (res, diagnostics) =
-        into_typed_with_jinja_error(value, should_render_secrets, env, ctx, listeners)?;
+    let (res, diagnostics) = into_typed_with_jinja_error(
+        value,
+        should_render_secrets,
+        env,
+        ctx,
+        listeners,
+        into_typed_dyn::<T>,
+    )?;
 
     for warning in diagnostics.typechecking {
         emit_warn_log_from_fs_error(warning);
@@ -243,7 +295,7 @@ pub fn into_typed_with_error<T>(
 where
     T: DeserializeOwned,
 {
-    let (res, errors) = into_typed_internal(value, |_value| Ok(None))?;
+    let (res, errors) = into_typed_internal(value, |_value| Ok(None), into_typed_dyn::<T>)?;
 
     if show_errors_or_warnings {
         for error in errors {
@@ -279,7 +331,7 @@ where
     // Use the identity transform for the 'raw' version of this function.
     let expand_jinja = |_: &Value| Ok(None);
 
-    let (res, errors) = into_typed_internal(value, expand_jinja)?;
+    let (res, errors) = into_typed_internal(value, expand_jinja, into_typed_dyn::<T>)?;
 
     if show_errors_or_warnings {
         for error in errors {
@@ -368,30 +420,24 @@ fn into_typed_with_jinja_error<T, S>(
     env: &JinjaEnv,
     ctx: &S,
     listeners: &[Rc<dyn RenderingEventListener>],
+    typer: Typer<T>,
 ) -> FsResult<(T, JinjaDiagnostics)>
 where
-    T: DeserializeOwned,
     S: MinijinjaContext,
 {
     let mut typechecking = Vec::new();
     let jinja_renderer = |value: &Value| match value {
         Value::String(s, yaml_span) => {
-            let updated_ctx = ctx.with_yaml_span(yaml_span);
-            let ctx = if let Some(ctx) = &updated_ctx {
-                ctx
-            } else {
-                ctx
-            };
-            let (expanded, diagnostics) =
+            let (rendered, diagnostics) =
                 render_jinja_str(s, should_render_secrets, env, ctx, listeners, yaml_span)
                     .map_err(|e| e.with_location(yaml_span.clone()))?;
             typechecking.extend(diagnostics);
-            Ok(Some(expanded.with_span(yaml_span.clone())))
+            Ok(rendered.map(|rendered| rendered.with_span(yaml_span.clone())))
         }
         _ => Ok(None),
     };
 
-    let (res, recovered) = into_typed_internal(value, jinja_renderer)?;
+    let (res, recovered) = into_typed_internal(value, jinja_renderer, typer)?;
     Ok((
         res,
         JinjaDiagnostics {
@@ -406,26 +452,44 @@ struct JinjaDiagnostics {
     recovered: Vec<FsError>,
 }
 
-fn into_typed_internal<T, F>(value: Value, transform: F) -> FsResult<(T, Vec<FsError>)>
+impl JinjaDiagnostics {
+    fn emit(self, dependency_package_name: Option<&str>) {
+        for warning in self.typechecking {
+            emit_warn_log_from_fs_error(warning);
+        }
+        for error in self.recovered {
+            emit_strict_parse_error(error, dependency_package_name);
+        }
+    }
+}
+
+fn into_typed_internal<T, F>(
+    value: Value,
+    mut transform: F,
+    typer: Typer<T>,
+) -> FsResult<(T, Vec<FsError>)>
 where
-    T: DeserializeOwned,
     F: FnMut(&Value) -> Result<Option<Value>, Box<dyn std::error::Error + 'static + Send + Sync>>,
 {
     let mut warnings: Vec<FsError> = Vec::new();
-    let warn_unused_keys = |path: dbt_yaml::path::Path, key: &Value, _: &Value| {
-        let key_repr = dbt_yaml::to_string(key).unwrap_or_else(|_| "<opaque>".to_string());
-        let path = strip_dunder_fields_from_path(&path.to_string());
-        warnings.push(*fs_err!(
-            code => ErrorCode::UnusedConfigKey,
-            loc => key.span().clone(),
-            "Ignored unexpected key `{:?}`. YAML path: `{}`.", key_repr.trim(), path
-        ))
+    let mut warn_unused_keys = |path: dbt_yaml::path::Path, key: &Value, _: &Value| {
+        warnings.push(*unused_key_error(key, &path.to_string()))
     };
 
-    let res = value
-        .into_typed(warn_unused_keys, transform)
+    let res = typer(value, &mut warn_unused_keys, &mut transform)
         .map_err(|e| yaml_to_fs_error(e, None))?;
     Ok((res, warnings))
+}
+
+/// The error for the key `key` at the YAML path `path`, which nothing reads.
+pub fn unused_key_error(key: &Value, path: &str) -> Box<FsError> {
+    let key_repr = dbt_yaml::to_string(key).unwrap_or_else(|_| "<opaque>".to_string());
+    let path = strip_dunder_fields_from_path(path);
+    fs_err!(
+        code => ErrorCode::UnusedConfigKey,
+        loc => key.span().clone(),
+        "Ignored unexpected key `{:?}`. YAML path: `{}`.", key_repr.trim(), path
+    )
 }
 
 /// Strips any dunder fields (fields of the form `__<something>__`) from a dot-separated path string.
@@ -441,24 +505,29 @@ pub fn strip_dunder_fields_from_path(path: &str) -> String {
 }
 
 /// Render a Jinja expression to a Value
-fn render_jinja_str<S: Serialize>(
+///
+/// Returns `None` if the string renders to itself, so the caller can keep the original value.
+fn render_jinja_str<S: MinijinjaContext>(
     s: &str,
     should_render_secrets: bool,
     env: &JinjaEnv,
     ctx: &S,
     listeners: &[Rc<dyn RenderingEventListener>],
     yaml_span: &dbt_yaml::Span,
-) -> FsResult<(Value, Vec<FsError>)> {
-    // Fast path: if string contains no Jinja control characters, return as-is
+) -> FsResult<(Option<Value>, Vec<FsError>)> {
+    // Fast path: a string without Jinja control characters needs no context and has no
+    // diagnostics, so only its secrets are rendered.
     // Reference: https://github.com/dbt-labs/dbt-mantle/blob/main/core/dbt/clients/jinja.py#L139
     if !RE_HAS_RENDER_CHARS.is_match(s) {
-        let result = if should_render_secrets {
-            render_secrets(s.to_string())?
+        let rendered = if should_render_secrets {
+            render_secrets(s)?.map(Value::string)
         } else {
-            s.to_string()
+            None
         };
-        return Ok((Value::string(result), Vec::new()));
+        return Ok((rendered, Vec::new()));
     }
+    let ctx_with_span = ctx.with_yaml_span(yaml_span);
+    let ctx = ctx_with_span.as_deref().unwrap_or(ctx);
     if let Some(body) = single_expression_body(s) {
         let compiled = env.compile_expression(body)?;
 
@@ -477,12 +546,13 @@ fn render_jinja_str<S: Serialize>(
             )
         })?;
         let val = match val {
-            Value::String(s, span) if should_render_secrets => {
-                Value::string(render_secrets(s)?).with_span(span)
-            }
+            Value::String(s, span) if should_render_secrets => match render_secrets(&s)? {
+                Some(rendered) => Value::string(rendered).with_span(span),
+                None => Value::String(s, span),
+            },
             _ => val,
         };
-        Ok((val, diagnostics))
+        Ok((Some(val), diagnostics))
     // Otherwise, process the entire string through Jinja
     } else {
         // Compile template and perform typechecking
@@ -495,12 +565,12 @@ fn render_jinja_str<S: Serialize>(
 
         let compiled = env.render_str(s, ctx, listeners)?;
         let compiled = if should_render_secrets {
-            render_secrets(compiled)?
+            render_secrets(&compiled)?.unwrap_or(compiled)
         } else {
             compiled
         };
 
-        Ok((Value::string(compiled), diagnostics))
+        Ok((Some(Value::string(compiled)), diagnostics))
     }
 }
 
@@ -509,7 +579,7 @@ fn perform_typecheck<F>(env: &JinjaEnv, yaml_span: &dbt_yaml::Span, typecheck_fn
 where
     F: FnOnce(
         std::sync::Arc<minijinja::compiler::typecheck::FunctionRegistry>,
-        std::sync::Arc<dashmap::DashMap<String, minijinja::Type>>,
+        std::sync::Arc<minijinja::TypeRegistry>,
         Rc<dyn minijinja::TypecheckingEventListener>,
         BTreeMap<String, minijinja::Value>,
     ) -> FsResult<()>,
@@ -555,6 +625,15 @@ where
             });
         typecheck_resolved_context
             .insert("DBT_AND_ADAPTERS_NAMESPACE".to_string(), dbt_and_adapters);
+        if let Some(dialect) = env.env.get_dialect().cloned() {
+            typecheck_resolved_context.insert(minijinja::constants::DIALECT.to_string(), dialect);
+        }
+        if let Some(registry) = env.env.get_macro_namespace_registry() {
+            typecheck_resolved_context.insert(
+                minijinja::constants::MACRO_NAMESPACE_REGISTRY.to_string(),
+                minijinja::Value::from_dyn_object(registry),
+            );
+        }
 
         // Perform typecheck (ignore fatal errors and return reported diagnostics)
         let _ = typecheck_fn(

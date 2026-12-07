@@ -84,6 +84,14 @@ impl ColTy {
     }
 }
 
+/// A foreign key over several columns: each `(column, target column)` pair in
+/// `on` joins a column of the declaring table to a column of `table`.
+pub struct CompositeRef {
+    /// Qualified name of the referenced table, such as `dbt.node_columns`.
+    pub table: &'static str,
+    pub on: &'static [(&'static str, &'static str)],
+}
+
 /// One output column.
 pub struct ColSpec {
     /// Name in the information schema.
@@ -92,6 +100,51 @@ pub struct ColSpec {
     pub src: &'static str,
     /// Set only for columns with no source; such columns are null-filled.
     pub ty: Option<ColTy>,
+    /// Part of the table's logical primary key. Documentation only: nothing
+    /// enforces it, and the writer and views ignore it.
+    pub pk: bool,
+    /// Logical foreign keys, as `(table, column)` pairs with a qualified table
+    /// name such as `dbt.dag_nodes`. A list so a column can name more than one
+    /// target. Documentation only.
+    pub refs: &'static [(&'static str, &'static str)],
+    /// The references do not always resolve to a row, even when the target
+    /// column is a whole key. Drawn as a dashed line. Documentation only.
+    pub loose: bool,
+    /// Logical foreign keys that span several columns of this table. Declared
+    /// on one of the columns involved. Documentation only.
+    pub composite: &'static [CompositeRef],
+    /// The first element of the list column `src`, or null for an empty list.
+    pub first: bool,
+}
+
+impl ColSpec {
+    /// Marks the column as part of the table's logical primary key.
+    pub const fn pk(mut self) -> Self {
+        self.pk = true;
+        self
+    }
+
+    /// Marks the references as not always resolving. A reference whose target
+    /// column is not a whole key is dashed without this.
+    pub const fn loose(mut self) -> Self {
+        self.loose = true;
+        self
+    }
+
+    /// Declares foreign keys over several columns, this one among them.
+    pub const fn composite(mut self, composite: &'static [CompositeRef]) -> Self {
+        self.composite = composite;
+        self
+    }
+
+    /// Declares the logical foreign keys of the column.
+    ///
+    /// Takes a `'static` slice: a `const fn` cannot build one from its own
+    /// arguments. Use a named `const` when several columns share a list.
+    pub const fn refs(mut self, refs: &'static [(&'static str, &'static str)]) -> Self {
+        self.refs = refs;
+        self
+    }
 }
 
 /// One output table.
@@ -121,12 +174,26 @@ pub const fn c(out: &'static str) -> ColSpec {
         out,
         src: out,
         ty: None,
+        pk: false,
+        refs: &[],
+        loose: false,
+        composite: &[],
+        first: false,
     }
 }
 
 /// Renamed from `src`.
 pub const fn r(out: &'static str, src: &'static str) -> ColSpec {
-    ColSpec { out, src, ty: None }
+    ColSpec {
+        out,
+        src,
+        ty: None,
+        pk: false,
+        refs: &[],
+        loose: false,
+        composite: &[],
+        first: false,
+    }
 }
 
 /// Declared with a type but no source; emitted null-filled.
@@ -135,5 +202,24 @@ pub const fn n(out: &'static str, ty: ColTy) -> ColSpec {
         out,
         src: "",
         ty: Some(ty),
+        pk: false,
+        refs: &[],
+        loose: false,
+        composite: &[],
+        first: false,
+    }
+}
+
+/// The first element of the list column `src`.
+pub const fn first(out: &'static str, src: &'static str) -> ColSpec {
+    ColSpec {
+        out,
+        src,
+        ty: None,
+        pk: false,
+        refs: &[],
+        loose: false,
+        composite: &[],
+        first: true,
     }
 }
