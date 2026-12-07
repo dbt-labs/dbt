@@ -8,6 +8,7 @@ mod databricks_config;
 mod duckdb_config;
 mod exasol_config;
 mod fabric_config;
+mod gizmosql_config;
 mod postgres_config;
 mod redshift_config;
 mod snowflake_config;
@@ -137,6 +138,11 @@ impl ProfileSetup {
                     ErrorCode::UnsupportedFusionFeature,
                     "Interactive MotherDuck profile setup is not yet implemented."
                 ))
+            }
+            GizmoSQL => {
+                let c0 = unwrap_db_config!(GizmoSQL);
+                let c1 = gizmosql_config::setup_gizmosql_profile(c0.map(Box::as_ref))?;
+                Ok(DbConfig::GizmoSQL(c1))
             }
         }
     }

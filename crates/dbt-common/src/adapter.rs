@@ -15,7 +15,7 @@ pub fn dialect_of(adapter_type: AdapterType) -> Option<Dialect> {
         // falls back to Postgresql at the moment
         Salesforce => Dialect::Postgresql,
         // `LakeCompute` defines no dialect of its own, so it falls back to DuckDB's
-        DuckDB | LakeCompute | MotherDuck => Dialect::Duckdb,
+        DuckDB | LakeCompute | MotherDuck | GizmoSQL => Dialect::Duckdb,
         Trino => Dialect::Trino,
         _ => return None,
     };
@@ -46,10 +46,11 @@ mod tests {
                     | AdapterType::Salesforce
                     | AdapterType::LakeCompute
                     | AdapterType::MotherDuck
+                    | AdapterType::GizmoSQL
             ) {
                 // Postgres serializes as "postgres" but its dialect as "postgresql";
-                // Salesforce maps to Dialect::Postgresql, LakeCompute and MotherDuck to
-                // Dialect::Duckdb, so all diverge by design.
+                // Salesforce maps to Dialect::Postgresql, LakeCompute, MotherDuck and
+                // GizmoSQL to Dialect::Duckdb, so all diverge by design.
                 continue;
             }
             assert_eq!(

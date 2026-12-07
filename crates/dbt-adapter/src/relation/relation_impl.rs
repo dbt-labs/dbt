@@ -2916,6 +2916,11 @@ mod tests {
         }
 
         #[test]
+        fn gizmosql() {
+            assert_quoted_matches_v1(AdapterType::GizmoSQL);
+        }
+
+        #[test]
         fn lakecompute() {
             assert_quoted_matches_v1(AdapterType::LakeCompute);
         }

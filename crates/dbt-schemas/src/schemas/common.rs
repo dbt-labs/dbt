@@ -1090,6 +1090,14 @@ pub fn constraint_support(
         (MotherDuck, Check) => NotSupported,
         (MotherDuck, Custom) => NotSupported,
 
+        // GizmoSQL - follows DuckDB
+        (GizmoSQL, NotNull) => Enforced,
+        (GizmoSQL, ForeignKey) => Enforced,
+        (GizmoSQL, Unique) => NotEnforced,
+        (GizmoSQL, PrimaryKey) => NotEnforced,
+        (GizmoSQL, Check) => NotSupported,
+        (GizmoSQL, Custom) => NotSupported,
+
         // Fabric
         (Fabric, Check) => NotSupported,
         (Fabric, NotNull) => Enforced,

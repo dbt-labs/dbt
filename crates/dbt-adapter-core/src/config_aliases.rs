@@ -38,6 +38,15 @@ pub fn config_aliases(adapter_type: AdapterType) -> &'static [(&'static str, &'s
         | AdapterType::Spark
         | AdapterType::DuckDB
         | AdapterType::MotherDuck => &[],
+        // dbt-gizmosql 1.12.2, `dbt/adapters/gizmosql/connections.py`.
+        AdapterType::GizmoSQL => &[
+            ("catalog", "database"),
+            ("dbname", "database"),
+            ("pass", "password"),
+            ("user", "username"),
+            ("use_tls", "use_encryption"),
+            ("disable_certificate_verification", "tls_skip_verify"),
+        ],
         // TODO(fs#13424): `_ALIASES` not transcribed for this adapter -- its Python package was
         // not vendored in the local cache used to populate this map.
         AdapterType::Salesforce

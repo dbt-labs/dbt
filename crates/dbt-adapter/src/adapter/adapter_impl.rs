@@ -407,7 +407,7 @@ impl AdapterImpl {
                         DuckDB => {
                             Box::new(DuckDBMetadataAdapter::new(engine)) as Box<dyn MetadataAdapter>
                         }
-                        LakeCompute | MotherDuck => {
+                        LakeCompute | MotherDuck | GizmoSQL => {
                             Box::new(DuckDBMetadataAdapter::new(engine)) as Box<dyn MetadataAdapter>
                         }
                         Fabric => {
@@ -757,7 +757,7 @@ impl AdapterImpl {
         use DbtIncrementalStrategy::*;
 
         match self.adapter_type() {
-            Postgres | DuckDB | LakeCompute | MotherDuck => {
+            Postgres | DuckDB | LakeCompute | MotherDuck | GizmoSQL => {
                 &[Append, DeleteInsert, Merge, Microbatch]
             }
             Snowflake => &[Append, DeleteInsert, InsertOverwrite, Merge, Microbatch],
@@ -880,6 +880,7 @@ impl AdapterImpl {
             //   backslash-escape setting. The client-side splitter lexes `\'` as an escape,
             //   which DuckDB does not.
             Bigquery | DuckDB | LakeCompute | ClickHouse | MotherDuck => vec![sql],
+            GizmoSQL => splitter.split(sql, adapter_type),
             _ => splitter.split(sql, adapter_type),
         };
         // Filter out empty and comment-only statements.
@@ -1347,13 +1348,13 @@ impl AdapterImpl {
             Replay(
                 adapter_type @ (Postgres | Redshift | Salesforce | DuckDB | LakeCompute | Spark
                 | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-                | Datafusion | Dremio | Oracle | MotherDuck),
+                | Datafusion | Dremio | Oracle | MotherDuck | GizmoSQL),
                 _,
             )
             | Impl(
                 adapter_type @ (Postgres | Redshift | Salesforce | DuckDB | LakeCompute | Spark
                 | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-                | Datafusion | Dremio | Oracle | MotherDuck),
+                | Datafusion | Dremio | Oracle | MotherDuck | GizmoSQL),
                 _,
             ) => Err(AdapterError::new(
                 AdapterErrorKind::Internal,
@@ -1385,7 +1386,7 @@ impl AdapterImpl {
             }
             Snowflake | Databricks | Redshift | Spark | DuckDB | Postgres | Salesforce | Fabric
             | ClickHouse | Exasol | Athena | Starburst | Trino | Datafusion | Dremio | Oracle
-            | LakeCompute | Bigquery | MotherDuck => {
+            | LakeCompute | Bigquery | MotherDuck | GizmoSQL => {
                 use crate::macro_exec::execute_macro_wrapper;
                 use minijinja::value::{Kwargs, Value};
 
@@ -1536,7 +1537,7 @@ impl AdapterImpl {
                 }
                 Postgres => "nspname",
                 DuckDB => "schema_name",
-                LakeCompute | MotherDuck => "schema_name",
+                LakeCompute | MotherDuck | GizmoSQL => "schema_name",
                 Fabric => "schema",
                 // https://github.com/ClickHouse/dbt-clickhouse/blob/main/dbt/include/clickhouse/macros/adapters.sql
                 ClickHouse => "name",
@@ -1851,7 +1852,7 @@ impl AdapterImpl {
             }
             Postgres | Bigquery | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle | MotherDuck => {
+            | Datafusion | Dremio | Oracle | MotherDuck | GizmoSQL => {
                 let err = format!(
                     "describe_dynamic_table is not supported by the {} adapter",
                     adapter_type
@@ -1916,7 +1917,7 @@ impl AdapterImpl {
             }
             Postgres | Bigquery | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle | MotherDuck => {
+            | Datafusion | Dremio | Oracle | MotherDuck | GizmoSQL => {
                 let err = format!(
                     "describe_interactive_table is not supported by the {} adapter",
                     adapter_type
@@ -2176,6 +2177,16 @@ impl AdapterImpl {
                     Ok(None)
                 }
             },
+            GizmoSQL => match name {
+                "motherduck" => Ok(Some(false)),
+                _ => {
+                    emit_warn_log_message(
+                        ErrorCode::InvalidArgument,
+                        format!("Unrecognized feature: {name} for {} adapter", GizmoSQL),
+                    );
+                    Ok(None)
+                }
+            },
             // FIXME: may be dead code, kept for safety
             MotherDuck => match name {
                 "motherduck" => Ok(Some(true)),
@@ -2431,7 +2442,7 @@ impl AdapterImpl {
             // "macro does not exist" error
             Athena | ClickHouse | Datafusion | Dremio | DuckDB | LakeCompute | Exasol | Fabric
             | Oracle | Postgres | Redshift | Salesforce | Snowflake | Spark | Starburst | Trino
-            | MotherDuck => execute_macro(
+            | MotherDuck | GizmoSQL => execute_macro(
                 state,
                 &[RelationObject::new(relation.to_owned()).into_value()],
                 "get_columns_in_relation",
@@ -2728,7 +2739,7 @@ impl AdapterImpl {
             Impl(
                 Snowflake | Databricks | Redshift | Salesforce | Postgres | Spark | DuckDB
                 | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-                | Datafusion | Dremio | Oracle | MotherDuck,
+                | Datafusion | Dremio | Oracle | MotherDuck | GizmoSQL,
                 _,
             ) => {
                 // downcast relation
@@ -2779,7 +2790,7 @@ impl AdapterImpl {
             Impl(
                 Postgres | Bigquery | Databricks | Redshift | Spark | DuckDB | LakeCompute | Fabric
                 | ClickHouse | Exasol | Starburst | Athena | Trino | Datafusion | Dremio | Oracle
-                | MotherDuck,
+                | MotherDuck | GizmoSQL,
                 _,
             ) => {
                 if quote_config.unwrap_or(true) {
@@ -2924,7 +2935,10 @@ impl AdapterImpl {
             Replay(_, replay) => {
                 replay.replay_expand_target_column_types(state, from_relation, to_relation)
             }
-            Impl(Bigquery, _) | Impl(DuckDB, _) | Impl(LakeCompute, _) | Impl(MotherDuck, _) => {
+            Impl(Bigquery, _)
+            | Impl(DuckDB, _)
+            | Impl(LakeCompute, _)
+            | Impl(MotherDuck | GizmoSQL, _) => {
                 // This method is a noop for BigQuery and DuckDB.
                 // BigQuery: https://github.com/dbt-labs/dbt-adapters/blob/main/dbt-bigquery/src/dbt/adapters/bigquery/impl.py#L260-L261
                 // DuckDB: type widening (e.g. INT→BIGINT) is handled implicitly;
@@ -3083,7 +3097,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | Fabric | DuckDB
             | LakeCompute | ClickHouse | Exasol | Starburst | Athena | Trino | Datafusion
-            | Dremio | Oracle | MotherDuck => {
+            | Dremio | Oracle | MotherDuck | GizmoSQL => {
                 unimplemented!("only available with BigQuery adapter")
             }
         }
@@ -3128,7 +3142,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | Exasol | Starburst | Athena | Trino | Datafusion | Dremio
-            | Oracle | MotherDuck => {
+            | Oracle | MotherDuck | GizmoSQL => {
                 let mut result = vec![];
                 for (_, column) in columns_map {
                     let col_name = if column.quote.unwrap_or(false) {
@@ -3364,7 +3378,8 @@ impl AdapterImpl {
         }
 
         match self.adapter_type() {
-            Postgres | Bigquery | DuckDB | LakeCompute | Exasol | ClickHouse | MotherDuck => {
+            Postgres | Bigquery | DuckDB | LakeCompute | Exasol | ClickHouse | MotherDuck
+            | GizmoSQL => {
                 let grantee_cols = record_batch.column_values::<StringArray>("grantee")?;
                 let privilege_cols = record_batch.column_values::<StringArray>("privilege_type")?;
 
@@ -3589,7 +3604,7 @@ impl AdapterImpl {
             }
             Snowflake | Bigquery | Databricks | Spark | DuckDB | LakeCompute | Postgres
             | Salesforce | Fabric | ClickHouse | Exasol | Athena | Starburst | Trino
-            | Datafusion | Dremio | Oracle | MotherDuck => Err(AdapterError::new(
+            | Datafusion | Dremio | Oracle | MotherDuck | GizmoSQL => Err(AdapterError::new(
                 AdapterErrorKind::NotSupported,
                 "build_catalog_from_show_tables_and_svv_columns is only supported for Redshift",
             )),
@@ -3605,7 +3620,7 @@ impl AdapterImpl {
             Bigquery => nest_column_data_types(columns, constraints),
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle | MotherDuck => {
+            | Datafusion | Dremio | Oracle | MotherDuck | GizmoSQL => {
                 unimplemented!("only available with BigQuery adapter")
             }
         }
@@ -3640,7 +3655,7 @@ impl AdapterImpl {
             Bigquery => Ok(Value::from(render_struct_projection(col_name, data_type))),
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle | MotherDuck => {
+            | Datafusion | Dremio | Oracle | MotherDuck | GizmoSQL => {
                 unimplemented!("only available with BigQuery adapter")
             }
         }
@@ -3744,7 +3759,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle | MotherDuck => {
+            | Datafusion | Dremio | Oracle | MotherDuck | GizmoSQL => {
                 unimplemented!("only available with BigQuery adapter")
             }
         }
@@ -3808,7 +3823,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle | MotherDuck => {
+            | Datafusion | Dremio | Oracle | MotherDuck | GizmoSQL => {
                 unimplemented!("only available with BigQuery adapter")
             }
         }
@@ -3866,7 +3881,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle | MotherDuck => {
+            | Datafusion | Dremio | Oracle | MotherDuck | GizmoSQL => {
                 unimplemented!("only available with BigQuery adapter")
             }
         }
@@ -4011,7 +4026,8 @@ impl AdapterImpl {
             }
             Salesforce => todo!("load_dataframe() for the Salesforce adapter"),
             Postgres | Snowflake | Databricks | Redshift | Spark | LakeCompute | Fabric
-            | ClickHouse | Exasol | Starburst | Athena | Trino | Datafusion | Dremio | Oracle => {
+            | ClickHouse | Exasol | Starburst | Athena | Trino | Datafusion | Dremio | Oracle
+            | GizmoSQL => {
                 unimplemented!("only available with BigQuery, DuckDB or Salesforce adapter")
             }
         }
@@ -4063,7 +4079,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle | MotherDuck => {
+            | Datafusion | Dremio | Oracle | MotherDuck | GizmoSQL => {
                 unimplemented!("only available with BigQuery adapter")
             }
         }
@@ -4233,7 +4249,10 @@ impl AdapterImpl {
                     ))
                 }
             }
-            Impl(adapter_type @ (Postgres | DuckDB | LakeCompute | MotherDuck), engine) => {
+            Impl(
+                adapter_type @ (Postgres | DuckDB | LakeCompute | MotherDuck | GizmoSQL),
+                engine,
+            ) => {
                 if let Some(configured_database) = engine.get_configured_database_name() {
                     if database == configured_database {
                         Ok(Value::from(()))
@@ -4351,7 +4370,8 @@ impl AdapterImpl {
             }
             adapter_type @ (Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark
             | DuckDB | LakeCompute | Fabric | ClickHouse | Exasol | Starburst
-            | Athena | Trino | Datafusion | Dremio | Oracle | MotherDuck) => {
+            | Athena | Trino | Datafusion | Dremio | Oracle | MotherDuck
+            | GizmoSQL) => {
                 unimplemented!(
                     "is_replaceable is only available with BigQuery adapter, not {}",
                     adapter_type
@@ -4417,7 +4437,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle | MotherDuck => {
+            | Datafusion | Dremio | Oracle | MotherDuck | GizmoSQL => {
                 unimplemented!("only available with BigQuery adapter")
             }
         }
@@ -4441,7 +4461,7 @@ impl AdapterImpl {
             ),
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle | MotherDuck => {
+            | Datafusion | Dremio | Oracle | MotherDuck | GizmoSQL => {
                 unimplemented!("only available with BigQuery adapter")
             }
         }
@@ -4477,7 +4497,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle | MotherDuck => {
+            | Datafusion | Dremio | Oracle | MotherDuck | GizmoSQL => {
                 unimplemented!("only available with BigQuery adapter")
             }
         }
@@ -4504,7 +4524,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle | MotherDuck => Err(minijinja::Error::new(
+            | Datafusion | Dremio | Oracle | MotherDuck | GizmoSQL => Err(minijinja::Error::new(
                 minijinja::ErrorKind::InvalidOperation,
                 "get_common_options is only available with BigQuery adapter",
             )),
@@ -4547,7 +4567,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle | MotherDuck => {
+            | Datafusion | Dremio | Oracle | MotherDuck | GizmoSQL => {
                 unimplemented!("only available with BigQuery adapter")
             }
         }
@@ -4625,7 +4645,7 @@ impl AdapterImpl {
             Impl(Redshift, engine) => {
                 redshift::list_relations(engine.as_ref(), query_ctx, conn, db_schema, token)
             }
-            Impl(DuckDB | MotherDuck, engine) => {
+            Impl(DuckDB | MotherDuck | GizmoSQL, engine) => {
                 duckdb::list_relations(engine.as_ref(), query_ctx, conn, db_schema, token)
             }
             Impl(LakeCompute, engine) => {
@@ -4749,7 +4769,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Bigquery | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle | MotherDuck => {
+            | Datafusion | Dremio | Oracle | MotherDuck | GizmoSQL => {
                 unimplemented!("only available with Databricksadapter")
             }
         }
@@ -4902,7 +4922,7 @@ impl AdapterImpl {
 
             Postgres | Snowflake | Bigquery | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle | MotherDuck => {
+            | Datafusion | Dremio | Oracle | MotherDuck | GizmoSQL => {
                 unimplemented!("only available with Databricks adapter")
             }
         }
@@ -4980,7 +5000,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Bigquery | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle | MotherDuck => {
+            | Datafusion | Dremio | Oracle | MotherDuck | GizmoSQL => {
                 unimplemented!("only available with Databricks adapter")
             }
         }
@@ -5089,7 +5109,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Bigquery | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle | MotherDuck => {
+            | Datafusion | Dremio | Oracle | MotherDuck | GizmoSQL => {
                 unimplemented!("only available with Databricks adapter")
             }
         }
@@ -5464,7 +5484,7 @@ impl AdapterImpl {
             }
             Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark | DuckDB
             | LakeCompute | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-            | Datafusion | Dremio | Oracle | MotherDuck => {
+            | Datafusion | Dremio | Oracle | MotherDuck | GizmoSQL => {
                 unimplemented!("only available with BigQuery adapter")
             }
         }
@@ -7850,6 +7870,27 @@ mod tests {
         ]);
         let adapter = AdapterImpl::new(build_engine(Redshift, config), None);
         assert!(adapter.verify_database("otherdb".to_string()).is_ok());
+    }
+
+    /// A GizmoSQL server is never MotherDuck, while a DuckDB target with an `md:`
+    /// path still is.
+    #[test]
+    fn test_has_feature_gizmosql_is_not_motherduck() {
+        let env = Environment::new();
+        let state = State::new_for_env(&env);
+        let gizmosql = AdapterImpl::new(build_engine(GizmoSQL, Mapping::new()), None);
+        let motherduck_via_duckdb = AdapterImpl::new(engine(DuckDB), None);
+        for (adapter, name, expected) in [
+            (&gizmosql, "motherduck", Some(false)),
+            (&gizmosql, "transactions", Some(true)),
+            (&gizmosql, "no_such_feature", None),
+            (&motherduck_via_duckdb, "motherduck", Some(true)),
+        ] {
+            let result = adapter
+                .has_feature(&state, name, CancellationToken::never_cancels())
+                .unwrap();
+            assert_eq!(result, expected, "{} {name}", adapter.adapter_type());
+        }
     }
 
     #[test]

@@ -340,6 +340,7 @@ pub fn get_parent_adapter(dialect: &str) -> Option<&'static str> {
         "databricks" => Some("spark"),
         // Lake compute defines no macros of its own.
         "lakecompute" => Some("duckdb"),
+        "gizmosql" => Some("duckdb"),
         _ => None,
     }
 }
