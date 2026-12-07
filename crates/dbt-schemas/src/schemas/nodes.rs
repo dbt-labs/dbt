@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use std::{any::Any, collections::BTreeMap, fmt::Display, path::PathBuf, sync::Arc};
 
 use chrono::Utc;
-use dbt_adapter_core::{AdapterType, MICROBATCH_SUPPORTED_ADAPTERS};
+use dbt_adapter_core::{AdapterType, CONCURRENT_MICROBATCH_ADAPTERS};
 use dbt_common::constants::{DBT_COMPILED_DIR_NAME, DBT_RUN_DIR_NAME};
 use dbt_common::io_args::{ComputeArg, StaticAnalysisKind, StaticAnalysisOffReason};
 use dbt_common::path::{DbtPath, get_snapshot_write_path, get_target_write_path};
@@ -1491,7 +1491,7 @@ impl InternalDbtNode for DbtModel {
         usize::from(
             uses_microbatch
                 && forces_concurrent_batches
-                && !MICROBATCH_SUPPORTED_ADAPTERS.contains(&adapter_type),
+                && !CONCURRENT_MICROBATCH_ADAPTERS.contains(&adapter_type),
         )
     }
 

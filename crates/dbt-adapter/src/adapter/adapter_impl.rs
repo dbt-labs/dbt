@@ -873,9 +873,13 @@ impl AdapterImpl {
             //
             // Lake compute: also supports batching
             //
-            // ClickHouse: the server rejects multi-statement requests and dbt-clickhouse 1.x
-            // sends every SQL string as one statement, so it is not split here either.
-            Bigquery | DuckDB | LakeCompute | ClickHouse => vec![sql],
+            // ClickHouse and MotherDuck: the script is not split on the client side.
+            // - CH: server rejects multi-statement requests. dbt-clickhouse 1.x sends
+            //   every SQL string as one statement.
+            // - MD: the ADBC driver splits the script itself, using the connection's
+            //   backslash-escape setting. The client-side splitter lexes `\'` as an escape,
+            //   which DuckDB does not.
+            Bigquery | DuckDB | LakeCompute | ClickHouse | MotherDuck => vec![sql],
             _ => splitter.split(sql, adapter_type),
         };
         // Filter out empty and comment-only statements.
@@ -2208,20 +2212,59 @@ impl AdapterImpl {
         }
     }
 
-    /// Returns a dict with database/schema/identifier for temp tables on MotherDuck.
-    pub fn get_temp_relation_path(
+    /// Returns a dict with database/schema/identifier for the staging table of an incremental
+    /// run on DuckDB or MotherDuck.
+    ///
+    /// DuckDB keeps its existing convention: the `dbt_temp` schema, with the identifier
+    /// suffixed by `__<batch_id>`.
+    ///
+    /// MotherDuck has no temporary tables, so staging uses a regular table. It follows the
+    /// default `make_temp_relation` convention: the target's own database and schema, with the
+    /// identifier suffixed by `__dbt_tmp` (and `_<batch_id>` for a microbatch batch).
+    pub fn get_incremental_staging_path(
         &self,
-        database: &str,
-        identifier: &str,
+        relation: &Arc<dyn BaseRelation>,
         batch_id: &str,
     ) -> AdapterResult<BTreeMap<String, Value>> {
+        let identifier = relation.identifier_as_str()?;
+        let (database, schema, identifier) = match self.adapter_type() {
+            DuckDB => (
+                relation.database_as_str()?,
+                "dbt_temp".to_owned(),
+                format!("{identifier}__{batch_id}"),
+            ),
+            MotherDuck => {
+                // The staging table must land next to the target, so the relation has to name
+                // its database. A relation can carry an empty one.
+                let database = match relation.database() {
+                    Some(database) if !database.is_empty() => database.to_owned(),
+                    _ => {
+                        return Err(AdapterError::new(
+                            AdapterErrorKind::Configuration,
+                            "get_incremental_staging_path: MotherDuck relation.database is required",
+                        ));
+                    }
+                };
+                let identifier = if batch_id.is_empty() {
+                    format!("{identifier}__dbt_tmp")
+                } else {
+                    format!("{identifier}__dbt_tmp_{batch_id}")
+                };
+                (database, relation.schema_as_str()?, identifier)
+            }
+            adapter_type => {
+                return Err(AdapterError::new(
+                    AdapterErrorKind::NotSupported,
+                    format!(
+                        "get_incremental_staging_path is not available for the {adapter_type} adapter"
+                    ),
+                ));
+            }
+        };
         let mut path = BTreeMap::new();
         path.insert("database".to_owned(), Value::from(database));
-        path.insert("schema".to_owned(), Value::from("dbt_temp"));
-        path.insert(
-            "identifier".to_owned(),
-            Value::from(format!("{identifier}__{batch_id}")),
-        );
+        path.insert("schema".to_owned(), Value::from(schema));
+        path.insert("identifier".to_owned(), Value::from(identifier));
         Ok(path)
     }
 
@@ -6990,6 +7033,33 @@ mod tests {
 
     fn clickhouse_adapter(config: Mapping) -> AdapterImpl {
         AdapterImpl::new(build_engine(ClickHouse, config), None)
+    }
+
+    #[test]
+    fn motherduck_incremental_staging_path_stages_next_to_the_target() {
+        let adapter = AdapterImpl::new(build_engine(MotherDuck, Mapping::new()), None);
+        let target: Arc<dyn BaseRelation> = crate::relation::do_create_relation(
+            MotherDuck,
+            "analytics".to_string(),
+            "dbt_alice".to_string(),
+            Some("orders".to_string()),
+            Some(RelationType::Table),
+            DEFAULT_RESOLVED_QUOTING,
+        )
+        .unwrap()
+        .into();
+        let plain = adapter.get_incremental_staging_path(&target, "").unwrap();
+        assert_eq!(plain["database"].as_str(), Some("analytics"));
+        assert_eq!(plain["schema"].as_str(), Some("dbt_alice"));
+        assert_eq!(plain["identifier"].as_str(), Some("orders__dbt_tmp"));
+
+        let batch = adapter
+            .get_incremental_staging_path(&target, "20260101_000000")
+            .unwrap();
+        assert_eq!(
+            batch["identifier"].as_str(),
+            Some("orders__dbt_tmp_20260101_000000")
+        );
     }
 
     #[test]
