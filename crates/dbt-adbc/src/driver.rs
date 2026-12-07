@@ -160,6 +160,15 @@ impl Backend {
         }
     }
 
+    /// The name a driver installer registers the driver under, as `<name>.toml` in the
+    /// ADBC driver manifest directories. Tried before [`Backend::adbc_library_name`].
+    pub fn adbc_manifest_name(&self) -> Option<&'static str> {
+        match self {
+            Backend::Hardcharger => Some("hardcharger"),
+            _ => None,
+        }
+    }
+
     pub fn adbc_driver_entrypoint(&self) -> Option<&'static [u8]> {
         match self {
             Backend::Snowflake => Some(b"SnowflakeDriverInit"),
@@ -528,6 +537,9 @@ impl AdbcDriver {
 
         match final_strategy {
             CdnCache => Self::try_load_driver_through_cdn_cache(backend, adbc_version),
+            System(None) if backend.adbc_manifest_name().is_some() => {
+                Self::try_load_driver_from_manifest_then_library(backend, adbc_version)
+            }
             System(library_name) => {
                 let name = match library_name.as_ref() {
                     Some(name) => name,
@@ -566,6 +578,34 @@ Second error:\n\
                 Self::try_load_driver_from_name(backend, name, load_flags, adbc_version)
             }
         }
+    }
+
+    /// Load the driver by its manifest name, then by its library name.
+    fn try_load_driver_from_manifest_then_library(
+        backend: Backend,
+        adbc_version: AdbcVersion,
+    ) -> Result<ManagedAdbcDriver> {
+        // Safe to unwrap: only called for backends with both names.
+        let manifest_name = backend.adbc_manifest_name().unwrap();
+        let library_name = backend.adbc_library_name().unwrap();
+        Self::try_load_driver_from_name(backend, manifest_name, LOAD_FLAG_DEFAULT, adbc_version)
+            .or_else(|e1| {
+                Self::try_load_driver_from_name(
+                    backend,
+                    library_name,
+                    LOAD_FLAG_DEFAULT,
+                    adbc_version,
+                )
+                .map_err(|e2| {
+                    let message = format!(
+                        "Failed to load the {backend} driver by its manifest name `{manifest_name}`, \
+                         then by its library name `{library_name}`.\n\
+                         First error:\n{e1}\n\
+                         Second error:\n{e2}"
+                    );
+                    Error::with_message_and_status(message, Status::NotFound)
+                })
+            })
     }
 
     /// Load the driver using the [LoadStrategy::System] or [LoadStrategy::Bundled] strategies.
@@ -699,6 +739,19 @@ mod tests {
             .with_adbc_version(adbc_version)
             .try_load()?;
         Ok(())
+    }
+
+    #[test]
+    fn hardcharger_is_looked_up_by_manifest_name_then_library_name() {
+        assert_eq!(
+            Backend::Hardcharger.adbc_manifest_name(),
+            Some("hardcharger")
+        );
+        assert_eq!(
+            Backend::Hardcharger.adbc_library_name(),
+            Some("adbc_driver_hardcharger")
+        );
+        assert_eq!(Backend::Postgres.adbc_manifest_name(), None);
     }
 
     #[test]
