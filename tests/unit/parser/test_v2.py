@@ -272,6 +272,18 @@ class TestBuildArgv:
         argv = _build_argv(_flags())
         assert "--invocation-id" not in argv
 
+    def test_forwards_warn_error(self):
+        """The v2 parser decides whether its own warnings fail the parse, so it
+        has to be told about --warn-error. Without it the parser exits 0 and
+        `dbt --warn-error parse --use-v2-parser` passes on a warning."""
+        argv = _build_argv(_flags(WARN_ERROR=True))
+        assert "--warn-error" in argv
+
+    @pytest.mark.parametrize("warn_error", [None, False])
+    def test_omits_warn_error_when_not_set(self, warn_error):
+        argv = _build_argv(_flags(WARN_ERROR=warn_error))
+        assert "--warn-error" not in argv
+
 
 class TestSerializeVars:
     def test_dict_to_yaml(self):
