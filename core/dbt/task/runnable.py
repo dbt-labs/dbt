@@ -717,7 +717,7 @@ class GraphRunnableTask(ConfiguredTask):
                         fire_event(
                             SkippingDetails(
                                 resource_type=node.resource_type,
-                                schema=node.schema,
+                                schema=getattr(node, "schema", ""),
                                 node_name=node.name,
                                 index=index + 1,
                                 total=self.num_nodes,
