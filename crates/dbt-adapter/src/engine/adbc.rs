@@ -741,7 +741,8 @@ impl AdapterEngine for AdbcEngine {
                     })
                     .map_err(crate::errors::auth_error_to_adapter_error)?;
                 let opts = builder.into_iter().collect::<Vec<_>>();
-                Ok(config_fingerprint(&opts).as_u64())
+                let database_fp = config_fingerprint(&opts).as_u64();
+                session_fingerprint(self.adapter_type, database_fp, config)
             }
         }
     }
@@ -807,23 +808,31 @@ impl AdapterEngine for AdbcEngine {
         let mut conn = retry_policy
             .execute(config, connect)
             .map_err(|e| enrich_connection_error(self.adapter_type(), e, config))?;
-        // Relation listing only needs table names and types. We're also not using
-        // wildcards.
-        if self.adapter_type == AdapterType::Bigquery && !config.use_dbt_cloud_credentials() {
-            for key in [
-                bigquery::GET_OBJECTS_SKIP_TABLE_METADATA,
-                bigquery::GET_OBJECTS_DISABLE_WILDCARDS,
-            ] {
-                let _ = conn.set_option(
-                    adbc_core::options::OptionConnection::Other(key.to_string()),
-                    OptionValue::String("true".to_string()),
-                );
+        match self.adapter_type {
+            // Relation listing only needs table names and types. We're also not using
+            // wildcards.
+            AdapterType::Bigquery if !config.use_dbt_cloud_credentials() => {
+                for key in [
+                    bigquery::GET_OBJECTS_SKIP_TABLE_METADATA,
+                    bigquery::GET_OBJECTS_DISABLE_WILDCARDS,
+                ] {
+                    let _ = conn.set_option(
+                        adbc_core::options::OptionConnection::Other(key.to_string()),
+                        OptionValue::String("true".to_string()),
+                    );
+                }
             }
+            AdapterType::MotherDuck => {
+                dbt_auth::DuckDbSettings::from_config(config)
+                    .and_then(|settings| settings.apply(conn.as_mut()))
+                    .map_err(crate::errors::auth_error_to_adapter_error)?;
+            }
+            _ => {}
         }
         // Tag the connection with its config fingerprint and cache it on the
         // engine, so the pool reuses a connection only among engines with an
         // identical connection configuration.
-        let fp = fingerprint.as_u64();
+        let fp = session_fingerprint(self.adapter_type, fingerprint.as_u64(), config)?;
         conn.set_fingerprint(fp);
         self.connection_fingerprint
             .store(fp, std::sync::atomic::Ordering::Relaxed);
@@ -952,6 +961,25 @@ Original error: {}",
     }
 }
 
+/// Hook for adapters that need to differentate connection settings.
+fn session_fingerprint(
+    adapter_type: AdapterType,
+    database_fp: u64,
+    config: &AdapterConfig,
+) -> AdapterResult<u64> {
+    match adapter_type {
+        AdapterType::MotherDuck => {
+            let settings = dbt_auth::DuckDbSettings::from_config(config)
+                .map_err(crate::errors::auth_error_to_adapter_error)?;
+            let mut hasher = std::hash::DefaultHasher::new();
+            std::hash::Hash::hash(&database_fp, &mut hasher);
+            std::hash::Hash::hash(&settings, &mut hasher);
+            Ok(std::hash::Hasher::finish(&hasher))
+        }
+        _ => Ok(database_fp),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -962,6 +990,33 @@ mod tests {
     use minijinja::Environment;
     use minijinja::value::Value;
     use std::collections::BTreeMap;
+
+    fn settings_config(yaml: &str) -> AdapterConfig {
+        AdapterConfig::new(dbt_yaml::from_str(yaml).unwrap())
+    }
+
+    #[test]
+    fn motherduck_settings_change_the_connection_fingerprint() {
+        let utc = settings_config("settings: {TimeZone: UTC}");
+        let ny = settings_config("settings: {TimeZone: America/New_York}");
+        let token_only = settings_config("settings: {motherduck_token: t}");
+        let none = settings_config("database: d");
+        let fp = |t, c| session_fingerprint(t, 7, c).unwrap();
+
+        assert_ne!(
+            fp(AdapterType::MotherDuck, &utc),
+            fp(AdapterType::MotherDuck, &ny)
+        );
+        assert_eq!(
+            fp(AdapterType::MotherDuck, &utc),
+            fp(AdapterType::MotherDuck, &utc)
+        );
+        assert_eq!(
+            fp(AdapterType::MotherDuck, &token_only),
+            fp(AdapterType::MotherDuck, &none)
+        );
+        assert_eq!(fp(AdapterType::DuckDB, &utc), 7);
+    }
 
     #[dbt_runtime::worker_test]
     fn duckdb_initialization_preserves_row_numbers_and_profile_optimizers() {

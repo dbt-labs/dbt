@@ -1031,6 +1031,8 @@ mod execute_inner_txn {
         FailVendorCode(i32),
         /// The statement is accepted but reading its result fails.
         StreamFail,
+        /// `execute_update` reports this many affected rows.
+        Rows(i64),
     }
 
     #[derive(Default)]
@@ -1093,7 +1095,7 @@ mod execute_inner_txn {
             }
             let schema = Arc::new(Schema::empty());
             match session.script.pop_front().unwrap_or(Step::Ok) {
-                Step::Ok => Ok(Box::new(RecordBatchIterator::new(
+                Step::Ok | Step::Rows(_) => Ok(Box::new(RecordBatchIterator::new(
                     std::iter::empty(),
                     schema,
                 ))),
@@ -1140,6 +1142,7 @@ mod execute_inner_txn {
             match session.script.pop_front() {
                 Some(Step::Fail(sqlstate)) => Err(scripted_error(sqlstate)),
                 Some(Step::FailVendorCode(code)) => Err(vendor_code_error(code)),
+                Some(Step::Rows(rows)) => Ok(Some(rows)),
                 _ => Ok(Some(0)),
             }
         }
@@ -1413,6 +1416,30 @@ mod execute_inner_txn {
 
         assert!(result.is_err());
         assert_eq!(session.executed, ["select 1"]);
+    }
+
+    #[test]
+    fn motherduck_sends_scripts_as_one_call_and_uses_execute_update() {
+        // The `\';` makes the client-side splitter cut the script in the
+        // wrong place; the driver must receive it whole.
+        let script = "create table t as select 'a\\';b' as c; select 1";
+        let engine = engine_with(AdapterType::MotherDuck, false, &[]);
+        let (result, session) = run_on(engine, script);
+
+        assert!(result.is_ok());
+        assert_eq!(session.executed, [script]);
+        assert_eq!(session.execute_update_calls, 1);
+    }
+
+    #[test]
+    fn motherduck_reports_rows_affected_from_execute_update() {
+        let engine = engine_with(AdapterType::MotherDuck, false, &[]);
+        let (result, session) =
+            run_scripted(engine, "delete from t where id < 3", &[Step::Rows(2)]);
+
+        let response = result.expect("delete should succeed");
+        assert_eq!(session.execute_update_calls, 1);
+        assert_eq!(response.known_rows_affected(), Some(2));
     }
 
     const USE_TRANSACTIONS: &str = "redshift_use_transactions";

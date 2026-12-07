@@ -417,7 +417,8 @@ impl<'a> Secrets<'a> {
 /// safely live next to plain DuckDB semantics in the same run.
 ///
 // FIXME: validate settings at parse time, like secrets.
-struct Settings<'a> {
+#[derive(Hash)]
+pub struct Settings<'a> {
     keys: Vec<String>,
     values: Vec<&'a YmlValue>,
 }
@@ -436,16 +437,16 @@ impl Settings<'_> {
 }
 
 impl<'a> Settings<'a> {
-    fn from_config(config: &'a AdapterConfig) -> Result<Self, AuthError> {
+    pub fn from_config(config: &'a AdapterConfig) -> Result<Self, AuthError> {
         match config.get("settings") {
             Some(YmlValue::Mapping(map, _)) => {
                 let (keys, values) = map
                     .iter()
                     .filter_map(|(k, value)| k.as_str().map(|key| (key, value)))
-                    .filter(|(key, _)| *key != "motherduck_token")
                     .filter_map(|(key, value)| {
                         let key = sanitize_identifier(key);
-                        (!key.is_empty()).then_some((key, value))
+                        (!key.is_empty() && !key.eq_ignore_ascii_case("motherduck_token"))
+                            .then_some((key, value))
                     })
                     .unzip();
                 Ok(Settings { keys, values })
@@ -454,13 +455,15 @@ impl<'a> Settings<'a> {
                 keys: vec![],
                 values: vec![],
             }),
-            Some(other) => Err(AuthError::config(format!(
-                "settings: expected a mapping, got {other:?}"
-            ))),
+            Some(_) => Err(AuthError::config("settings: expected a mapping")),
         }
     }
 
     fn render(&self) -> Vec<String> {
+        self.statements().map(|(_, sql)| sql).collect()
+    }
+
+    fn statements(&self) -> impl Iterator<Item = (&str, String)> {
         debug_assert_eq!(self.keys.len(), self.values.len());
         self.keys
             .iter()
@@ -468,9 +471,44 @@ impl<'a> Settings<'a> {
             .filter(|(key, _)| !(key.as_str() == "motherduck_saas_mode" && self.is_saas_mode()))
             .map(|(key, value)| {
                 let literal = yml_value_to_sql_literal(value);
-                format!("SET {key} = {literal}")
+                (key.as_str(), format!("SET {key} = {literal}"))
             })
-            .collect()
+    }
+
+    /// For a DuckDB-backed endpoint where each connection is its own session, so
+    /// the settings must be applied per connection, without the extension, secret
+    /// and attachment statements that [`generate_duckdb_init_sql`] also emits.
+    pub fn apply(&self, conn: &mut dyn dbt_adbc::Connection) -> Result<(), AuthError> {
+        self.apply_with(|sql| {
+            let mut stmt = conn.new_statement()?;
+            stmt.set_sql_query(sql)?;
+            stmt.execute_update().map(|_| ())
+        })
+    }
+
+    fn apply_with(
+        &self,
+        mut run: impl FnMut(&str) -> adbc_core::error::Result<()>,
+    ) -> Result<(), AuthError> {
+        for (name, sql) in self.statements() {
+            run(&sql).map_err(|err| {
+                let sqlstate: String = err
+                    .sqlstate
+                    .iter()
+                    .take_while(|&&c| c != 0)
+                    .map(|&c| c as u8 as char)
+                    .collect();
+                let mut message = format!("could not apply profile setting `{name}`");
+                if !sqlstate.is_empty() {
+                    message.push_str(&format!(" (SQLSTATE {sqlstate})"));
+                }
+                let mut safe =
+                    adbc_core::error::Error::with_message_and_status(message, err.status);
+                safe.sqlstate = err.sqlstate;
+                AuthError::Adbc(safe)
+            })?;
+        }
+        Ok(())
     }
 }
 
@@ -1123,6 +1161,91 @@ settings:
         assert!(stmts.contains(&"SET memory_limit = '2GB'".to_string()));
         assert!(stmts.contains(&"SET threads = 4".to_string()));
         assert!(stmts.contains(&"SET enable_progress_bar = true".to_string()));
+    }
+
+    #[test]
+    fn test_settings_apply_sends_only_settings() {
+        let config = config_from_yaml(
+            r#"
+extensions: [parquet]
+settings:
+  memory_limit: "it's 2GB"
+  motherduck_token: "super-secret"
+  MOTHERDUCK_TOKEN: "super-secret"
+  "motherduck_token ": "super-secret"
+  threads: 4
+  "bad-name\"; drop": true
+"#,
+        );
+        let mut sent = Vec::new();
+        Settings::from_config(&config)
+            .unwrap()
+            .apply_with(|sql| {
+                sent.push(sql.to_string());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(sent.len(), 3);
+        assert!(sent.contains(&"SET memory_limit = 'it''s 2GB'".to_string()));
+        assert!(sent.contains(&"SET threads = 4".to_string()));
+        assert!(sent.contains(&"SET badnamedrop = true".to_string()));
+        assert!(!sent.join(" ").contains("super-secret"));
+    }
+
+    #[test]
+    fn test_settings_reject_non_mapping_without_echoing_it() {
+        let config = config_from_yaml("settings: [super-secret]");
+        let err = Settings::from_config(&config).err().unwrap();
+        assert!(!err.msg().contains("super-secret"), "{}", err.msg());
+    }
+
+    fn driver_error(message: &str, sqlstate: &[u8; 5]) -> adbc_core::error::Error {
+        let mut err = adbc_core::error::Error::with_message_and_status(
+            message,
+            adbc_core::error::Status::InvalidArguments,
+        );
+        err.sqlstate = sqlstate.map(|b| b as _);
+        err
+    }
+
+    #[test]
+    fn test_settings_errors_name_the_setting_but_not_its_value() {
+        let config = config_from_yaml("settings: {a: 1, s: secret-value}");
+        let settings = Settings::from_config(&config).unwrap();
+        let mut sent = 0;
+        let err = settings
+            .apply_with(|sql| {
+                sent += 1;
+                if sql.contains("secret-value") {
+                    Err(driver_error("bad value 'secret-value'", b"22023"))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+        assert_eq!(sent, 2);
+        let AuthError::Adbc(err) = err else {
+            panic!("expected a driver error");
+        };
+        assert!(
+            err.message.contains("setting `s` (SQLSTATE 22023)"),
+            "{}",
+            err.message
+        );
+        assert!(!err.message.contains("secret-value"), "{}", err.message);
+        assert_eq!(err.sqlstate, b"22023".map(|b| b as std::ffi::c_char));
+    }
+
+    #[test]
+    fn test_settings_stop_at_first_failure() {
+        let config = config_from_yaml("settings: {a: 1, b: 2}");
+        let settings = Settings::from_config(&config).unwrap();
+        let mut sent = 0;
+        let _ = settings.apply_with(|_| {
+            sent += 1;
+            Err(driver_error("boom", &[0; 5]))
+        });
+        assert_eq!(sent, 1);
     }
 
     #[test]
