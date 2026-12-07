@@ -347,21 +347,16 @@ class SchemaSourceFile(BaseSourceFile):
 
         return self.unrendered_configs[yaml_key][versioned_name]
 
-    def delete_from_unrendered_configs(self, yaml_key, name):
-        # We delete all unrendered_configs for this yaml_key/name because the
-        # entry has been scheduled for reparsing.
-        if self.get_unrendered_config(yaml_key, name):
-            del self.unrendered_configs[yaml_key][name]
-            # Delete all versioned keys associated with name
-            version_names_to_delete = []
-            for potential_version_name in self.unrendered_configs[yaml_key]:
-                if potential_version_name.startswith(f"{name}_v"):
-                    version_names_to_delete.append(potential_version_name)
-            for version_name in version_names_to_delete:
-                del self.unrendered_configs[yaml_key][version_name]
+    def delete_from_unrendered_configs(self, yaml_key, name, versions=()):
+        # We delete all unrendered_configs for this yaml_key/name, and those of its
+        # declared versions, because the entry has been scheduled for reparsing.
+        if yaml_key not in self.unrendered_configs:
+            return
+        for versioned_name in [name, *(f"{name}_v{version}" for version in versions)]:
+            self.unrendered_configs[yaml_key].pop(versioned_name, None)
 
-            if not self.unrendered_configs[yaml_key]:
-                del self.unrendered_configs[yaml_key]
+        if not self.unrendered_configs[yaml_key]:
+            del self.unrendered_configs[yaml_key]
 
     def add_env_var(self, var, yaml_key, name):
         if yaml_key not in self.env_vars:
