@@ -961,7 +961,7 @@ Original error: {}",
     }
 }
 
-/// Hook for adapters that need to differentate connection settings.
+/// Hook for adapters that need to differentiate connection settings.
 fn session_fingerprint(
     adapter_type: AdapterType,
     database_fp: u64,

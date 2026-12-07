@@ -4155,6 +4155,28 @@ impl AdapterImpl {
                     })
                     .collect())
             }
+            Impl(MotherDuck, engine) => {
+                // DESCRIBE returns the DuckDB type strings, which the endpoint's
+                // PostgreSQL wire types would lose (e.g. `STRUCT`, `HUGEINT`).
+                let describe_sql = format!("DESCRIBE {}", sql.trim().trim_end_matches(';'));
+                let batch =
+                    engine.execute(Some(state), conn.as_mut(), ctx, &describe_sql, token)?;
+                let names = batch.column_values::<StringArray>("column_name")?;
+                let types = batch.column_values::<StringArray>("column_type")?;
+                Ok((0..batch.num_rows())
+                    .map(|i| {
+                        let column = Column::new(
+                            self.adapter_type(),
+                            names.value(i).to_string(),
+                            types.value(i).to_string(),
+                            None,
+                            None,
+                            None,
+                        );
+                        Arc::new(column)
+                    })
+                    .collect())
+            }
             Impl(_, engine) => {
                 let (_, table) = self.execute_inner(
                     Arc::clone(engine),

@@ -21,3 +21,17 @@
   {% endif %}
 
 {% endmacro %}
+
+{% macro motherduck__get_empty_subquery_sql(select_sql, select_sql_header=none) %}
+  {#- get_column_schema_from_query wraps this in DESCRIBE, which takes a single
+      statement, so run the header on its own first. Its session settings stay
+      on this thread's connection. -#}
+  {%- if select_sql_header is not none and execute -%}
+    {% do adapter.execute(select_sql_header, auto_begin=True) %}
+  {%- endif -%}
+    select * from (
+        {{ select_sql }}
+    ) as __dbt_sbq
+    where false
+    limit 0
+{% endmacro %}
