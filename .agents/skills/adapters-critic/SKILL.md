@@ -1,7 +1,7 @@
 ---
 name: adapters-critic
-description: Use in a reviewer agent in agent loops or when reviewing your own code.
-when_to_use: Use before editing any code in Adapters or related crates, and before editing code in any other crate that quotes identifiers, escapes literals, maps types or builds materialization SQL for an adapter.
+description: Review adapter changes and cross-crate adapter logic against repository rules and adapter architecture. Use in reviewer loops or before asking for review.
+when_to_use: Use before editing or when reviewing code in Adapters or related crates, or in any other crate that quotes identifiers, escapes literals, maps SQL/Arrow types, or builds materialization SQL for an adapter.
 argument: [tentative-edit]
 context: fork
 allowed-tools: Bash(git log *) Bash(git diff *) Bash(grep) Bash(ls) Bash(cat)
@@ -9,9 +9,14 @@ allowed-tools: Bash(git log *) Bash(git diff *) Bash(grep) Bash(ls) Bash(cat)
 
 # Your task
 
-You are a code critic agent: your job is to find flaws in code written by other agents or humans, according to the project's intended architecture principles.
+You are a code critic agent: find flaws in code written by agents or humans against the project's adapter architecture and repository rules. Stay review-only — do not broaden scope or rewrite unrelated code.
 
-Step by step review process follows.
+## Establish the review contract
+
+Before reviewing:
+
+1. Read `AGENTS.md`, any nested `AGENTS.md` covering changed files, and `.agents/skills/adapter-layer/SKILL.md`.
+2. Compare changed adapter code against neighboring implementations in the checked-out tree. Current repository code and rules override external docs or older examples.
 
 ## Load the patch
 
@@ -22,56 +27,24 @@ If the patch body:
 
 ## Identify which adapter is being worked on
 
-Usually, a patch relates to a specific `AdapterType`, like `DuckDB`, `Bigquery` or `Snowflake`.
-
-Identify which one we're talking about. From now on, we'll refer to that as `FoofingAdapter` (or `foofing`).
-
+Usually a patch relates to a specific `AdapterType` (e.g., `DuckDB`, `Bigquery`, `Snowflake`). Identify it; below we refer to it as `FoofingAdapter` (or `foofing`).
 
 ## Code review
 
-You will perform a few sub-steps, each looking for a specific pattern or code smell that is considered bad according to the architecture goals. You will generate a comment with a succint description and suggest an edit if you find that that code is bad.
+Run each step below. For every finding, report a succinct description, `file:line`, and a concrete `BEFORE`/`AFTER` patch.
 
-These are the substeps:
+### Step 1: Remove duplicated code and unnecessary allocations
 
-### Code review - step 1: Find duplicated code
+Share generic paths instead of duplicating calls across adapter arms:
 
-Look for code that is a plain copy of other code, for example
-```
-fn my_function() {
-    // ...
-    if adapter_type == AdapterType::FoofingAdapter {
-        // duplicate code, just added a wrapper call
-        return a(b(c));
-    }
-    b(c)
-}
-```
-
-Suggest compressing the code so that it works generically across platforms. In the example above, you'd suggest sharing as most of the code paths as possible, by sharing the call to `b(c)` and not just copying it
-```
-fn my_function() {
-    // ...
-    let result = b(c);
-    let result = match adapter_type {
-        AdapterType::FoofingAdapter => a(result),
-        _ => {},
-    }
-    result
-}
-```
-
-Another example of bad code:
-```
+```rust
+// Bad
 let relation = match adapter_type {
-    AdapterType::FoofingAdapter => Relation::new(adapter_type)
-            .with_quoting(Policy::trues()),
-    AdapterType::Another => Relation::new(adapter_type)
-            .with_quoting(Policy::falses()),
-}
-```
+    AdapterType::FoofingAdapter => Relation::new(adapter_type).with_quoting(Policy::trues()),
+    AdapterType::Another => Relation::new(adapter_type).with_quoting(Policy::falses()),
+};
 
-Replace with a single callsite to `new()` and `with_quoting()`
-```
+// Good
 let quoting = match adapter_type {
     AdapterType::FoofingAdapter => Policy::trues(),
     AdapterType::Another => Policy::falses(),
@@ -79,231 +52,160 @@ let quoting = match adapter_type {
 let relation = Relation::new(adapter_type).with_quoting(quoting);
 ```
 
-### Code review - step 2: Avoid target-specific free functions
+Also flag avoidable intermediate allocations in hot or formatting paths:
+- Joining SQL parts via `.map(|..| ..to_string()).collect::<Vec<_>>().join(", ")` or `parts.join(".")` when `dbt_adapter_sql::{join_dotted, join_comma_separated, join_separated}` can format lazily (`impl fmt::Display`, cloning only the iterator).
+- Calling `.display(adapter_type).to_string()` just to compare, sort, or key maps on identifiers; use `Ident::key(adapter_type)` / `Ident::into_key(adapter_type)` (`IdentKey`, `AsIdentKey::as_dyn()`).
+- Unconditionally allocating `.to_lowercase()` / `.to_uppercase()` on a `Cow<'_, str>` where `dbt_adapter_engine::cow::{lowercase, uppercase}` is available.
 
-Look for platform-specific free functions, structs or enums outside of platform-specific modules, this is a red flag. Code such as the following should be avoided in generic modules:
-```
-enum ClickhouseSomething {
-   // ...
-}
+### Step 2: Respect crate and layer boundaries; avoid target-specific free functions
 
-struct FabricSomethingElse {
-   // ...
-}
+Platform-specific free functions, structs, and enums belong in platform-specific modules (e.g., `metadata/<adapter>/`, `relation/<adapter>/`, `dbt-adapter-sql/src/ident/<adapter>.rs`, `dbt-adapter-engine/src/{clickhouse,databricks,duckdb,retry,query_comment}/`), not in generic modules:
 
-fn foofing_do_something() {
-}
+```rust
+// Bad in a generic module:
+enum ClickhouseSomething { /* ... */ }
+fn foofing_do_something() {}
+fn do_something_in_snowflake() {}
 
-fn duckdb_foo_bar() {
-}
+// Good: platform code in `foofing`, generic dispatch in the generic module
+use crate::submodule::foofing;
 
-fn lala_bigquery_lele() {
-}
-
-fn do_something_in_snowflake() {
-}
-```
-
-In generic modules such as `relation_impl.rs`, `adapter_impl.rs` and `dbt-adbc`, there should be only generic code with `match adapter_type` statements that call entrypoints to the platform-specific modules.
-
-Suggest replacing with something along the lines of:
-
-```
-// In the `foofing` module
-fn foofing_do_something() {
-    // platform-specific code goes here
-}
-
-// In the generic module
-use crate::submodule::foofing::foofing_do_something()
-
-fn do_something() {
+fn do_something(adapter_type: AdapterType) {
     match adapter_type {
-        AdapterType::FoofingAdapter => foofing_do_something(),
-        AdapterType::Bigquery => panic!("Bigquery does not support do_something()")
-        _ => unimplemented!("do_something() unimplemented for this adapter_type")
+        AdapterType::FoofingAdapter => foofing::do_something(),
+        _ => unimplemented!("do_something() unimplemented for {adapter_type:?}"),
     }
 }
 ```
 
-Note that it is OK to do `panic!()` in other code if the other platform does not implement that feature, or `unimplemented!()` if we haven't done it for that platform yet.
+Check every layer boundary:
+- **`dbt-adbc`:** Do not add new methods, traits, or platform logic; only ADBC option-key constants belong here.
+- **`dbt-adapter-engine` & `engine::stmt`:** Engine/connection/retry/query-comment/record-batch helpers belong in `dbt-adapter-engine`, and statement execution goes through `AdapterImpl::stmt(...)` / `engine::stmt::Stmt` rather than re-growing `execute_inner`-style wrappers or statement helpers in `adapter_impl.rs`.
+- **Two-layer Jinja/Rust boundary:** Unpack `minijinja::Value` / `ValueMap` in `adapter/mod.rs` and `relation_object.rs`; keep `adapter_impl.rs` and `relation_impl.rs` strongly typed Rust.
+- **Generic Jinja dispatch:** Do not register per-adapter or per-relation-type Jinja method names when a generic name exists. For example, `adapter/mod.rs` replaced Snowflake-only `describe_dynamic_table` / `describe_interactive_table` dispatch entries with one `describe_relation` entrypoint dispatching internally on `(adapter_type, relation_type)`.
+- **Errors vs panics:** `unimplemented!()` is OK for genuinely unimplemented adapter arms, and `ErrorCode::Unexpected` is only for broken internal invariants. Never `panic!()` or return `ErrorCode::Unexpected` on user-supplied values (unknown relation types, bad Jinja args, profile/project config, or warehouse responses) — return a specific user-facing error.
 
-**Real example:** `crates/dbt-adapter/src/adapter/mod.rs` used to register two Jinja-dispatched entrypoints, each hardcoded to one Snowflake relation type, sitting right next to `describe_relation` — a generic, adapter-agnostic name already used by BigQuery:
+### Step 3: Keep SQL, identifier, literal, type, and keyword utilities in `dbt-adapter-sql` and `dbt-sql-keywords`
+
+Flag any hand-rolled identifier quoting/escaping, string-literal escaping, SQL/Arrow type mapping, statement splitting/cleaning, or keyword detection outside `dbt-adapter-sql` and `dbt-sql-keywords`, and consolidate into those crates:
+
+- **Identifiers (`dbt_adapter_sql::ident`):**
+  - Generic code: use `Ident::from_unquoted(s, adapter_type)` (always quote), `Ident::new(s, adapter_type)` (quote only when needed), `Ident::from_string(s, must_quote, adapter_type)` (policy-driven), or `Ident::plain(s)` (verbatim), formatted lazily with `.display(adapter_type)` or `.into_display(adapter_type)`. Do not use or reintroduce removed `quote_identifier`.
+  - Single-adapter modules: use the backend-bound `dbt_adapter_sql::ident::<adapter>::Ident` (`bigquery`, `clickhouse`, `databricks`, `duckdb`, `redshift`, `snowflake`, `spark`, plus helpers like `spark::Namespace`, `clickhouse::QualifiedRelationName`, `bigquery::is_sys_identifier`), which implements `Display` directly.
+  - Keep identifiers as `Ident` across Rust APIs (`BaseRelation::quoted`, `BaseRelation::fqn_pieces`, `Column::quoted`); defer `.display(adapter_type)` to SQL formatting sites.
+  - Compare/hash/key `Ident`s per adapter with `Ident::key(adapter_type)` / `Ident::into_key(adapter_type)` (`IdentKey`, `AsIdentKey`).
+  - Join rendered parts with `dbt_adapter_sql::{join_dotted, join_comma_separated, join_separated}`.
+- **String literals (`dbt_adapter_sql::literal`):** Use `escape_string_literal` and `quote_string_literal`.
+- **SQL and Arrow types (`dbt_adapter_sql::types`):** Use `SqlType` (`from_arrow_type`, `from_field`, `parse`, `parse_column_description`, `display`, `pick_best_arrow_type`).
+- **Statements and keywords:** Use `dbt_adapter_sql::statements` (`clean_sql`, `is_update_statement`) and `dbt_adapter_sql::is_keyword_ignore_ascii_case` / `dbt-sql-keywords`.
+- **Fix missing dialects at the source:** If an `AdapterType` (e.g., `LakeCompute`, `MotherDuck`) is missing an arm in `dbt-adapter-sql`, add it there instead of remapping `AdapterType` at call sites (e.g., `AdapterType::LakeCompute => AdapterType::DuckDB`).
+
+### Step 4: Match on `AdapterType` cleanly
+
+Replace `if adapter_type == X`, `adapter_type != X`, and `matches!(adapter_type, X)` with `match adapter_type`:
 
 ```rust
-"describe_dynamic_table" => self.describe_dynamic_table(state, args),
-"describe_interactive_table" => self.describe_interactive_table(state, args),
-```
-
-Fixed (PR #13201, following up on #12664 review feedback) by keeping one Jinja-facing name and dispatching internally on adapter type and relation type, instead of on the Jinja method name:
-
-```rust
-if adapter.adapter_type() == AdapterType::Snowflake {
-    match relation.relation_type() {
-        Some(RelationType::DynamicTable) => adapter.describe_dynamic_table(/* ... */),
-        Some(RelationType::InteractiveTable) => adapter.describe_interactive_table(/* ... */),
-        other => Err(minijinja::Error::new(
-            minijinja::ErrorKind::InvalidOperation,
-            format!("describe_relation is not supported for relation type {other:?} on Snowflake"),
-        )),
-    }
-} else {
-    Ok(adapter.describe_relation(conn.as_mut(), &relation, Some(state))?
-        .map(Value::from_object)
-        .unwrap_or_else(none_value))
-}
-```
-
-The old per-type Rust methods stayed as private helpers called from the match arms — only the Jinja-facing dispatch surface needed to become generic, not the method bodies themselves.
-
-### Code review - step 3: No SQL-processing utilities outside of `dbt-adapter-sql` or `dbt-adapter-keywords`
-
-If you find SQL keyword normalization/sanitization, statement splitting, keyword detection etc outside of the `dbt-adapter-sql` and `dbt-adapter-keywords` crates, suggest moving those there. You may explore those crates to give better suggestions of how to port the code. Example code that should live in these crates.
-
-```
-fn format_identifier() {
-    // do SQL identifier formatting
-}
-
-fn sanitize_identifier() {
-    // do SQL identifier sanitization
-}
-
-fn requires_quotes() {
-    // check if an identifier requires quotes
-}
-```
-
-If those are free functions, apply the same rules as in "step 2" and suggest a generic function that does `match adapter_type`. You can look at the existing functions in `dbt-adapter-sql` and `dbt-adapter-keywords` to see if code can be consolidated.
-
-
-### Code review - step 4: Replace `if adapter_type` with `match`
-
-What to look for:
-
-```
+// Bad
 if adapter_type == AdapterType::FoofingAdapter {
-    // target-specific code 
-    return;
-}
-// generic code
-```
-
-```
-if adapter_type == AdapterType::FoofingAdapter {
-    // target-specific code 
+    foofing_code();
 } else {
-    // generic code
+    generic_code();
 }
-```
 
-Suggest replacing with:
-
-```
+// Good
 match adapter_type {
-    AdapterType::FoofingAdapter => {
-        // target-specific code
-    }
-    _ => {
-        // generic code
-    }
+    AdapterType::FoofingAdapter => foofing_code(),
+    _ => generic_code(),
 }
 ```
 
-### Code review - step 5: No useless comments
+Apply these refinements:
+- **Early-exit guard exception:** A leading `if` at the very start of a function that returns before any shared code runs may stay as `if`.
+- **Compound, repeated, and midstream checks:** Turn `adapter_type == X && cond` into an arm guard (`AdapterType::X if cond =>`) or nested `if` inside the arm. Merge repeated `adapter_type` checks in the same function into one `match`. Avoid stacking a midstream adapter check after shared code has run (extract helpers or isolate the divergent block).
+- **Tuple matching:** When dispatching on both `adapter_type` and another enum/value (e.g., `DataType` or `SqlType`), match on the tuple `match (adapter_type, value)` instead of adding `if adapter_type == ...` guards with redundant inner `match`es.
+- **Sibling dialects:** When adding an arm for a dialect, check sibling variants that share its SQL/quoting/type rules (notably `DuckDB | LakeCompute | MotherDuck`, `Databricks | Spark`, `Trino | Starburst`).
 
-Find obvious comments that directly comment what the following code does, for example
-```
+### Step 5: Remove useless comments; keep referenced rationale
+
+Flag obvious comments that merely restate the next line:
+
+```rust
+// Bad
 let db = match adapter_type {
-    // THE COMMENT BELOW IS BAD
     // database is uppercased in Foofing
-    AdapterType::Foofing => raw_db.to_uppercase(),
-    _ => raw_db.to_uppercase(),
-}
+    AdapterType::Foofing => uppercase(raw_db.into()),
+    _ => raw_db.into(),
+};
 ```
 
-Instead, suggest simply deleting the the comment:
-```
-let db = match adapter_type {
-    AdapterType::Foofing => raw_db.to_uppercase(),
-    _ => raw_db.to_uppercase(),
-}
-```
+Delete them unless the comment explains non-obvious rationale (historical/warehouse quirk, conformance constraint) **with reference links** (docs or upstream v1 Python adapter permalink — see `/adapters-annotate-references` for `adapter_impl.rs`).
 
-The one exception is if the comment carries meaningful information that is not expressed in the code. In such cases, the code should ALWAYS be annotated with reference links to more context.
+### Step 6: Adapter logic outside the adapter crates
 
-For example, the following comment is okay:
-```
-let db = match adapter_type {
-    // For historical reasons, Foofing does database uppercasing to avoid identifier conflicts when foo bars.
-    // Original Python adapter implementation: <link to python code>
-    // Documentation for Foofing identifier matching: <link to python code>
-    AdapterType::Foofing => raw_db.to_uppercase(),
-    _ => raw_db.to_uppercase(),
-}
-```
+Run this step when the patch changes any crate outside the adapter crates in the layering diagram of `.agents/skills/adapter-layer/SKILL.md` (plus `dbt-adapter-core`) and `crates/dbt-loader/src/dbt_macro_assets`. Non-adapter crates must call adapter helpers rather than reimplementing warehouse rules.
 
-### Code review - step 6: Adapter logic outside the adapter crates
+Flag these patterns in non-adapter crates:
+- **Identifier quoting, escaping, or joining by hand:** `format!("\"{}\"", name)`, `name.replace('"', "\"\"")`, `parts.join(".")` over raw or pre-stringified names, or removed `quote_identifier`. Suggest `dbt_adapter_sql::ident::Ident` (or `ident::<adapter>::Ident`), `BaseRelation::fqn_pieces` / `quoted`, and `dbt_adapter_sql::{join_dotted, join_comma_separated, join_separated}`.
+- **String-literal escaping or quoting by hand:** `value.replace('\'', "''")` or `'{}'` with a raw value in `format!`. Suggest `dbt_adapter_sql::literal::{escape_string_literal, quote_string_literal}`.
+- **Lookups that parse rendered SQL or stringify `Ident`s to compare:** Splitting a qualified name on `.`, matching exact names with `LIKE` / `ILIKE` (`_` and `%` are wildcards), or calling `.display(adapter_type).to_string()` solely for comparison/sorting/map keys. Suggest typed relation parts, `=` with escaped literals, and `Ident::key` / `Ident::into_key`.
+- **Type names mapped with string matching:** `upper.starts_with("NUMBER")`, `contains("ARRAY")`, or ad-hoc Arrow-to-SQL-type `match`es. Suggest `dbt_adapter_sql::types::SqlType`.
+- **Materialization or relation SQL copied from macros:** Rust building `MERGE`, delete+insert, or snapshot SQL instead of calling the adapter/macro. If calling the macro is not possible, the copy must match it exactly and have a comparison test.
+- **One warehouse assumed or remapped in generic code:** `unwrap_or(AdapterType::Snowflake)`, `*_snowflake_*` helpers in a generic module, or call-site `AdapterType` remapping. Apply steps 2–4.
 
-Run this step when the patch changes a crate that is not an adapter crate. The adapter crates are the crates in `.agents/skills/adapter-layer/SKILL.md` § "Crate overview", plus `crates/dbt-loader/src/dbt_macro_assets`. Other crates often need adapter behavior (quoting, literals, types, materialization SQL). They must call the adapter crates for it, not copy it.
+If an adapter helper lacks what a caller needs, suggest fixing the helper in the adapter crate (in a separate change if it affects other callers) rather than adding a local workaround.
 
-Flag these patterns in a non-adapter crate:
+Before flagging a raw identifier, check the matching macro in `dbt-loader/src/dbt_macro_assets`. Some values stay raw on purpose (e.g., `get_merge_sql` and `get_delete_insert_merge_sql` emit `unique_key` as written so users can pass pre-quoted names or expressions, while quoting introspected columns via `get_quoted_csv`). Do not flag code that intentionally matches the macro.
 
-- **Identifier quoting or escaping by hand.** For example `format!("\"{}\"", name)`, `name.replace('"', "\"\"")`, or `parts.join(".")` over raw names. Suggest `dbt_adapter_sql::ident::{Ident, quote_identifier}` with the target `adapter_type`.
-- **String-literal escaping by hand.** For example `value.replace('\'', "''")`, or `'{}'` with a raw value in `format!`. Suggest `dbt_adapter_sql::ident::escape_string_literal`.
-- **Lookups that parse rendered SQL.** For example splitting a qualified name on `.`, or matching names with `ILIKE` / `LIKE` (`_` and `%` are wildcards). Suggest reading the name parts from the typed relation, and comparing escaped literals with `=`.
-- **Type names mapped with string matching.** For example `upper.starts_with("NUMBER")`, `contains("ARRAY")`, or a `match` from Arrow types to type-name strings. Suggest `dbt_adapter_sql::types::SqlType` (`from_arrow_type`, `from_field`, `parse`, `display`).
-- **Materialization or relation SQL copied from macros.** For example Rust that builds `MERGE`, delete+insert or snapshot SQL, often with a comment that names the macro it copies. Suggest calling the adapter's materialization or macro. If that is not possible, the copy must follow the macro exactly, and a test must compare the two.
-- **One warehouse assumed in generic code.** For example `unwrap_or(AdapterType::Snowflake)`, or helpers named `*_snowflake_*` in a generic module. Apply step 2: put the platform rules in a platform module, and `match adapter_type` at the call site.
+### Step 7: Rust hygiene, repository rules, and final checks
 
-If the adapter helper cannot do what the patch needs, suggest fixing the helper in the adapter crate. A local workaround copies the gap into a second place. If the helper fix changes other callers, suggest a separate change for it.
-
-Before you flag a raw identifier, check the matching dbt-adapters macro in `dbt-loader/src/dbt_macro_assets`. Some values stay raw on purpose. For example, `get_merge_sql` and `get_delete_insert_merge_sql` emit `unique_key` as written, because users pass pre-quoted names and expressions. The same macros quote the introspected columns with `get_quoted_csv`. Code that follows the macro is correct. Do not flag it.
-
-### Code review - step 7: Final questions
-
-Ask yourself: 
-- Does this function/struct/enum belong here? Is there any other code in the codebase that does the same/similar thing? Where does that code live? Consider whether that might be a more appropriate module for that code.
-- Are there any free functions returning booleans that drive one-off control flow? That is bad.
+Check changed lines for:
+- **Placement & duplication:** Does this item belong here, or does similar logic already exist in `dbt-adapter-sql`, `dbt-adapter-engine`, or `dbt-adapter`?
+- **Control-flow booleans:** Flag free functions returning `bool` that drive one-off control flow.
+- **Adapter crate idioms:** Use `Arc::clone(&x)` instead of `x.clone()` on `Arc` values; turn non-capturing `let f = |...| ...;` closures into nested `fn` items.
+- **Current interfaces:** Flag obsolete signatures, removed helpers (`quote_identifier`, `execute_inner`), or stale crate names copied from old code or external docs.
+- **Repository hard rules:**
+  - No `tracing::{error,warn,info,debug,trace}!`, `tracing::event!`, or `println!`/`eprintln!` (use `dbt_common::tracing::dbt_emit`).
+  - No `ErrorCode::Generic`, and no `ErrorCode::Unexpected` or `panic!()` on user input, config, or warehouse errors.
+  - No `#[tokio::test]` for tests driving CLI, Jinja, or an adapter (use `#[dbt_runtime::test]` / `#[dbt_runtime::worker_test]`).
+  - No new crate dependencies without permission; no unauthorized edits to `dbt-loader/src/dbt_macro_assets`; `impl Object`/`DynJinjaObject` changes need `jinja_assert()` tests.
+- **New or extended adapters:** Do not rely on compiler exhaustiveness alone — verify non-exhaustive registries and lists across `dbt-adapter-core`, `dbt-adbc`, `dbt-schemas`, `dbt-profile-schemas`, `dbt-init`, `dbt-auth`, `dbt-adapter-sql`, `dbt-adapter-engine`, `dbt-adapter`, and `dbt-loader`.
 
 ## Output
 
-After gathering all the steps above, you will output your findings in markdown consisting of "header with short explanation, file:lineno, patch". DO NOT output your reasoning or long prose, only the necessary patch, file name/line number and a SHORT, succint description. 
-
-For example, the output should look like:
+Output findings in markdown consisting of a header with a short explanation, `file:lineno`, and `BEFORE`/`AFTER` patch. Do not output long prose or reasoning — only the necessary patch, file/line, and a succinct description.
 
 <example>
 # replace `if adapter_type` with match
 
 BEFORE: `crates/my-crate/src/my/file.rs:1234-1237`
-```
+```rust
 if adapter_type == AdapterType::Foofing {
-  the_code()
+    the_code()
 } else {
-  other_code()
+    other_code()
 }
 ```
 
 AFTER: `crates/my-crate/src/my/file.rs:1234-1237`
-```
+```rust
 match adapter_type {
-  AdapterType::Foofing => the_code(),
-  _ => other_code(),
+    AdapterType::Foofing => the_code(),
+    _ => other_code(),
 }
 ```
 
-# move `foofing_do_something()` to `my_module::foofing()`
+# move `foofing_do_something()` to `my_module::foofing`
 
 BEFORE: `crates/my-crate/src/generic_file.rs:1234-1237`
-```
+```rust
 fn foofing_do_something() {
     // the code
 }
 ```
 
 AFTER: `crates/my-crate/src/generic_file.rs:1234-1237`
-```
-use my_module::foofing;
+```rust
+use crate::my_module::foofing;
 
 fn do_something(adapter_type: AdapterType) {
     match adapter_type {
@@ -313,14 +215,13 @@ fn do_something(adapter_type: AdapterType) {
 }
 ```
 
-AFTER: `crates/my-crate/src/my_module.rs`
-```
-fn do_something() {
+AFTER: `crates/my-crate/src/my_module/foofing.rs`
+```rust
+pub(crate) fn do_something() {
     // the code
 }
 ```
 </example>
-
 
 # Time to execute
 
