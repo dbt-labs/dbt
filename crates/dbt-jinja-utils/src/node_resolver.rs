@@ -19,9 +19,7 @@ use dbt_common::{
         emit_warn_log_message,
     },
 };
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::{
-    filter::RunFilter,
     schemas::{
         DbtFunction, DbtSource, InternalDbtNodeAttributes, IntrospectionKind, Nodes,
         common::{DbtMaterialization, DbtQuoting, ResolvedQuoting, parse_deprecation_date},
@@ -30,6 +28,8 @@ use dbt_schemas::{
     },
     state::{ModelStatus, NodeResolverTracker},
 };
+use dbt_schemas_core::dbt_types::RelationType;
+use dbt_schemas_core::filter::RunFilter;
 use minijinja::{Value as MinijinjaValue, value::function_object::FunctionObject};
 
 type RefRecord = (String, MinijinjaValue, ModelStatus, Option<MinijinjaValue>);

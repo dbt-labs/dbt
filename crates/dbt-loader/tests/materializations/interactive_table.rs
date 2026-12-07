@@ -12,12 +12,12 @@ use dbt_adapter::relation::RelationObject;
 use dbt_adapter_core::AdapterType;
 use dbt_agate::AgateTable;
 use dbt_jinja_utils::mock_object::MockJinjaObject;
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::common::{ClusterConfig, DbtMaterialization};
 use dbt_schemas::schemas::project::{
     LazyWarehouseSpecificNodeConfig, ModelConfig, WarehouseSpecificNodeConfig,
 };
 use dbt_schemas::schemas::{AdapterAttr, CommonAttributes, DbtModel, NodeBaseAttributes};
+use dbt_schemas_core::dbt_types::RelationType;
 use dbt_yaml::Spanned;
 use minijinja::Value;
 use minijinja::value::{Kwargs, ValueMap};

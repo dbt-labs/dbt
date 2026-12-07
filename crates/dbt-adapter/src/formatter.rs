@@ -62,6 +62,7 @@ impl SqlLiteralFormatter {
     pub fn format_unit_test_str(&self, value: &str) -> String {
         match self.adapter_type {
             AdapterType::Snowflake => format!("'{}'", value.replace('\'', "\\'")),
+            AdapterType::Bigquery => format!("'''{}'''", value.replace('\'', "\\'")),
             AdapterType::Databricks => self.format_str(&value.replace('\\', "\\\\")),
             _ => self.format_str(value),
         }
@@ -316,6 +317,20 @@ mod tests {
             format!("'{nested_json}'")
         );
         assert_eq!(f.format_unit_test_str("they're"), r"'they\'re'");
+    }
+
+    #[test]
+    fn test_bigquery_format_unit_test_str() {
+        let f = SqlLiteralFormatter::new(AdapterType::Bigquery);
+        for (value, expected) in [
+            ("hello", "'''hello'''"),
+            ("they're", r"'''they\'re'''"),
+            ("A\nB", "'''A\nB'''"),
+            ("\nA", "'''\nA'''"),
+            (r"A\n", r"'''A\n'''"),
+        ] {
+            assert_eq!(f.format_unit_test_str(value), expected);
+        }
     }
 
     use chrono::{NaiveDate, NaiveDateTime, NaiveTime};

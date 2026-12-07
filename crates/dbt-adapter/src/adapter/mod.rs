@@ -47,7 +47,7 @@ use serde::Deserialize;
 use tracing;
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -1163,13 +1163,55 @@ impl Adapter {
         }
     }
 
-    /// Typed variant of [`Adapter::list_schemas`] that returns the underlying
-    /// [`AdapterResult`] so callers can inspect the [`AdapterError`] kind
-    #[tracing::instrument(skip(self, state), level = "trace")]
-    pub fn list_schemas_typed(&self, state: &State, database: &str) -> AdapterResult<Vec<String>> {
-        match &self.inner {
-            Typed { adapter, .. } => adapter.list_schemas(state, database),
-            Parse(_) => Ok(Vec::new()),
+    /// Which of `wanted` are missing from `database`.
+    ///
+    /// A live BigQuery run asks the driver about each wanted dataset
+    /// ([`AdapterImpl::missing_schemas_via_dataset_get`]). Every other adapter,
+    /// and BigQuery whenever warehouse traffic is recorded, replayed or mocked,
+    /// lists the catalog instead ([`AdapterImpl::list_schemas`]).
+    #[tracing::instrument(skip(self, state, wanted), level = "trace")]
+    pub fn missing_schemas<'a>(
+        &self,
+        state: &State,
+        database: &str,
+        wanted: &[&'a str],
+    ) -> AdapterResult<Vec<&'a str>> {
+        let Typed { adapter, .. } = &self.inner else {
+            // Parsing has no warehouse, so every wanted schema is missing.
+            return Ok(wanted.to_vec());
+        };
+        // Every recording and replay mode keeps the old call, for two different
+        // reasons. A `--fs-record` or `--fs-replay` recording holds the
+        // `GetObjects` call itself. A Time Machine recording holds the schema
+        // writes that this result decides, so the missing set has to stay the
+        // same. `is_mock` covers mocked runs and the engines that Time Machine
+        // replay and Mantle replay build, where a missing record means "not
+        // recorded" rather than "absent". Time Machine record runs on a real
+        // engine, so only `time_machine` marks it; `--fs-record` and
+        // `--fs-replay` are the only modes that use `RecordReplayEngine`.
+        // The sidecar engine ignores statement options, which the lookup needs.
+        let can_ask_per_dataset = self.time_machine().is_none()
+            && !adapter.engine().is_mock()
+            && !adapter.engine().is_record_replay()
+            && !adapter.engine().is_sidecar();
+        if can_ask_per_dataset && adapter.adapter_type() == AdapterType::Bigquery {
+            adapter.missing_schemas_via_dataset_get(
+                state,
+                database,
+                wanted,
+                self.cancellation_token.clone(),
+            )
+        } else {
+            let listed = adapter
+                .list_schemas(state, database)?
+                .into_iter()
+                .map(|schema| schema.to_lowercase())
+                .collect::<HashSet<_>>();
+            Ok(wanted
+                .iter()
+                .copied()
+                .filter(|schema| !listed.contains(&schema.to_lowercase()))
+                .collect())
         }
     }
 
@@ -4547,17 +4589,84 @@ impl Adapter {
     }
 
     pub fn get_csv_data(&self, table: Arc<AgateTable>) -> Result<Value, minijinja::Error> {
-        let batch = table.original_record_batch();
+        use minijinja_contrib::modules::py_datetime::datetime::{DateTimeState, PyDateTime};
+
+        let format_error = |error| {
+            minijinja::Error::new(
+                minijinja::ErrorKind::InvalidOperation,
+                format!("get_csv_data: failed to format CSV: {error}"),
+            )
+        };
+        let original = table.original_record_batch();
+        let mut fields = original.schema().fields().to_vec();
+        let mut columns = original.columns().to_vec();
+        let mut changed = false;
+        for (index, column) in columns.iter_mut().enumerate() {
+            let arrow_schema::DataType::FixedSizeList(field, 1) = column.data_type() else {
+                continue;
+            };
+            if !matches!(field.data_type(), arrow_schema::DataType::Struct(_))
+                || !(crate::sql_types::snowflake::is_timestamp_ntz(column.data_type()).is_yes()
+                    || crate::sql_types::snowflake::is_timestamp_ltz(column.data_type()).is_yes()
+                    || crate::sql_types::snowflake::is_timestamp_tz(column.data_type()).is_yes())
+            {
+                continue;
+            }
+            // Convert only the datetime column; other nested columns retain CSV's normal rejection.
+            let values = AgateTable::from_record_batch(Arc::new(
+                original.project(&[index]).map_err(format_error)?,
+            ));
+            if values
+                .to_record_batch()
+                .schema()
+                .field(0)
+                .metadata()
+                .get("AGATE:dtype")
+                .map(String::as_str)
+                != Some("DateTime")
+            {
+                continue;
+            }
+            *column = Arc::new(arrow_array::StringArray::from_iter(
+                (0..original.num_rows()).map(|row| {
+                    let value = values.cell(row as isize, 0)?;
+                    let datetime = value.downcast_object_ref::<PyDateTime>()?;
+                    Some(match &datetime.state {
+                        DateTimeState::Naive(datetime) => {
+                            datetime.format("%Y-%m-%dT%H:%M:%S%.f").to_string()
+                        }
+                        DateTimeState::Aware(datetime) => datetime.to_rfc3339(),
+                        DateTimeState::FixedOffset(datetime) => datetime.to_rfc3339(),
+                    })
+                }),
+            ));
+            fields[index] = Arc::new(
+                fields[index]
+                    .as_ref()
+                    .clone()
+                    .with_data_type(arrow_schema::DataType::Utf8),
+            );
+            changed = true;
+        }
+        let batch = if changed {
+            Arc::new(
+                arrow_array::RecordBatch::try_new(
+                    Arc::new(arrow_schema::Schema::new_with_metadata(
+                        fields,
+                        original.schema().metadata().clone(),
+                    )),
+                    columns,
+                )
+                .map_err(format_error)?,
+            )
+        } else {
+            original
+        };
         let mut buf: Vec<u8> = Vec::new();
         let mut writer = arrow::csv::WriterBuilder::new()
             .with_header(false)
             .build(&mut buf);
-        writer.write(&batch).map_err(|e| {
-            minijinja::Error::new(
-                minijinja::ErrorKind::InvalidOperation,
-                format!("get_csv_data: failed to format CSV: {e}"),
-            )
-        })?;
+        writer.write(&batch).map_err(format_error)?;
         drop(writer);
         Ok(Value::from(String::from_utf8_lossy(&buf).into_owned()))
     }

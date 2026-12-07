@@ -24,6 +24,9 @@ pub struct RunCacheMetadataCache {
     ttl: Option<Duration>,
     relation_exists: SccHashMap<String, TimedEntry<bool>>,
     last_modified_epochs: SccHashMap<String, TimedEntry<Option<i64>>>,
+    /// Warehouse-reported object types from the bulk freshness prefetch.
+    /// Absent means unknown.
+    object_types: SccHashMap<String, TimedEntry<String>>,
     /// Column schemas for column-aware reuse. `None` means the table is known
     /// to be absent, unreadable, or to have a column type that can't be
     /// rendered.
@@ -211,6 +214,15 @@ impl RunCacheMetadataCache {
         get_cached(&self.last_modified_epochs, relation, self.ttl)
     }
 
+    pub fn object_type(&self, relation: &str) -> Option<String> {
+        get_cached(&self.object_types, relation, self.ttl)
+    }
+
+    pub fn insert_object_type(&self, relation: impl Into<String>, object_type: impl Into<String>) {
+        self.object_types
+            .upsert_sync(relation.into(), TimedEntry::new(object_type.into()));
+    }
+
     /// Outer `None`: not cached. Inner `None`: cached as absent.
     pub fn table_schema(&self, relation: &str) -> Option<Option<TableColumns>> {
         get_cached(&self.table_schemas, relation, self.ttl)
@@ -297,6 +309,7 @@ impl RunCacheMetadataCache {
         }
         self.relation_exists.remove_sync(relation);
         self.last_modified_epochs.remove_sync(relation);
+        self.object_types.remove_sync(relation);
         self.table_schemas.remove_sync(relation);
     }
 
@@ -318,6 +331,7 @@ impl RunCacheMetadataCache {
             "relation_exists",
             relation,
             fetch,
+            || {},
         )
         .await
     }
@@ -386,6 +400,44 @@ impl RunCacheMetadataCache {
             "last_modified_epoch",
             relation,
             fetch,
+            || {},
+        )
+        .await
+    }
+
+    /// Like [`Self::get_or_try_insert_last_modified_epoch`], for a fetch that also
+    /// learns the relation's warehouse object type. The type is committed with
+    /// the epoch, so an invalidation that rejects the epoch rejects the type too.
+    pub async fn get_or_try_insert_last_modified_epoch_with_object_type<E, F, Fut>(
+        &self,
+        relation: &str,
+        fetch: F,
+    ) -> Result<Option<i64>, E>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<(Option<i64>, Option<String>), E>>,
+        E: Display,
+    {
+        let fetched_type = StdMutex::new(None);
+        let (fetch, fetched_type) = (&fetch, &fetched_type);
+        get_or_try_insert(
+            self,
+            &self.last_modified_epochs,
+            &self.lookup_errors,
+            self.ttl,
+            "last_modified_epoch",
+            relation,
+            || async move {
+                let (epoch, object_type) = fetch().await?;
+                *lock_std(fetched_type) = object_type;
+                Ok(epoch)
+            },
+            || {
+                if let Some(object_type) = lock_std(fetched_type).take() {
+                    self.object_types
+                        .upsert_sync(relation.to_string(), TimedEntry::new(object_type));
+                }
+            },
         )
         .await
     }
@@ -429,11 +481,15 @@ impl RunCacheMetadataCache {
         self.generation.fetch_add(1, Ordering::Relaxed);
         self.relation_exists.clear_sync();
         self.last_modified_epochs.clear_sync();
+        self.object_types.clear_sync();
         self.table_schemas.clear_sync();
         self.lookup_errors.clear_sync();
     }
 }
 
+/// `on_commit` runs under the same write lock as the commit, just before the
+/// value is published, only when `fetch` succeeded and no invalidation raced it,
+/// so related metadata is committed with the value and never visible after it.
 async fn get_or_try_insert<T, E, F, Fut>(
     cache: &RunCacheMetadataCache,
     map: &SccHashMap<String, TimedEntry<T>>,
@@ -442,6 +498,7 @@ async fn get_or_try_insert<T, E, F, Fut>(
     lookup_kind: &str,
     key: &str,
     fetch: F,
+    on_commit: impl Fn(),
 ) -> Result<T, E>
 where
     T: Clone,
@@ -481,6 +538,9 @@ where
         }
 
         if let Ok(value) = &result {
+            // Before the value: readers don't take the write lock, so related
+            // metadata must already be visible once the value is.
+            on_commit();
             commit_value(
                 map,
                 errors,
@@ -547,6 +607,23 @@ impl<'a> MetadataPrefetchGuard<'a> {
         }
     }
 
+    /// Caches a relation's warehouse object type unless the relation was
+    /// invalidated (or the cache cleared) since this guard began, like
+    /// [`Self::insert_last_modified_epoch`]. Use only on a guard from
+    /// `begin_last_modified_prefetch`.
+    pub fn insert_object_type(&self, relation: impl Into<String>, object_type: impl Into<String>) {
+        debug_assert!(self.key.starts_with("last_modified_epoch:"), "{}", self.key);
+        let _write_guard = lock_write(&self.cache.write_lock);
+        if self.cache.generation.load(Ordering::Relaxed) != self.generation
+            || self.cache.version_for_key(&self.key) != self.version
+        {
+            return;
+        }
+        self.cache
+            .object_types
+            .upsert_sync(relation.into(), TimedEntry::new(object_type.into()));
+    }
+
     /// Caches a column schema unless the relation was invalidated (or the
     /// cache cleared) since this guard began. Returns whether it was cached.
     /// Use only on a guard from `begin_table_schema_prefetch`.
@@ -596,6 +673,10 @@ fn commit_value<T>(
 ) {
     errors.remove_sync(lookup);
     map.upsert_sync(key, TimedEntry::new(value));
+}
+
+fn lock_std<T>(lock: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn lock_write(lock: &StdMutex<()>) -> std::sync::MutexGuard<'_, ()> {
@@ -1261,6 +1342,55 @@ mod tests {
             version_at_join,
         ));
         assert_eq!(cache.last_modified_epoch(&name), None);
+    }
+
+    #[tokio::test]
+    async fn prefetch_guard_object_type_skips_invalidated_relation() {
+        let cache = RunCacheMetadataCache::new();
+        let guard = cache.begin_last_modified_prefetch("db.s.t");
+        let other = cache.begin_last_modified_prefetch("db.s.other");
+
+        cache.invalidate_relation_metadata("db.s.t");
+        guard.insert_object_type("db.s.t", "BASE TABLE");
+        other.insert_object_type("db.s.other", "VIEW");
+
+        assert_eq!(cache.object_type("db.s.t"), None);
+        assert_eq!(cache.object_type("db.s.other").as_deref(), Some("VIEW"));
+    }
+
+    #[tokio::test]
+    async fn single_fetch_commits_object_type_with_epoch_unless_invalidated() {
+        let cache = RunCacheMetadataCache::new();
+
+        let epoch = cache
+            .get_or_try_insert_last_modified_epoch_with_object_type("db.s.t", || async {
+                Ok::<_, String>((Some(7), Some("BASE TABLE".to_string())))
+            })
+            .await
+            .unwrap();
+        assert_eq!(epoch, Some(7));
+        assert_eq!(cache.object_type("db.s.t").as_deref(), Some("BASE TABLE"));
+
+        // An invalidation racing the fetch rejects the attempt (type included);
+        // only the retry's type is committed.
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let epoch = cache
+            .get_or_try_insert_last_modified_epoch_with_object_type("db.s.u", || {
+                let attempt = attempts.fetch_add(1, Ordering::Relaxed);
+                let cache = &cache;
+                async move {
+                    if attempt == 0 {
+                        cache.invalidate_relation_metadata("db.s.u");
+                        Ok::<_, String>((Some(1), Some("VIEW".to_string())))
+                    } else {
+                        Ok((Some(2), Some("BASE TABLE".to_string())))
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(epoch, Some(2));
+        assert_eq!(cache.object_type("db.s.u").as_deref(), Some("BASE TABLE"));
     }
 
     #[tokio::test]

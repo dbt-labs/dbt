@@ -26,11 +26,11 @@ use dbt_adapter_sql::ident::bigquery::is_sys_identifier;
 use dbt_adbc::*;
 use dbt_common::cancellation::Cancellable;
 use dbt_common::cancellation::CancellationToken;
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::common::normalize_quote;
 use dbt_schemas::schemas::dbt_column::DbtColumn;
 use dbt_schemas::schemas::legacy_catalog::*;
 use dbt_schemas::schemas::relations::base::*;
+use dbt_schemas_core::dbt_types::RelationType;
 use indexmap::IndexMap;
 use minijinja::State;
 
@@ -1883,6 +1883,14 @@ pub fn get_relation_routine_fallback(
     let location = adapter.get_dataset_location(state, conn.as_mut(), &relation, token)?;
     relation.location = location;
     Ok(Some(Box::new(relation)))
+}
+
+/// A dataset whose name starts with `_` is hidden, and BigQuery listing omits it.
+///
+/// In Core, `list_datasets` is called without the `include_all` parameter.
+/// Reference: https://github.com/dbt-labs/dbt-adapters/blob/860da89225e2ecf1bf47038f5ac40d4eaa4019a2/dbt-bigquery/src/dbt/adapters/bigquery/connections.py#L619
+pub(crate) fn is_hidden_dataset(name: &str) -> bool {
+    name.starts_with('_')
 }
 
 /// BigQuery surfaces access-control failures as googleapi HTTP 403 errors.

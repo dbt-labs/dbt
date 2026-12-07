@@ -3,8 +3,8 @@ use std::env;
 use std::fmt;
 use std::time::Duration;
 
-use dbt_cloud_config::ResolvedCloudConfig;
 use dbt_schemas::state::DbtProfile;
+use dbt_schemas_core::dbt_cloud::ResolvedCloudConfig;
 
 use crate::proto::query_cache::{Struct, Value, value};
 

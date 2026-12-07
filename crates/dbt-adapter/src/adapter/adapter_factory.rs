@@ -10,12 +10,12 @@ use dbt_common::FsResult;
 use dbt_common::cancellation::CancellationToken;
 use dbt_common::io_args::ReplayMode;
 use dbt_schema_store::SchemaStoreTrait;
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::InternalDbtNodeAttributes;
-use dbt_schemas::schemas::ResolvedCloudConfig;
 use dbt_schemas::schemas::common::ResolvedQuoting;
 use dbt_schemas::schemas::project::QueryComment;
 use dbt_schemas::schemas::relations::base::BaseRelation;
+use dbt_schemas_core::dbt_cloud::ResolvedCloudConfig;
+use dbt_schemas_core::dbt_types::RelationType;
 use minijinja::Value;
 
 use crate::Adapter;
@@ -168,19 +168,7 @@ impl AdapterFactory for DefaultAdapterFactory {
     ) -> FsResult<Arc<Adapter>> {
         let adapter_config = AdapterConfig::new(config);
 
-        let behavior_flag_overrides = flags
-            .iter()
-            .map(|(key, value)| {
-                let bool_val = if value.is_true() {
-                    true
-                } else if let Some(s) = value.as_str() {
-                    s == "true" || s.parse::<bool>().unwrap_or(false)
-                } else {
-                    false
-                };
-                (key.clone(), bool_val)
-            })
-            .collect::<BTreeMap<_, _>>();
+        let behavior_flag_overrides = dbt_adapter_engine::behavior::overrides_from_flags(&flags);
 
         let engine = self.create_engine(
             adapter_type,

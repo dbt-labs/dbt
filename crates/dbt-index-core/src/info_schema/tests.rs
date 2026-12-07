@@ -497,7 +497,7 @@ fn removed_tables_are_absent() {
 // without needing a dbt run or a metadata directory.
 
 /// A source-shaped node row with every non-nullable field populated.
-fn node_row(unique_id: &str, name: &str, resource_type: &str) -> Value {
+pub(super) fn node_row(unique_id: &str, name: &str, resource_type: &str) -> Value {
     json!({
         "unique_id": unique_id,
         "name": name,
@@ -522,7 +522,7 @@ fn node_row(unique_id: &str, name: &str, resource_type: &str) -> Value {
     })
 }
 
-fn write_source(dir: &Path, table: &str, rows: &[Value]) {
+pub(super) fn write_source(dir: &Path, table: &str, rows: &[Value]) {
     let prefix =
         if crate::db::DBT_RT_TABLES.contains(&table) && !crate::db::DBT_TABLES.contains(&table) {
             "dbt_rt"

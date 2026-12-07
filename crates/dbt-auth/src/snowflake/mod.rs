@@ -772,6 +772,13 @@ impl Auth for SnowflakeAuth {
     fn configure(&self, config: &AdapterConfig) -> Result<database::Builder, AuthError> {
         crate::auth_configure_pipeline!(self, config, parse_auth, apply_connection_args)
     }
+
+    fn is_interactive_auth(&self, config: &AdapterConfig) -> bool {
+        matches!(
+            parse_auth(config, &crate::NoopAuthWarningPrinter),
+            Ok(SnowflakeAuthIR::Sso { .. })
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1307,6 +1314,33 @@ mod tests {
             (snowflake::CLIENT_STORE_TEMP_CREDS, "true"),
         ];
         run_config_test(config, &expected);
+    }
+
+    #[test]
+    fn test_is_interactive_auth_for_browser_login_only() {
+        let auth = SnowflakeAuth::new(Box::new(NoopAuthWarningPrinter));
+        let prompts = |extra: Option<(&str, &str)>| {
+            let mut config = base_config();
+            if let Some((key, value)) = extra {
+                config.insert(key.into(), value.into());
+            }
+            auth.is_interactive_auth(&AdapterConfig::new(config))
+        };
+
+        assert!(prompts(Some(("authenticator", "externalbrowser"))));
+        assert!(prompts(Some(("method", "sso"))));
+        assert!(!prompts(None), "user and password never prompt");
+        assert!(!prompts(Some(("authenticator", "snowflake"))));
+        assert!(!prompts(Some(("method", "warehouse"))));
+    }
+
+    #[test]
+    fn test_is_interactive_auth_is_false_for_an_unparseable_config() {
+        let auth = SnowflakeAuth::new(Box::new(NoopAuthWarningPrinter));
+        let mut config = base_config_without_user_password();
+        config.insert("authenticator".into(), "externalbrowser".into());
+
+        assert!(!auth.is_interactive_auth(&AdapterConfig::new(config)));
     }
 
     #[test]

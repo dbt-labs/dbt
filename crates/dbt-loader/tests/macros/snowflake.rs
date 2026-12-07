@@ -4,8 +4,8 @@ use std::sync::Arc;
 use dbt_adapter::relation::{Relation, RelationObject};
 use dbt_adapter_core::AdapterType;
 use dbt_jinja_utils::mock_object::MockJinjaObject;
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::relations::base::{BaseRelation, TableFormat};
+use dbt_schemas_core::dbt_types::RelationType;
 use minijinja::Value;
 
 use crate::macro_test_harness::{
@@ -474,8 +474,8 @@ fn seed_create_csv_table_honors_transient_false() {
 #[test]
 fn alter_relation_comment_uses_iceberg_syntax_after_incorporate() {
     use dbt_adapter::relation::{Relation, RelationObject};
-    use dbt_schemas::dbt_types::RelationType;
     use dbt_schemas::schemas::relations::base::{BaseRelation, TableFormat};
+    use dbt_schemas_core::dbt_types::RelationType;
 
     let harness = MacroTestHarness::for_adapter(AdapterType::Snowflake)
         .load_all_macros()

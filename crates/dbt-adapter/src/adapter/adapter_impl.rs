@@ -20,7 +20,7 @@ use crate::macro_exec::{
 use crate::metadata::bigquery::nested_projection::render_struct_projection;
 use crate::metadata::bigquery::{
     BIGQUERY_PSEUDOCOLUMNS, BigqueryMetadataAdapter, is_bigquery_not_found_error,
-    nest_column_data_types,
+    is_hidden_dataset, nest_column_data_types,
 };
 use crate::metadata::clickhouse::ClickHouseMetadataAdapter;
 use crate::metadata::databricks::DatabricksMetadataAdapter;
@@ -29,7 +29,9 @@ use crate::metadata::databricks::dbr_capabilities::DbrComputeContext;
 use crate::metadata::databricks::is_databricks_relation_not_found;
 use crate::metadata::databricks::version::EngineVersion;
 use crate::metadata::duckdb::DuckDBMetadataAdapter;
-use crate::metadata::duckdb::{classify_attach_entry, duckdb_table_format_for_database};
+use crate::metadata::duckdb::{
+    classify_attach_entry, duckdb_table_format_for_database, is_lake_compute_missing_relation_error,
+};
 use crate::metadata::exasol::ExasolMetadataAdapter;
 use crate::metadata::fabric::FabricMetadataAdapter;
 use crate::metadata::postgres::PostgresMetadataAdapter;
@@ -73,7 +75,6 @@ use dbt_common::collections::SccHashMap;
 use dbt_common::tracing::dbt_emit::{emit_info_log_message, emit_warn_log_message};
 use dbt_common::{ErrorCode, FsResult, unexpected_fs_err};
 use dbt_schema_store::SchemaStoreTrait;
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::common::DbtIncrementalStrategy;
 use dbt_schemas::schemas::common::DbtMaterialization;
 use dbt_schemas::schemas::common::ResolvedQuoting;
@@ -90,6 +91,7 @@ use dbt_schemas::schemas::properties::ModelConstraint;
 use dbt_schemas::schemas::relations::base::{BaseRelation, ComponentName, Policy};
 use dbt_schemas::schemas::serde::{StringOrMap, minijinja_value_to_typed_struct};
 use dbt_schemas::schemas::{CommonAttributes, InternalDbtNodeAttributes, InternalDbtNodeWrapper};
+use dbt_schemas_core::dbt_types::RelationType;
 use dbt_yaml::Value as YmlValue;
 use indexmap::IndexMap;
 use minijinja::dispatch_object::DispatchObject;
@@ -870,7 +872,10 @@ impl AdapterImpl {
             // execute() call avoids the need for cross-call connection caching.
             //
             // Lake compute: also supports batching
-            Bigquery | DuckDB | LakeCompute => vec![sql],
+            //
+            // ClickHouse: the server rejects multi-statement requests and dbt-clickhouse 1.x
+            // sends every SQL string as one statement, so it is not split here either.
+            Bigquery | DuckDB | LakeCompute | ClickHouse => vec![sql],
             _ => splitter.split(sql, adapter_type),
         };
         // Filter out empty and comment-only statements.
@@ -1436,15 +1441,58 @@ impl AdapterImpl {
             .iter()
             .flatten();
 
-        // In Core, `list_datasets` is called without the `include_all` parameter,
-        // which filters out hidden datasets.
-        // Reference: https://github.com/dbt-labs/dbt-adapters/blob/860da89225e2ecf1bf47038f5ac40d4eaa4019a2/dbt-bigquery/src/dbt/adapters/bigquery/connections.py#L619
         let db_schema_names = db_schema_names
-            .filter(|s| !s.starts_with('_'))
+            .filter(|s| !is_hidden_dataset(s))
             .map(|s| s.to_string())
             .collect();
 
         Ok(db_schema_names)
+    }
+
+    /// Which of `wanted` are missing from `database`, asking for each one.
+    ///
+    /// BigQuery only: one `datasets.get` call per wanted dataset, through
+    /// [`Self::get_dataset_location`]. Listing the catalog instead
+    /// ([`Self::list_schemas`]) costs one metadata round trip per 50 datasets in
+    /// the whole project, which on a project shared by many teams takes minutes
+    /// before any node runs.
+    ///
+    /// BigQueryAdapter https://github.com/dbt-labs/dbt-adapters/blob/0efd8d3d1081e1ab43e38797d5104f7b424a6284/dbt-bigquery/src/dbt/adapters/bigquery/impl.py#L303
+    pub(crate) fn missing_schemas_via_dataset_get<'a>(
+        &self,
+        state: &State,
+        database: &str,
+        wanted: &[&'a str],
+        token: CancellationToken,
+    ) -> AdapterResult<Vec<&'a str>> {
+        let (catalog, _) = normalize_quote(false, self.adapter_type(), database);
+        let mut conn = self.borrow_tlocal_connection(Some(state), node_id_from_state(state))?;
+        let mut missing = Vec::new();
+        for &schema in wanted {
+            // A listing reports a hidden dataset as absent, so this does too.
+            if is_hidden_dataset(schema) {
+                missing.push(schema);
+                continue;
+            }
+            // DIVERGENCE: dbt Core lowercases both sides when deciding which schemas to create.
+            // Upstream: https://github.com/dbt-labs/dbt-core/blob/d97d5c5b711e61eb8c486083aa1c84ec041808cf/core/dbt/task/runnable.py#L713-L773
+            let relation = Relation::new(
+                self.adapter_type(),
+                catalog.clone(),
+                schema.to_string(),
+                None::<String>,
+            );
+            match self.get_dataset_location(state, conn.as_mut(), &relation, token.clone()) {
+                Ok(Some(_)) => {}
+                Err(err) if err.kind() == AdapterErrorKind::Cancelled || err.is_bridge() => {
+                    return Err(err);
+                }
+                // Any other failed lookup counts as missing for this dataset only: the
+                // follow-up `create schema if not exists` leaves an existing dataset alone.
+                Ok(None) | Err(_) => missing.push(schema),
+            }
+        }
+        Ok(missing)
     }
 
     pub fn list_schemas_inner(&self, result_set: Arc<RecordBatch>) -> AdapterResult<Vec<String>> {
@@ -2344,14 +2392,18 @@ impl AdapterImpl {
             .or_else(|err| {
                 // TODO: switch to checking the vendor error code when available.
                 // See https://github.com/dbt-labs/fs/pull/4267#discussion_r2182835729
-                let ignored_error = match self.adapter_type() {
-                    Snowflake => Some("does not exist or not authorized"),
-                    _ => None,
+                let is_missing_relation = match self.adapter_type() {
+                    Snowflake => err.message().contains("does not exist or not authorized"),
+                    // `describe` fails for a missing relation; dbt-duckdb returns no columns.
+                    // https://github.com/duckdb/dbt-duckdb/blob/788b928ad4e5d7d7386e48c8b13d5c666a839eb1/dbt/adapters/duckdb/impl.py#L182-L190
+                    LakeCompute => is_lake_compute_missing_relation_error(
+                        &err,
+                        relation.database().unwrap_or_default(),
+                    ),
+                    _ => false,
                 };
 
-                if let Some(ignored_error) = ignored_error
-                    && err.message().contains(ignored_error)
-                {
+                if is_missing_relation {
                     Ok(Value::from(Vec::<()>::default()))
                 } else {
                     Err(err)
@@ -6546,7 +6598,7 @@ mod tests {
             ..Default::default()
         };
 
-        let mut conn = ConnectionGuard::new(Box::new(NoopConnection));
+        let mut conn = ConnectionGuard::new(Databricks, Box::new(NoopConnection));
         let result = adapter.is_uniform(&state, &mut conn, config, &node, never_cancels());
         // Don't park the throwaway connection: a second one in the slot trips the
         // nested-guard assertion.
@@ -7088,6 +7140,74 @@ mod tests {
             adapter.table_format_for_database("anything_else"),
             "iceberg"
         );
+    }
+
+    /// `get_columns_in_relation` on lake compute relation `D.new_schema.t` whose column
+    /// query fails the way the lake compute driver reports a failed query.
+    fn lake_compute_get_columns_failing_with(
+        message: &'static str,
+    ) -> AdapterResult<Vec<Arc<Column>>> {
+        let mut env = Environment::new();
+        env.add_function("fail_query", move || -> Result<Value, minijinja::Error> {
+            let err = adbc_core::error::Error::with_message_and_status(
+                message,
+                adbc_core::error::Status::Internal,
+            );
+            Err(adbc_error_to_adapter_error(err).into())
+        });
+        env.add_template(
+            "dbt.get_columns_in_relation",
+            "{% macro get_columns_in_relation(relation) %}{{ fail_query() }}{% endmacro %}",
+        )
+        .unwrap();
+        let state = State::new_for_env(&env);
+        let relation = crate::relation::do_create_relation(
+            LakeCompute,
+            "D".to_string(),
+            "new_schema".to_string(),
+            Some("t".to_string()),
+            Some(RelationType::Table),
+            DEFAULT_RESOLVED_QUOTING,
+        )
+        .unwrap();
+        AdapterImpl::new(build_engine(LakeCompute, Mapping::new()), None)
+            .get_columns_in_relation(&state, relation.as_ref())
+    }
+
+    /// Lake compute reads columns with `describe` (see
+    /// `test_table_format_lake_compute_is_iceberg_without_any_attach_entry`), which fails for a
+    /// relation that does not exist yet. dbt-core returns no columns for it.
+    #[test]
+    fn lake_compute_get_columns_in_relation_is_empty_for_a_missing_relation() {
+        for message in [
+            // the schema does not exist
+            "[CatalogException] Catalog Error: Table with name \"new_schema.t\" does not exist \
+             because schema \"new_schema\" does not exist.\n\nLINE 1: describe D.new_schema.t \
+             (query q-1)",
+            // the table does not exist
+            "[CatalogException] Catalog Error: Table with name T does not exist!\n\
+             Did you mean \"u\"? (query q-2)",
+            // a relation that was never created, reported as its own database
+            "[BinderException] Binder Error: Catalog \"D\" does not exist! (query q-3)",
+        ] {
+            let columns = lake_compute_get_columns_failing_with(message)
+                .unwrap_or_else(|e| panic!("{message:?} must mean no columns, got: {e}"));
+            assert!(columns.is_empty(), "{message:?}");
+        }
+    }
+
+    #[test]
+    fn lake_compute_get_columns_in_relation_keeps_other_errors() {
+        for message in [
+            "[BinderException] Binder Error: Catalog \"OTHER\" does not exist! (query q-4)",
+            "[HTTPException] HTTP Error: HTTP GET error on \
+             's3://bucket/t/metadata/00001-abc.metadata.json' (HTTP 403) \
+             No credentials are provided (query q-6)",
+        ] {
+            let err = lake_compute_get_columns_failing_with(message)
+                .expect_err("only a missing relation means no columns");
+            assert!(err.to_string().contains(message), "{message:?}, got: {err}");
+        }
     }
 
     #[test]
@@ -8516,6 +8636,42 @@ mod tests {
             vec![
                 "id int64",
                 "my_array array<struct<sub_id string not null, my_struct struct<first_field string not null, second_field string>>>",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_render_raw_columns_constraints_bigquery_custom() {
+        let adapter = AdapterImpl::new(engine(Bigquery), None);
+        let column = |name: &str, data_type: &str, expression: &str| {
+            (
+                name.to_string(),
+                DbtColumn {
+                    name: name.to_string(),
+                    data_type: Some(data_type.to_string()),
+                    constraints: vec![Constraint {
+                        type_: ConstraintType::Custom,
+                        expression: Some(expression.to_string()),
+                        name: None,
+                        to: None,
+                        to_columns: None,
+                        warn_unsupported: None,
+                        warn_unenforced: None,
+                    }],
+                    ..Default::default()
+                },
+            )
+        };
+        let columns = IndexMap::from([
+            column("loaded_at", "datetime", "DEFAULT CURRENT_DATETIME()"),
+            column("status_code", "string", "DEFAULT \"-1\""),
+        ]);
+
+        assert_eq!(
+            adapter.render_raw_columns_constraints(columns).unwrap(),
+            vec![
+                "loaded_at datetime DEFAULT CURRENT_DATETIME()",
+                "status_code string DEFAULT \"-1\"",
             ]
         );
     }

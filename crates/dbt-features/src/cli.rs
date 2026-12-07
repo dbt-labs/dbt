@@ -13,11 +13,11 @@ use uuid::Uuid;
 
 use dbt_adapter::Adapter;
 use dbt_clap_core::commands::{AbstractExtensionCommand, ExtensionCommandParser};
+use dbt_clap_core::telemetry;
 use dbt_clap_core::{
     Cli, CliParser, CliParserFactory, CommonArgs, InitArgs, SystemUpgradeDistributionArgs,
     in_out_dir,
 };
-use dbt_cloud_config::ResolvedCloudConfig;
 use dbt_common::cancellation::{CancellationToken, CancellationTokenSource};
 use dbt_common::fail_fast::FailFast;
 use dbt_common::io_args::{EvalArgs, FsCommand, IoArgs, Phases, SystemArgs};
@@ -34,6 +34,7 @@ use dbt_jinja_utils::jinja_environment::JinjaEnv;
 use dbt_schema_store::{CanonicalFqn, DataStoreTrait, SchemaStoreTrait};
 use dbt_schemas::schemas::{Nodes, StateArtifacts};
 use dbt_schemas::state::{DbtState, ResolverState};
+use dbt_schemas_core::dbt_cloud::ResolvedCloudConfig;
 use dbt_tasks_core::{PreTaskRunData, RunTaskResults};
 use dbt_tasks_sa::injected_kinds::InjectedKinds;
 
@@ -286,6 +287,11 @@ impl ExtensionCommandParser for OSSExtensionCommandParser {
 
     fn has_subcommand(&self, name: &str) -> bool {
         OSSExtensionCommand::has_subcommand(name)
+    }
+
+    fn arg_descriptors(&self) -> Cow<'static, [(&'static str, telemetry::ArgDescriptor)]> {
+        // There is nothing specific and unique to these commands that we want to instrument.
+        Cow::Borrowed(&[])
     }
 }
 
@@ -664,6 +670,14 @@ mod tests {
             .try_parse_from(["dbt", "system", "--help"])
             .unwrap_err()
             .to_string()
+    }
+
+    #[test]
+    fn every_arg_has_a_descriptor() {
+        let errors = DefaultCliParserFactory
+            .create("dbt-core", "2.x")
+            .arg_descriptor_errors();
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
     }
 
     #[test]

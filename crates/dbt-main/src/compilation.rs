@@ -2,7 +2,12 @@ use crate::freshness::run_freshness_command;
 use crate::{dbt_lib::write_catalog_json, version_check};
 use arrow::datatypes::SchemaRef;
 use dbt_adapter::{
-    Adapter, relation::create_relation, response::AdapterResponse, sql_types::TypeOpsFactory,
+    Adapter,
+    behavior::{make_behavior, overrides_from_flags, removed_behavior_flags},
+    load_catalogs::fetch_use_catalogs_v2,
+    relation::create_relation,
+    response::AdapterResponse,
+    sql_types::TypeOpsFactory,
 };
 use dbt_adapter_core::AdapterType;
 use dbt_clap_core::{Cli, Command, CompileArgs, CoreCommand, ShowArgs};
@@ -12,7 +17,7 @@ use dbt_common::{
     stats::NodeStatus,
     tracing::{
         dbt_metrics::{FusionMetricKey, return_exit_code_from_error_counter},
-        invocation::{InjectedNodeCounts, record_injected_node_counts},
+        invocation::{InjectedNodeCounts, record_injected_node_counts, record_resolved_flags},
         metrics::increment_metric,
     },
 };
@@ -83,15 +88,16 @@ use dbt_common::{
 };
 use dbt_metadata::file_registry::CompleteStateWithKind;
 use dbt_schemas::{
-    filter::RunFilter,
     schemas::{
-        DbtCommandExecutionArtifacts, Nodes, ResolvedCloudConfig, common::ResolvedQuoting,
-        manifest::DbtManifestV12, profiles::Execute, project::DbtProject,
+        DbtCommandExecutionArtifacts, Nodes, common::ResolvedQuoting, manifest::DbtManifestV12,
+        profiles::Execute, project::DbtProject,
         semantic_layer::semantic_manifest::SemanticManifest,
     },
-    state::{CacheState, DbtPackage, DbtState, Macros, ModelStatus, ResolverState},
+    state::{DbtPackage, DbtState, IncrementalResolve, Macros, ModelStatus, ResolverState},
     stats::Stats,
 };
+use dbt_schemas_core::dbt_cloud::ResolvedCloudConfig;
+use dbt_schemas_core::filter::RunFilter;
 use dbt_tasks_core::task_runner_hooks::TaskRunnerHooksFactory;
 use dbt_tasks_sa::injected::{InjectedRuns, injected_nodes_with_tasks};
 use dbt_tasks_sa::utils::{
@@ -100,8 +106,8 @@ use dbt_tasks_sa::utils::{
 use dbt_tasks_sa::{
     base_context::build_base_context,
     compilation_pipeline::{
-        self, schedule as build_schedule_from_resolved, schedule_with_cache_state,
-        schedule_with_select, schedule_with_unique_ids, selection_reads_previous_state,
+        self, schedule as build_schedule_from_resolved, schedule_with_select,
+        schedule_with_unique_ids, selection_reads_previous_state,
     },
 };
 use dbt_tasks_sa::{
@@ -113,7 +119,9 @@ use dbt_tasks_sa::{
     run_operation::{INLINE_SQL_NAME, run_operation, run_operation_inline_sql},
 };
 use dbt_tasks_sa::{graph::GraphBuilder, utils::typecheck_macros};
-use dbt_telemetry::{ExecutionPhase, NodeType, PhaseExecuted, ProgressMessage, ShowResult};
+use dbt_telemetry::{
+    ExecutionPhase, InvocationFlag, NodeType, PhaseExecuted, ProgressMessage, ShowResult,
+};
 
 use std::{
     borrow::Cow,
@@ -204,7 +212,7 @@ impl<'a> CompilationPhasesExecutor<'a> {
         maybe_prev_compilation: &Option<Arc<DbtProjectCompilation>>,
         maybe_event_emitter: Option<&dyn DiscreteEventEmitter>,
         version_check_handle: &mut Option<tokio::task::JoinHandle<Option<String>>>,
-    ) -> FsResult<(DbtLoadedProject, Option<CacheState>)> {
+    ) -> FsResult<(DbtLoadedProject, Option<IncrementalResolve>)> {
         use CoreCommand::*;
 
         let inline_sql = match &self.cli.command {
@@ -267,30 +275,30 @@ impl<'a> CompilationPhasesExecutor<'a> {
         let arg = set_eval_args_threads_and_target(&arg, &dbt_state);
         set_runtime_max_parallelism(&arg, &dbt_state);
         self.arg = Cow::Owned(arg);
-        // --inline warm path: run load_cache normally to detect changed files.
-        // On NoFilesChanged, build a synthetic all-unimpacted CacheState so the resolver
+        // --inline warm path: run changes_since_previous normally to detect changed files.
+        // On NoFilesChanged, build a synthetic all-unimpacted IncrementalResolve so the resolver
         // only processes the inline SQL file (avoids 7+ second full re-resolve).
-        // On actual file changes, the real CacheState flows through unchanged — changed nodes
+        // On actual file changes, the real IncrementalResolve flows through unchanged — changed nodes
         // are re-resolved and the inline file is processed on top.
         let cache_prev = maybe_prev_compilation
             .as_ref()
             .map(|x| (x.loaded_project.as_ref(), &x.resolved_state));
-        let build_cache_changes = if has_inline {
+        let incremental = if has_inline {
             match loaded_project
-                .load_cache(self.arg.command, &self.arg.io, cache_prev, &self.token)
+                .changes_since_previous(&self.arg.io, cache_prev, &self.token)
                 .await
             {
                 Ok(cache) => cache,
                 Err(e) if e.code == ErrorCode::NoFilesChanged => {
                     if let Some(prev) = maybe_prev_compilation {
                         let prev_state =
-                            dbt_metadata::parse_cache::PreviousResolvedState::from_resolved_state(
+                            dbt_metadata::incremental_resolve::PreviousResolvedState::from_resolved_state(
                                 &prev.resolved_state,
                             );
                         // Empty changed_files_list: all prev nodes are unimpacted.
                         // The inline file is in model_sql_files but NOT in all_paths, so it
                         // is not in unimpacted_files and the resolver picks it up as new.
-                        dbt_metadata::parse_cache::determine_cache_state_from_previous_previous_resolved_nodes(
+                        dbt_metadata::incremental_resolve::plan_incremental_resolve(
                             &self.arg.io,
                             prev_state,
                             &[],
@@ -304,7 +312,7 @@ impl<'a> CompilationPhasesExecutor<'a> {
             }
         } else {
             loaded_project
-                .load_cache(self.arg.command, &self.arg.io, cache_prev, &self.token)
+                .changes_since_previous(&self.arg.io, cache_prev, &self.token)
                 .await?
         };
         self.token.check_cancellation()?;
@@ -361,7 +369,7 @@ impl<'a> CompilationPhasesExecutor<'a> {
         checkpoint_maybe_exit(self.arg.as_ref(), Phases::Deps)?;
         self.token.check_cancellation()?;
 
-        Ok((loaded_project, build_cache_changes))
+        Ok((loaded_project, incremental))
     }
 
     /// Emit Vortex resource_counts if instrumentation is enabled
@@ -402,7 +410,7 @@ impl<'a> CompilationPhasesExecutor<'a> {
         &mut self,
         feature_stack: &Arc<FeatureStack>,
         loaded_project: &DbtLoadedProject,
-        build_cache_changes: Option<&CacheState>,
+        incremental: Option<&IncrementalResolve>,
         resolved_state: &ResolverState,
         _file_kind_registry: &CompleteStateWithKind,
         semantic_manifest: &SemanticManifest,
@@ -459,16 +467,15 @@ impl<'a> CompilationPhasesExecutor<'a> {
                 .lock()
                 .map(|m| m.clone())
                 .unwrap_or_default();
-            let changed_nodes = build_cache_changes.map(|c| c.changed_nodes.as_ref());
-            if let Err(e) = dbt_metadata::partial_parse::save_parse_state(
+            let changed_nodes = incremental.map(|c| c.changed_nodes.as_ref());
+            if let Err(e) = dbt_metadata::parse_metadata::save_parse_metadata(
                 &self.arg.io,
                 &dbt_state,
                 resolved_state,
-                &self.cli.common_args.vars,
                 env_vars,
                 changed_nodes,
             ) {
-                tracing::warn!("Failed to save incremental parse state: {e}");
+                emit_warn_log_from_fs_error(*e);
             }
         }
 
@@ -735,11 +742,11 @@ impl<'a> CompilationPhasesExecutor<'a> {
     fn refresh_node_resolver(
         &self,
         loaded_project: &DbtLoadedProject,
-        build_cache_changes: Option<&CacheState>,
+        incremental: Option<&IncrementalResolve>,
         resolved_state: &mut ResolverState,
         empty_by_sql_rewrite: bool,
     ) -> FsResult<()> {
-        if build_cache_changes.is_some() {
+        if incremental.is_some() {
             resolved_state.node_resolver = {
                 let root_project_name = loaded_project.root_project_name().to_string();
                 let compile_or_test =
@@ -769,7 +776,7 @@ impl<'a> CompilationPhasesExecutor<'a> {
 }
 
 pub use dbt_compilation::schedule::{
-    DbtCustomScheduleDescription, DbtProjectCompilationCacheChanges, DbtScheduleDescription,
+    DbtCustomScheduleDescription, DbtScheduleDescription, IncrementalChanges,
 };
 
 #[allow(dead_code)]
@@ -861,6 +868,8 @@ pub struct CancelledRun {
     /// The run's own state. Its nodes carry what the run added to them, which run_results.json
     /// reports.
     pub resolved_state: Arc<ResolverState>,
+    /// [`RunTaskResults::node_count`]. 0 when the run stopped outside the visit.
+    pub node_count: usize,
 }
 
 /// How [`DbtProjectCompilation::run_tasks`] fails.
@@ -1025,23 +1034,10 @@ impl DbtProjectCompilation {
         token: &CancellationToken,
         version_check_handle: &mut Option<tokio::task::JoinHandle<Option<String>>>,
         artifacts_sink: &mut DbtCommandExecutionArtifacts,
-    ) -> FsResult<(
-        DbtProjectCompilation,
-        JinjaEnv,
-        Option<DbtProjectCompilationCacheChanges>,
-    )> {
+    ) -> FsResult<(DbtProjectCompilation, JinjaEnv, Option<IncrementalChanges>)> {
         token.check_cancellation()?;
 
         let config = CompilationConfig {
-            use_build_cache_for_scheduling: true,
-            cacheable_commands: vec![
-                FsCommand::Parse,
-                FsCommand::Compile,
-                FsCommand::Run,
-                FsCommand::Test,
-                FsCommand::Extension("lineage"),
-                FsCommand::Seed,
-            ],
             disable_local_compute_checks: false,
             use_resolver_state_deps: false,
             no_version_check: cli.common_args.no_version_check,
@@ -1075,16 +1071,10 @@ impl DbtProjectCompilation {
         jinja_type_checking_event_listener_factory: Arc<dyn JinjaTypeCheckingEventListenerFactory>,
         prev_compilation: Option<Arc<DbtProjectCompilation>>,
         token: &CancellationToken,
-    ) -> FsResult<(
-        DbtProjectCompilation,
-        JinjaEnv,
-        Option<DbtProjectCompilationCacheChanges>,
-    )> {
+    ) -> FsResult<(DbtProjectCompilation, JinjaEnv, Option<IncrementalChanges>)> {
         token.check_cancellation()?;
 
         let config = CompilationConfig {
-            use_build_cache_for_scheduling: false,
-            cacheable_commands: vec![], // Server doesn't use cache commands
             disable_local_compute_checks: true,
             use_resolver_state_deps: true,
             no_version_check: true,
@@ -1123,11 +1113,7 @@ impl DbtProjectCompilation {
         token: &CancellationToken,
         version_check_handle: &mut Option<tokio::task::JoinHandle<Option<String>>>,
         artifacts_sink: &mut DbtCommandExecutionArtifacts,
-    ) -> FsResult<(
-        DbtProjectCompilation,
-        JinjaEnv,
-        Option<DbtProjectCompilationCacheChanges>,
-    )> {
+    ) -> FsResult<(DbtProjectCompilation, JinjaEnv, Option<IncrementalChanges>)> {
         token.check_cancellation()?;
 
         let mut executor = CompilationPhasesExecutor::new(
@@ -1141,7 +1127,7 @@ impl DbtProjectCompilation {
         // ========================================================================
         // PHASE 1: Use Pipeline for Load
         // ========================================================================
-        let (loaded_project, mut build_cache_changes) = executor
+        let (loaded_project, mut incremental) = executor
             .load(
                 feature_stack,
                 config,
@@ -1191,7 +1177,7 @@ impl DbtProjectCompilation {
                 .resolve(
                     resolve_args,
                     &invocation_args,
-                    build_cache_changes.as_ref(),
+                    incremental.as_ref(),
                     token,
                     jinja_type_checking_event_listener_factory.clone(),
                     feature_stack.resolver.hooks.clone(),
@@ -1237,6 +1223,11 @@ impl DbtProjectCompilation {
                 .unwrap_or(0)
         };
         executor.resource_counts_event(&resolved_state, catalog_count);
+        record_project_flags(
+            &feature_stack.injected_kinds.kinds.known_flags(),
+            &loaded_project.dbt_state(),
+            loaded_project.adapter_type(),
+        );
         token.check_cancellation()?;
 
         let metricflow_server_client =
@@ -1258,7 +1249,7 @@ impl DbtProjectCompilation {
             .maybe_write_json_and_exit(
                 feature_stack,
                 &loaded_project,
-                build_cache_changes.as_ref(),
+                incremental.as_ref(),
                 &resolved_state,
                 &file_kind_registry,
                 &semantic_manifest,
@@ -1328,15 +1319,13 @@ impl DbtProjectCompilation {
         // Refresh node_resolver (no renaming needed - sample plan is resolved after scheduling)
         executor.refresh_node_resolver(
             &loaded_project,
-            build_cache_changes.as_ref(),
+            incremental.as_ref(),
             &mut resolved_state,
             empty_by_sql_rewrite,
         )?;
         token.check_cancellation()?;
 
-        let compilation_cache_changes = build_cache_changes
-            .take()
-            .map(DbtProjectCompilationCacheChanges::new);
+        let incremental_changes = incremental.take().map(IncrementalChanges::new);
 
         if let Some(prev_state) = &maybe_previous_state {
             if let Some(nodes) = &prev_state.nodes {
@@ -1357,7 +1346,7 @@ impl DbtProjectCompilation {
                 invocation_id,
             },
             Arc::into_inner(jinja_env).expect("should have one reference"),
-            compilation_cache_changes,
+            incremental_changes,
         ))
     }
 
@@ -1435,18 +1424,6 @@ impl DbtProjectCompilation {
                     )
                     .await?
                 }
-                DbtScheduleDescription::CacheChanges(compilation_cache_changes) => {
-                    schedule_with_cache_state(
-                        &self.resolved_state,
-                        scheduler_args,
-                        maybe_previous_state.as_ref().map(|x| x.as_ref()),
-                        run_cache_state_selector_args,
-                        compilation_cache_changes.as_cache_state(),
-                        arg.local_execution_backend,
-                        token,
-                    )
-                    .await?
-                }
             }
         };
         Ok(schedule)
@@ -1466,7 +1443,7 @@ impl DbtProjectCompilation {
         mut jinja_env: JinjaEnv,
         feature_stack: Arc<FeatureStack>,
         schedule: Schedule<String>,
-        compilation_cache_changes: Option<&DbtProjectCompilationCacheChanges>,
+        incremental_changes: Option<&IncrementalChanges>,
         previous_cache_state: Option<Arc<DbtProjectCompilationCacheState>>,
         jinja_type_checking_event_listener_factory: Arc<dyn JinjaTypeCheckingEventListenerFactory>,
         task_runner_hooks_factory: &dyn TaskRunnerHooksFactory,
@@ -1865,7 +1842,7 @@ impl DbtProjectCompilation {
         let compiled_sql_cache = previous_cache_state
             .map(|x| x.compiled_sql_cache.clone())
             .unwrap_or_else(|| Arc::new(CompiledSqlCacheImpl::default()));
-        if let Some(prev_changed_nodes) = compilation_cache_changes.map(|x| {
+        if let Some(prev_changed_nodes) = incremental_changes.map(|x| {
             // If any yml files were changed, invalidate
             // the impacted nodes as they need to be re-rendered because
             // the source names could have changed.
@@ -1894,7 +1871,7 @@ impl DbtProjectCompilation {
 
             DeferState::load(
                 arg,
-                adapter.clone(),
+                &adapter_store,
                 &schedule,
                 &mut resolved_state,
                 &jinja_env,
@@ -1922,7 +1899,7 @@ impl DbtProjectCompilation {
         // FEATURES: static_analysis build_cache test_runner csv_loader snapshot_strategy on_run_hooks freshness semantic_layer
         // Renders, Analyzes, and Runs Tasks (lineage is handled in background for lineage command)
         let schema_hydrator = feature_stack.task_runner.schema_hydrator_factory.create(
-            adapter.clone(),
+            adapter_store.clone(),
             execute_mode,
             self.loaded_project.config().clone(),
             schema_store.clone(),
@@ -2315,6 +2292,7 @@ impl DbtProjectCompilation {
                             .into_iter()
                             .collect(),
                             resolved_state: Arc::clone(&ctx.resolver_state),
+                            node_count: 0,
                         })));
                     }
                     Err(err) => return Err(err.into()),
@@ -2330,6 +2308,7 @@ impl DbtProjectCompilation {
                 stats: run_task_results.stats.run,
                 adapter_responses: run_task_results.adapter_responses,
                 resolved_state: run_task_results.resolved_state,
+                node_count: run_task_results.node_count,
             })));
         }
 
@@ -2587,6 +2566,58 @@ fn set_runtime_max_parallelism(arg: &EvalArgs, dbt_state: &DbtState) {
         format!("target: {}", dbt_state.dbt_profile.target),
     ));
     dbt_runtime::Handle::current().set_max_parallelism(NonZeroUsize::new(threads).unwrap());
+}
+
+/// Adds the flags that resolve with the project to the Invocation span: each feature flag,
+/// each behavior flag of the default adapter, and the removed behavior flags that the project
+/// still sets. Every name is one dbt defines, never a key read from the project's `flags:`.
+fn record_project_flags(
+    known_flags: &[&'static dbt_flags::FlagDef],
+    dbt_state: &DbtState,
+    adapter_type: AdapterType,
+) {
+    use dbt_flags::Source;
+
+    let project = project_flag_lookup(dbt_state.root_project().flags.as_ref());
+    let flag = |name: &str, value: bool, user_set: bool| InvocationFlag {
+        name: name.to_string(),
+        value: value.to_string(),
+        user_set,
+    };
+    let mut flags: Vec<InvocationFlag> = known_flags
+        .iter()
+        .map(|&def| {
+            let resolved = def.resolve_with_project(&project);
+            let user_set = match resolved.source {
+                Source::EnvVar
+                | Source::Cli
+                | Source::Env
+                | Source::Project
+                | Source::UserSettings => true,
+                Source::Retired | Source::RemoteForced | Source::Remote | Source::Default => false,
+            };
+            flag(def.name, resolved.value, user_set)
+        })
+        .collect();
+    // The overrides that the adapter is built with when it runs.
+    let overrides = overrides_from_flags(&dbt_state.flags_with_user_settings());
+    flags.extend(
+        make_behavior(adapter_type, &overrides)
+            .flags()
+            .iter()
+            .map(|behavior| {
+                // The run reads `use_catalogs_v2` from `load_catalogs`, which looks at the
+                // project's `flags:` only.
+                let value = if behavior.name == "use_catalogs_v2" {
+                    fetch_use_catalogs_v2()
+                } else {
+                    behavior.value()
+                };
+                flag(behavior.name, value, behavior.is_user_set())
+            }),
+    );
+    flags.extend(removed_behavior_flags(&overrides).map(|(name, value)| flag(name, value, true)));
+    record_resolved_flags(flags);
 }
 
 fn send_vortex_telemetry_if_possible(

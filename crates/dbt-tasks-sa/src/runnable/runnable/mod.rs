@@ -55,6 +55,9 @@ use crate::runnable::model::{
 };
 use crate::runnable::seed::{execute_seed_remote, maybe_resolve_remote_seed_column_hint};
 use crate::runnable::unit_test::execute_unit_test_remote;
+use dbt_tasks_core::run_cache::run_cache_post_hooks::{
+    last_modified_epoch_before_hooks, update_execution_metadata_after_skip_post_hooks,
+};
 use dbt_tasks_core::run_cache::run_cache_service::{
     CachedTestExecutionResult, RunCacheAfterSuccess, RunCacheCloneDecision, RunCacheCloneError,
     RunCacheCloneGrantsOrder, RunCacheReuseHookExecutor, RunCacheReuseHookPhase,
@@ -244,6 +247,7 @@ impl Task for RunTask {
                             status,
                             sao_stored_hash: None,
                             cached_test_result: None,
+                            execution_id: None,
                         }
                     } else if let Some(clone) =
                         replay_run_cache_clone_decision(self.node.unique_id())
@@ -334,6 +338,7 @@ impl Task for RunTask {
                         status,
                         sao_stored_hash,
                         cached_test_result,
+                        execution_id,
                     } = &decision
                     {
                         let source = sao_stored_hash.as_deref().unwrap_or("run-cache-service");
@@ -383,6 +388,7 @@ impl Task for RunTask {
                             ctx,
                             self.node.as_ref(),
                             Some(&task_result),
+                            execution_id.as_deref(),
                         )
                         .await?;
                         Ok(final_status)
@@ -800,6 +806,7 @@ fn maybe_replay_remote_run(unique_id: &str) -> Option<RunCacheServiceDecision> {
                 should_warn: result.should_warn,
                 should_error: result.should_error,
             }),
+        execution_id: None,
     })
 }
 
@@ -840,6 +847,7 @@ async fn execute_hooks_for_run_cache_skip_reuse(
     ctx: &TaskRunnerCtx,
     node: &dyn InternalDbtNodeAttributes,
     task_result: Option<&TaskResult>,
+    execution_id: Option<&str>,
 ) -> FsResult<()> {
     let service_default = ctx
         .inner
@@ -851,14 +859,37 @@ async fn execute_hooks_for_run_cache_skip_reuse(
     let Some(hook_node) = run_cache_reuse_hook_node(node, service_default) else {
         return Ok(());
     };
+    let track = execution_id.is_some() && hook_node.has_post_hooks() && !is_replaying();
     let hook_executor =
         build_reuse_hook_executor(ctx.run_base_context(node)?, task_result, hook_node);
+
+    // Baseline epoch for telling a post-hook write apart from the original
+    // execution. Read before any hook: pre- and post-hooks must share one blocking
+    // operation because adapter connections are thread-local, and a pre-hook may
+    // open a transaction that the post phase commits.
+    let pre_epoch = if track {
+        last_modified_epoch_before_hooks(ctx, node).await
+    } else {
+        None
+    };
+
     let ctx_inner = ctx.clone();
-    run_blocking_task_operation(move || {
+    let rendered = run_blocking_task_operation(move || {
         hook_executor(&ctx_inner, RunCacheReuseHookPhase::Pre)?;
         hook_executor(&ctx_inner, RunCacheReuseHookPhase::Post)
     })
     .await??;
+
+    if let (Some(execution_id), Some(pre_epoch)) = (execution_id, pre_epoch) {
+        update_execution_metadata_after_skip_post_hooks(
+            ctx,
+            node,
+            execution_id,
+            pre_epoch,
+            &rendered,
+        )
+        .await;
+    }
     Ok(())
 }
 
@@ -903,6 +934,16 @@ impl RunCacheReuseHookNode {
                 hooks_are_configured(snapshot.deprecated_config.pre_hook.as_ref())
             }
             Self::Seed(seed) => hooks_are_configured(seed.deprecated_config.pre_hook.as_ref()),
+        }
+    }
+
+    fn has_post_hooks(&self) -> bool {
+        match self {
+            Self::Model(model) => hooks_are_configured(model.deprecated_config.post_hook.as_ref()),
+            Self::Snapshot(snapshot) => {
+                hooks_are_configured(snapshot.deprecated_config.post_hook.as_ref())
+            }
+            Self::Seed(seed) => hooks_are_configured(seed.deprecated_config.post_hook.as_ref()),
         }
     }
 
@@ -963,7 +1004,7 @@ fn execute_hook_node_blocking(
     base_context: &minijinja::Value,
     sql: Option<&str>,
     phase: RunCacheReuseHookPhase,
-) -> FsResult<()> {
+) -> FsResult<Vec<String>> {
     let phase = match phase {
         RunCacheReuseHookPhase::Pre => NodeHookPhase::Pre,
         RunCacheReuseHookPhase::Post => NodeHookPhase::Post,

@@ -33,10 +33,10 @@ use dbt_common::cancellation::CancellationToken;
 use dbt_common::tracing::dbt_emit::{emit_debug_log_message, emit_warn_log_message};
 use dbt_frontend_common::column_resolution::IdentifierCaseSensitivity;
 use dbt_frontend_common::{Dialect, FullyQualifiedName};
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::common::ResolvedQuoting;
 use dbt_schemas::schemas::legacy_catalog::*;
 use dbt_schemas::schemas::relations::base::*;
+use dbt_schemas_core::dbt_types::RelationType;
 use indexmap::IndexMap;
 use minijinja::State;
 use std::sync::LazyLock;
@@ -357,12 +357,17 @@ fn snowflake_freshness_sql(database: &str, where_clauses: &[String]) -> AdapterR
                 table_schema,
                 table_name,
                 last_altered,
-                (table_type = 'VIEW' OR table_type = 'MATERIALIZED VIEW') AS is_view
+                (table_type = 'VIEW' OR table_type = 'MATERIALIZED VIEW') AS is_view,
+                table_type
              FROM {}.INFORMATION_SCHEMA.TABLES
              WHERE {}",
         database,
         where_clauses.join(" OR ")
     ))
+}
+
+fn object_type_keeps_freshness(object_type: &str) -> bool {
+    object_type.eq_ignore_ascii_case("BASE TABLE")
 }
 
 fn is_table_ddl(ddl: &str) -> bool {
@@ -710,6 +715,7 @@ impl SnowflakeMetadataAdapter {
             let tables = batch.column_values::<StringArray>("TABLE_NAME")?;
             let timestamps = batch.column_values::<TimestampMillisecondArray>("LAST_ALTERED")?;
             let is_views = batch.column_values::<BooleanArray>("IS_VIEW")?;
+            let object_types = batch.column_values::<StringArray>("TABLE_TYPE")?;
 
             let (database, _where_clauses) = &database_and_where_clauses;
             for i in 0..batch.num_rows() {
@@ -722,7 +728,11 @@ impl SnowflakeMetadataAdapter {
                 for table_name in find_matching_relation(schema, table, relations)? {
                     acc.insert(
                         table_name,
-                        MetadataFreshness::from_millis(timestamp, is_view)?,
+                        MetadataFreshness::from_millis(timestamp, is_view)?.with_object_type(
+                            object_types
+                                .is_valid(i)
+                                .then(|| object_types.value(i).to_string()),
+                        ),
                     );
                 }
             }
@@ -805,6 +815,7 @@ impl SnowflakeMetadataAdapter {
                         let timestamps =
                             batch.column_values::<TimestampMillisecondArray>("LAST_ALTERED")?;
                         let is_views = batch.column_values::<BooleanArray>("IS_VIEW")?;
+                        let object_types = batch.column_values::<StringArray>("TABLE_TYPE")?;
                         let relations = &relations_by_database[&database];
                         for i in 0..batch.num_rows() {
                             let schema = schemas.value(i);
@@ -814,7 +825,12 @@ impl SnowflakeMetadataAdapter {
                             for table_name in find_matching_relation(schema, table, relations)? {
                                 acc.insert(
                                     table_name,
-                                    MetadataFreshness::from_millis(timestamp, is_view)?,
+                                    MetadataFreshness::from_millis(timestamp, is_view)?
+                                        .with_object_type(
+                                            object_types
+                                                .is_valid(i)
+                                                .then(|| object_types.value(i).to_string()),
+                                        ),
                                 );
                             }
                         }
@@ -1120,11 +1136,17 @@ impl SnowflakeMetadataAdapter {
             let tables = batch.column_values::<StringArray>("TABLE_NAME")?;
             let timestamps = batch.column_values::<TimestampMillisecondArray>("LAST_ALTERED")?;
             let is_views = batch.column_values::<BooleanArray>("IS_VIEW")?;
+            let object_types = batch.column_values::<StringArray>("TABLE_TYPE")?;
             for i in 0..batch.num_rows() {
                 for fqn in find_matching_relation(schemas.value(i), tables.value(i), &relations)? {
                     acc.insert(
                         fqn,
-                        MetadataFreshness::from_millis(timestamps.value(i), is_views.value(i))?,
+                        MetadataFreshness::from_millis(timestamps.value(i), is_views.value(i))?
+                            .with_object_type(
+                                object_types
+                                    .is_valid(i)
+                                    .then(|| object_types.value(i).to_string()),
+                            ),
                     );
                 }
             }
@@ -1139,6 +1161,10 @@ impl SnowflakeMetadataAdapter {
 impl MetadataAdapter for SnowflakeMetadataAdapter {
     fn adapter_type(&self) -> AdapterType {
         self.adapter.adapter_type()
+    }
+
+    fn keeps_freshness_when_unresolvable(&self, object_type: &str) -> bool {
+        object_type_keeps_freshness(object_type)
     }
 
     fn build_schemas_from_stats_sql(
@@ -1491,14 +1517,24 @@ impl MetadataAdapter for SnowflakeMetadataAdapter {
               -> AdapterResult<Arc<Schema>> {
             let (_, rendered) = key;
             let sql = format!("describe table {};", rendered);
-            let mut ctx = QueryCtx::new_metadata().with_desc("Get table schema");
+            let mut ctx = QueryCtx::new_metadata();
             if let Some(node_id) = unique_id.clone() {
                 ctx = ctx.with_node_id(&node_id);
             }
             if let Some(phase) = phase {
                 ctx = ctx.with_phase(phase.as_str());
             }
-            let (_, table) = adapter.query(&ctx, conn, &sql, None, token_clone.clone())?;
+            let tbl_ctx = ctx.clone().with_desc("Get table schema");
+            let (_, table) = match adapter.query(&tbl_ctx, conn, &sql, None, token_clone.clone()) {
+                Err(err) if is_describe_table_invalid_object_type(&err) => {
+                    let ctx = ctx.with_desc("Get stream schema");
+                    let sql = format!("select * from {rendered} limit 0;");
+                    let (resp, _) = adapter.query(&ctx, conn, &sql, None, token_clone.clone())?;
+                    let sql = format!("describe result '{}';", resp.query_id().ok_or(err)?);
+                    adapter.query(&ctx, conn, &sql, None, token_clone.clone())?
+                }
+                result => result?,
+            };
             let batch = table.original_record_batch();
             let schema = build_schema_from_desc_table(batch, adapter.engine().type_ops().as_ref())?;
             Ok(schema)
@@ -1814,11 +1850,17 @@ impl MetadataAdapter for SnowflakeMetadataAdapter {
             let tables = batch.column_values::<StringArray>("TABLE_NAME")?;
             let timestamps = batch.column_values::<TimestampMillisecondArray>("LAST_ALTERED")?;
             let is_views = batch.column_values::<BooleanArray>("IS_VIEW")?;
+            let object_types = batch.column_values::<StringArray>("TABLE_TYPE")?;
             for i in 0..batch.num_rows() {
                 for fqn in find_matching_relation(schemas.value(i), tables.value(i), &relations)? {
                     acc.insert(
                         fqn,
-                        MetadataFreshness::from_millis(timestamps.value(i), is_views.value(i))?,
+                        MetadataFreshness::from_millis(timestamps.value(i), is_views.value(i))?
+                            .with_object_type(
+                                object_types
+                                    .is_valid(i)
+                                    .then(|| object_types.value(i).to_string()),
+                            ),
                     );
                 }
             }
@@ -2097,6 +2139,12 @@ impl MetadataAdapter for SnowflakeMetadataAdapter {
         let map_reduce = MapReduce::new(factory, Box::new(map_f), Box::new(reduce_f), None);
         map_reduce.run(Arc::new(vec![script]), token)
     }
+}
+
+/// `describe table` on a Snowflake stream fails with `Invalid object type: 'TABLE'`; the caller
+/// then describes a `limit 0` select by that select's own query id.
+fn is_describe_table_invalid_object_type(err: &AdapterError) -> bool {
+    err.message().contains("Invalid object type: 'TABLE'")
 }
 
 fn discover_database_identifier_case_sensitivity(
@@ -2399,7 +2447,10 @@ mod tests {
         type Connection = ConnectionGuard<'static>;
 
         fn new_connection(&self, _node_id: Option<&str>) -> Result<Self::Connection, Self::Error> {
-            Ok(ConnectionGuard::new(Box::new(NoopConnection)))
+            Ok(ConnectionGuard::new(
+                AdapterType::Snowflake,
+                Box::new(NoopConnection),
+            ))
         }
 
         fn recycle_connection(&self, _conn: Self::Connection) {
@@ -2432,6 +2483,20 @@ mod tests {
                 }
             }),
         )
+    }
+
+    #[test]
+    fn describe_table_invalid_object_type_matches_only_table_error() {
+        let err = |msg: &str| AdapterError::new(AdapterErrorKind::Driver, msg);
+        assert!(is_describe_table_invalid_object_type(&err(
+            "Unknown: SQL compilation error:\nInvalid object type: 'TABLE'."
+        )));
+        assert!(!is_describe_table_invalid_object_type(&err(
+            "SQL compilation error:\nTable 'DB.S.T' does not exist or not authorized."
+        )));
+        assert!(!is_describe_table_invalid_object_type(&err(
+            "SQL compilation error:\nInvalid object type: 'VIEW'."
+        )));
     }
 
     #[test]
@@ -2673,6 +2738,14 @@ mod tests {
     fn relation_type_from_table_flags_errors_on_malformed_is_interactive_value() {
         let err = relation_type_from_table_flags("n", "maybe").unwrap_err();
         assert!(err.message().contains("maybe"));
+    }
+
+    #[test]
+    fn keeps_freshness_only_for_base_tables() {
+        assert!(object_type_keeps_freshness("BASE TABLE"));
+        assert!(!object_type_keeps_freshness("VIEW"));
+        assert!(!object_type_keeps_freshness("MATERIALIZED VIEW"));
+        assert!(!object_type_keeps_freshness("EXTERNAL TABLE"));
     }
 
     #[test]

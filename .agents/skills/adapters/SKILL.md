@@ -1,4 +1,9 @@
-Paths in this file are relative to the directory containing `AGENTS.md`.
+---
+name: adapters
+description: How the adapter crates are layered and the rules for changing adapter code. Covers the unsupported adapter gate, dependencies, platform-specific types, Jinja type conversion, tests for Jinja objects and v1 reference annotations. Use before you change `dbt-adapter`, `dbt-adapter-core`, `dbt-adapter-sql`, `dbt-auth`, `dbt-sql-keywords` or `dbt-adbc`.
+---
+
+Paths in this file are relative to the directory that contains `crates/dbt-common/`.
 
 # Adapters architecture
 
@@ -52,7 +57,7 @@ Good: `GenericFoo` with `match adapter_type { ... }`
 
 - Similar logic already exists elsewhere? Add `AdapterType` check, rename to `GenericXYZ`.
 - Net-new? Add `AdapterType`, match on it. OK to add `unimplemented!()` for platforms not worked on.
-- See `src/column/types.rs` and `src/relation/relation_impl.rs` for shared-type example.
+- See `crates/dbt-adapter/src/column/types.rs` and `crates/dbt-adapter/src/relation/relation_impl.rs` for shared-type example.
 
 ## Jinja to Rust type conversion: two-layer rule
 
@@ -61,7 +66,7 @@ Good: `GenericFoo` with `match adapter_type { ... }`
 
 ## Jinja objects need tests
 
-If you `impl Object` or `DynJinjaObject`, add `jinja_assert()` unit tests. See `src/relation/config_v2.rs` for examples.
+If you `impl Object` or `DynJinjaObject`, add `jinja_assert()` unit tests. See `crates/dbt-adapter/src/relation/config_v2.rs` for examples.
 
 ## Annotate v1 conformance references in `adapter_impl.rs`
 

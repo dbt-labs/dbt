@@ -29,7 +29,7 @@ import {
 /**
  * Every query in this app, bound against a real information schema.
  *
- * This is the mechanical form of the habit `.agents/dbt-docs-server.md` asks for:
+ * This is the mechanical form of the habit `crates/dbt-docs-server/AGENTS.md` asks for:
  * *run the SQL against real parquet before wiring it up*. Nine bugs in the
  * original port were column names that did not exist, and two more turned up in
  * the migration onto the information schema — none of which types, fixtures or

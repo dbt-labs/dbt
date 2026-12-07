@@ -5,10 +5,10 @@ use dbt_adapter::catalog_relation::CatalogRelation;
 use dbt_adapter::relation::{Relation, RelationObject};
 use dbt_adapter::relation::databricks::typed_constraint::TypedConstraint;
 use dbt_adapter_core::AdapterType;
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::dbt_catalogs::CatalogType;
 use dbt_schemas::schemas::project::{ModelConfig, ProjectModelConfig};
 use dbt_schemas::schemas::relations::base::TableFormat;
+use dbt_schemas_core::dbt_types::RelationType;
 use indexmap::IndexMap;
 use minijinja::Value;
 

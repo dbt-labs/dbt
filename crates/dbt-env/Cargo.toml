@@ -20,3 +20,4 @@ doctest = false
 [dependencies]
 dbt-fusion-workspace-hack = { version = "0.1" }
 dbt-schemas = { workspace = true }
+dbt-schemas-core = { workspace = true }

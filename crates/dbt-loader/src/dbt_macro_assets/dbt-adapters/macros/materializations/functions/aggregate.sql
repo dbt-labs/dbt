@@ -7,7 +7,7 @@
 {% macro default__get_aggregate_function_create_replace_signature(target_relation) %}
     CREATE OR REPLACE AGGREGATE FUNCTION {{ target_relation.render() }} ({{ get_formatted_aggregate_function_args()}})
     RETURNS {{ model.returns.data_type }}
-    {{ get_function_language_specifier() }}
+    {{ get_function_language_specifier() }}{% if model.get('language') == 'javascript' %}{{ get_function_javascript_options() }}{% endif %}
     {{ get_aggregate_function_volatility_specifier() }}
     {% if model.get('language') == 'python' %}
         {{ get_function_python_options() }}
@@ -69,3 +69,14 @@
     PACKAGES = ('{{ packages | join("','") }}')
     {% endif %}
 {% endmacro %}
+
+--- function javascript options dispatch + default macro ---
+
+{# Renders the adapter-specific clause that follows `LANGUAGE js` (BigQuery: `OPTIONS (library=[...])`). #}
+{# The default renders nothing, not even whitespace, so other adapters' statements are unchanged. #}
+{% macro get_function_javascript_options() -%}
+    {{- return(adapter.dispatch('get_function_javascript_options', 'dbt')()) -}}
+{%- endmacro %}
+
+{% macro default__get_function_javascript_options() -%}
+{%- endmacro %}

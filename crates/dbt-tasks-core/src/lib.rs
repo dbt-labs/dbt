@@ -191,4 +191,6 @@ pub struct RunTaskResults {
     pub jinja_env: Arc<JinjaEnv>,
     pub resolved_state: Arc<ResolverState>,
     pub preview: Option<Result<Preview, String>>,
+    /// Selected nodes the run executes or skips, not counting ephemeral models.
+    pub node_count: usize,
 }

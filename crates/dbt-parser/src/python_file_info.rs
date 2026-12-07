@@ -3,6 +3,8 @@
 //! This module contains structures for collecting information from Python model files,
 //! analogous to SqlFileInfo for SQL models.
 
+use std::collections::BTreeMap;
+
 use dbt_frontend_common::error::CodeLocation;
 use dbt_schemas::schemas::{common::DbtChecksum, project::ResolvableConfig, serde::NodeVersion};
 
@@ -17,6 +19,10 @@ pub struct PythonFileInfo<T: ResolvableConfig<T>> {
 
     /// e.g. dbt.config(materialized='table'), each call in source order and unmerged
     pub config_calls: Vec<T>,
+
+    /// Raw, uncanonicalized kwargs of all `dbt.config(...)` calls, later calls overwriting
+    /// earlier keys. Feeds the inline layer of `unrendered_config`.
+    pub raw_config_call_dict: Option<BTreeMap<String, dbt_yaml::Value>>,
 
     /// Python packages imported in the file (for telemetry)
     pub packages: Vec<String>,
@@ -50,6 +56,7 @@ impl<T: ResolvableConfig<T>> Default for PythonFileInfo<T> {
             sources: Vec::new(),
             refs: Vec::new(),
             config_calls: Vec::new(),
+            raw_config_call_dict: None,
             packages: Vec::new(),
             config_keys_used: Vec::new(),
             config_keys_defaults: Vec::new(),
@@ -73,5 +80,18 @@ impl<T: ResolvableConfig<T>> PythonFileInfo<T> {
     /// Records one `dbt.config(...)` call, unmerged.
     pub fn update_config(&mut self, new_config: T) {
         self.config_calls.push(new_config);
+    }
+
+    /// Records one `dbt.config(...)` call's raw kwargs for `unrendered_config`.
+    pub fn update_raw_config(&mut self, raw_config: BTreeMap<String, dbt_yaml::Value>) {
+        if raw_config.is_empty() {
+            return;
+        }
+        // TODO: dbt-core merges list and dict keys (tags, hooks, meta) across `dbt.config()`
+        // calls (`merge_config_dicts`), so two calls setting `tags` give `[a, b]` there and `[b]`
+        // here. Stage 2 clears the diff today.
+        self.raw_config_call_dict
+            .get_or_insert_with(BTreeMap::new)
+            .extend(raw_config);
     }
 }

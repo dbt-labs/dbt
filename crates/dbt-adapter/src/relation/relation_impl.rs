@@ -29,8 +29,8 @@ use dbt_schemas::schemas::serde::minijinja_value_to_typed_struct;
 use dbt_schemas::schemas::{InternalDbtNodeAttributes, InternalDbtNodeWrapper};
 
 use arrow::array::RecordBatch;
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::common::ResolvedQuoting;
+use dbt_schemas_core::dbt_types::RelationType;
 use minijinja::Value;
 use minijinja::arg_utils::ArgsIter;
 use serde::Deserialize;
@@ -1543,7 +1543,8 @@ fn node_value_to_redshift_materialized_view(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dbt_schemas::{dbt_types::RelationType, schemas::relations::DEFAULT_RESOLVED_QUOTING};
+    use dbt_schemas::schemas::relations::DEFAULT_RESOLVED_QUOTING;
+    use dbt_schemas_core::dbt_types::RelationType;
 
     mod postgres {
         use super::*;
@@ -1575,7 +1576,7 @@ mod tests {
     mod generic {
         use super::*;
         use chrono::{DateTime, NaiveDate, Utc};
-        use dbt_schemas::filter::{RunFilter, Sample};
+        use dbt_schemas_core::filter::{RunFilter, Sample};
 
         fn relation(quoting: Policy) -> Relation {
             Relation::new(

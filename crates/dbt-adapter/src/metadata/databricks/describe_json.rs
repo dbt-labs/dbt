@@ -701,7 +701,7 @@ mod tests {
     use std::sync::Arc;
 
     use dbt_adapter_core::AdapterType;
-    use dbt_schemas::dbt_types::RelationType;
+    use dbt_schemas_core::dbt_types::RelationType;
     use serde_json::json;
 
     use crate::metadata::databricks::version::EngineVersion;

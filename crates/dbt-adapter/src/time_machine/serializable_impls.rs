@@ -5,11 +5,9 @@ use std::sync::Arc;
 use dbt_adapter_core::AdapterType;
 use dbt_common::ErrorCode;
 use dbt_common::tracing::dbt_emit::emit_warn_log_message;
-use dbt_schemas::dbt_types::RelationType;
-use dbt_schemas::schemas::common::ResolvedQuoting;
 use dbt_schemas::schemas::dbt_catalogs::CatalogType;
-use dbt_schemas::schemas::relations::base::{BaseRelation, TableFormat};
-use dbt_schemas::schemas::relations::{DEFAULT_RESOLVED_QUOTING, SNOWFLAKE_RESOLVED_QUOTING};
+use dbt_schemas::schemas::relations::base::TableFormat;
+use dbt_schemas_core::dbt_types::RelationType;
 
 use crate::relation::{RelationConfig, RelationObject, do_create_relation};
 
@@ -803,7 +801,7 @@ mod tests {
 
     #[test]
     fn test_relation_object_roundtrip_with_quoting() {
-        use dbt_schemas::dbt_types::RelationType;
+        use dbt_schemas_core::dbt_types::RelationType;
 
         // Create a relation with custom quoting
         let custom_quoting = ResolvedQuoting {
@@ -859,7 +857,7 @@ mod tests {
     /// arm in the reconstruction chain; without either one it silently comes back as `None`.
     #[test]
     fn test_relation_object_roundtrip_preserves_relation_type() {
-        use dbt_schemas::dbt_types::RelationType;
+        use dbt_schemas_core::dbt_types::RelationType;
 
         for relation_type in [
             RelationType::Table,
@@ -894,7 +892,7 @@ mod tests {
 
     #[test]
     fn test_databricks_relation_roundtrip_preserves_is_delta() {
-        use dbt_schemas::dbt_types::RelationType;
+        use dbt_schemas_core::dbt_types::RelationType;
 
         let custom_quoting = ResolvedQuoting {
             database: false,

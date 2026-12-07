@@ -1,8 +1,8 @@
 use std::fmt::Debug;
 
 use dbt_adapter_core::AdapterType;
-use dbt_schemas::schemas::ResolvedCloudConfig;
 use dbt_schemas::schemas::project::QueryComment;
+use dbt_schemas_core::dbt_cloud::ResolvedCloudConfig;
 
 use indexmap::IndexMap;
 use minijinja::{Error, State};
@@ -223,8 +223,8 @@ impl QueryCommentConfig {
 #[cfg(test)]
 mod tests {
     use dbt_adapter_core::AdapterType;
-    use dbt_schemas::schemas::ResolvedCloudConfig;
     use dbt_schemas::schemas::project::QueryComment;
+    use dbt_schemas_core::dbt_cloud::ResolvedCloudConfig;
     use serde::Deserialize;
 
     use crate::query_comment::{
@@ -474,7 +474,7 @@ mod tests {
 
     #[test]
     fn test_cloud_query_comment_with_cloud_config() {
-        use dbt_schemas::schemas::CloudCredentials;
+        use dbt_schemas_core::dbt_cloud::CloudCredentials;
         // Verify the cloud template is selected when cloud config has credentials
         let cloud_config = ResolvedCloudConfig {
             credentials: Some(CloudCredentials {
@@ -568,7 +568,7 @@ mod tests {
 
     #[test]
     fn test_cloud_query_comment_redshift_with_cloud_config() {
-        use dbt_schemas::schemas::CloudCredentials;
+        use dbt_schemas_core::dbt_cloud::CloudCredentials;
         // Redshift is the primary adapter for cloud query ID resolution via SYS_QUERY_HISTORY.
         // Verify it selects the cloud template when credentials are present.
         let cloud_config = ResolvedCloudConfig {

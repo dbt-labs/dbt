@@ -19,7 +19,6 @@ use dbt_adapter_engine::duckdb::{
 use dbt_adbc::QueryCtx;
 use dbt_common::cancellation::Cancellable;
 use dbt_common::cancellation::CancellationToken;
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::dbt_catalogs::{
     CatalogSpecView, DbtCatalogsView, PhysicalFormatResolver,
 };
@@ -29,6 +28,7 @@ use dbt_schemas::schemas::{
     profiles::DuckDBPathInfo,
     relations::base::{BaseRelation, RelationPattern},
 };
+use dbt_schemas_core::dbt_types::RelationType;
 use indexmap::IndexMap;
 use minijinja::State;
 use std::collections::btree_map::Entry;
@@ -967,6 +967,12 @@ catalogs:
         assert_eq!(
             classify_attach_entry(&parse("path: /data/dl\nis_ducklake: true\nalias: dl2")),
             Some(("dl2".to_string(), "ducklake"))
+        );
+        assert_eq!(
+            classify_attach_entry(&parse(
+                "path: quack:localhost:9494\nis_ducklake: true\nalias: lake"
+            )),
+            Some(("lake".to_string(), "ducklake"))
         );
         // Iceberg takes precedence when an entry is tagged both ways.
         assert_eq!(

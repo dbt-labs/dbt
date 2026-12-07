@@ -1,3 +1,7 @@
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
 use dbt_adapter_core::AdapterType;
 use dbt_cloud_api::{
     apis::{configuration::Configuration, connections_api, users_api, whoami_api},
@@ -12,14 +16,7 @@ use dbt_schemas::schemas::profiles::{
     RedshiftDbConfig, SnowflakeDbConfig,
 };
 use dbt_schemas::schemas::serde::StringOrInteger;
-
-use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
-
-/// Type aliases for backwards compatibility with downstream crates.
-pub type CloudProject = dbt_cloud_config::DbtCloudProject;
-pub type DbtCloudYml = dbt_cloud_config::DbtCloudConfig;
-pub type DbtCloudContext = dbt_cloud_config::DbtCloudContext;
+use dbt_schemas_core::dbt_cloud::DbtCloudProject;
 
 // Helper struct to provide information about the credential without the full ConfigMap
 #[derive(Debug, Clone)]
@@ -485,7 +482,7 @@ impl DbtCloudClient {
 
     pub fn parse_active_cloud_project(
         dbt_cloud_config_path: PathBuf,
-    ) -> FsResult<Option<CloudProject>> {
+    ) -> FsResult<Option<DbtCloudProject>> {
         dbt_cloud_config::parse_active_cloud_project(&dbt_cloud_config_path)
             .map_err(|e| fs_err!(ErrorCode::IoError, "{}", e))
     }
