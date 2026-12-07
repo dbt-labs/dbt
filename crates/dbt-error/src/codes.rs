@@ -285,6 +285,9 @@ pub enum ErrorCode {
     /// last-modified was not refreshed because the node has a lag tolerance;
     /// the node will be rebuilt on the next run.
     StatePostHookSkippedMetadataUpdate = 1415,
+    /// dbt State stopped being called for the rest of the run after several
+    /// consecutive failed requests (timeouts or an unreachable service).
+    StateServiceUnavailable = 1416,
     /// dbt State could not list the files of a Snowflake stage that a model
     /// reads, so the stage is treated as modified.
     StateStageListFailed = 1421,
@@ -820,6 +823,14 @@ mod tests {
         assert_eq!(
             ErrorCode::StateHeartbeatReclaimed.name_and_code(),
             "StateHeartbeatReclaimed (dbt1413)"
+        );
+    }
+
+    #[test]
+    fn state_service_unavailable_renders_name_and_code() {
+        assert_eq!(
+            ErrorCode::StateServiceUnavailable.name_and_code(),
+            "StateServiceUnavailable (dbt1416)"
         );
     }
 
