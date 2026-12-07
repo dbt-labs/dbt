@@ -392,7 +392,7 @@ pub fn max_identifier_length(adapter_type: AdapterType) -> Option<NonZero<usize>
         }
         Snowflake | Bigquery | Databricks | Spark | DuckDB | Salesforce | Fabric | ClickHouse
         | Exasol | Athena | Starburst | Trino | Datafusion | Dremio | Oracle | LakeCompute
-        | MotherDuck => None,
+        | MotherDuck | Hardcharger => None,
     }
 }
 
@@ -416,7 +416,7 @@ pub const fn canonical_quote(backend: AdapterType) -> QuotingStyle {
     match backend {
         Bigquery | Databricks | Spark | Athena => QuotingStyle::Backtick,
         ClickHouse | Exasol | Snowflake | Redshift | Postgres | Salesforce | DuckDB
-        | LakeCompute | MotherDuck => QuotingStyle::Double,
+        | LakeCompute | MotherDuck | Hardcharger => QuotingStyle::Double,
         // https://learn.microsoft.com/en-us/sql/t-sql/statements/set-quoted-identifier-transact-sql?view=sql-server-ver17
         Fabric => QuotingStyle::Double,
         // Fabric => QuotingStyle::Bracketed,
@@ -452,6 +452,7 @@ pub fn is_valid_ident_char(c: char, backend: AdapterType) -> bool {
             | Oracle
             | LakeCompute
             | MotherDuck
+            | Hardcharger
             | Exasol => c.is_alphanumeric() || c == '_',
     }
 }
@@ -514,7 +515,10 @@ pub fn must_be_quoted(id: &str, backend: AdapterType) -> bool {
 /// through. Other backends currently pass the name through unchanged.
 pub fn sanitize_identifier(name: &str, backend: AdapterType) -> String {
     match backend {
-        AdapterType::DuckDB | AdapterType::LakeCompute | AdapterType::MotherDuck => name
+        AdapterType::DuckDB
+        | AdapterType::LakeCompute
+        | AdapterType::MotherDuck
+        | AdapterType::Hardcharger => name
             .bytes()
             .filter(|&b| b.is_ascii_alphanumeric() || b == b'_')
             .map(char::from)
@@ -745,6 +749,24 @@ mod sanitize_tests {
         assert_eq!(s("my.catalog.name"), "mycatalogname");
         assert_eq!(s("café—x"), "cafx");
     }
+
+    #[test]
+    fn hardcharger_sanitize_matches_duckdb() {
+        for name in [
+            "foo\";DROP TABLE bar;--",
+            "my.catalog.name",
+            "'); DROP",
+            "a b\tc\n",
+            "under_score123",
+            "café—x",
+        ] {
+            assert_eq!(
+                sanitize_identifier(name, AdapterType::Hardcharger),
+                sanitize_identifier(name, AdapterType::DuckDB),
+                "{name:?}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -893,6 +915,7 @@ mod quote_ident_tests {
         AdapterType::Datafusion,
         AdapterType::LakeCompute,
         AdapterType::MotherDuck,
+        AdapterType::Hardcharger,
     ];
 
     #[test]
@@ -949,6 +972,7 @@ mod quote_ident_tests {
         quote_ident_matches_datafusion => AdapterType::Datafusion,
         quote_ident_matches_lakecompute => AdapterType::LakeCompute,
         quote_ident_matches_motherduck => AdapterType::MotherDuck,
+        quote_ident_matches_hardcharger => AdapterType::Hardcharger,
     }
 
     #[test]

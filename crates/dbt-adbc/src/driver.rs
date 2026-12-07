@@ -92,6 +92,11 @@ pub enum Backend {
     Trino,
     /// MotherDuck driver implementation (ADBC).
     MotherDuck,
+    /// Hardcharger driver implementation (ADBC).
+    ///
+    /// Not distributed via the dbt Labs CDN: loaded from the system library search path
+    /// as `adbc_driver_hardcharger`.
+    Hardcharger,
     /// Generic ADBC driver implementation.
     ///
     /// This variant is fully dynamic and experimental. Features might not work reliably and fail
@@ -126,6 +131,7 @@ impl fmt::Display for Backend {
             Backend::Exasol => write!(f, "Exasol"),
             Backend::Trino => write!(f, "Trino"),
             Backend::MotherDuck => write!(f, "MotherDuck"),
+            Backend::Hardcharger => write!(f, "Hardcharger"),
             Backend::Generic { library_name, .. } => write!(f, "Generic({library_name})"),
         }
     }
@@ -149,7 +155,17 @@ impl Backend {
             Backend::Exasol => Some("adbc_driver_exasol"),
             Backend::Trino => Some("adbc_driver_trino"),
             Backend::MotherDuck => Some("adbc_driver_motherduck"),
+            Backend::Hardcharger => Some("adbc_driver_hardcharger"),
             Backend::Generic { library_name, .. } => Some(library_name),
+        }
+    }
+
+    /// The name a driver installer registers the driver under, as `<name>.toml` in the
+    /// ADBC driver manifest directories. Tried before [`Backend::adbc_library_name`].
+    pub fn adbc_manifest_name(&self) -> Option<&'static str> {
+        match self {
+            Backend::Hardcharger => Some("hardcharger"),
+            _ => None,
         }
     }
 
@@ -159,6 +175,7 @@ impl Backend {
             Backend::DuckDB | Backend::DuckDBExtended => Some(b"duckdb_adbc_init"),
             Backend::LakeCompute => Some(b"AdbcDriverDbtInit"),
             Backend::Trino => Some(b"AdbcDriverTrinoInit"),
+            Backend::Hardcharger => Some(b"AdbcDriverHardchargerInit"),
             Backend::Generic {
                 library_name: _,
                 entrypoint,
@@ -499,7 +516,9 @@ impl AdbcDriver {
                 }
             }
             // CDN strategy for non-CDN drivers: just fall back to the system strategy.
-            (CdnCache | SystemThenCdnCache | Bridge, Athena | Exasol | Trino) => System(None),
+            (CdnCache | SystemThenCdnCache | Bridge, Athena | Exasol | Trino | Hardcharger) => {
+                System(None)
+            }
             // Generic drivers can only be loaded from a file, so fallback to the System strategy.
             (CdnCache | SystemThenCdnCache | Bridge, Generic { library_name, .. }) => {
                 System(Some(library_name.to_string()))
@@ -519,12 +538,7 @@ impl AdbcDriver {
         match final_strategy {
             CdnCache => Self::try_load_driver_through_cdn_cache(backend, adbc_version),
             System(library_name) => {
-                let name = match library_name.as_ref() {
-                    Some(name) => name,
-                    // Safe to unwrap because it's an ADBC backend
-                    None => backend.adbc_library_name().unwrap(),
-                };
-                Self::try_load_driver_from_name(backend, name, LOAD_FLAG_DEFAULT, adbc_version)
+                Self::try_load_driver_from_system(backend, library_name.as_deref(), adbc_version)
             }
             SystemThenCdnCache => {
                 // Safe to unwrap because it's an ADBC backend and non-CDN backends were already
@@ -556,6 +570,58 @@ Second error:\n\
                 Self::try_load_driver_from_name(backend, name, load_flags, adbc_version)
             }
         }
+    }
+
+    /// Load the driver using the [LoadStrategy::System] strategy: by the given library
+    /// name, else by the backend's manifest name (if any) and then its library name.
+    fn try_load_driver_from_system(
+        backend: Backend,
+        library_name: Option<&str>,
+        adbc_version: AdbcVersion,
+    ) -> Result<ManagedAdbcDriver> {
+        match (library_name, backend.adbc_manifest_name()) {
+            (Some(name), _) => {
+                Self::try_load_driver_from_name(backend, name, LOAD_FLAG_DEFAULT, adbc_version)
+            }
+            (None, Some(_)) => {
+                Self::try_load_driver_from_manifest_then_library(backend, adbc_version)
+            }
+            // Safe to unwrap because it's an ADBC backend
+            (None, None) => Self::try_load_driver_from_name(
+                backend,
+                backend.adbc_library_name().unwrap(),
+                LOAD_FLAG_DEFAULT,
+                adbc_version,
+            ),
+        }
+    }
+
+    /// Load the driver by its manifest name, then by its library name.
+    fn try_load_driver_from_manifest_then_library(
+        backend: Backend,
+        adbc_version: AdbcVersion,
+    ) -> Result<ManagedAdbcDriver> {
+        // Safe to unwrap: only called for backends with both names.
+        let manifest_name = backend.adbc_manifest_name().unwrap();
+        let library_name = backend.adbc_library_name().unwrap();
+        Self::try_load_driver_from_name(backend, manifest_name, LOAD_FLAG_DEFAULT, adbc_version)
+            .or_else(|e1| {
+                Self::try_load_driver_from_name(
+                    backend,
+                    library_name,
+                    LOAD_FLAG_DEFAULT,
+                    adbc_version,
+                )
+                .map_err(|e2| {
+                    let message = format!(
+                        "Failed to load the {backend} driver by its manifest name `{manifest_name}`, \
+                         then by its library name `{library_name}`.\n\
+                         First error:\n{e1}\n\
+                         Second error:\n{e2}"
+                    );
+                    Error::with_message_and_status(message, Status::NotFound)
+                })
+            })
     }
 
     /// Load the driver using the [LoadStrategy::System] or [LoadStrategy::Bundled] strategies.
@@ -692,6 +758,19 @@ mod tests {
     }
 
     #[test]
+    fn hardcharger_is_looked_up_by_manifest_name_then_library_name() {
+        assert_eq!(
+            Backend::Hardcharger.adbc_manifest_name(),
+            Some("hardcharger")
+        );
+        assert_eq!(
+            Backend::Hardcharger.adbc_library_name(),
+            Some("adbc_driver_hardcharger")
+        );
+        assert_eq!(Backend::Postgres.adbc_manifest_name(), None);
+    }
+
+    #[test]
     fn has_installed_driver_requires_the_file_in_the_directory() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("lib").join("dbt");
@@ -824,6 +903,7 @@ mod tests {
         // ClickHouse fails when loaded with v1.0.0 requirements, so we skip it here.
         // try_load_with_builder(Backend::ClickHouse, AdbcVersion::V100)?;
         // try_load_with_builder(Backend::Exasol, AdbcVersion::V100)?;
+        // try_load_with_builder(Backend::Hardcharger, AdbcVersion::V100)?;
         Ok(())
     }
 
@@ -840,6 +920,7 @@ mod tests {
         // try_load_with_builder(Backend::SQLServer, AdbcVersion::V110)?;
         try_load_with_builder(Backend::ClickHouse, AdbcVersion::V110)?;
         // try_load_with_builder(Backend::Exasol, AdbcVersion::V110)?;
+        // try_load_with_builder(Backend::Hardcharger, AdbcVersion::V110)?;
         Ok(())
     }
 

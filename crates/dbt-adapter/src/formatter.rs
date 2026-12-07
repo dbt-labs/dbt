@@ -201,7 +201,10 @@ fn split_outside_quotes(sql: &str, placeholder: char) -> Vec<&str> {
 /// DuckDB, `%s` otherwise. Backs the `get_binding_char` adapter method.
 pub fn binding_char(adapter_type: AdapterType) -> &'static str {
     match adapter_type {
-        AdapterType::Fabric | AdapterType::DuckDB | AdapterType::MotherDuck => "?",
+        AdapterType::Fabric
+        | AdapterType::DuckDB
+        | AdapterType::MotherDuck
+        | AdapterType::Hardcharger => "?",
         _ => "%s",
     }
 }

@@ -47,7 +47,7 @@ fn test_normalize_for_cast() {
 
 #[test]
 fn duckdb_postfix_arrays_preserve_nested_container_types() {
-    for backend in [DuckDB, MotherDuck] {
+    for backend in [DuckDB, MotherDuck, Hardcharger] {
         for input in [
             "INT[][]",
             "STRUCT(a INT, b VARCHAR)[]",
@@ -74,7 +74,7 @@ fn duckdb_postfix_arrays_preserve_nested_container_types() {
 
 #[test]
 fn container_parser_retains_legacy_angle_delimiters() {
-    for backend in [DuckDB, MotherDuck] {
+    for backend in [DuckDB, MotherDuck, Hardcharger] {
         for (input, expected) in [
             ("STRUCT<a INT[]>", "STRUCT(a INT[])"),
             (
@@ -1414,6 +1414,7 @@ fn expected_type_rendering_for(backend: AdapterType) -> Vec<(u32, SqlType, &'sta
                 Spark => todo!("Spark tests not implemented yet"),
                 Fabric => todo!("Fabric tests not implemented yet"),
                 MotherDuck => todo!("MotherDuck tests not implemented yet"),
+                Hardcharger => todo!("Hardcharger tests not implemented yet"),
                 _ => generic,
             };
             (line, t, s)
@@ -1930,7 +1931,7 @@ fn duckdb_timestamp_precision_names_parse_inside_containers() {
             precision: Some(precision),
             time_zone_spec: TimeZoneSpec::Without,
         };
-        for backend in [DuckDB, LakeCompute, MotherDuck] {
+        for backend in [DuckDB, LakeCompute, MotherDuck, Hardcharger] {
             assert_eq!(
                 SqlType::parse(backend, input)
                     .unwrap()
@@ -1946,7 +1947,7 @@ fn duckdb_timestamp_precision_names_parse_inside_containers() {
                 expected.pick_best_arrow_type(backend)
             );
         }
-        for backend in [DuckDB, MotherDuck] {
+        for backend in [DuckDB, MotherDuck, Hardcharger] {
             for container in [
                 format!("STRUCT(\"n\" BIGINT, \"t\" {input})"),
                 format!("STRUCT(a {input}[], b BOOLEAN)"),
@@ -1980,14 +1981,14 @@ fn duckdb_nanosecond_time_parses_inside_containers() {
             }
         )
     };
-    for backend in [DuckDB, LakeCompute, MotherDuck] {
+    for backend in [DuckDB, LakeCompute, MotherDuck, Hardcharger] {
         for input in ["TIME_NS", "time_ns"] {
             assert!(is_nanosecond_time(
                 &SqlType::parse(backend, input).unwrap().0
             ));
         }
     }
-    for backend in [DuckDB, MotherDuck] {
+    for backend in [DuckDB, MotherDuck, Hardcharger] {
         let (nested, _) = SqlType::parse(backend, "TIME_NS[][]").unwrap();
         assert!(matches!(nested, Array(Some(outer))
             if matches!(outer.as_ref(), Array(Some(inner)) if is_nanosecond_time(inner))));
@@ -2005,7 +2006,7 @@ fn duckdb_nanosecond_time_parses_inside_containers() {
 fn duckdb_nanosecond_time_renders_as_its_native_type() {
     use arrow_schema::{DataType, TimeUnit};
 
-    for backend in [DuckDB, LakeCompute, MotherDuck] {
+    for backend in [DuckDB, LakeCompute, MotherDuck, Hardcharger] {
         let datatype = DataType::Time64(TimeUnit::Nanosecond);
         assert_eq!(
             SqlType::from_arrow_type(backend, &datatype).to_string(backend),
@@ -2020,7 +2021,7 @@ fn duckdb_nanosecond_time_renders_as_its_native_type() {
             "TIME_NS"
         );
     }
-    for backend in [DuckDB, MotherDuck] {
+    for backend in [DuckDB, MotherDuck, Hardcharger] {
         for input in ["TIME_NS", "TIME_NS[][]", "MAP(VARCHAR, TIME_NS[])"] {
             let (parsed, _) = SqlType::parse(backend, input).unwrap();
             let rendered = parsed.to_string(backend);
@@ -2046,7 +2047,7 @@ fn typed_container_backends_from_arrow_keep_the_list_element_type() {
         DataType::ListView(item.clone()),
         DataType::LargeListView(item),
     ] {
-        for backend in [DuckDB, MotherDuck, Snowflake] {
+        for backend in [DuckDB, MotherDuck, Hardcharger, Snowflake] {
             let sql_type = SqlType::from_arrow_type(backend, &list);
             assert!(
                 matches!(&sql_type, Array(Some(element)) if matches!(**element, BigInt)),
@@ -2092,7 +2093,7 @@ fn duckdb_from_arrow_type_keeps_tinyint_and_unsigned_integers() {
 }
 
 #[test]
-fn motherduck_from_arrow_type_matches_duckdb() {
+fn duckdb_family_from_arrow_type_matches_duckdb() {
     use arrow_schema::{DataType, Field, TimeUnit};
     use std::sync::Arc;
 
@@ -2109,11 +2110,13 @@ fn motherduck_from_arrow_type_matches_duckdb() {
         DataType::Timestamp(TimeUnit::Nanosecond, None),
         DataType::List(item),
     ] {
-        assert_eq!(
-            SqlType::from_arrow_type(MotherDuck, &data_type).to_string(MotherDuck),
-            SqlType::from_arrow_type(DuckDB, &data_type).to_string(DuckDB),
-            "{data_type}"
-        );
+        for backend in [MotherDuck, Hardcharger] {
+            assert_eq!(
+                SqlType::from_arrow_type(backend, &data_type).to_string(backend),
+                SqlType::from_arrow_type(DuckDB, &data_type).to_string(DuckDB),
+                "{backend}: {data_type}"
+            );
+        }
     }
 }
 
@@ -2197,7 +2200,7 @@ fn other_backends_keep_their_struct_rendering() {
 
 #[test]
 fn nested_struct_array_map_roundtrip_uses_backend_delimiters() {
-    for backend in [Snowflake, DuckDB, MotherDuck] {
+    for backend in [Snowflake, DuckDB, MotherDuck, Hardcharger] {
         let source = match backend {
             Snowflake => "OBJECT(\"a\" ARRAY(MAP(VARCHAR, OBJECT(\"A\" BOOLEAN NOT NULL))))",
             _ => "STRUCT(\"a\" MAP(VARCHAR, STRUCT(\"A\" BOOLEAN))[])",

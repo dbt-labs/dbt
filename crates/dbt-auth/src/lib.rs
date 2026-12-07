@@ -16,6 +16,7 @@ mod clickhouse;
 mod databricks;
 mod duckdb;
 mod exasol;
+mod hardcharger;
 mod lake_compute;
 mod motherduck;
 mod postgres;
@@ -97,6 +98,7 @@ pub fn auth_for_backend_with_warnings(
         Backend::Exasol => Box::new(exasol::ExasolAuth::new(warning_printer)),
         Backend::Trino => unimplemented!("trino backend authentication"),
         Backend::MotherDuck => Box::new(motherduck::MotherDuckAuth::new(warning_printer)),
+        Backend::Hardcharger => Box::new(hardcharger::HardchargerAuth::new(warning_printer)),
         Backend::Generic { .. } => unimplemented!("generic backend authentication"),
     }
 }

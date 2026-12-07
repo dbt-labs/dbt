@@ -464,6 +464,28 @@ mod tests {
     }
 
     #[test]
+    fn hardcharger_keeps_username_and_password_as_database_options() {
+        let mut builder = Builder::new(Backend::Hardcharger);
+        builder
+            .with_parse_uri("hardcharger://db.example:31337")
+            .unwrap()
+            .with_username("alice")
+            .with_password("secret");
+
+        let options = builder
+            .into_iter()
+            .map(|(name, value)| (name, option_string(&value).to_owned()))
+            .collect::<Vec<_>>();
+        let expected = [
+            (OptionDatabase::Uri, "hardcharger://db.example:31337"),
+            (OptionDatabase::Username, "alice"),
+            (OptionDatabase::Password, "secret"),
+        ]
+        .map(|(name, value)| (name, value.to_owned()));
+        assert_eq!(options, expected);
+    }
+
+    #[test]
     fn motherduck_keeps_username_and_password_as_database_options() {
         let mut builder = Builder::new(Backend::MotherDuck);
         builder

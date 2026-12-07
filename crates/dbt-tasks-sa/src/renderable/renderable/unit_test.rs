@@ -1119,10 +1119,13 @@ fn infer_unit_test_expected_schema(
     // rendered for the default's dialect.
     // ClickHouse: the probe's session-scoped TEMPORARY table is invisible to
     // introspection (never in system.columns), so infer via the query schema.
-    let materialization = if unit_test.node_adapter() == AdapterType::DuckDB
-        || unit_test.node_adapter() == AdapterType::ClickHouse
-        || unit_test.node_adapter() == AdapterType::MotherDuck
-        || options.use_query_schema_fallback
+    let materialization = if matches!(
+        unit_test.node_adapter(),
+        AdapterType::DuckDB
+            | AdapterType::ClickHouse
+            | AdapterType::MotherDuck
+            | AdapterType::Hardcharger
+    ) || options.use_query_schema_fallback
     {
         r#"
   {% macro get_expected_columns(sql, select_sql_header) -%}
@@ -2708,7 +2711,7 @@ fn is_supported_type(adapter_type: AdapterType, ref_type: &DataType) -> bool {
                 DatabricksTyping::is_timestamp_ntz(ref_type)
                     || dbt_adapter::sql_types::databricks::is_complex_type(ref_type)
             }
-            AdapterType::DuckDB | AdapterType::MotherDuck => {
+            AdapterType::DuckDB | AdapterType::MotherDuck | AdapterType::Hardcharger => {
                 // DuckDB distinct types are wrapped as FixedSizeList(Field(name, ..), 1)
                 match ref_type {
                     DataType::FixedSizeList(_, 1) => true,

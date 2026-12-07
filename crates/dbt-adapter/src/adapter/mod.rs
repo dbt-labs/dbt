@@ -715,7 +715,8 @@ impl Adapter {
                 | AdapterType::Databricks
                 | AdapterType::DuckDB
                 | AdapterType::LakeCompute
-                | AdapterType::MotherDuck => {
+                | AdapterType::MotherDuck
+                | AdapterType::Hardcharger => {
                     format!("({expr1} IS NOT DISTINCT FROM {expr2})")
                 }
                 _ => format!(
@@ -2621,7 +2622,8 @@ impl Adapter {
                     | AdapterType::Dremio
                     | AdapterType::Oracle
                     | AdapterType::LakeCompute
-                    | AdapterType::MotherDuck => Err(AdapterError::new(
+                    | AdapterType::MotherDuck
+                    | AdapterType::Hardcharger => Err(AdapterError::new(
                         AdapterErrorKind::NotSupported,
                         format!("has_dbr_capability is only supported by the Databricks adapter. Use the portable adapter.has_feature(\"{}\") instead.", capability_name),
                     )
@@ -2652,7 +2654,8 @@ impl Adapter {
                 | AdapterType::Dremio
                 | AdapterType::Oracle
                 | AdapterType::LakeCompute
-                | AdapterType::MotherDuck => Ok(Value::from(false)),
+                | AdapterType::MotherDuck
+                | AdapterType::Hardcharger => Ok(Value::from(false)),
             },
         }
     }

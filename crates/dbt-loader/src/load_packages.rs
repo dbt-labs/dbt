@@ -616,6 +616,19 @@ mod internal_package_union_tests {
         );
     }
 
+    /// Hardcharger inherits DuckDB's macros: its chain is its own package plus `dbt-duckdb`.
+    #[test]
+    fn hardcharger_chain_includes_duckdb() {
+        assert_eq!(
+            internal_package_names(AdapterType::Hardcharger),
+            vec![
+                "dbt-adapters".to_string(),
+                "dbt-hardcharger".to_string(),
+                "dbt-duckdb".to_string(),
+            ]
+        );
+    }
+
     /// Redshift and Databricks borrow a sibling package; the union preserves that.
     #[test]
     fn inherited_siblings_survive_the_union() {
@@ -642,6 +655,7 @@ mod internal_package_union_tests {
             AdapterType::Snowflake,
             AdapterType::DuckDB,
             AdapterType::LakeCompute,
+            AdapterType::Hardcharger,
             AdapterType::Redshift,
             AdapterType::Databricks,
         ] {

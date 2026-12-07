@@ -169,6 +169,7 @@ mod tests {
             Backend::MotherDuck => {
                 unimplemented!("MotherDuck backend database builder in tests")
             }
+            Backend::Hardcharger => database_builder_for_hardcharger(),
             Backend::Generic { .. } => unimplemented!("generic backend database builder in tests"),
         }?;
         if backend == Backend::Snowflake {
@@ -176,6 +177,24 @@ mod tests {
                 .with_named_option(snowflake::LOG_TRACING, LogLevel::Warn.to_string())?;
         }
         Ok(database_builder)
+    }
+
+    fn database_builder_for_hardcharger() -> Result<database::Builder> {
+        let mut builder = database::Builder::new(Backend::Hardcharger);
+        let uri = env::var("ADBC_HARDCHARGER_URI")
+            .unwrap_or_else(|_| "hardcharger://localhost:31337".to_owned());
+        let username =
+            env::var("ADBC_HARDCHARGER_USERNAME").unwrap_or_else(|_| "hardcharger".to_owned());
+        let password = env::var("ADBC_HARDCHARGER_PASSWORD")
+            .unwrap_or_else(|_| "hardcharger_password".to_owned());
+        builder
+            .with_parse_uri(uri)?
+            .with_username(username)
+            .with_password(password);
+        if let Ok(tls_skip_verify) = env::var("ADBC_HARDCHARGER_TLS_SKIP_VERIFY") {
+            builder.with_named_option("hardcharger.tls.skip_verify", tls_skip_verify)?;
+        }
+        Ok(builder)
     }
 
     fn database_builder_for_duckdb_file(path: &str) -> Result<database::Builder> {
@@ -286,7 +305,8 @@ mod tests {
                 | Backend::Redshift
                 | Backend::Databricks
                 | Backend::DuckDB
-                | Backend::DuckDBExtended => {
+                | Backend::DuckDBExtended
+                | Backend::Hardcharger => {
                     assert_eq!(batch.column(0).as_primitive::<Int32Type>().value(0), 42);
                 }
                 Backend::ClickHouse => {
@@ -878,5 +898,11 @@ mod tests {
     #[test]
     fn statement_execute_exasol() -> Result<()> {
         execute_statement(Backend::Exasol)
+    }
+
+    #[test_with::env(ADBC_HARDCHARGER_URI)]
+    #[test]
+    fn statement_execute_hardcharger() -> Result<()> {
+        execute_statement(Backend::Hardcharger)
     }
 }

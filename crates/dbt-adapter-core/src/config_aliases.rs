@@ -38,6 +38,13 @@ pub fn config_aliases(adapter_type: AdapterType) -> &'static [(&'static str, &'s
         | AdapterType::Spark
         | AdapterType::DuckDB
         | AdapterType::MotherDuck => &[],
+        // dbt-hardcharger 2.2.0, `dbt/adapters/hardcharger/connections.py`.
+        AdapterType::Hardcharger => &[
+            ("catalog", "database"),
+            ("dbname", "database"),
+            ("pass", "password"),
+            ("user", "username"),
+        ],
         // TODO(fs#13424): `_ALIASES` not transcribed for this adapter -- its Python package was
         // not vendored in the local cache used to populate this map.
         AdapterType::Salesforce

@@ -31,10 +31,11 @@ fn relation_database(arg: Option<&Value>) -> Option<String> {
 }
 
 fn build_harness(
+    adapter_type: AdapterType,
     iceberg_database: &'static str,
     ducklake_database: &'static str,
 ) -> MacroTestHarness {
-    let mut harness = MacroTestHarness::for_adapter(AdapterType::DuckDB)
+    let mut harness = MacroTestHarness::for_adapter(adapter_type)
         .load_all_macros()
         .with_stub_functions()
         .build()
@@ -92,9 +93,8 @@ fn build_harness(
     harness
 }
 
-#[test]
-fn create_table_as_quotes_only_columns_marked_quote_true() {
-    let harness = build_harness("iceberg_demo", "ducklake_demo");
+fn create_table_as_quotes_only_columns_marked_quote_true(adapter_type: AdapterType) {
+    let harness = build_harness(adapter_type, "iceberg_demo", "ducklake_demo");
     harness.mock().on("build_catalog_relation", |_| {
         Ok(catalog_relation("direct_create"))
     });
@@ -179,9 +179,8 @@ fn create_table_as_quotes_only_columns_marked_quote_true() {
     );
 }
 
-#[test]
-fn get_columns_in_relation_uses_describe_for_iceberg_relations() {
-    let harness = build_harness("iceberg_demo", "ducklake_demo");
+fn get_columns_in_relation_uses_describe_for_iceberg_relations(adapter_type: AdapterType) {
+    let harness = build_harness(adapter_type, "iceberg_demo", "ducklake_demo");
     let relation = harness.relation("iceberg_demo", "main", "orders", Some(RelationType::Table));
     let ctx = BTreeMap::from([(
         "relation".to_string(),
@@ -203,9 +202,8 @@ fn get_columns_in_relation_uses_describe_for_iceberg_relations() {
     );
 }
 
-#[test]
-fn drop_relation_omits_cascade_for_iceberg_relations() {
-    let harness = build_harness("iceberg_demo", "ducklake_demo");
+fn drop_relation_omits_cascade_for_iceberg_relations(adapter_type: AdapterType) {
+    let harness = build_harness(adapter_type, "iceberg_demo", "ducklake_demo");
     let relation = harness.relation("iceberg_demo", "main", "orders", Some(RelationType::Table));
     let ctx = BTreeMap::from([(
         "relation".to_string(),
@@ -224,9 +222,8 @@ fn drop_relation_omits_cascade_for_iceberg_relations() {
     );
 }
 
-#[test]
-fn rename_relation_alters_iceberg_without_committing_connection() {
-    let harness = build_harness("iceberg_demo", "ducklake_demo");
+fn rename_relation_alters_iceberg_without_committing_connection(adapter_type: AdapterType) {
+    let harness = build_harness(adapter_type, "iceberg_demo", "ducklake_demo");
     let from_relation = harness.relation(
         "iceberg_demo",
         "main",
@@ -272,17 +269,21 @@ fn rename_relation_alters_iceberg_without_committing_connection() {
     );
 }
 
-fn render_table_materialization(write_strategy: &'static str) -> MacroTestHarness {
-    render_table_materialization_with_columns(write_strategy, BTreeMap::new())
+fn render_table_materialization(
+    adapter_type: AdapterType,
+    write_strategy: &'static str,
+) -> MacroTestHarness {
+    render_table_materialization_with_columns(adapter_type, write_strategy, BTreeMap::new())
 }
 
 /// `user_columns` populates the model's yaml `columns:` block, keyed by column
 /// name — this is what the `direct_create` column list consults for `quote:`.
 fn render_table_materialization_with_columns(
+    adapter_type: AdapterType,
     write_strategy: &'static str,
     user_columns: BTreeMap<String, Value>,
 ) -> MacroTestHarness {
-    let harness = build_harness("iceberg_demo", "ducklake_demo");
+    let harness = build_harness(adapter_type, "iceberg_demo", "ducklake_demo");
     harness
         .mock()
         .on("table_format", |_| Ok(Value::from("iceberg")));
@@ -337,9 +338,8 @@ fn render_table_materialization_with_columns(
     harness
 }
 
-#[test]
-fn table_materialization_writes_iceberg_target_directly() {
-    let harness = render_table_materialization("direct_create");
+fn table_materialization_writes_iceberg_target_directly(adapter_type: AdapterType) {
+    let harness = render_table_materialization(adapter_type, "direct_create");
 
     harness
         .mock()
@@ -372,9 +372,8 @@ fn table_materialization_writes_iceberg_target_directly() {
 /// `get_column_schema_from_query`, so those columns carry no `quote:` flag of
 /// their own. Undeclared columns must be emitted bare rather than quoted
 /// unconditionally, matching every other adapter's DDL.
-#[test]
-fn table_materialization_does_not_quote_undeclared_column_names() {
-    let harness = render_table_materialization("direct_create");
+fn table_materialization_does_not_quote_undeclared_column_names(adapter_type: AdapterType) {
+    let harness = render_table_materialization(adapter_type, "direct_create");
     let executed = executed_sql(harness.mock()).join("\n");
 
     assert!(
@@ -391,8 +390,7 @@ fn table_materialization_does_not_quote_undeclared_column_names() {
 /// model's yaml `columns:` block, so declaring `quote: true` still quotes.
 /// Without this the fix would be indistinguishable from always emitting
 /// `col.name`.
-#[test]
-fn table_materialization_quotes_column_names_flagged_in_yaml() {
+fn table_materialization_quotes_column_names_flagged_in_yaml(adapter_type: AdapterType) {
     let user_columns = BTreeMap::from([(
         "id".to_string(),
         Value::from_serialize(BTreeMap::from([
@@ -400,7 +398,8 @@ fn table_materialization_quotes_column_names_flagged_in_yaml() {
             ("quote".to_string(), Value::from(true)),
         ])),
     )]);
-    let harness = render_table_materialization_with_columns("direct_create", user_columns);
+    let harness =
+        render_table_materialization_with_columns(adapter_type, "direct_create", user_columns);
     let executed = executed_sql(harness.mock()).join("\n");
 
     assert!(
@@ -413,11 +412,10 @@ fn table_materialization_quotes_column_names_flagged_in_yaml() {
     );
 }
 
-#[test]
-fn table_materialization_ctas_in_place_for_staged_create_opt_in() {
+fn table_materialization_ctas_in_place_for_staged_create_opt_in(adapter_type: AdapterType) {
     // `stage_create_tables: true` (duckdb-iceberg#1017) → direct_create_as_select:
     // CTAS straight into the target, still no temp-table + rename dance.
-    let harness = render_table_materialization("direct_create_as_select");
+    let harness = render_table_materialization(adapter_type, "direct_create_as_select");
 
     harness
         .mock()
@@ -445,7 +443,21 @@ fn table_materialization_ctas_in_place_for_staged_create_opt_in() {
 const SEED_FILE_PATH: &str = "/tmp/jobs/run/seeds/raw_orders.csv";
 
 fn render_load_csv_rows(dbt_version: &str, fast: bool) -> (MacroTestHarness, String) {
-    let harness = build_harness("iceberg_demo", "ducklake_demo");
+    render_load_csv_rows_for(
+        AdapterType::DuckDB,
+        "{{ duckdb__load_csv_rows(model, agate_table) }}",
+        dbt_version,
+        fast,
+    )
+}
+
+fn render_load_csv_rows_for(
+    adapter_type: AdapterType,
+    template: &str,
+    dbt_version: &str,
+    fast: bool,
+) -> (MacroTestHarness, String) {
+    let harness = build_harness(adapter_type, "iceberg_demo", "ducklake_demo");
     harness
         .mock()
         .on("get_seed_file_path", |_| Ok(Value::from(SEED_FILE_PATH)));
@@ -502,7 +514,7 @@ fn render_load_csv_rows(dbt_version: &str, fast: bool) -> (MacroTestHarness, Str
         .build();
 
     let rendered = harness
-        .render("{{ duckdb__load_csv_rows(model, agate_table) }}", ctx)
+        .render(template, ctx)
         .expect("render should succeed");
     (harness, rendered)
 }
@@ -557,9 +569,8 @@ fn load_csv_rows_fast_path_keeps_copy_outside_fusion() {
     );
 }
 
-#[test]
-fn create_csv_table_types_every_column_varchar_when_all_varchar_is_set() {
-    let harness = build_harness("iceberg_demo", "ducklake_demo");
+fn create_csv_table_types_every_column_varchar_when_all_varchar_is_set(adapter_type: AdapterType) {
+    let harness = build_harness(adapter_type, "iceberg_demo", "ducklake_demo");
     harness
         .mock()
         .on("convert_type", |_| Ok(Value::from("bigint")));
@@ -598,9 +609,8 @@ fn create_csv_table_types_every_column_varchar_when_all_varchar_is_set() {
     );
 }
 
-#[test]
-fn create_csv_table_column_types_win_over_all_varchar() {
-    let harness = build_harness("iceberg_demo", "ducklake_demo");
+fn create_csv_table_column_types_win_over_all_varchar(adapter_type: AdapterType) {
+    let harness = build_harness(adapter_type, "iceberg_demo", "ducklake_demo");
     harness
         .mock()
         .on("convert_type", |_| Ok(Value::from("bigint")));
@@ -672,129 +682,285 @@ fn load_csv_rows_without_fast_inserts_in_batches() {
     );
 }
 
-mod on_schema_change {
-    use super::*;
+/// Hardcharger seeds through the default batched `insert ... values` loader: the
+/// server cannot read the dbt host's seed file, and `adapter.load_dataframe` is
+/// DuckDB's in-process ingest. `fast: true` must not change that.
+#[test]
+fn hardcharger_load_csv_rows_inserts_in_batches_even_when_fast() {
+    let (harness, rendered) = render_load_csv_rows_for(
+        AdapterType::Hardcharger,
+        "{{ load_csv_rows(model, agate_table) }}",
+        "2.0.0",
+        true,
+    );
 
-    fn harness() -> MacroTestHarness {
-        MacroTestHarness::for_adapter(AdapterType::DuckDB)
-            .load_all_macros()
-            .build()
-            .expect("harness should build")
-    }
-
-    fn column(name: &str, data_type: &str) -> Value {
-        Value::from_object(Column::new(
-            AdapterType::DuckDB,
-            name.to_string(),
-            data_type.to_string(),
-            None,
-            None,
-            None,
-        ))
-    }
-
-    fn render_diff(source: Vec<Value>, target: Vec<Value>) -> String {
-        let ctx = BTreeMap::from([
-            ("source".to_string(), Value::from(source)),
-            ("target".to_string(), Value::from(target)),
-        ]);
-        harness()
-            .render(
-                "{{ diff_column_data_types(source, target) | map(attribute='column_name') | list }}",
-                ctx,
-            )
-            .expect("diff should render")
-    }
-
-    /// https://github.com/dbt-labs/dbt/issues/16353
-    #[test]
-    fn same_types_in_different_spellings_are_not_changes() {
-        let source = vec![
-            column("id", "integer"),
-            column("big", "bigint"),
-            column("dbl", "double"),
-            column("dec", "decimal(18, 3)"),
-            column("txt", "VARCHAR"),
-            column("dt", "date"),
-            column("ts", "timestamp"),
-            column("flg", "boolean"),
-        ];
-        let target = vec![
-            column("id", "INTEGER"),
-            column("big", "BIGINT"),
-            column("dbl", "DOUBLE"),
-            column("dec", "DECIMAL(18,3)"),
-            column("txt", "VARCHAR"),
-            column("dt", "DATE"),
-            column("ts", "TIMESTAMP"),
-            column("flg", "BOOLEAN"),
-        ];
-        assert_eq!(render_diff(source, target).trim(), "[]");
-    }
-
-    #[test]
-    fn real_type_changes_are_still_reported() {
-        let source = vec![
-            column("id", "bigint"),
-            column("dec", "decimal(18, 4)"),
-            column("ts", "timestamptz"),
-            column("same", "integer"),
-        ];
-        let target = vec![
-            column("id", "INTEGER"),
-            column("dec", "DECIMAL(18,3)"),
-            column("ts", "TIMESTAMP"),
-            column("same", "INTEGER"),
-        ];
-        assert_eq!(render_diff(source, target).trim(), "['id', 'dec', 'ts']");
-    }
-
-    fn render_name_diff(source: Vec<Value>, target: Vec<Value>) -> String {
-        let ctx = BTreeMap::from([
-            ("source".to_string(), Value::from(source)),
-            ("target".to_string(), Value::from(target)),
-        ]);
-        harness()
-            .render(
-                "{{ diff_columns(source, target) | map(attribute='name') | list }}",
-                ctx,
-            )
-            .expect("diff should render")
-    }
-
-    #[test]
-    fn column_names_differing_only_in_ascii_case_are_the_same_column() {
-        let source = vec![column("id", "integer"), column("Amount", "integer")];
-        let target = vec![column("ID", "INTEGER"), column("amount", "INTEGER")];
-        assert_eq!(
-            render_name_diff(source.clone(), target.clone()).trim(),
-            "[]"
-        );
-        assert_eq!(render_diff(source, target).trim(), "[]");
-    }
-
-    #[test]
-    fn column_names_differing_in_non_ascii_case_are_different_columns() {
-        let source = vec![column("É", "integer")];
-        let target = vec![column("é", "INTEGER")];
-        assert_eq!(render_name_diff(source, target).trim(), "['É']");
-    }
-
-    #[test]
-    fn columns_really_missing_are_still_reported() {
-        let source = vec![column("id", "integer"), column("newcol", "integer")];
-        let target = vec![column("ID", "INTEGER"), column("flg", "BOOLEAN")];
-        assert_eq!(
-            render_name_diff(source.clone(), target.clone()).trim(),
-            "['newcol']"
-        );
-        assert_eq!(render_name_diff(target, source).trim(), "['flg']");
-    }
-
-    #[test]
-    fn columns_missing_on_either_side_are_not_type_changes() {
-        let source = vec![column("only_source", "integer")];
-        let target = vec![column("only_target", "VARCHAR")];
-        assert_eq!(render_diff(source, target).trim(), "[]");
-    }
+    let calls = harness.mock().observed_calls();
+    calls.assert_not_called("load_dataframe");
+    let insert = calls
+        .to("add_query")
+        .next()
+        .expect("Hardcharger seeds should insert through add_query");
+    assert!(
+        insert.args[0].to_string().contains("insert into"),
+        "expected a batched insert, got: {}",
+        insert.args[0]
+    );
+    assert!(
+        !rendered.contains("COPY") && !rendered.contains(SEED_FILE_PATH),
+        "Hardcharger must not COPY from the dbt host's seed file, got: {rendered}"
+    );
 }
+
+/// dbt-hardcharger does not apply the `grants` config yet: it warns once and runs no
+/// GRANT, and says nothing when no grants are configured.
+#[test]
+fn hardcharger_apply_grants_warns_instead_of_granting() {
+    let harness = build_harness(AdapterType::Hardcharger, "iceberg_demo", "ducklake_demo");
+    harness.mock().on("warn_once", |_| Ok(Value::UNDEFINED));
+    harness.mock().on("add_query", |_| Ok(Value::UNDEFINED));
+    let relation = harness.relation("lake", "main", "orders", Some(RelationType::Table));
+    let render = |grant_config: Value| {
+        let ctx = BTreeMap::from([
+            (
+                "relation".to_string(),
+                RelationObject::new(relation.clone()).into_value(),
+            ),
+            ("grant_config".to_string(), grant_config),
+        ]);
+        harness
+            .render("{{ apply_grants(relation, grant_config) }}", ctx)
+            .expect("render should succeed")
+    };
+
+    let rendered = render(Value::from_serialize(BTreeMap::from([(
+        "select",
+        vec!["reporter"],
+    )])));
+    {
+        let calls = harness.mock().observed_calls();
+        let warning = calls
+            .to("warn_once")
+            .next()
+            .expect("a grants config should warn");
+        assert!(
+            warning.args[0].to_string().contains("post-hook"),
+            "the warning should say what to do instead, got: {}",
+            warning.args[0]
+        );
+        calls.assert_not_called("add_query");
+        assert!(
+            !rendered.to_lowercase().contains("grant "),
+            "no GRANT should be rendered, got: {rendered}"
+        );
+        // `calls` holds the mock's lock: drop it before rendering again.
+    }
+
+    let warnings_before = harness.mock().observed_calls().to("warn_once").count();
+    render(Value::from_serialize(BTreeMap::<String, Vec<String>>::new()));
+    assert_eq!(
+        harness.mock().observed_calls().to("warn_once").count(),
+        warnings_before,
+        "an empty grants config should not warn"
+    );
+}
+
+/// The `on_schema_change` column diff, once per adapter that uses DuckDB's macros.
+macro_rules! on_schema_change_tests {
+    ($module:ident, $adapter_type:expr) => {
+        mod $module {
+            use super::*;
+
+            fn harness() -> MacroTestHarness {
+                MacroTestHarness::for_adapter($adapter_type)
+                    .load_all_macros()
+                    .build()
+                    .expect("harness should build")
+            }
+
+            fn column(name: &str, data_type: &str) -> Value {
+                Value::from_object(Column::new(
+                    $adapter_type,
+                    name.to_string(),
+                    data_type.to_string(),
+                    None,
+                    None,
+                    None,
+                ))
+            }
+
+            fn render_diff(source: Vec<Value>, target: Vec<Value>) -> String {
+                let ctx = BTreeMap::from([
+                    ("source".to_string(), Value::from(source)),
+                    ("target".to_string(), Value::from(target)),
+                ]);
+                harness()
+                    .render(
+                        "{{ diff_column_data_types(source, target) | map(attribute='column_name') | list }}",
+                        ctx,
+                    )
+                    .expect("diff should render")
+            }
+
+            /// https://github.com/dbt-labs/dbt/issues/16353
+            #[test]
+            fn same_types_in_different_spellings_are_not_changes() {
+                let source = vec![
+                    column("id", "integer"),
+                    column("big", "bigint"),
+                    column("dbl", "double"),
+                    column("dec", "decimal(18, 3)"),
+                    column("txt", "VARCHAR"),
+                    column("dt", "date"),
+                    column("ts", "timestamp"),
+                    column("flg", "boolean"),
+                ];
+                let target = vec![
+                    column("id", "INTEGER"),
+                    column("big", "BIGINT"),
+                    column("dbl", "DOUBLE"),
+                    column("dec", "DECIMAL(18,3)"),
+                    column("txt", "VARCHAR"),
+                    column("dt", "DATE"),
+                    column("ts", "TIMESTAMP"),
+                    column("flg", "BOOLEAN"),
+                ];
+                assert_eq!(render_diff(source, target).trim(), "[]");
+            }
+
+            #[test]
+            fn real_type_changes_are_still_reported() {
+                let source = vec![
+                    column("id", "bigint"),
+                    column("dec", "decimal(18, 4)"),
+                    column("ts", "timestamptz"),
+                    column("same", "integer"),
+                ];
+                let target = vec![
+                    column("id", "INTEGER"),
+                    column("dec", "DECIMAL(18,3)"),
+                    column("ts", "TIMESTAMP"),
+                    column("same", "INTEGER"),
+                ];
+                assert_eq!(render_diff(source, target).trim(), "['id', 'dec', 'ts']");
+            }
+
+            fn render_name_diff(source: Vec<Value>, target: Vec<Value>) -> String {
+                let ctx = BTreeMap::from([
+                    ("source".to_string(), Value::from(source)),
+                    ("target".to_string(), Value::from(target)),
+                ]);
+                harness()
+                    .render(
+                        "{{ diff_columns(source, target) | map(attribute='name') | list }}",
+                        ctx,
+                    )
+                    .expect("diff should render")
+            }
+
+            #[test]
+            fn column_names_differing_only_in_ascii_case_are_the_same_column() {
+                let source = vec![column("id", "integer"), column("Amount", "integer")];
+                let target = vec![column("ID", "INTEGER"), column("amount", "INTEGER")];
+                assert_eq!(
+                    render_name_diff(source.clone(), target.clone()).trim(),
+                    "[]"
+                );
+                assert_eq!(render_diff(source, target).trim(), "[]");
+            }
+
+            #[test]
+            fn column_names_differing_in_non_ascii_case_are_different_columns() {
+                let source = vec![column("É", "integer")];
+                let target = vec![column("é", "INTEGER")];
+                assert_eq!(render_name_diff(source, target).trim(), "['É']");
+            }
+
+            #[test]
+            fn columns_really_missing_are_still_reported() {
+                let source = vec![column("id", "integer"), column("newcol", "integer")];
+                let target = vec![column("ID", "INTEGER"), column("flg", "BOOLEAN")];
+                assert_eq!(
+                    render_name_diff(source.clone(), target.clone()).trim(),
+                    "['newcol']"
+                );
+                assert_eq!(render_name_diff(target, source).trim(), "['flg']");
+            }
+
+            #[test]
+            fn columns_missing_on_either_side_are_not_type_changes() {
+                let source = vec![column("only_source", "integer")];
+                let target = vec![column("only_target", "VARCHAR")];
+                assert_eq!(render_diff(source, target).trim(), "[]");
+            }
+}
+    };
+}
+
+on_schema_change_tests!(on_schema_change, AdapterType::DuckDB);
+on_schema_change_tests!(on_schema_change_hardcharger, AdapterType::Hardcharger);
+
+/// Runs every test above once per adapter that uses the DuckDB macro package:
+/// DuckDB itself, and Hardcharger, a DuckDB server that inherits `dbt-duckdb`
+/// through the dispatch chain, so the two cannot drift apart.
+macro_rules! duckdb_macro_tests {
+    ($module:ident, $adapter_type:expr) => {
+        mod $module {
+            use super::*;
+
+            #[test]
+            fn create_table_as_quotes_only_columns_marked_quote_true() {
+                super::create_table_as_quotes_only_columns_marked_quote_true($adapter_type);
+            }
+
+            #[test]
+            fn get_columns_in_relation_uses_describe_for_iceberg_relations() {
+                super::get_columns_in_relation_uses_describe_for_iceberg_relations($adapter_type);
+            }
+
+            #[test]
+            fn drop_relation_omits_cascade_for_iceberg_relations() {
+                super::drop_relation_omits_cascade_for_iceberg_relations($adapter_type);
+            }
+
+            #[test]
+            fn rename_relation_alters_iceberg_without_committing_connection() {
+                super::rename_relation_alters_iceberg_without_committing_connection($adapter_type);
+            }
+
+            #[test]
+            fn table_materialization_writes_iceberg_target_directly() {
+                super::table_materialization_writes_iceberg_target_directly($adapter_type);
+            }
+
+            #[test]
+            fn table_materialization_does_not_quote_undeclared_column_names() {
+                super::table_materialization_does_not_quote_undeclared_column_names($adapter_type);
+            }
+
+            #[test]
+            fn table_materialization_quotes_column_names_flagged_in_yaml() {
+                super::table_materialization_quotes_column_names_flagged_in_yaml($adapter_type);
+            }
+
+            #[test]
+            fn table_materialization_ctas_in_place_for_staged_create_opt_in() {
+                super::table_materialization_ctas_in_place_for_staged_create_opt_in($adapter_type);
+            }
+
+            #[test]
+            fn create_csv_table_types_every_column_varchar_when_all_varchar_is_set() {
+                super::create_csv_table_types_every_column_varchar_when_all_varchar_is_set(
+                    $adapter_type,
+                );
+            }
+
+            #[test]
+            fn create_csv_table_column_types_win_over_all_varchar() {
+                super::create_csv_table_column_types_win_over_all_varchar($adapter_type);
+            }
+        }
+    };
+}
+
+duckdb_macro_tests!(duckdb, AdapterType::DuckDB);
+duckdb_macro_tests!(hardcharger, AdapterType::Hardcharger);

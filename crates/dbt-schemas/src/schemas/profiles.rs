@@ -64,6 +64,7 @@ pub enum DbConfig {
     // Dremio,
     ClickHouse(Box<ClickHouseDbConfig>),
     MotherDuck(Box<MotherDuckDbConfig>),
+    Hardcharger(Box<HardchargerDbConfig>),
     // Materialize,
     // Rockset,
     // Firebolt,
@@ -114,6 +115,7 @@ impl_from_db_config!(Fabric, FabricDbConfig);
 impl_from_db_config!(Exasol, ExasolDbConfig);
 impl_from_db_config!(ClickHouse, ClickHouseDbConfig);
 impl_from_db_config!(MotherDuck, MotherDuckDbConfig);
+impl_from_db_config!(Hardcharger, HardchargerDbConfig);
 
 /// Resolves BigQuery's `compute_region` / legacy `dataproc_region` alias in a raw profiles.yml
 /// mapping, before it's parsed into a typed `DbConfig`.
@@ -186,6 +188,7 @@ impl DbConfig {
             DbConfig::Exasol(config) => config.host.as_deref(),
             DbConfig::ClickHouse(config) => config.host.as_deref(),
             DbConfig::MotherDuck(config) => config.host.as_deref().or(config.region.as_deref()),
+            DbConfig::Hardcharger(config) => config.host.as_deref(),
         }
     }
 
@@ -424,6 +427,7 @@ impl DbConfig {
                 "session_name",
                 "attach_mode",
             ],
+            AdapterType::Hardcharger => HARDCHARGER_CONNECTION_KEYS,
         }
     }
 
@@ -460,6 +464,7 @@ impl DbConfig {
             DbConfig::Exasol(config) => dbt_yaml::to_value(config),
             DbConfig::ClickHouse(config) => dbt_yaml::to_value(config),
             DbConfig::MotherDuck(config) => dbt_yaml::to_value(config),
+            DbConfig::Hardcharger(config) => dbt_yaml::to_value(config),
         }
     }
 
@@ -480,6 +485,7 @@ impl DbConfig {
             DbConfig::ClickHouse(..) => AdapterType::ClickHouse,
             DbConfig::LakeCompute(..) => AdapterType::LakeCompute,
             DbConfig::MotherDuck(..) => AdapterType::MotherDuck,
+            DbConfig::Hardcharger(..) => AdapterType::Hardcharger,
         }
     }
 
@@ -500,6 +506,7 @@ impl DbConfig {
             DbConfig::ClickHouse(config) => config.database.as_ref(),
             DbConfig::LakeCompute(config) => config.database.as_ref(),
             DbConfig::MotherDuck(config) => config.database.as_ref(),
+            DbConfig::Hardcharger(config) => config.database.as_ref(),
         }
     }
 
@@ -541,6 +548,7 @@ impl DbConfig {
             DbConfig::Exasol(config) => config.schema.as_ref(),
             DbConfig::ClickHouse(config) => config.schema.as_ref(),
             DbConfig::MotherDuck(config) => config.schema.as_ref(),
+            DbConfig::Hardcharger(config) => config.schema.as_ref(),
         }
     }
 
@@ -573,6 +581,7 @@ impl DbConfig {
             DbConfig::ClickHouse(config) => config.threads.as_ref(),
             DbConfig::LakeCompute(config) => config.threads.as_ref(),
             DbConfig::MotherDuck(config) => config.threads.as_ref(),
+            DbConfig::Hardcharger(config) => config.threads.as_ref(),
         }
     }
 
@@ -593,6 +602,7 @@ impl DbConfig {
             DbConfig::ClickHouse(config) => config.threads = threads,
             DbConfig::LakeCompute(config) => config.threads = threads,
             DbConfig::MotherDuck(config) => config.threads = threads,
+            DbConfig::Hardcharger(config) => config.threads = threads,
         }
     }
 
@@ -1802,6 +1812,83 @@ pub struct ClickHouseDbConfig {
     pub compress_block_size: Option<i64>,
 }
 
+/// `password`, `token` and `tls_client_key` are deliberately absent: these keys reach
+/// `dbt debug`'s connection display, which must not print credentials.
+const HARDCHARGER_CONNECTION_KEYS: &[&str] = &[
+    "host",
+    "port",
+    "schema",
+    "database",
+    "username",
+    "auth_type",
+    "tls",
+    "tls_skip_verify",
+    "tls_root_certs",
+    "tls_client_cert",
+    "external_root",
+];
+
+/// Hardcharger adapter configuration.
+///
+/// Field names and aliases match the Python `dbt-hardcharger` adapter's credentials so
+/// existing `profiles.yml` targets work unchanged.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default, DbtSchema, Merge)]
+#[merge(strategy = merge_strategies_extend::overwrite_option)]
+#[serde(rename_all = "snake_case")]
+pub struct HardchargerDbConfig {
+    /// Hostname of the Hardcharger server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// Defaults to 31337.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<StringOrInteger>,
+    /// `password` (default without `token`), `token` (default with one),
+    /// `client_certificate` or `external` (browser sign-in).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", alias = "user")]
+    pub username: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", alias = "pass")]
+    pub password: Option<String>,
+    /// An access token obtained elsewhere.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    /// The DuckDB catalog (database) on the server to build into.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        alias = "catalog",
+        alias = "dbname"
+    )]
+    pub database: Option<String>,
+    /// Schema name (defaults to "main").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+    /// TLS (defaults to true); false is plain HTTP.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls: Option<bool>,
+    /// Skip TLS certificate verification (defaults to false).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_skip_verify: Option<bool>,
+    /// CA certificates to trust: a file path or PEM text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_root_certs: Option<String>,
+    /// Client certificate chain for mutual TLS: a file path or PEM text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_client_cert: Option<String>,
+    /// The client certificate's private key: a file path or PEM text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_client_key: Option<String>,
+    /// Command that opens the browser sign-in page (`none` prints the URL instead).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oauth_browser: Option<String>,
+    /// Root path, resolved on the server, for `external` materializations
+    /// that do not set their own `location` (defaults to ".").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_root: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threads: Option<StringOrInteger>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default, DbtSchema, Merge)]
 #[merge(strategy = merge_strategies_extend::overwrite_option)]
 #[serde(rename_all = "snake_case")]
@@ -1916,6 +2003,7 @@ pub enum TargetContext {
     Exasol(ExasolTargetEnv),
     ClickHouse(ClickHouseTargetEnv),
     MotherDuck(MotherDuckTargetEnv),
+    Hardcharger(HardchargerTargetEnv),
     // Add other variants as needed
 }
 
@@ -2078,6 +2166,15 @@ pub struct DuckDbTargetEnv {
 
 #[derive(Serialize, DbtSchema)]
 pub struct MotherDuckTargetEnv {
+    pub __common__: CommonTargetContext,
+}
+
+#[derive(Serialize, DbtSchema)]
+#[serde(rename_all = "snake_case")]
+pub struct HardchargerTargetEnv {
+    pub host: String,
+    pub port: Option<StringOrInteger>,
+    pub username: Option<String>,
     pub __common__: CommonTargetContext,
 }
 
@@ -2279,6 +2376,42 @@ fn spark_target_context(
 
 fn missing(field: &str) -> String {
     format!("In file `profiles.yml`, field `{field}` is required.")
+}
+
+fn hardcharger_target_context(
+    config: HardchargerDbConfig,
+    adapter_type: String,
+) -> Result<TargetContext, String> {
+    Ok(TargetContext::Hardcharger(HardchargerTargetEnv {
+        host: config
+            .host
+            .filter(|host| !host.is_empty())
+            .ok_or_else(|| missing("host"))?,
+        port: config.port,
+        username: config.username,
+        __common__: CommonTargetContext {
+            // The DuckDB catalog name on the server cannot be derived offline, so it
+            // must be given.
+            database: config
+                .database
+                .filter(|database| !database.is_empty())
+                .ok_or_else(|| missing("database"))?,
+            schema: config.schema.unwrap_or_else(|| "main".to_string()),
+            type_: adapter_type,
+            threads: match config.threads {
+                Some(StringOrInteger::String(threads)) => Some(
+                    threads
+                        .parse::<u16>()
+                        .map_err(|_| "threads must be a positive integer".to_string())?,
+                ),
+                Some(StringOrInteger::Integer(threads)) => Some(
+                    u16::try_from(threads)
+                        .map_err(|_| "threads must be a positive integer".to_string())?,
+                ),
+                None => None,
+            },
+        },
+    }))
 }
 
 // This target context is only to be used in rendering yml's
@@ -2663,6 +2796,7 @@ impl TryFrom<DbConfig> for TargetContext {
                     },
                 }))
             }
+            DbConfig::Hardcharger(config) => hardcharger_target_context(*config, adapter_type),
         }
     }
 }
@@ -3301,6 +3435,124 @@ extensions:
                      NON_CREDENTIAL_KEYS if it is genuinely not secret."
                 );
             }
+        }
+    }
+
+    #[test]
+    fn hardcharger_profile_aliases_and_target_context() {
+        let config: DbConfig = dbt_yaml::from_str(
+            r#"
+type: hardcharger
+host: localhost
+user: dbt
+pass: secret
+catalog: lake
+tls: false
+threads: 4
+"#,
+        )
+        .expect("hardcharger profile should parse");
+        let DbConfig::Hardcharger(hardcharger) = &config else {
+            panic!("expected Hardcharger config");
+        };
+        assert_eq!(
+            **hardcharger,
+            HardchargerDbConfig {
+                host: Some("localhost".to_string()),
+                username: Some("dbt".to_string()),
+                password: Some("secret".to_string()),
+                database: Some("lake".to_string()),
+                tls: Some(false),
+                threads: Some(StringOrInteger::Integer(4)),
+                ..Default::default()
+            }
+        );
+
+        let TargetContext::Hardcharger(target) =
+            TargetContext::try_from(config).expect("Hardcharger target context")
+        else {
+            panic!("expected Hardcharger target context");
+        };
+        assert_eq!(
+            (
+                target.host.as_str(),
+                target.__common__.database.as_str(),
+                target.__common__.schema.as_str(),
+                target.__common__.threads,
+            ),
+            ("localhost", "lake", "main", Some(4))
+        );
+    }
+
+    #[test]
+    fn hardcharger_target_context_rejects_empty_host_and_database() {
+        let base = HardchargerDbConfig {
+            host: Some("localhost".to_string()),
+            database: Some("db".to_string()),
+            ..Default::default()
+        };
+
+        let config: DbConfig = base.clone().into();
+        assert!(TargetContext::try_from(config).is_ok());
+
+        for config in [
+            HardchargerDbConfig {
+                host: Some(String::new()),
+                ..base.clone()
+            },
+            HardchargerDbConfig {
+                host: None,
+                ..base.clone()
+            },
+            HardchargerDbConfig {
+                database: Some(String::new()),
+                ..base.clone()
+            },
+            HardchargerDbConfig {
+                database: None,
+                ..base
+            },
+        ] {
+            let config: DbConfig = config.into();
+            assert!(TargetContext::try_from(config).is_err());
+        }
+    }
+
+    /// `dbt debug` prints the connection mapping: it must show the connection keys
+    /// and none of the credentials.
+    #[test]
+    fn hardcharger_connection_mapping_hides_credentials() {
+        let config: DbConfig = dbt_yaml::from_str(
+            r#"
+type: hardcharger
+host: localhost
+username: dbt
+password: password-secret
+token: token-secret
+tls_client_cert: /etc/dbt/client.pem
+tls_client_key: "-----BEGIN PRIVATE KEY-----\nkey-secret\n-----END PRIVATE KEY-----\n"
+database: lake
+schema: main
+"#,
+        )
+        .unwrap();
+
+        let connection = config.to_connection_mapping().unwrap();
+        let rendered = dbt_yaml::to_string(&connection).unwrap();
+        for secret in ["password-secret", "token-secret", "key-secret"] {
+            assert!(!rendered.contains(secret), "{rendered}");
+        }
+        for key in ["password", "token", "tls_client_key"] {
+            assert!(
+                !connection.contains_key(dbt_yaml::Value::from(key)),
+                "{rendered}"
+            );
+        }
+        for key in ["host", "username", "database", "schema", "tls_client_cert"] {
+            assert!(
+                connection.contains_key(dbt_yaml::Value::from(key)),
+                "{key} missing: {rendered}"
+            );
         }
     }
 
