@@ -916,8 +916,7 @@ impl AdapterImpl {
             _ => {}
         }
 
-        let mut last_batch = None;
-        let mut ran_statement = false;
+        let mut response_batch = None;
         let mut transaction_open = false;
         let manages_transactions = self.manages_transactions();
         let node_id = state.and_then(node_id_from_state);
@@ -980,10 +979,6 @@ impl AdapterImpl {
             ) {
                 Ok(batch) => {
                     let boundary = transaction_boundary(sql);
-                    // dbt-snowflake returns the last statement that is not `begin` or `commit`,
-                    // so a wrapped DML keeps its row count in the run result.
-                    let keep_last =
-                        adapter_type != Snowflake || boundary.is_none() || !ran_statement;
                     match boundary {
                         Some(TransactionBoundary::Begin) => {
                             transaction_open = true;
@@ -991,16 +986,23 @@ impl AdapterImpl {
                                 set_open_transaction(node_id.clone());
                             }
                         }
-                        Some(TransactionBoundary::End) => {
+                        Some(TransactionBoundary::Commit | TransactionBoundary::Rollback) => {
                             transaction_open = false;
                             if manages_transactions {
                                 clear_open_transaction();
                             }
                         }
-                        None => ran_statement = true,
+                        None => {}
                     }
-                    if keep_last {
-                        last_batch = Some(batch);
+                    // `begin` and `commit` carry no result, so they must not replace the
+                    // result of the statement they wrap. `rollback` undoes the preceding
+                    // statements, so it does replace the response.
+                    if !matches!(
+                        boundary,
+                        Some(TransactionBoundary::Begin | TransactionBoundary::Commit)
+                    ) || response_batch.is_none()
+                    {
+                        response_batch = Some(batch);
                     }
                 }
                 Err(err) => {
@@ -1049,33 +1051,32 @@ impl AdapterImpl {
             }
         }
 
-        let last_batch = last_batch.expect("last_batch should never be None");
-
-        let response = AdapterResponse::from_record_batch(&last_batch, self.adapter_type())
+        let response_batch = response_batch.expect("response_batch should never be None");
+        let response = AdapterResponse::from_record_batch(&response_batch, self.adapter_type())
             .with_connection_info(self.adapter_type(), engine.as_ref());
 
         // Deduplicate column names to match dbt-core's behavior, which renames
         // duplicate columns to `col_2`, `col_3`, etc.
         // BigQuery is the exception to this deduping
-        let last_batch = match self.adapter_type() {
-            Bigquery => last_batch,
+        let response_batch = match self.adapter_type() {
+            Bigquery => response_batch,
             _ => {
                 let node_id = state.and_then(node_id_from_state);
-                last_batch.disambiguate_column_names(Some(warn_duplicate_columns(node_id)))
+                response_batch.disambiguate_column_names(Some(warn_duplicate_columns(node_id)))
             }
         };
 
         // Keep native query values when the display uses JSON strings.
         let table = match self.adapter_type() {
             Databricks => {
-                let original = Arc::new(last_batch);
+                let original = Arc::new(response_batch);
                 let display = original
                     .as_ref()
                     .clone()
                     .jsonify_nested_columns(jsonify_column);
                 AgateTable::from_record_batch_impl(Arc::new(display), Some(original), None)
             }
-            _ => AgateTable::from_record_batch(Arc::new(last_batch)),
+            _ => AgateTable::from_record_batch(Arc::new(response_batch)),
         };
 
         Ok((response, table))
@@ -5884,9 +5885,11 @@ enum AdapterImplInner {
     Mock(MockState),
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum TransactionBoundary {
     Begin,
-    End,
+    Commit,
+    Rollback,
 }
 
 /// Whether the warehouse itself rejected the statement, so the session is idle and usable.
@@ -5897,13 +5900,37 @@ fn is_server_error(err: &AdapterError) -> bool {
     err.kind() == AdapterErrorKind::Driver && err.sqlstate() != "00000"
 }
 
+fn strip_leading_comments(mut sql: &str) -> &str {
+    loop {
+        sql = sql.trim_start();
+        if let Some(rest) = sql.strip_prefix("--") {
+            sql = match rest.find('\n') {
+                Some(i) => &rest[i + 1..],
+                None => return "",
+            };
+        } else if let Some(rest) = sql.strip_prefix("/*") {
+            sql = match rest.find("*/") {
+                Some(i) => &rest[i + 2..],
+                None => return "",
+            };
+        } else {
+            return sql;
+        }
+    }
+}
+
 fn transaction_boundary(sql: &str) -> Option<TransactionBoundary> {
-    let sql = sql.trim().trim_end_matches(';').trim().to_ascii_lowercase();
+    let sql = strip_leading_comments(sql)
+        .trim_end()
+        .trim_end_matches(';')
+        .trim_end()
+        .to_ascii_lowercase();
     let mut words = sql.split_whitespace();
     match (words.next()?, words.next()) {
         ("begin", None | Some("transaction" | "work" | "name"))
         | ("start", Some("transaction")) => Some(TransactionBoundary::Begin),
-        ("commit" | "rollback", _) => Some(TransactionBoundary::End),
+        ("commit", _) => Some(TransactionBoundary::Commit),
+        ("rollback", _) => Some(TransactionBoundary::Rollback),
         _ => None,
     }
 }
@@ -6901,7 +6928,7 @@ mod tests {
 
     #[test]
     fn transaction_boundary_recognises_explicit_transaction_statements() {
-        use TransactionBoundary::{Begin, End};
+        use TransactionBoundary::{Begin, Commit, Rollback};
         let cases = [
             ("begin", Some(Begin)),
             (" BEGIN;", Some(Begin)),
@@ -6909,20 +6936,22 @@ mod tests {
             ("begin work", Some(Begin)),
             ("begin name t1", Some(Begin)),
             ("start transaction", Some(Begin)),
-            ("commit", Some(End)),
-            ("COMMIT;", Some(End)),
-            ("rollback work", Some(End)),
+            ("commit", Some(Commit)),
+            ("COMMIT;", Some(Commit)),
+            ("/* Foo Bar */ COMMIT;", Some(Commit)),
+            ("-- comment\n/* block */ BEGIN;", Some(Begin)),
+            ("-- comment\nrollback work", Some(Rollback)),
+            ("rollback work", Some(Rollback)),
             ("begin\n  select 1;\nend", None),
             ("select 'begin'", None),
             ("insert into t select 1", None),
         ];
         for (sql, expected) in cases {
-            let got = transaction_boundary(sql);
-            let same = matches!(
-                (&got, &expected),
-                (Some(Begin), Some(Begin)) | (Some(End), Some(End)) | (None, None)
+            assert_eq!(
+                transaction_boundary(sql),
+                expected,
+                "unexpected classification for {sql:?}"
             );
-            assert!(same, "unexpected classification for {sql:?}");
         }
     }
 

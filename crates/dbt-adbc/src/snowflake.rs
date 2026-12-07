@@ -102,4 +102,10 @@ pub const REFRESH_TOKEN: &str = "adbc.snowflake.sql.client_option.refresh_token"
 
 pub mod schema_metadata {
     pub const QUERY_ID: &str = "SNOWFLAKE_QUERY_ID";
+    /// DML counts the server reports for the statement. A key is absent when the server did
+    /// not report that count, which is not the same as 0.
+    pub const NUM_ROWS_INSERTED: &str = "SNOWFLAKE:num_rows_inserted";
+    pub const NUM_ROWS_UPDATED: &str = "SNOWFLAKE:num_rows_updated";
+    pub const NUM_ROWS_DELETED: &str = "SNOWFLAKE:num_rows_deleted";
+    pub const NUM_DML_DUPLICATES: &str = "SNOWFLAKE:num_dml_duplicates";
 }

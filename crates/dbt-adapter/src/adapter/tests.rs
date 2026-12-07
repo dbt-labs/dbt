@@ -976,8 +976,8 @@ mod execute_inner_txn {
     use adbc_core::PartitionedResult;
     use adbc_core::error::{Error, Result, Status};
     use adbc_core::options::{ObjectDepth, OptionStatement, OptionValue};
-    use arrow_array::{RecordBatch, RecordBatchIterator, RecordBatchReader};
-    use arrow_schema::{ArrowError, Schema, SchemaRef};
+    use arrow_array::{Int64Array, RecordBatch, RecordBatchIterator, RecordBatchReader};
+    use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
     use dbt_adapter_core::AdapterType;
     use dbt_adbc::{Connection, QueryCtx, Statement};
     use dbt_auth::auth_for_backend;
@@ -985,6 +985,13 @@ mod execute_inner_txn {
     use dbt_common::cancellation::CancellationToken;
     use dbt_yaml::Mapping;
     use minijinja::{State, Value};
+
+    use std::collections::HashMap;
+
+    use dbt_adbc as adbc;
+    use dbt_agate::AgateTable;
+
+    use crate::response::AdapterResponse;
 
     use crate::adapter::adapter_factory::backend_of;
     use crate::adapter::adapter_impl::AdapterImpl;
@@ -996,7 +1003,6 @@ mod execute_inner_txn {
     };
     use crate::engine::query_comment::QueryCommentConfig;
     use crate::engine::{AdapterEngine, AdbcEngine, execute_query_with_retry};
-    use crate::response::AdapterResponse;
     use crate::sql_types::DefaultTypeOps;
     use crate::stmt_splitter::DefaultStmtSplitter;
     use dbt_schemas::schemas::relations::SNOWFLAKE_RESOLVED_QUOTING;
@@ -1006,6 +1012,13 @@ mod execute_inner_txn {
 
     /// SQL that makes [`ScriptedConnection`] fail with [`TIMEOUT_MESSAGE`].
     const FAILING_SQL: &str = "select 'times out'";
+
+    /// Rows [`ScriptedConnection`] reports for an `insert`.
+    const INSERTED_ROWS: i64 = 3;
+
+    /// Query ids [`ScriptedConnection`] reports for an `insert` and for any other statement.
+    const INSERT_QUERY_ID: &str = "insert-query-id";
+    const OTHER_QUERY_ID: &str = "other-query-id";
 
     /// What Redshift reports for a missing schema. The query retry treats it as transient.
     const MISSING_SCHEMA_MESSAGE: &str = "ERROR: schema \"s\" does not exist (SQLSTATE 3F000)";
@@ -1078,6 +1091,13 @@ mod execute_inner_txn {
         }
     }
 
+    fn query_id_metadata(query_id: &str) -> HashMap<String, String> {
+        HashMap::from([(
+            adbc::snowflake::schema_metadata::QUERY_ID.to_string(),
+            query_id.to_string(),
+        )])
+    }
+
     /// A connection that records the SQL it receives.
     struct ScriptedConnection(Arc<Mutex<Session>>);
 
@@ -1093,7 +1113,27 @@ mod execute_inner_txn {
             if let Some(message) = failure_message(&self.sql) {
                 return Err(Error::with_message_and_status(message, Status::IO));
             }
-            let schema = Arc::new(Schema::empty());
+            if self.sql.starts_with("insert") {
+                // What Snowflake answers a DML statement with: one row of counts.
+                let schema = Arc::new(Schema::new_with_metadata(
+                    vec![Field::new(
+                        "number of rows inserted",
+                        DataType::Int64,
+                        false,
+                    )],
+                    query_id_metadata(INSERT_QUERY_ID),
+                ));
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(Int64Array::from(vec![INSERTED_ROWS]))],
+                )
+                .expect("column matches the schema");
+                return Ok(Box::new(RecordBatchIterator::new([Ok(batch)], schema)));
+            }
+            let schema = Arc::new(Schema::new_with_metadata(
+                Vec::<Field>::new(),
+                query_id_metadata(OTHER_QUERY_ID),
+            ));
             match session.script.pop_front().unwrap_or(Step::Ok) {
                 Step::Ok | Step::Rows(_) => Ok(Box::new(RecordBatchIterator::new(
                     std::iter::empty(),
@@ -1240,14 +1280,19 @@ mod execute_inner_txn {
     /// Runs `sql` through `execute_inner` on a fresh [`ScriptedConnection`] and returns the result
     /// together with the connection's final state.
     fn run(sql: &str) -> (AdapterResult<()>, Session) {
-        let (result, session) = run_on(snowflake_engine(), sql);
+        let (result, session) = run_for_response(sql);
         (result.map(|_| ()), session)
+    }
+
+    /// Like [`run`], but keeps the response and table `execute_inner` built.
+    fn run_for_response(sql: &str) -> (AdapterResult<(AdapterResponse, AgateTable)>, Session) {
+        run_on(snowflake_engine(), sql)
     }
 
     fn run_on(
         engine: Arc<dyn AdapterEngine>,
         sql: &str,
-    ) -> (AdapterResult<AdapterResponse>, Session) {
+    ) -> (AdapterResult<(AdapterResponse, AgateTable)>, Session) {
         run_scripted(engine, sql, &[])
     }
 
@@ -1256,7 +1301,7 @@ mod execute_inner_txn {
         engine: Arc<dyn AdapterEngine>,
         sql: &str,
         script: &[Step],
-    ) -> (AdapterResult<AdapterResponse>, Session) {
+    ) -> (AdapterResult<(AdapterResponse, AgateTable)>, Session) {
         let adapter = AdapterImpl::new(Arc::clone(&engine), None);
         let session = Arc::new(Mutex::new(Session {
             script: script.iter().copied().collect(),
@@ -1282,7 +1327,81 @@ mod execute_inner_txn {
         drop(conn);
         let mut session = std::mem::take(&mut *session.lock().unwrap());
         session.discarded = !tlocal_slot_occupied();
-        (result.map(|(response, _)| response), session)
+        (result, session)
+    }
+
+    // The response is built from the last statement of a split script. For a materialization's
+    // `begin; insert ...; commit;` that is `commit`, which carries no count (#16519).
+    #[test]
+    fn response_of_a_transaction_reports_the_inserted_rows() {
+        let (result, session) = run_for_response("begin; insert into t select 1; commit;");
+
+        assert_eq!(
+            session.executed,
+            ["begin", "insert into t select 1", "commit"]
+        );
+        let (response, _) = result.expect("the script succeeds");
+        assert_eq!(response.known_rows_affected(), Some(INSERTED_ROWS));
+    }
+
+    #[test]
+    fn response_of_a_transaction_keeps_the_query_id_of_the_statement() {
+        let (result, _) = run_for_response("begin; insert into t select 1; commit;");
+
+        let (response, _) = result.expect("the script succeeds");
+        assert_eq!(response.query_id().as_deref(), Some(INSERT_QUERY_ID));
+    }
+
+    #[test]
+    fn response_of_a_script_of_only_boundaries_keeps_the_first_query_id() {
+        let (result, _) = run_for_response("begin; commit;");
+
+        let (response, _) = result.expect("the script succeeds");
+        assert_eq!(response.query_id().as_deref(), Some(OTHER_QUERY_ID));
+    }
+
+    #[test]
+    fn response_of_a_rolled_back_transaction_does_not_report_rolled_back_rows() {
+        let (result, _) = run_for_response("begin; insert into t select 1; rollback;");
+
+        let (response, _) = result.expect("the script succeeds");
+        assert_eq!(response.known_rows_affected(), None);
+        assert_eq!(response.query_id().as_deref(), Some(OTHER_QUERY_ID));
+    }
+
+    #[test]
+    fn response_of_a_transaction_with_commented_commit_reports_the_inserted_rows() {
+        let (result, _) = run_for_response("begin; insert into t select 1; /* done */ commit;");
+
+        let (response, _) = result.expect("the script succeeds");
+        assert_eq!(response.known_rows_affected(), Some(INSERTED_ROWS));
+        assert_eq!(response.query_id().as_deref(), Some(INSERT_QUERY_ID));
+    }
+
+    #[test]
+    fn response_skips_only_transaction_boundaries() {
+        let (result, _) = run_for_response("insert into t select 1; select 1");
+
+        let (response, _) = result.expect("the script succeeds");
+        assert_eq!(response.known_rows_affected(), None);
+    }
+
+    #[test]
+    fn response_of_a_script_of_only_boundaries_falls_back_to_the_first() {
+        let (result, session) = run_for_response("begin; commit;");
+
+        assert_eq!(session.executed, ["begin", "commit"]);
+        let (response, _) = result.expect("the script succeeds");
+        assert_eq!(response.known_rows_affected(), None);
+    }
+
+    #[test]
+    fn table_comes_from_the_statement_not_from_the_commit() {
+        let (result, _) = run_for_response("begin; insert into t select 1; commit;");
+
+        // `commit` returns no columns, while the `insert` returns its count column.
+        let (_, table) = result.expect("the script succeeds");
+        assert_eq!(table.num_columns(), 1);
     }
 
     #[test]
@@ -1384,7 +1503,7 @@ mod execute_inner_txn {
         let engine = engine_with(AdapterType::ClickHouse, false, &[]);
         let (result, session) = run_on(engine, "select 1");
 
-        let response = result.expect("the statement should succeed");
+        let (response, _) = result.expect("the statement should succeed");
         assert_eq!(session.execute_update_calls, 1);
         assert_eq!(
             session.get_option_string_calls,
@@ -1437,7 +1556,7 @@ mod execute_inner_txn {
         let (result, session) =
             run_scripted(engine, "delete from t where id < 3", &[Step::Rows(2)]);
 
-        let response = result.expect("delete should succeed");
+        let (response, _) = result.expect("delete should succeed");
         assert_eq!(session.execute_update_calls, 1);
         assert_eq!(response.known_rows_affected(), Some(2));
     }
