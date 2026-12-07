@@ -49,6 +49,7 @@ drivers = [
   "databricks-0.21.0.dev+dbt0.21.13",
   "databricks-0.21.0.dev+dbt0.21.14",
   "databricks-0.21.0.dev+dbt0.21.15",
+  "databricks-0.21.0.dev+dbt0.21.16",
   "clickhouse-0.1.0-alpha.1",
   "clickhouse-0.1.0-alpha.2",
   "clickhouse-0.1.0",
