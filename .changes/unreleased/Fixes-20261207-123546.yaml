@@ -1,0 +1,6 @@
+kind: Fixes
+body: Forward the anonymous usage stats opt-out to the v2 parser subprocess so it does not send telemetry when the user has opted out
+time: 2026-12-07T12:35:46.974203-07:00
+custom:
+    Author: aiguofer
+    Issue: "17438"
