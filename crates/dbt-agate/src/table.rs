@@ -639,17 +639,8 @@ impl AgateTable {
     }
 
     /// Create an AgateTable from an Arrow RecordBatch.
-    ///
-    /// Returns an error when a column type cannot be converted, instead of panicking.
-    pub fn try_from_record_batch(batch: Arc<RecordBatch>) -> Result<Self, ArrowError> {
-        let flat = FlatRecordBatch::try_new_impl(Arc::clone(&batch), Some(batch))?;
-        let repr = TableRepr::new(Arc::new(flat), None, None);
-        Ok(Self::from_repr(Arc::new(repr)))
-    }
-
-    /// Create an AgateTable from an Arrow RecordBatch.
     pub fn from_record_batch(batch: Arc<RecordBatch>) -> Self {
-        Self::try_from_record_batch(batch).unwrap()
+        Self::from_record_batch_impl(Arc::clone(&batch), Some(batch), None)
     }
 
     /// Constructor for callers that do their own batch transformation but
@@ -1875,46 +1866,6 @@ mod tests {
         assert_eq!(
             out,
             "['550e8400-e29b-41d4-a716-446655440000', None]|['550e8400-e29b-41d4-a716-446655440000', '550e8400-e29b-41d4-a716-446655440000']|550e8400-e29b-41d4-a716-446655440000"
-        );
-    }
-
-    /// A type with no converter must come back as `Err` from the fallible constructor.
-    #[test]
-    fn unsupported_column_returns_err() {
-        use arrow_array::{FixedSizeBinaryArray, UnionArray};
-        use arrow_buffer::ScalarBuffer;
-        use arrow_schema::UnionFields;
-
-        let child = FixedSizeBinaryArray::try_from_iter([[1u8, 2]].into_iter()).unwrap();
-        let fields: UnionFields = [(
-            0,
-            Arc::new(Field::new("a", DataType::FixedSizeBinary(2), true)),
-        )]
-        .into_iter()
-        .collect();
-        let payload = UnionArray::try_new(
-            fields,
-            ScalarBuffer::from(vec![0_i8]),
-            None,
-            vec![Arc::new(child)],
-        )
-        .unwrap();
-        let batch = Arc::new(
-            RecordBatch::try_new(
-                Arc::new(Schema::new(vec![Field::new(
-                    "payload",
-                    payload.data_type().clone(),
-                    true,
-                )])),
-                vec![Arc::new(payload)],
-            )
-            .unwrap(),
-        );
-
-        let err = AgateTable::try_from_record_batch(batch).unwrap_err();
-        assert!(
-            err.to_string().contains("column 'payload'"),
-            "error must name the column, got: {err}"
         );
     }
 
