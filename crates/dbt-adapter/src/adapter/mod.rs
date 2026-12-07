@@ -2768,19 +2768,34 @@ impl Adapter {
         Ok(Value::from(result?))
     }
 
-    #[tracing::instrument(skip(self), level = "trace")]
-    pub fn get_temp_relation_path(
-        &self,
-        database: &str,
-        identifier: &str,
-        batch_id: &str,
-    ) -> AdapterResult<BTreeMap<String, Value>> {
-        match &self.inner {
-            Typed { adapter, .. } => adapter.get_temp_relation_path(database, identifier, batch_id),
-            Parse(_) => Err(AdapterError::new(
+    #[tracing::instrument(skip_all, level = "trace")]
+    pub fn get_incremental_staging_path(&self, args: &[Value]) -> Result<Value, minijinja::Error> {
+        match self.adapter_type() {
+            AdapterType::DuckDB | AdapterType::MotherDuck => match &self.inner {
+                Typed { adapter, .. } => {
+                    let iter = ArgsIter::new("get_incremental_staging_path", &["relation"], args);
+                    let relation_val = iter.next_arg::<&Value>()?;
+                    let batch_id = iter.next_kwarg::<Option<&str>>("batch_id")?.unwrap_or("");
+                    let relation = downcast_value_to_dyn_base_relation(relation_val)?;
+                    iter.finish()?;
+
+                    Ok(Value::from_object(
+                        adapter.get_incremental_staging_path(&relation, batch_id)?,
+                    ))
+                }
+                Parse(_) => Err(AdapterError::new(
+                    AdapterErrorKind::NotSupported,
+                    "get_incremental_staging_path is not available during parsing",
+                )
+                .into()),
+            },
+            adapter_type => Err(AdapterError::new(
                 AdapterErrorKind::NotSupported,
-                "get_temp_relation_path is not available during parsing",
-            )),
+                format!(
+                    "get_incremental_staging_path is not available for the {adapter_type} adapter"
+                ),
+            )
+            .into()),
         }
     }
 
@@ -4261,51 +4276,8 @@ impl Adapter {
                 .map_err(minijinja::Error::from)?),
             // feature_name: str
             "has_feature" => self.has_feature(state, args),
-            "get_temp_relation_path" => {
-                // model: Any, batch_id: str = ""
-                let iter = ArgsIter::new(name, &["relation"], args);
-                let relation_val = iter.next_arg::<&Value>()?;
-                let batch_id = iter.next_kwarg::<Option<&str>>("batch_id")?.unwrap_or("");
-                iter.finish()?;
-                let database = relation_val
-                    .get_attr("database")
-                    .ok()
-                    .and_then(|v| {
-                        if v.is_undefined() || v.is_none() {
-                            None
-                        } else {
-                            v.as_str().map(|s| s.to_owned())
-                        }
-                    })
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        minijinja::Error::new(
-                            minijinja::ErrorKind::InvalidOperation,
-                            "get_temp_relation_path: relation.database is required",
-                        )
-                    })?;
-                let identifier = relation_val
-                    .get_attr("identifier")
-                    .ok()
-                    .and_then(|v| {
-                        if v.is_undefined() || v.is_none() {
-                            None
-                        } else {
-                            v.as_str().map(|s| s.to_owned())
-                        }
-                    })
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        minijinja::Error::new(
-                            minijinja::ErrorKind::InvalidOperation,
-                            "get_temp_relation_path: relation.identifier is required",
-                        )
-                    })?;
-                let path = self
-                    .get_temp_relation_path(&database, &identifier, batch_id)
-                    .map_err(minijinja::Error::from)?;
-                Ok(Value::from_object(path))
-            }
+            // relation: BaseRelation, batch_id: str = ""
+            "get_incremental_staging_path" => self.get_incremental_staging_path(args),
             // major: int, minor: int
             "compare_dbr_version" => self.compare_dbr_version(state, args),
             // config: dict, model: dict, is_incremental: Optional[bool] = False

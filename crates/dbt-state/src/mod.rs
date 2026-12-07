@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod column_aware;
 pub mod explain;
+mod failure_breaker;
 pub mod hash;
 pub mod materialization;
 pub mod metadata_cache;

@@ -1893,7 +1893,7 @@ pub struct HardchargerDbConfig {
 #[merge(strategy = merge_strategies_extend::overwrite_option)]
 #[serde(rename_all = "snake_case")]
 pub struct MotherDuckDbConfig {
-    /// Optional explicit endpoint. Without it the driver derives the hostname
+    /// Optional explicit server host. Without it the driver derives the hostname
     /// from `region`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
@@ -1912,6 +1912,8 @@ pub struct MotherDuckDbConfig {
     pub sslrootcert: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connect_timeout: Option<StringOrInteger>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings: Option<HashMap<String, YmlValue>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub threads: Option<StringOrInteger>,
     /// MotherDuck region. Required even with `host`: tokens are keyed by

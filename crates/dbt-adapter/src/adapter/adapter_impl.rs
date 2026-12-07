@@ -840,8 +840,8 @@ impl AdapterImpl {
         let result = self.execute_statements(
             engine, state, conn, ctx, sql, auto_begin, fetch, limit, options, token,
         );
-        if bridge && let Err(err) = &result {
-            conn.discard_on_bridge_error(err);
+        if let Err(err) = &result {
+            conn.discard_on_lost_session(self.adapter_type(), bridge, err);
         }
         result
     }
@@ -873,13 +873,16 @@ impl AdapterImpl {
             //
             // Lake compute: also supports batching
             //
-            // ClickHouse: the server rejects multi-statement requests and dbt-clickhouse 1.x
-            // sends every SQL string as one statement, so it is not split here either.
-            //
-            // Hardcharger: the server runs a multi-statement string as DuckDB does, and
-            // dbt-hardcharger 1.x sends every SQL string to it whole:
-            // https://github.com/gizmodata/dbt-hardcharger/blob/0cd4fa055b156aeb76d3b99f5264383dc8eb92db/dbt/adapters/hardcharger/connections.py#L293-L310
-            Bigquery | DuckDB | LakeCompute | ClickHouse | Hardcharger => vec![sql],
+            // ClickHouse, MotherDuck and Hardcharger: the script is not split on the client side.
+            // - CH: server rejects multi-statement requests. dbt-clickhouse 1.x sends
+            //   every SQL string as one statement.
+            // - MD: the ADBC driver splits the script itself, using the connection's
+            //   backslash-escape setting. The client-side splitter lexes `\'` as an escape,
+            //   which DuckDB does not.
+            // - Hardcharger: the server runs a multi-statement string as DuckDB does, and
+            //   dbt-hardcharger 1.x sends every SQL string to it whole:
+            //   https://github.com/gizmodata/dbt-hardcharger/blob/0cd4fa055b156aeb76d3b99f5264383dc8eb92db/dbt/adapters/hardcharger/connections.py#L293-L310
+            Bigquery | DuckDB | LakeCompute | ClickHouse | MotherDuck | Hardcharger => vec![sql],
             _ => splitter.split(sql, adapter_type),
         };
         // Filter out empty and comment-only statements.
@@ -917,6 +920,7 @@ impl AdapterImpl {
         }
 
         let mut last_batch = None;
+        let mut ran_statement = false;
         let mut transaction_open = false;
         let manages_transactions = self.manages_transactions();
         let node_id = state.and_then(node_id_from_state);
@@ -978,7 +982,12 @@ impl AdapterImpl {
                 token.clone(),
             ) {
                 Ok(batch) => {
-                    match transaction_boundary(sql) {
+                    let boundary = transaction_boundary(sql);
+                    // dbt-snowflake returns the last statement that is not `begin` or `commit`,
+                    // so a wrapped DML keeps its row count in the run result.
+                    let keep_last =
+                        adapter_type != Snowflake || boundary.is_none() || !ran_statement;
+                    match boundary {
                         Some(TransactionBoundary::Begin) => {
                             transaction_open = true;
                             if manages_transactions {
@@ -991,9 +1000,11 @@ impl AdapterImpl {
                                 clear_open_transaction();
                             }
                         }
-                        None => {}
+                        None => ran_statement = true,
                     }
-                    last_batch = Some(batch);
+                    if keep_last {
+                        last_batch = Some(batch);
+                    }
                 }
                 Err(err) => {
                     if transaction_open {
@@ -2222,20 +2233,59 @@ impl AdapterImpl {
         }
     }
 
-    /// Returns a dict with database/schema/identifier for temp tables on MotherDuck.
-    pub fn get_temp_relation_path(
+    /// Returns a dict with database/schema/identifier for the staging table of an incremental
+    /// run on DuckDB or MotherDuck.
+    ///
+    /// DuckDB keeps its existing convention: the `dbt_temp` schema, with the identifier
+    /// suffixed by `__<batch_id>`.
+    ///
+    /// MotherDuck has no temporary tables, so staging uses a regular table. It follows the
+    /// default `make_temp_relation` convention: the target's own database and schema, with the
+    /// identifier suffixed by `__dbt_tmp` (and `_<batch_id>` for a microbatch batch).
+    pub fn get_incremental_staging_path(
         &self,
-        database: &str,
-        identifier: &str,
+        relation: &Arc<dyn BaseRelation>,
         batch_id: &str,
     ) -> AdapterResult<BTreeMap<String, Value>> {
+        let identifier = relation.identifier_as_str()?;
+        let (database, schema, identifier) = match self.adapter_type() {
+            DuckDB => (
+                relation.database_as_str()?,
+                "dbt_temp".to_owned(),
+                format!("{identifier}__{batch_id}"),
+            ),
+            MotherDuck => {
+                // The staging table must land next to the target, so the relation has to name
+                // its database. A relation can carry an empty one.
+                let database = match relation.database() {
+                    Some(database) if !database.is_empty() => database.to_owned(),
+                    _ => {
+                        return Err(AdapterError::new(
+                            AdapterErrorKind::Configuration,
+                            "get_incremental_staging_path: MotherDuck relation.database is required",
+                        ));
+                    }
+                };
+                let identifier = if batch_id.is_empty() {
+                    format!("{identifier}__dbt_tmp")
+                } else {
+                    format!("{identifier}__dbt_tmp_{batch_id}")
+                };
+                (database, relation.schema_as_str()?, identifier)
+            }
+            adapter_type => {
+                return Err(AdapterError::new(
+                    AdapterErrorKind::NotSupported,
+                    format!(
+                        "get_incremental_staging_path is not available for the {adapter_type} adapter"
+                    ),
+                ));
+            }
+        };
         let mut path = BTreeMap::new();
         path.insert("database".to_owned(), Value::from(database));
-        path.insert("schema".to_owned(), Value::from("dbt_temp"));
-        path.insert(
-            "identifier".to_owned(),
-            Value::from(format!("{identifier}__{batch_id}")),
-        );
+        path.insert("schema".to_owned(), Value::from(schema));
+        path.insert("identifier".to_owned(), Value::from(identifier));
         Ok(path)
     }
 
@@ -4119,6 +4169,28 @@ impl AdapterImpl {
                     .map(|(name, type_text)| {
                         let column =
                             Column::new(self.adapter_type(), name, type_text, None, None, None);
+                        Arc::new(column)
+                    })
+                    .collect())
+            }
+            Impl(MotherDuck, engine) => {
+                // DESCRIBE returns the DuckDB type strings, which the endpoint's
+                // PostgreSQL wire types would lose (e.g. `STRUCT`, `HUGEINT`).
+                let describe_sql = format!("DESCRIBE {}", sql.trim().trim_end_matches(';'));
+                let batch =
+                    engine.execute(Some(state), conn.as_mut(), ctx, &describe_sql, token)?;
+                let names = batch.column_values::<StringArray>("column_name")?;
+                let types = batch.column_values::<StringArray>("column_type")?;
+                Ok((0..batch.num_rows())
+                    .map(|i| {
+                        let column = Column::new(
+                            self.adapter_type(),
+                            names.value(i).to_string(),
+                            types.value(i).to_string(),
+                            None,
+                            None,
+                            None,
+                        );
                         Arc::new(column)
                     })
                     .collect())
@@ -7015,6 +7087,33 @@ mod tests {
 
     fn clickhouse_adapter(config: Mapping) -> AdapterImpl {
         AdapterImpl::new(build_engine(ClickHouse, config), None)
+    }
+
+    #[test]
+    fn motherduck_incremental_staging_path_stages_next_to_the_target() {
+        let adapter = AdapterImpl::new(build_engine(MotherDuck, Mapping::new()), None);
+        let target: Arc<dyn BaseRelation> = crate::relation::do_create_relation(
+            MotherDuck,
+            "analytics".to_string(),
+            "dbt_alice".to_string(),
+            Some("orders".to_string()),
+            Some(RelationType::Table),
+            DEFAULT_RESOLVED_QUOTING,
+        )
+        .unwrap()
+        .into();
+        let plain = adapter.get_incremental_staging_path(&target, "").unwrap();
+        assert_eq!(plain["database"].as_str(), Some("analytics"));
+        assert_eq!(plain["schema"].as_str(), Some("dbt_alice"));
+        assert_eq!(plain["identifier"].as_str(), Some("orders__dbt_tmp"));
+
+        let batch = adapter
+            .get_incremental_staging_path(&target, "20260101_000000")
+            .unwrap();
+        assert_eq!(
+            batch["identifier"].as_str(),
+            Some("orders__dbt_tmp_20260101_000000")
+        );
     }
 
     #[test]

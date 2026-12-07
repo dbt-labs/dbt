@@ -533,10 +533,14 @@ pub(crate) fn adbc_execute_with_options(
         // row counts) that this path drops. DuckDB reports the rows a
         // statement wrote only as the driver's rows_affected, and its result
         // carries no metadata. ClickHouse's query id is a statement option,
-        // so it survives.
+        // so it survives. MotherDuck behaves like DuckDB, and its driver splits
+        // multi-statement scripts only on this path.
         if matches!(
             adapter_type,
-            AdapterType::Redshift | AdapterType::ClickHouse | AdapterType::DuckDB
+            AdapterType::Redshift
+                | AdapterType::ClickHouse
+                | AdapterType::DuckDB
+                | AdapterType::MotherDuck
         ) && !fetch
         {
             let rows_affected = stmt.execute_update()?;

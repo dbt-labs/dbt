@@ -836,7 +836,18 @@ mod glue_incremental_quoting {
             .to_string()
     }
 
-    fn microbatch_ctx(runtime: &Runtime) -> BTreeMap<String, Value> {
+    /// What `build_catalog_relation` yields for a model in a catalog-linked database, on both
+    /// the v2 (`has_catalog_linked_database()`) and the v1 (`catalog_linked_database`) surface.
+    fn cld_relation() -> Value {
+        let relation = Arc::new(MockJinjaObject::new());
+        relation.on("has_catalog_linked_database", |_| Ok(Value::from(true)));
+        relation.set_attr("catalog_linked_database", Value::from("MY_CLD"));
+        Value::from_dyn_object(relation)
+    }
+
+    fn microbatch_ctx(runtime: &Runtime, config_model: Value) -> BTreeMap<String, Value> {
+        let node_config = default_mock_config();
+        node_config.set_attr("model", config_model);
         let config = BTreeMap::from([
             ("event_time", "event_ts"),
             (
@@ -851,6 +862,7 @@ mod glue_incremental_quoting {
         ]);
         BTreeMap::from([
             ("dbt_version".to_string(), Value::from(runtime.dbt_version)),
+            ("config".to_string(), Value::from_dyn_object(node_config)),
             (
                 "model".to_string(),
                 Value::from_serialize(BTreeMap::from([
@@ -864,6 +876,16 @@ mod glue_incremental_quoting {
     }
 
     fn render_microbatch(runtime: &Runtime, with_catalog_relation: bool) -> String {
+        render_microbatch_for(runtime, with_catalog_relation, Value::UNDEFINED)
+    }
+
+    /// `config_model` is `config.model`, which decides whether the DML is wrapped in a
+    /// transaction; any defined model resolves to a catalog-linked database.
+    fn render_microbatch_for(
+        runtime: &Runtime,
+        with_catalog_relation: bool,
+        config_model: Value,
+    ) -> String {
         let catalog_entry = if with_catalog_relation {
             ", 'catalog_relation': catalog_relation"
         } else {
@@ -873,8 +895,10 @@ mod glue_incremental_quoting {
             "{{% set arg_dict = {{'target_relation': 'T', 'temp_relation': 'S', 'dest_columns': dest_columns{catalog_entry}}} %}}\
              {{{{ snowflake__get_incremental_microbatch_sql(arg_dict) }}}}"
         );
-        harness(runtime)
-            .render(&template, microbatch_ctx(runtime))
+        let h = harness(runtime);
+        h.mock()
+            .on("build_catalog_relation", |_| Ok(cld_relation()));
+        h.render(&template, microbatch_ctx(runtime, config_model))
             .expect("microbatch sql should render")
     }
 
@@ -967,6 +991,43 @@ mod glue_incremental_quoting {
                 rendered.contains("DBT_INTERNAL_TARGET.event_ts >= to_timestamp_tz(")
                     && !rendered.contains("\"event_ts\" >="),
                 "a strategy dict without catalog_relation must render as before, got:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn microbatch_wraps_delete_insert_in_explicit_transaction() {
+        for runtime in [V2, FUSION_V1, CORE_1X] {
+            let rendered = render_microbatch(&runtime, false);
+            let normalized = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert_eq!(
+                normalized,
+                format!(
+                    "begin; delete from T DBT_INTERNAL_TARGET where ( \
+                     DBT_INTERNAL_TARGET.event_ts >= to_timestamp_tz('{EVENT_TIME_START}') \
+                     and DBT_INTERNAL_TARGET.event_ts < to_timestamp_tz('{EVENT_TIME_END}') );\
+                     insert into T (\"id\", \"order_id\", \"name\", \"event_ts\") ( \
+                     select \"id\", \"order_id\", \"name\", \"event_ts\" from S ); commit;"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn microbatch_skips_transaction_for_catalog_linked_database() {
+        let config_model = Value::from_serialize(BTreeMap::from([(
+            "config",
+            BTreeMap::from([("materialized", "incremental")]),
+        )]));
+        for runtime in [V2, FUSION_V1, CORE_1X] {
+            let rendered = render_microbatch_for(&runtime, false, config_model.clone());
+            let normalized = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                normalized.starts_with("delete from T DBT_INTERNAL_TARGET")
+                    && normalized.ends_with("from S )")
+                    && !normalized.contains("begin;")
+                    && !normalized.contains("commit;"),
+                "a catalog-linked database must not get begin/commit, got:\n{rendered}"
             );
         }
     }

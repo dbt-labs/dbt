@@ -8,8 +8,9 @@ use crate::{AdapterConfig, Auth, AuthError, AuthWarningPrinter, auth_configure_p
 /// cold start of a giga-size instance.
 const DEFAULT_CONNECT_TIMEOUT: u64 = 240;
 
-/// The PostgreSQL default port, since MotherDuck is reached over its Postgres
-/// endpoint. The driver defaults to the same value.
+/// The PostgreSQL default port. MotherDuck speaks the PostgreSQL wire protocol,
+/// and the DuckDB server behind it receives those connections on this port.
+/// The driver defaults to the same value.
 /// https://github.com/adbc-drivers/motherduck/blob/80f8d1a82e0cb9cceaee320e3e61370845094cb9/src/motherduck/motherduck_database.cc#L373
 const DEFAULT_PORT: u16 = 5432;
 
@@ -281,7 +282,7 @@ mod tests {
     }
 
     #[test]
-    fn builds_secure_endpoint_uri_with_defaults() {
+    fn builds_secure_uri_with_defaults() {
         let builder = configure(config().repr().clone()).expect("configure");
         let uri = uri_value(&builder);
 
