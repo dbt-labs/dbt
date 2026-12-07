@@ -381,6 +381,10 @@ class TestUpdateSemanticModelsForDefer:
         mock_defer_relation.database = "prod"
         mock_node = MagicMock()
         mock_node.defer_relation = mock_defer_relation
+        mock_node.relation_name = '"local"."schema"."my_model"'
+        mock_node.alias = "my_model"
+        mock_node.schema = "local_schema"
+        mock_node.database = "local"
         mock_manifest = MagicMock()
         mock_manifest.nodes = {"model.pkg.my_model": mock_node}
         mock_manifest.semantic_models = {"semantic_model.pkg.sm": mock_semantic_model}
@@ -405,17 +409,42 @@ class TestUpdateSemanticModelsForDefer:
         )
 
     @patch("dbt.parser.manifest.should_defer_to_state", return_value=False)
-    def test_node_relation_unchanged_when_not_deferring(
+    def test_node_relation_uses_local_relation_when_not_deferring(
         self, mock_should_defer, mock_manifest, mock_semantic_model
     ):
         # arrange
         mock_config = MagicMock()
+        mock_semantic_model.node_relation = NodeRelation(
+            relation_name='"prod"."schema"."my_model"',
+            alias="my_model",
+            schema_name="prod_schema",
+            database="prod",
+        )
 
         # act
         update_semantic_models_for_defer(mock_manifest, mock_config)
 
         # assert
-        assert mock_semantic_model.node_relation == "original"
+        assert mock_semantic_model.node_relation == NodeRelation(
+            relation_name='"local"."schema"."my_model"',
+            alias="my_model",
+            schema_name="local_schema",
+            database="local",
+        )
+
+    @patch("dbt.parser.manifest.should_defer_to_state", return_value=True)
+    def test_node_without_defer_relation_uses_local_relation(
+        self, mock_should_defer, mock_manifest, mock_semantic_model
+    ):
+        # arrange
+        mock_manifest.nodes["model.pkg.my_model"].defer_relation = None
+
+        # act
+        update_semantic_models_for_defer(mock_manifest, MagicMock())
+
+        # assert
+        assert mock_semantic_model.node_relation.schema_name == "local_schema"
+        mock_should_defer.assert_not_called()
 
     @patch("dbt.parser.manifest.should_defer_to_state", return_value=True)
     def test_semantic_model_without_dependencies_is_skipped(

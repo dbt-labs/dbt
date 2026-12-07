@@ -103,3 +103,19 @@ class TestFavorStateSemanticModelRelation(BaseDeferSemanticModel):
 
         # assert
         assert self.get_semantic_model_schema(project.project_root) == unique_schema
+
+
+class TestSelectedModelSemanticModelRelation(BaseDeferSemanticModel):
+    def test_built_model_uses_local_relation(self, project, unique_schema, other_schema):
+        # arrange
+        self.save_state(project.project_root)
+        os.chdir(project.profiles_dir)
+
+        # act: "people" is selected, so it is built in the other schema during this run
+        run_dbt(
+            ["run", "--select", "people", "--state", "state", "--defer"]
+            + ["--target", "otherschema"]
+        )
+
+        # assert
+        assert self.get_semantic_model_schema(project.project_root) == other_schema

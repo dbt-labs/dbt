@@ -2036,23 +2036,26 @@ def _process_docs_for_saved_query(context: Dict[str, Any], saved_query: SavedQue
 
 
 def update_semantic_models_for_defer(manifest: Manifest, config: RuntimeConfig) -> None:
-    """Points each semantic model at the deferred relation of its referenced model.
+    """Sets the relation of each semantic model, applying deferral.
 
-    Uses the same condition as regular model refs. Must run after the manifest
-    was merged with the deferred state and the adapter cache was populated.
+    Uses the deferred relation of the referenced model if regular model refs
+    would use it, and the local relation of the model otherwise. Must run after
+    the manifest was merged with the deferred state, and after the nodes were
+    executed, so the adapter cache knows the relations built in this invocation.
     """
     for semantic_model in manifest.semantic_models.values():
         if not semantic_model.depends_on_nodes:
             continue
         refd_node = manifest.nodes[semantic_model.depends_on_nodes[0]]
+        relation = refd_node
         defer_relation = getattr(refd_node, "defer_relation", None)
-        if defer_relation is None or not should_defer_to_state(config, refd_node):
-            continue
+        if defer_relation is not None and should_defer_to_state(config, refd_node):
+            relation = defer_relation
         semantic_model.node_relation = NodeRelation(
-            relation_name=defer_relation.relation_name,
-            alias=defer_relation.alias,
-            schema_name=defer_relation.schema,
-            database=defer_relation.database,
+            relation_name=relation.relation_name,
+            alias=relation.alias,
+            schema_name=relation.schema,
+            database=relation.database,
         )
 
 

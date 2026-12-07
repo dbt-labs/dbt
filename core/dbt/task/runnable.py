@@ -683,6 +683,15 @@ class GraphRunnableTask(ConfiguredTask):
     def print_results_line(self, node_results, elapsed):
         pass
 
+    def update_semantic_model_relations(self) -> None:
+        """Points semantic models at the deferred or the local relation of their model.
+
+        Runs after the nodes were executed, so that relations built in this
+        invocation are in the adapter cache and are not deferred.
+        """
+        if self.manifest is not None:
+            update_semantic_models_for_defer(self.manifest, self.config)
+
     def execute_with_hooks(self, selected_uids: AbstractSet[str]):
         adapter = get_adapter(self.config)
 
@@ -699,8 +708,6 @@ class GraphRunnableTask(ConfiguredTask):
         self.started_at = time.time()
         try:
             before_run_status = self.before_run(adapter, selected_uids)
-            if self.manifest is not None:
-                update_semantic_models_for_defer(self.manifest, self.config)
             if before_run_status == RunStatus.Success or (
                 not get_flags().skip_nodes_if_on_run_start_fails
             ):
@@ -731,6 +738,7 @@ class GraphRunnableTask(ConfiguredTask):
                         if skipped_node_result:
                             self.node_results.append(skipped_node_result)
 
+            self.update_semantic_model_relations()
             self.after_run(adapter, res)
         finally:
             adapter.cleanup_connections()
