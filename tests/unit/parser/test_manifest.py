@@ -1,3 +1,4 @@
+import json
 from argparse import Namespace
 from typing import Optional
 from unittest.mock import MagicMock, patch
@@ -25,6 +26,7 @@ from dbt.parser.manifest import (
     _warn_for_unused_resource_config_paths,
     extended_mashumaro_encoder,
     extended_msgpack_encoder,
+    patch_v2_semantic_manifest_relations,
     update_semantic_models_for_defer,
     version_to_str,
 )
@@ -428,6 +430,114 @@ class TestUpdateSemanticModelsForDefer:
         # assert
         assert mock_semantic_model.node_relation == "original"
         mock_should_defer.assert_not_called()
+
+
+class TestPatchV2SemanticManifestRelations:
+    """Tests for patch_v2_semantic_manifest_relations."""
+
+    @pytest.fixture
+    def mock_manifest(self):
+        mock_semantic_model = MagicMock()
+        mock_semantic_model.name = "sm"
+        mock_semantic_model.node_relation = NodeRelation(
+            relation_name='"prod"."schema"."my_model"',
+            alias="my_model",
+            schema_name="prod_schema",
+            database="prod",
+        )
+        mock_manifest = MagicMock()
+        mock_manifest.semantic_models = {"semantic_model.pkg.sm": mock_semantic_model}
+        return mock_manifest
+
+    def _write_semantic_manifest(self, tmp_path, semantic_models):
+        content = {"semantic_models": semantic_models, "metrics": [{"name": "m"}]}
+        (tmp_path / "semantic_manifest.json").write_text(json.dumps(content))
+
+    def _read_semantic_manifest(self, tmp_path):
+        return json.loads((tmp_path / "semantic_manifest.json").read_text())
+
+    def test_relation_fields_are_updated_and_other_content_is_preserved(
+        self, tmp_path, mock_manifest
+    ):
+        # arrange
+        self._write_semantic_manifest(
+            tmp_path,
+            [
+                {
+                    "name": "sm",
+                    "v2_only": "keep",
+                    "node_relation": {
+                        "alias": "my_model",
+                        "schema_name": "local_schema",
+                        "database": "local",
+                        "relation_name": '"local"."schema"."my_model"',
+                    },
+                },
+                {"name": "unrelated", "node_relation": {"alias": "other"}},
+            ],
+        )
+
+        # act
+        patch_v2_semantic_manifest_relations(mock_manifest, str(tmp_path))
+
+        # assert
+        result = self._read_semantic_manifest(tmp_path)
+        assert result["metrics"] == [{"name": "m"}]
+        assert result["semantic_models"][0]["v2_only"] == "keep"
+        assert result["semantic_models"][0]["node_relation"] == {
+            "alias": "my_model",
+            "schema_name": "prod_schema",
+            "database": "prod",
+            "relation_name": '"prod"."schema"."my_model"',
+        }
+        assert result["semantic_models"][1] == {
+            "name": "unrelated",
+            "node_relation": {"alias": "other"},
+        }
+
+    def test_file_is_not_rewritten_when_relations_match(self, tmp_path, mock_manifest):
+        # arrange
+        self._write_semantic_manifest(
+            tmp_path,
+            [
+                {
+                    "name": "sm",
+                    "node_relation": {
+                        "alias": "my_model",
+                        "schema_name": "prod_schema",
+                        "database": "prod",
+                        "relation_name": '"prod"."schema"."my_model"',
+                    },
+                }
+            ],
+        )
+        path = tmp_path / "semantic_manifest.json"
+        original = path.read_text() + " "
+        path.write_text(original)
+
+        # act
+        patch_v2_semantic_manifest_relations(mock_manifest, str(tmp_path))
+
+        # assert
+        assert path.read_text() == original
+
+    def test_missing_file_is_ignored(self, tmp_path, mock_manifest):
+        # act
+        patch_v2_semantic_manifest_relations(mock_manifest, str(tmp_path))
+
+        # assert
+        assert not (tmp_path / "semantic_manifest.json").exists()
+
+    def test_file_without_semantic_models_is_unchanged(self, tmp_path, mock_manifest):
+        # arrange
+        path = tmp_path / "semantic_manifest.json"
+        path.write_text("{}")
+
+        # act
+        patch_v2_semantic_manifest_relations(mock_manifest, str(tmp_path))
+
+        # assert
+        assert path.read_text() == "{}"
 
 
 class TestExtendedMsgpackEncoder:

@@ -2655,6 +2655,45 @@ def enrich_manifest_with_plugin_artifacts(manifest: Manifest, project_name: str)
         )
 
 
+def patch_v2_semantic_manifest_relations(manifest: Manifest, target_path: str) -> None:
+    """Updates semantic model relations in the v2 parser's `semantic_manifest.json`
+    to match relations in the manifest.
+
+    This is needed to correctly apply semantic models' relations is case if they were deferred in the manifest.
+    v2 parser may not defer these relations correctly. Only `node_relation` fields are updated, the semantic manifest
+    file is rewritten only if anything is actually updated.
+    """
+    path = os.path.join(target_path, SEMANTIC_MANIFEST_FILE_NAME)
+    if not os.path.exists(path):
+        return
+
+    relations_by_name = {
+        semantic_model.name: semantic_model.node_relation
+        for semantic_model in manifest.semantic_models.values()
+        if semantic_model.node_relation is not None
+    }
+    semantic_manifest = read_json(path)
+    is_changed = False
+    for semantic_model in semantic_manifest.get("semantic_models", []):
+        manifest_relation = relations_by_name.get(semantic_model.get("name"))
+        sm_relation = semantic_model.get("node_relation")
+        if manifest_relation is None or sm_relation is None:
+            continue
+        updated_fields = {
+            "alias": manifest_relation.alias,
+            "schema_name": manifest_relation.schema_name,
+            "database": manifest_relation.database,
+            "relation_name": manifest_relation.relation_name,
+        }
+        for key, value in updated_fields.items():
+            if sm_relation.get(key) != value:
+                sm_relation[key] = value
+                is_changed = True
+
+    if is_changed:
+        write_file(path, json.dumps(semantic_manifest))
+
+
 def write_semantic_manifest(manifest: Manifest, target_path: str) -> None:
     semantic_manifest = SemanticManifest(manifest)
     semantic_manifest_path = os.path.join(target_path, SEMANTIC_MANIFEST_FILE_NAME)
@@ -2676,6 +2715,7 @@ def write_manifest(manifest: Manifest, target_path: str, which: Optional[str] = 
     # it still needs to be (re)written after compile/run so runtime-populated
     # fields like compiled_code make it to disk.
     if get_flags().USE_V2_PARSER:
+        patch_v2_semantic_manifest_relations(manifest=manifest, target_path=target_path)
         return
 
     write_semantic_manifest(manifest=manifest, target_path=target_path)
