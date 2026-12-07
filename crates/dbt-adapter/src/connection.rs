@@ -210,10 +210,22 @@ impl ConnectionGuard<'_> {
         self.persist = false;
     }
 
-    /// Discard a Bridge connection if `err` means it can't be used again.
-    /// Every class `08` SQLSTATE ends a Bridge session.
-    pub(crate) fn discard_on_bridge_error(&mut self, err: &AdapterError) {
-        if err.sqlstate().starts_with("08") {
+    /// Discard the connection if a class `08` SQLSTATE says its session is gone, so the next
+    /// borrow opens a new one: Bridge (#17564) and the Databricks driver, which reports a lost
+    /// session as `08003` (dbt-labs/dbt#17219). Later statements run on the new session; the one
+    /// that failed is not retried.
+    pub(crate) fn discard_on_lost_session(
+        &mut self,
+        adapter_type: AdapterType,
+        bridge: bool,
+        err: &AdapterError,
+    ) {
+        let reports_lost_session = match adapter_type {
+            _ if bridge => true,
+            AdapterType::Databricks => true,
+            _ => false,
+        };
+        if reports_lost_session && err.sqlstate().starts_with("08") {
             self.discard_conn_on_drop();
         }
     }

@@ -840,8 +840,8 @@ impl AdapterImpl {
         let result = self.execute_statements(
             engine, state, conn, ctx, sql, auto_begin, fetch, limit, options, token,
         );
-        if bridge && let Err(err) = &result {
-            conn.discard_on_bridge_error(err);
+        if let Err(err) = &result {
+            conn.discard_on_lost_session(self.adapter_type(), bridge, err);
         }
         result
     }

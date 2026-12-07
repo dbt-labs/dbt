@@ -1611,8 +1611,8 @@ mod execute_inner_txn {
         assert_eq!(session.statements, 2, "each attempt makes a new statement");
     }
 
-    /// What [`run_bridge`] observed.
-    struct BridgeOutcome {
+    /// What [`run_then_reborrow`] observed.
+    struct ReborrowOutcome {
         result: AdapterResult<()>,
         /// The SQL the first connection received.
         executed: Vec<String>,
@@ -1622,11 +1622,11 @@ mod execute_inner_txn {
 
     /// Runs each `(node_id, sql)` as a fetching `execute` call with `auto_begin` on one borrowed
     /// connection, stopping at the first error, then borrows again as the next node would.
-    fn run_bridge(
+    fn run_then_reborrow(
         engine: Arc<dyn AdapterEngine>,
         script: &[Step],
         calls: &[(Option<&str>, &str)],
-    ) -> BridgeOutcome {
+    ) -> ReborrowOutcome {
         let adapter = AdapterImpl::new(Arc::clone(&engine), None);
         drop_thread_local_connection();
         let sessions = RefCell::new(Vec::new());
@@ -1688,7 +1688,7 @@ mod execute_inner_txn {
 
         let sessions = sessions.into_inner();
         let executed = sessions[0].lock().unwrap().executed.clone();
-        BridgeOutcome {
+        ReborrowOutcome {
             result,
             executed,
             reopened: sessions.len() == 2,
@@ -1700,7 +1700,7 @@ mod execute_inner_txn {
     #[dbt_runtime::worker_test]
     fn bridge_connection_error_discards_the_connection_without_a_rerun() {
         for sqlstate in [b"08R06", b"08R07", b"08R01", b"08R00", b"08006"] {
-            let outcome = run_bridge(
+            let outcome = run_then_reborrow(
                 snowflake_engine_with(true),
                 &[Step::Fail(sqlstate)],
                 &[(None, "select 1")],
@@ -1715,7 +1715,7 @@ mod execute_inner_txn {
 
     #[dbt_runtime::worker_test]
     fn bridge_error_without_a_sqlstate_keeps_the_connection() {
-        let outcome = run_bridge(
+        let outcome = run_then_reborrow(
             snowflake_engine_with(true),
             &[Step::StreamFail],
             &[(None, "select 1")],
@@ -1729,7 +1729,7 @@ mod execute_inner_txn {
     #[dbt_runtime::worker_test]
     fn bridge_non_connection_errors_keep_the_connection() {
         for sqlstate in [b"28R00", b"HYR00", b"XXR00", b"42000"] {
-            let outcome = run_bridge(
+            let outcome = run_then_reborrow(
                 snowflake_engine_with(true),
                 &[Step::Fail(sqlstate)],
                 &[(None, "select 1")],
@@ -1742,7 +1742,8 @@ mod execute_inner_txn {
 
     #[dbt_runtime::worker_test]
     fn non_bridge_connection_error_keeps_the_connection() {
-        let outcome = run_bridge(snowflake_engine_with(false), &[LOST], &[(None, "select 1")]);
+        let outcome =
+            run_then_reborrow(snowflake_engine_with(false), &[LOST], &[(None, "select 1")]);
 
         assert!(outcome.result.is_err());
         assert!(!outcome.reopened);
@@ -1751,7 +1752,7 @@ mod execute_inner_txn {
     #[dbt_runtime::worker_test]
     fn bridge_failed_begin_discards_the_connection() {
         let engine = redshift_engine_with(true, &[(USE_TRANSACTIONS, true)]);
-        let outcome = run_bridge(engine, &[LOST], &[(None, "select 1")]);
+        let outcome = run_then_reborrow(engine, &[LOST], &[(None, "select 1")]);
 
         let err = outcome.result.expect_err("the error must propagate");
         assert_eq!(err.sqlstate(), "08R06");
@@ -1762,7 +1763,7 @@ mod execute_inner_txn {
     #[dbt_runtime::worker_test]
     fn bridge_failed_rollback_of_the_previous_node_discards_the_connection() {
         let engine = redshift_engine_with(true, &[(USE_TRANSACTIONS, true)]);
-        let outcome = run_bridge(
+        let outcome = run_then_reborrow(
             engine,
             &[Step::Ok, Step::Ok, LOST],
             &[(Some("model.a"), "select 1"), (Some("model.b"), "select 2")],
@@ -1771,6 +1772,17 @@ mod execute_inner_txn {
         let err = outcome.result.expect_err("the error must propagate");
         assert_eq!(err.sqlstate(), "08R06");
         assert_eq!(outcome.executed, ["begin", "select 1", "rollback"]);
+        assert!(outcome.reopened);
+    }
+
+    #[dbt_runtime::worker_test]
+    fn databricks_lost_session_discards_the_connection_without_a_rerun() {
+        let engine = engine_with(AdapterType::Databricks, false, &[]);
+        let outcome = run_then_reborrow(engine, &[Step::Fail(b"08003")], &[(None, "select 1")]);
+
+        let err = outcome.result.expect_err("the error must propagate");
+        assert_eq!(err.sqlstate(), "08003");
+        assert_eq!(outcome.executed, ["select 1"]);
         assert!(outcome.reopened);
     }
 }
