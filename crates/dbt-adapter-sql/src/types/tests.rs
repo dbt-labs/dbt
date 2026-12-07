@@ -2239,3 +2239,17 @@ fn native_alias_array_suffixes_remain_structural() {
         assert!(matches!(element.as_ref(), Other(name) if name == alias));
     }
 }
+
+// Pull stamps a semi-structured Snowflake OBJECT column with this rendering as its Source
+// declaration. Snowflake has no STRUCT type, and the stamped "STRUCT" never matched the
+// "OBJECT" a reading model asserts (internal-analytics
+// stg_snowflake__cortex_agent_usage_history METADATA: "Missing or mismatched Source type
+// provenance").
+#[test]
+fn snowflake_semi_structured_object_renders_as_object() {
+    let (parsed, _) = SqlType::parse(Snowflake, "OBJECT").unwrap();
+    assert_eq!(parsed.to_string(Snowflake), "OBJECT");
+    assert_eq!(Struct(None).to_string(Snowflake), "OBJECT");
+    assert_eq!(Struct(None).to_string(DuckDB), "STRUCT");
+    assert_eq!(Struct(None).to_string(Bigquery), "STRUCT");
+}
