@@ -168,6 +168,9 @@ enum SparkAuthIR<'a> {
         lakehouse_id: &'a str,
         auth: FabricAuthType<'a>,
         token_scope: &'a str,
+        /// `reuse_session`: keep the Livy session alive when the connection
+        /// closes, so a later run can reattach to it.
+        keep_session: bool,
         session_params: SessionParamsView<'a>,
     },
 }
@@ -296,6 +299,7 @@ impl<'a> SparkAuthIR<'a> {
                 lakehouse_id,
                 auth,
                 token_scope,
+                keep_session,
                 session_params,
             } => {
                 builder.with_named_option(spark::TRANSPORT_API, spark::transport_api::LIVY)?;
@@ -314,6 +318,9 @@ impl<'a> SparkAuthIR<'a> {
 
                 builder.with_named_option(spark::AUTH_TYPE, spark::auth_type::AZURE_TOKEN)?;
                 builder.with_named_option(spark::livy::azure::TOKEN_SCOPE, token_scope)?;
+                if keep_session {
+                    builder.with_named_option(spark::livy::RELEASE_SESSION, "false")?;
+                }
                 match auth {
                     FabricAuthType::Cli => {
                         builder.with_named_option(
@@ -569,6 +576,14 @@ fn parse_auth<'a>(
                         token_scope: config
                             .get_str("token_scope")
                             .unwrap_or(FABRIC_DEFAULT_TOKEN_SCOPE),
+                        keep_session: config
+                            .get_bool("reuse_session")
+                            .or_else(|| {
+                                config
+                                    .get_str("reuse_session")
+                                    .map(|v| v.eq_ignore_ascii_case("true"))
+                            })
+                            .unwrap_or(false),
                         session_params: SessionParamsView::try_new(config)?,
                     }
                 }
@@ -1157,6 +1172,29 @@ mod tests {
             other_option_value(&builder, spark::TRANSPORT_API),
             Some(spark::transport_api::LIVY)
         );
+    }
+
+    #[test]
+    fn fabric_reuse_session_keeps_the_session_alive() {
+        let builder = SparkAuth::new(Box::new(crate::NoopAuthWarningPrinter))
+            .configure(&AdapterConfig::new(fabric_base_config()))
+            .expect("configure");
+        assert_eq!(
+            other_option_value(&builder, spark::livy::RELEASE_SESSION),
+            None
+        );
+
+        let mut config = fabric_base_config();
+        config.insert("reuse_session".into(), true.into());
+        let builder = SparkAuth::new(Box::new(crate::NoopAuthWarningPrinter))
+            .configure(&AdapterConfig::new(config))
+            .expect("configure");
+        assert_eq!(
+            other_option_value(&builder, spark::livy::RELEASE_SESSION),
+            Some("false")
+        );
+        // The session to reattach to is runtime state, added by the engine.
+        assert_eq!(other_option_value(&builder, spark::livy::SESSION_ID), None);
     }
 
     #[test]
