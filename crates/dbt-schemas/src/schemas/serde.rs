@@ -1,10 +1,10 @@
 use crate::schemas::common::DocsConfig;
-use crate::schemas::manifest::postgres::PostgresIndex;
 use crate::schemas::properties::model_properties::ModelConstraint;
 use dbt_adapter_core::AdapterType;
 use dbt_common::serde_utils::Omissible;
 use dbt_common::{CodeLocationWithFile, ErrorCode, FsError, FsResult, stdfs};
 use dbt_proc_macros::StringOrArrayNewtype;
+use dbt_schemas_core::manifest::postgres::PostgresIndex;
 use dbt_yaml::value::{FieldTransformer, UnusedKeyCallback};
 use dbt_yaml::{DbtSchema, Spanned, UntaggedEnumDeserialize};
 use indexmap::IndexMap;

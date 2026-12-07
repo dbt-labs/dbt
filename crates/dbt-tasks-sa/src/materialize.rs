@@ -82,6 +82,7 @@ pub struct CompareRecordBatchResult {
     pub expected_rows: usize,
     pub diff_batch: RecordBatch,
     pub has_differences: bool,
+    pub differing_rows: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1612,16 +1613,16 @@ pub fn materialize_unit_test_fast_pass(
         diff_batch,
         actual_rows,
         expected_rows,
+        differing_rows,
     } = compare_record_batches(table.original_record_batch().as_ref())?;
-    let diff_num_rows = diff_batch.num_rows();
 
     Ok((
         !has_differences,
-        diff_num_rows,
+        differing_rows,
         {
             let mut s = pretty_format_batches(&[diff_batch])?.to_string();
             s.push('\n');
-            s.push_str(&format!("{diff_num_rows} row(s) differ."));
+            s.push_str(&format!("{differing_rows} row(s) differ."));
 
             if actual_rows != expected_rows {
                 s.push_str(&format!(
@@ -1992,6 +1993,7 @@ pub fn compare_record_batches_with_json_columns(
             expected_rows: 0,
             diff_batch: batch.clone(),
             has_differences: false,
+            differing_rows: 0,
         });
     }
 
@@ -2096,6 +2098,10 @@ pub fn compare_record_batches_with_json_columns(
     let mut new_columns: Vec<ArrayRef> = vec![];
     let mut new_fields: Vec<Field> = vec![];
     let mut has_differences = actual_rows.len() != expected_rows.len();
+    let paired_rows = actual_rows.len().min(expected_rows.len());
+    let mut row_has_difference: Vec<bool> = (0..actual_rows.len().max(expected_rows.len()))
+        .map(|row| row >= paired_rows)
+        .collect();
 
     for (col_index, field) in schema.fields().iter().enumerate() {
         if col_index == label_col_index {
@@ -2115,7 +2121,8 @@ pub fn compare_record_batches_with_json_columns(
         let diffs: Vec<String> = actual_rows
             .iter()
             .zip_longest(expected_rows.iter())
-            .map(|pair| match pair {
+            .enumerate()
+            .map(|(row, pair)| match pair {
                 EitherOrBoth::Both(a, e) => {
                     // JSON object key order is not meaningful. Other columns
                     // use native equality or the canonical fallback, independent
@@ -2137,6 +2144,7 @@ pub fn compare_record_batches_with_json_columns(
                         Ok(expected_val)
                     } else {
                         has_differences = true;
+                        row_has_difference[row] = true;
                         let actual_val =
                             value_as_string(col, *a, data_type, &formatters[col_index])?;
                         Ok(format!("{expected_val} -> {actual_val}"))
@@ -2185,6 +2193,7 @@ pub fn compare_record_batches_with_json_columns(
         expected_rows: expected_rows.len(),
         diff_batch,
         has_differences,
+        differing_rows: row_has_difference.iter().filter(|has| **has).count(),
     })
 }
 
@@ -3326,6 +3335,41 @@ mod compare_record_batches_tests {
 
         let result = compare_record_batches(&batch).unwrap();
         assert!(!result.has_differences);
+    }
+
+    #[test]
+    fn differing_rows_excludes_rows_that_match() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("actual_or_expected", DataType::Utf8, false),
+            Field::new("id", DataType::Int32, false),
+            Field::new("val", DataType::Utf8, false),
+        ]));
+        let actual = [(1, "a"), (2, "b"), (3, "c")];
+        let cases: [(&[(i32, &str)], usize); 4] = [
+            (&[(1, "a"), (2, "WRONG"), (3, "c")], 1),
+            (&[(1, "a"), (2, "WRONG"), (3, "WRONG")], 2),
+            (&[(1, "a"), (2, "b")], 1),
+            (&[(1, "a"), (2, "b"), (3, "c")], 0),
+        ];
+        for (expected, differing_rows) in cases {
+            let rows = expected
+                .iter()
+                .map(|row| ("expected", row))
+                .chain(actual.iter().map(|row| ("actual", row)))
+                .collect::<Vec<_>>();
+            let batch = arrow::array::RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.0))),
+                    Arc::new(Int32Array::from_iter_values(rows.iter().map(|r| r.1.0))),
+                    Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.1.1))),
+                ],
+            )
+            .unwrap();
+
+            let result = compare_record_batches(&batch).unwrap();
+            assert_eq!(result.differing_rows, differing_rows, "{expected:?}");
+        }
     }
 
     #[test]

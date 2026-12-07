@@ -48,7 +48,6 @@ use dbt_frontend_common::ident::FullyQualifiedName;
 use dbt_frontend_common::named_reference::NamedReference;
 use dbt_jinja_utils::jinja_environment::JinjaEnv;
 use dbt_jinja_utils::phases::run::build_run_node_context;
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::materialization_resolver::MaterializationResolver;
 use dbt_schemas::schemas::common::{DbtMaterialization, ModelFreshnessRules, ResolvedQuoting};
 use dbt_schemas::schemas::macros::DbtMacro;
@@ -60,6 +59,7 @@ use dbt_schemas::schemas::{
     DbtModel, DbtSeed, DbtSnapshot, DbtSource, DbtTest, FreshnessNodeRef, InternalDbtNode,
     InternalDbtNodeAttributes,
 };
+use dbt_schemas_core::dbt_types::RelationType;
 use dbt_state::column_aware::apply_dependency_kinds;
 use dbt_state::explain::{
     StateExplainExecutionConfirmed, StateExplainLogRecord, StateExplainNode, StateExplainNodeInfo,
@@ -3651,6 +3651,7 @@ async fn build_sql_context(
             lenient_dependencies,
             tolerate_nondeterminism: resolve_tolerate_nondeterminism(
                 node,
+                is_view && node.base().materialized == DbtMaterialization::View,
                 config.tolerate_nondeterminism,
             ),
             compare_unrendered_code: resolve_compare_unrendered_code(
@@ -3786,10 +3787,20 @@ fn freshness_rule_to_seconds(rule: &ModelFreshnessRules) -> Option<i64> {
 /// should not tolerate nondeterminism for reuse. The legacy
 /// `meta["run_cache_tolerate_nondeterminism"]` form is retained as a fallback
 /// for compatibility.
+///
+/// Plain views (`is_plain_view`) always tolerate nondeterminism: a view stores
+/// only its query, so volatile SQL cannot make its stored contents stale.
+/// Callers must pass the dispatch-aware `is_view` combined with the enum
+/// check, so a macro shadowing `view` (which may build a table) is excluded.
+/// Materialized views store results, so they keep the configured policy.
 fn resolve_tolerate_nondeterminism(
     node: &dyn InternalDbtNodeAttributes,
+    is_plain_view: bool,
     service_default: bool,
 ) -> bool {
+    if is_plain_view {
+        return true;
+    }
     if let Some(evaluate_volatile_sql) = evaluate_volatile_sql_for_node(node) {
         return !evaluate_volatile_sql;
     }
@@ -8631,7 +8642,24 @@ pub(crate) mod tests {
             dbt_yaml::Value::Bool(true, dbt_yaml::Span::default()),
         );
 
-        assert!(!resolve_tolerate_nondeterminism(&model, true));
+        assert!(!resolve_tolerate_nondeterminism(&model, false, true));
+    }
+
+    #[test]
+    fn view_ignores_evaluate_volatile_sql() {
+        let model = model_with_state(ModelState {
+            lag_tolerance: None,
+            require_fresh_data_from: None,
+            evaluate_volatile_sql: Some(true),
+            pre_clone: None,
+            execute_hooks_on_any_reuse: None,
+            compare_unrendered_code: None,
+            ignore_external_modifications: None,
+            compare_selected_columns: None,
+        });
+
+        assert!(resolve_tolerate_nondeterminism(&model, true, false));
+        assert!(!resolve_tolerate_nondeterminism(&model, false, false));
     }
 
     fn snapshot_with_state(state: ModelState) -> DbtSnapshot {
@@ -8661,7 +8689,7 @@ pub(crate) mod tests {
 
         assert!(should_execute_hooks_for_skip_reuse(&snapshot, false));
         assert_eq!(freshness_tolerance_seconds_for_node(&snapshot, 2700), 7200);
-        assert!(!resolve_tolerate_nondeterminism(&snapshot, true));
+        assert!(!resolve_tolerate_nondeterminism(&snapshot, false, true));
         assert_eq!(
             stale_upstream_policy_for_node(&snapshot),
             dbt_state::proto::query_cache::StaleUpstreamPolicy::All
@@ -8687,7 +8715,7 @@ pub(crate) mod tests {
             compare_selected_columns: None,
         });
 
-        assert!(!resolve_tolerate_nondeterminism(&test, true));
+        assert!(!resolve_tolerate_nondeterminism(&test, false, true));
         assert_eq!(
             stale_upstream_policy_for_node(&test),
             dbt_state::proto::query_cache::StaleUpstreamPolicy::All

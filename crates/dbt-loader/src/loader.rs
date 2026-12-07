@@ -1,9 +1,7 @@
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use dbt_adapter::load_catalogs;
-use dbt_cloud_config::{
-    DbtCloudConfig, ResolvedCloudConfig, detect_unlinked_project, resolve_cloud_config,
-};
+use dbt_cloud_config::{detect_unlinked_project, resolve_cloud_config};
 use dbt_common::cancellation::CancellationToken;
 use dbt_common::constants::{
     DBT_CATALOGS_YML, DBT_DEPENDENCIES_YML, DBT_PACKAGES_LOCK_FILE, DBT_PACKAGES_YML,
@@ -32,6 +30,7 @@ use dbt_jinja_utils::phases::load::init::initialize_load_profile_jinja_environme
 use dbt_schemas::schemas::serde::{StringOrInteger, yaml_to_fs_error};
 use dbt_schemas::schemas::telemetry::{ExecutionPhase, PhaseExecuted};
 use dbt_schemas::state::DbtProfile;
+use dbt_schemas_core::dbt_cloud::{DbtCloudConfig, ResolvedCloudConfig};
 use dbt_telemetry::GenericOpItemProcessed;
 use dbt_yaml;
 use fs_deps::get_or_install_packages;

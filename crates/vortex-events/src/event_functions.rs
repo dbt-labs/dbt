@@ -8,10 +8,8 @@ use dbt_common::{
 };
 use dbt_env::env::InternalEnv;
 use dbt_jinja_utils::invocation_args::InvocationArgs;
-use dbt_schemas::{
-    schemas::{InternalDbtNodeAttributes, ResolvedCloudConfig},
-    state::ResolverState,
-};
+use dbt_schemas::{schemas::InternalDbtNodeAttributes, state::ResolverState};
+use dbt_schemas_core::dbt_cloud::ResolvedCloudConfig;
 use proto_rust::v1::public::events::fusion::{
     AdapterInfo, AdapterInfoV2, FlagUsage, Invocation, InvocationEnv, InvocationUsage, Login,
     PackageInstall, ResourceCounts, RunCheck, RunModel, StaticAnalysisInvocation,

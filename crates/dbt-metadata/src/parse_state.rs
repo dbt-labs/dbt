@@ -58,10 +58,10 @@ use dbt_schemas::{
         macros::{DbtDocsMacro, DbtMacro},
         manifest::DbtOperation,
         nodes::{DbtGroup, InternalDbtNodeAttributes},
-        packages::{DbtPackageLock, DbtPackagesLock},
     },
     state::{DbtPackage, Macros, Operations},
 };
+use dbt_schemas_core::packages::{DbtPackageLock, DbtPackagesLock};
 
 // ── constants ─────────────────────────────────────────────────────────────────
 

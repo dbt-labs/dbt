@@ -18,7 +18,6 @@ use dbt_clap_core::{
     Cli, CliParser, CliParserFactory, CommonArgs, InitArgs, SystemUpgradeDistributionArgs,
     in_out_dir,
 };
-use dbt_cloud_config::ResolvedCloudConfig;
 use dbt_common::cancellation::{CancellationToken, CancellationTokenSource};
 use dbt_common::fail_fast::FailFast;
 use dbt_common::io_args::{EvalArgs, FsCommand, IoArgs, Phases, SystemArgs};
@@ -35,6 +34,7 @@ use dbt_jinja_utils::jinja_environment::JinjaEnv;
 use dbt_schema_store::{CanonicalFqn, DataStoreTrait, SchemaStoreTrait};
 use dbt_schemas::schemas::{Nodes, StateArtifacts};
 use dbt_schemas::state::{DbtState, ResolverState};
+use dbt_schemas_core::dbt_cloud::ResolvedCloudConfig;
 use dbt_tasks_core::{PreTaskRunData, RunTaskResults};
 use dbt_tasks_sa::injected_kinds::InjectedKinds;
 

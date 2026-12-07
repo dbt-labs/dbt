@@ -8,7 +8,7 @@ use crate::{AdapterResult, errors::AsyncAdapterResult, metadata::*};
 use arrow_schema::Schema;
 use dbt_adapter_engine::record_batch::RecordBatchExt;
 
-use arrow_array::{Array, Int32Array, RecordBatch, StringArray};
+use arrow_array::{Array, Int64Array, RecordBatch, StringArray};
 
 use dbt_adapter_core::{AdapterType, ExecutionPhase};
 use dbt_adapter_engine::MapReduce;
@@ -19,7 +19,6 @@ use dbt_adapter_engine::duckdb::{
 use dbt_adbc::QueryCtx;
 use dbt_common::cancellation::Cancellable;
 use dbt_common::cancellation::CancellationToken;
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::dbt_catalogs::{
     CatalogSpecView, DbtCatalogsView, PhysicalFormatResolver,
 };
@@ -29,6 +28,7 @@ use dbt_schemas::schemas::{
     profiles::DuckDBPathInfo,
     relations::base::{BaseRelation, RelationPattern},
 };
+use dbt_schemas_core::dbt_types::RelationType;
 use indexmap::IndexMap;
 use minijinja::State;
 use std::collections::btree_map::Entry;
@@ -129,7 +129,8 @@ impl MetadataAdapter for DuckDBMetadataAdapter {
         let table_names = stats_sql_result.column_values::<StringArray>("table_name")?;
 
         let column_names = stats_sql_result.column_values::<StringArray>("column_name")?;
-        let column_indices = stats_sql_result.column_values::<Int32Array>("column_index")?;
+        // INTEGER from embedded DuckDB, BIGINT from the MotherDuck endpoint.
+        let column_indices = stats_sql_result.column_values::<Int64Array>("column_index")?;
         let column_types = stats_sql_result.column_values::<StringArray>("column_type")?;
         let column_comments = stats_sql_result.column_values::<StringArray>("column_comment")?;
 
@@ -317,35 +318,75 @@ impl MetadataAdapter for DuckDBMetadataAdapter {
 /// leak in from other attached catalogs, including misreported Iceberg REST
 /// ones) and matches the per-catalog scope dbt expects when warming the relation
 /// cache. When the catalog is unknown (empty), the catalog predicate is omitted.
-fn list_relations_sql(quoting: ResolvedQuoting, db_schema: &CatalogAndSchema) -> String {
+fn list_relations_sql(
+    adapter_type: AdapterType,
+    quoting: ResolvedQuoting,
+    db_schema: &CatalogAndSchema,
+) -> String {
     let query_schema = if quoting.schema {
         db_schema.resolved_schema.clone()
     } else {
         db_schema.resolved_schema.to_lowercase()
     };
 
-    let catalog_predicate = if db_schema.resolved_catalog.is_empty() {
-        String::new()
-    } else {
-        // lower() on both sides makes the catalog match case-insensitive
-        // regardless of quoting config, so no quoting-dependent case folding
-        // is needed here (unlike the schema predicate).
-        format!(
-            " AND lower(table_catalog) = lower('{}')",
-            dbt_adapter_sql::literal::escape_string_literal(
-                &db_schema.resolved_catalog,
-                AdapterType::DuckDB
-            ),
-        )
-    };
+    match adapter_type {
+        // The MotherDuck endpoint runs DuckDB SQL but its information_schema is
+        // PostgreSQL-shaped, so list from DuckDB's catalog functions instead.
+        AdapterType::MotherDuck => {
+            let schema_filter = motherduck_name_eq("schema_name", &query_schema, quoting.schema);
+            let catalog_filter = motherduck_database_and(&db_schema.resolved_catalog);
+            format!(
+                "SELECT database_name AS table_catalog, schema_name AS table_schema, \
+                 table_name, 'BASE TABLE' AS table_type FROM duckdb_tables() \
+                 WHERE {schema_filter}{catalog_filter} UNION ALL \
+                 SELECT database_name AS table_catalog, schema_name AS table_schema, \
+                 view_name AS table_name, 'VIEW' AS table_type FROM duckdb_views() \
+                 WHERE {schema_filter}{catalog_filter}",
+            )
+        }
+        _ => {
+            let catalog_predicate = if db_schema.resolved_catalog.is_empty() {
+                String::new()
+            } else {
+                // lower() on both sides makes the catalog match case-insensitive
+                // regardless of quoting config, so no quoting-dependent case folding
+                // is needed here (unlike the schema predicate).
+                format!(
+                    " AND lower(table_catalog) = lower('{}')",
+                    dbt_adapter_sql::literal::escape_string_literal(
+                        &db_schema.resolved_catalog,
+                        AdapterType::DuckDB
+                    ),
+                )
+            };
 
-    format!(
-        "SELECT table_catalog, table_schema, table_name, table_type \
-         FROM information_schema.tables \
-         WHERE table_schema = '{}'{}",
-        dbt_adapter_sql::literal::escape_string_literal(&query_schema, AdapterType::DuckDB),
-        catalog_predicate,
-    )
+            format!(
+                "SELECT table_catalog, table_schema, table_name, table_type \
+                 FROM information_schema.tables \
+                 WHERE table_schema = '{}'{}",
+                dbt_adapter_sql::literal::escape_string_literal(&query_schema, AdapterType::DuckDB),
+                catalog_predicate,
+            )
+        }
+    }
+}
+
+pub(crate) fn motherduck_name_eq(column: &str, value: &str, quoted: bool) -> String {
+    let value = dbt_adapter_sql::literal::escape_string_literal(value, AdapterType::MotherDuck);
+    if quoted {
+        format!("{column} = '{value}'")
+    } else {
+        format!("lower({column}) = lower('{value}')")
+    }
+}
+
+pub(crate) fn motherduck_database_and(database: &str) -> String {
+    if database.is_empty() {
+        return String::new();
+    }
+    let database =
+        dbt_adapter_sql::literal::escape_string_literal(database, AdapterType::MotherDuck);
+    format!(" AND lower(database_name) = lower('{database}')")
 }
 
 /// List all relations (tables, views) in a given schema.
@@ -374,7 +415,7 @@ pub fn list_relations(
         ));
     }
 
-    let sql = list_relations_sql(engine.quoting(), db_schema);
+    let sql = list_relations_sql(engine.adapter_type(), engine.quoting(), db_schema);
 
     let batch = engine.execute(None, conn.as_mut(), ctx, &sql, token)?;
 
@@ -662,6 +703,7 @@ fn build_schema_from_duckdb_describe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use dbt_schemas::schemas::dbt_catalogs_deprecated::DbtCatalogs;
 
     fn catalog_and_schema(catalog: &str, schema: &str) -> CatalogAndSchema {
@@ -805,6 +847,7 @@ mod tests {
         // from other attached databases (e.g. remote Iceberg REST catalogs that
         // `information_schema.tables` would otherwise union in) cannot leak.
         let sql = list_relations_sql(
+            AdapterType::DuckDB,
             ResolvedQuoting::trues(),
             &catalog_and_schema("aws_cloud_cost_demo", "aws_cloud_cost"),
         );
@@ -823,6 +866,7 @@ mod tests {
         // predicate must be lowercased to match; the catalog predicate is
         // case-insensitive on both sides via lower() and needs no folding.
         let sql = list_relations_sql(
+            AdapterType::DuckDB,
             ResolvedQuoting::falses(),
             &catalog_and_schema("My_Catalog", "My_Schema"),
         );
@@ -834,10 +878,52 @@ mod tests {
     fn list_relations_sql_omits_catalog_predicate_when_unknown() {
         // No catalog means we cannot scope; fall back to the schema-only filter
         // rather than emitting an empty/incorrect catalog predicate.
-        let sql = list_relations_sql(ResolvedQuoting::trues(), &catalog_and_schema("", "main"));
+        let sql = list_relations_sql(
+            AdapterType::DuckDB,
+            ResolvedQuoting::trues(),
+            &catalog_and_schema("", "main"),
+        );
         assert!(sql.ends_with("WHERE table_schema = 'main'"));
         assert!(!sql.contains("lower(table_catalog)"));
         assert!(!sql.contains(" AND "));
+    }
+
+    #[test]
+    fn motherduck_list_relations_sql_folds_unquoted_names_and_escapes_literals() {
+        let sql = list_relations_sql(
+            AdapterType::MotherDuck,
+            ResolvedQuoting::falses(),
+            &catalog_and_schema("team's data", "Sales'Ops"),
+        );
+        assert_eq!(
+            sql,
+            "SELECT database_name AS table_catalog, schema_name AS table_schema, \
+             table_name, 'BASE TABLE' AS table_type FROM duckdb_tables() \
+             WHERE lower(schema_name) = lower('sales''ops') \
+             AND lower(database_name) = lower('team''s data') UNION ALL \
+             SELECT database_name AS table_catalog, schema_name AS table_schema, \
+             view_name AS table_name, 'VIEW' AS table_type FROM duckdb_views() \
+             WHERE lower(schema_name) = lower('sales''ops') \
+             AND lower(database_name) = lower('team''s data')",
+        );
+    }
+
+    #[test]
+    fn motherduck_list_relations_sql_matches_quoted_schema_exactly() {
+        let sql = list_relations_sql(
+            AdapterType::MotherDuck,
+            ResolvedQuoting::trues(),
+            &catalog_and_schema("", "Sales"),
+        );
+        assert_eq!(
+            sql,
+            "SELECT database_name AS table_catalog, schema_name AS table_schema, \
+             table_name, 'BASE TABLE' AS table_type FROM duckdb_tables() \
+             WHERE schema_name = 'Sales' UNION ALL \
+             SELECT database_name AS table_catalog, schema_name AS table_schema, \
+             view_name AS table_name, 'VIEW' AS table_type FROM duckdb_views() \
+             WHERE schema_name = 'Sales'",
+        );
     }
 
     fn with_view(yaml: &str, test: impl FnOnce(&DbtCatalogsView<'_>)) {

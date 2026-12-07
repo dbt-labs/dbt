@@ -392,7 +392,7 @@ fn make_mock_adapter(adapter_type: AdapterType) -> Arc<Adapter> {
 #[dbt_runtime::worker_test]
 fn test_completed_routine_listing_is_reused() {
     use crate::relation::do_create_relation;
-    use dbt_schemas::dbt_types::RelationType;
+    use dbt_schemas_core::dbt_types::RelationType;
 
     let adapter = make_mock_adapter(AdapterType::Bigquery);
     let Typed { adapter: concrete } = &adapter.inner else {
@@ -1031,6 +1031,8 @@ mod execute_inner_txn {
         FailVendorCode(i32),
         /// The statement is accepted but reading its result fails.
         StreamFail,
+        /// `execute_update` reports this many affected rows.
+        Rows(i64),
     }
 
     #[derive(Default)]
@@ -1093,7 +1095,7 @@ mod execute_inner_txn {
             }
             let schema = Arc::new(Schema::empty());
             match session.script.pop_front().unwrap_or(Step::Ok) {
-                Step::Ok => Ok(Box::new(RecordBatchIterator::new(
+                Step::Ok | Step::Rows(_) => Ok(Box::new(RecordBatchIterator::new(
                     std::iter::empty(),
                     schema,
                 ))),
@@ -1140,6 +1142,7 @@ mod execute_inner_txn {
             match session.script.pop_front() {
                 Some(Step::Fail(sqlstate)) => Err(scripted_error(sqlstate)),
                 Some(Step::FailVendorCode(code)) => Err(vendor_code_error(code)),
+                Some(Step::Rows(rows)) => Ok(Some(rows)),
                 _ => Ok(Some(0)),
             }
         }
@@ -1260,7 +1263,10 @@ mod execute_inner_txn {
             ..Session::default()
         }));
         drop_thread_local_connection();
-        let mut conn = ConnectionGuard::new(Box::new(ScriptedConnection(Arc::clone(&session))));
+        let mut conn = ConnectionGuard::new(
+            AdapterType::Snowflake,
+            Box::new(ScriptedConnection(Arc::clone(&session))),
+        );
         let result = adapter.execute_inner(
             engine,
             None,
@@ -1412,6 +1418,30 @@ mod execute_inner_txn {
         assert_eq!(session.executed, ["select 1"]);
     }
 
+    #[test]
+    fn motherduck_sends_scripts_as_one_call_and_uses_execute_update() {
+        // The `\';` makes the client-side splitter cut the script in the
+        // wrong place; the driver must receive it whole.
+        let script = "create table t as select 'a\\';b' as c; select 1";
+        let engine = engine_with(AdapterType::MotherDuck, false, &[]);
+        let (result, session) = run_on(engine, script);
+
+        assert!(result.is_ok());
+        assert_eq!(session.executed, [script]);
+        assert_eq!(session.execute_update_calls, 1);
+    }
+
+    #[test]
+    fn motherduck_reports_rows_affected_from_execute_update() {
+        let engine = engine_with(AdapterType::MotherDuck, false, &[]);
+        let (result, session) =
+            run_scripted(engine, "delete from t where id < 3", &[Step::Rows(2)]);
+
+        let response = result.expect("delete should succeed");
+        assert_eq!(session.execute_update_calls, 1);
+        assert_eq!(response.known_rows_affected(), Some(2));
+    }
+
     const USE_TRANSACTIONS: &str = "redshift_use_transactions";
     const SKIP_TRANSACTIONS: &str = "redshift_skip_autocommit_transaction_statements";
 
@@ -1466,7 +1496,10 @@ mod execute_inner_txn {
         let session = Arc::new(Mutex::new(Session::default()));
         drop_thread_local_connection();
         let mut result = Ok(());
-        let mut conn = ConnectionGuard::new(Box::new(ScriptedConnection(Arc::clone(&session))));
+        let mut conn = ConnectionGuard::new(
+            AdapterType::Redshift,
+            Box::new(ScriptedConnection(Arc::clone(&session))),
+        );
         for (sql, auto_begin) in calls {
             result = adapter
                 .execute_inner(
@@ -1605,8 +1638,8 @@ mod execute_inner_txn {
         assert_eq!(session.statements, 2, "each attempt makes a new statement");
     }
 
-    /// What [`run_bridge`] observed.
-    struct BridgeOutcome {
+    /// What [`run_then_reborrow`] observed.
+    struct ReborrowOutcome {
         result: AdapterResult<()>,
         /// The SQL the first connection received.
         executed: Vec<String>,
@@ -1616,11 +1649,11 @@ mod execute_inner_txn {
 
     /// Runs each `(node_id, sql)` as a fetching `execute` call with `auto_begin` on one borrowed
     /// connection, stopping at the first error, then borrows again as the next node would.
-    fn run_bridge(
+    fn run_then_reborrow(
         engine: Arc<dyn AdapterEngine>,
         script: &[Step],
         calls: &[(Option<&str>, &str)],
-    ) -> BridgeOutcome {
+    ) -> ReborrowOutcome {
         let adapter = AdapterImpl::new(Arc::clone(&engine), None);
         drop_thread_local_connection();
         let sessions = RefCell::new(Vec::new());
@@ -1682,7 +1715,7 @@ mod execute_inner_txn {
 
         let sessions = sessions.into_inner();
         let executed = sessions[0].lock().unwrap().executed.clone();
-        BridgeOutcome {
+        ReborrowOutcome {
             result,
             executed,
             reopened: sessions.len() == 2,
@@ -1694,7 +1727,7 @@ mod execute_inner_txn {
     #[dbt_runtime::worker_test]
     fn bridge_connection_error_discards_the_connection_without_a_rerun() {
         for sqlstate in [b"08R06", b"08R07", b"08R01", b"08R00", b"08006"] {
-            let outcome = run_bridge(
+            let outcome = run_then_reborrow(
                 snowflake_engine_with(true),
                 &[Step::Fail(sqlstate)],
                 &[(None, "select 1")],
@@ -1709,7 +1742,7 @@ mod execute_inner_txn {
 
     #[dbt_runtime::worker_test]
     fn bridge_error_without_a_sqlstate_keeps_the_connection() {
-        let outcome = run_bridge(
+        let outcome = run_then_reborrow(
             snowflake_engine_with(true),
             &[Step::StreamFail],
             &[(None, "select 1")],
@@ -1723,7 +1756,7 @@ mod execute_inner_txn {
     #[dbt_runtime::worker_test]
     fn bridge_non_connection_errors_keep_the_connection() {
         for sqlstate in [b"28R00", b"HYR00", b"XXR00", b"42000"] {
-            let outcome = run_bridge(
+            let outcome = run_then_reborrow(
                 snowflake_engine_with(true),
                 &[Step::Fail(sqlstate)],
                 &[(None, "select 1")],
@@ -1736,7 +1769,8 @@ mod execute_inner_txn {
 
     #[dbt_runtime::worker_test]
     fn non_bridge_connection_error_keeps_the_connection() {
-        let outcome = run_bridge(snowflake_engine_with(false), &[LOST], &[(None, "select 1")]);
+        let outcome =
+            run_then_reborrow(snowflake_engine_with(false), &[LOST], &[(None, "select 1")]);
 
         assert!(outcome.result.is_err());
         assert!(!outcome.reopened);
@@ -1745,7 +1779,7 @@ mod execute_inner_txn {
     #[dbt_runtime::worker_test]
     fn bridge_failed_begin_discards_the_connection() {
         let engine = redshift_engine_with(true, &[(USE_TRANSACTIONS, true)]);
-        let outcome = run_bridge(engine, &[LOST], &[(None, "select 1")]);
+        let outcome = run_then_reborrow(engine, &[LOST], &[(None, "select 1")]);
 
         let err = outcome.result.expect_err("the error must propagate");
         assert_eq!(err.sqlstate(), "08R06");
@@ -1756,7 +1790,7 @@ mod execute_inner_txn {
     #[dbt_runtime::worker_test]
     fn bridge_failed_rollback_of_the_previous_node_discards_the_connection() {
         let engine = redshift_engine_with(true, &[(USE_TRANSACTIONS, true)]);
-        let outcome = run_bridge(
+        let outcome = run_then_reborrow(
             engine,
             &[Step::Ok, Step::Ok, LOST],
             &[(Some("model.a"), "select 1"), (Some("model.b"), "select 2")],
@@ -1765,6 +1799,17 @@ mod execute_inner_txn {
         let err = outcome.result.expect_err("the error must propagate");
         assert_eq!(err.sqlstate(), "08R06");
         assert_eq!(outcome.executed, ["begin", "select 1", "rollback"]);
+        assert!(outcome.reopened);
+    }
+
+    #[dbt_runtime::worker_test]
+    fn databricks_lost_session_discards_the_connection_without_a_rerun() {
+        let engine = engine_with(AdapterType::Databricks, false, &[]);
+        let outcome = run_then_reborrow(engine, &[Step::Fail(b"08003")], &[(None, "select 1")]);
+
+        let err = outcome.result.expect_err("the error must propagate");
+        assert_eq!(err.sqlstate(), "08003");
+        assert_eq!(outcome.executed, ["select 1"]);
         assert!(outcome.reopened);
     }
 }
@@ -2103,6 +2148,7 @@ mod bigquery_missing_schemas_tests {
         conn: &DatasetConnection,
         wanted: &[&str],
     ) -> AdapterResult<Vec<String>> {
+        let adapter_type = engine.adapter_type();
         let adapter = Adapter::new(
             Arc::new(AdapterImpl::new(engine, None)),
             time_machine,
@@ -2110,7 +2156,7 @@ mod bigquery_missing_schemas_tests {
         );
         drop_thread_local_connection();
         // Parks `conn` in this thread's slot, so the adapter borrows it instead of connecting.
-        drop(ConnectionGuard::new(Box::new(conn.clone())));
+        drop(ConnectionGuard::new(adapter_type, Box::new(conn.clone())));
         let env = minijinja::Environment::new();
         let state = State::new_for_env(&env);
         let missing = adapter

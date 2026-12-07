@@ -1,12 +1,12 @@
 use dbt_adapter_core::AdapterType;
 use dbt_common::{ErrorCode, FsError, FsResult, fs_err};
-use dbt_schemas::dbt_types::RelationType;
-use dbt_schemas::filter::RunFilter;
 use dbt_schemas::schemas::common::{DbtQuoting, ResolvedQuoting};
 use dbt_schemas::schemas::dbt_catalogs::CatalogType;
 use dbt_schemas::schemas::relations::base::BaseRelation;
 use dbt_schemas::schemas::serde::minijinja_value_to_typed_struct;
 use dbt_schemas::schemas::{DbtSource, InternalDbtNodeAttributes, InternalDbtNodeWrapper};
+use dbt_schemas_core::dbt_types::RelationType;
+use dbt_schemas_core::filter::RunFilter;
 use dbt_yaml as yml;
 use minijinja::arg_utils::{ArgParser, ArgsIter};
 use minijinja::value::{Enumerator, Object, ValueKind};
@@ -1511,7 +1511,7 @@ mod tests {
     #[test]
     fn derived_relations_keep_microbatch_filter() {
         use chrono::{TimeZone, Utc};
-        use dbt_schemas::filter::Sample;
+        use dbt_schemas_core::filter::Sample;
 
         let relation = do_create_relation(
             AdapterType::Snowflake,

@@ -23,6 +23,7 @@ dbt-jinja-utils = { workspace = true }
 dbt-jinja-vars = { workspace = true }
 dbt-profile = { workspace = true }
 dbt-schemas = { workspace = true }
+dbt-schemas-core = { workspace = true }
 dbt-skills = { workspace = true }
 dbt-telemetry = { workspace = true }
 dbt-yaml = { workspace = true }

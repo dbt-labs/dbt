@@ -35,10 +35,25 @@ use crate::schemas::project::dbt_project::{
     ResolvableConfig, ResolvedConfig, TypedRecursiveConfig,
 };
 use crate::schemas::properties::{FunctionKind, Volatility};
-use crate::schemas::serde::{bool_or_string_bool, default_type};
+use crate::schemas::serde::{StringOrArrayOfStrings, bool_or_string_bool, default_type};
 
 fn default_function_kind() -> Option<FunctionKind> {
     Some(FunctionKind::Scalar)
+}
+
+/// `external_libraries` takes a single URI or a list of URIs, like `packages`.
+fn external_libraries_string_or_array<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // An explicit empty list is kept as `Some([])`, not collapsed to `None`: it is how a function
+    // clears libraries it would otherwise inherit from `+external_libraries` in dbt_project.yml.
+    // Collapsing here, before inheritance, made `[]` read as "not set" and the project default
+    // came back. The resolved function config drops an empty list after inheritance
+    // (`resolve_functions`), and `same_config` treats `Some([])` and `None` alike.
+    Ok(Option::<StringOrArrayOfStrings>::deserialize(deserializer)?.map(Vec::from))
 }
 
 /// Snowflake-specific configuration for functions. Nested under the `snowflake`
@@ -99,6 +114,15 @@ pub struct ProjectFunctionConfig {
     pub runtime_version: Option<String>,
     #[serde(rename = "+entry_point")]
     pub entry_point: Option<String>,
+    /// BigQuery JavaScript UDFs only: GCS URIs of JavaScript libraries to load, rendered as
+    /// `OPTIONS (library=[...])` on `CREATE FUNCTION ... LANGUAGE js`.
+    #[serde(
+        default,
+        rename = "+external_libraries",
+        deserialize_with = "external_libraries_string_or_array"
+    )]
+    #[schemars(with = "Option<StringOrArrayOfStrings>")]
+    pub external_libraries: Option<Vec<String>>,
     #[serde(rename = "+packages")]
     pub packages: Packages,
     #[serde(rename = "+snowflake")]
@@ -133,6 +157,7 @@ impl Default for ProjectFunctionConfig {
             volatility: None,
             runtime_version: None,
             entry_point: None,
+            external_libraries: None,
             packages: Packages::default(),
             snowflake: None,
             __additional_properties__: BTreeMap::new(),
@@ -199,6 +224,7 @@ impl TypedRecursiveConfig for ProjectFunctionConfig {
             || self.volatility.is_some()
             || self.runtime_version.is_some()
             || self.entry_point.is_some()
+            || self.external_libraries.is_some()
             || self.packages.is_some()
             || self.snowflake.is_some()
     }
@@ -257,6 +283,11 @@ pub struct FunctionConfig {
     pub volatility: Option<Volatility>,
     pub runtime_version: Option<String>,
     pub entry_point: Option<String>,
+    /// BigQuery JavaScript UDFs only: GCS URIs of JavaScript libraries to load, rendered as
+    /// `OPTIONS (library=[...])` on `CREATE FUNCTION ... LANGUAGE js`.
+    #[serde(default, deserialize_with = "external_libraries_string_or_array")]
+    #[schemars(with = "Option<StringOrArrayOfStrings>")]
+    pub external_libraries: Option<Vec<String>>,
     pub packages: Packages,
     pub snowflake: Option<FunctionSnowflakeConfig>,
 
@@ -349,6 +380,7 @@ impl From<ProjectFunctionConfig> for FunctionConfig {
             volatility: config.volatility,
             runtime_version: config.runtime_version,
             entry_point: config.entry_point,
+            external_libraries: config.external_libraries,
             packages: config.packages,
             snowflake: config.snowflake,
             __warehouse_specific_config__: LazyWarehouseSpecificNodeConfig::default(),
@@ -381,6 +413,13 @@ impl FunctionConfig {
         let volatility_eq = self.volatility == other.volatility;
         let access_eq_result = access_eq(&self.access, &other.access); // Custom comparison for access
         let packages_eq = array_of_strings_eq(self.packages.inner(), other.packages.inner());
+        // No `external_libraries` and an empty list render the same DDL (no OPTIONS clause).
+        // Deserialization intentionally keeps an explicit `[]` as `Some([])` so it can clear
+        // inherited `+external_libraries`; `resolve_functions` drops empty lists after inheritance,
+        // while `same_config` stays tolerant because Rust-constructed configs and prior manifests
+        // may still carry `Some([])` on the `state:modified` path.
+        let external_libraries_eq = self.external_libraries.as_deref().unwrap_or_default()
+            == other.external_libraries.as_deref().unwrap_or_default();
         let snowflake_eq = self.snowflake == other.snowflake;
         let warehouse_config_eq = same_warehouse_config(
             &self.__warehouse_specific_config__,
@@ -405,6 +444,7 @@ impl FunctionConfig {
             && volatility_eq
             && access_eq_result
             && packages_eq
+            && external_libraries_eq
             && snowflake_eq
             && warehouse_config_eq;
 
@@ -518,6 +558,14 @@ impl FunctionConfig {
                         Some((
                             format!("{:?}", &self.packages),
                             format!("{:?}", &other.packages),
+                        )),
+                    ),
+                    (
+                        "external_libraries",
+                        external_libraries_eq,
+                        Some((
+                            format!("{:?}", &self.external_libraries),
+                            format!("{:?}", &other.external_libraries),
                         )),
                     ),
                     (
@@ -654,6 +702,129 @@ mod tests {
         };
 
         assert!(!a.same_config(&c));
+    }
+
+    #[test]
+    fn test_function_config_external_libraries_accepts_string_or_list() {
+        use crate::schemas::project::configs::warehouse_config_test_support::typed_from_yaml;
+
+        for borrowed in [false, true] {
+            let (one, unused) = typed_from_yaml::<FunctionConfig>(
+                "external_libraries: gs://bucket/a.js\n",
+                borrowed,
+            );
+            assert_eq!(
+                one.external_libraries,
+                Some(vec!["gs://bucket/a.js".to_string()])
+            );
+            assert!(unused.is_empty(), "key must be known, unused: {unused:?}");
+
+            let (many, unused) = typed_from_yaml::<FunctionConfig>(
+                "external_libraries: [gs://bucket/a.js, gs://bucket/b.js]\n",
+                borrowed,
+            );
+            assert_eq!(
+                many.external_libraries,
+                Some(vec![
+                    "gs://bucket/a.js".to_string(),
+                    "gs://bucket/b.js".to_string()
+                ])
+            );
+            assert!(unused.is_empty(), "key must be known, unused: {unused:?}");
+
+            let (none, _) = typed_from_yaml::<FunctionConfig>("alias: x\n", borrowed);
+            assert_eq!(none.external_libraries, None);
+
+            // An explicit empty list is kept, so it can clear an inherited project list
+            // (`test_function_config_empty_external_libraries_clears_inherited_list`).
+            let (empty, unused) =
+                typed_from_yaml::<FunctionConfig>("external_libraries: []\n", borrowed);
+            assert_eq!(empty.external_libraries, Some(vec![]));
+            assert!(unused.is_empty(), "key must be known, unused: {unused:?}");
+
+            // Same config apart from the libraries, so this isolates the field.
+            let (one_again, _) = typed_from_yaml::<FunctionConfig>(
+                "external_libraries: gs://bucket/a.js\n",
+                borrowed,
+            );
+            assert!(one.same_config(&one_again));
+            assert!(
+                !one.same_config(&empty),
+                "adding a library must be a config change"
+            );
+        }
+    }
+
+    /// `external_libraries: []` on a function clears a project-level `+external_libraries`
+    /// instead of inheriting it.
+    #[test]
+    fn test_function_config_empty_external_libraries_clears_inherited_list() {
+        use crate::schemas::project::configs::warehouse_config_test_support::typed_from_yaml;
+
+        let parent_project: ProjectFunctionConfig = dbt_yaml::from_str(
+            r#"
++external_libraries: [gs://bucket/a.js]
+__additional_properties__: {}
+"#,
+        )
+        .unwrap();
+        let parent: FunctionConfig = parent_project.into();
+
+        for borrowed in [false, true] {
+            let (mut cleared, _) =
+                typed_from_yaml::<FunctionConfig>("external_libraries: []\n", borrowed);
+            cleared.default_to(&parent);
+            assert_eq!(
+                cleared.external_libraries,
+                Some(vec![]),
+                "an explicit [] must survive inheritance"
+            );
+
+            let (mut unset, _) = typed_from_yaml::<FunctionConfig>("alias: x\n", borrowed);
+            unset.default_to(&parent);
+            assert_eq!(
+                unset.external_libraries,
+                Some(vec!["gs://bucket/a.js".to_string()]),
+                "an absent key still inherits"
+            );
+        }
+    }
+
+    #[test]
+    fn test_project_function_config_external_libraries_flows_into_function_config() {
+        let project_config: ProjectFunctionConfig = dbt_yaml::from_str(
+            r#"
++external_libraries: gs://bucket/a.js
+__additional_properties__: {}
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            project_config.external_libraries,
+            Some(vec!["gs://bucket/a.js".to_string()])
+        );
+
+        let config: FunctionConfig = project_config.into();
+        assert_eq!(
+            config.external_libraries,
+            Some(vec!["gs://bucket/a.js".to_string()])
+        );
+    }
+
+    #[test]
+    fn test_function_config_external_libraries_same_config() {
+        let with_libs = |libs: &[&str]| FunctionConfig {
+            external_libraries: Some(libs.iter().map(|l| l.to_string()).collect()),
+            ..Default::default()
+        };
+
+        // No key and an empty list render the same DDL, so they are the same config.
+        assert!(FunctionConfig::default().same_config(&with_libs(&[])));
+        assert!(with_libs(&[]).same_config(&FunctionConfig::default()));
+
+        assert!(with_libs(&["gs://a.js"]).same_config(&with_libs(&["gs://a.js"])));
+        assert!(!with_libs(&["gs://a.js"]).same_config(&with_libs(&["gs://b.js"])));
+        assert!(!FunctionConfig::default().same_config(&with_libs(&["gs://a.js"])));
     }
 
     /// `+adapter` names an adapter *type*, so the value is typed rather than a

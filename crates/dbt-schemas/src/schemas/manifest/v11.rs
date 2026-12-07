@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 // Type aliases for clarity
 type YmlValue = dbt_yaml::Value;
 
-use super::{DbtSelector, DbtSemanticModel, ManifestGroup};
+use super::{DbtSemanticModel, ManifestGroup};
 use crate::schemas::{
     macros::{DbtDocsMacro, DbtMacro},
     manifest::{
@@ -12,6 +12,7 @@ use crate::schemas::{
         manifest_nodes::{ManifestMetric, ManifestSource},
     },
 };
+use dbt_schemas_core::manifest::selector::DbtSelector;
 
 #[derive(Debug, Default, Deserialize)]
 pub struct DbtManifestV11 {

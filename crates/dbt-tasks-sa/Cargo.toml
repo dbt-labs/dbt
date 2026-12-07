@@ -36,6 +36,7 @@ dbt-runtime = { workspace = true }
 dbt-scheduler = { workspace = true }
 dbt-schema-store = { workspace = true }
 dbt-schemas = { workspace = true }
+dbt-schemas-core = { workspace = true }
 dbt-sqlparser-compat = { workspace = true }
 dbt-state = { workspace = true }
 dbt-tasks-core = { workspace = true }

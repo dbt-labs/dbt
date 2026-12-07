@@ -10,12 +10,15 @@ use std::{
     time::SystemTime,
 };
 
+use dbt_schemas_core::dbt_cloud::ResolvedCloudConfig;
+use dbt_schemas_core::manifest::selector::DbtSelector;
+
 use crate::schemas::{
-    DbtSource, InternalDbtNode, InternalDbtNodeAttributes, Nodes, ResolvedCloudConfig,
+    DbtSource, InternalDbtNode, InternalDbtNodeAttributes, Nodes,
     common::{DbtQuoting, ResolvedQuoting},
     dbt_catalogs_deprecated::DbtCatalogs,
     macros::{DbtDocsMacro, DbtMacro},
-    manifest::{DbtOperation, DbtSelector},
+    manifest::DbtOperation,
     profiles::DbConfig,
     project::{
         DbtProject, ProjectDataTestConfig, ProjectModelConfig, ProjectSeedConfig,
@@ -600,7 +603,7 @@ impl DbtState {
 
     /// The flags of `user_settings.yml` with the root project's `flags:` over them.
     pub fn flags_with_user_settings(&self) -> BTreeMap<String, minijinja::Value> {
-        let mut flags = crate::schemas::UserSettings::load()
+        let mut flags = dbt_schemas_core::user_settings::UserSettings::load()
             .flags
             .map(crate::schemas::serde::yml_value_to_minijinja_map)
             .unwrap_or_default();

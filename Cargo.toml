@@ -55,6 +55,7 @@ members = [
   "crates/dbt-sa-python",
   "crates/dbt-state",
   "crates/dbt-schemas",
+  "crates/dbt-schemas-core",
   "crates/dbt-schema-store",
   "crates/dbt-telemetry",
   "crates/dbt-tracing",
@@ -310,6 +311,7 @@ dbt-metadata = { path = "crates/dbt-metadata" }
 dbt-metadata-parquet = { path = "crates/dbt-metadata-parquet" }
 dbt-schema-store = { path = "crates/dbt-schema-store" }
 dbt-schemas = { path = "crates/dbt-schemas" }
+dbt-schemas-core = { path = "crates/dbt-schemas-core" }
 dbt-selector-parser = { path = "crates/dbt-selector-parser" }
 dbt-skills = { path = "crates/dbt-skills" }
 dbt-tasks-core = { path = "crates/dbt-tasks-core" }

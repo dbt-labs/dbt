@@ -200,6 +200,9 @@ pub enum ErrorCode {
     /// Selected nodes on a non-default adapter without static analysis, and their downstream
     /// nodes, are off.
     StaticAnalysisUnsupportedAdapter = 1171,
+    /// A BigQuery non-JavaScript function sets `external_libraries`, which dbt only applies to
+    /// BigQuery JavaScript functions, so the setting is ignored.
+    FunctionExternalLibrariesIgnored = 1172,
 
     // Network/HTTP [1200–1249]
     NetworkError = 1200,
@@ -282,6 +285,9 @@ pub enum ErrorCode {
     /// last-modified was not refreshed because the node has a lag tolerance;
     /// the node will be rebuilt on the next run.
     StatePostHookSkippedMetadataUpdate = 1415,
+    /// dbt State stopped being called for the rest of the run after several
+    /// consecutive failed requests (timeouts or an unreachable service).
+    StateServiceUnavailable = 1416,
     /// dbt State could not list the files of a Snowflake stage that a model
     /// reads, so the stage is treated as modified.
     StateStageListFailed = 1421,
@@ -821,6 +827,14 @@ mod tests {
     }
 
     #[test]
+    fn state_service_unavailable_renders_name_and_code() {
+        assert_eq!(
+            ErrorCode::StateServiceUnavailable.name_and_code(),
+            "StateServiceUnavailable (dbt1416)"
+        );
+    }
+
+    #[test]
     fn state_stop_rejected_renders_name_and_code() {
         assert_eq!(
             ErrorCode::StateStopRejected.name_and_code(),
@@ -849,6 +863,14 @@ mod tests {
         assert_eq!(
             ErrorCode::FunctionReturnTypeNotInferred.name_and_code(),
             "FunctionReturnTypeNotInferred (dbt1167)"
+        );
+    }
+
+    #[test]
+    fn function_external_libraries_ignored_renders_name_and_code() {
+        assert_eq!(
+            ErrorCode::FunctionExternalLibrariesIgnored.name_and_code(),
+            "FunctionExternalLibrariesIgnored (dbt1172)"
         );
     }
 

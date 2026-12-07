@@ -41,7 +41,6 @@ use dbt_schema_store::SchemaStoreTrait;
 use dbt_schemas::{
     dbt_utils::resolve_package_quoting,
     schemas::{
-        ResolvedCloudConfig,
         common::{DbtQuoting, ResolvedQuoting},
         macros::build_macro_units,
         profiles::{DbConfig, Execute},
@@ -53,6 +52,7 @@ use dbt_schemas::{
         PatternedDanglingSources, ResolverState, ResourcePathKind,
     },
 };
+use dbt_schemas_core::dbt_cloud::ResolvedCloudConfig;
 use fs_deps::private_package::PrivatePackageResolver;
 
 /// `Clone` so the adapter-store builder closure can own a handle: every field is

@@ -2,11 +2,11 @@ use std::any::Any;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use dbt_cloud_config::ResolvedCloudConfig;
 use dbt_common::FsResult;
 use dbt_common::io_args::EvalArgs;
 use dbt_schemas::schemas::semantic_layer::semantic_manifest::SemanticManifest;
 use dbt_schemas::schemas::{DbtModel, InternalDbtNodeAttributes};
+use dbt_schemas_core::dbt_cloud::ResolvedCloudConfig;
 
 /// The warehouse statements Metricflow compiled for one export.
 #[derive(Clone, Debug)]

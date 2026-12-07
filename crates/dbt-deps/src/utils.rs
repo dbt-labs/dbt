@@ -6,7 +6,8 @@ use std::{
 };
 
 use dbt_path::normalize;
-use dbt_schemas::schemas::{packages::LocalPackage, project::DbtProjectNameOnly};
+use dbt_schemas::schemas::project::DbtProjectNameOnly;
+use dbt_schemas_core::packages::LocalPackage;
 
 use dbt_common::{
     ErrorCode, FsError, FsResult,

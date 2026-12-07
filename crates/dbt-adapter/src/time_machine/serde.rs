@@ -1,8 +1,8 @@
 //! Conversion between minijinja::Value and serde_json::Value for time-machine recordings.
 
 use dbt_adapter_core::AdapterType;
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::common::ResolvedQuoting;
+use dbt_schemas_core::dbt_types::RelationType;
 
 use super::serializable::{deserialize_object, serialize_object};
 

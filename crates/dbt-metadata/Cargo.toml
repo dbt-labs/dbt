@@ -16,6 +16,7 @@ workspace = true
 dbt-common = { workspace = true }
 dbt-metadata-parquet = { workspace = true }
 dbt-schemas = { workspace = true }
+dbt-schemas-core = { workspace = true }
 dbt-yaml = { workspace = true }
 
 arrow = { workspace = true }
