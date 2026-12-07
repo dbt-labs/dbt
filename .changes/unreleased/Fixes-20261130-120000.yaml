@@ -1,0 +1,7 @@
+kind: Fixes
+body: Use a function built earlier in the same invocation instead of the deferred function
+  when `--defer` is set
+time: 2026-11-30T12:00:00.000000+05:30
+custom:
+    Author: itsnamangoyal
+    Issue: "15301"
