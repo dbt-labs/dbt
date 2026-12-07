@@ -433,6 +433,47 @@ class TestUpdateSemanticModelsForDefer:
         )
 
     @patch("dbt.parser.manifest.should_defer_to_state", return_value=True)
+    def test_flat_graph_is_updated_with_the_new_relation(
+        self, mock_should_defer, mock_manifest, mock_semantic_model
+    ):
+        # arrange
+        mock_semantic_model.unique_id = "semantic_model.pkg.sm"
+        mock_manifest.flat_graph = {
+            "semantic_models": {
+                "semantic_model.pkg.sm": {"name": "sm", "node_relation": {"alias": "old"}},
+            }
+        }
+
+        # act
+        update_semantic_models_for_defer(mock_manifest, MagicMock())
+
+        # assert
+        assert mock_manifest.flat_graph["semantic_models"]["semantic_model.pkg.sm"] == {
+            "name": "sm",
+            "node_relation": {
+                "alias": "my_model",
+                "schema_name": "prod_schema",
+                "database": "prod",
+                "relation_name": '"prod"."schema"."my_model"',
+            },
+        }
+
+    @patch("dbt.parser.manifest.should_defer_to_state", return_value=True)
+    def test_semantic_model_missing_from_flat_graph_is_ignored(
+        self, mock_should_defer, mock_manifest, mock_semantic_model
+    ):
+        # arrange
+        mock_semantic_model.unique_id = "semantic_model.pkg.sm"
+        mock_manifest.flat_graph = {}
+
+        # act
+        update_semantic_models_for_defer(mock_manifest, MagicMock())
+
+        # assert
+        assert mock_manifest.flat_graph == {}
+        assert mock_semantic_model.node_relation.schema_name == "prod_schema"
+
+    @patch("dbt.parser.manifest.should_defer_to_state", return_value=True)
     def test_node_without_defer_relation_uses_local_relation(
         self, mock_should_defer, mock_manifest, mock_semantic_model
     ):

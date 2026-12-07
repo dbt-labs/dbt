@@ -119,3 +119,32 @@ class TestSelectedModelSemanticModelRelation(BaseDeferSemanticModel):
 
         # assert
         assert self.get_semantic_model_schema(project.project_root) == other_schema
+
+
+class TestGraphVariableSemanticModelRelation(BaseDeferSemanticModel):
+    @pytest.fixture(scope="class")
+    def project_config_update(self):
+        graph_node = "graph.semantic_models['semantic_model.test.semantic_people']"
+        return {
+            "on-run-end": [
+                "create table {{ target.schema }}.hook_result as "
+                f"select '{{{{ {graph_node}.node_relation.schema_name }}}}' as relation_schema"
+            ]
+        }
+
+    def test_on_run_end_hook_sees_deferred_relation(self, project, unique_schema, other_schema):
+        # arrange
+        self.save_state(project.project_root)
+        os.chdir(project.profiles_dir)
+
+        # act
+        run_dbt(
+            ["run", "--select", "other_model", "--state", "state", "--defer"]
+            + ["--target", "otherschema"]
+        )
+
+        # assert
+        result = project.run_sql(
+            f"select relation_schema from {other_schema}.hook_result", fetch="one"
+        )
+        assert result[0] == unique_schema

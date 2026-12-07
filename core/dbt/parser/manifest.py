@@ -2042,6 +2042,7 @@ def update_semantic_models_for_defer(manifest: Manifest, config: RuntimeConfig) 
     would use it, and the local relation of the model otherwise. Must run after
     the manifest was merged with the deferred state, and after the nodes were
     executed, so the adapter cache knows the relations built in this invocation.
+    Also updates the serialized semantic models in manifest.flat_graph.
     """
     for semantic_model in manifest.semantic_models.values():
         if not semantic_model.depends_on_nodes:
@@ -2051,12 +2052,19 @@ def update_semantic_models_for_defer(manifest: Manifest, config: RuntimeConfig) 
         defer_relation = getattr(refd_node, "defer_relation", None)
         if defer_relation is not None and should_defer_to_state(config, refd_node):
             relation = defer_relation
-        semantic_model.node_relation = NodeRelation(
+        node_relation = NodeRelation(
             relation_name=relation.relation_name,
             alias=relation.alias,
             schema_name=relation.schema,
             database=relation.database,
         )
+        semantic_model.node_relation = node_relation
+        # The graph context variable serves this serialized snapshot, so keep it in step.
+        flat_semantic_model = manifest.flat_graph.get("semantic_models", {}).get(
+            semantic_model.unique_id
+        )
+        if flat_semantic_model is not None:
+            flat_semantic_model["node_relation"] = node_relation.to_dict(omit_none=False)
 
 
 def _process_refs(
