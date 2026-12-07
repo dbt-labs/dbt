@@ -19,9 +19,6 @@ BaseAdapter  (dbt-adapters/src/dbt/adapters/base/impl.py)
         └── PlatformAdapter  (dbt-{bigquery,snowflake,redshift,spark}/src/dbt/adapters/{platform}/impl.py)
 ```
 
-The dbt-adapters repo is a **monorepo** (Snowflake, BigQuery, Redshift, Spark, Postgres, Athena,
-plus the base and SQL layers). Databricks lives in a **separate** repo.
-
 `@available` (and variants `@available.parse_list`, `@available.parse_none`, `@available.parse(…)`)
 marks methods exposed to the Jinja environment. Starting from Python guarantees full coverage,
 including platform-specific methods that only exist in one adapter's `impl.py`.
