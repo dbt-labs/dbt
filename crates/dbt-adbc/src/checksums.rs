@@ -1924,6 +1924,11 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         "89bbac11c80301167b0d3b62724d73dabedf5359e6e7f673eb8829d9ba4a0da8",
     ),
     (
+        ("duckdb_extended", "apple-darwin", "aarch64", "0.21.0.dev+dbt0.0.49"),
+        "eb05c1b368fe82970c823e7d59c68e27eb09f55933535e61b5eb6e91db9c1f40",
+        "444c711e0a85ace6a6287a3ef4dfef2e6dccca43195f381b0c44a35941f82e52",
+    ),
+    (
         ("duckdb_extended", "apple-darwin", "x86_64", "0.21.0.dev+dbt0.0.26"),
         "795c1625f8736cc9cb9122857b44bc8800436800835a64f1a1e7207e614e3806",
         "cfa89d736a4bbdae6df9e3f7c1cc8a121413cbaedab873f33b75d2c42ac600a8",
@@ -2032,6 +2037,11 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         ("duckdb_extended", "apple-darwin", "x86_64", "0.21.0.dev+dbt0.0.48"),
         "8bd8568bd307e592d365f245326947efeccc8c18dd88193d88718f41d6faf056",
         "f70fbf8f6b998483949a867b8aee096abbfe27bd7554271cc43eb2895c8f70e7",
+    ),
+    (
+        ("duckdb_extended", "apple-darwin", "x86_64", "0.21.0.dev+dbt0.0.49"),
+        "0e7937c26303edf5607b07b71ab72fff21b83659824d45bb95df277cd077ec1f",
+        "40c4937109df2b44a259156065db1e6ca642206d06ed89eac54b456336033329",
     ),
     (
         ("duckdb_extended", "manylinux_2_17-linux-gnu", "aarch64", "0.21.0.dev+dbt0.0.26"),
@@ -2144,6 +2154,11 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         "457a699990c3d68f6736c51bda1b608c5d01c686a0e5b86d55e52ac790244f5f",
     ),
     (
+        ("duckdb_extended", "manylinux_2_17-linux-gnu", "aarch64", "0.21.0.dev+dbt0.0.49"),
+        "30c2b5ace18ac5504755e71dc3bef5860797862871fad8010a3e7755d80194aa",
+        "658dcc7d6e4e8b7d37b4c528e774f435394233b4463af820bce5533bb98a46ec",
+    ),
+    (
         ("duckdb_extended", "manylinux_2_17-linux-gnu", "x86_64", "0.21.0.dev+dbt0.0.26"),
         "5bd6e93cb9a783b5412bcec9b0e0289c1403377a7442ee553ad514654e2fc278",
         "2b24b0b3d0ecf90da46a6f961a6e79bc44b0c3c43c390a2661f13ac09ce6bbc1",
@@ -2254,6 +2269,11 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         "1b7f7005cac8b1793179796eca2132b447fe20860934346f81036b4eddb6f01c",
     ),
     (
+        ("duckdb_extended", "manylinux_2_17-linux-gnu", "x86_64", "0.21.0.dev+dbt0.0.49"),
+        "9c5f3752ed8503b64d437910b8210ca198ed83668dbebaac5a69878ad2fcdcb6",
+        "ac565ebffea3b707694bf9b4b3d5f1ddff9745d96981f1d265372ed32cbd17b3",
+    ),
+    (
         ("duckdb_extended", "pc-windows-msvc", "x86_64", "0.21.0.dev+dbt0.0.26"),
         "4dd8c879aabdc03949c24206e232dddf6ef0dcffce3d11a5b8a1fe32fdd8637f",
         "ce747e9d2ed86001ab97b09606e8dab8cdaeea494a32430c3166ae3f480f1aab",
@@ -2362,6 +2382,11 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         ("duckdb_extended", "pc-windows-msvc", "x86_64", "0.21.0.dev+dbt0.0.48"),
         "4630d023516fcca85a6d700658ae2989cb496bc5418b3a39e2ee77efabf20d98",
         "4709e7386a6ded2c4625a634d6a89df7d87b014e8eae14b3475c441195169889",
+    ),
+    (
+        ("duckdb_extended", "pc-windows-msvc", "x86_64", "0.21.0.dev+dbt0.0.49"),
+        "6bcddc0c2d204d18e74c19d64f1759279164f398fc209c6c1d322e4e32634a99",
+        "60ab2a90ca431d395368574b063d49021c97d73d2d448f159718b27b898a60d2",
     ),
     (
         ("mssql", "apple-darwin", "aarch64", "1.3.1"),
