@@ -917,6 +917,7 @@ impl AdapterImpl {
         }
 
         let mut last_batch = None;
+        let mut ran_statement = false;
         let mut transaction_open = false;
         let manages_transactions = self.manages_transactions();
         let node_id = state.and_then(node_id_from_state);
@@ -978,7 +979,12 @@ impl AdapterImpl {
                 token.clone(),
             ) {
                 Ok(batch) => {
-                    match transaction_boundary(sql) {
+                    let boundary = transaction_boundary(sql);
+                    // dbt-snowflake returns the last statement that is not `begin` or `commit`,
+                    // so a wrapped DML keeps its row count in the run result.
+                    let keep_last =
+                        adapter_type != Snowflake || boundary.is_none() || !ran_statement;
+                    match boundary {
                         Some(TransactionBoundary::Begin) => {
                             transaction_open = true;
                             if manages_transactions {
@@ -991,9 +997,11 @@ impl AdapterImpl {
                                 clear_open_transaction();
                             }
                         }
-                        None => {}
+                        None => ran_statement = true,
                     }
-                    last_batch = Some(batch);
+                    if keep_last {
+                        last_batch = Some(batch);
+                    }
                 }
                 Err(err) => {
                     if transaction_open {
