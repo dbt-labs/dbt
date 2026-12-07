@@ -200,6 +200,9 @@ pub enum ErrorCode {
     /// Selected nodes on a non-default adapter without static analysis, and their downstream
     /// nodes, are off.
     StaticAnalysisUnsupportedAdapter = 1171,
+    /// A BigQuery non-JavaScript function sets `external_libraries`, which dbt only applies to
+    /// BigQuery JavaScript functions, so the setting is ignored.
+    FunctionExternalLibrariesIgnored = 1172,
 
     // Network/HTTP [1200–1249]
     NetworkError = 1200,
@@ -849,6 +852,14 @@ mod tests {
         assert_eq!(
             ErrorCode::FunctionReturnTypeNotInferred.name_and_code(),
             "FunctionReturnTypeNotInferred (dbt1167)"
+        );
+    }
+
+    #[test]
+    fn function_external_libraries_ignored_renders_name_and_code() {
+        assert_eq!(
+            ErrorCode::FunctionExternalLibrariesIgnored.name_and_code(),
+            "FunctionExternalLibrariesIgnored (dbt1172)"
         );
     }
 

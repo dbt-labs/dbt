@@ -1,5 +1,7 @@
+mod aggregate_function_signature;
 mod aggregated_tests;
 mod bigquery;
+mod bigquery_function_js;
 mod clickhouse;
 mod contract_wrappers;
 mod databricks_array_construct;
