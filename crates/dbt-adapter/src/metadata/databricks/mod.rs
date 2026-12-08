@@ -47,7 +47,7 @@ use crate::metadata::freshness_overrides::{
     FreshnessTask, FreshnessTaskResult, apply_freshness_task_result, partition_override_relations,
     run_override_query,
 };
-use crate::metadata::get_relation::table_format_from_provider;
+use crate::metadata::get_relation::databricks_flags_from_provider;
 use crate::metadata::*;
 use crate::query_ctx::query_ctx_from_state;
 use crate::relation::Relation;
@@ -319,8 +319,7 @@ WHERE table_catalog = {catalog}
         let schema = schemas.value(i);
         let catalog = catalogs.value(i);
         let table_type = uppercase(table_types.value(i).into());
-        let is_delta = file_formats.value(i) == "delta";
-        let table_format = table_format_from_provider(Some(file_formats.value(i)));
+        let (is_delta, table_format) = databricks_flags_from_provider(file_formats.value(i));
         let is_shallow_clone = !databricks_table_types.is_null(i)
             && is_shallow_clone_type(databricks_table_types.value(i));
 
