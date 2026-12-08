@@ -12,10 +12,9 @@
     -- grab current tables grants config for comparision later on
     {% set grant_config = config.get('grants') %}
 
-    {% set target_relation = this.incorporate(type='view') %}
-    {% do bigquery__validate_no_data_governance_tags_on_non_table(target_relation, model) %}
-
     {% set to_return = bigquery__create_or_replace_view() %}
+
+    {% set target_relation = this.incorporate(type='view') %}
 
     {% do persist_docs(target_relation, model) %}
 

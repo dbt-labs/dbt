@@ -445,39 +445,6 @@ fn data_governance_tags_escapes_string_literals() {
 }
 
 #[test]
-fn data_governance_tags_rejects_views_and_materialized_views() {
-    let email = Value::from_serialize(BTreeMap::from([(
-        "data_governance_tags",
-        tag_list(&[("my-project/data_class", "email")]),
-    )]));
-    for rel_type in [
-        RelationType::View,
-        RelationType::MaterializedView,
-        RelationType::External,
-    ] {
-        let err = render_governance_tags(
-            rel_type,
-            column_dict(BTreeMap::from([("email", email.clone())])),
-        )
-        .expect_err("non-table relation with data_governance_tags must fail");
-        assert!(
-            err.to_string().contains("only supports on table columns"),
-            "unexpected error: {err}"
-        );
-    }
-
-    // Views with description only remain unaffected.
-    let desc_only =
-        Value::from_serialize(BTreeMap::from([("description", Value::from("view email"))]));
-    let rendered = render_governance_tags(
-        RelationType::View,
-        column_dict(BTreeMap::from([("email", desc_only)])),
-    )
-    .expect("view with description only should render empty");
-    assert!(rendered.trim().is_empty());
-}
-
-#[test]
 fn data_governance_tags_rejects_struct_parent_and_skips_nested_dotted_path() {
     for dtype in ["STRUCT<email STRING>", "ARRAY<STRUCT <email STRING>>"] {
         let struct_col = Value::from_serialize(BTreeMap::from([
@@ -1539,48 +1506,6 @@ fn data_governance_tags_rejects_views_mvs_external_even_without_persist_docs() {
             assert!(sql.contains("create or replace view"), "got: {sql}");
         }
     }
-
-    // 2. bigquery__persist_docs rejects non-empty DGT on View, MaterializedView, External
-    //    even when persist_column_docs() returns false; empty [] clear succeeds.
-    for rel_type in [
-        RelationType::View,
-        RelationType::MaterializedView,
-        RelationType::External,
-    ] {
-        for (model, should_err) in [(tagged_model.clone(), true), (cleared_model.clone(), false)] {
-            let harness = build_harness();
-            let config = Arc::new(MockJinjaObject::new());
-            config.on("persist_relation_docs", |_| Ok(Value::from(false)));
-            config.on("persist_column_docs", |_| Ok(Value::from(false)));
-
-            let relation = harness.relation("test-db", "test_schema", "rel_obj", Some(rel_type));
-            let ctx = BTreeMap::from([
-                (
-                    "relation".to_string(),
-                    RelationObject::new(relation).into_value(),
-                ),
-                ("model".to_string(), model),
-                ("config".to_string(), Value::from_dyn_object(config)),
-                ("dbt_version".to_string(), Value::from("2.0.0")),
-                ("execute".to_string(), Value::from(true)),
-            ]);
-            let res = harness.render(
-                "{{ bigquery__persist_docs(relation, model, false, true) }}",
-                ctx,
-            );
-            if should_err {
-                let err = res.expect_err(
-                    "non-table relation with DGT must fail even when persist_docs.columns=false",
-                );
-                assert!(
-                    err.to_string().contains("only supports on table columns"),
-                    "unexpected error for {rel_type:?}: {err}"
-                );
-            } else {
-                res.expect("non-table relation with empty clear [] must succeed");
-            }
-        }
-    }
 }
 
 #[test]
@@ -1899,79 +1824,5 @@ fn data_governance_tags_create_table_as_allows_iceberg_and_handles_missing_contr
             sql.contains("create table") && !sql.contains("or replace"),
             "expected snapshot CREATE TABLE without OR REPLACE, got: {sql}"
         );
-    }
-
-    // 3. Lakehouse Iceberg REST Catalog (`lakehouse_catalog` set, 4-part FQN) rejects
-    //    non-empty `data_governance_tags` until BigQuery backend adds LRC support, while
-    //    allowing explicit empty clear `[]`.
-    for (tags, should_err) in [
-        (tag_list(&[("my-project/data_class", "email")]), true),
-        (tag_list(&[]), false),
-    ] {
-        let harness = build_harness();
-        let model = Value::from_serialize(BTreeMap::from([
-            ("resource_type", Value::from("model")),
-            (
-                "columns",
-                column_dict(BTreeMap::from([(
-                    "email",
-                    Value::from_serialize(BTreeMap::from([
-                        ("name", Value::from("email")),
-                        ("data_type", Value::from("STRING")),
-                        ("data_governance_tags", tags),
-                    ])),
-                )])),
-            ),
-        ]));
-        let config = Arc::new(MockJinjaObject::new());
-        config.set_attr("model", model.clone());
-        config.on("get", |args| {
-            Ok(args.get(1).cloned().unwrap_or(Value::UNDEFINED))
-        });
-
-        let mock = harness.mock();
-        mock.on("parse_partition_by", |_| Ok(Value::from(())));
-        mock.on("build_catalog_relation", |_| {
-            Ok(Value::from_serialize(BTreeMap::from([
-                ("table_format", Value::from("iceberg")),
-                ("lakehouse_catalog", Value::from("sales_catalog")),
-                ("connection_id", Value::from(())),
-            ])))
-        });
-        mock.on("get_table_options", |_| {
-            Ok(Value::from(BTreeMap::<String, Value>::new()))
-        });
-
-        let relation = harness.relation(
-            "test-db",
-            "sales_catalog.retail",
-            "lrc_customers",
-            Some(RelationType::Table),
-        );
-        let ctx = BTreeMap::from([
-            (
-                "relation".to_string(),
-                RelationObject::new(relation).into_value(),
-            ),
-            ("model".to_string(), model),
-            ("config".to_string(), Value::from_dyn_object(config)),
-            ("dbt_version".to_string(), Value::from("2.0.0")),
-        ]);
-
-        let res = harness.render(
-            "{{ bigquery__create_table_as(false, relation, 'select 1 as email') }}",
-            ctx,
-        );
-        if should_err {
-            let err = res.expect_err("LRC table with non-empty DGT must fail at compile time");
-            assert!(
-                err.to_string().contains("Lakehouse Iceberg REST Catalog")
-                    && err.to_string().contains("sales_catalog"),
-                "unexpected error: {err}"
-            );
-        } else {
-            let sql = res.expect("LRC table with empty clear [] must succeed");
-            assert!(sql.contains("create or replace table"), "got: {sql}");
-        }
     }
 }

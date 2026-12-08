@@ -12,23 +12,6 @@
     {%- endif -%}
 
     {%- set catalog_relation = adapter.build_catalog_relation(config.model) -%}
-    {#-- Temporary guard: BigQuery backend does not yet support column-level data_governance_tags
-         on Lakehouse Iceberg REST Catalog (LRC, 4-part FQN) tables. Managed Iceberg tables
-         (`lakehouse_catalog` unset) remain enabled. Remove once BigQuery supports DGT on LRC. --#}
-    {%- if catalog_relation.lakehouse_catalog and dbt_version is defined and dbt_version.startswith('2.') and model is defined and model is mapping and ('columns' in model) and model['columns'] -%}
-      {%- for col_name in model['columns'] -%}
-        {%- set col = model['columns'][col_name] -%}
-        {%- set raw_tags = col['data_governance_tags'] if ('data_governance_tags' in col) else none -%}
-        {%- if raw_tags is defined and raw_tags is not none -%}
-          {%- set has_entries = ((raw_tags | length) > 0) if (raw_tags is mapping or (raw_tags is sequence and raw_tags is not string)) else true -%}
-          {%- if has_entries -%}
-            {{ exceptions.raise_compiler_error(
-              "Column '" ~ col_name ~ "' specifies `data_governance_tags`, which BigQuery does not yet support on Lakehouse Iceberg REST Catalog tables (`lakehouse_catalog: " ~ catalog_relation.lakehouse_catalog ~ "`). Remove `data_governance_tags` or use a BigLake Managed Iceberg table (`external_volume`) or native BigQuery table instead."
-            ) }}
-          {%- endif -%}
-        {%- endif -%}
-      {%- endfor -%}
-    {%- endif -%}
     {#-- Never replace a snapshot's target table. The default snapshot
          materialization creates it only on the first build, when the relation cache says it does not
          exist, so a inconsistent cache now errors instead of silently dropping a snapshot. Later runs build a
@@ -154,7 +137,7 @@
         {%- endif -%}
         {%- if has_entries -%}
           {{ exceptions.raise_compiler_error(
-            "Column '" ~ col_name ~ "' specifies `data_governance_tags`, which BigQuery only supports on table columns (not views, materialized views, snapshots, or external tables)."
+            "Column '" ~ col_name ~ "' specifies `data_governance_tags`, which BigQuery only supports on table columns (not views or materialized views)."
           ) }}
         {%- endif -%}
       {%- endif -%}
@@ -213,9 +196,6 @@
 
 {#-- Handle both relation and column level documentation #}
 {% macro bigquery__persist_docs(relation, model, for_relation, for_columns) -%}
-  {% if for_columns and dbt_version is defined and dbt_version.startswith('2.') and relation.type != 'table' %}
-    {% do bigquery__validate_no_data_governance_tags_on_non_table(relation, model) %}
-  {% endif %}
   {% if for_relation and config.persist_relation_docs() and model.description %}
     {% do alter_relation_comment(relation, model.description) %}
   {% endif %}
@@ -245,7 +225,7 @@
     {# DIVERGENCE BEGIN: On Fusion (2.x), persist BigQuery column-level data_governance_tags
        via batched ALTER TABLE ... ALTER COLUMN DDL until the BigQuery ADBC driver adds
        REST dataGovernanceTagsInfo support. Validate upfront before mutating any column. #}
-    {% if dbt_version.startswith('2.') %}
+    {% if dbt_version.startswith('2.') and relation.type == 'table' %}
       {% set dg_tags_sql = bigquery__get_alter_column_data_governance_tags_sql(relation, filtered_columns, record_names) %}
       {% set rollback_clear_cols = {} %}
       {% set remaining_dg_cols = {} %}
@@ -255,7 +235,7 @@
         {% set raw_tags = col['data_governance_tags'] if ('data_governance_tags' in col) else none %}
         {% set is_explicit_clear = raw_tags is defined and raw_tags is not none and ((raw_tags is mapping and (raw_tags | length) == 0) or (raw_tags is sequence and raw_tags is not mapping and raw_tags is not string and (raw_tags | length) == 0)) %}
         {% set has_non_empty_tags = raw_tags is defined and raw_tags is not none and not is_explicit_clear %}
-        {% if '.' in col_name and relation.type == 'table' and (has_non_empty_tags or is_explicit_clear) %}
+        {% if '.' in col_name and (has_non_empty_tags or is_explicit_clear) %}
           {% set contract_cfg = config.get('contract', none) %}
           {% set contract_enforced = contract_cfg is defined and contract_cfg is not none and contract_cfg.enforced %}
           {% set is_sql_model = (model['language'] if (model is mapping and ('language' in model) and model['language'] is not none) else 'sql') == 'sql' %}
@@ -382,54 +362,46 @@
         ) }}
       {%- endif -%}
       {%- set has_entries = (tag_entries | length) > 0 -%}
-      {%- if relation.type != 'table' -%}
+      {%- set dtype_raw = (col['data_type'] if ('data_type' in col and col['data_type'] is not none) else '') | lower -%}
+      {%- set dtype_norm = dtype_raw.split() | join('') -%}
+      {%- set is_record_dtype = (dtype_norm in ['record', 'struct', 'array<struct>', 'array<record>']) or ('struct<' in dtype_norm) or ('record<' in dtype_norm) -%}
+      {%- set is_record = is_record_dtype or ((col_name | lower) in record_lower) -%}
+      {%- if is_record -%}
         {%- if has_entries -%}
           {{ exceptions.raise_compiler_error(
-            "Column '" ~ col_name ~ "' specifies `data_governance_tags`, which BigQuery only supports on table columns (not views, materialized views, snapshots, or external tables)."
+            "Column '" ~ col_name ~ "' is a RECORD/STRUCT column and cannot have `data_governance_tags` attached directly. Attach `data_governance_tags` to leaf fields instead."
           ) }}
         {%- endif -%}
       {%- else -%}
-        {%- set dtype_raw = (col['data_type'] if ('data_type' in col and col['data_type'] is not none) else '') | lower -%}
-        {%- set dtype_norm = dtype_raw.split() | join('') -%}
-        {%- set is_record_dtype = (dtype_norm in ['record', 'struct', 'array<struct>', 'array<record>']) or ('struct<' in dtype_norm) or ('record<' in dtype_norm) -%}
-        {%- set is_record = is_record_dtype or ((col_name | lower) in record_lower) -%}
-        {%- if is_record -%}
-          {%- if has_entries -%}
-            {{ exceptions.raise_compiler_error(
-              "Column '" ~ col_name ~ "' is a RECORD/STRUCT column and cannot have `data_governance_tags` attached directly. Attach `data_governance_tags` to leaf fields instead."
-            ) }}
-          {%- endif -%}
-        {%- else -%}
-          {%- if has_entries and ('policy_tags' in col) and col['policy_tags'] is not none -%}
-            {%- set raw_pt = col['policy_tags'] -%}
-            {%- if raw_pt is string -%}
-              {%- if (raw_pt | trim | length) > 0 -%}
+        {%- if has_entries and ('policy_tags' in col) and col['policy_tags'] is not none -%}
+          {%- set raw_pt = col['policy_tags'] -%}
+          {%- if raw_pt is string -%}
+            {%- if (raw_pt | trim | length) > 0 -%}
+              {{ exceptions.raise_compiler_error(
+                "Column '" ~ col_name ~ "' cannot specify both `policy_tags` and `data_governance_tags`. BigQuery does not allow both on the same column."
+              ) }}
+            {%- endif -%}
+          {%- elif raw_pt is not mapping -%}
+            {%- for pt in raw_pt -%}
+              {%- if pt is string and (pt | trim | length) > 0 -%}
                 {{ exceptions.raise_compiler_error(
                   "Column '" ~ col_name ~ "' cannot specify both `policy_tags` and `data_governance_tags`. BigQuery does not allow both on the same column."
                 ) }}
               {%- endif -%}
-            {%- elif raw_pt is not mapping -%}
-              {%- for pt in raw_pt -%}
-                {%- if pt is string and (pt | trim | length) > 0 -%}
-                  {{ exceptions.raise_compiler_error(
-                    "Column '" ~ col_name ~ "' cannot specify both `policy_tags` and `data_governance_tags`. BigQuery does not allow both on the same column."
-                  ) }}
-                {%- endif -%}
-              {%- endfor -%}
-            {%- endif -%}
+            {%- endfor -%}
           {%- endif -%}
-          {#-- Key and value formats are validated when the YAML is parsed. --#}
-          {%- set tuples = [] -%}
-          {%- for entry in tag_entries -%}
-            {%- set key_literal = '"' ~ (entry['key'] | replace('\\', '\\\\') | replace('"', '\\"') | replace('\n', '\\n') | replace('\r', '\\r')) ~ '"' -%}
-            {%- set value_literal = '"' ~ (entry['value'] | replace('\\', '\\\\') | replace('"', '\\"') | replace('\n', '\\n') | replace('\r', '\\r')) ~ '"' -%}
-            {%- do tuples.append('(' ~ key_literal ~ ', ' ~ value_literal ~ ')') -%}
-          {%- endfor -%}
-          {#-- ALTER COLUMN cannot reach STRUCT leaves; CREATE TABLE tags them under a contract. --#}
-          {%- if '.' not in col_name -%}
-            {%- set quoted_name = adapter.quote(col_name) -%}
-            {%- do actions.append('alter column ' ~ quoted_name ~ ' set options (data_governance_tags=[' ~ (tuples | join(', ')) ~ '])') -%}
-          {%- endif -%}
+        {%- endif -%}
+        {#-- Key and value formats are validated when the YAML is parsed. --#}
+        {%- set tuples = [] -%}
+        {%- for entry in tag_entries -%}
+          {%- set key_literal = '"' ~ (entry['key'] | replace('\\', '\\\\') | replace('"', '\\"') | replace('\n', '\\n') | replace('\r', '\\r')) ~ '"' -%}
+          {%- set value_literal = '"' ~ (entry['value'] | replace('\\', '\\\\') | replace('"', '\\"') | replace('\n', '\\n') | replace('\r', '\\r')) ~ '"' -%}
+          {%- do tuples.append('(' ~ key_literal ~ ', ' ~ value_literal ~ ')') -%}
+        {%- endfor -%}
+        {#-- ALTER COLUMN cannot reach STRUCT leaves; CREATE TABLE tags them under a contract. --#}
+        {%- if '.' not in col_name -%}
+          {%- set quoted_name = adapter.quote(col_name) -%}
+          {%- do actions.append('alter column ' ~ quoted_name ~ ' set options (data_governance_tags=[' ~ (tuples | join(', ')) ~ '])') -%}
         {%- endif -%}
       {%- endif -%}
     {%- endif -%}
