@@ -2438,6 +2438,7 @@ mod tests {
             Some(10),
             Some(5),
             "checksum".to_string(),
+            Default::default(),
         );
         node.set_node_outcome(NodeOutcome::Success);
         node.node_outcome_detail = Some(NodeOutcomeDetail::NodeTestDetail(

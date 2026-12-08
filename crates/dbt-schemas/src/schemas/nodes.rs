@@ -14,7 +14,8 @@ use dbt_common::path::{DbtPath, get_snapshot_write_path, get_target_write_path};
 use dbt_common::tracing::dbt_emit::{emit_error_log_message, emit_warn_log_message};
 use dbt_common::{ErrorCode, FsResult, Span, err};
 use dbt_telemetry::{
-    ExecutionPhase, NodeAccess, NodeEvaluated, NodeLanguage, NodeProcessed, NodeType,
+    ExecutionPhase, NodeAccess, NodeEvaluated, NodeEvaluatedConfig, NodeLanguage, NodeProcessed,
+    NodeType,
 };
 use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
@@ -531,6 +532,14 @@ pub trait InternalDbtNode:
 
         let node_checksum = common.checksum.to_checksum_string();
 
+        // Config that only some node types have. It is unset for the other node types.
+        let any = self.as_any();
+        let model = any
+            .downcast_ref::<DbtModel>()
+            .map(|model| &model.__model_attr__);
+        let snapshot = any.downcast_ref::<DbtSnapshot>();
+        let function = any.downcast_ref::<DbtFunction>();
+
         // Use original_name for display if available (for truncated test names)
         NodeEvaluated::start(
             common.unique_id.clone(),
@@ -546,6 +555,35 @@ pub trait InternalDbtNode:
             defined_at_line,
             defined_at_column,
             node_checksum,
+            NodeEvaluatedConfig {
+                group: self.get_group(),
+                adapter: Some(base.adapter.as_ref().to_string()),
+                incremental_strategy: model.and_then(|model| {
+                    model
+                        .incremental_strategy
+                        .as_ref()
+                        .map(|strategy| strategy.to_string())
+                }),
+                snapshot_strategy: snapshot
+                    .and_then(|snapshot| snapshot.deprecated_config.strategy.clone()),
+                language: common.language.as_deref().map(node_language),
+                contract_enforced: model.map(|model| {
+                    model
+                        .contract
+                        .as_ref()
+                        .is_some_and(|contract| contract.enforced)
+                }),
+                access: model
+                    .map(|model| NodeAccess::from(&model.access))
+                    .or_else(|| {
+                        function
+                            .map(|function| NodeAccess::from(&function.__function_attr__.access))
+                    }),
+                versioned: model.map(|_| self.is_versioned()),
+                table_format: model.and_then(|model| model.table_format.clone()),
+                catalog_name: model.and_then(|model| model.catalog_name.clone()),
+                static_analysis: Some((*base.static_analysis.as_ref()).into()),
+            },
         )
     }
 
@@ -7135,8 +7173,9 @@ mod tests {
     use crate::schemas::project::SnapshotMetaColumnNames;
     use crate::schemas::properties::ModelConstraint;
     use dbt_adapter_core::AdapterType;
+    use dbt_common::io_args::StaticAnalysisKind;
     use dbt_common::path::{DbtPath, path_separator_eq};
-    use dbt_telemetry::{ExecutionPhase, NodeAccess, NodeLanguage};
+    use dbt_telemetry::{ExecutionPhase, NodeAccess, NodeLanguage, NodeStaticAnalysis};
     use dbt_yaml::Verbatim;
     use std::sync::Arc;
 
@@ -7315,6 +7354,49 @@ mod tests {
         );
         assert_eq!(event.access(), NodeAccess::Public);
         assert_eq!(event.language(), NodeLanguage::Python);
+    }
+
+    #[test]
+    fn function_node_evaluated_has_access_and_language() {
+        let mut function = function_with_paths("my_function", "functions/my_function.py");
+        function.__function_attr__.access = Access::Public;
+        function.__common_attr__.language = Some("python".to_string());
+
+        let event = function.get_node_evaluated_event(
+            ExecutionPhase::Run,
+            Path::new("/workspace"),
+            Path::new("/workspace/target"),
+        );
+        assert_eq!(event.access, Some(NodeAccess::Public as i32));
+        assert_eq!(event.language, Some(NodeLanguage::Python as i32));
+        assert_eq!(
+            event.adapter.as_deref(),
+            Some(function.__base_attr__.adapter.as_ref())
+        );
+        // Config that a function does not have.
+        assert_eq!(event.incremental_strategy, None);
+        assert_eq!(event.snapshot_strategy, None);
+        assert_eq!(event.contract_enforced, None);
+        assert_eq!(event.versioned, None);
+    }
+
+    /// The OTel goldens cover the other values. DuckDB models in the CLI tests cannot set
+    /// `table_format` or `catalog_name`, and no golden node configures `unsafe`.
+    #[test]
+    fn model_node_evaluated_has_table_format_catalog_and_unsafe() {
+        let mut model = DbtModel::default();
+        model.__model_attr__.table_format = Some("iceberg".to_string());
+        model.__model_attr__.catalog_name = Some("my_catalog".to_string());
+        model.__base_attr__.static_analysis = StaticAnalysisKind::Unsafe.into();
+
+        let event = model.get_node_evaluated_event(
+            ExecutionPhase::Run,
+            Path::new("/workspace"),
+            Path::new("/workspace/target"),
+        );
+        assert_eq!(event.table_format.as_deref(), Some("iceberg"));
+        assert_eq!(event.catalog_name.as_deref(), Some("my_catalog"));
+        assert_eq!(event.static_analysis(), NodeStaticAnalysis::Unsafe);
     }
 
     #[test]

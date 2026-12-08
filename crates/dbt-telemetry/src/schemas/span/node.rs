@@ -9,7 +9,7 @@ use serde_with::skip_serializing_none;
 use std::borrow::Cow;
 
 pub use crate::impls::node::{
-    AnyNodeOutcomeDetail, NodeEvent, get_cache_detail, get_freshness_detail,
+    AnyNodeOutcomeDetail, NodeEvaluatedConfig, NodeEvent, get_cache_detail, get_freshness_detail,
     get_node_outcome_detail, get_test_batch_unique_id, get_test_outcome, has_node_warning,
     is_batched_test, is_statically_checked_test, set_node_warning_outcome_no_warnings,
     set_node_warning_outcome_warned, update_dbt_core_event_code_for_node_processed_end,
@@ -18,9 +18,10 @@ pub use crate::proto::v1::public::events::fusion::node::{
     AdapterResponseValue, MicrobatchBatchSize, MicrobatchEvaluated, NodeAccess,
     NodeAdapterResponse, NodeCacheDetail, NodeCacheReason, NodeCancelReason, NodeComputeMode,
     NodeErrorType, NodeEvaluated, NodeEvaluationDetail, NodeLanguage, NodeMaterialization,
-    NodeOutcome, NodeProcessed, NodeSkipReason, NodeSkipUpstreamDetail, NodeType,
-    NodeWarningOutcome, SourceFreshnessDetail, SourceFreshnessOutcome, TestEvaluationDetail,
-    TestOutcome, adapter_response_value, node_evaluated::NodeOutcomeDetail, node_processed,
+    NodeOutcome, NodeProcessed, NodeSkipReason, NodeSkipUpstreamDetail, NodeStaticAnalysis,
+    NodeType, NodeWarningOutcome, SourceFreshnessDetail, SourceFreshnessOutcome,
+    TestEvaluationDetail, TestOutcome, adapter_response_value, node_evaluated::NodeOutcomeDetail,
+    node_processed,
 };
 
 impl StaticTelemetryEvent for NodeEvaluated {
@@ -79,7 +80,7 @@ impl StaticTelemetryEvent for NodeEvaluated {
 /// Internal struct used for serializing/deserializing NodeEvaluated fields
 /// stored in JSON payload.
 #[skip_serializing_none]
-#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug, Default)]
 struct NodeEvaluatedJsonPayload {
     /// Node type specific outcome details.
     pub node_outcome_detail: Option<NodeOutcomeDetail>,
@@ -93,6 +94,26 @@ struct NodeEvaluatedJsonPayload {
     pub compute_mode: Option<NodeComputeMode>,
     /// Type of the catalog the node's catalog name resolves to.
     pub catalog_type: Option<String>,
+    /// Adapter type the node runs on.
+    pub adapter: Option<String>,
+    /// Incremental strategy of a model.
+    pub incremental_strategy: Option<String>,
+    /// Strategy of a snapshot.
+    pub snapshot_strategy: Option<String>,
+    /// Language the node's code is written in.
+    pub language: Option<NodeLanguage>,
+    /// Whether a model's contract is enforced.
+    pub contract_enforced: Option<bool>,
+    /// Access level of a model or function.
+    pub access: Option<NodeAccess>,
+    /// Whether a model is versioned.
+    pub versioned: Option<bool>,
+    /// Table format of a model.
+    pub table_format: Option<String>,
+    /// Catalog a model is written to.
+    pub catalog_name: Option<String>,
+    /// Static analysis level the node runs with.
+    pub static_analysis: Option<NodeStaticAnalysis>,
 }
 
 /// Internal struct used for serializing/deserializing subset of
@@ -146,14 +167,7 @@ fn deserialize_node_evaluated_json_payload(
     json_payload: Option<&String>,
 ) -> Result<NodeEvaluatedJsonPayload, String> {
     let Some(json_payload) = json_payload else {
-        return Ok(NodeEvaluatedJsonPayload {
-            node_outcome_detail: None,
-            idle_time_ms: None,
-            state_decision_id: None,
-            adapter_response: None,
-            compute_mode: None,
-            catalog_type: None,
-        });
+        return Ok(NodeEvaluatedJsonPayload::default());
     };
 
     let value = serde_json::from_str::<serde_json::Value>(json_payload).map_err(|e| {
@@ -171,6 +185,16 @@ fn deserialize_node_evaluated_json_payload(
             || obj.contains_key("adapter_response")
             || obj.contains_key("compute_mode")
             || obj.contains_key("catalog_type")
+            || obj.contains_key("adapter")
+            || obj.contains_key("incremental_strategy")
+            || obj.contains_key("snapshot_strategy")
+            || obj.contains_key("language")
+            || obj.contains_key("contract_enforced")
+            || obj.contains_key("access")
+            || obj.contains_key("versioned")
+            || obj.contains_key("table_format")
+            || obj.contains_key("catalog_name")
+            || obj.contains_key("static_analysis")
     });
 
     if is_wrapped_payload {
@@ -192,11 +216,7 @@ fn deserialize_node_evaluated_json_payload(
                     )
                 },
             )?),
-            idle_time_ms: None,
-            state_decision_id: None,
-            adapter_response: None,
-            compute_mode: None,
-            catalog_type: None,
+            ..Default::default()
         })
     }
 }
@@ -232,7 +252,17 @@ impl ArrowSerializableTelemetryEvent for NodeEvaluated {
                 || self.state_decision_id.is_some()
                 || self.adapter_response.is_some()
                 || self.compute_mode.is_some()
-                || self.catalog_type.is_some())
+                || self.catalog_type.is_some()
+                || self.adapter.is_some()
+                || self.incremental_strategy.is_some()
+                || self.snapshot_strategy.is_some()
+                || self.language.is_some()
+                || self.contract_enforced.is_some()
+                || self.access.is_some()
+                || self.versioned.is_some()
+                || self.table_format.is_some()
+                || self.catalog_name.is_some()
+                || self.static_analysis.is_some())
             .then(|| {
                 serde_json::to_string(&NodeEvaluatedJsonPayload {
                     node_outcome_detail: self.node_outcome_detail.clone(),
@@ -241,6 +271,16 @@ impl ArrowSerializableTelemetryEvent for NodeEvaluated {
                     adapter_response: self.adapter_response.clone(),
                     compute_mode: self.compute_mode.map(|_| self.compute_mode()),
                     catalog_type: self.catalog_type.clone(),
+                    adapter: self.adapter.clone(),
+                    incremental_strategy: self.incremental_strategy.clone(),
+                    snapshot_strategy: self.snapshot_strategy.clone(),
+                    language: self.language.map(|_| self.language()),
+                    contract_enforced: self.contract_enforced,
+                    access: self.access.map(|_| self.access()),
+                    versioned: self.versioned,
+                    table_format: self.table_format.clone(),
+                    catalog_name: self.catalog_name.clone(),
+                    static_analysis: self.static_analysis.map(|_| self.static_analysis()),
                 })
                 .unwrap_or_else(|_| {
                     panic!(
@@ -250,6 +290,7 @@ impl ArrowSerializableTelemetryEvent for NodeEvaluated {
                 })
             }),
             rows_affected: self.rows_affected,
+            group: self.group.as_deref().map(Cow::Borrowed),
             ..Default::default()
         }
     }
@@ -299,6 +340,17 @@ impl ArrowSerializableTelemetryEvent for NodeEvaluated {
             adapter_response: json_payload.adapter_response,
             compute_mode: json_payload.compute_mode.map(|v| v as i32),
             catalog_type: json_payload.catalog_type,
+            group: record.group.as_deref().map(str::to_string),
+            adapter: json_payload.adapter,
+            incremental_strategy: json_payload.incremental_strategy,
+            snapshot_strategy: json_payload.snapshot_strategy,
+            language: json_payload.language.map(|v| v as i32),
+            contract_enforced: json_payload.contract_enforced,
+            access: json_payload.access.map(|v| v as i32),
+            versioned: json_payload.versioned,
+            table_format: json_payload.table_format,
+            catalog_name: json_payload.catalog_name,
+            static_analysis: json_payload.static_analysis.map(|v| v as i32),
             dbt_core_event_code: record.dbt_core_event_code.as_deref().map(str::to_string),
             node_outcome_detail: json_payload.node_outcome_detail,
             relative_path: record

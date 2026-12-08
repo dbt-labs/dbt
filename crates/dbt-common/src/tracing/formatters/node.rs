@@ -1616,6 +1616,7 @@ mod tests {
             Some(37),
             Some(13),
             "checksum".to_string(),
+            Default::default(),
         );
         node.set_node_outcome(NodeOutcome::Success);
         node.set_node_skip_reason(NodeSkipReason::Cached);
