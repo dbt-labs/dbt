@@ -242,7 +242,7 @@ opt-level = 3
 # https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html#inheriting-a-dependency-from-a-workspace
 
 
-z3 = { version = "0.19.13", features = ["gh-release"] }
+z3 = { version = "0.25.0", features = ["gh-release"] }
 
 # fs source available dependencies
 dbt-adapter = { path = "crates/dbt-adapter" }
@@ -507,7 +507,7 @@ reqwest = { version = "0.12.9", default-features = false, features = [
 # latest version depended on by the version of reqwest-retry in use
 gcloud-auth = { version = "1.1.1", default-features = false, features = [
   "rustls-tls",
-  "jwt-aws-lc-rs",
+  "jwt-rust-crypto",
 ] }
 http = { version = "1.2.0", default-features = false }
 reqwest-middleware = { version = "0.4.2" }
@@ -570,7 +570,7 @@ tempfile = "3.2.0"
 walkdir = "2.4.0"
 windows-sys = "0.61"
 xshell = "0.2.7"
-zip = "9.8.2"
+zip = { version = "9.8.2", default-features = false, features = ["deflate"] }
 zstd = "0.13"
 
 # async + threading
@@ -620,7 +620,7 @@ chrono = { version = "0.4.41", features = ["std", "clock", "serde"] }
 chrono-tz = { version = "0.10" }
 clap = { version = "4.4.4", features = ["derive"] }
 clap_complete = "4.5"
-fancy-regex = "0.14.0"
+fancy-regex = "0.17.0"
 fs2 = "0.4"
 hex = { version = "0.4.3" }
 humantime = "2.1.0"
@@ -707,7 +707,7 @@ tonic-prost-build = "0.14.1"
 
 # Security and cryptography dependencies
 ed25519-dalek = { version = "2", features = ["pkcs8", "pem"] }
-jsonwebtoken = { version = "9", features = ["use_pem"] }
+jsonwebtoken = { version = "10.4.0", features = ["use_pem", "rust_crypto"] }
 
 # OpenTelemetry (optional embedded OTLP exporter for traces, see dbt-common)
 # Keep the 0.30 OpenTelemetry crates in lockstep. opentelemetry-proto 0.30.1

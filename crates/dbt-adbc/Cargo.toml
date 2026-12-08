@@ -76,7 +76,7 @@ path = "../dbt-pretty-table"
 [dependencies.dialoguer]
 features = ["history"]
 optional = true
-version = "0.11.0"
+workspace = true
 
 [dependencies.clap]
 features = ["derive"]
