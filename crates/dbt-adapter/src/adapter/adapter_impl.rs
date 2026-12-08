@@ -64,7 +64,7 @@ use dbt_adapter_core::AdapterType;
 use dbt_adapter_engine::cow::lowercase;
 use dbt_adapter_engine::databricks::query_tags::QueryTags;
 use dbt_adapter_sql::ident::escaped_identifier;
-use dbt_adapter_sql::is_keyword_ignore_ascii_case;
+use dbt_adapter_sql::{IdentContext, is_keyword_ignore_ascii_case};
 use dbt_adbc::bigquery::*;
 use dbt_adbc::salesforce::DATA_TRANSFORM_RUN_TIMEOUT;
 use dbt_adbc::{Connection, QueryCtx};
@@ -468,7 +468,7 @@ impl AdapterImpl {
             && unquoted.as_bytes().iter().skip(1).all(|byte| {
                 byte.is_ascii_uppercase() || byte.is_ascii_digit() || [b'_', b'$'].contains(byte)
             })
-            && is_keyword_ignore_ascii_case(&unquoted, Snowflake).is_none();
+            && is_keyword_ignore_ascii_case(&unquoted, Snowflake, IdentContext::Unknown).is_none();
         if quoted && is_canonical {
             Cow::Owned(unquoted)
         } else if warehouse.contains('"') {
