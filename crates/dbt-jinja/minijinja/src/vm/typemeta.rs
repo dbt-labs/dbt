@@ -534,6 +534,7 @@ pub struct TypeChecker<'src> {
     in_states: Vec<TypecheckState>,
     function_registry: Arc<FunctionRegistry>,
     builtins: Arc<TypeRegistry>,
+    macro_declarations: BTreeSet<(&'src str, Span)>,
 }
 
 /// Typecheck logic implementation
@@ -561,6 +562,32 @@ impl<'src> TypeChecker<'src> {
         function
     }
 
+    /// Returns true if a `StoreLocal` binds a macro declared in this template.
+    /// The macro declaration emits `BuildMacro` and `StoreLocal` with the same
+    /// name and span.
+    fn is_macro_declaration_store(&self, name: &'src str, span: &Span) -> bool {
+        self.macro_declarations.contains(&(name, *span))
+    }
+
+    /// Collects the name and span of each `BuildMacro` in `instr`.
+    fn collect_macro_declarations(instr: &'src [Instruction<'src>]) -> BTreeSet<(&'src str, Span)> {
+        #[cfg(feature = "macros")]
+        {
+            instr
+                .iter()
+                .filter_map(|inst| match inst {
+                    Instruction::BuildMacro(name, _, _, span) => Some((*name, *span)),
+                    _ => None,
+                })
+                .collect()
+        }
+        #[cfg(not(feature = "macros"))]
+        {
+            let _ = instr;
+            BTreeSet::new()
+        }
+    }
+
     pub fn new(
         instr: &'src [Instruction<'src>],
         cfg: CFG,
@@ -574,6 +601,7 @@ impl<'src> TypeChecker<'src> {
             in_states,
             function_registry: funcsigns,
             builtins,
+            macro_declarations: Self::collect_macro_declarations(instr),
         }
     }
 
@@ -753,14 +781,11 @@ impl<'src> TypeChecker<'src> {
                         }
                     };
                     let block = self.cfg.get_block(bb_id).unwrap();
-                    let span_location = if let Some(macro_name) = &block.current_macro {
-                        if *name == macro_name {
-                            None
-                        } else {
-                            Some(*span)
-                        }
-                    } else {
-                        None
+                    let span_location = match &block.current_macro {
+                        Some(macro_name) if *name == macro_name => None,
+                        Some(_) => Some(*span),
+                        None if self.is_macro_declaration_store(name, span) => None,
+                        None => Some(*span),
                     };
                     typestate.locals.insert(
                         (*name).to_string(),
