@@ -580,6 +580,27 @@ fn parse_data_governance_tag_entry<E: de::Error>(raw: YmlValue) -> Result<DataGo
         )));
     };
 
+    let mut parts = key.split('/');
+    let well_formed_key = matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(parent), Some(short_name), None) if !parent.is_empty() && !short_name.is_empty()
+    ) && !key.chars().any(char::is_whitespace);
+    if !well_formed_key {
+        return Err(E::custom(format!(
+            "Invalid `data_governance_tags` key '{key}': expected '<parent_id>/<tag_key>' (e.g. 'my-project/data_class' or '123456789/data_class') with no whitespace."
+        )));
+    }
+    if value.trim().is_empty() || value.trim() != value {
+        return Err(E::custom(format!(
+            "Invalid `data_governance_tags` value for key '{key}': expected a non-empty tag value short name string without leading or trailing whitespace."
+        )));
+    }
+    if value.contains('/') {
+        return Err(E::custom(format!(
+            "Invalid `data_governance_tags` value '{value}' for key '{key}': BigQuery expects the leaf tag value short name (e.g. 'email'), not a hierarchical path."
+        )));
+    }
+
     Ok(DataGovernanceTag { key, value })
 }
 

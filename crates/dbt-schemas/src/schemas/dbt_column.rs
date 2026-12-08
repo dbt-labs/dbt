@@ -756,6 +756,32 @@ data_governance_tags:
                 .contains("Duplicate `data_governance_tags` key 'my-project/data_class'"),
             "unexpected error: {err_dup}"
         );
+
+        let bad_key_or_value_cases = [
+            ("my-project", "email", "expected '<parent_id>/<tag_key>'"),
+            ("a/b/c", "email", "expected '<parent_id>/<tag_key>'"),
+            ("/key", "email", "expected '<parent_id>/<tag_key>'"),
+            ("proj/", "email", "expected '<parent_id>/<tag_key>'"),
+            ("my proj/key", "email", "with no whitespace"),
+            ("my\u{00a0}proj/key", "email", "with no whitespace"),
+            ("my-project/key", "", "non-empty tag value short name"),
+            ("my-project/key", "   ", "non-empty tag value short name"),
+            (
+                "my-project/key",
+                " email ",
+                "leading or trailing whitespace",
+            ),
+            ("my-project/key", "pii/email", "leaf tag value short name"),
+        ];
+        for (key, value, expected) in bad_key_or_value_cases {
+            let yaml =
+                format!("name: email\ndata_governance_tags:\n  key: '{key}'\n  value: '{value}'\n");
+            let err = dbt_yaml::from_str::<ColumnProperties>(&yaml).unwrap_err();
+            assert!(
+                err.to_string().contains(expected),
+                "case ({key:?}, {value:?}) gave unexpected error: {err}"
+            );
+        }
     }
 
     #[test]

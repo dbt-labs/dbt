@@ -6747,56 +6747,17 @@ fn render_bigquery_data_governance_tags_option_entry(
         )
     };
 
-    let mut seen_keys = HashSet::with_capacity(tags.len());
-    let mut tuples = Vec::with_capacity(tags.len());
-    for tag in tags {
-        let mut parts = tag.key.split('/');
-        let first = parts.next().unwrap_or_default();
-        let second = parts.next();
-        let extra = parts.next();
-        let has_ws = tag.key.chars().any(char::is_whitespace);
-        if first.is_empty() || second.is_none_or(str::is_empty) || extra.is_some() || has_ws {
-            return Err(AdapterError::new(
-                AdapterErrorKind::Configuration,
-                format!(
-                    "Invalid `data_governance_tags` key '{}' for column '{}': expected '<parent_id>/<tag_key>' (e.g. 'my-project/data_class' or '123456789/data_class') with no whitespace.",
-                    tag.key, column.name
-                ),
-            ));
-        }
-        if !seen_keys.insert(tag.key.as_str()) {
-            return Err(AdapterError::new(
-                AdapterErrorKind::Configuration,
-                format!(
-                    "Duplicate `data_governance_tags` key '{}' for column '{}': each tag key may only be specified once per column.",
-                    tag.key, column.name
-                ),
-            ));
-        }
-        if tag.value.trim().is_empty() || tag.value.trim() != tag.value {
-            return Err(AdapterError::new(
-                AdapterErrorKind::Configuration,
-                format!(
-                    "Invalid `data_governance_tags` value for key '{}' on column '{}': expected a non-empty tag value short name string without leading or trailing whitespace.",
-                    tag.key, column.name
-                ),
-            ));
-        }
-        if tag.value.contains('/') {
-            return Err(AdapterError::new(
-                AdapterErrorKind::Configuration,
-                format!(
-                    "Invalid `data_governance_tags` value '{}' for key '{}' on column '{}': BigQuery expects the leaf tag value short name (e.g. 'email'), not a hierarchical path.",
-                    tag.value, tag.key, column.name
-                ),
-            ));
-        }
-        tuples.push(format!(
-            "({}, {})",
-            escape_literal(&tag.key),
-            escape_literal(&tag.value)
-        ));
-    }
+    // Key and value formats are validated when the YAML is parsed (`deserialize_data_governance_tags`).
+    let tuples: Vec<String> = tags
+        .iter()
+        .map(|tag| {
+            format!(
+                "({}, {})",
+                escape_literal(&tag.key),
+                escape_literal(&tag.value)
+            )
+        })
+        .collect();
 
     Ok(Some(format!(
         "data_governance_tags=[{}]",
@@ -9290,67 +9251,6 @@ mod tests {
             "unexpected conflict error: {}",
             conflict_err.message()
         );
-
-        // Invalid tag keys.
-        for bad_key in [
-            "no_slash",
-            "a/b/c",
-            "/key",
-            "proj/",
-            "proj/bad key",
-            "p/k\n",
-        ] {
-            let err = adapter
-                .render_raw_columns_constraints(IndexMap::from([make_col(
-                    "email",
-                    "string",
-                    vec![tag(bad_key, "email")],
-                )]))
-                .unwrap_err();
-            assert!(
-                err.message().contains("Invalid `data_governance_tags` key"),
-                "expected invalid key error for {bad_key:?}, got: {}",
-                err.message()
-            );
-        }
-
-        // Duplicate tag keys.
-        let dup_err = adapter
-            .render_raw_columns_constraints(IndexMap::from([make_col(
-                "email",
-                "string",
-                vec![tag("p/data_class", "email"), tag("p/data_class", "ssn")],
-            )]))
-            .unwrap_err();
-        assert!(
-            dup_err
-                .message()
-                .contains("Duplicate `data_governance_tags` key"),
-            "unexpected duplicate error: {}",
-            dup_err.message()
-        );
-
-        // Invalid tag values (blank, leading/trailing whitespace, hierarchical path).
-        for (bad_val, expected) in [
-            ("", "non-empty tag value short name"),
-            ("   ", "non-empty tag value short name"),
-            (" email", "non-empty tag value short name"),
-            ("email ", "non-empty tag value short name"),
-            ("pii/email", "leaf tag value short name"),
-        ] {
-            let err = adapter
-                .render_raw_columns_constraints(IndexMap::from([make_col(
-                    "email",
-                    "string",
-                    vec![tag("p/data_class", bad_val)],
-                )]))
-                .unwrap_err();
-            assert!(
-                err.message().contains(expected),
-                "expected {expected:?} for value {bad_val:?}, got: {}",
-                err.message()
-            );
-        }
     }
 
     #[test]

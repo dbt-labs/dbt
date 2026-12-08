@@ -433,46 +433,11 @@
               {%- endfor -%}
             {%- endif -%}
           {%- endif -%}
+          {#-- Key and value formats are validated when the YAML is parsed. --#}
           {%- set tuples = [] -%}
-          {%- set seen_keys = [] -%}
           {%- for entry in tag_entries -%}
-            {%- if entry is not mapping or (entry | length) != 2 or ('key' not in entry) or ('value' not in entry) -%}
-              {{ exceptions.raise_compiler_error(
-                "Invalid `data_governance_tags` entry for column '" ~ col_name ~ "': expected a mapping with exact keys 'key' and 'value' (e.g. {'key': 'my-project/data_class', 'value': 'email'})."
-              ) }}
-            {%- endif -%}
-            {%- set tag_key = entry['key'] -%}
-            {%- set tag_value = entry['value'] -%}
-            {%- if tag_key is not string -%}
-              {{ exceptions.raise_compiler_error(
-                "Invalid `data_governance_tags` key for column '" ~ col_name ~ "': expected string in '<parent_id>/<tag_key>' format."
-              ) }}
-            {%- endif -%}
-            {%- set parts = tag_key.split('/') -%}
-            {%- set has_ws = (tag_key.split() | join('')) != tag_key -%}
-            {%- if (parts | length) != 2 or (parts[0] | length) == 0 or (parts[1] | length) == 0 or has_ws -%}
-              {{ exceptions.raise_compiler_error(
-                "Invalid `data_governance_tags` key '" ~ tag_key ~ "' for column '" ~ col_name ~ "': expected '<parent_id>/<tag_key>' (e.g. 'my-project/data_class' or '123456789/data_class') with no whitespace."
-              ) }}
-            {%- endif -%}
-            {%- if tag_key in seen_keys -%}
-              {{ exceptions.raise_compiler_error(
-                "Duplicate `data_governance_tags` key '" ~ tag_key ~ "' for column '" ~ col_name ~ "': each tag key may only be specified once per column."
-              ) }}
-            {%- endif -%}
-            {%- do seen_keys.append(tag_key) -%}
-            {%- if tag_value is not string or (tag_value | trim | length) == 0 or (tag_value | trim) != tag_value -%}
-              {{ exceptions.raise_compiler_error(
-                "Invalid `data_governance_tags` value for key '" ~ tag_key ~ "' on column '" ~ col_name ~ "': expected a non-empty tag value short name string without leading or trailing whitespace."
-              ) }}
-            {%- endif -%}
-            {%- if '/' in tag_value -%}
-              {{ exceptions.raise_compiler_error(
-                "Invalid `data_governance_tags` value '" ~ tag_value ~ "' for key '" ~ tag_key ~ "' on column '" ~ col_name ~ "': BigQuery expects the leaf tag value short name (e.g. 'email'), not a hierarchical path."
-              ) }}
-            {%- endif -%}
-            {%- set key_literal = '"' ~ (tag_key | replace('\\', '\\\\') | replace('"', '\\"') | replace('\n', '\\n') | replace('\r', '\\r')) ~ '"' -%}
-            {%- set value_literal = '"' ~ (tag_value | replace('\\', '\\\\') | replace('"', '\\"') | replace('\n', '\\n') | replace('\r', '\\r')) ~ '"' -%}
+            {%- set key_literal = '"' ~ (entry['key'] | replace('\\', '\\\\') | replace('"', '\\"') | replace('\n', '\\n') | replace('\r', '\\r')) ~ '"' -%}
+            {%- set value_literal = '"' ~ (entry['value'] | replace('\\', '\\\\') | replace('"', '\\"') | replace('\n', '\\n') | replace('\r', '\\r')) ~ '"' -%}
             {%- do tuples.append('(' ~ key_literal ~ ', ' ~ value_literal ~ ')') -%}
           {%- endfor -%}
           {#-- ALTER COLUMN cannot reach STRUCT leaves; CREATE TABLE tags them under a contract. --#}

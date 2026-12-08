@@ -428,22 +428,11 @@ fn data_governance_tags_empty_list_or_map_clears_column_tags() {
 
 #[test]
 fn data_governance_tags_escapes_string_literals() {
-    let email = Value::from_serialize(BTreeMap::from([(
-        "data_governance_tags",
-        tag_list(&[("my-project/data_class", "say \"hi\"\\\nline2\r")]),
-    )]));
-    // Use an interior newline/CR so leading/trailing whitespace validation passes.
+    // Interior newline/CR: surrounding whitespace is rejected at parse time.
     let email_interior = Value::from_serialize(BTreeMap::from([(
         "data_governance_tags",
         tag_list(&[("my-project/data_class", "say \"hi\"\\\nline2\rline3")]),
     )]));
-    let err_trailing = render_governance_tags(
-        RelationType::Table,
-        column_dict(BTreeMap::from([("email", email)])),
-    )
-    .expect_err("trailing \\r must fail leading/trailing whitespace validation");
-    assert!(err_trailing.to_string().contains("leading or trailing"));
-
     let rendered = render_governance_tags(
         RelationType::Table,
         column_dict(BTreeMap::from([("email", email_interior)])),
@@ -523,24 +512,7 @@ fn data_governance_tags_rejects_struct_parent_and_skips_nested_dotted_path() {
     .expect("nested dotted field path is left to CREATE TABLE");
     assert!(rendered.trim().is_empty(), "got unexpected SQL: {rendered}");
 
-    // Even though ALTER COLUMN skips dotted paths, invalid keys/values and policy_tags
-    // conflicts on nested fields must still fail upfront.
-    let bad_nested_key = Value::from_serialize(BTreeMap::from([(
-        "data_governance_tags",
-        tag_list(&[("no_slash", "email")]),
-    )]));
-    let err_nested_key = render_governance_tags(
-        RelationType::Table,
-        column_dict(BTreeMap::from([("profile.email", bad_nested_key)])),
-    )
-    .expect_err("invalid tag key on nested column must still fail");
-    assert!(
-        err_nested_key
-            .to_string()
-            .contains("expected '<parent_id>/<tag_key>'"),
-        "unexpected error: {err_nested_key}"
-    );
-
+    // ALTER COLUMN skips dotted paths, but policy_tags conflicts on nested fields still fail upfront.
     let bad_nested_both = Value::from_serialize(BTreeMap::from([
         (
             "policy_tags",
@@ -1085,39 +1057,8 @@ fn data_governance_tags_forwards_multi_entry_list_without_truncation() {
 }
 
 #[test]
-fn data_governance_tags_rejects_invalid_keys_values_shapes_and_duplicates() {
-    let invalid_cases = [
-        ("my-project", "email", "expected '<parent_id>/<tag_key>'"),
-        ("a/b/c", "email", "expected '<parent_id>/<tag_key>'"),
-        ("/key", "email", "expected '<parent_id>/<tag_key>'"),
-        ("proj/", "email", "expected '<parent_id>/<tag_key>'"),
-        ("my proj/key", "email", "with no whitespace"),
-        ("my\u{00a0}proj/key", "email", "with no whitespace"),
-        ("my-project/key", "", "non-empty tag value short name"),
-        ("my-project/key", "   ", "non-empty tag value short name"),
-        (
-            "my-project/key",
-            " email ",
-            "leading or trailing whitespace",
-        ),
-        ("my-project/key", "pii/email", "leaf tag value short name"),
-    ];
-    for (key, value, expected) in invalid_cases {
-        let col = Value::from_serialize(BTreeMap::from([(
-            "data_governance_tags",
-            tag_list(&[(key, value)]),
-        )]));
-        let err = render_governance_tags(
-            RelationType::Table,
-            column_dict(BTreeMap::from([("email", col)])),
-        )
-        .expect_err("invalid tag entry must fail");
-        assert!(
-            err.to_string().contains(expected),
-            "case ({key:?}, {value:?}) gave unexpected error: {err}"
-        );
-    }
-
+fn data_governance_tags_rejects_scalar_value() {
+    // Key/value format, entry shape and duplicates are validated at parse time (dbt-schemas).
     // Scalar top-level value rejected
     let bad_scalar = Value::from_serialize(BTreeMap::from([(
         "data_governance_tags",
@@ -1131,52 +1072,6 @@ fn data_governance_tags_rejects_invalid_keys_values_shapes_and_duplicates() {
     assert!(
         err_scalar.to_string().contains("expected a {'key':"),
         "unexpected error: {err_scalar}"
-    );
-
-    // Malformed entries: non-mapping list element, missing key/value, extra key, arbitrary map
-    let bad_entries = [
-        Value::from_serialize(vec!["my-project/data_class"]),
-        Value::from_serialize(BTreeMap::from([("key", "my-project/data_class")])),
-        Value::from_serialize(BTreeMap::from([("value", "email")])),
-        Value::from_serialize(BTreeMap::from([
-            ("key", "my-project/data_class"),
-            ("value", "email"),
-            ("extra", "nope"),
-        ])),
-        Value::from_serialize(BTreeMap::from([("my-project/data_class", "email")])),
-    ];
-    for bad in bad_entries {
-        let col = Value::from_serialize(BTreeMap::from([("data_governance_tags", bad)]));
-        let err = render_governance_tags(
-            RelationType::Table,
-            column_dict(BTreeMap::from([("email", col)])),
-        )
-        .expect_err("malformed entry must fail");
-        assert!(
-            err.to_string()
-                .contains("expected a mapping with exact keys 'key' and 'value'"),
-            "unexpected error: {err}"
-        );
-    }
-
-    // Duplicate tag keys in a list must be rejected
-    let dup_col = Value::from_serialize(BTreeMap::from([(
-        "data_governance_tags",
-        tag_list(&[
-            ("my-project/data_class", "email"),
-            ("my-project/data_class", "ssn"),
-        ]),
-    )]));
-    let err_dup = render_governance_tags(
-        RelationType::Table,
-        column_dict(BTreeMap::from([("email", dup_col)])),
-    )
-    .expect_err("duplicate tag keys in list must fail");
-    assert!(
-        err_dup
-            .to_string()
-            .contains("Duplicate `data_governance_tags` key 'my-project/data_class'"),
-        "unexpected error: {err_dup}"
     );
 }
 
