@@ -1,3 +1,4 @@
+use dbt_adapter_core::{AdapterType, STATIC_ANALYSIS_SUPPORTED_ADAPTERS};
 use dbt_error::ErrorCode;
 
 use crate::{
@@ -43,6 +44,19 @@ pub fn is_static_analysis_enabled(kind: StaticAnalysisKind) -> bool {
         kind,
         StaticAnalysisKind::Strict | StaticAnalysisKind::On | StaticAnalysisKind::Unsafe
     )
+}
+
+/// The predicate of the default adapter's `static_analysis` gate: whether `adapter_type` has no
+/// static analysis. Postgres is exempt (see the FIXME).
+pub fn adapter_disables_static_analysis(adapter_type: AdapterType) -> bool {
+    // FIXME(serramatutu): there is a bug in Postgres' frontend parser that makes
+    // all our recordings invalid if enable it, but we can't disable it otherwise
+    // the recordings will break too. This line should be removed when we fix the
+    // following for Postgres:
+    // dbt1058: Column 'id' in node 'model.test.a' has a type mismatch. Overriding
+    // 'int' with 'integer'.
+    !STATIC_ANALYSIS_SUPPORTED_ADAPTERS.contains(&adapter_type)
+        && adapter_type != AdapterType::Postgres
 }
 
 #[inline]

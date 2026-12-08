@@ -32,7 +32,9 @@ use blake3::Hasher;
 use chrono::{DateTime, Local, Utc};
 use dbt_common::{
     ErrorCode, FsResult, fs_err,
-    io_args::{FsCommand, resolve_latest_version_pointer_enabled_by_default},
+    io_args::{
+        FsCommand, multi_adapter_enabled, resolve_latest_version_pointer_enabled_by_default,
+    },
     path::DbtPath,
     warn_error_options::WarnErrorOptions,
 };
@@ -310,6 +312,12 @@ impl DbtProfile {
     /// This is the set whose internal macro packages a run needs.
     pub fn adapter_types(&self) -> Vec<AdapterType> {
         self.adapters.keys().copied().collect()
+    }
+
+    /// Whether the run is multi-adapter: several declared adapters and the multi-adapter flag on.
+    /// Reads the flag only when it can matter: it warns on a malformed value at every read.
+    pub fn is_multi_adapter(&self) -> bool {
+        self.adapters.len() > 1 && multi_adapter_enabled()
     }
 
     /// The adapter a node's `+adapter` config selects, if the target declares it.

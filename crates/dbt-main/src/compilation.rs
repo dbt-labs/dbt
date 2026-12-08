@@ -2529,6 +2529,7 @@ fn set_eval_args_threads_and_target(arg: &EvalArgs, dbt_state: &DbtState) -> Eva
             dbt_state.dbt_profile.target.to_string(),
             dbt_state.dbt_profile.threads,
             dbt_state.dbt_profile.default_db_config().adapter_type(),
+            dbt_state.dbt_profile.is_multi_adapter(),
         )
         .build()
 }

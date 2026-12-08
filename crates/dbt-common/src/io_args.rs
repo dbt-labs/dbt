@@ -1,12 +1,13 @@
 use crate::{
-    tracing::dbt_convert::log_level_filter_to_tracing,
+    static_analysis::adapter_disables_static_analysis,
+    tracing::{dbt_convert::log_level_filter_to_tracing, dbt_emit::emit_debug_log_message},
     warn_error_options::{WarnErrorOptions, project_flags_get_value},
 };
 use clap::{
     ValueEnum,
     builder::{BoolishValueParser, TypedValueParser},
 };
-use dbt_adapter_core::{AdapterType, STATIC_ANALYSIS_SUPPORTED_ADAPTERS};
+use dbt_adapter_core::AdapterType;
 use dbt_base::{HashMap, HashSet};
 use dbt_telemetry::NodeType;
 use dbt_yaml::{JsonSchema, Value};
@@ -770,16 +771,21 @@ impl EvalArgsBuilder {
 }
 
 impl EvalArgsBuilder {
-    /// Configure additional arguments
+    /// Configure additional arguments. A multi-adapter run skips the default adapter's
+    /// `static_analysis` gate: each node's adapter decides.
     pub fn with_additional(
         self,
         target: String,
         threads: Option<usize>,
         adapter_type: AdapterType,
+        multi_adapter: bool,
     ) -> Self {
-        self.with_target(target)
-            .with_threads(threads)
-            .disable_static_analysis_if_not_supported(adapter_type)
+        let builder = self.with_target(target).with_threads(threads);
+        if multi_adapter {
+            builder
+        } else {
+            builder.disable_static_analysis_if_not_supported(adapter_type)
+        }
     }
 
     fn with_target(mut self, target: String) -> Self {
@@ -806,30 +812,16 @@ impl EvalArgsBuilder {
         self
     }
 
-    /// Disable the static analysis for a specific adapter if the relevant dialect is unsupported.
-    /// Otherwise, it's a noop
+    /// Sets `static_analysis` off when the default adapter `adapter_type` has no static analysis.
+    /// Otherwise, it's a noop.
     pub fn disable_static_analysis_if_not_supported(mut self, adapter_type: AdapterType) -> Self {
-        let supported = STATIC_ANALYSIS_SUPPORTED_ADAPTERS.contains(&adapter_type);
-
-        // FIXME(serramatutu): there is a bug in Postgres' frontend parser that makes
-        // all our recordings invalid if enable it, but we can't disable it otherwise
-        // the recordings will break too. This line should be removed when we fix the
-        // following for Postgres:
-        // dbt1058: Column 'id' in node 'model.test.a' has a type mismatch. Overriding
-        // 'int' with 'integer'.
-        let skip = adapter_type == AdapterType::Postgres;
-
-        if !supported && !skip {
-            #[cfg(debug_assertions)]
-            {
-                println!(
-                    "debug:warning=static analysis for adapter: {:?} is disabled",
-                    adapter_type
-                );
-            }
+        if adapter_disables_static_analysis(adapter_type) {
+            emit_debug_log_message(format!(
+                "Static analysis is off for nodes on the default adapter '{adapter_type}', which \
+                 it does not support"
+            ));
             self.args.static_analysis = Some(StaticAnalysisKind::Off);
         }
-
         self
     }
 
