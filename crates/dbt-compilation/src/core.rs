@@ -542,7 +542,7 @@ impl DbtLoadedProject {
             build_macro_units(&macros.macros, &io.in_dir),
             dbt_state.vars.clone(),
             dbt_state.cli_vars.clone(),
-            dbt_state.flags_with_user_settings(),
+            dbt_state.flags_with_user_settings().into_values(),
             dbt_state.run_started_at,
             invocation_args,
             dbt_state

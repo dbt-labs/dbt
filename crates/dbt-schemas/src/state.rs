@@ -1,5 +1,6 @@
 use chrono_tz::Tz;
 use dbt_adapter_core::AdapterType;
+use dbt_common::io_args::MANAGE_STATE_ENV;
 use dbt_yaml::Spanned;
 use indexmap::IndexMap;
 use std::{
@@ -610,13 +611,42 @@ impl DbtState {
     }
 
     /// The flags of `user_settings.yml` with the root project's `flags:` over them.
-    pub fn flags_with_user_settings(&self) -> BTreeMap<String, minijinja::Value> {
-        let mut flags = dbt_schemas_core::user_settings::UserSettings::load()
+    pub fn flags_with_user_settings(&self) -> UserFlags {
+        let mut values = dbt_schemas_core::user_settings::UserSettings::load()
             .flags
             .map(crate::schemas::serde::yml_value_to_minijinja_map)
             .unwrap_or_default();
-        flags.extend(self.root_project_flags());
-        flags
+        values.extend(self.root_project_flags());
+        UserFlags {
+            values,
+            manage_state_env: std::env::var_os(MANAGE_STATE_ENV)
+                .is_some_and(|value| !value.to_string_lossy().trim().is_empty()),
+        }
+    }
+}
+
+/// The flags of `user_settings.yml` and the project, and whether `DBT_ENGINE_MANAGE_STATE`
+/// is set. The env var is not one of the values, so Jinja's `flags` does not see it.
+pub struct UserFlags {
+    values: BTreeMap<String, minijinja::Value>,
+    manage_state_env: bool,
+}
+
+impl UserFlags {
+    pub fn user_set(&self, name: &str) -> bool {
+        self.values.contains_key(name) || (name == "manage_state" && self.manage_state_env)
+    }
+
+    pub fn into_values(self) -> BTreeMap<String, minijinja::Value> {
+        self.values
+    }
+}
+
+impl std::ops::Deref for UserFlags {
+    type Target = BTreeMap<String, minijinja::Value>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.values
     }
 }
 

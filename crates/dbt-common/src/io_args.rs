@@ -1536,6 +1536,7 @@ pub enum OptimizeTestsOptions {
 
 pub const SKIP_REDUNDANT_TESTS_ENV: &str = "DBT_ENGINE_SKIP_REDUNDANT_TESTS";
 pub const BATCH_TESTS_ENV: &str = "DBT_ENGINE_BATCH_TESTS";
+pub const MANAGE_STATE_ENV: &str = "DBT_ENGINE_MANAGE_STATE";
 
 pub fn optimize_test_defaults_from_project_flags(
     project_flags: Option<&Value>,
