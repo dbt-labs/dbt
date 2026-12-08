@@ -2144,7 +2144,11 @@ impl AdapterImpl {
         name: &str,
         token: CancellationToken,
     ) -> AdapterResult<Option<bool>> {
-        let duckdb_is_motherduck = |config: &AdapterConfig| -> bool {
+        let adapter_type = self.adapter_type();
+
+        let duckdb_is_motherduck = || -> bool {
+            debug_assert!(matches!(adapter_type, DuckDB));
+            let config = self.engine().get_config();
             matches!(
                 dbt_auth::DuckDbTarget::from_config(config),
                 Ok(dbt_auth::DuckDbTarget::MotherduckBrowserLogin { .. })
@@ -2154,70 +2158,54 @@ impl AdapterImpl {
             )
         };
 
-        // All-platform features.
-        if name == "transactions" {
-            if self.adapter_type() == DuckDB && duckdb_is_motherduck(self.engine().get_config()) {
-                return Ok(Some(false));
-            }
-            if self.adapter_type() == MotherDuck {
-                return Ok(Some(false));
-            }
-            return Ok(Some(true));
-        }
+        let unrecognized_feature_warn = |name: &str| {
+            emit_warn_log_message(
+                ErrorCode::InvalidArgument,
+                format!("Unrecognized feature: {name} for {adapter_type} adapter"),
+            );
+            Ok(None)
+        };
 
-        // platform-specific features.
-        match self.adapter_type() {
-            DuckDB => match name {
-                "motherduck" => Ok(Some(duckdb_is_motherduck(self.engine().get_config()))),
-                _ => {
-                    emit_warn_log_message(
-                        ErrorCode::InvalidArgument,
-                        format!("Unrecognized feature: {name} for {} adapter", DuckDB),
-                    );
-                    Ok(None)
-                }
-            },
-            // FIXME: may be dead code, kept for safety
-            MotherDuck => match name {
-                "motherduck" => Ok(Some(true)),
-                _ => {
-                    emit_warn_log_message(
-                        ErrorCode::InvalidArgument,
-                        format!("Unrecognized feature: {name} for {} adapter", MotherDuck),
-                    );
-                    Ok(None)
-                }
-            },
-            Redshift => match name {
-                "datasharing" => Ok(Some(get_bool_config(
-                    self.engine().as_ref(),
-                    "datasharing",
-                )?)),
-                "drop_without_cascade" => Ok(Some(get_bool_config(
-                    self.engine().as_ref(),
-                    "drop_without_cascade",
-                )?)),
-                _ => {
-                    emit_warn_log_message(
-                        ErrorCode::InvalidArgument,
-                        format!("Unrecognized feature: {name} for {} adapter", Redshift),
-                    );
-                    Ok(None)
-                }
-            },
-            Databricks => {
+        match (name, adapter_type) {
+            // -- "motherduck"
+            ("motherduck", DuckDB) => {
+                let is_motherduck = duckdb_is_motherduck();
+                Ok(Some(is_motherduck))
+            }
+            ("motherduck", MotherDuck) => Ok(Some(true)),
+            ("motherduck", _) => Ok(Some(false)),
+
+            // -- "transactions"
+            ("transactions", MotherDuck) => {
+                // MotherDuck doesn't support transactions (as an adapter and as a DuckDB variant).
+                Ok(Some(false))
+            }
+            ("transactions", DuckDB) => {
+                let transactions = !duckdb_is_motherduck();
+                Ok(Some(transactions))
+            }
+            ("transactions", _) => {
+                // Not necessarily correct, but assume "transactions" are supported for every
+                // other adapter. Not necessarily correct, but it's unusual for non-DuckDB
+                // projects to probe for "transactions" support.
+                Ok(Some(true))
+            }
+
+            // -- Redshift-only features
+            ("datasharing" | "drop_without_cascade", Redshift) => {
+                let enabled = get_bool_config(self.engine().as_ref(), name)?;
+                Ok(Some(enabled))
+            }
+
+            // -- Databricks: every other name is a DBR capability
+            (_, Databricks) => {
                 let mut conn =
                     self.borrow_tlocal_connection(Some(state), node_id_from_state(state))?;
                 let has_capability = self.has_dbr_capability(state, &mut conn, name, token)?;
                 Ok(Some(has_capability))
             }
-            adapter_type => {
-                emit_warn_log_message(
-                    ErrorCode::InvalidArgument,
-                    format!("Unrecognized feature: {name} for {adapter_type} adapter"),
-                );
-                Ok(None)
-            }
+
+            _ => unrecognized_feature_warn(name),
         }
     }
 
