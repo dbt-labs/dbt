@@ -1421,6 +1421,8 @@ fn check_upstreams_reachable(
             upstream_is_catalog_reachable(up, catalogs, default_adapter)
         } else if let Some(seed) = nodes.seeds.get(upstream_id) {
             seed_upstream_is_catalog_reachable(seed, catalogs)
+        } else if let Some(snapshot) = nodes.snapshots.get(upstream_id) {
+            Ok(snapshot.node_adapter() == AdapterType::LakeCompute)
         } else {
             Ok(false)
         }?;
@@ -2579,6 +2581,34 @@ catalogs:
             assert!(
                 check_compute_platform_upstreams(&nodes, available, AdapterType::Bigquery).is_err()
             );
+        }
+    }
+
+    #[test]
+    fn check_compute_platform_upstreams_accepts_a_lakecompute_snapshot() {
+        use super::check_compute_platform_upstreams;
+        use dbt_adapter_core::AdapterType;
+        use dbt_schemas::schemas::{DbtModel, DbtSnapshot, Nodes};
+        use std::sync::Arc;
+
+        for (snapshot_adapter, accepted) in [
+            (AdapterType::LakeCompute, true),
+            (AdapterType::Snowflake, false),
+        ] {
+            let mut parent = DbtSnapshot::default();
+            parent.__base_attr__.adapter = snapshot_adapter;
+            let mut child = DbtModel::default();
+            child.__base_attr__.adapter = AdapterType::LakeCompute;
+            child.__base_attr__.depends_on.nodes = vec!["snapshot.test.parent".into()];
+            let mut nodes = Nodes::default();
+            nodes
+                .snapshots
+                .insert("snapshot.test.parent".into(), Arc::new(parent));
+            nodes
+                .models
+                .insert("model.test.child".into(), Arc::new(child));
+            let result = check_compute_platform_upstreams(&nodes, None, AdapterType::LakeCompute);
+            assert_eq!(result.is_ok(), accepted, "{snapshot_adapter:?}");
         }
     }
 
