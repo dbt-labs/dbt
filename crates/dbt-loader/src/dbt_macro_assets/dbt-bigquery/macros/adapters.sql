@@ -213,10 +213,6 @@
 
 {#-- Handle both relation and column level documentation #}
 {% macro bigquery__persist_docs(relation, model, for_relation, for_columns) -%}
-  {{ bigquery__persist_docs_impl(relation, model, for_relation, for_columns, true) }}
-{% endmacro %}
-
-{% macro bigquery__persist_docs_impl(relation, model, for_relation, for_columns, table_rebuilt=true) -%}
   {% if for_columns and dbt_version is defined and dbt_version.startswith('2.') and relation.type != 'table' %}
     {% do bigquery__validate_no_data_governance_tags_on_non_table(relation, model) %}
   {% endif %}
@@ -263,21 +259,10 @@
           {% set contract_cfg = config.get('contract', none) %}
           {% set contract_enforced = contract_cfg is defined and contract_cfg is not none and contract_cfg.enforced %}
           {% set is_sql_model = (model['language'] if (model is mapping and ('language' in model) and model['language'] is not none) else 'sql') == 'sql' %}
-          {% set nested_contract_ddl_applied = contract_enforced and is_sql_model and table_rebuilt %}
-          {% if has_non_empty_tags %}
-            {% if not nested_contract_ddl_applied %}
-              {% if not is_sql_model %}
-                {% do exceptions.warn("Column '" ~ col_name ~ "' in " ~ relation ~ ": `data_governance_tags` on a nested STRUCT field are not supported for Python models and were not applied.") %}
-              {% elif contract_enforced and not table_rebuilt %}
-                {% do exceptions.warn("Column '" ~ col_name ~ "' in " ~ relation ~ ": `data_governance_tags` on a nested STRUCT field are not updated during an incremental run (BigQuery ALTER COLUMN DDL does not support nested fields); run with `--full-refresh` to apply nested tag changes.") %}
-              {% else %}
-                {% do exceptions.warn("Column '" ~ col_name ~ "' in " ~ relation ~ ": `data_governance_tags` on a nested STRUCT field require an enforced contract and were not applied.") %}
-              {% endif %}
-            {% endif %}
-          {% elif is_explicit_clear %}
-            {% if not nested_contract_ddl_applied %}
-              {% do exceptions.warn("Column '" ~ col_name ~ "' in " ~ relation ~ ": clearing `data_governance_tags` on a nested STRUCT field is not supported via ALTER COLUMN DDL; rebuild the table with an enforced contract to remove nested tags.") %}
-            {% endif %}
+          {#-- ALTER COLUMN cannot reach STRUCT leaves: only CREATE TABLE under an enforced contract
+               sets or clears them, so changes on incremental models apply on --full-refresh. --#}
+          {% if not (contract_enforced and is_sql_model) %}
+            {% do exceptions.warn("Column '" ~ col_name ~ "' in " ~ relation ~ ": `data_governance_tags` on a nested STRUCT field require an enforced contract on a SQL model (they are set by CREATE TABLE) and were not applied.") %}
           {% endif %}
         {% endif %}
         {% set ns = namespace(has_pt=false, has_explicit_pt_clear=false) %}

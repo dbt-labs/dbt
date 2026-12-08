@@ -654,125 +654,95 @@ fn data_governance_tags_persist_docs_warns_nested_without_enforced_contract() {
 }
 
 #[test]
-fn data_governance_tags_persist_docs_contract_enforced_table_rebuild_vs_incremental() {
-    for (table_rebuilt, expr) in [
-        (
-            true,
-            "{{ bigquery__persist_docs(relation, model, false, true) }}",
-        ),
-        (
-            false,
-            "{{ bigquery__persist_docs_impl(relation, model, false, true, false) }}",
-        ),
-    ] {
-        let exceptions = Arc::new(MockJinjaObject::new());
-        exceptions.on("warn", |_| Ok(Value::UNDEFINED));
+fn data_governance_tags_persist_docs_contract_enforced_nested_no_warning() {
+    // Same on incremental runs: nested changes apply on --full-refresh, without a warning.
+    let exceptions = Arc::new(MockJinjaObject::new());
+    exceptions.on("warn", |_| Ok(Value::UNDEFINED));
 
-        let harness = MacroTestHarness::for_adapter(AdapterType::Bigquery)
-            .load_all_macros()
-            .with_stub_functions()
-            .with_global("exceptions", Value::from_dyn_object(exceptions.clone()))
-            .build()
-            .expect("harness should build");
+    let harness = MacroTestHarness::for_adapter(AdapterType::Bigquery)
+        .load_all_macros()
+        .with_stub_functions()
+        .with_global("exceptions", Value::from_dyn_object(exceptions.clone()))
+        .build()
+        .expect("harness should build");
 
-        let config = Arc::new(MockJinjaObject::new());
-        config.on("persist_relation_docs", |_| Ok(Value::from(false)));
-        config.on("persist_column_docs", |_| Ok(Value::from(true)));
-        config.on("get", |args| {
-            let key = args.first().and_then(|v| v.as_str());
-            match key {
-                Some("contract") => Ok(Value::from_serialize(BTreeMap::from([(
-                    "enforced".to_string(),
-                    Value::from(true),
-                )]))),
-                _ => Ok(args.get(1).cloned().unwrap_or(Value::UNDEFINED)),
-            }
-        });
-
-        harness.mock().on("get_columns_in_relation", |_| {
-            Ok(Value::from(vec![mock_bq_column(&[
-                "profile.work_email",
-                "profile.old_email",
-            ])]))
-        });
-        harness
-            .mock()
-            .on("update_columns", |_| Ok(Value::UNDEFINED));
-        harness.mock().on("execute", |_| {
-            Ok(Value::from_serialize(("SUCCESS", Vec::<Value>::new())))
-        });
-
-        let model = Value::from_serialize(BTreeMap::from([(
-            "columns",
-            column_dict(BTreeMap::from([
-                (
-                    "profile.work_email",
-                    Value::from_serialize(BTreeMap::from([(
-                        "data_governance_tags",
-                        tag_list(&[("my-project/data_class", "work")]),
-                    )])),
-                ),
-                (
-                    "profile.old_email",
-                    Value::from_serialize(BTreeMap::from([(
-                        "data_governance_tags",
-                        tag_list(&[]),
-                    )])),
-                ),
-            ])),
-        )]));
-        let relation = harness.relation(
-            "test-db",
-            "test_schema",
-            "customers",
-            Some(RelationType::Table),
-        );
-        let ctx = BTreeMap::from([
-            (
-                "relation".to_string(),
-                RelationObject::new(relation).into_value(),
-            ),
-            ("model".to_string(), model),
-            ("config".to_string(), Value::from_dyn_object(config)),
-            ("dbt_version".to_string(), Value::from("2.0.0")),
-            ("execute".to_string(), Value::from(true)),
-        ]);
-
-        harness
-            .render(expr, ctx)
-            .expect("persist_docs should succeed");
-
-        let exception_calls = exceptions.observed_calls();
-        let warnings: Vec<String> = exception_calls
-            .to("warn")
-            .map(|c| c.args[0].to_string())
-            .collect();
-        if table_rebuilt {
-            assert!(
-                warnings.is_empty(),
-                "contracted table rebuild already applied/cleared nested tags; expected 0 warnings, got: {warnings:?}"
-            );
-        } else {
-            assert_eq!(
-                warnings.len(),
-                2,
-                "expected 2 warnings on incremental update, got: {warnings:?}"
-            );
-            assert!(
-                warnings
-                    .iter()
-                    .any(|m| { m.contains("profile.work_email") && m.contains("incremental run") }),
-                "expected incremental nested tag warning, got: {warnings:?}"
-            );
-            assert!(
-                warnings.iter().any(|m| {
-                    m.contains("profile.old_email") && m.contains("clearing `data_governance_tags`")
-                }),
-                "expected nested clear warning, got: {warnings:?}"
-            );
+    let config = Arc::new(MockJinjaObject::new());
+    config.on("persist_relation_docs", |_| Ok(Value::from(false)));
+    config.on("persist_column_docs", |_| Ok(Value::from(true)));
+    config.on("get", |args| {
+        let key = args.first().and_then(|v| v.as_str());
+        match key {
+            Some("contract") => Ok(Value::from_serialize(BTreeMap::from([(
+                "enforced".to_string(),
+                Value::from(true),
+            )]))),
+            _ => Ok(args.get(1).cloned().unwrap_or(Value::UNDEFINED)),
         }
-        harness.mock().observed_calls().assert_not_called("execute");
-    }
+    });
+
+    harness.mock().on("get_columns_in_relation", |_| {
+        Ok(Value::from(vec![mock_bq_column(&[
+            "profile.work_email",
+            "profile.old_email",
+        ])]))
+    });
+    harness
+        .mock()
+        .on("update_columns", |_| Ok(Value::UNDEFINED));
+    harness.mock().on("execute", |_| {
+        Ok(Value::from_serialize(("SUCCESS", Vec::<Value>::new())))
+    });
+
+    let model = Value::from_serialize(BTreeMap::from([(
+        "columns",
+        column_dict(BTreeMap::from([
+            (
+                "profile.work_email",
+                Value::from_serialize(BTreeMap::from([(
+                    "data_governance_tags",
+                    tag_list(&[("my-project/data_class", "work")]),
+                )])),
+            ),
+            (
+                "profile.old_email",
+                Value::from_serialize(BTreeMap::from([("data_governance_tags", tag_list(&[]))])),
+            ),
+        ])),
+    )]));
+    let relation = harness.relation(
+        "test-db",
+        "test_schema",
+        "customers",
+        Some(RelationType::Table),
+    );
+    let ctx = BTreeMap::from([
+        (
+            "relation".to_string(),
+            RelationObject::new(relation).into_value(),
+        ),
+        ("model".to_string(), model),
+        ("config".to_string(), Value::from_dyn_object(config)),
+        ("dbt_version".to_string(), Value::from("2.0.0")),
+        ("execute".to_string(), Value::from(true)),
+    ]);
+
+    harness
+        .render(
+            "{{ bigquery__persist_docs(relation, model, false, true) }}",
+            ctx,
+        )
+        .expect("persist_docs should succeed");
+
+    let exception_calls = exceptions.observed_calls();
+    let warnings: Vec<String> = exception_calls
+        .to("warn")
+        .map(|c| c.args[0].to_string())
+        .collect();
+    assert!(
+        warnings.is_empty(),
+        "nested tags are set by CREATE TABLE under a contract; expected 0 warnings, got: {warnings:?}"
+    );
+    harness.mock().observed_calls().assert_not_called("execute");
 }
 
 #[test]
@@ -1501,7 +1471,7 @@ fn data_governance_tags_persist_docs_python_model_warns_even_with_contract() {
         .collect();
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(
-        warnings[0].contains("profile.work_email") && warnings[0].contains("Python models"),
+        warnings[0].contains("profile.work_email") && warnings[0].contains("SQL model"),
         "expected Python nested DGT warning, got: {:?}",
         warnings[0]
     );

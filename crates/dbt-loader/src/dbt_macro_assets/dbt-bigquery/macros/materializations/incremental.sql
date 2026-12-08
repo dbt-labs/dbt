@@ -97,7 +97,6 @@
 
   {{ run_hooks(pre_hooks) }}
 
-  {% set rebuild_ns = namespace(table_rebuilt=true) %}
   {% if partition_by.copy_partitions is true and strategy not in ['insert_overwrite', 'microbatch'] %} {#-- We can't copy partitions with merge strategy --#}
         {% set wrong_strategy_msg -%}
         The 'copy_partitions' option requires the 'incremental_strategy' option to be set to 'insert_overwrite' or 'microbatch'.
@@ -129,7 +128,6 @@
       {%- endcall -%}
 
   {% else %}
-    {% set rebuild_ns.table_rebuilt = false %}
     {%- if language == 'python' and strategy == 'insert_overwrite' -%}
       {#-- This lets us move forward assuming no python will be directly templated into a query --#}
       {%- set python_unsupported_msg -%}
@@ -175,11 +173,7 @@
   {% set should_revoke = should_revoke(existing_relation, full_refresh_mode) %}
   {% do apply_grants(target_relation, grant_config, should_revoke) %}
 
-  {% if not rebuild_ns.table_rebuilt and dbt_version is defined and dbt_version.startswith('2.') %}
-    {% do bigquery__persist_docs_impl(target_relation, model, true, true, false) %}
-  {% else %}
-    {% do persist_docs(target_relation, model) %}
-  {% endif %}
+  {% do persist_docs(target_relation, model) %}
 
   {%- if tmp_relation_exists -%}
     {{ adapter.drop_relation(tmp_relation) }}
