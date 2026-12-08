@@ -2,6 +2,7 @@
 
 #![allow(clippy::let_and_return)]
 #![allow(clippy::single_match)]
+#![allow(clippy::too_many_arguments)]
 
 use dbt_common::ErrorCode;
 
