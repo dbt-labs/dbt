@@ -486,26 +486,34 @@ impl GraphBuilder {
                 Some(TP::Analyze)
             };
 
-            if let Some(phase_to_dep) = maybe_phase_to_dep {
+            let fallback_to_render =
+                !phases.contains(&TP::Run) && buckets.in_off_closure(unique_id);
+            if maybe_phase_to_dep.is_some() || fallback_to_render {
                 if let Some(deps) = schedule.deps.get(unique_id) {
                     for dep in deps {
                         // An overlapping source has no Run task; the seed that materializes it
                         // does, so wait on the seed instead.
-                        let dep = if phase_to_dep == TP::Run {
-                            overlapping_seeds.get(dep).unwrap_or(dep)
-                        } else {
-                            dep
-                        };
-                        if let Some(dep_phases) = node_to_phases.get(dep)
-                        && dep_phases.contains(&phase_to_dep)
-                        // Never depend on baseline analyze
-                        && (phase_to_dep == TP::Run || !
-                            buckets.in_baseline_closure(dep))
-                        {
-                            let maybe_from_idx = match phase_to_dep {
-                                TP::Run => runnable_node_index_map.get(dep),
-                                TP::Analyze => analyzeable_node_index_map.get(dep),
-                                _ => unreachable!("Unexpected phase: {}", phase_to_dep),
+                        let dep =
+                            if maybe_phase_to_dep == Some(TP::Run) && phases.contains(&TP::Run) {
+                                overlapping_seeds.get(dep).unwrap_or(dep)
+                            } else {
+                                dep
+                            };
+                        if let Some(dep_phases) = node_to_phases.get(dep) {
+                            let maybe_from_idx = if let Some(phase_to_dep) = maybe_phase_to_dep
+                                && dep_phases.contains(&phase_to_dep)
+                                // Never depend on baseline analyze
+                                && (phase_to_dep == TP::Run || !buckets.in_baseline_closure(dep))
+                            {
+                                match phase_to_dep {
+                                    TP::Run => runnable_node_index_map.get(dep),
+                                    TP::Analyze => analyzeable_node_index_map.get(dep),
+                                    _ => unreachable!("Unexpected phase: {}", phase_to_dep),
+                                }
+                            } else if fallback_to_render && dep_phases.contains(&TP::Render) {
+                                node_indices.get(&(TP::Render, dep.clone()))
+                            } else {
+                                None
                             };
                             if let (Some(&from_idx), Some(&render_idx)) = (
                                 maybe_from_idx,
