@@ -37,6 +37,75 @@ fn trim_leading_sql_comments(mut sql: &str) -> &str {
     }
 }
 
+/// Return true when a CTE's main statement is a SELECT with no data-modifying CTE
+fn is_read_only_cte_sql(sql: &str, _adapter_type: AdapterType) -> bool {
+    let mut tokenizer = Tokenizer::new_skipping_comments(sql);
+    let Some(Token::Word(first)) = tokenizer.next() else {
+        return false;
+    };
+    if !first.eq_ignore_ascii_case("WITH") {
+        return false;
+    }
+    let mut token = tokenizer.next();
+    if matches!(&token, Some(Token::Word(word)) if word.eq_ignore_ascii_case("RECURSIVE")) {
+        token = tokenizer.next();
+    }
+    loop {
+        // Each CTE is `name [(column, ...)] AS (body)`.
+        if !matches!(token, Some(Token::Word(_))) {
+            return false;
+        }
+        token = tokenizer.next();
+        if matches!(token, Some(Token::LParen)) {
+            loop {
+                match tokenizer.next() {
+                    Some(Token::RParen) => break,
+                    Some(Token::Word(_) | Token::Comma) => {}
+                    _ => return false,
+                }
+            }
+            token = tokenizer.next();
+        }
+        if !matches!(&token, Some(Token::Word(word)) if word.eq_ignore_ascii_case("AS"))
+            || !matches!(tokenizer.next(), Some(Token::LParen))
+        {
+            return false;
+        }
+        token = tokenizer.next();
+        // A body that starts with a nested WITH can end in DML (Postgres), so
+        // it stays a write too.
+        if matches!(&token, Some(Token::Word(word)) if ["INSERT", "UPDATE", "DELETE", "MERGE", "WITH"].iter().any(|keyword| word.eq_ignore_ascii_case(keyword)))
+        {
+            return false;
+        }
+
+        // The first body token is already read. Count it too, for example the
+        // `(` in `as ((select 1) union all (select 2))`.
+        let mut depth = 1usize;
+        loop {
+            let Some(current) = token else {
+                return false;
+            };
+            token = tokenizer.next();
+            match current {
+                Token::LParen => depth += 1,
+                Token::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        match token {
+            Some(Token::Comma) => token = tokenizer.next(),
+            Some(Token::Word(word)) => return word.eq_ignore_ascii_case("SELECT"),
+            _ => return false,
+        }
+    }
+}
+
 const CLICKHOUSE_READ_KEYWORDS: [&str; 10] = [
     "SELECT", "WITH", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "EXISTS", "CHECK", "WATCH", "KILL",
 ];
@@ -88,9 +157,30 @@ pub fn is_update_statement(sql: &str, adapter_type: AdapterType) -> bool {
     }
 }
 
+/// Returns true if the SQL string is read-only and cannot mutate DB state, include CTEs
+pub fn is_readonly_statement(sql: &str, adapter_type: AdapterType) -> bool {
+    // Only check the first 8 chars to keep this O(1) for non-CTE SQL.
+    let prefix: String = sql
+        .trim()
+        .chars()
+        .take(8)
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if prefix.starts_with("WITH") {
+        return !["\\", "$", "//", "'''", "\"\"\""]
+            .iter()
+            .any(|syntax| sql.contains(syntax))
+            && is_read_only_cte_sql(sql, adapter_type);
+    }
+    prefix.starts_with("SELECT")
+        || prefix.starts_with("SHOW")
+        || prefix.starts_with("EXPLAIN")
+        || prefix.starts_with("DESCRIBE")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{clean_sql, is_update_statement};
+    use super::{clean_sql, is_readonly_statement, is_update_statement};
     use dbt_adapter_core::AdapterType;
 
     #[test]
@@ -248,6 +338,52 @@ mod tests {
                 "INSERT INTO t VALUES (1)",
                 adapter_type
             ));
+        }
+    }
+
+    #[test]
+    fn test_read_only_sql_classifies_ctes_and_plain_select() {
+        for sql in [
+            "select * from tables",
+            "select 'C:\\' as p",
+            "with tables as (select * from information_schema.tables) select * from tables",
+            " WITH tables as (select 1) select * from tables",
+            "with a as ((select 1) union all (select 2)) select * from a",
+            "with a as (/* ) */ select 1 -- )\n), b as (select 2) select * from a, b",
+            "with tables as (select * from information_schema.tables where (table_schema = 'x) as')), columns as (select column_name from information_schema.columns where table_schema = 'x' and column_name = 'as)') select * from tables join columns using (table_schema)",
+            "with recursive numbers (n) as (select 1 union all select n + 1 from numbers where n < 2) select * from numbers",
+            "with cte(\"as\") as (select 'as)' as \"as\") select \"as\" from cte",
+        ] {
+            assert!(is_readonly_statement(sql, AdapterType::Snowflake), "{sql}");
+        }
+
+        for sql in [
+            "with rows_to_delete as (select id from t) delete from t where id in (select id from rows_to_delete)",
+            "with rows_to_insert as (select 1 as id) insert into t select id from rows_to_insert",
+            "with rows_to_update as (select id from t) update t set x = 1",
+            "with rows_to_merge as (select id from s) merge into t using rows_to_merge on t.id = rows_to_merge.id when matched then update set x = 1",
+            "with deleted as (delete from t returning *) select count(*) from deleted",
+            "create table t as with rows as (select 1) select * from rows",
+            "with a as ((select 1) union all (select 2)) delete from t",
+            // A nested WITH body can end in DML, so any nested WITH body is a write.
+            "with d as (with x as (select 1) delete from t where id in (select * from x) returning *) select * from d",
+            "with d as (with x as (select 1) insert into t select * from x returning *) select * from d",
+            "with d as (with x as (select 1) select * from x) select * from d",
+            // A CTE needs AS after its name and optional column list.
+            "with t (select 1) insert into x with u as (select 2) select * from u",
+            "with t as materialized (select 1) select * from t",
+            // The tokenizer does not know these strings or comments, so it would see a SELECT.
+            "with a as (select 'x\\' ) select 1 --') delete from t",
+            "with a as (select $$ ) select 1 $$) delete from t",
+            "with a as (select $q$ ) select 1 $q$) delete from t",
+            "with a as (select 1 // ) select 1\n) delete from t",
+            "with a as (select '''it's ) select 1 --''') delete from t",
+            // Leading comments are not trimmed.
+            "/* c */ select 1",
+            "-- c\nshow parameters",
+            "/* catalog probe */ with tables as (select 1) select * from tables",
+        ] {
+            assert!(!is_readonly_statement(sql, AdapterType::Snowflake), "{sql}");
         }
     }
 }

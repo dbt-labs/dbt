@@ -197,6 +197,12 @@ pub enum ErrorCode {
     /// the body), and analysis could not bind its body to infer one, so calls
     /// to it cannot be typed.
     FunctionReturnTypeNotInferred = 1167,
+    /// Selected nodes on a non-default adapter without static analysis, and their downstream
+    /// nodes, are off.
+    StaticAnalysisUnsupportedAdapter = 1171,
+    /// A BigQuery non-JavaScript function sets `external_libraries`, which dbt only applies to
+    /// BigQuery JavaScript functions, so the setting is ignored.
+    FunctionExternalLibrariesIgnored = 1172,
 
     // Network/HTTP [1200–1249]
     NetworkError = 1200,
@@ -244,6 +250,7 @@ pub enum ErrorCode {
     BridgeConfig = 1318,
     /// The Bridge service failed internally (SQLSTATE `XXR*`).
     BridgeInternal = 1319,
+    BigqueryTimeoutSecondsNotEnforced = 1320,
 
     // Execution/runtime [1400–1449]
     PlannerFailed = 1400,
@@ -274,6 +281,16 @@ pub enum ErrorCode {
     /// no longer matched the owner that ran it; a reclaim already overwrote
     /// it, so the write would have clobbered the new owner's own result.
     StateStopRejected = 1414,
+    /// A NO-OP's post-hook modified the target table, but the stored
+    /// last-modified was not refreshed because the node has a lag tolerance;
+    /// the node will be rebuilt on the next run.
+    StatePostHookSkippedMetadataUpdate = 1415,
+    /// dbt State stopped being called for the rest of the run after several
+    /// consecutive failed requests (timeouts or an unreachable service).
+    StateServiceUnavailable = 1416,
+    /// dbt State could not list the files of a Snowflake stage that a model
+    /// reads, so the stage is treated as modified.
+    StateStageListFailed = 1421,
     /// A unit test running under local compute calls a project function that
     /// local compute cannot execute (a non-SQL language, a non-scalar kind,
     /// overloads, or dependencies on other functions or relations).
@@ -487,12 +504,18 @@ pub enum ErrorCode {
     /// A column whose relation `--infer-schemas` inferred matches more than one
     /// candidate relation, so column lineage through it is incomplete.
     AmbiguousInferredColumn = 3501,
+    /// Column lineage has no rule for a plan node or expression in a node's plan, so that
+    /// node gets no lineage.
+    UnsupportedLineagePlan = 3502,
 
     // --------------------------------------------------------------------------------------------
     // SQL frontend library
     /// The SQL frontend library could not be loaded, or does not speak a
     /// protocol this dbt does.
     FrontendLibraryUnavailable = 3600,
+    /// The settings ask to call the SQL frontend directly, and this dbt is
+    /// built without it: it reaches the frontend only through the library.
+    FrontendNotLinked = 3601,
 
     InvalidDialect = 8998,
     RuntimeError = 8999,
@@ -804,6 +827,14 @@ mod tests {
     }
 
     #[test]
+    fn state_service_unavailable_renders_name_and_code() {
+        assert_eq!(
+            ErrorCode::StateServiceUnavailable.name_and_code(),
+            "StateServiceUnavailable (dbt1416)"
+        );
+    }
+
+    #[test]
     fn state_stop_rejected_renders_name_and_code() {
         assert_eq!(
             ErrorCode::StateStopRejected.name_and_code(),
@@ -812,10 +843,34 @@ mod tests {
     }
 
     #[test]
+    fn state_post_hook_skipped_metadata_update_renders_name_and_code() {
+        assert_eq!(
+            ErrorCode::StatePostHookSkippedMetadataUpdate.name_and_code(),
+            "StatePostHookSkippedMetadataUpdate (dbt1415)"
+        );
+    }
+
+    #[test]
+    fn state_stage_list_failed_renders_name_and_code() {
+        assert_eq!(
+            ErrorCode::StateStageListFailed.name_and_code(),
+            "StateStageListFailed (dbt1421)"
+        );
+    }
+
+    #[test]
     fn function_return_type_not_inferred_renders_name_and_code() {
         assert_eq!(
             ErrorCode::FunctionReturnTypeNotInferred.name_and_code(),
             "FunctionReturnTypeNotInferred (dbt1167)"
+        );
+    }
+
+    #[test]
+    fn function_external_libraries_ignored_renders_name_and_code() {
+        assert_eq!(
+            ErrorCode::FunctionExternalLibrariesIgnored.name_and_code(),
+            "FunctionExternalLibrariesIgnored (dbt1172)"
         );
     }
 

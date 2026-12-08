@@ -68,6 +68,19 @@ async fn adapters_snowflake_repros_seed_empty_column() -> FsResult<()> {
     .await
 }
 
+/// From https://github.com/dbt-labs/dbt/issues/16519
+/// The second run inserts into the existing table, so its row counts must be reported.
+/// A `create table as` reports the rows it wrote, and one that writes none reports no count.
+#[dbt_runtime::test]
+async fn adapters_snowflake_repros_rows_affected() -> FsResult<()> {
+    run_fs_record_replay_snowflake(
+        current_function_name!(),
+        "tests/data/repros/snowflake_rows_affected",
+        &["run", "run"],
+    )
+    .await
+}
+
 #[dbt_runtime::test]
 async fn adapters_snowflake_repros_snowflake_incremental_transient() -> FsResult<()> {
     run_fs_record_replay_snowflake(
@@ -268,6 +281,26 @@ async fn snowflake_insert_overwrite_contract_column_order() -> FsResult<()> {
         current_function_name!(),
         "tests/data/repros/snowflake_insert_overwrite_contract_column_order",
         &["run", "run"],
+    )
+    .await
+}
+
+/// From https://github.com/dbt-labs/dbt/issues/17282
+/// `run_query` returned wrong TIMESTAMP_NTZ values for scales other than 0, 3,
+/// 6 and 9 (scale 7 came back in the year 2538). `probe_ts` logs the values
+/// `run_query` returns for TIMESTAMP_NTZ, TIMESTAMP_LTZ and TIMESTAMP_TZ of
+/// every scale, next to Snowflake's own rendering of the NTZ value, and
+/// `probe_time` does the same for TIME.
+#[dbt_runtime::test]
+async fn snowflake_timestamp_scales() -> FsResult<()> {
+    run_fs_record_replay_snowflake(
+        current_function_name!(),
+        "tests/data/repros/snowflake_timestamp_scales",
+        &[
+            "build",
+            "run-operation probe_ts",
+            "run-operation probe_time",
+        ],
     )
     .await
 }

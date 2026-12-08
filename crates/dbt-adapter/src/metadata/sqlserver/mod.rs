@@ -18,12 +18,12 @@ use dbt_adbc::QueryCtx;
 use dbt_common::cancellation::CancellationToken;
 use dbt_common::{AdapterError, AdapterErrorKind, Cancellable};
 use dbt_common::{AdapterResult, AsyncAdapterResult};
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::legacy_catalog::{CatalogNodeStats, TableMetadata};
 use dbt_schemas::schemas::{
     legacy_catalog::{CatalogTable, ColumnMetadata},
     relations::base::{BaseRelation, RelationPattern},
 };
+use dbt_schemas_core::dbt_types::RelationType;
 use minijinja::State;
 use regex::Regex;
 use std::collections::HashMap;
@@ -207,7 +207,10 @@ fn quoted_database(relation: &dyn BaseRelation) -> AdapterResult<String> {
             "SQL Server relations require a database to build a three-part name",
         ));
     }
-    Ok(relation.quoted(&database))
+    Ok(relation
+        .quoted(&database)
+        .display(relation.adapter_type())
+        .to_string())
 }
 
 pub fn list_relations(

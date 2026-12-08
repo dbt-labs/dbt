@@ -1154,6 +1154,8 @@ fn infer_unit_test_expected_schema(
     {% do run_query(get_create_table_as_sql(True, temp_relation, get_empty_subquery_sql(sql, select_sql_header))) %}
     {%- set columns_in_relation = adapter.get_columns_in_relation(temp_relation) -%}
     {% do adapter.drop_relation(temp_relation) %}
+    {# DIVERGENCE: commit the drop before the render phase ends; end_node_transaction rolls back an open transaction (https://github.com/dbt-labs/dbt/issues/16499) #}
+    {% do adapter.commit() %}
     {{ return(columns_in_relation) }}
 {%- endmacro %}"#
     };
@@ -2498,10 +2500,16 @@ fn render_unit_test(
     let actual_table = format!("{model_alias}_actual");
     let fqn_actual = format_fqn(type_ops, &model_catalog, &model_schema, &actual_table);
 
+    // A terminal `;` would land inside `<model>_actual as ( ... )` (databricks/dbt-databricks#1729).
+    // The model's source is rendered as part of the whole query, so a `;` written in the source or
+    // produced by a macro only appears after rendering. Mark where the source ends, so the `;`
+    // can be stripped from the rendered query.
+    let actual_sql = format!("{raw_sql}{TESTED_MODEL_END_MARKER}");
+    // SQL Server additionally brackets the model so its own CTEs can be lifted out of this CTE.
     let actual_sql = if adapter_type == AdapterType::SqlServer {
-        sqlserver::mark_model(&raw_sql)
+        sqlserver::mark_model(&actual_sql)
     } else {
-        raw_sql
+        actual_sql
     };
     subqueries.push((fqn_actual.clone(), actual_sql));
 
@@ -2599,6 +2607,8 @@ WITH
         .rendering_listener_factory
         .drain_macro_spans(original_file_path);
 
+    let rendered_sql = strip_tested_model_terminator(rendered_sql, adapter_type);
+
     // todo: use Jinja to render all refs, here we just replace the fqns with the actual values
     let rendered_sql =
         replace_subquery_refs_with_cte_names(adapter_type, type_ops, rendered_sql, &subqueries);
@@ -2634,6 +2644,29 @@ WITH
         },
         config_map,
     ))
+}
+
+/// Follows the tested model's source in the unit-test query until the query is rendered.
+const TESTED_MODEL_END_MARKER: &str = "/* dbt: end of the tested model */";
+
+/// Drop the statement terminator that ends the tested model's rendered SQL, and the marker after
+/// it. The query is unchanged if the marker is missing.
+fn strip_tested_model_terminator(rendered_sql: String, adapter_type: AdapterType) -> String {
+    let Some(end) = rendered_sql.rfind(TESTED_MODEL_END_MARKER) else {
+        return rendered_sql;
+    };
+    let (head, tail) = rendered_sql.split_at(end);
+    let statement = DefaultStmtSplitter.strip_trailing_statement_terminator(head, adapter_type);
+    // `StmtSplitter` returns subslices of its input, so `statement` lies within `head`; it may
+    // also be trimmed at its start. Keep everything up to its end and drop only what follows it.
+    let statement_start = statement.as_ptr() as usize - head.as_ptr() as usize;
+    debug_assert!(statement_start + statement.len() <= head.len());
+    let statement_end = statement_start + statement.len();
+    format!(
+        "{}{}",
+        &head[..statement_end],
+        &tail[TESTED_MODEL_END_MARKER.len()..]
+    )
 }
 
 fn format_unit_test_subquery(adapter_type: AdapterType, fqn: &str, values: &str) -> String {
@@ -5289,6 +5322,52 @@ mod tests {
         }
     }
 
+    /// The CTE for `body` after the marker is added, the query rendered (here a no-op) and the
+    /// terminator stripped.
+    fn tested_model_cte(body: &str) -> String {
+        let marked = format_unit_test_subquery(
+            AdapterType::Snowflake,
+            "\"database_schema_model_actual\"",
+            &format!("{body}{TESTED_MODEL_END_MARKER}"),
+        );
+        strip_tested_model_terminator(marked, AdapterType::Snowflake)
+    }
+
+    #[test]
+    fn test_tested_model_without_terminator_is_unchanged() {
+        for body in [
+            "SELECT 1",
+            "SELECT ';'",
+            "SELECT 1\n-- trailing comment",
+            "SELECT 1\n-- terminated comment\n",
+        ] {
+            assert_eq!(
+                tested_model_cte(body),
+                format_unit_test_subquery(
+                    AdapterType::Snowflake,
+                    "\"database_schema_model_actual\"",
+                    body,
+                ),
+                "{body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_terminator_strip_keeps_the_rest_of_the_query() {
+        let query = |model: &str| {
+            format!(
+                "-- Build actual result given inputs\nWITH\n\t\"expect\" as (SELECT 1 AS id),\n\
+                 \t\"actual\" as ({model})\nSELECT * FROM \"actual\""
+            )
+        };
+        let rendered = query(&format!("SELECT 1 AS id;{TESTED_MODEL_END_MARKER}"));
+        assert_eq!(
+            strip_tested_model_terminator(rendered, AdapterType::Snowflake),
+            query("SELECT 1 AS id")
+        );
+    }
+
     #[test]
     fn test_snowflake_time_is_supported_type() {
         let time_type = DataType::FixedSizeList(
@@ -5701,7 +5780,7 @@ mod tests {
         assert_contains!(result, "UNNEST");
         assert_contains!(result, "STRUCT");
         assert_contains!(result, "CAST(1 AS INT64) AS id");
-        assert_contains!(result, "CAST('Alice' AS STRING) AS name");
+        assert_contains!(result, "CAST('''Alice''' AS STRING) AS name");
         assert_contains!(result, "CAST(true AS BOOL) AS active");
     }
 
@@ -5731,7 +5810,7 @@ mod tests {
         .unwrap();
         assert_contains!(result, "UNNEST");
         assert_contains!(result, "CAST(NULL AS INT64) AS id");
-        assert_contains!(result, "CAST('Test' AS STRING) AS description");
+        assert_contains!(result, "CAST('''Test''' AS STRING) AS description");
     }
 
     #[test]
@@ -5817,10 +5896,10 @@ mod tests {
         )
         .unwrap();
         // Should use appropriate BigQuery types
-        assert_contains!(result, "CAST('2023-01-01' AS DATE) AS date_col");
+        assert_contains!(result, "CAST('''2023-01-01''' AS DATE) AS date_col");
         assert_contains!(
             result,
-            "CAST('2023-01-01 12:00:00' AS DATETIME) AS timestamp_col"
+            "CAST('''2023-01-01 12:00:00''' AS DATETIME) AS timestamp_col"
         );
         assert_contains!(result, "CAST(3.15 AS FLOAT64) AS float_col");
     }
@@ -5868,13 +5947,13 @@ mod tests {
         .unwrap();
 
         for expected in [
-            "CAST('2026-01-01 00:00:00+00:00' AS TIMESTAMP) AS event_timestamp",
-            "CAST('2026-01-01 00:00:00' AS DATETIME) AS local_datetime",
+            "CAST('''2026-01-01 00:00:00+00:00''' AS TIMESTAMP) AS event_timestamp",
+            "CAST('''2026-01-01 00:00:00''' AS DATETIME) AS local_datetime",
             "CAST(42 AS INT64) AS event_id",
-            "CAST('created' AS STRING) AS event_name",
-            "CAST('12.34' AS NUMERIC) AS amount",
+            "CAST('''created''' AS STRING) AS event_name",
+            "CAST('''12.34''' AS NUMERIC) AS amount",
             "CAST([CAST(1 AS INT64), CAST(2 AS INT64)] AS ARRAY<INT64>) AS tag_ids",
-            "CAST(STRUCT(CAST(7 AS INT64) AS id, CAST('alice' AS STRING) AS name) AS STRUCT<id INT64, name STRING>) AS actor",
+            "CAST(STRUCT(CAST(7 AS INT64) AS id, CAST('''alice''' AS STRING) AS name) AS STRUCT<id INT64, name STRING>) AS actor",
         ] {
             assert_contains!(result, expected);
         }
@@ -5890,7 +5969,7 @@ mod tests {
             (YmlValue::null(), "NULL"),
             (
                 YmlValue::string("[2026-01-01, 2026-02-01)".to_string()),
-                "'[2026-01-01, 2026-02-01)'",
+                "'''[2026-01-01, 2026-02-01)'''",
             ),
         ] {
             let rows = vec![BTreeMap::from([("period".to_string(), value)])];
@@ -5977,7 +6056,7 @@ mod tests {
         );
         assert_contains!(
             result,
-            "CAST('2026-01-01 00:00:00+00' AS TIMESTAMP) AS created_at"
+            "CAST('''2026-01-01 00:00:00+00''' AS TIMESTAMP) AS created_at"
         );
         assert_contains!(
             result,
@@ -6054,18 +6133,21 @@ mod tests {
             )
             .unwrap();
 
-            assert_contains!(result, "CAST('123456789.123456789' AS NUMERIC) AS amount");
             assert_contains!(
                 result,
-                "CAST('1.12345678901234567890' AS BIGNUMERIC) AS wide_amount"
+                "CAST('''123456789.123456789''' AS NUMERIC) AS amount"
             );
             assert_contains!(
                 result,
-                "CAST('2026-01-01 00:00:00+00' AS TIMESTAMP) AS item_value"
+                "CAST('''1.12345678901234567890''' AS BIGNUMERIC) AS wide_amount"
             );
             assert_contains!(
                 result,
-                "CAST('2.12345678901234567890' AS BIGNUMERIC) AS amount"
+                "CAST('''2026-01-01 00:00:00+00''' AS TIMESTAMP) AS item_value"
+            );
+            assert_contains!(
+                result,
+                "CAST('''2.12345678901234567890''' AS BIGNUMERIC) AS amount"
             );
             assert_contains!(
                 result,
@@ -6108,10 +6190,10 @@ mod tests {
         )
         .unwrap();
 
-        // Should generate: SELECT CAST(1 AS BIGINT) AS id, CAST('Alice' AS VARCHAR) AS name, CAST(true AS BOOLEAN) AS active
+        // Should generate: SELECT CAST(1 AS BIGINT) AS id, CAST('''Alice''' AS VARCHAR) AS name, CAST(true AS BOOLEAN) AS active
         assert!(result.starts_with("SELECT"));
         assert_contains!(result, "CAST(1 AS BIGINT) AS id");
-        assert_contains!(result, "CAST('Alice' AS VARCHAR) AS name");
+        assert_contains!(result, "CAST('''Alice''' AS VARCHAR) AS name");
         assert_contains!(result, "CAST(true AS BOOLEAN) AS active");
         assert!(!result.contains("UNION ALL")); // Single row shouldn't have UNION ALL
         assert!(!result.contains("VALUES")); // No VALUES clause
@@ -6159,11 +6241,11 @@ mod tests {
 
         // Verify each row's data is present
         assert_contains!(result, "CAST(1 AS BIGINT) AS id");
-        assert_contains!(result, "CAST('Alice' AS VARCHAR) AS name");
+        assert_contains!(result, "CAST('''Alice''' AS VARCHAR) AS name");
         assert_contains!(result, "CAST(2 AS BIGINT) AS id");
-        assert_contains!(result, "CAST('Bob' AS VARCHAR) AS name");
+        assert_contains!(result, "CAST('''Bob''' AS VARCHAR) AS name");
         assert_contains!(result, "CAST(3 AS BIGINT) AS id");
-        assert_contains!(result, "CAST('Charlie' AS VARCHAR) AS name");
+        assert_contains!(result, "CAST('''Charlie''' AS VARCHAR) AS name");
 
         // Verify structure: each SELECT should be on its own line with UNION ALL between
         let lines: Vec<&str> = result.split('\n').collect();
@@ -6286,7 +6368,7 @@ mod tests {
         );
         assert_contains!(
             result,
-            "CAST(NULL AS BIGINT) AS id, CAST('Bob' AS VARCHAR) AS name"
+            "CAST(NULL AS BIGINT) AS id, CAST('''Bob''' AS VARCHAR) AS name"
         );
         assert_contains!(result, "UNION ALL");
     }
@@ -6320,8 +6402,8 @@ mod tests {
         .unwrap();
 
         // "null" type should be converted to "varchar"
-        assert_contains!(result, "CAST('test' AS varchar) AS nullable_col");
-        assert!(!result.contains("CAST('test' AS null)"));
+        assert_contains!(result, "CAST('''test''' AS varchar) AS nullable_col");
+        assert!(!result.contains("CAST('''test''' AS null)"));
     }
 
     #[test]
@@ -6622,7 +6704,7 @@ mod tests {
         );
         assert_contains!(
             result,
-            "CAST(STRUCT(CAST('bar' AS string) AS foo) AS STRUCT<foo string>) AS object_col",
+            "CAST(STRUCT(CAST('''bar''' AS string) AS foo) AS STRUCT<foo string>) AS object_col",
             "object_col should use typed STRUCT with AS aliases"
         );
         assert_contains!(
@@ -6674,7 +6756,7 @@ mod tests {
 
         assert_contains!(
             result,
-            "STRUCT(CAST('A' AS string) AS field1, CAST(1 AS int64) AS field2)",
+            "STRUCT(CAST('''A''' AS string) AS field1, CAST(1 AS int64) AS field2)",
             "a mapping fixture must render as STRUCT(...) with typed fields"
         );
     }
@@ -6724,7 +6806,7 @@ mod tests {
         );
         assert_contains!(
             result,
-            "CAST('hello' AS string) AS name",
+            "CAST('''hello''' AS string) AS name",
             "plain string values must remain quoted"
         );
     }

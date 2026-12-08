@@ -6,8 +6,9 @@ use crate::dbt_project_config::{
     ProjectConfigResolver, RootProjectConfigs, disallow_plus_prefix_from_flags, init_project_config,
 };
 use crate::renderer::strip_warehouse_keys_in_config_block;
-use crate::resolve::properties_extensions::{
-    self, ExtensionReader, Extensions, NoExtensions, ReadExtensions,
+use crate::resolve::injected_properties::{
+    self, InjectedPropertiesByKind, InjectedPropertiesReader, NoInjectedPropertiesByKind,
+    ReadInjectedProperties,
 };
 use crate::resolve::properties_index::{IndexCtx, IndexedName};
 use crate::resolve::resolvable_node::{ResolvableNode, ResolveCtx};
@@ -21,7 +22,10 @@ use dbt_adapter::metadata::routed_source_databases;
 use dbt_adapter_core::AdapterType;
 use dbt_common::io_args::{StaticAnalysisKind, StaticAnalysisOffReason};
 use dbt_common::path::DbtPath;
-use dbt_common::tracing::dbt_emit::{emit_error_log_from_fs_error, emit_warn_log_from_fs_error};
+use dbt_common::tracing::dbt_emit::{
+    emit_compatibility_probe, emit_error_log_from_fs_error, emit_warn_log_from_fs_error,
+};
+use dbt_common::tracing::dbt_metrics::NamedProbe;
 use dbt_common::{ErrorCode, FsResult, err};
 use dbt_jinja_utils::jinja_environment::JinjaEnv;
 use dbt_jinja_utils::node_resolver::NodeResolver;
@@ -214,17 +218,18 @@ fn build_source_unrendered_config(
     Ok(unrendered)
 }
 
-/// How a package's sources resolve. `E` names the extensions read beside a table's properties.
-pub(crate) struct Sources<E = NoExtensions>(PhantomData<E>);
+/// How a package's sources resolve. `P` names the properties that are injected into the
+/// entries of the tables of its sources.
+pub(crate) struct Sources<P = NoInjectedPropertiesByKind>(PhantomData<P>);
 
-impl<E> Default for Sources<E> {
+impl<P> Default for Sources<P> {
     fn default() -> Self {
         Sources(PhantomData)
     }
 }
 
 #[async_trait]
-impl<E: Extensions> ResolvableNode for Sources<E> {
+impl<P: InjectedPropertiesByKind> ResolvableNode for Sources<P> {
     fn properties_keys(&self) -> &'static [&'static str] {
         &["sources"]
     }
@@ -240,9 +245,9 @@ impl<E: Extensions> ResolvableNode for Sources<E> {
     }
 
     async fn resolve(&self, ctx: &mut ResolveCtx<'_>) -> FsResult<()> {
-        let extensions = ExtensionReader::of::<E::SourceTable>(ctx);
+        let injected = InjectedPropertiesReader::of::<P::SourceTable>(ctx);
         // Resolve sources based on the dbt_state, database, schema, and project name
-        let (sources, disabled_sources, extensions) = resolve_sources(
+        let (sources, disabled_sources, injected) = resolve_sources(
             ctx.arg,
             ctx.package,
             ctx.root_package_name,
@@ -261,12 +266,12 @@ impl<E: Extensions> ResolvableNode for Sources<E> {
             ctx.test_name_truncations,
             ctx.seen_generic_test_paths,
             &mut ctx.node_resolver,
-            &extensions,
+            &injected,
         )
         .await?;
         ctx.nodes.sources.extend(sources);
         ctx.disabled_nodes.sources.extend(disabled_sources);
-        properties_extensions::give_back(ctx, extensions, |ctx, unique_id| {
+        injected_properties::give_back(ctx, injected, |ctx, unique_id| {
             ctx.nodes.sources.get(unique_id).cloned()
         })
     }
@@ -288,14 +293,14 @@ pub async fn resolve_sources(
     test_name_truncations: &mut HashMap<String, String>,
     seen_generic_test_paths: &mut HashMap<PathBuf, String>,
     node_resolver: &mut NodeResolver,
-    extensions: &ExtensionReader,
+    injected: &InjectedPropertiesReader,
 ) -> FsResult<(
     HashMap<String, Arc<DbtSource>>,
     HashMap<String, Arc<DbtSource>>,
-    Vec<(String, ReadExtensions)>,
+    Vec<(String, ReadInjectedProperties)>,
 )> {
-    // The extensions of each table whose entry has some, by the unique id of the table's node.
-    let mut read_extensions: Vec<(String, ReadExtensions)> = Vec::new();
+    // The injected properties of each table whose entry has some, by the unique id of the table's node.
+    let mut read_injected: Vec<(String, ReadInjectedProperties)> = Vec::new();
     let io_args = &arg.io;
     let mut sources: HashMap<String, Arc<DbtSource>> = HashMap::new();
     let mut disabled_sources: HashMap<String, Arc<DbtSource>> = HashMap::new();
@@ -446,7 +451,7 @@ pub async fn resolve_sources(
         strip_one_trailing_newline_at_keys(&mut table_value, &["name", "identifier"]);
 
         // Read before the entry is typed as a table's.
-        let read = extensions.read(
+        let read = injected.read(
             &mut table_value,
             jinja_env,
             base_ctx,
@@ -475,7 +480,7 @@ pub async fn resolve_sources(
             &package_name, source_name, &normalized_table_name
         );
         if let Some(read) = read {
-            read_extensions.push((unique_id.clone(), read));
+            read_injected.push((unique_id.clone(), read));
         }
 
         let table_config = table.config.clone().unwrap_or_default();
@@ -497,6 +502,7 @@ pub async fn resolve_sources(
             &fqn,
             &[Some(&merged_schema_config)],
             |c: &mut SourceConfig| -> FsResult<()> {
+                probe_source_schema_origin(c);
                 apply_freshness_loaded_at_override(c, &source_name, &table_name)?;
                 Ok(())
             },
@@ -759,7 +765,21 @@ pub async fn resolve_sources(
             ModelStatus::ParsingFailed => {}
         }
     }
-    Ok((sources, disabled_sources, read_extensions))
+    Ok((sources, disabled_sources, read_injected))
+}
+
+/// Emit [`NamedProbe::SourceSchemaOriginConfig`] for a source table whose merged config sets
+/// `schema_origin`.
+///
+/// Call it on the config that `try_resolve_with_overrides` passes to its override function.
+/// That config already has the resolve defaults (`apply_resolve_defaults`), which do not set
+/// `schema_origin`, and `finalize` has not yet replaced an unset key with `remote`. So `Some`
+/// means that a config layer set the key. A resolve default for `schema_origin` would make
+/// this count every source table.
+fn probe_source_schema_origin(config: &SourceConfig) {
+    if config.schema_origin.is_some() {
+        emit_compatibility_probe(NamedProbe::SourceSchemaOriginConfig);
+    }
 }
 
 /// Merge source-level and table-level schema.yml configs into a single `SourceConfig`.
@@ -1028,7 +1048,9 @@ fn apply_freshness_loaded_at_override(
 mod tests {
     use super::*;
     use dbt_jinja_utils::serde::Omissible;
-    use dbt_schemas::schemas::common::{FreshnessDefinition, FreshnessPeriod, FreshnessRules};
+    use dbt_schemas::schemas::common::{
+        FreshnessDefinition, FreshnessPeriod, FreshnessRules, SchemaOrigin,
+    };
 
     fn source_with(name: &str, schema: Option<&str>) -> SourceProperties {
         SourceProperties {
@@ -1627,5 +1649,53 @@ mod tests {
             merge_loaded_at_pair(None, None, None, None).expect("absent peers must not error");
         assert_eq!(result.field, "");
         assert_eq!(result.query, "");
+    }
+
+    /// Runs the real emitter under a root span and reads the probe counter.
+    #[test]
+    fn probe_counts_a_source_table_that_sets_schema_origin() {
+        use dbt_common::tracing::dbt_metrics::FusionMetricKey;
+        use dbt_tracing::{
+            TelemetryOutputFlags,
+            emit::create_root_info_span,
+            init::create_tracing_subcriber_with_layer,
+            metrics::get_metric,
+            test_support::mocks::{MockDynSpanEvent, test_data_layer},
+        };
+
+        let unset = SourceConfig::default();
+        // An explicit `remote` is the default value, and still a use of the key.
+        let remote = SourceConfig {
+            schema_origin: Some(SchemaOrigin::Remote),
+            ..Default::default()
+        };
+        let local = SourceConfig {
+            schema_origin: Some(SchemaOrigin::Local),
+            ..Default::default()
+        };
+        let subscriber = create_tracing_subcriber_with_layer(
+            tracing::level_filters::LevelFilter::TRACE,
+            test_data_layer(1, None, false, std::iter::empty(), std::iter::empty()),
+            &[],
+        )
+        .expect("test tracing subscriber should be valid");
+
+        // Metrics are stored on the root span, so run inside one.
+        let hits = tracing::subscriber::with_default(subscriber, || {
+            let _root = create_root_info_span(MockDynSpanEvent {
+                name: "root".to_string(),
+                flags: TelemetryOutputFlags::ALL,
+                ..Default::default()
+            })
+            .entered();
+            for config in [&unset, &remote, &local] {
+                probe_source_schema_origin(config);
+            }
+            get_metric(FusionMetricKey::CompatibilityProbe(
+                NamedProbe::SourceSchemaOriginConfig.into(),
+            ))
+        });
+
+        assert_eq!(hits, 2);
     }
 }

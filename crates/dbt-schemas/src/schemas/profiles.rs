@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::TryFrom;
 use std::fmt::{self, Debug, Display};
 use std::path::PathBuf;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Once};
 
 type YmlValue = dbt_yaml::Value;
 
@@ -330,6 +330,9 @@ impl DbConfig {
                 "method",
                 "organization",
                 "fivetran_auth_url",
+                "connect_retries",
+                "query_retries",
+                "retries",
             ],
             // Adapter types with no `DbConfig` variant, so nothing to display.
             AdapterType::Athena
@@ -1004,7 +1007,7 @@ pub struct PostgresDbConfig {
     pub method: Option<String>,
     pub host: Option<String>, // Setting as Option but required as of dbt 1.7.1
     pub user: Option<String>, // Setting as Option but required as of dbt 1.7.1
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", alias = "pass")]
     pub password: Option<String>,
 }
 
@@ -1321,6 +1324,17 @@ pub struct LakeComputeConfig {
     /// BigQuery connection, in `project.location.connection_id` form.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bigquery_connection: Option<String>,
+    /// How many times opening a connection that fails with a transient error is
+    /// retried. Default: `retries`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connect_retries: Option<i64>,
+    /// How many times a query that fails with a transient error is retried.
+    /// Default: `retries`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query_retries: Option<i64>,
+    /// Default of `connect_retries` and `query_retries`. Default: 5.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retries: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1876,7 +1890,7 @@ pub struct ClickHouseDbConfig {
 #[merge(strategy = merge_strategies_extend::overwrite_option)]
 #[serde(rename_all = "snake_case")]
 pub struct MotherDuckDbConfig {
-    /// Optional explicit endpoint. Without it the driver derives the hostname
+    /// Optional explicit server host. Without it the driver derives the hostname
     /// from `region`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
@@ -1895,6 +1909,8 @@ pub struct MotherDuckDbConfig {
     pub sslrootcert: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connect_timeout: Option<StringOrInteger>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings: Option<HashMap<String, YmlValue>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub threads: Option<StringOrInteger>,
     /// MotherDuck region. Required even with `host`: tokens are keyed by
@@ -2474,13 +2490,39 @@ impl TryFrom<DbConfig> for TargetContext {
 
             // Bigquery case
             DbConfig::Bigquery(config) => {
-                // dbt-bigquery treats `retries` as an alias of `job_retries` and rejects both.
-                if config.retries.is_some() && config.job_retries.is_some() {
-                    return Err(
-                        "In file `profiles.yml`, set either `retries` or `job_retries`, \
-                         not both: `retries` is an alias of `job_retries`."
-                            .to_string(),
-                    );
+                // v1 rejects a profile that sets both a key and its legacy alias. v2 keeps loading
+                // it so existing projects don't break, uses the canonical key, and warns.
+                if let (Some(retries), Some(job_retries)) = (config.retries, config.job_retries) {
+                    static WARN_DUPLICATE_RETRIES: Once = Once::new();
+                    WARN_DUPLICATE_RETRIES.call_once(|| {
+                        emit_warn_log_message(
+                            ErrorCode::DuplicateConfigKey,
+                            format!(
+                                "BigQuery profile sets both `job_retries` ({job_retries}) and its \
+                                 legacy alias `retries` ({retries}); using `job_retries` \
+                                 ({job_retries}) and ignoring `retries`. Remove `retries` from \
+                                 profiles.yml."
+                            ),
+                        )
+                    });
+                }
+                if let (Some(timeout), Some(job_execution_timeout)) =
+                    (config.timeout_seconds, config.job_execution_timeout_seconds)
+                {
+                    static WARN_DUPLICATE_TIMEOUT: Once = Once::new();
+                    WARN_DUPLICATE_TIMEOUT.call_once(|| {
+                        emit_warn_log_message(
+                            ErrorCode::DuplicateConfigKey,
+                            format!(
+                                "BigQuery profile sets both `job_execution_timeout_seconds` \
+                                 ({job_execution_timeout}) and its legacy alias \
+                                 `timeout_seconds` ({timeout}); using \
+                                 `job_execution_timeout_seconds` ({job_execution_timeout}) and \
+                                 ignoring `timeout_seconds`. Remove `timeout_seconds` from \
+                                 profiles.yml."
+                            ),
+                        )
+                    });
                 }
                 let database = config
                     .database
@@ -2836,6 +2878,22 @@ validate_connection: false
     }
 
     #[test]
+    fn postgres_profile_pass_alias_maps_to_password() {
+        let config: DbConfig =
+            dbt_yaml::from_str("type: postgres\nhost: h\nuser: u\npass: secret\n").unwrap();
+        let DbConfig::Postgres(ref p) = config else {
+            panic!("Expected Postgres config");
+        };
+        assert_eq!(p.password.as_deref(), Some("secret"));
+        let mapping = config.to_mapping().unwrap();
+        assert_eq!(
+            mapping.get("password").and_then(YmlValue::as_str),
+            Some("secret")
+        );
+        assert!(mapping.get("pass").is_none());
+    }
+
+    #[test]
     fn trino_profile_validate_connection() {
         let DbConfig::Trino(config) = dbt_yaml::from_str("type: trino\nhost: h\n").unwrap() else {
             panic!("Expected Trino config");
@@ -2991,7 +3049,7 @@ query_tags:
     }
 
     #[test]
-    fn test_bigquery_target_context_rejects_retries_and_job_retries() {
+    fn test_bigquery_target_context_accepts_retries_and_job_retries() {
         let bigquery = |retries: &str| -> DbConfig {
             dbt_yaml::from_str(&format!(
                 "type: bigquery\ndatabase: project\nschema: dataset\n{retries}"
@@ -3000,10 +3058,12 @@ query_tags:
         };
         assert!(TargetContext::try_from(bigquery("retries: 3")).is_ok());
         assert!(TargetContext::try_from(bigquery("job_retries: 3")).is_ok());
-        let Err(err) = TargetContext::try_from(bigquery("retries: 3\njob_retries: 5")) else {
-            panic!("expected both keys to be rejected");
+        let Ok(TargetContext::Bigquery(target)) =
+            TargetContext::try_from(bigquery("retries: 3\njob_retries: 5"))
+        else {
+            panic!("expected both keys to load");
         };
-        assert!(err.contains("`retries` or `job_retries`"), "{err}");
+        assert_eq!(target.job_retries, Some(5));
     }
 
     // Regression coverage: `compute_region` used to carry `#[serde(alias = "dataproc_region")]`,

@@ -7,7 +7,7 @@ use dbt_common::{
     io_args::{EvalArgs, FsCommand},
     node_selector::{IndirectSelection, SelectExpression},
 };
-use dbt_schemas::filter::RunFilter;
+use dbt_schemas_core::filter::RunFilter;
 use std::collections::BTreeMap;
 
 /// Args to be passed into the resolution phase

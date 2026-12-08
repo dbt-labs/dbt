@@ -13,7 +13,7 @@ use tokio::time::Duration as TokioDuration;
 
 use dbt_common::ErrorCode;
 use dbt_common::tracing::dbt_emit::{emit_info_log_message, emit_warn_log_message};
-use dbt_schemas::schemas::ResolvedCloudConfig;
+use dbt_schemas_core::dbt_cloud::ResolvedCloudConfig;
 
 use crate::task_cache::{
     BACKOFF_FACTOR, BUFFER_TIME, INITIAL_DELAY, MAX_DELAY, TaskCache, TaskState, TaskValue,

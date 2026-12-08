@@ -19,11 +19,11 @@ use serde_with::skip_serializing_none;
 use sha2::{Digest, Sha256};
 use strum::{Display, EnumIter, EnumString};
 
-use crate::dbt_types::RelationType;
 use crate::schemas::dbt_column::{ColumnPropertiesDimensionType, Granularity};
 use crate::schemas::manifest::BigqueryPartitionConfig;
 use crate::schemas::manifest::common::SourceFileMetadata;
 use crate::schemas::semantic_layer::semantic_manifest::SemanticLayerElementConfig;
+use dbt_schemas_core::dbt_types::RelationType;
 
 use super::relations::base::ComponentName;
 use super::serde::{
@@ -824,8 +824,9 @@ pub struct DbtContract {
     pub alias_types: bool,
     #[serde(default, deserialize_with = "yaml_11_bool_default")]
     pub enforced: bool,
+    // Boxed: set only on enforced contracts, and every manifest node carries a contract.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub checksum: Option<YmlValue>,
+    pub checksum: Option<Box<YmlValue>>,
 }
 
 fn default_alias_types() -> bool {

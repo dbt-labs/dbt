@@ -1,9 +1,4 @@
-use arrow::compute::{CastOptions, cast_with_options};
-use arrow::{
-    self,
-    array::AsArray,
-    datatypes::{DataType, TimeUnit, TimestampNanosecondType},
-};
+use arrow::datatypes::DataType;
 use chrono::{DateTime, Utc};
 use dbt_adapter::{
     Adapter,
@@ -51,6 +46,7 @@ use dbt_telemetry::{
 };
 use futures::future::join_all;
 use itertools::Itertools;
+use minijinja::value::{OverlayMap, Value};
 use std::collections::HashMap;
 use std::path::Path;
 use std::{
@@ -139,12 +135,6 @@ pub fn calculate_seconds(freshness: &FreshnessRules) -> FsResult<i64> {
 const MAX_LOADED_AT_COLUMN: usize = 0;
 const SNAPSHOTTED_AT_COLUMN: usize = 1;
 
-/// Fail on a value that does not cast rather than turning it into null.
-const STRICT_CAST: CastOptions<'static> = CastOptions {
-    safe: false,
-    format_options: arrow::util::display::FormatOptions::new(),
-};
-
 /// `dbt source freshness` keeps its own wording verbatim: the message is
 /// user-visible and predates the unified command, so only the new spelling
 /// mentions models.
@@ -217,8 +207,8 @@ async fn measure_query_based_freshness(
     if !loaded_at_field.is_empty() {
         let filter = node.get_freshness_filter().unwrap_or("");
         match calculate_freshness(
-            &loaded_at_field.escape_default().to_string(),
-            &filter.escape_default().to_string(),
+            loaded_at_field,
+            filter,
             node,
             adapter_type,
             jinja_env,
@@ -316,13 +306,19 @@ pub async fn calculate_freshness(
         .ok_or_else(|| unexpected_fs_err!("{} needs a relation name", node.kind_label()))?
         .as_str();
     let macro_expr = if filter.is_empty() {
-        format!("collect_freshness('{relation}', '{loaded_at_field}').table")
+        "collect_freshness(__dbt_freshness_relation, __dbt_freshness_loaded_at_field).table"
     } else {
-        format!("collect_freshness('{relation}', '{loaded_at_field}', '{filter}').table")
+        "collect_freshness(__dbt_freshness_relation, __dbt_freshness_loaded_at_field, __dbt_freshness_filter).table"
     };
+    let macro_args = [
+        ("__dbt_freshness_relation", relation),
+        ("__dbt_freshness_loaded_at_field", loaded_at_field),
+        ("__dbt_freshness_filter", filter),
+    ];
 
     calculate_freshness_common(
-        &macro_expr,
+        macro_expr,
+        &macro_args,
         node,
         adapter_type,
         jinja_env,
@@ -434,14 +430,14 @@ pub async fn calculate_freshness_custom_sql(
         })
         .await??
     };
-    // Insert loaded_at_query as an escaped string
-    let macro_expr = format!(
-        "collect_freshness_custom_sql('{relation}', '{}').table",
-        rendered_query.escape_default()
-    );
+    let macro_args = [
+        ("__dbt_freshness_relation", relation),
+        ("__dbt_freshness_loaded_at_query", rendered_query.as_str()),
+    ];
 
     calculate_freshness_common(
-        &macro_expr,
+        "collect_freshness_custom_sql(__dbt_freshness_relation, __dbt_freshness_loaded_at_query).table",
+        &macro_args,
         node,
         adapter_type,
         jinja_env,
@@ -457,7 +453,8 @@ pub async fn calculate_freshness_custom_sql(
 #[allow(clippy::too_many_arguments)]
 #[tracing::instrument(skip_all, level = "trace")]
 async fn calculate_freshness_common(
-    macro_expr: &str,
+    macro_expr: &'static str,
+    macro_args: &[(&str, &str)],
     node: &dyn FreshnessNodeRef,
     adapter_type: AdapterType,
     jinja_env: &Arc<JinjaEnv>,
@@ -479,14 +476,21 @@ async fn calculate_freshness_common(
         dependencies,
     );
 
+    // The user's strings reach the macro as context variables, not as literals
+    // in the expression source, so they never go through Jinja string escaping.
+    let mut context = OverlayMap::extending(&Value::from_serialize(&context));
+    for (name, value) in macro_args {
+        context.insert(*name, Value::from(*value));
+    }
+    let context = Value::from_object(context);
+
     // The `collect_freshness` macros query the warehouse, so the expression has
     // to be evaluated on the blocking pool: every database connection must be
     // created by a `dbt-runtime` worker thread.
     let table = {
         let jinja_env = Arc::clone(jinja_env);
-        let macro_expr = macro_expr.to_owned();
         run_blocking_task_operation(move || {
-            let expr = jinja_env.compile_expression(&macro_expr)?;
+            let expr = jinja_env.compile_expression(macro_expr)?;
             expr.eval(&context, &[])?
                 .downcast_object::<AgateTable>()
                 .ok_or_else(|| unexpected_fs_err!("Agate table expected"))
@@ -494,6 +498,16 @@ async fn calculate_freshness_common(
         .await??
     };
 
+    freshness_from_table(&table, node, error_message, io_args, warnings)
+}
+
+fn freshness_from_table(
+    table: &AgateTable,
+    node: &dyn FreshnessNodeRef,
+    error_message: &str,
+    io_args: &IoArgs,
+    warnings: &mut Vec<FsError>,
+) -> FsResult<FreshnessResult> {
     let batch = table.original_record_batch();
 
     // check if table has one row and 2 columns, if not raise an error
@@ -509,10 +523,8 @@ async fn calculate_freshness_common(
         );
     }
 
-    // A user provided query/field has to have a timestamp type of any precision
-    // and we convert it to nanoseconds later.
-    let max_loaded_at_column = validate_and_extract_timestamp_column(
-        &batch,
+    let max_loaded_at = validate_and_extract_datetime(
+        table,
         MAX_LOADED_AT_COLUMN,
         node,
         error_message,
@@ -520,8 +532,8 @@ async fn calculate_freshness_common(
         warnings,
     )?;
 
-    let snapshotted_at = validate_and_extract_timestamp_column(
-        &batch,
+    let snapshotted_at = validate_and_extract_datetime(
+        table,
         SNAPSHOTTED_AT_COLUMN,
         node,
         error_message,
@@ -529,30 +541,36 @@ async fn calculate_freshness_common(
         warnings,
     )?;
 
-    let max_loaded_at = cast_with_options(
-        max_loaded_at_column.as_ref(),
-        &DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
-        &STRICT_CAST,
-    )?
-    .as_primitive::<TimestampNanosecondType>()
-    .value(0);
-
-    let snapshotted_at = cast_with_options(
-        snapshotted_at.as_ref(),
-        &DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
-        &STRICT_CAST,
-    )?
-    .as_primitive::<TimestampNanosecondType>()
-    .value(0);
-
-    let age = (snapshotted_at - max_loaded_at) / 1_000_000_000;
-    let result = FreshnessResult::from(
-        DateTime::from_timestamp_nanos(max_loaded_at),
-        DateTime::from_timestamp_nanos(snapshotted_at),
-        age,
-    );
+    let age = snapshotted_at
+        .signed_duration_since(max_loaded_at)
+        .num_seconds();
+    let result = FreshnessResult::from(max_loaded_at, snapshotted_at, age);
 
     Ok(result)
+}
+
+fn validate_and_extract_datetime(
+    table: &AgateTable,
+    column_index: usize,
+    node: &dyn FreshnessNodeRef,
+    error_message: &str,
+    io_args: &IoArgs,
+    warnings: &mut Vec<FsError>,
+) -> FsResult<DateTime<Utc>> {
+    validate_and_extract_timestamp_column(
+        &table.original_record_batch(),
+        column_index,
+        node,
+        error_message,
+        io_args,
+        warnings,
+    )?;
+    table.timestamp(0, column_index as isize).ok_or_else(|| fs_err!(
+        code => ErrorCode::ColumnTypeMismatch,
+        loc => node.get_node_path(NodePathKind::Definition, io_args.in_dir.as_path(), io_args.out_dir.as_path()).into_owned(),
+        "{} '{}' {} returned a NULL or unreadable timestamp",
+        node.kind_label(), node.common().unique_id, error_message
+    ))
 }
 
 /// Whether a source takes part in the freshness pass that state-aware orchestration
@@ -1199,7 +1217,10 @@ fn validate_and_extract_timestamp_column(
     warnings: &mut Vec<FsError>,
 ) -> FsResult<arrow::array::ArrayRef> {
     match batch.column(column_index).data_type() {
-        DataType::Timestamp(_, None) => {
+        data_type
+            if matches!(data_type, DataType::Timestamp(_, None))
+                || dbt_adapter::sql_types::snowflake::is_timestamp_ntz(data_type).is_yes() =>
+        {
             // No timezone info is attached so we issue a warning as we are about to make some timezone up.
             let err = fs_err!(
                 code => ErrorCode::Unexpected,
@@ -1214,7 +1235,13 @@ fn validate_and_extract_timestamp_column(
 
             Ok(batch.column(column_index).clone())
         }
-        DataType::Timestamp(_, Some(_)) => Ok(batch.column(column_index).clone()),
+        data_type
+            if matches!(data_type, DataType::Timestamp(_, Some(_)))
+                || dbt_adapter::sql_types::snowflake::is_timestamp_ltz(data_type).is_yes()
+                || dbt_adapter::sql_types::snowflake::is_timestamp_tz(data_type).is_yes() =>
+        {
+            Ok(batch.column(column_index).clone())
+        }
         _ => {
             err!(
                 code => ErrorCode::ColumnTypeMismatch,
@@ -1428,7 +1455,7 @@ fn build_artifact(
     let generated_at: DateTime<Utc> = Utc::now();
     let metadata = FreshnessResultsMetadata {
         dbt_schema_version: dbt_schema_version.to_string(),
-        dbt_version: env!("CARGO_PKG_VERSION").to_string(),
+        dbt_version: dbt_common::version::dbt_version().to_string(),
         generated_at,
         invocation_id: invocation_id.to_string(),
         invocation_started_at: None,
@@ -1599,6 +1626,115 @@ mod tests {
     use dbt_schemas::state::{
         DbtProfile, DbtRuntimeConfig, DummyNodeResolverTracker, Macros, Operations, ProfileAdapter,
     };
+
+    #[test]
+    fn freshness_bound_values_keep_wide_years_and_nanoseconds() {
+        use arrow::array::{
+            Array, ArrayRef, FixedSizeListArray, Int64Array, RecordBatch, StructArray, UInt32Array,
+        };
+        use arrow::datatypes::Field;
+        use chrono::{NaiveDate, Timelike as _};
+
+        let loaded = NaiveDate::from_ymd_opt(2500, 1, 1)
+            .unwrap()
+            .and_hms_nano_opt(0, 0, 0, 123_456_789)
+            .unwrap()
+            .and_utc();
+        let snapshot = NaiveDate::from_ymd_opt(2500, 1, 1)
+            .unwrap()
+            .and_hms_nano_opt(1, 1, 1, 987_654_321)
+            .unwrap()
+            .and_utc();
+        let values = [loaded, snapshot].map(|datetime| {
+            let fields = vec![
+                Field::new("epoch_second", DataType::Int64, true),
+                Field::new("nano_of_second", DataType::UInt32, true),
+            ];
+            let values = Arc::new(StructArray::new(
+                fields.into(),
+                vec![
+                    Arc::new(Int64Array::from(vec![datetime.timestamp()])) as ArrayRef,
+                    Arc::new(UInt32Array::from(vec![datetime.nanosecond()])) as ArrayRef,
+                ],
+                None,
+            ));
+            Arc::new(FixedSizeListArray::new(
+                Arc::new(Field::new(
+                    "timestamp_ntz:9",
+                    values.data_type().clone(),
+                    true,
+                )),
+                1,
+                values,
+                None,
+            )) as ArrayRef
+        });
+        let table = AgateTable::from_record_batch(Arc::new(
+            RecordBatch::try_from_iter([
+                ("max_loaded_at", Arc::clone(&values[0])),
+                ("snapshotted_at", Arc::clone(&values[1])),
+            ])
+            .unwrap(),
+        ));
+        let result = freshness_from_table(
+            &table,
+            &source_with_freshness(None),
+            "loaded_at",
+            &IoArgs::default(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(result.max_loaded_at, loaded);
+        assert_eq!(result.snapshotted_at, snapshot);
+        assert_eq!(result.age, 3661);
+    }
+
+    #[test]
+    fn freshness_microsecond_values_keep_wide_years() {
+        use arrow::array::{ArrayRef, RecordBatch, TimestampMicrosecondArray};
+        use chrono::NaiveDate;
+
+        let loaded = NaiveDate::from_ymd_opt(2500, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc();
+        let snapshot = NaiveDate::from_ymd_opt(9999, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc();
+        let table = AgateTable::from_record_batch(Arc::new(
+            RecordBatch::try_from_iter([
+                (
+                    "max_loaded_at",
+                    Arc::new(
+                        TimestampMicrosecondArray::from(vec![loaded.timestamp_micros()])
+                            .with_timezone("UTC"),
+                    ) as ArrayRef,
+                ),
+                (
+                    "snapshotted_at",
+                    Arc::new(
+                        TimestampMicrosecondArray::from(vec![snapshot.timestamp_micros()])
+                            .with_timezone("UTC"),
+                    ) as ArrayRef,
+                ),
+            ])
+            .unwrap(),
+        ));
+        let result = freshness_from_table(
+            &table,
+            &source_with_freshness(None),
+            "loaded_at",
+            &IoArgs::default(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(result.max_loaded_at, loaded);
+        assert_eq!(result.snapshotted_at, snapshot);
+        assert_eq!(result.age, 236_645_539_200);
+    }
 
     fn rules(count: i64, period: FreshnessPeriod) -> FreshnessRules {
         FreshnessRules {

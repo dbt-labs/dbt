@@ -55,6 +55,7 @@ members = [
   "crates/dbt-sa-python",
   "crates/dbt-state",
   "crates/dbt-schemas",
+  "crates/dbt-schemas-core",
   "crates/dbt-schema-store",
   "crates/dbt-telemetry",
   "crates/dbt-tracing",
@@ -90,6 +91,7 @@ members = [
   "crates/dbt-tui-progress",
   "crates/dbt-metricflow",
   "crates/dbt-sql-keywords",
+  "crates/dbt-sqlparser-compat",
 
   "crates/dbt-sql/dbt-lexer-bigquery",
   "crates/dbt-sql/dbt-lexer-databricks",
@@ -309,6 +311,7 @@ dbt-metadata = { path = "crates/dbt-metadata" }
 dbt-metadata-parquet = { path = "crates/dbt-metadata-parquet" }
 dbt-schema-store = { path = "crates/dbt-schema-store" }
 dbt-schemas = { path = "crates/dbt-schemas" }
+dbt-schemas-core = { path = "crates/dbt-schemas-core" }
 dbt-selector-parser = { path = "crates/dbt-selector-parser" }
 dbt-skills = { path = "crates/dbt-skills" }
 dbt-tasks-core = { path = "crates/dbt-tasks-core" }
@@ -334,6 +337,7 @@ dbt-lexer-trino = { path = "crates/dbt-sql/dbt-lexer-trino" }
 dbt-sql-base = { path = "crates/dbt-sql-base" }
 dbt-sql-keywords = { path = "crates/dbt-sql-keywords" }
 dbt-sql-utils = { path = "crates/dbt-sql/dbt-sql-utils" }
+dbt-sqlparser-compat = { path = "crates/dbt-sqlparser-compat" }
 
 # jinja dependencies
 minijinja-typecheck-builtins = { path = "crates/minijinja-typecheck-builtins" }
@@ -395,6 +399,7 @@ aws-sdk-secretsmanager = { version = "1.63.0", default-features = false, feature
   "default-https-client",
   "rt-tokio",
 ] }
+aws-smithy-checksums = "0.64"
 aws-smithy-types = ">=1.4, <1.7.0"
 
 # arrow + parquet
@@ -565,7 +570,7 @@ tempfile = "3.2.0"
 walkdir = "2.4.0"
 windows-sys = "0.61"
 xshell = "0.2.7"
-zip = "8.3.0"
+zip = "9.8.2"
 zstd = "0.13"
 
 # async + threading

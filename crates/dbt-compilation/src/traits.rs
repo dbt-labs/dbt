@@ -20,7 +20,7 @@ use dbt_tasks_core::task_runner_hooks::TaskRunnerHooksFactory;
 use dbt_tasks_core::{RunTaskResults, RunTasksArgs};
 
 use crate::core::DbtLoadedProject;
-use crate::schedule::{DbtProjectCompilationCacheChanges, DbtScheduleDescription};
+use crate::schedule::{DbtScheduleDescription, IncrementalChanges};
 
 /// Read surface of a compilation's cache state.
 pub trait CompilationCache: Send + Sync {
@@ -77,7 +77,7 @@ pub trait CompilationDriver: Send + Sync {
     ) -> FsResult<(
         Arc<dyn CompiledProject>,
         JinjaEnv,
-        Option<DbtProjectCompilationCacheChanges>,
+        Option<IncrementalChanges>,
     )>;
 }
 
@@ -167,7 +167,7 @@ pub trait TaskExecutionDriver: Send + Sync {
         start: SystemTime,
         jinja_env: JinjaEnv,
         schedule: &Schedule<String>,
-        compilation_cache_changes: Option<&DbtProjectCompilationCacheChanges>,
+        incremental_changes: Option<&IncrementalChanges>,
         previous_cache: Option<Arc<dyn CompilationCache>>,
         jinja_type_checking_factory: Arc<dyn JinjaTypeCheckingEventListenerFactory>,
         task_runner_hooks_factory: &dyn TaskRunnerHooksFactory,
@@ -176,6 +176,7 @@ pub trait TaskExecutionDriver: Send + Sync {
 
     async fn write_metadata(
         &self,
+        compiled: &dyn CompiledProject,
         arg: &EvalArgs,
         run_task_results: &RunTaskResults,
         compilation_cache_state: &dyn CompilationCache,
@@ -183,11 +184,12 @@ pub trait TaskExecutionDriver: Send + Sync {
 
     async fn write_metadata_with_report(
         &self,
+        compiled: &dyn CompiledProject,
         arg: &EvalArgs,
         run_task_results: &RunTaskResults,
         compilation_cache_state: &dyn CompilationCache,
     ) -> FsResult<Option<MetadataWriteReport>> {
-        self.write_metadata(arg, run_task_results, compilation_cache_state)
+        self.write_metadata(compiled, arg, run_task_results, compilation_cache_state)
             .await?;
         Ok(None)
     }

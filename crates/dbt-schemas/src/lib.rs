@@ -7,10 +7,7 @@ extern crate self as dbt_schemas;
 // of their own.
 pub use indexmap::IndexMap;
 
-pub mod constants;
-pub mod dbt_types;
 pub mod dbt_utils;
-pub mod filter;
 pub mod jinja_node;
 pub mod man;
 pub mod materialization_resolver;
@@ -34,7 +31,6 @@ pub mod schemas {
         DeprecatedTargetFileSize, DeprecatedWriteIntegrationView, deprecated_validate_catalogs,
     };
     pub mod macros;
-    pub mod packages;
     mod prev_state;
     pub mod profiles;
     pub mod ref_and_source;
@@ -44,15 +40,14 @@ pub mod schemas {
     pub mod selectors;
     pub mod serde;
     mod sources;
-    pub mod user_settings;
     pub use prev_state::{
         ModificationType, OnManifestLoadFailure, StateArtifacts, config_excluded_keys,
     };
     pub use run_results::{
-        BatchResults, ContextRunResult, DbtCommandExecutionArtifacts, InvocationFacts, Preview,
-        RunResultOutput, RunResultsArgs, RunResultsArtifact, RunResultsMetadata, TimingInfo,
+        BatchResults, ContextRunResult, DbtCommandExecutionArtifacts, InvocationFacts,
+        MetadataFlags, Preview, RunResultOutput, RunResultsArgs, RunResultsArtifact,
+        RunResultsMetadata, TimingInfo,
     };
-    pub use user_settings::UserSettings;
 
     pub mod nodes;
     pub use nodes::{
@@ -87,9 +82,7 @@ pub mod schemas {
         mod manifest_nodes;
         pub mod metric;
         mod operation;
-        pub mod postgres;
         pub mod saved_query;
-        mod selector;
         pub mod semantic_model;
 
         // Versioned manifest modules
@@ -120,17 +113,11 @@ pub mod schemas {
         pub use metric::DbtMetric;
         pub use operation::DbtOperation;
         pub use saved_query::{DbtSavedQuery, DbtSavedQueryAttr};
-        pub use selector::DbtSelector;
         pub use semantic_model::DbtSemanticModel;
         pub use v10::DbtManifestV10;
         pub use v11::DbtManifestV11;
         pub use v12::DbtManifestV12;
     }
-    pub mod dbt_cloud;
-    pub use dbt_cloud::{
-        CloudCredentials, DbtCloudConfig, DbtCloudContext, DbtCloudProject, DbtCloudProjectConfig,
-        DbtCloudState, ResolvedCloudConfig,
-    };
 
     pub mod semantic_layer {
         pub mod metric;

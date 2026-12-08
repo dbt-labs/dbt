@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use std::{any::Any, collections::BTreeMap, fmt::Display, path::PathBuf, sync::Arc};
 
 use chrono::Utc;
-use dbt_adapter_core::{AdapterType, MICROBATCH_SUPPORTED_ADAPTERS};
+use dbt_adapter_core::{AdapterType, CONCURRENT_MICROBATCH_ADAPTERS};
 use dbt_common::constants::{DBT_COMPILED_DIR_NAME, DBT_RUN_DIR_NAME};
 use dbt_common::io_args::{ComputeArg, StaticAnalysisKind, StaticAnalysisOffReason};
 use dbt_common::path::{DbtPath, get_snapshot_write_path, get_target_write_path};
@@ -1491,7 +1491,7 @@ impl InternalDbtNode for DbtModel {
         usize::from(
             uses_microbatch
                 && forces_concurrent_batches
-                && !MICROBATCH_SUPPORTED_ADAPTERS.contains(&adapter_type),
+                && !CONCURRENT_MICROBATCH_ADAPTERS.contains(&adapter_type),
         )
     }
 
@@ -5412,8 +5412,7 @@ pub struct NodeBaseAttributes {
     /// downstream has to know the target default to answer "where does this run".
     ///
     /// Not part of `ManifestNodeBaseAttributes`, so it does not reach the manifest;
-    /// it is serialized only into the partial-parse cache, which a `dbt_version`
-    /// change invalidates.
+    /// it is serialized only into the node payload of the parse metadata.
     pub adapter: AdapterType,
     /// The compute platforms this node's output is pushed to after it
     /// materializes, from `+propagate`. Empty unless the node asked for it.
@@ -5426,7 +5425,7 @@ pub struct NodeBaseAttributes {
     /// Skipped when empty, unlike `adapter`. `adapter` always carries a value
     /// worth recording; `propagate` is empty for almost every node in almost
     /// every project, so serializing `[]` unconditionally would add a field to
-    /// every node in the partial-parse cache and in every dev-trace payload
+    /// every node payload of the parse metadata and in every dev-trace payload
     /// that serializes a node, to say nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub propagate: Vec<AdapterType>,
@@ -5663,10 +5662,9 @@ pub struct DbtCheckAttr {
     /// render task to produce compiled SQL later. Keeping the rendered text on the node means the
     /// query executed is byte-identical to the one the phase was inferred from.
     ///
-    /// Serialized: the incremental parse cache (`target/private/metadata/parse`) reconstructs check nodes
-    /// from this representation and then *executes* them, so dropping the rendered text here makes
-    /// every warm run report "no rendered SQL". (It does duplicate `raw_code` for checks that
-    /// contain no Jinja, which is the accepted cost of the round-trip.)
+    /// Serialized with the node, into the node payload of the parse metadata
+    /// (`target/private/metadata/parse`). It duplicates `raw_code` for checks that contain no
+    /// Jinja.
     pub compiled_sql: Option<String>,
 }
 
@@ -8735,7 +8733,7 @@ catalogs:
         let with_checksum = |cols| {
             let mut m = enforced(model_with_columns(cols));
             m.__model_attr__.contract.as_mut().unwrap().checksum =
-                Some(YmlValue::string("abc".to_string()));
+                Some(Box::new(YmlValue::string("abc".to_string())));
             m
         };
         let old = with_checksum(vec![col("id", "int", "", vec![])]);

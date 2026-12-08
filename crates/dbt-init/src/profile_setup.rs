@@ -1,4 +1,4 @@
-use crate::dbt_cloud_client::{CloudProject, DbtCloudClient, DbtCloudYml};
+use crate::dbt_cloud_client::DbtCloudClient;
 use crate::yaml_utils::{
     has_top_level_key_parsed_file, list_top_level_keys_from_file, remove_top_level_key_from_str,
 };
@@ -13,6 +13,7 @@ use dbt_loader::{args::LoadArgs, load_profiles};
 use dbt_profile_schemas::profile::ProfileTarget;
 use dbt_schemas::schemas::profiles::DbConfig;
 use dbt_schemas::schemas::project::DbtProjectSimplified;
+use dbt_schemas_core::dbt_cloud::{DbtCloudConfig, DbtCloudProject};
 
 use dialoguer::{Confirm, Select};
 
@@ -58,7 +59,7 @@ fn load_profile_with_loader(
 
 #[derive(Debug, Clone)]
 pub struct ProjectStore {
-    config: DbtCloudYml,
+    config: DbtCloudConfig,
 }
 
 impl ProjectStore {
@@ -78,13 +79,13 @@ impl ProjectStore {
         let env = initialize_load_profile_jinja_environment();
         let empty_context = HashMap::<String, String>::new();
 
-        let config: DbtCloudYml =
+        let config: DbtCloudConfig =
             into_typed_with_jinja(yaml_value, false, &env, &empty_context, &[], None, true)?;
 
         Ok(Some(Self { config }))
     }
 
-    pub fn get_active_project(&self) -> Option<&CloudProject> {
+    pub fn get_active_project(&self) -> Option<&DbtCloudProject> {
         let active_project_id = &self.config.context.active_project;
         self.config
             .projects
@@ -92,7 +93,7 @@ impl ProjectStore {
             .find(|project| project.project_id == *active_project_id)
     }
 
-    pub fn get_all_projects(&self) -> &Vec<CloudProject> {
+    pub fn get_all_projects(&self) -> &Vec<DbtCloudProject> {
         &self.config.projects
     }
 

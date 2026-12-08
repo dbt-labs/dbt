@@ -18,12 +18,12 @@ use dbt_adbc::QueryCtx;
 use dbt_common::cancellation::CancellationToken;
 use dbt_common::{AdapterError, Cancellable};
 use dbt_common::{AdapterResult, AsyncAdapterResult};
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::legacy_catalog::{CatalogNodeStats, TableMetadata};
 use dbt_schemas::schemas::{
     legacy_catalog::{CatalogTable, ColumnMetadata},
     relations::base::{BaseRelation, RelationPattern},
 };
+use dbt_schemas_core::dbt_types::RelationType;
 use minijinja::State;
 use std::collections::HashMap;
 use std::{collections::BTreeMap, sync::Arc};

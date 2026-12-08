@@ -466,13 +466,13 @@ mod tests {
     use super::*;
     use crate::node_resolver::{NodeResolver, PackageSearchOrder};
     use dbt_common::ErrorCode;
-    use dbt_schemas::filter::RunFilter;
     use dbt_schemas::schemas::Nodes;
     use dbt_schemas::schemas::common::ResolvedQuoting;
     use dbt_schemas::schemas::nodes::{
         CommonAttributes, DbtModel, DbtSnapshot, NodeBaseAttributes,
     };
     use dbt_schemas::state::ModelStatus;
+    use dbt_schemas_core::filter::RunFilter;
 
     const ADAPTER_TYPE: AdapterType = AdapterType::Snowflake;
 

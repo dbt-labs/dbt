@@ -1,4 +1,4 @@
-export { BaseDag } from './BaseDag';
+export { BaseDag, type DagHops } from './BaseDag';
 export { DagBottomBar } from './DagBottomBar';
 export { DagGeneralView } from './DagGeneralView';
 export { DagGroupsMinimap } from './DagGroupsMinimap';
