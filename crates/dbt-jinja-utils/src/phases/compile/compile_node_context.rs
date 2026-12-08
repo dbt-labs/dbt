@@ -6,7 +6,7 @@ use dbt_adapter::{AdapterType, load_store::ResultStore};
 use dbt_common::io_args::StaticAnalysisKind;
 use dbt_common::serde_utils::convert_yml_to_scc_map;
 use dbt_common::{FsResult, collections::SccHashMap};
-use dbt_schemas::schemas::InternalDbtNode;
+use dbt_schemas::schemas::{DbtUnitTest, InternalDbtNode};
 use dbt_schemas::{
     schemas::{InternalDbtNodeAttributes, common::DbtMaterialization, telemetry::NodeType},
     state::{DbtRuntimeConfig, NodeResolverTracker, ResolverState},
@@ -181,10 +181,16 @@ where
                 .cloned()
                 .map(|r| r.name)
                 .expect("Unit test must have a dependency");
+            // The unit test's ref is unversioned, which resolves to the latest version.
+            let version = model
+                .as_any()
+                .downcast_ref::<DbtUnitTest>()
+                .and_then(|unit_test| unit_test.__unit_test_attr__.version.as_ref())
+                .map(ToString::to_string);
             let (_, this_relation, _, _) = node_resolver.lookup_ref(
                 &Some(model.common().package_name.clone()),
                 &ref_name,
-                &None,
+                &version,
                 &None,
             )?;
             this_relation
@@ -469,8 +475,10 @@ mod tests {
     use dbt_schemas::schemas::Nodes;
     use dbt_schemas::schemas::common::ResolvedQuoting;
     use dbt_schemas::schemas::nodes::{
-        CommonAttributes, DbtModel, DbtSnapshot, NodeBaseAttributes,
+        CommonAttributes, DbtModel, DbtModelAttr, DbtSnapshot, DbtUnitTest, DbtUnitTestAttr,
+        NodeBaseAttributes,
     };
+    use dbt_schemas::schemas::ref_and_source::DbtRef;
     use dbt_schemas::state::ModelStatus;
     use dbt_schemas_core::filter::RunFilter;
 
@@ -649,6 +657,68 @@ mod tests {
                 .contains("Ref 'barbers' not found in project"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn unit_test_binds_this_to_the_tested_model_version() {
+        let mut node_resolver = NodeResolver::default();
+        for version in [1, 2] {
+            let model = DbtModel {
+                __common_attr__: common(&format!("model.my_new_project.barbers.v{version}")),
+                __base_attr__: NodeBaseAttributes {
+                    alias: format!("barbers_v{version}"),
+                    materialized: DbtMaterialization::Incremental,
+                    ..Default::default()
+                },
+                __model_attr__: DbtModelAttr {
+                    version: Some(version.to_string().into()),
+                    latest_version: Some("2".to_string().into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            node_resolver
+                .insert_ref(&model, ModelStatus::Enabled, false)
+                .expect("insert model version ref");
+        }
+        let node_resolver = Arc::new(node_resolver);
+
+        for version in [1, 2] {
+            let unit_test = DbtUnitTest {
+                __common_attr__: common("unit_test.my_new_project.barbers.test_barbers"),
+                __base_attr__: NodeBaseAttributes {
+                    refs: vec![DbtRef {
+                        name: "barbers".to_string(),
+                        package: Some("my_new_project".to_string()),
+                        version: None,
+                        location: None,
+                    }],
+                    ..Default::default()
+                },
+                __unit_test_attr__: DbtUnitTestAttr {
+                    version: Some(version.to_string().into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+
+            let (ctx, _) = build_compile_node_context_inner(
+                Arc::new(unit_test),
+                ADAPTER_TYPE,
+                &MinijinjaValue::from(BTreeMap::<String, MinijinjaValue>::new()),
+                "my_new_project",
+                node_resolver.clone(),
+                Arc::new(DbtRuntimeConfig::default()),
+                DependencyValidationConfig::new_unvalidated(),
+            )
+            .expect("build unit test context");
+
+            let this = ctx.get("this").expect("`this` must be bound").to_string();
+            assert!(
+                this.contains(&format!("barbers_v{version}")),
+                "`this` of a unit test on v{version} bound to: {this}"
+            );
+        }
     }
 
     fn model_on(adapter: AdapterType, name: &str) -> DbtModel {
