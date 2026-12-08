@@ -138,6 +138,8 @@ struct NodeProcessedJsonPayload {
     pub table_format: Option<String>,
     /// Catalog a model is written to.
     pub catalog_name: Option<String>,
+    /// Whether the node runs on the profile's default adapter.
+    pub on_default_adapter: Option<bool>,
 }
 
 fn deserialize_node_evaluated_json_payload(
@@ -552,6 +554,7 @@ impl ArrowSerializableTelemetryEvent for NodeProcessed {
                 versioned: self.versioned,
                 table_format: self.table_format.clone(),
                 catalog_name: self.catalog_name.clone(),
+                on_default_adapter: self.on_default_adapter,
             })
             .unwrap_or_else(|_| {
                 panic!(
@@ -676,6 +679,7 @@ impl ArrowSerializableTelemetryEvent for NodeProcessed {
             versioned: json_payload.versioned,
             table_format: json_payload.table_format,
             catalog_name: json_payload.catalog_name,
+            on_default_adapter: json_payload.on_default_adapter,
         })
     }
 }

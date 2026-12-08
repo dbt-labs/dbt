@@ -561,6 +561,7 @@ impl NodeProcessed {
             None, // versioned
             None, // table_format
             None, // catalog_name
+            None, // on_default_adapter
             None, // node_outcome_detail
         )
     }

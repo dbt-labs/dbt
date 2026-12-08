@@ -31,7 +31,7 @@ use crate::{
     constants::DBT_GENERIC_TESTS_DIR_NAME, tracing::event_classifiers::is_exit_with_status_log,
 };
 use crate::{
-    io_args::{FsCommand, LogFormat, ShowOptions, multi_adapter_enabled},
+    io_args::{FsCommand, LogFormat, ShowOptions},
     tracing::{
         data_provider::DataProvider,
         dbt_metrics::CompatibilityProbe,
@@ -53,7 +53,7 @@ use crate::{
                 AggregatedTestGroupHeader, AggregatedTestGroupMember, CompiledCodeLine,
                 CompiledInlineCode, MicrobatchEvaluatedEnd, MicrobatchEvaluatedStart,
                 MicrobatchMember, NodeEvaluatedEnd, NodeEvaluatedStart, NodeEvaluatedStartLegacy,
-                NodeProcessedEnd, SkippedTestGroup,
+                NodeProcessedEnd, SkippedTestGroup, secondary_adapter,
             },
             phase::get_phase_progress_text,
             progress::ProgressMessageLine,
@@ -1653,12 +1653,10 @@ impl TuiLayer {
             duration: max_duration,
             // Every member shares the one invocation-wide denominator.
             node_count_total: members.first().and_then(|(node, _)| node.node_count_total),
-            // Batches are split by adapter, so members share one. Only named when nodes can
-            // run on different adapters.
+            // Batches are split by adapter, so members share one.
             adapter: members
                 .first()
-                .and_then(|(node, _)| node.adapter.as_deref())
-                .filter(|_| multi_adapter_enabled()),
+                .and_then(|(node, _)| secondary_adapter(node)),
             colorize: self.colorize,
         };
 

@@ -684,6 +684,11 @@ pub struct NodeProcessed {
     /// the model sets one.
     #[prost(string, optional, tag = "60")]
     pub catalog_name: ::core::option::Option<::prost::alloc::string::String>,
+    /// Whether `adapter` is the adapter type of the profile's default output.
+    /// Only set by run and build, and only when the project can run nodes on
+    /// more than one adapter.
+    #[prost(bool, optional, tag = "61")]
+    pub on_default_adapter: ::core::option::Option<bool>,
     /// Node type specific details (e.g. test fail counts, cache use reasons).
     #[prost(oneof = "node_processed::NodeOutcomeDetail", tags = "30, 31, 32, 33, 34")]
     pub node_outcome_detail: ::core::option::Option<node_processed::NodeOutcomeDetail>,

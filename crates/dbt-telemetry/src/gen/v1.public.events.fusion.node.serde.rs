@@ -2300,6 +2300,9 @@ impl serde::Serialize for NodeProcessed {
         if self.catalog_name.is_some() {
             len += 1;
         }
+        if self.on_default_adapter.is_some() {
+            len += 1;
+        }
         if self.node_outcome_detail.is_some() {
             len += 1;
         }
@@ -2450,6 +2453,9 @@ impl serde::Serialize for NodeProcessed {
         if let Some(v) = self.catalog_name.as_ref() {
             struct_ser.serialize_field("catalog_name", v)?;
         }
+        if let Some(v) = self.on_default_adapter.as_ref() {
+            struct_ser.serialize_field("on_default_adapter", v)?;
+        }
         if let Some(v) = self.node_outcome_detail.as_ref() {
             match v {
                 node_processed::NodeOutcomeDetail::NodeCacheDetail(v) => {
@@ -2549,6 +2555,8 @@ impl<'de> serde::Deserialize<'de> for NodeProcessed {
             "tableFormat",
             "catalog_name",
             "catalogName",
+            "on_default_adapter",
+            "onDefaultAdapter",
             "node_cache_detail",
             "nodeCacheDetail",
             "node_test_detail",
@@ -2603,6 +2611,7 @@ impl<'de> serde::Deserialize<'de> for NodeProcessed {
             Versioned,
             TableFormat,
             CatalogName,
+            OnDefaultAdapter,
             NodeCacheDetail,
             NodeTestDetail,
             NodeFreshnessOutcome,
@@ -2670,6 +2679,7 @@ impl<'de> serde::Deserialize<'de> for NodeProcessed {
                             "versioned" => Ok(GeneratedField::Versioned),
                             "tableFormat" | "table_format" => Ok(GeneratedField::TableFormat),
                             "catalogName" | "catalog_name" => Ok(GeneratedField::CatalogName),
+                            "onDefaultAdapter" | "on_default_adapter" => Ok(GeneratedField::OnDefaultAdapter),
                             "nodeCacheDetail" | "node_cache_detail" => Ok(GeneratedField::NodeCacheDetail),
                             "nodeTestDetail" | "node_test_detail" => Ok(GeneratedField::NodeTestDetail),
                             "nodeFreshnessOutcome" | "node_freshness_outcome" => Ok(GeneratedField::NodeFreshnessOutcome),
@@ -2734,6 +2744,7 @@ impl<'de> serde::Deserialize<'de> for NodeProcessed {
                 let mut versioned__ = None;
                 let mut table_format__ = None;
                 let mut catalog_name__ = None;
+                let mut on_default_adapter__ = None;
                 let mut node_outcome_detail__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
@@ -2991,6 +3002,12 @@ impl<'de> serde::Deserialize<'de> for NodeProcessed {
                             }
                             catalog_name__ = map_.next_value()?;
                         }
+                        GeneratedField::OnDefaultAdapter => {
+                            if on_default_adapter__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("onDefaultAdapter"));
+                            }
+                            on_default_adapter__ = map_.next_value()?;
+                        }
                         GeneratedField::NodeCacheDetail => {
                             if node_outcome_detail__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("nodeCacheDetail"));
@@ -3072,6 +3089,7 @@ impl<'de> serde::Deserialize<'de> for NodeProcessed {
                     versioned: versioned__,
                     table_format: table_format__,
                     catalog_name: catalog_name__,
+                    on_default_adapter: on_default_adapter__,
                     node_outcome_detail: node_outcome_detail__,
                 })
             }

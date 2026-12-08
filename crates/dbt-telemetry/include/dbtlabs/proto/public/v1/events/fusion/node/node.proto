@@ -603,4 +603,9 @@ message NodeProcessed {
   // Catalog the model is written to. Only set for models, and only when
   // the model sets one.
   optional string catalog_name = 60;
+
+  // Whether `adapter` is the adapter type of the profile's default output.
+  // Only set by run and build, and only when the project can run nodes on
+  // more than one adapter.
+  optional bool on_default_adapter = 61;
 }
