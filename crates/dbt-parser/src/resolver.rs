@@ -228,7 +228,6 @@ pub async fn resolve(
 
     let mut node_resolver = NodeResolver::from_dbt_nodes(
         &nodes,
-        adapter_type,
         root_project_name.to_string(),
         None,
         arg.sample_config.clone(),

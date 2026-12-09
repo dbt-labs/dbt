@@ -12,13 +12,17 @@ use crate::resolve::injected_properties::{
 };
 use crate::resolve::properties_index::{IndexCtx, IndexedName};
 use crate::resolve::resolvable_node::{ResolvableNode, ResolveCtx};
-use crate::resolve::resolve_utils::{canonicalize_source_config_keys, extract_config_map};
-use crate::utils::{extract_resource_config_from_raw_project, get_node_fqn};
+use crate::resolve::resolve_utils::{
+    RawProjectConfigsByAdapter, canonicalize_source_config_keys, extract_config_map,
+    select_node_adapter,
+};
+use crate::utils::get_node_fqn;
 use crate::validation::check_node_static_analysis;
 use async_trait::async_trait;
 
 use dbt_adapter::load_catalogs;
 use dbt_adapter::metadata::routed_source_databases;
+use dbt_adapter::relation::render_effective_relation;
 use dbt_adapter_core::AdapterType;
 use dbt_common::io_args::{StaticAnalysisKind, StaticAnalysisOffReason};
 use dbt_common::path::DbtPath;
@@ -30,8 +34,8 @@ use dbt_common::tracing::dbt_metrics::NamedProbe;
 use dbt_common::{ErrorCode, FsResult, err};
 use dbt_jinja_utils::jinja_environment::JinjaEnv;
 use dbt_jinja_utils::node_resolver::NodeResolver;
+use dbt_jinja_utils::phases::AdapterScopes;
 use dbt_jinja_utils::serde::{Omissible, into_typed_with_jinja};
-use dbt_jinja_utils::utils::generate_relation_name;
 use dbt_schemas::schemas::common::{
     DbtChecksum, DbtMaterialization, DbtQuoting, FreshnessDefinition, FreshnessRules,
     NodeDependsOn, SchemaOrigin, StaticAnalysisConfig, normalize_quoting, resolved_schema_origin,
@@ -39,7 +43,7 @@ use dbt_schemas::schemas::common::{
 use dbt_schemas::schemas::dbt_catalogs_deprecated::LoadedCatalogs;
 use dbt_schemas::schemas::dbt_column::process_columns;
 use dbt_schemas::schemas::project::{
-    ProjectSourceConfig, ResolvableConfig, SourceConfig, Tags, TypedRecursiveConfig,
+    ProjectSourceConfig, ResolvableConfig, ResolvedNode, SourceConfig, Tags, TypedRecursiveConfig,
     WarningEmission,
 };
 use dbt_schemas::schemas::properties::{SourceProperties, Tables, TablesConfig};
@@ -54,9 +58,10 @@ use regex::Regex;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::hash_map::Entry;
 use std::marker::PhantomData;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use super::properties_index::PropertiesEntry;
 use super::resolve_tests::persist_generic_data_tests::{
@@ -223,6 +228,14 @@ fn build_source_unrendered_config(
     Ok(unrendered)
 }
 
+/// A source table's unique id: each character of its name outside `[a-zA-Z0-9_]` becomes `__`.
+pub(crate) fn source_unique_id(package_name: &str, source_name: &str, table_name: &str) -> String {
+    static SPECIAL_CHARS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[^a-zA-Z0-9_]").expect("valid regex"));
+    let table_name = SPECIAL_CHARS.replace_all(table_name, "__");
+    format!("source.{package_name}.{source_name}.{table_name}")
+}
+
 /// How a package's sources resolve. `P` names the properties that are injected into the
 /// entries of the tables of its sources.
 pub(crate) struct Sources<P = NoInjectedPropertiesByKind>(PhantomData<P>);
@@ -263,7 +276,7 @@ impl<P: InjectedPropertiesByKind> ResolvableNode for Sources<P> {
                 &ctx.jinja_env,
                 &ctx.base_ctx,
             ),
-            ctx.database,
+            &ctx.parse_adapter_scopes,
             ctx.adapter_type,
             &ctx.base_ctx,
             &ctx.jinja_env,
@@ -282,7 +295,11 @@ impl<P: InjectedPropertiesByKind> ResolvableNode for Sources<P> {
     }
 }
 
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::cognitive_complexity
+)]
 pub async fn resolve_sources(
     arg: &ResolveArgs,
     package: &DbtPackage,
@@ -290,7 +307,8 @@ pub async fn resolve_sources(
     root_package: &DbtPackage,
     root_project_configs: &RootProjectConfigs,
     source_properties: BTreeMap<(String, String), PropertiesEntry>,
-    database: &str,
+    parse_adapter_scopes: &AdapterScopes,
+    // The target's default adapter, the same for every source; a table's own is `selected_adapter`.
     adapter_type: AdapterType,
     base_ctx: &BTreeMap<String, MinijinjaValue>,
     jinja_env: &JinjaEnv,
@@ -320,28 +338,12 @@ pub async fn resolve_sources(
     let is_dependency = dependency_package_name.is_some();
     // Best-effort raw parse of the root project's `sources:` subtree, used only to hydrate
     // dependency package nodes' `unrendered_config` with root overrides (preserving Jinja).
-    let raw_local_project_config = extract_resource_config_from_raw_project(
+    let mut raw_project_configs_by_adapter = RawProjectConfigsByAdapter::new(
         &package.raw_project_yml,
+        is_dependency.then_some(&root_package.raw_project_yml),
         "sources",
         adapter_type,
     )?;
-    let raw_root_project_models_cfg = if is_dependency {
-        Some(extract_resource_config_from_raw_project(
-            &root_package.raw_project_yml,
-            "sources",
-            adapter_type,
-        )?)
-    } else {
-        None
-    };
-
-    let special_chars = Regex::new(r"[^a-zA-Z0-9_]").unwrap();
-
-    // Sources use adapter-specific quoting defaults, NOT project-level quoting.
-    // The defaults are only folded in below to drive SQL generation; the manifest
-    // serializes the raw user-supplied merge via `user_quoting`.
-    // https://docs.getdbt.com/reference/resource-properties/quoting
-    let source_default_quoting = default_dbt_quoting_for(adapter_type);
 
     // See the equivalent model-side check in resolve_models.rs: a catalog_name
     // with no match would otherwise silently materialize/read against the
@@ -353,12 +355,6 @@ pub async fn resolve_sources(
         Some(c) if use_catalogs_v2 => LoadedCatalogs::Active(c),
         Some(c) => LoadedCatalogs::Deprecated(c),
         None => LoadedCatalogs::None,
-    };
-
-    let catalog_routed_databases = if let LoadedCatalogs::Active(c) = catalogs_state {
-        routed_source_databases(adapter_type, &c.view()?)
-    } else {
-        HashMap::new()
     };
 
     if let Some(project_sources) = package.dbt_project.sources.as_ref() {
@@ -382,7 +378,14 @@ pub async fn resolve_sources(
     .with_resolve_defaults((
         arg.unconfigured_static_analysis(),
         root_package.dbt_project.sync.clone(),
-    ));
+    ))
+    // `--adapter lakecompute` leaves sources where they are: Lake Compute stores no tables.
+    .with_adapter_override(
+        arg.adapter_override
+            .filter(|adapter| *adapter != AdapterType::LakeCompute),
+    );
+    let mut catalog_routed_databases: HashMap<AdapterType, HashMap<String, String>> =
+        HashMap::new();
     // Source properties repeat per table; warn once while validating every copy.
     let mut warehouse_keys_stripped_for_source: HashSet<String> = HashSet::new();
     // The source tables whose merged config sets the deprecated `schema_origin` key.
@@ -443,21 +446,6 @@ pub async fn resolve_sources(
             dependency_package_name,
             true,
         )?;
-        // Canonicalize Databricks' `catalog` alias into `database`, mirroring dbt-core's
-        // `credentials.translate_aliases` (D1: gated on adapter type, unlike the ungated fold
-        // this replaces). `database` -- an explicit value already set on this same source --
-        // takes precedence, matching ordinary same-source-dict alias precedence.
-        //
-        // TODO: resove divergence with Mantle, depending on [https://github.com/dbt-labs/dbt-core/issues/16108].
-        // Mantle recurses into every nested mapping and sequence, possibly unintentionally.
-        // We here only canonicalize the top-level keys of the source.
-        if matches!(adapter_type, AdapterType::Databricks)
-            && source.database.is_none()
-            && let Some(catalog) = source.catalog.take()
-        {
-            source.database = Some(catalog);
-        }
-
         let mut table_value = mpe.table_value.unwrap();
         strip_one_trailing_newline_at_keys(&mut table_value, &["name", "identifier"]);
 
@@ -485,11 +473,7 @@ pub async fn resolve_sources(
             &package.dbt_project.all_source_paths(),
         );
 
-        let normalized_table_name = special_chars.replace_all(&table_name, "__");
-        let unique_id = format!(
-            "source.{}.{}.{}",
-            &package_name, source_name, &normalized_table_name
-        );
+        let unique_id = source_unique_id(package_name, &source_name, &table_name);
         if let Some(read) = read {
             read_injected.push((unique_id.clone(), read));
         }
@@ -508,7 +492,11 @@ pub async fn resolve_sources(
             &table_name,
         )?;
 
-        let source_config = config_resolver.try_resolve_with_overrides(
+        let ResolvedNode {
+            config: source_config,
+            adapter: picked_adapter,
+            ..
+        } = config_resolver.try_resolve_with_overrides(
             &fqn,
             &fqn,
             &[Some(&merged_schema_config)],
@@ -523,6 +511,42 @@ pub async fn resolve_sources(
                 Ok(())
             },
         )?;
+        // The adapter this table runs on: `--adapter` or its `+adapter`, else `adapter_type`.
+        let selected_adapter = select_node_adapter(
+            source_config.adapter,
+            picked_adapter,
+            adapter_type,
+            &mpe.relative_path,
+        )?;
+        if source_config.enabled
+            && selected_adapter == AdapterType::LakeCompute
+            && adapter_type != AdapterType::LakeCompute
+        {
+            let err = dbt_common::fs_err!(
+                code => ErrorCode::InvalidConfig,
+                loc => mpe.relative_path.clone(),
+                "A source cannot select `adapter: lakecompute`: Lake Compute reads tables through \
+                 a catalog and stores none. Set `catalog_name` on the source to read it from Lake \
+                 Compute."
+            );
+            emit_error_log_from_fs_error(*err);
+            continue;
+        }
+
+        // Canonicalize Databricks' `catalog` alias into `database`, mirroring dbt-core's
+        // `credentials.translate_aliases` (D1: gated on adapter type, unlike the ungated fold
+        // this replaces). `database` -- an explicit value already set on this same source --
+        // takes precedence, matching ordinary same-source-dict alias precedence.
+        //
+        // TODO: resove divergence with Mantle, depending on [https://github.com/dbt-labs/dbt-core/issues/16108].
+        // Mantle recurses into every nested mapping and sequence, possibly unintentionally.
+        // We here only canonicalize the top-level keys of the source.
+        if matches!(selected_adapter, AdapterType::Databricks)
+            && source.database.is_none()
+            && let Some(catalog) = source.catalog.take()
+        {
+            source.database = Some(catalog);
+        }
 
         check_node_static_analysis(
             &source_config,
@@ -557,11 +581,21 @@ pub async fn resolve_sources(
             continue;
         }
 
+        let routed_databases = match catalog_routed_databases.entry(selected_adapter) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                entry.insert(if let LoadedCatalogs::Active(c) = catalogs_state {
+                    routed_source_databases(selected_adapter, &c.view()?)
+                } else {
+                    HashMap::new()
+                })
+            }
+        };
         let routed_database = source_config
             .__warehouse_specific_config__
             .catalog_name
             .as_deref()
-            .and_then(|catalog_name| catalog_routed_databases.get(catalog_name))
+            .and_then(|catalog_name| routed_databases.get(catalog_name))
             .map(String::as_str);
 
         // `user_quoting` is the raw source+table YAML merge (no defaults). It is
@@ -570,26 +604,41 @@ pub async fn resolve_sources(
         // below folds in project + adapter defaults and drives SQL generation.
         let user_quoting = DbtQuoting::merge_user(source.quoting.as_ref(), table.quoting.as_ref());
 
+        // Sources use adapter-specific quoting defaults, NOT project-level quoting.
+        // The defaults are only folded in below to drive SQL generation; the manifest
+        // serializes the raw user-supplied merge via `user_quoting`.
+        // https://docs.getdbt.com/reference/resource-properties/quoting
         let mut table_quoting = user_quoting.unwrap_or_default();
-        table_quoting.default_to(&source_default_quoting);
+        table_quoting.default_to(&default_dbt_quoting_for(selected_adapter));
         let quoting_ignore_case = table_quoting.snowflake_ignore_case.unwrap_or(false);
 
-        let (database, schema, raw_identifier) =
-            resolve_relation_parts(&source, &table, &table_name, database, routed_database);
+        let default_database = &parse_adapter_scopes
+            .get(selected_adapter)
+            .map_err(|e| e.with_location(mpe.relative_path.clone()))?
+            .database;
+        let (database, schema, raw_identifier) = resolve_relation_parts(
+            &source,
+            &table,
+            &table_name,
+            default_database,
+            routed_database,
+        );
         let (database, schema, identifier, quoting) = normalize_quoting(
             &table_quoting.try_into()?,
-            adapter_type,
+            selected_adapter,
             &database,
             &schema,
             &raw_identifier,
         );
 
-        let parse_adapter = jinja_env
-            .get_adapter()
-            .expect("Failed to get parse adapter");
-
-        let relation_name =
-            generate_relation_name(parse_adapter, &database, &schema, &identifier, quoting)?;
+        let relation_name = render_effective_relation(
+            selected_adapter,
+            &database,
+            &schema,
+            &identifier,
+            quoting,
+            None,
+        )?;
 
         let columns = if let Some(ref cols) = table.columns {
             process_columns(
@@ -646,13 +695,21 @@ pub async fn resolve_sources(
 
         let static_analysis = source_config.static_analysis.clone();
 
+        // A declared adapter reads the raw configs with its own alias table.
+        let alias_adapter = if parse_adapter_scopes.declared(selected_adapter)?.is_some() {
+            selected_adapter
+        } else {
+            adapter_type
+        };
+        let (raw_local_project_config, raw_root_project_config) =
+            raw_project_configs_by_adapter.trees(alias_adapter)?;
         let unrendered_config = build_source_unrendered_config(
             &fqn,
-            &raw_local_project_config,
-            raw_root_project_models_cfg.as_ref(),
+            raw_local_project_config,
+            raw_root_project_config.as_ref(),
             raw_schema_yml_config,
             raw_table_yml_config,
-            adapter_type,
+            alias_adapter,
         )?;
 
         let dbt_source = DbtSource {
@@ -686,7 +743,7 @@ pub async fn resolve_sources(
                 language: None,
             },
             __base_attr__: NodeBaseAttributes {
-                adapter: adapter_type,
+                adapter: selected_adapter,
                 // This node type has no `+propagate` config; nothing is published.
                 propagate: Vec::new(),
                 effective_propagation_target: None,
@@ -743,7 +800,7 @@ pub async fn resolve_sources(
             ModelStatus::Disabled
         };
 
-        match node_resolver.insert_source(package_name, &dbt_source, adapter_type, status) {
+        match node_resolver.insert_source(package_name, &dbt_source, selected_adapter, status) {
             Ok(_) => (),
             Err(e) => {
                 let err_with_loc = e.with_location(mpe.relative_path.clone());
@@ -767,7 +824,7 @@ pub async fn resolve_sources(
                         collected_generic_tests,
                         test_name_truncations,
                         seen_generic_test_paths,
-                        adapter_type,
+                        selected_adapter,
                         io_args,
                         &mpe.relative_path,
                         false,
@@ -906,6 +963,7 @@ fn merge_table_into_schema_config(
     // Build a SourceConfig from the table-level fields, then inherit source-level values
     // for any field the table didn't set (via `default_to`).
     let mut table_as_source = SourceConfig {
+        adapter: table_config.adapter,
         enabled: table_config.enabled,
         event_time: table_config.event_time.clone(),
         meta: table_config.meta.clone(),
@@ -1469,6 +1527,25 @@ my_project:
         let table = table_with("src", None);
         let (database, _, _) = resolve_relation_parts(&source, &table, "src", "default_db", None);
         assert_eq!(database, "");
+    }
+
+    #[test]
+    fn table_adapter_overrides_source_adapter() {
+        let source = SourceConfig {
+            adapter: Some(AdapterType::Bigquery),
+            ..Default::default()
+        };
+        let inherited =
+            merge_table_into_schema_config(Some(&source), &TablesConfig::default(), "src", "t")
+                .unwrap();
+        assert_eq!(inherited.adapter, Some(AdapterType::Bigquery));
+
+        let table = TablesConfig {
+            adapter: Some(AdapterType::Databricks),
+            ..Default::default()
+        };
+        let overridden = merge_table_into_schema_config(Some(&source), &table, "src", "t").unwrap();
+        assert_eq!(overridden.adapter, Some(AdapterType::Databricks));
     }
 
     #[test]

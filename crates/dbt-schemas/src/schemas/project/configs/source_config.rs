@@ -32,6 +32,9 @@ use dbt_proc_macros::DefaultTo;
 // NOTE: No #[skip_serializing_none] - we handle None serialization in serialize_with_mode
 #[derive(Deserialize, Serialize, Debug, Clone, DbtSchema)]
 pub struct ProjectSourceConfig {
+    #[serde(rename = "+adapter")]
+    #[schemars(with = "Option<String>")]
+    pub adapter: Option<AdapterType>,
     #[serde(default, rename = "+enabled", deserialize_with = "bool_or_string_bool")]
     pub enabled: Option<bool>,
     #[serde(
@@ -252,7 +255,8 @@ impl TypedRecursiveConfig for ProjectSourceConfig {
     }
 
     fn has_set_fields(&self) -> bool {
-        self.enabled.is_some()
+        self.adapter.is_some()
+            || self.enabled.is_some()
             || self.event_time.is_some()
             || self.meta.is_some()
             || self.freshness.is_present()
@@ -322,6 +326,10 @@ impl TypedRecursiveConfig for ProjectSourceConfig {
     Resolvable, DefaultTo, Deserialize, Serialize, Debug, Clone, Default, PartialEq, DbtSchema,
 )]
 pub struct SourceConfig {
+    // Never serialized: `ManifestSource.config` is this struct, and the manifest has no `adapter`.
+    #[serde(skip_serializing, default)]
+    #[schemars(with = "Option<String>")]
+    pub adapter: Option<AdapterType>,
     #[resolved(promote, method = get_enabled_with_default)]
     #[serde(default, deserialize_with = "bool_or_string_bool")]
     pub enabled: Option<bool>,
@@ -362,6 +370,7 @@ pub struct SourceConfig {
 impl From<ProjectSourceConfig> for SourceConfig {
     fn from(config: ProjectSourceConfig) -> Self {
         Self {
+            adapter: config.adapter,
             enabled: config.enabled,
             event_time: config.event_time,
             meta: config.meta,
@@ -527,6 +536,7 @@ impl From<SourceConfig> for ProjectSourceConfig {
     fn from(config: SourceConfig) -> Self {
         let warehouse_specific = config.__warehouse_specific_config__.into_inner();
         Self {
+            adapter: config.adapter,
             enabled: config.enabled,
             event_time: config.event_time,
             meta: config.meta,
@@ -608,6 +618,10 @@ impl ResolvableConfig<SourceConfig> for SourceConfig {
 
     fn get_enabled_with_default(&self) -> bool {
         self.enabled.unwrap_or(true)
+    }
+
+    fn get_adapter(&self) -> Option<AdapterType> {
+        self.adapter
     }
 
     fn disable(&mut self) {
@@ -888,6 +902,45 @@ __warehouse_specific_config__: {}
             freshness.loaded_at_query.as_deref(),
             Some("select max(loaded_at) from {{ source('raw', 'events') }}")
         );
+    }
+
+    #[test]
+    fn source_config_adapter_parses_and_is_not_serialized() {
+        use super::ProjectSourceConfig;
+        use dbt_adapter_core::AdapterType;
+
+        let project_config: ProjectSourceConfig = dbt_yaml::from_str(
+            r#"
++adapter: bigquery
+__additional_properties__: {}
+"#,
+        )
+        .unwrap();
+        assert_eq!(project_config.adapter, Some(AdapterType::Bigquery));
+        let from_project: SourceConfig = project_config.into();
+        assert_eq!(from_project.adapter, Some(AdapterType::Bigquery));
+
+        let config: SourceConfig = dbt_yaml::from_str(
+            r#"
+adapter: databricks
+__warehouse_specific_config__: {}
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.adapter, Some(AdapterType::Databricks));
+
+        let err = dbt_yaml::from_str::<ProjectSourceConfig>(
+            r#"
++adapter: compute
+__additional_properties__: {}
+"#,
+        )
+        .expect_err("`compute` is not an adapter type");
+        assert!(format!("{err}").contains("compute"), "{err}");
+
+        // `ManifestSource.config` is this struct, and the manifest has no `config.adapter`.
+        let json = serde_json::to_value(&config).unwrap();
+        assert!(json.get("adapter").is_none(), "{json}");
     }
 
     #[test]

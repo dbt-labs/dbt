@@ -757,7 +757,6 @@ impl<'a> CompilationPhasesExecutor<'a> {
                     self.arg.command == FsCommand::Compile || self.arg.command == FsCommand::Test;
                 let node_resolver = NodeResolver::from_dbt_nodes(
                     &resolved_state.nodes,
-                    resolved_state.adapter_type,
                     root_project_name,
                     None,
                     RunFilter {

@@ -84,6 +84,7 @@ pub fn extend_microbatch_node_context(
         model.__common_attr__.package_name.clone(),
         runtime_config.clone().into(),
         microbatch_ctx,
+        adapter_type,
     ));
 
     // Insert the microbatch-aware source into context
