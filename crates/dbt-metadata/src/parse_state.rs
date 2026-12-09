@@ -789,30 +789,34 @@ fn collect_parse_column_rows(
     changed_nodes: Option<&HashSet<String>>,
     ingested_at: i64,
 ) -> Vec<dbt_metadata_parquet::parse_columns::ParseColumnRow> {
+    let declared = nodes
+        .models
+        .iter()
+        .map(|(uid, n)| (uid, &n.__base_attr__.columns))
+        .chain(
+            nodes
+                .sources
+                .iter()
+                .map(|(uid, n)| (uid, &n.__base_attr__.columns)),
+        )
+        .chain(
+            nodes
+                .seeds
+                .iter()
+                .map(|(uid, n)| (uid, &n.__base_attr__.columns)),
+        )
+        .chain(
+            nodes
+                .snapshots
+                .iter()
+                .map(|(uid, n)| (uid, &n.__base_attr__.columns)),
+        );
     let mut rows = Vec::new();
-    for (uid, model) in &nodes.models {
+    for (uid, columns) in declared {
         if changed_nodes.is_some_and(|s| !s.contains(uid.as_str())) {
             continue;
         }
-        push_column_rows(uid, &model.__base_attr__.columns, ingested_at, &mut rows);
-    }
-    for (uid, src) in &nodes.sources {
-        if changed_nodes.is_some_and(|s| !s.contains(uid.as_str())) {
-            continue;
-        }
-        push_column_rows(uid, &src.__base_attr__.columns, ingested_at, &mut rows);
-    }
-    for (uid, seed) in &nodes.seeds {
-        if changed_nodes.is_some_and(|s| !s.contains(uid.as_str())) {
-            continue;
-        }
-        push_column_rows(uid, &seed.__base_attr__.columns, ingested_at, &mut rows);
-    }
-    for (uid, snapshot) in &nodes.snapshots {
-        if changed_nodes.is_some_and(|s| !s.contains(uid.as_str())) {
-            continue;
-        }
-        push_column_rows(uid, &snapshot.__base_attr__.columns, ingested_at, &mut rows);
+        push_column_rows(uid, columns, ingested_at, &mut rows);
     }
     rows
 }
