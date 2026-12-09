@@ -1340,161 +1340,15 @@ impl<'a> AllPhasesExecutor<'a> {
         Ok(None)
     }
 
-    #[allow(clippy::cognitive_complexity)]
-    pub async fn execute_all_phases(&mut self, token: &CancellationToken) -> FsResult<()> {
-        use CoreCommand::*;
-
-        // `dbt show --info` / `--inline` with `{{ info_schema() }}` only reads
-        // `target/info_schema/`. Do not parse, compile, or write artifacts.
-        if let Command::Core(Show(show_args)) = &self.cli.command
-            && show_queries_info_schema(show_args)
-        {
-            let info = show_args.info.clone();
-            let inline = show_args.inline.clone();
-            let metadata_dir = self.arg.metadata_dir();
-            let tables =
-                crate::metadata::written_injected_tables(&self.feature_stack, &metadata_dir)?;
-            let format = self.arg.format;
-            let limit = self.arg.limit;
-            let token = token.clone();
-            // Reads the parse metadata through a DuckDB adapter, so it runs on
-            // a `dbt-runtime` worker: every database connection must be created
-            // by one.
-            dbt_runtime::spawn_blocking(move || {
-                dbt_tasks_sa::show_info::run_show_info_schema(
-                    info.as_deref(),
-                    inline.as_deref(),
-                    &metadata_dir,
-                    &tables,
-                    format,
-                    limit,
-                    token,
-                )
-            })
-            .await
-            .map_err(|e| fs_err!(ErrorCode::Generic, "spawn_blocking join error: {e}"))??;
-            return Ok(());
-        }
-
-        let type_ops_factory = Arc::clone(&self.feature_stack.adapter.type_ops_factory);
-
-        let retry_schedule = self.prepare_for_potential_retry()?;
-
-        // Gives a retried `build`/`check` the same default index a fresh invocation would get,
-        // when no metadata/index/catalog flag was passed explicitly. `dbt retry` reconstructs
-        // `command` but keeps the `EvalArgs` produced from `Retry`, which never went through
-        // `Cli::to_eval_args` and so never got that default. Honor `--no-write-index` the same
-        // way the default does.
-        //
-        // Read `common_args.write_catalog`/`write_metadata` (raw flags), not `self.arg`'s
-        // (derived: `arg.write_metadata` folds in `effective_write_index()` and
-        // `generate_info_schema`, so it can already be `true` with neither flag passed
-        // explicitly). Mirrors `Cli::to_eval_args`, which skips this same default when
-        // `--write-catalog`/`--write-metadata` is explicit: the implied-index path sets
-        // `write_index_implied = true`, which gates the catalog fetch off below, so treating
-        // an explicit `--write-catalog` as implied here silently drops `catalog.json`.
-        if matches!(self.arg.command, FsCommand::Build | FsCommand::Check)
-            && !self.arg.write_index
-            && !self.cli.common_args.write_catalog
-            && !self.cli.common_args.write_metadata
-            && !self.cli.common_args.no_write_index
-        {
-            let arg = self.arg.to_mut();
-            arg.write_metadata = true;
-            arg.write_index = true;
-            arg.write_index_implied = true;
-        }
-        // Same for the information schema default, but only for a retry: other callers that
-        // reach here with a synthesized command, such as the LSP, do not take it.
-        if self.arg.command_entrypoint == FsCommand::Retry
-            && dbt_clap_core::info_schema_is_default_for(self.arg.command)
-            && !self.arg.generate_info_schema
-            && self.cli.common_args.defaults_info_schema()
-        {
-            dbt_clap_core::apply_info_schema_default(self.arg.to_mut(), &self.cli.common_args);
-        }
-        // The invocation record is written from these, not from the flags the run started with.
-        self.captured_artifacts.metadata_flags = Some(metadata_flags(&self.arg));
-
-        let (mut compilation, jinja_env, incremental_changes) =
-            self.load_and_resolve_state(token).await?;
-        self.captured_artifacts.invocation_facts =
-            Some(invocation_facts(&compilation.resolved_state));
-
-        // Inform the user that schemas and CLL require --static-analysis strict.
-        // CLL is auto-enabled when generate-info-schema (or write-index) meets
-        // strict SA; this advisory covers the remaining epochs-only path.
-        // Emitted after load_and_resolve_state so the project's
-        // warn_error_options (applied during loading) can silence/upgrade these warnings.
-        //
-        // Not when `docs generate` drove this compile: the user passed none of these flags,
-        // so advising them to add some to a command they did not run is noise — and under
-        // `--warn-error` it would fail the export. The export prints its own lineage hint,
-        // which names the command that would produce it.
-        //
-        // Nor when the index or information schema came from a command default, for exactly
-        // the same reason: a plain `dbt build` never mentioned them, so telling it which
-        // flags would enrich them is noise on every invocation, and fails under `--warn-error`.
-        let explicit_index = self.arg.write_index && !self.arg.write_index_implied;
-        let explicit_info_schema =
-            self.arg.generate_info_schema && !self.arg.generate_info_schema_implied;
-        let advise_index_flags =
-            (explicit_index || explicit_info_schema || self.cli.common_args.write_metadata)
-                && matches!(
-                    self.arg.command,
-                    FsCommand::Compile | FsCommand::Build | FsCommand::Run
-                )
-                && self.arg.command_entrypoint != FsCommand::Docs;
-        let strict_static_analysis = self
-            .arg
-            .static_analysis
-            .is_some_and(dbt_common::static_analysis::is_strict_static_analysis);
-        // Name the public flag when the user passed one, so the advice is actionable.
-        // `--write-index` / `--write-metadata` are hidden; still name them if that is
-        // what the invocation actually set.
-        let advised_flag = if explicit_info_schema {
-            "--generate-info-schema"
-        } else if self.arg.write_index {
-            "--write-index"
-        } else {
-            "--write-metadata"
-        };
-        if advise_index_flags && !strict_static_analysis {
-            // The catalog supplies the warehouse types; only inference needs strict.
-            let advice = if self.arg.write_catalog {
-                "inferred column types and column-level lineage are not written without `--static-analysis strict`."
-            } else {
-                "column types will not be populated without `--static-analysis strict`, which also enables column-level lineage."
-            };
-            emit_warn_log_message(ErrorCode::Generic, format!("{advised_flag}: {advice}"));
-        } else if advise_index_flags
-            && strict_static_analysis
-            && !self.arg.write_lineage
-            && !self.cli.common_args.no_write_lineage
-        {
-            emit_warn_log_message(
-                ErrorCode::Generic,
-                format!(
-                    "{advised_flag}: column-level lineage is not written. Pass `--generate-info-schema` with `--static-analysis strict` to include it."
-                ),
-            );
-        }
-
-        let schedule_desc = retry_schedule
-            .as_ref()
-            .map(DbtScheduleDescription::Custom)
-            .unwrap_or(DbtScheduleDescription::Default);
-
-        let schedule = compilation
-            .create_schedule(
-                self.cli.as_ref(),
-                self.arg.as_ref(),
-                schedule_desc,
-                Default::default(),
-                token,
-            )
-            .await?;
-
+    /// Runs the parse-time checks of `build` and `check`, once the schedule exists and before
+    /// the task graph does.
+    ///
+    /// Gives the rows of the checks for `run_results.json`. A failed check ends the command here.
+    async fn run_parse_time_check_gate(
+        &mut self,
+        compilation: &DbtProjectCompilation,
+        schedule: &Schedule<String>,
+    ) -> FsResult<Vec<dbt_schemas::schemas::RunResultOutput>> {
         // Check rows for `run_results.json`. Populated by the gate below and merged into the
         // artifact after the graph runs, so a passing check still appears in the results.
         let mut check_result_rows: Vec<dbt_schemas::schemas::RunResultOutput> = Vec::new();
@@ -1876,6 +1730,294 @@ impl<'a> AllPhasesExecutor<'a> {
             ));
         }
 
+        Ok(check_result_rows)
+    }
+
+    /// Gives a retried command the default index and information schema of a fresh invocation.
+    fn default_artifacts_of_retried_command(&mut self) {
+        // Gives a retried `build`/`check` the same default index a fresh invocation would get,
+        // when no metadata/index/catalog flag was passed explicitly. `dbt retry` reconstructs
+        // `command` but keeps the `EvalArgs` produced from `Retry`, which never went through
+        // `Cli::to_eval_args` and so never got that default. Honor `--no-write-index` the same
+        // way the default does.
+        //
+        // Read `common_args.write_catalog`/`write_metadata` (raw flags), not `self.arg`'s
+        // (derived: `arg.write_metadata` folds in `effective_write_index()` and
+        // `generate_info_schema`, so it can already be `true` with neither flag passed
+        // explicitly). Mirrors `Cli::to_eval_args`, which skips this same default when
+        // `--write-catalog`/`--write-metadata` is explicit: the implied-index path sets
+        // `write_index_implied = true`, which gates the catalog fetch off below, so treating
+        // an explicit `--write-catalog` as implied here silently drops `catalog.json`.
+        if matches!(self.arg.command, FsCommand::Build | FsCommand::Check)
+            && !self.arg.write_index
+            && !self.cli.common_args.write_catalog
+            && !self.cli.common_args.write_metadata
+            && !self.cli.common_args.no_write_index
+        {
+            let arg = self.arg.to_mut();
+            arg.write_metadata = true;
+            arg.write_index = true;
+            arg.write_index_implied = true;
+        }
+        // Same for the information schema default, but only for a retry: other callers that
+        // reach here with a synthesized command, such as the LSP, do not take it.
+        if self.arg.command_entrypoint == FsCommand::Retry
+            && dbt_clap_core::info_schema_is_default_for(self.arg.command)
+            && !self.arg.generate_info_schema
+            && self.cli.common_args.defaults_info_schema()
+        {
+            dbt_clap_core::apply_info_schema_default(self.arg.to_mut(), &self.cli.common_args);
+        }
+    }
+
+    /// Warns when a flag that writes the index or the information schema will write less than
+    /// the user may expect, for lack of `--static-analysis strict` or of lineage.
+    fn advise_on_index_flags(&self) {
+        // Inform the user that schemas and CLL require --static-analysis strict.
+        // CLL is auto-enabled when generate-info-schema (or write-index) meets
+        // strict SA; this advisory covers the remaining epochs-only path.
+        // Emitted after load_and_resolve_state so the project's
+        // warn_error_options (applied during loading) can silence/upgrade these warnings.
+        //
+        // Not when `docs generate` drove this compile: the user passed none of these flags,
+        // so advising them to add some to a command they did not run is noise — and under
+        // `--warn-error` it would fail the export. The export prints its own lineage hint,
+        // which names the command that would produce it.
+        //
+        // Nor when the index or information schema came from a command default, for exactly
+        // the same reason: a plain `dbt build` never mentioned them, so telling it which
+        // flags would enrich them is noise on every invocation, and fails under `--warn-error`.
+        let explicit_index = self.arg.write_index && !self.arg.write_index_implied;
+        let explicit_info_schema =
+            self.arg.generate_info_schema && !self.arg.generate_info_schema_implied;
+        let advise_index_flags =
+            (explicit_index || explicit_info_schema || self.cli.common_args.write_metadata)
+                && matches!(
+                    self.arg.command,
+                    FsCommand::Compile | FsCommand::Build | FsCommand::Run
+                )
+                && self.arg.command_entrypoint != FsCommand::Docs;
+        let strict_static_analysis = self
+            .arg
+            .static_analysis
+            .is_some_and(dbt_common::static_analysis::is_strict_static_analysis);
+        // Name the public flag when the user passed one, so the advice is actionable.
+        // `--write-index` / `--write-metadata` are hidden; still name them if that is
+        // what the invocation actually set.
+        let advised_flag = if explicit_info_schema {
+            "--generate-info-schema"
+        } else if self.arg.write_index {
+            "--write-index"
+        } else {
+            "--write-metadata"
+        };
+        if advise_index_flags && !strict_static_analysis {
+            // The catalog supplies the warehouse types; only inference needs strict.
+            let advice = if self.arg.write_catalog {
+                "inferred column types and column-level lineage are not written without `--static-analysis strict`."
+            } else {
+                "column types will not be populated without `--static-analysis strict`, which also enables column-level lineage."
+            };
+            // agent-rules: allow(error-code-generic) moved as it is from `execute_all_phases`
+            emit_warn_log_message(ErrorCode::Generic, format!("{advised_flag}: {advice}"));
+        } else if advise_index_flags
+            && strict_static_analysis
+            && !self.arg.write_lineage
+            && !self.cli.common_args.no_write_lineage
+        {
+            emit_warn_log_message(
+                // agent-rules: allow(error-code-generic) moved as it is from `execute_all_phases`
+                ErrorCode::Generic,
+                format!(
+                    "{advised_flag}: column-level lineage is not written. Pass `--generate-info-schema` with `--static-analysis strict` to include it."
+                ),
+            );
+        }
+    }
+
+    /// `dbt show --info`, and `--inline` with `{{ info_schema() }}`: queries the information
+    /// schema on disk. Loads no project.
+    async fn show_info_schema(
+        &self,
+        show_args: &ShowArgs,
+        token: &CancellationToken,
+    ) -> FsResult<()> {
+        let info = show_args.info.clone();
+        let inline = show_args.inline.clone();
+        let metadata_dir = self.arg.metadata_dir();
+        let tables = crate::metadata::written_injected_tables(&self.feature_stack, &metadata_dir)?;
+        let format = self.arg.format;
+        let limit = self.arg.limit;
+        let token = token.clone();
+        // Reads the parse metadata through a DuckDB adapter, so it runs on
+        // a `dbt-runtime` worker: every database connection must be created
+        // by one.
+        dbt_runtime::spawn_blocking(move || {
+            dbt_tasks_sa::show_info::run_show_info_schema(
+                info.as_deref(),
+                inline.as_deref(),
+                &metadata_dir,
+                &tables,
+                format,
+                limit,
+                token,
+            )
+        })
+        .await
+        // agent-rules: allow(error-code-generic) moved as it is from `execute_all_phases`
+        .map_err(|e| fs_err!(ErrorCode::Generic, "spawn_blocking join error: {e}"))??;
+        Ok(())
+    }
+
+    /// Writes what a run that failed or was cancelled still owes: run_results.json and the
+    /// manifest. Gives the error that ends the command.
+    fn write_artifacts_of_failed_run(
+        &mut self,
+        compilation: &mut DbtProjectCompilation,
+        schedule: &Schedule<String>,
+        run_error: RunTasksError,
+        check_result_rows: Vec<dbt_schemas::schemas::RunResultOutput>,
+    ) -> Box<FsError> {
+        // A cancelled run keeps the results it has. Any other failure reports every
+        // selected node as an error below.
+        let (err, has_results) = match run_error {
+            RunTasksError::Cancelled(cancelled) => {
+                self.captured_artifacts.node_count = cancelled.node_count;
+                self.write_run_results(
+                    compilation,
+                    &cancelled.stats,
+                    &cancelled.adapter_responses,
+                    check_result_rows,
+                    &cancelled.resolved_state.nodes,
+                );
+                (CancelledError.into(), true)
+            }
+            RunTasksError::Failed(err) => (err, false),
+        };
+        // The manifest represents the parsed project state and is always valid after
+        // load/resolve completes. Writing it unconditionally ensures downstream
+        // systems (codex ingestion, job.run.completed webhooks) can process failed
+        // runs regardless of failure mode — matching dbt-core behaviour.
+        // Parse already writes it during load/resolve.
+        if self.arg.write_json && self.arg.command != FsCommand::Parse {
+            // Write run_results.json with error status for all selected nodes
+            // so that `dbt retry` can pick them up after compilation failures.
+            // Only write for real errors (no exit_status); normal phase-checkpoint
+            // exits (list, format, lint, schedule, source freshness) carry an
+            // exit_status and must not produce spurious "Compilation Error" results.
+            if !has_results && err.exit_status().is_none() {
+                let now = SystemTime::now();
+                let error_stats = dbt_schemas::stats::Stats {
+                    stats: schedule
+                        .selected_nodes
+                        .iter()
+                        .map(|uid| dbt_common::stats::Stat {
+                            unique_id: uid.clone(),
+                            num_rows: None,
+                            rows_affected: None,
+                            idle_time_ms: None,
+                            start_time: now,
+                            end_time: now,
+                            status: dbt_common::stats::NodeStatus::Errored,
+                            thread_id: "main".to_string(),
+                            message: Some("Compilation Error".to_string()),
+                            assertion: false,
+                        })
+                        .collect(),
+                    batch_results: Default::default(),
+                    compiled_code: Default::default(),
+                };
+
+                // Prepare artifact
+                let project_state = compilation.dbt_state();
+                let run_results_artifact = build_run_results_artifact(
+                    &error_stats,
+                    compilation.nodes(),
+                    // Adapter responses not available since we errored at compilation
+                    &HashMap::new(),
+                    self.arg.as_ref(),
+                    project_state.warn_error,
+                    &project_state.warn_error_options,
+                );
+
+                write_run_results_json_or_warn(&run_results_artifact, self.arg.as_ref());
+
+                // Save artifact for callers
+                self.captured_artifacts.run_results = Some(run_results_artifact);
+
+                if self.arg.write_metadata {
+                    write_runtime_results_parquet(
+                        &error_stats,
+                        compilation.nodes(),
+                        &HashMap::new(),
+                        self.arg.as_ref(),
+                    );
+                }
+            }
+
+            let dbt_manifest = compilation.take_dbt_manifest();
+            if let Err(e) = write_artifact_to_file(
+                ArtifactSerialization::Direct(&dbt_manifest),
+                ArtifactType::Manifest,
+                &self.arg.io.out_dir,
+                DBT_MANIFEST_JSON,
+                &self.arg.io.in_dir,
+            ) {
+                self.captured_artifacts.manifest = Some(dbt_manifest);
+                return e;
+            };
+
+            self.captured_artifacts.manifest = Some(dbt_manifest);
+        }
+        err
+    }
+
+    #[allow(clippy::cognitive_complexity)]
+    pub async fn execute_all_phases(&mut self, token: &CancellationToken) -> FsResult<()> {
+        use CoreCommand::*;
+
+        // `dbt show --info` / `--inline` with `{{ info_schema() }}` only reads
+        // `target/info_schema/`. Do not parse, compile, or write artifacts.
+        if let Command::Core(Show(show_args)) = &self.cli.command
+            && show_queries_info_schema(show_args)
+        {
+            return self.show_info_schema(show_args, token).await;
+        }
+
+        let type_ops_factory = Arc::clone(&self.feature_stack.adapter.type_ops_factory);
+
+        let retry_schedule = self.prepare_for_potential_retry()?;
+
+        self.default_artifacts_of_retried_command();
+        // The invocation record is written from these, not from the flags the run started with.
+        self.captured_artifacts.metadata_flags = Some(metadata_flags(&self.arg));
+
+        let (mut compilation, jinja_env, incremental_changes) =
+            self.load_and_resolve_state(token).await?;
+        self.captured_artifacts.invocation_facts =
+            Some(invocation_facts(&compilation.resolved_state));
+
+        self.advise_on_index_flags();
+
+        let schedule_desc = retry_schedule
+            .as_ref()
+            .map(DbtScheduleDescription::Custom)
+            .unwrap_or(DbtScheduleDescription::Default);
+
+        let schedule = compilation
+            .create_schedule(
+                self.cli.as_ref(),
+                self.arg.as_ref(),
+                schedule_desc,
+                Default::default(),
+                token,
+            )
+            .await?;
+
+        let check_result_rows = self
+            .run_parse_time_check_gate(&compilation, &schedule)
+            .await?;
+
         // `dbt check` never needs the task graph: a check's rows are already scoped above, and
         // nothing else in the project needs rendering, analyzing, or running to answer "did the
         // checks pass". Emptying the schedule here — after create_schedule's own "nothing to do"
@@ -1936,101 +2078,12 @@ impl<'a> AllPhasesExecutor<'a> {
             match run_tasks_result {
                 Ok(result) => result,
                 Err(run_error) => {
-                    // A cancelled run keeps the results it has. Any other failure reports every
-                    // selected node as an error below.
-                    let (err, has_results) = match run_error {
-                        RunTasksError::Cancelled(cancelled) => {
-                            self.captured_artifacts.node_count = cancelled.node_count;
-                            self.write_run_results(
-                                &compilation,
-                                &cancelled.stats,
-                                &cancelled.adapter_responses,
-                                check_result_rows,
-                                &cancelled.resolved_state.nodes,
-                            );
-                            (CancelledError.into(), true)
-                        }
-                        RunTasksError::Failed(err) => (err, false),
-                    };
-                    // The manifest represents the parsed project state and is always valid after
-                    // load/resolve completes. Writing it unconditionally ensures downstream
-                    // systems (codex ingestion, job.run.completed webhooks) can process failed
-                    // runs regardless of failure mode — matching dbt-core behaviour.
-                    // Parse already writes it during load/resolve.
-                    if self.arg.write_json && self.arg.command != FsCommand::Parse {
-                        // Write run_results.json with error status for all selected nodes
-                        // so that `dbt retry` can pick them up after compilation failures.
-                        // Only write for real errors (no exit_status); normal phase-checkpoint
-                        // exits (list, format, lint, schedule, source freshness) carry an
-                        // exit_status and must not produce spurious "Compilation Error" results.
-                        if !has_results && err.exit_status().is_none() {
-                            let now = SystemTime::now();
-                            let error_stats = dbt_schemas::stats::Stats {
-                                stats: schedule
-                                    .selected_nodes
-                                    .iter()
-                                    .map(|uid| dbt_common::stats::Stat {
-                                        unique_id: uid.clone(),
-                                        num_rows: None,
-                                        rows_affected: None,
-                                        idle_time_ms: None,
-                                        start_time: now,
-                                        end_time: now,
-                                        status: dbt_common::stats::NodeStatus::Errored,
-                                        thread_id: "main".to_string(),
-                                        message: Some("Compilation Error".to_string()),
-                                        assertion: false,
-                                    })
-                                    .collect(),
-                                batch_results: Default::default(),
-                                compiled_code: Default::default(),
-                            };
-
-                            // Prepare artifact
-                            let project_state = compilation.dbt_state();
-                            let run_results_artifact = build_run_results_artifact(
-                                &error_stats,
-                                compilation.nodes(),
-                                // Adapter responses not available since we errored at compilation
-                                &HashMap::new(),
-                                self.arg.as_ref(),
-                                project_state.warn_error,
-                                &project_state.warn_error_options,
-                            );
-
-                            write_run_results_json_or_warn(
-                                &run_results_artifact,
-                                self.arg.as_ref(),
-                            );
-
-                            // Save artifact for callers
-                            self.captured_artifacts.run_results = Some(run_results_artifact);
-
-                            if self.arg.write_metadata {
-                                write_runtime_results_parquet(
-                                    &error_stats,
-                                    compilation.nodes(),
-                                    &HashMap::new(),
-                                    self.arg.as_ref(),
-                                );
-                            }
-                        }
-
-                        let dbt_manifest = compilation.take_dbt_manifest();
-                        if let Err(e) = write_artifact_to_file(
-                            ArtifactSerialization::Direct(&dbt_manifest),
-                            ArtifactType::Manifest,
-                            &self.arg.io.out_dir,
-                            DBT_MANIFEST_JSON,
-                            &self.arg.io.in_dir,
-                        ) {
-                            self.captured_artifacts.manifest = Some(dbt_manifest);
-                            return Err(e);
-                        };
-
-                        self.captured_artifacts.manifest = Some(dbt_manifest);
-                    }
-                    return Err(err);
+                    return Err(self.write_artifacts_of_failed_run(
+                        &mut compilation,
+                        &schedule,
+                        run_error,
+                        check_result_rows,
+                    ));
                 }
             };
 
