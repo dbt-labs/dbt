@@ -14,7 +14,8 @@ use dbt_common::path::{DbtPath, get_snapshot_write_path, get_target_write_path};
 use dbt_common::tracing::dbt_emit::{emit_error_log_message, emit_warn_log_message};
 use dbt_common::{ErrorCode, FsResult, Span, err};
 use dbt_telemetry::{
-    ExecutionPhase, NodeAccess, NodeEvaluated, NodeLanguage, NodeProcessed, NodeType,
+    ExecutionPhase, NodeAccess, NodeEvaluated, NodeEvaluatedConfig, NodeLanguage, NodeProcessed,
+    NodeType,
 };
 use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
@@ -39,7 +40,7 @@ use crate::schemas::{
         Access, ClusterConfig, DbtChecksum, DbtContract, DbtIncrementalStrategy,
         DbtMaterialization, Expect, FreshnessDefinition, Given, IncludeExclude, NodeDependsOn,
         PartitionConfig, ResolvedQuoting, ScheduleConfig, SchemaOrigin, SchemaRefreshInterval,
-        SyncConfig,
+        SqlSchemaOrigin, SyncConfig,
     },
     macros::DbtMacro,
     manifest::common::DbtOwner,
@@ -531,6 +532,14 @@ pub trait InternalDbtNode:
 
         let node_checksum = common.checksum.to_checksum_string();
 
+        // Config that only some node types have. It is unset for the other node types.
+        let any = self.as_any();
+        let model = any
+            .downcast_ref::<DbtModel>()
+            .map(|model| &model.__model_attr__);
+        let snapshot = any.downcast_ref::<DbtSnapshot>();
+        let function = any.downcast_ref::<DbtFunction>();
+
         // Use original_name for display if available (for truncated test names)
         NodeEvaluated::start(
             common.unique_id.clone(),
@@ -546,6 +555,35 @@ pub trait InternalDbtNode:
             defined_at_line,
             defined_at_column,
             node_checksum,
+            NodeEvaluatedConfig {
+                group: self.get_group(),
+                adapter: Some(base.adapter.as_ref().to_string()),
+                incremental_strategy: model.and_then(|model| {
+                    model
+                        .incremental_strategy
+                        .as_ref()
+                        .map(|strategy| strategy.to_string())
+                }),
+                snapshot_strategy: snapshot
+                    .and_then(|snapshot| snapshot.deprecated_config.strategy.clone()),
+                language: common.language.as_deref().map(node_language),
+                contract_enforced: model.map(|model| {
+                    model
+                        .contract
+                        .as_ref()
+                        .is_some_and(|contract| contract.enforced)
+                }),
+                access: model
+                    .map(|model| NodeAccess::from(&model.access))
+                    .or_else(|| {
+                        function
+                            .map(|function| NodeAccess::from(&function.__function_attr__.access))
+                    }),
+                versioned: model.map(|_| self.is_versioned()),
+                table_format: model.and_then(|model| model.table_format.clone()),
+                catalog_name: model.and_then(|model| model.catalog_name.clone()),
+                static_analysis: Some((*base.static_analysis.as_ref()).into()),
+            },
         )
     }
 
@@ -756,14 +794,13 @@ pub trait InternalDbtNodeAttributes: InternalDbtNode {
         self.base().static_analysis_off_reason
     }
 
-    /// Returns the schema origin for this node.
+    /// Whether every node that reads this node gets the columns of its YAML:
+    /// the node has `schema_origin: local`.
     ///
-    /// For sources with `schema_origin: local`, the schema is derived from
-    /// YAML column definitions rather than fetched from the warehouse.
-    /// Default is `Remote` for all node types except sources that explicitly
-    /// configure `schema_origin: local`.
-    fn schema_origin(&self) -> SchemaOrigin {
-        SchemaOrigin::default()
+    /// Only a source, a snapshot and a model that is not ephemeral can have
+    /// it. They are the nodes that have a relation that other nodes read.
+    fn has_local_schema(&self) -> bool {
+        false
     }
 
     /// Returns the schema refresh interval for this node.
@@ -1554,6 +1591,13 @@ impl InternalDbtNodeAttributes for DbtModel {
 
     fn serialized_config(&self) -> YmlValue {
         dbt_yaml::to_value(&self.deprecated_config).expect("Failed to serialize to YAML")
+    }
+
+    // An ephemeral model has no relation, so it has no columns that another
+    // node reads. Its `schema_origin` has no effect.
+    fn has_local_schema(&self) -> bool {
+        !matches!(self.materialized(), DbtMaterialization::Ephemeral)
+            && self.__model_attr__.schema_origin == SqlSchemaOrigin::Local
     }
 
     fn schema_refresh_interval(&self) -> Option<SchemaRefreshInterval> {
@@ -2750,8 +2794,8 @@ impl InternalDbtNodeAttributes for DbtSource {
         dbt_yaml::to_value(&self.deprecated_config).expect("Failed to serialize DbtModel")
     }
 
-    fn schema_origin(&self) -> SchemaOrigin {
-        self.__source_attr__.schema_origin
+    fn has_local_schema(&self) -> bool {
+        self.__source_attr__.schema_origin == SchemaOrigin::Local
     }
 
     fn schema_refresh_interval(&self) -> Option<SchemaRefreshInterval> {
@@ -3245,6 +3289,10 @@ impl InternalDbtNodeAttributes for DbtSnapshot {
             }
         }
         value
+    }
+
+    fn has_local_schema(&self) -> bool {
+        self.__snapshot_attr__.schema_origin == SqlSchemaOrigin::Local
     }
 
     fn schema_refresh_interval(&self) -> Option<SchemaRefreshInterval> {
@@ -5946,6 +5994,10 @@ pub struct DbtSnapshotAttr {
     pub snapshot_meta_column_names: SnapshotMetaColumnNames,
     #[serde(skip_serializing, default = "default_introspection")]
     pub introspection: IntrospectionKind,
+    /// Where the columns of the snapshot come from, for every node that reads
+    /// it: `analysis` when no config layer sets `static_analysis_config.schema_origin`.
+    #[serde(default, skip_serializing_if = "SqlSchemaOrigin::is_analysis")]
+    pub schema_origin: SqlSchemaOrigin,
     pub sync: Option<SyncConfig>,
     /// dbt State configs, read by the run-cache at run time.
     pub state: Option<crate::schemas::properties::ModelState>,
@@ -6004,8 +6056,10 @@ pub struct DbtSourceAttr {
     pub user_quoting: Option<crate::schemas::common::DbtQuoting>,
     #[serialize_always]
     pub freshness: Option<FreshnessDefinition>,
-    /// Specifies where the schema metadata originates: 'remote' (default) or 'local'
-    #[serde(default)]
+    /// Where the columns of the source come from, for every node that reads
+    /// it: `remote` when no config layer sets `static_analysis_config.schema_origin`
+    /// or the deprecated `schema_origin`.
+    #[serde(default, skip_serializing_if = "SchemaOrigin::is_remote")]
     pub schema_origin: SchemaOrigin,
     pub sync: Option<SyncConfig>,
     /// Reference: https://github.com/dbt-labs/dbt-mantle/blob/da5abca4f829b167bd1b1d5c6666c12cd8c719c0/core/dbt/artifacts/resources/v1/source_definition.py#L85-L86
@@ -7075,6 +7129,10 @@ pub struct DbtModelAttr {
     // TODO(anna): See if we _need_ to put these here, or if they can somehow be added to AdapterAttr.
     pub catalog_name: Option<String>,
     pub table_format: Option<String>,
+    /// Where the columns of the model come from, for every node that reads
+    /// it: `analysis` when no config layer sets `static_analysis_config.schema_origin`.
+    #[serde(default, skip_serializing_if = "SqlSchemaOrigin::is_analysis")]
+    pub schema_origin: SqlSchemaOrigin,
     pub sync: Option<SyncConfig>,
     /// Compiled SQL, populated only by callers that need to diff it (see
     /// [`InternalDbtNodeAttributes::compiled_code`]). Transient: never round-trips through the
@@ -7167,8 +7225,9 @@ mod tests {
     use crate::schemas::project::SnapshotMetaColumnNames;
     use crate::schemas::properties::ModelConstraint;
     use dbt_adapter_core::AdapterType;
+    use dbt_common::io_args::StaticAnalysisKind;
     use dbt_common::path::{DbtPath, path_separator_eq};
-    use dbt_telemetry::{ExecutionPhase, NodeAccess, NodeLanguage};
+    use dbt_telemetry::{ExecutionPhase, NodeAccess, NodeLanguage, NodeStaticAnalysis};
     use dbt_yaml::Verbatim;
     use std::sync::Arc;
 
@@ -7347,6 +7406,49 @@ mod tests {
         );
         assert_eq!(event.access(), NodeAccess::Public);
         assert_eq!(event.language(), NodeLanguage::Python);
+    }
+
+    #[test]
+    fn function_node_evaluated_has_access_and_language() {
+        let mut function = function_with_paths("my_function", "functions/my_function.py");
+        function.__function_attr__.access = Access::Public;
+        function.__common_attr__.language = Some("python".to_string());
+
+        let event = function.get_node_evaluated_event(
+            ExecutionPhase::Run,
+            Path::new("/workspace"),
+            Path::new("/workspace/target"),
+        );
+        assert_eq!(event.access, Some(NodeAccess::Public as i32));
+        assert_eq!(event.language, Some(NodeLanguage::Python as i32));
+        assert_eq!(
+            event.adapter.as_deref(),
+            Some(function.__base_attr__.adapter.as_ref())
+        );
+        // Config that a function does not have.
+        assert_eq!(event.incremental_strategy, None);
+        assert_eq!(event.snapshot_strategy, None);
+        assert_eq!(event.contract_enforced, None);
+        assert_eq!(event.versioned, None);
+    }
+
+    /// The OTel goldens cover the other values. DuckDB models in the CLI tests cannot set
+    /// `table_format` or `catalog_name`, and no golden node configures `unsafe`.
+    #[test]
+    fn model_node_evaluated_has_table_format_catalog_and_unsafe() {
+        let mut model = DbtModel::default();
+        model.__model_attr__.table_format = Some("iceberg".to_string());
+        model.__model_attr__.catalog_name = Some("my_catalog".to_string());
+        model.__base_attr__.static_analysis = StaticAnalysisKind::Unsafe.into();
+
+        let event = model.get_node_evaluated_event(
+            ExecutionPhase::Run,
+            Path::new("/workspace"),
+            Path::new("/workspace/target"),
+        );
+        assert_eq!(event.table_format.as_deref(), Some("iceberg"));
+        assert_eq!(event.catalog_name.as_deref(), Some("my_catalog"));
+        assert_eq!(event.static_analysis(), NodeStaticAnalysis::Unsafe);
     }
 
     #[test]
@@ -9250,6 +9352,105 @@ impl InternalDbtNodeAttributes for DbtAnalysis {
 // Saved queries don't have a relation, individual exports do.
 pub fn is_invalid_for_relation_comparison(node: &dyn InternalDbtNode) -> bool {
     node.resource_type() == NodeType::UnitTest || node.resource_type() == NodeType::SavedQuery
+}
+
+#[cfg(test)]
+mod schema_origin_tests {
+    use super::*;
+
+    fn model(schema_origin: SqlSchemaOrigin, materialized: DbtMaterialization) -> DbtModel {
+        DbtModel {
+            __base_attr__: NodeBaseAttributes {
+                materialized,
+                ..Default::default()
+            },
+            __model_attr__: DbtModelAttr {
+                schema_origin,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// A model and a snapshot that set nothing are `analysis`, and a source
+    /// is `remote`. None of them writes the key, and a payload that has no
+    /// key reads back as the same origin.
+    #[test]
+    fn a_node_that_sets_no_schema_origin_has_the_default_of_its_type() {
+        let model = DbtModelAttr::default();
+        assert_eq!(model.schema_origin, SqlSchemaOrigin::Analysis);
+        let model = serde_json::to_value(model).unwrap();
+        assert!(model.get("schema_origin").is_none(), "{model}");
+        let model: DbtModelAttr = serde_json::from_value(model).unwrap();
+        assert_eq!(model.schema_origin, SqlSchemaOrigin::Analysis);
+
+        let snapshot = DbtSnapshotAttr::default();
+        assert_eq!(snapshot.schema_origin, SqlSchemaOrigin::Analysis);
+        let snapshot = serde_json::to_value(snapshot).unwrap();
+        assert!(snapshot.get("schema_origin").is_none(), "{snapshot}");
+        let snapshot: DbtSnapshotAttr = serde_json::from_value(snapshot).unwrap();
+        assert_eq!(snapshot.schema_origin, SqlSchemaOrigin::Analysis);
+
+        assert_eq!(DbtSourceAttr::default().schema_origin, SchemaOrigin::Remote);
+    }
+
+    /// An origin that is not the default of the type is written and read back.
+    #[test]
+    fn a_node_writes_the_schema_origin_that_it_sets() {
+        let model = DbtModelAttr {
+            schema_origin: SqlSchemaOrigin::Local,
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&model).unwrap();
+        assert_eq!(value["schema_origin"], "local");
+        let model: DbtModelAttr = serde_json::from_value(value).unwrap();
+        assert_eq!(model.schema_origin, SqlSchemaOrigin::Local);
+
+        let snapshot = DbtSnapshotAttr {
+            schema_origin: SqlSchemaOrigin::Local,
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(value["schema_origin"], "local");
+    }
+
+    /// `local` gives the readers of a model, a snapshot and a source the YAML
+    /// columns of the node. A node of another type has no schema origin.
+    #[test]
+    fn a_local_node_gives_its_readers_its_yaml_columns() {
+        use DbtMaterialization::{Ephemeral, Table};
+
+        assert!(model(SqlSchemaOrigin::Local, Table).has_local_schema());
+        assert!(!model(SqlSchemaOrigin::Analysis, Table).has_local_schema());
+        // An ephemeral model has no relation.
+        assert!(!model(SqlSchemaOrigin::Local, Ephemeral).has_local_schema());
+
+        for origin in [SqlSchemaOrigin::Local, SqlSchemaOrigin::Analysis] {
+            let snapshot = DbtSnapshot {
+                __snapshot_attr__: DbtSnapshotAttr {
+                    schema_origin: origin,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            assert_eq!(
+                snapshot.has_local_schema(),
+                origin == SqlSchemaOrigin::Local
+            );
+        }
+        for origin in [SchemaOrigin::Local, SchemaOrigin::Remote] {
+            let source = DbtSource {
+                __source_attr__: DbtSourceAttr {
+                    schema_origin: origin,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            assert_eq!(source.has_local_schema(), origin == SchemaOrigin::Local);
+        }
+
+        assert!(!DbtSeed::default().has_local_schema());
+    }
 }
 
 #[cfg(test)]

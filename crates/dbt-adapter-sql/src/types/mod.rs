@@ -1042,6 +1042,8 @@ impl SqlType {
                 write!(out, ">")
             }
             (_, Array(inner)) => Self::write_array(backend, inner.as_deref(), out),
+            // Snowflake has no STRUCT type: a memberless struct is the semi-structured OBJECT.
+            (Snowflake, Struct(None)) => write!(out, "OBJECT"),
             (_, Struct(None)) => write!(out, "STRUCT"),
             (_, Struct(Some(fields))) => {
                 match backend {

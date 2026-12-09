@@ -1,6 +1,5 @@
    dbt-oss 
    Loading profiles.yml
-debug:warning=static analysis for adapter: ClickHouse is disabled
    Parsing models/instance.sql
 {'name': 'str_col', 'dtype': 'String', 'char_size': 10, 'column': 'str_col', 'quoted': '"str_col"', 'numeric_precision': None, 'numeric_scale': None}
 string_size   10

@@ -975,16 +975,24 @@ mod execute_inner_txn {
 
     use adbc_core::PartitionedResult;
     use adbc_core::error::{Error, Result, Status};
-    use adbc_core::options::{ObjectDepth, OptionStatement, OptionValue};
-    use arrow_array::{RecordBatch, RecordBatchIterator, RecordBatchReader};
-    use arrow_schema::{ArrowError, Schema, SchemaRef};
+    use adbc_core::options::{ObjectDepth, OptionConnection, OptionStatement, OptionValue};
+    use arrow_array::{Int64Array, RecordBatch, RecordBatchIterator, RecordBatchReader};
+    use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
     use dbt_adapter_core::AdapterType;
     use dbt_adbc::{Connection, QueryCtx, Statement};
     use dbt_auth::auth_for_backend;
-    use dbt_common::AdapterResult;
     use dbt_common::cancellation::CancellationToken;
+    use dbt_common::{AdapterResult, FsResult};
     use dbt_yaml::Mapping;
     use minijinja::{State, Value};
+
+    use std::collections::HashMap;
+
+    use dbt_adbc as adbc;
+    use dbt_agate::AgateTable;
+
+    use crate::adapter::{Adapter, NodeOverride};
+    use crate::response::AdapterResponse;
 
     use crate::adapter::adapter_factory::backend_of;
     use crate::adapter::adapter_impl::AdapterImpl;
@@ -996,7 +1004,6 @@ mod execute_inner_txn {
     };
     use crate::engine::query_comment::QueryCommentConfig;
     use crate::engine::{AdapterEngine, AdbcEngine, execute_query_with_retry};
-    use crate::response::AdapterResponse;
     use crate::sql_types::DefaultTypeOps;
     use crate::stmt_splitter::DefaultStmtSplitter;
     use dbt_schemas::schemas::relations::SNOWFLAKE_RESOLVED_QUOTING;
@@ -1006,6 +1013,13 @@ mod execute_inner_txn {
 
     /// SQL that makes [`ScriptedConnection`] fail with [`TIMEOUT_MESSAGE`].
     const FAILING_SQL: &str = "select 'times out'";
+
+    /// Rows [`ScriptedConnection`] reports for an `insert`.
+    const INSERTED_ROWS: i64 = 3;
+
+    /// Query ids [`ScriptedConnection`] reports for an `insert` and for any other statement.
+    const INSERT_QUERY_ID: &str = "insert-query-id";
+    const OTHER_QUERY_ID: &str = "other-query-id";
 
     /// What Redshift reports for a missing schema. The query retry treats it as transient.
     const MISSING_SCHEMA_MESSAGE: &str = "ERROR: schema \"s\" does not exist (SQLSTATE 3F000)";
@@ -1037,6 +1051,7 @@ mod execute_inner_txn {
 
     #[derive(Default)]
     struct Session {
+        /// The SQL received and the safe points marked, in order.
         executed: Vec<String>,
         /// How many statements the connection made.
         statements: usize,
@@ -1045,6 +1060,8 @@ mod execute_inner_txn {
         get_option_string_calls: Vec<OptionStatement>,
         discarded: bool,
         script: VecDeque<Step>,
+        /// Make a safe point mark fail after recording the attempt.
+        fail_safe_point: bool,
     }
 
     fn scripted_error(sqlstate: &[u8; 5]) -> Error {
@@ -1078,8 +1095,18 @@ mod execute_inner_txn {
         }
     }
 
-    /// A connection that records the SQL it receives.
+    fn query_id_metadata(query_id: &str) -> HashMap<String, String> {
+        HashMap::from([(
+            adbc::snowflake::schema_metadata::QUERY_ID.to_string(),
+            query_id.to_string(),
+        )])
+    }
+
+    /// A connection that records the SQL it receives and the safe points marked on it.
     struct ScriptedConnection(Arc<Mutex<Session>>);
+
+    /// How [`ScriptedConnection`] records a safe point.
+    const SAFE_POINT: &str = "<safe point>";
 
     struct ScriptedStatement {
         session: Arc<Mutex<Session>>,
@@ -1093,7 +1120,27 @@ mod execute_inner_txn {
             if let Some(message) = failure_message(&self.sql) {
                 return Err(Error::with_message_and_status(message, Status::IO));
             }
-            let schema = Arc::new(Schema::empty());
+            if self.sql.starts_with("insert") {
+                // What Snowflake answers a DML statement with: one row of counts.
+                let schema = Arc::new(Schema::new_with_metadata(
+                    vec![Field::new(
+                        "number of rows inserted",
+                        DataType::Int64,
+                        false,
+                    )],
+                    query_id_metadata(INSERT_QUERY_ID),
+                ));
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(Int64Array::from(vec![INSERTED_ROWS]))],
+                )
+                .expect("column matches the schema");
+                return Ok(Box::new(RecordBatchIterator::new([Ok(batch)], schema)));
+            }
+            let schema = Arc::new(Schema::new_with_metadata(
+                Vec::<Field>::new(),
+                query_id_metadata(OTHER_QUERY_ID),
+            ));
             match session.script.pop_front().unwrap_or(Step::Ok) {
                 Step::Ok | Step::Rows(_) => Ok(Box::new(RecordBatchIterator::new(
                     std::iter::empty(),
@@ -1172,6 +1219,22 @@ mod execute_inner_txn {
             }))
         }
 
+        fn set_option(&mut self, key: OptionConnection, _value: OptionValue) -> Result<()> {
+            let mut session = self.0.lock().unwrap();
+            assert_eq!(
+                key,
+                OptionConnection::Other("adbc.bridge.connection.safe_point".to_string())
+            );
+            session.executed.push(SAFE_POINT.to_string());
+            if session.fail_safe_point {
+                return Err(Error::with_message_and_status(
+                    "mark failed",
+                    Status::Internal,
+                ));
+            }
+            Ok(())
+        }
+
         fn cancel(&mut self) -> Result<()> {
             Ok(())
         }
@@ -1240,14 +1303,19 @@ mod execute_inner_txn {
     /// Runs `sql` through `execute_inner` on a fresh [`ScriptedConnection`] and returns the result
     /// together with the connection's final state.
     fn run(sql: &str) -> (AdapterResult<()>, Session) {
-        let (result, session) = run_on(snowflake_engine(), sql);
+        let (result, session) = run_for_response(sql);
         (result.map(|_| ()), session)
+    }
+
+    /// Like [`run`], but keeps the response and table `execute_inner` built.
+    fn run_for_response(sql: &str) -> (AdapterResult<(AdapterResponse, AgateTable)>, Session) {
+        run_on(snowflake_engine(), sql)
     }
 
     fn run_on(
         engine: Arc<dyn AdapterEngine>,
         sql: &str,
-    ) -> (AdapterResult<AdapterResponse>, Session) {
+    ) -> (AdapterResult<(AdapterResponse, AgateTable)>, Session) {
         run_scripted(engine, sql, &[])
     }
 
@@ -1256,7 +1324,7 @@ mod execute_inner_txn {
         engine: Arc<dyn AdapterEngine>,
         sql: &str,
         script: &[Step],
-    ) -> (AdapterResult<AdapterResponse>, Session) {
+    ) -> (AdapterResult<(AdapterResponse, AgateTable)>, Session) {
         let adapter = AdapterImpl::new(Arc::clone(&engine), None);
         let session = Arc::new(Mutex::new(Session {
             script: script.iter().copied().collect(),
@@ -1282,7 +1350,81 @@ mod execute_inner_txn {
         drop(conn);
         let mut session = std::mem::take(&mut *session.lock().unwrap());
         session.discarded = !tlocal_slot_occupied();
-        (result.map(|(response, _)| response), session)
+        (result, session)
+    }
+
+    // The response is built from the last statement of a split script. For a materialization's
+    // `begin; insert ...; commit;` that is `commit`, which carries no count (#16519).
+    #[test]
+    fn response_of_a_transaction_reports_the_inserted_rows() {
+        let (result, session) = run_for_response("begin; insert into t select 1; commit;");
+
+        assert_eq!(
+            session.executed,
+            ["begin", "insert into t select 1", "commit"]
+        );
+        let (response, _) = result.expect("the script succeeds");
+        assert_eq!(response.known_rows_affected(), Some(INSERTED_ROWS));
+    }
+
+    #[test]
+    fn response_of_a_transaction_keeps_the_query_id_of_the_statement() {
+        let (result, _) = run_for_response("begin; insert into t select 1; commit;");
+
+        let (response, _) = result.expect("the script succeeds");
+        assert_eq!(response.query_id().as_deref(), Some(INSERT_QUERY_ID));
+    }
+
+    #[test]
+    fn response_of_a_script_of_only_boundaries_keeps_the_first_query_id() {
+        let (result, _) = run_for_response("begin; commit;");
+
+        let (response, _) = result.expect("the script succeeds");
+        assert_eq!(response.query_id().as_deref(), Some(OTHER_QUERY_ID));
+    }
+
+    #[test]
+    fn response_of_a_rolled_back_transaction_does_not_report_rolled_back_rows() {
+        let (result, _) = run_for_response("begin; insert into t select 1; rollback;");
+
+        let (response, _) = result.expect("the script succeeds");
+        assert_eq!(response.known_rows_affected(), None);
+        assert_eq!(response.query_id().as_deref(), Some(OTHER_QUERY_ID));
+    }
+
+    #[test]
+    fn response_of_a_transaction_with_commented_commit_reports_the_inserted_rows() {
+        let (result, _) = run_for_response("begin; insert into t select 1; /* done */ commit;");
+
+        let (response, _) = result.expect("the script succeeds");
+        assert_eq!(response.known_rows_affected(), Some(INSERTED_ROWS));
+        assert_eq!(response.query_id().as_deref(), Some(INSERT_QUERY_ID));
+    }
+
+    #[test]
+    fn response_skips_only_transaction_boundaries() {
+        let (result, _) = run_for_response("insert into t select 1; select 1");
+
+        let (response, _) = result.expect("the script succeeds");
+        assert_eq!(response.known_rows_affected(), None);
+    }
+
+    #[test]
+    fn response_of_a_script_of_only_boundaries_falls_back_to_the_first() {
+        let (result, session) = run_for_response("begin; commit;");
+
+        assert_eq!(session.executed, ["begin", "commit"]);
+        let (response, _) = result.expect("the script succeeds");
+        assert_eq!(response.known_rows_affected(), None);
+    }
+
+    #[test]
+    fn table_comes_from_the_statement_not_from_the_commit() {
+        let (result, _) = run_for_response("begin; insert into t select 1; commit;");
+
+        // `commit` returns no columns, while the `insert` returns its count column.
+        let (_, table) = result.expect("the script succeeds");
+        assert_eq!(table.num_columns(), 1);
     }
 
     #[test]
@@ -1384,7 +1526,7 @@ mod execute_inner_txn {
         let engine = engine_with(AdapterType::ClickHouse, false, &[]);
         let (result, session) = run_on(engine, "select 1");
 
-        let response = result.expect("the statement should succeed");
+        let (response, _) = result.expect("the statement should succeed");
         assert_eq!(session.execute_update_calls, 1);
         assert_eq!(
             session.get_option_string_calls,
@@ -1437,7 +1579,7 @@ mod execute_inner_txn {
         let (result, session) =
             run_scripted(engine, "delete from t where id < 3", &[Step::Rows(2)]);
 
-        let response = result.expect("delete should succeed");
+        let (response, _) = result.expect("delete should succeed");
         assert_eq!(session.execute_update_calls, 1);
         assert_eq!(response.known_rows_affected(), Some(2));
     }
@@ -1647,6 +1789,43 @@ mod execute_inner_txn {
         reopened: bool,
     }
 
+    /// Runs `sql` as a fetching `execute` call with `auto_begin`, from the Jinja context of node
+    /// `node_id`.
+    fn execute_as_node(
+        adapter: &AdapterImpl,
+        engine: &Arc<dyn AdapterEngine>,
+        conn: &mut ConnectionGuard<'_>,
+        node_id: Option<&str>,
+        sql: &str,
+    ) -> AdapterResult<()> {
+        let mut env = minijinja::Environment::new();
+        if let Some(node_id) = node_id {
+            env.add_global(
+                "model",
+                Value::from_serialize(BTreeMap::from([
+                    ("unique_id", node_id),
+                    ("package_name", "test"),
+                    ("name", "test"),
+                ])),
+            );
+        }
+        let state = State::new_for_env(&env);
+        adapter
+            .execute_inner(
+                Arc::clone(engine),
+                Some(&state),
+                conn,
+                &QueryCtx::new("test"),
+                sql,
+                true,
+                true,
+                None,
+                None,
+                CancellationToken::never_cancels(),
+            )
+            .map(|_| ())
+    }
+
     /// Runs each `(node_id, sql)` as a fetching `execute` call with `auto_begin` on one borrowed
     /// connection, stopping at the first error, then borrows again as the next node would.
     fn run_then_reborrow(
@@ -1679,32 +1858,7 @@ mod execute_inner_txn {
         let mut conn = borrow();
         let mut result = Ok(());
         for (node_id, sql) in calls {
-            let mut env = minijinja::Environment::new();
-            if let Some(node_id) = node_id {
-                env.add_global(
-                    "model",
-                    Value::from_serialize(BTreeMap::from([
-                        ("unique_id", *node_id),
-                        ("package_name", "test"),
-                        ("name", "test"),
-                    ])),
-                );
-            }
-            let state = State::new_for_env(&env);
-            result = adapter
-                .execute_inner(
-                    Arc::clone(&engine),
-                    Some(&state),
-                    &mut conn,
-                    &QueryCtx::new("test"),
-                    sql,
-                    true,
-                    true,
-                    None,
-                    None,
-                    CancellationToken::never_cancels(),
-                )
-                .map(|_| ());
+            result = execute_as_node(&adapter, &engine, &mut conn, *node_id, sql);
             if result.is_err() {
                 break;
             }
@@ -1811,6 +1965,214 @@ mod execute_inner_txn {
         assert_eq!(err.sqlstate(), "08003");
         assert_eq!(outcome.executed, ["select 1"]);
         assert!(outcome.reopened);
+    }
+
+    /// What a node does on this thread's connection in [`run_nodes`].
+    enum NodeStep {
+        /// Execute this SQL as a fetching `execute` call of the node, with `auto_begin`.
+        Execute(&'static str, &'static str),
+        /// End the node and reset these overrides, as `materialize::end_node_transaction` does.
+        Finish(&'static str, &'static [NodeOverride]),
+    }
+
+    /// A [`ScriptedConnection`] parked in this thread's slot, behind an [`Adapter`].
+    struct ParkedNodes {
+        engine: Arc<dyn AdapterEngine>,
+        imp: Arc<AdapterImpl>,
+        adapter: Adapter,
+        session: Arc<Mutex<Session>>,
+    }
+
+    impl ParkedNodes {
+        fn new(engine: Arc<dyn AdapterEngine>, session: Session) -> Self {
+            let imp = Arc::new(AdapterImpl::new(Arc::clone(&engine), None));
+            let adapter = Adapter::new(Arc::clone(&imp), None, CancellationToken::never_cancels());
+            drop_thread_local_connection();
+            let session = Arc::new(Mutex::new(session));
+            drop(ConnectionGuard::new(
+                engine.adapter_type(),
+                Box::new(ScriptedConnection(Arc::clone(&session))),
+            ));
+            assert!(tlocal_slot_occupied());
+            Self {
+                engine,
+                imp,
+                adapter,
+                session,
+            }
+        }
+
+        fn run(&self, step: &NodeStep) -> FsResult<()> {
+            match step {
+                NodeStep::Execute(node_id, sql) => {
+                    let mut conn = self
+                        .imp
+                        .borrow_tlocal_connection(None, Some(node_id.to_string()))
+                        .unwrap();
+                    execute_as_node(&self.imp, &self.engine, &mut conn, Some(node_id), sql)
+                        .unwrap();
+                    Ok(())
+                }
+                NodeStep::Finish(node_id, overrides) => {
+                    self.adapter.end_node_transaction(node_id, overrides)
+                }
+            }
+        }
+
+        fn executed(&self) -> Vec<String> {
+            std::mem::take(&mut self.session.lock().unwrap().executed)
+        }
+    }
+
+    /// Runs `steps` on one parked [`ScriptedConnection`] and returns what it received.
+    fn run_nodes(
+        engine: Arc<dyn AdapterEngine>,
+        session: Session,
+        steps: &[NodeStep],
+    ) -> Vec<String> {
+        let parked = ParkedNodes::new(engine, session);
+        for step in steps {
+            parked.run(step).unwrap();
+        }
+        assert!(tlocal_slot_occupied(), "the connection was replaced");
+        drop_thread_local_connection();
+        parked.executed()
+    }
+
+    /// A macro can make a checkout look like it belongs to another node, so only a node's end
+    /// marks a safe point.
+    #[dbt_runtime::worker_test]
+    fn bridge_never_marks_a_safe_point_when_the_node_id_changes_at_checkout() {
+        let executed = run_nodes(
+            redshift_engine_with(true, &[]),
+            Session::default(),
+            &[
+                NodeStep::Execute("model.a", "select 1"),
+                NodeStep::Execute("model.b", "select 2"),
+                NodeStep::Execute("model.a", "select 3"),
+            ],
+        );
+
+        assert_eq!(executed, ["select 1", "select 2", "select 3"]);
+    }
+
+    #[dbt_runtime::worker_test]
+    fn bridge_failed_safe_point_mark_does_not_fail_the_node_or_retry() {
+        let executed = run_nodes(
+            redshift_engine_with(true, &[]),
+            Session {
+                fail_safe_point: true,
+                ..Session::default()
+            },
+            &[
+                NodeStep::Execute("model.a", "select 1"),
+                NodeStep::Finish("model.a", &[NodeOverride::Database]),
+                NodeStep::Execute("model.b", "select 2"),
+            ],
+        );
+
+        assert_eq!(executed, ["select 1", "RESET USE", SAFE_POINT, "select 2"]);
+    }
+
+    #[dbt_runtime::worker_test]
+    fn bridge_marks_a_safe_point_after_the_node_transaction_ends() {
+        let executed = run_nodes(
+            redshift_engine_with(true, &[(USE_TRANSACTIONS, true)]),
+            Session::default(),
+            &[
+                NodeStep::Execute("model.a", "select 1"),
+                NodeStep::Finish("model.a", &[NodeOverride::Database]),
+                NodeStep::Execute("model.b", "select 2"),
+            ],
+        );
+
+        assert_eq!(
+            executed,
+            [
+                "begin",
+                "select 1",
+                "rollback",
+                "RESET USE",
+                SAFE_POINT,
+                "begin",
+                "select 2"
+            ]
+        );
+    }
+
+    /// The common Bridge case: nothing to roll back or reset, so the mark needs no borrow.
+    #[dbt_runtime::worker_test]
+    fn bridge_marks_a_safe_point_when_a_node_ends_with_nothing_to_reset() {
+        let executed = run_nodes(
+            snowflake_engine_with(true),
+            Session::default(),
+            &[
+                NodeStep::Execute("model.a", "select 1"),
+                NodeStep::Finish("model.a", &[]),
+                NodeStep::Execute("model.b", "select 2"),
+            ],
+        );
+
+        assert_eq!(executed, ["select 1", SAFE_POINT, "select 2"]);
+    }
+
+    #[dbt_runtime::worker_test]
+    fn bridge_marks_a_safe_point_when_a_node_without_overrides_ends() {
+        let executed = run_nodes(
+            redshift_engine_with(true, &[(USE_TRANSACTIONS, true)]),
+            Session::default(),
+            &[
+                NodeStep::Execute("model.a", "select 1"),
+                NodeStep::Finish("model.a", &[]),
+                NodeStep::Execute("model.b", "select 2"),
+            ],
+        );
+
+        assert_eq!(
+            executed,
+            [
+                "begin", "select 1", "rollback", SAFE_POINT, "begin", "select 2"
+            ]
+        );
+    }
+
+    #[dbt_runtime::worker_test]
+    fn non_bridge_adapter_never_marks_a_safe_point() {
+        let executed = run_nodes(
+            redshift_engine_with(false, &[]),
+            Session::default(),
+            &[
+                NodeStep::Execute("model.a", "select 1"),
+                NodeStep::Finish("model.a", &[NodeOverride::Database]),
+                NodeStep::Execute("model.b", "select 2"),
+            ],
+        );
+
+        assert_eq!(executed, ["select 1", "RESET USE", "select 2"]);
+    }
+
+    /// A failed reset leaves the session in the wrong scope, so the connection is dropped
+    /// instead of being marked and handed to the next node.
+    #[dbt_runtime::worker_test]
+    fn bridge_failed_reset_drops_the_connection_without_a_safe_point() {
+        let parked = ParkedNodes::new(
+            redshift_engine_with(true, &[]),
+            Session {
+                script: [Step::Ok, Step::Fail(b"42601")].into(),
+                ..Session::default()
+            },
+        );
+
+        parked
+            .run(&NodeStep::Execute("model.a", "select 1"))
+            .unwrap();
+        let err = parked
+            .run(&NodeStep::Finish("model.a", &[NodeOverride::Database]))
+            .expect_err("the failed reset must propagate");
+
+        assert!(err.to_string().contains("RESET USE"), "{err}");
+        assert!(!tlocal_slot_occupied(), "the connection was kept");
+        assert_eq!(parked.executed(), ["select 1", "RESET USE"]);
     }
 }
 

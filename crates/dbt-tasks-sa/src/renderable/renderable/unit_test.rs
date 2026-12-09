@@ -537,8 +537,6 @@ fn unit_test_schema_policy(
 ) -> FsResult<UnitTestSchemaPolicy> {
     let override_value = is_incremental_override(unit_test);
     let recording = match ctx.inner.arg.replay.as_ref() {
-        Some(ReplayMode::FsRecord(path)) => Some((path.clone(), true)),
-        Some(ReplayMode::FsReplay(path)) => Some((path.clone(), false)),
         Some(ReplayMode::FsTimeMachine(TimeMachineMode::Record(config))) => Some((
             config.output_path.join(config.invocation_id.to_string()),
             true,
@@ -552,7 +550,7 @@ fn unit_test_schema_policy(
                 preserve_recorded_probe_sql: true,
             });
         }
-        None => None,
+        Some(_) | None => None,
     };
     schema_policy_for_recording(
         override_value,
@@ -699,7 +697,7 @@ pub(crate) async fn run_unit_test_render(
         // another one. End its transaction here, not when the run phase finishes.
         let res = match ctx.adapter_for(node.as_ref()) {
             Ok(adapter) => {
-                crate::materialize::end_node_transaction(&adapter, node.unique_id(), res)
+                crate::materialize::end_node_transaction(&adapter, node.unique_id(), &[], res)
             }
             Err(_) => res,
         };

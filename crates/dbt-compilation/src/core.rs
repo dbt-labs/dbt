@@ -542,7 +542,7 @@ impl DbtLoadedProject {
             build_macro_units(&macros.macros, &io.in_dir),
             dbt_state.vars.clone(),
             dbt_state.cli_vars.clone(),
-            dbt_state.flags_with_user_settings(),
+            dbt_state.flags_with_user_settings().into_values(),
             dbt_state.run_started_at,
             invocation_args,
             dbt_state
@@ -593,6 +593,10 @@ impl DbtLoadedProject {
     /// that knows a node's adapter should ask the store for that one instead. See
     /// [`AdapterStore`] for why the adapters are held by type rather than the run
     /// holding a single one.
+    ///
+    /// `executes_sql` says whether the invocation executes the SQL that it renders. When
+    /// it does not, the adapters answer a node with `schema_origin: local` about its own
+    /// relation from the YAML of the node.
     #[allow(clippy::too_many_arguments)]
     pub fn init_adapter_store(
         &self,
@@ -604,6 +608,7 @@ impl DbtLoadedProject {
         sidecar_client: Option<Arc<dyn SidecarClient>>,
         execute: Execute,
         connection_mode: AdapterConnectionMode,
+        executes_sql: bool,
     ) -> FsResult<AdapterStore> {
         // Each declared adapter's `DbConfig`, cloned because the builder closure has
         // to be `'static` and so cannot hold `resolved_state`. Cloned rather than
@@ -683,6 +688,7 @@ impl DbtLoadedProject {
                 cloud_config.clone(),
                 threads,
                 connection_mode,
+                executes_sql,
             )
         });
 
@@ -705,6 +711,7 @@ impl DbtLoadedProject {
         sidecar_client: Option<Arc<dyn SidecarClient>>,
         execute: Execute,
         connection_mode: AdapterConnectionMode,
+        executes_sql: bool,
     ) -> FsResult<Arc<Adapter>> {
         self.init_adapter_store(
             resolved_state,
@@ -715,6 +722,7 @@ impl DbtLoadedProject {
             sidecar_client,
             execute,
             connection_mode,
+            executes_sql,
         )?
         .default_adapter()
     }
@@ -752,6 +760,7 @@ impl DbtLoadedProject {
         cloud_config: Option<ResolvedCloudConfig>,
         threads: Option<usize>,
         connection_mode: AdapterConnectionMode,
+        executes_sql: bool,
     ) -> FsResult<Arc<Adapter>> {
         let adapter_factory = self.adapter_factory.clone();
         let type_ops_factory = self.type_ops_factory.clone();
@@ -865,7 +874,12 @@ impl DbtLoadedProject {
                 })?
         };
 
-        Ok(adapter)
+        // Applied here, after the branches above, so that every kind of adapter gets it.
+        Ok(if executes_sql {
+            adapter
+        } else {
+            Arc::new(adapter.executing_no_sql())
+        })
     }
 
     pub fn init_base_adapter(

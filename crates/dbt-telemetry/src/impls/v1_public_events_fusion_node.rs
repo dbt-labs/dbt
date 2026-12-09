@@ -1,9 +1,10 @@
 use crate::proto::v1::public::events::fusion::{
     node::{
-        MicrobatchBatchSize, MicrobatchEvaluated, NodeCacheDetail, NodeComputeMode, NodeEvaluated,
-        NodeEvaluationDetail, NodeMaterialization, NodeOutcome, NodeProcessed, NodeSkipReason,
-        NodeSkipUpstreamDetail, NodeType, NodeWarningOutcome, SourceFreshnessDetail,
-        SourceFreshnessOutcome, TestEvaluationDetail, TestOutcome, node_evaluated, node_processed,
+        MicrobatchBatchSize, MicrobatchEvaluated, NodeAccess, NodeCacheDetail, NodeComputeMode,
+        NodeEvaluated, NodeEvaluationDetail, NodeLanguage, NodeMaterialization, NodeOutcome,
+        NodeProcessed, NodeSkipReason, NodeSkipUpstreamDetail, NodeStaticAnalysis, NodeType,
+        NodeWarningOutcome, SourceFreshnessDetail, SourceFreshnessOutcome, TestEvaluationDetail,
+        TestOutcome, node_evaluated, node_processed,
     },
     phase::ExecutionPhase,
 };
@@ -367,6 +368,33 @@ impl From<node_evaluated::NodeOutcomeDetail> for node_processed::NodeOutcomeDeta
     }
 }
 
+/// Config of the node that a `NodeEvaluated` span starts with.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NodeEvaluatedConfig {
+    /// Group of the node.
+    pub group: Option<String>,
+    /// Adapter type the node runs on.
+    pub adapter: Option<String>,
+    /// Incremental strategy of a model.
+    pub incremental_strategy: Option<String>,
+    /// Strategy of a snapshot.
+    pub snapshot_strategy: Option<String>,
+    /// Language the node's code is written in.
+    pub language: Option<NodeLanguage>,
+    /// Whether a model's contract is enforced.
+    pub contract_enforced: Option<bool>,
+    /// Access level of a model or function.
+    pub access: Option<NodeAccess>,
+    /// Whether a model is versioned.
+    pub versioned: Option<bool>,
+    /// Table format of a model.
+    pub table_format: Option<String>,
+    /// Catalog a model is written to.
+    pub catalog_name: Option<String>,
+    /// Static analysis level the node runs with.
+    pub static_analysis: Option<NodeStaticAnalysis>,
+}
+
 impl NodeEvaluated {
     /// Creates a new `NodeEvaluated` event indicating start of a node processing.
     ///
@@ -387,6 +415,7 @@ impl NodeEvaluated {
     /// * `defined_at_line` - The line number in the file where the test is defined, if applicable.
     /// * `defined_at_column` - The column number in the file where the test is defined, if applicable.
     /// * `node_checksum` - The checksum of the node's contents
+    /// * `config` - Config of the node.
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         unique_id: String,
@@ -402,7 +431,21 @@ impl NodeEvaluated {
         defined_at_line: Option<u32>,
         defined_at_column: Option<u32>,
         node_checksum: String,
+        config: NodeEvaluatedConfig,
     ) -> Self {
+        let NodeEvaluatedConfig {
+            group,
+            adapter,
+            incremental_strategy,
+            snapshot_strategy,
+            language,
+            contract_enforced,
+            access,
+            versioned,
+            table_format,
+            catalog_name,
+            static_analysis,
+        } = config;
         Self::new(
             unique_id,
             name,
@@ -429,6 +472,17 @@ impl NodeEvaluated {
             None, // adapter_response
             None, // compute_mode
             None, // catalog_type
+            group,
+            adapter,
+            incremental_strategy,
+            snapshot_strategy,
+            language,
+            contract_enforced,
+            access,
+            versioned,
+            table_format,
+            catalog_name,
+            static_analysis,
             None, // node_outcome_detail
         )
     }
@@ -561,6 +615,7 @@ impl NodeProcessed {
             None, // versioned
             None, // table_format
             None, // catalog_name
+            None, // on_default_adapter
             None, // node_outcome_detail
         )
     }

@@ -1,9 +1,6 @@
-use dbt_adapter::Adapter;
-use dbt_adapter::relation::render_effective_relation;
 use dbt_common::{ErrorCode, FsError, fs_err};
 use dbt_common::{FsResult, constants::DBT_CTE_PREFIX, error::MacroSpan, stdfs};
 use dbt_frontend_common::{error::CodeLocation, span::Span};
-use dbt_schemas::schemas::common::ResolvedQuoting;
 use dbt_schemas::schemas::project::ResolvableConfig;
 use dbt_schemas::schemas::telemetry::NodeType;
 use dbt_schemas::schemas::{CommonAttributes, InternalDbtNode};
@@ -809,24 +806,6 @@ pub fn clear_template_cache() {
     if let Ok(mut cache) = TEMPLATE_CACHE.lock() {
         cache.clear();
     }
-}
-
-/// Generate a relation name from database, schema, alias
-pub fn generate_relation_name(
-    parse_adapter: Arc<Adapter>,
-    database: &str,
-    schema: &str,
-    identifier: &str,
-    quote_config: ResolvedQuoting,
-) -> FsResult<String> {
-    render_effective_relation(
-        parse_adapter.adapter_type(),
-        database,
-        schema,
-        identifier,
-        quote_config,
-        None,
-    )
 }
 
 type NodeId = String;

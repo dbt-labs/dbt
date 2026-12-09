@@ -22,6 +22,7 @@ use crate::resolve::resolvable_node::{ResolvableNode, ResolveCtx};
 use crate::resolve::resolve_utils::RawProjectConfigsByAdapter;
 use crate::resolve::resolve_utils::err_resource_name_has_spaces;
 use crate::resolve::resolve_utils::extract_config_map;
+use crate::resolve::schema_origin::check_schema_origin;
 use crate::utils::RelationComponents;
 use crate::utils::get_node_fqn;
 use crate::utils::get_original_file_path;
@@ -59,6 +60,7 @@ use dbt_schemas::schemas::NodeBaseAttributes;
 use dbt_schemas::schemas::TimeSpine;
 use dbt_schemas::schemas::TimeSpinePrimaryColumn;
 use dbt_schemas::schemas::common::Access;
+use dbt_schemas::schemas::common::resolved_sql_schema_origin;
 use dbt_schemas::schemas::telemetry::NodeType;
 use dbt_telemetry::GenericOpExecuted;
 use indexmap::IndexMap;
@@ -809,6 +811,20 @@ async fn build_model_nodes(
             )?;
         }
 
+        // An ephemeral model has no relation, so it has no columns that
+        // another node reads.
+        if !matches!(materialized, DbtMaterialization::Ephemeral)
+            && let Err(err) = check_schema_origin(
+                "model",
+                model_name.as_ref(),
+                model_config.static_analysis_config.as_ref(),
+                &columns,
+            )
+        {
+            emit_error_log_from_fs_error(*err);
+            continue;
+        }
+
         if model_config
             .contract
             .as_ref()
@@ -1243,6 +1259,9 @@ async fn build_model_nodes(
                 event_time: model_config.event_time.clone(),
                 catalog_name: model_config.catalog_name.clone(),
                 table_format: model_config.table_format.clone(),
+                schema_origin: resolved_sql_schema_origin(
+                    model_config.static_analysis_config.as_ref(),
+                ),
                 sync: model_config.sync.clone(),
                 compiled_code: None,
             },

@@ -5,6 +5,7 @@ use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
+use adbc_core::options::{OptionConnection, OptionValue};
 use dbt_adapter_core::AdapterType;
 use dbt_adapter_engine::ConnectionFactory;
 use dbt_adbc::Connection;
@@ -43,6 +44,26 @@ thread_local! {
     // per-call guard. Whoever retires that connection must clear it, otherwise a new session
     // would be treated as inside a transaction.
     static OPEN_TRANSACTION: RefCell<Option<Option<String>>> = const { RefCell::new(None) };
+}
+
+/// Bridge driver connection option: no session state from earlier calls is needed by the next
+/// call, so the driver may move the connection to a new session before it.
+const BRIDGE_SAFE_POINT_OPTION: &str = "adbc.bridge.connection.safe_point";
+
+/// Mark a safe point on the connection parked in this thread's slot. Call it only for Bridge
+/// connections (other drivers may reject the option) and only after the node's managed
+/// transaction is rolled back.
+/// Does nothing when no connection is parked; a new connection starts from a safe point anyway.
+pub(crate) fn mark_parked_connection_safe_point(adapter_type: AdapterType) {
+    let Some(conn) = CONNECTION.with(|c| c.take(adapter_type)) else {
+        return;
+    };
+    if let Err(err) = ConnectionGuard::new(adapter_type, conn).set_option(
+        OptionConnection::Other(BRIDGE_SAFE_POINT_OPTION.to_string()),
+        OptionValue::String("true".to_string()),
+    ) {
+        emit_debug_log_message(format!("failed to mark a safe point: {err}"));
+    }
 }
 
 /// The node that has a transaction open on this thread's connection (`Some(None)`: a node
@@ -84,8 +105,9 @@ fn clear_open_transaction_of(adapter_type: AdapterType) {
 }
 
 /// Drop every adapter's cached connection on this thread instead of leaving it
-/// in the slot, so a connection left in the wrong scope by a failed `RESET USE`
-/// / warehouse restore can't be handed to the next node scheduled on this thread.
+/// in the slot, so a connection left in an unknown state or the wrong scope by a
+/// failed rollback, `RESET USE` or warehouse restore can't be handed to the next
+/// node scheduled on this thread.
 pub fn drop_thread_local_connection() {
     for conn in CONNECTION.with(|c| c.take_all()).into_values() {
         emit_connection_close(&*conn);

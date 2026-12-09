@@ -6,8 +6,8 @@ use std::num::NonZero;
 
 use dbt_adapter_core::{AdapterType, quote_char};
 
-use super::is_keyword_ignore_ascii_case;
 use super::tokenizer::QuotingStyle;
+use super::{IdentContext, is_keyword_ignore_ascii_case};
 
 pub mod bigquery;
 pub mod clickhouse;
@@ -500,7 +500,7 @@ pub fn must_be_quoted(id: &str, backend: AdapterType) -> bool {
     }
 
     // Reserved keywords MUST to be quoted to avoid confusing the lexer/parser
-    is_keyword_ignore_ascii_case(id, backend).is_some()
+    is_keyword_ignore_ascii_case(id, backend, IdentContext::Unknown).is_some()
 }
 
 /// Reduce `name` to a bare, injection-safe identifier for `backend`, dropping any

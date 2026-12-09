@@ -1,7 +1,9 @@
-//! Opting a backend into its ADBC Driver Foundry driver.
+//! Selecting a backend's ADBC Driver Foundry driver.
+//!
+//! BigQuery uses its Foundry driver by default. Opt out with:
 //!
 //! ```text
-//! DBT_ADBC_BIGQUERY_USE_FOUNDRY=1
+//! DBT_ADBC_BIGQUERY_USE_FOUNDRY=0
 //! ```
 //!
 //! The Foundry build is published under its own name (`bigquery_foundry`), so
@@ -12,18 +14,25 @@
 //! `(backend, adbc_version)`, which has no channel, so honouring a mid-run
 //! change could leave one process holding two drivers for the same backend.
 //!
-//! Anything unusable — unset, unparseable, or a backend with no Foundry driver
-//! published — falls back to the canonical driver with a warning, rather than
-//! failing a run from deep inside the loader.
+//! An unset variable takes the backend's default. An unparseable value takes
+//! the default with a warning, and a backend with no Foundry driver published
+//! falls back to the canonical driver with a warning, rather than failing a run
+//! from deep inside the loader.
 
 use std::sync::OnceLock;
 
 use crate::driver::Backend;
 use crate::env_var::env_var_bool_or_warn;
 
-/// Backend, the variable that opts it in, and its driver as
-/// `(CDN name, version)` — `None` until one is published.
-type FoundryRow = (Backend, &'static str, Option<(&'static str, &'static str)>);
+/// Backend, the variable that selects it, whether it is on when the variable
+/// is unset, and its driver as `(CDN name, version)` — `None` until one is
+/// published.
+type FoundryRow = (
+    Backend,
+    &'static str,
+    bool,
+    Option<(&'static str, &'static str)>,
+);
 
 /// To publish a Foundry driver: upload it to `<backend>_foundry` on the CDN,
 /// add a `*_FOUNDRY_DRIVER_VERSION` constant beside the other versions, add the
@@ -33,10 +42,21 @@ const FOUNDRY_DRIVERS: &[FoundryRow] = &[
     (
         Backend::BigQuery,
         "DBT_ADBC_BIGQUERY_USE_FOUNDRY",
+        true,
         Some(("bigquery_foundry", crate::BIGQUERY_FOUNDRY_DRIVER_VERSION)),
     ),
-    (Backend::Snowflake, "DBT_ADBC_SNOWFLAKE_USE_FOUNDRY", None),
-    (Backend::Databricks, "DBT_ADBC_DATABRICKS_USE_FOUNDRY", None),
+    (
+        Backend::Snowflake,
+        "DBT_ADBC_SNOWFLAKE_USE_FOUNDRY",
+        false,
+        None,
+    ),
+    (
+        Backend::Databricks,
+        "DBT_ADBC_DATABRICKS_USE_FOUNDRY",
+        false,
+        None,
+    ),
 ];
 
 /// The published driver regardless of opt-in, for checks that must see every
@@ -46,10 +66,10 @@ pub(crate) fn published_foundry_driver(backend: Backend) -> Option<(&'static str
     FOUNDRY_DRIVERS
         .iter()
         .find(|&&(b, ..)| b == backend)
-        .and_then(|&(_, _, driver)| driver)
+        .and_then(|&(.., driver)| driver)
 }
 
-/// The Foundry driver for `backend`, if published and opted into. Callers fall
+/// The Foundry driver for `backend`, if published and enabled. Callers fall
 /// back to the canonical driver on `None`.
 pub(crate) fn foundry_driver(backend: Backend) -> Option<(&'static str, &'static str)> {
     // Most backends have no row, so don't make them touch the cache at all.
@@ -64,12 +84,12 @@ pub(crate) fn foundry_driver(backend: Backend) -> Option<(&'static str, &'static
         .map(|&(_, name, version)| (name, version))
 }
 
-/// Reads every variable once. Usually empty, which allocates nothing.
+/// Reads every variable once.
 fn resolve_enabled() -> Vec<(Backend, &'static str, &'static str)> {
     FOUNDRY_DRIVERS
         .iter()
-        .filter(|&&(_, var, _)| env_var_bool_or_warn(var))
-        .filter_map(|&(backend, var, driver)| match driver {
+        .filter(|&&(_, var, default, _)| env_var_bool_or_warn(var, default))
+        .filter_map(|&(backend, var, _, driver)| match driver {
             Some((name, version)) => Some((backend, name, version)),
             None => {
                 tracing::warn!(
@@ -90,10 +110,11 @@ mod tests {
     #[test]
     fn reserved_backends_have_no_driver() {
         for backend in [Backend::Snowflake, Backend::Databricks] {
-            let &(_, _, driver) = FOUNDRY_DRIVERS
+            let &(.., default, driver) = FOUNDRY_DRIVERS
                 .iter()
                 .find(|&&(b, ..)| b == backend)
                 .expect("reserved backend should have a row");
+            assert!(!default);
             assert_eq!(driver, None);
         }
     }

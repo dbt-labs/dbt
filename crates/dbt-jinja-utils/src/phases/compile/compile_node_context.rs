@@ -322,6 +322,7 @@ where
         model.common().package_name.clone(),
         runtime_config.clone(),
         validation_config_with_depends_on,
+        adapter_type,
     );
     let source_value = MinijinjaValue::from_object(source_function);
     base_builtins.insert("source".to_string(), source_value.clone());
@@ -684,7 +685,6 @@ mod tests {
             .insert(caller.__common_attr__.unique_id.clone(), caller.clone());
         let mut node_resolver = NodeResolver::from_dbt_nodes(
             &nodes,
-            AdapterType::Databricks,
             "my_new_project".to_string(),
             None,
             RunFilter::default(),

@@ -180,6 +180,7 @@ impl SchemaHydrator for DefaultSchemaHydrator {
                 schema_hydration_state,
                 SchemaHydrationScope::Full,
                 arg.infer_schemas_and_typeless,
+                arg.command.executes_node_sql(),
             )
             .await;
         }

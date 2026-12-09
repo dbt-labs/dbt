@@ -24,15 +24,18 @@ use crate::proto::query_cache::{
     ResolveDeferredRelationsRequest, SelectorRequest, SelectorResponse, SubmitEnrichedSqlRequest,
     SubmitSqlResponse, SubmitSqlSpeculativeResponse, SubmitTelemetryBatchRequest,
     SubmitTelemetryBatchResponse, SubmitValuesRequest, ValidateClientVersionRequest,
-    client_validation_client::ClientValidationClient, execution_client::ExecutionClient,
-    explain_client::ExplainClient, selector_service_client::SelectorServiceClient,
-    sql_analysis_client::SqlAnalysisClient, sql_client::SqlClient,
+    ValidateClientVersionResponse, client_validation_client::ClientValidationClient,
+    execution_client::ExecutionClient, explain_client::ExplainClient,
+    selector_service_client::SelectorServiceClient, sql_analysis_client::SqlAnalysisClient,
+    sql_client::SqlClient,
 };
 use crate::proto::query_cache::{UpdateExecutionMetadataRequest, UpdateExecutionMetadataResponse};
 use crate::proto::query_cache::{client_telemetry_client::ClientTelemetryClient, clone_client};
 use crate::service_config::{RunCacheServiceConfig, RunCacheServiceConfigError};
 
 const AUTHORIZATION_HEADER: &str = "authorization";
+const CLIENT_TYPE_HEADER: &str = "x-client-type";
+const CLIENT_TYPE_V2: &str = "v2";
 const CLOUD_RUN_ID_HEADER: &str = "x-dbt-cloud-run-id";
 const INVOCATION_ID_HEADER: &str = "x-dbt-invocation-id";
 const ORG_ID_HEADER: &str = "x-organization-id";
@@ -258,6 +261,7 @@ impl RunCacheClientMetadata {
         )?;
         insert_metadata(metadata, SYSTEM_USER_ID_HEADER, &self.system_user_id)?;
         insert_metadata(metadata, OS_NAME_HEADER, &self.os_name)?;
+        insert_metadata(metadata, CLIENT_TYPE_HEADER, CLIENT_TYPE_V2)?;
         // Both identifiers are constant for the lifetime of a single dbt invocation.
         // The dbt_cloud_run_id is only present when running on the dbt platform, so
         // each header is omitted entirely when its value is empty.
@@ -642,11 +646,7 @@ impl RunCacheServiceClient for GrpcRunCacheServiceClient {
             })
             .await?;
 
-        if response.is_supported {
-            Ok(ClientVersionStatus::Supported)
-        } else {
-            Ok(ClientVersionStatus::Unsupported)
-        }
+        Ok(report_client_version_response(response))
     }
 
     async fn submit_enriched_sql(
@@ -861,6 +861,18 @@ fn insert_metadata(
     Ok(())
 }
 
+/// Show any server warnings to the user and map the response to a status.
+fn report_client_version_response(response: ValidateClientVersionResponse) -> ClientVersionStatus {
+    for warning in &response.warnings {
+        emit_warn_log_message(ErrorCode::StateServiceWarn, warning);
+    }
+    if response.is_supported {
+        ClientVersionStatus::Supported
+    } else {
+        ClientVersionStatus::Unsupported
+    }
+}
+
 pub async fn validate_client_version_fail_open<C>(
     client: &C,
 ) -> Result<ClientVersionStatus, RunCacheServiceError>
@@ -912,6 +924,22 @@ mod tests {
         assert!(ClientVersionStatus::Supported.allows_service_use());
         assert!(!ClientVersionStatus::Skipped.allows_service_use());
         assert!(!ClientVersionStatus::Unsupported.allows_service_use());
+    }
+
+    #[test]
+    fn version_warnings_do_not_change_support_status() {
+        let response = |is_supported| ValidateClientVersionResponse {
+            is_supported,
+            warnings: vec!["Client version 1.0.0 is outdated".to_string()],
+        };
+        assert_eq!(
+            report_client_version_response(response(true)),
+            ClientVersionStatus::Supported
+        );
+        assert_eq!(
+            report_client_version_response(response(false)),
+            ClientVersionStatus::Unsupported
+        );
     }
 
     struct ValidationClient(RunCacheServiceError);
@@ -1427,6 +1455,15 @@ mod tests {
                 .to_str()
                 .unwrap(),
             "test-os"
+        );
+        assert_eq!(
+            request
+                .metadata()
+                .get(CLIENT_TYPE_HEADER)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "v2"
         );
         assert_eq!(
             request

@@ -701,7 +701,7 @@ async fn visit(
 
                     // If node is skipped, record skipped result and close it immediately
                     span_manager.handle_task_skipped(task_span, skip_reason);
-                    skip_node_spans_for_fail_fast(io, &span_manager, node.as_ref(), skip_reason)?;
+                    skip_node_spans(io, &span_manager, node.as_ref(), skip_reason)?;
                     settled.insert(node_index);
                     continue;
                 }
@@ -940,7 +940,7 @@ fn finish_cancelled_visit(
             Some(reason),
         ))?;
         span_manager.handle_task_skipped(task_span, reason);
-        skip_node_spans_for_fail_fast(io, &span_manager, task.as_ref(), reason)?;
+        skip_node_spans(io, &span_manager, task.as_ref(), reason)?;
         candidates.extend(task.dbt_nodes());
     }
 
@@ -973,16 +973,16 @@ fn finish_cancelled_visit(
 }
 
 /// A task for several nodes, such as batched tests, has no span of its own: it opens one per
-/// node when it runs. When `--fail-fast` skips such a task before it starts, its nodes are
-/// skipped in run_results.json, so this gives each of them a skipped span to match.
-fn skip_node_spans_for_fail_fast(
+/// node when it runs. When such a task is skipped before it starts, its nodes are skipped in
+/// run_results.json, so this gives each of them a skipped span to match.
+fn skip_node_spans(
     io: &IoArgs,
     span_manager: &SpanManager<FsResult<NodeStatus>, SkipReason>,
     task: &dyn Task,
     reason: &SkipReason,
 ) -> FsResult<()> {
     let nodes = task.dbt_nodes();
-    if !matches!(reason, SkipReason::FailFast) || nodes.len() < 2 || task.task_phase().is_none() {
+    if nodes.len() < 2 || task.task_phase().is_none() {
         return Ok(());
     }
     let phase = get_execution_phase_from_task(task);

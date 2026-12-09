@@ -109,6 +109,17 @@ enum NodeAccess {
   NODE_ACCESS_PUBLIC = 3;
 }
 
+// Static analysis level a node runs with.
+enum NodeStaticAnalysis {
+  NODE_STATIC_ANALYSIS_UNSPECIFIED = 0;
+  NODE_STATIC_ANALYSIS_OFF = 1;
+  NODE_STATIC_ANALYSIS_BASELINE = 2;
+  // Strict analysis. Also the deprecated `on` setting.
+  NODE_STATIC_ANALYSIS_STRICT = 3;
+  // The deprecated `unsafe` setting.
+  NODE_STATIC_ANALYSIS_UNSAFE = 4;
+}
+
 // Language a node's code is written in.
 enum NodeLanguage {
   // The node has a language that this enum does not list.
@@ -430,6 +441,48 @@ message NodeEvaluated {
   // a node skipped when the span is created, when the model has no `catalog_name`, there is no
   // catalogs.yml, or the name is not found.
   optional string catalog_type = 46;
+
+  // Group the node belongs to. Only set for the node types that can have one (models, tests
+  // and functions), and only when the node has one.
+  optional string group = 47;
+
+  // Adapter type this node runs on (e.g. "snowflake"): its `+adapter` config if
+  // it sets one, else the target's adapter type.
+  optional string adapter = 48;
+
+  // Incremental strategy configured on the model (e.g. "merge").
+  // Only set for models, and only when the model sets one.
+  optional string incremental_strategy = 49;
+
+  // Strategy configured on the snapshot (e.g. "timestamp").
+  // Only set for snapshots, and only when the snapshot sets one.
+  optional string snapshot_strategy = 50;
+
+  // Language the node's code is written in.
+  // Unset when the node has no language, e.g. seeds and sources.
+  optional NodeLanguage language = 51;
+
+  // Whether the model's contract is enforced. Only set for models;
+  // a model without a contract is not enforced.
+  optional bool contract_enforced = 52;
+
+  // Access level of the node. Only set for models and functions.
+  optional NodeAccess access = 53;
+
+  // Whether the model has a version. Only set for models.
+  optional bool versioned = 54;
+
+  // Table format configured on the model (e.g. "iceberg").
+  // Only set for models, and only when the model sets one.
+  optional string table_format = 55;
+
+  // Catalog the model is written to. Only set for models, and only when
+  // the model sets one.
+  optional string catalog_name = 56;
+
+  // Static analysis level the node runs with. It can differ from the level the
+  // node configures because of its upstream nodes.
+  optional NodeStaticAnalysis static_analysis = 57;
 }
 
 // Span event tracking full processing of a node across all phases.
@@ -603,4 +656,9 @@ message NodeProcessed {
   // Catalog the model is written to. Only set for models, and only when
   // the model sets one.
   optional string catalog_name = 60;
+
+  // Whether `adapter` is the adapter type of the profile's default output.
+  // Only set by run and build, and only when the project can run nodes on
+  // more than one adapter.
+  optional bool on_default_adapter = 61;
 }

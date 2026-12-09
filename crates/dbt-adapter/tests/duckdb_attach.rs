@@ -22,6 +22,7 @@ const SCENARIOS: &[&str] = &[
     "iceberg_rest_full_options",
     "iceberg_rest_minimal",
     "iceberg_rest_string_bool_options",
+    "iceberg_rest_table_resolution",
     "local_filesystem_no_attach",
     "multi_catalog_iceberg_rest",
     "multi_catalog_with_ducklake",

@@ -28,6 +28,7 @@ use crate::{
         common::{
             Access, DbtChecksum, DbtMaterialization, DbtQuoting, NodeDependsOn,
             conform_normalized_snapshot_raw_code_to_mantle_format, normalize_sql,
+            resolved_sql_schema_origin,
         },
         macros::DbtDocsMacro,
         manifest::{
@@ -1403,6 +1404,9 @@ pub fn nodes_from_dbt_manifest(mut manifest: DbtManifest, dbt_quoting: DbtQuotin
                                 .clone()
                                 .unwrap_or_default(),
                             introspection: IntrospectionKind::None,
+                            schema_origin: resolved_sql_schema_origin(
+                                snapshot.config.static_analysis_config.as_ref(),
+                            ),
                             sync: snapshot.config.sync.clone(),
                             state: snapshot.config.state.clone(),
                             catalog_name: snapshot
@@ -1736,7 +1740,9 @@ pub fn nodes_from_dbt_manifest(mut manifest: DbtManifest, dbt_quoting: DbtQuotin
                     loaded_at_query: source.loaded_at_query,
                     user_quoting,
                     freshness: source.freshness,
-                    schema_origin: source.config.schema_origin.unwrap_or_default(),
+                    // A manifest that an older version wrote has only the
+                    // deprecated `schema_origin` key.
+                    schema_origin: source.config.resolved_schema_origin(),
                     sync: source.config.sync.clone(),
                     unrendered_database: source.unrendered_database,
                     unrendered_schema: source.unrendered_schema,
@@ -2189,6 +2195,7 @@ pub fn manifest_model_to_dbt_model(
             event_time: model.config.event_time.clone(),
             catalog_name: model.config.catalog_name.clone(),
             table_format: model.config.table_format.clone(),
+            schema_origin: resolved_sql_schema_origin(model.config.static_analysis_config.as_ref()),
             sync: model.config.__rare_python__.sync.clone(),
             compiled_code: None,
         },
@@ -2511,6 +2518,81 @@ mod tests {
         let legacy = manifest_model_to_dbt_model(legacy, &manifest, quoting);
         assert_eq!(legacy.__base_attr__.adapter, AdapterType::Snowflake);
         assert_eq!(legacy.__base_attr__.effective_propagation_target, None);
+    }
+
+    /// A model or a snapshot that is read back from a manifest has the schema origin that its
+    /// config resolves to. `--defer --state` reads the nodes of the other environment this way.
+    #[test]
+    fn a_node_read_from_a_manifest_keeps_its_schema_origin() {
+        use crate::schemas::common::{SqlSchemaOrigin, SqlStaticAnalysisConfig};
+
+        let local = || {
+            Some(SqlStaticAnalysisConfig {
+                schema_origin: Some(dbt_yaml::Spanned::new(SqlSchemaOrigin::Local)),
+            })
+        };
+
+        let manifest = DbtManifest {
+            metadata: ManifestMetadata {
+                adapter_type: "duckdb".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let quoting = DbtQuoting {
+            database: Some(false),
+            identifier: Some(false),
+            schema: Some(false),
+            snowflake_ignore_case: Some(false),
+        };
+
+        let model = ManifestModel {
+            config: ManifestModelConfig {
+                static_analysis_config: local(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let model = manifest_model_to_dbt_model(model, &manifest, quoting);
+        assert_eq!(model.__model_attr__.schema_origin, SqlSchemaOrigin::Local);
+
+        // A model that sets no origin has the default of a model.
+        let model = manifest_model_to_dbt_model(ManifestModel::default(), &manifest, quoting);
+        assert_eq!(
+            model.__model_attr__.schema_origin,
+            SqlSchemaOrigin::Analysis
+        );
+
+        let snapshot_origin = |snapshot: ManifestSnapshot| {
+            let manifest = DbtManifest {
+                metadata: ManifestMetadata {
+                    adapter_type: "duckdb".to_string(),
+                    ..Default::default()
+                },
+                nodes: [(
+                    "snapshot.root_project.orders".to_string(),
+                    DbtNode::Snapshot(Box::new(snapshot)),
+                )]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            };
+            nodes_from_dbt_manifest(manifest, quoting)
+                .snapshots
+                .into_iter()
+                .next()
+                .map(|(_, snapshot)| snapshot.__snapshot_attr__.schema_origin)
+                .expect("manifest snapshot should be rehydrated")
+        };
+        let mut snapshot = ManifestSnapshot::default();
+        snapshot.config.static_analysis_config = local();
+        assert_eq!(snapshot_origin(snapshot), SqlSchemaOrigin::Local);
+
+        // A snapshot that sets no origin has the default of a snapshot.
+        assert_eq!(
+            snapshot_origin(ManifestSnapshot::default()),
+            SqlSchemaOrigin::Analysis
+        );
     }
 
     /// A previous manifest is data this run did not write, so a node carrying both an alias and

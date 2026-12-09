@@ -1,3 +1,4 @@
+use crate::schemas::common::SqlStaticAnalysisConfig;
 use dbt_adapter_core::AdapterType;
 
 use crate::schemas::serde::AdapterTypeOrArray;
@@ -499,6 +500,8 @@ pub struct ManifestSnapshotConfig {
     )]
     pub quoting: Option<DbtQuoting>,
     pub static_analysis: Option<Spanned<StaticAnalysisKind>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub static_analysis_config: Option<SqlStaticAnalysisConfig>,
     #[serde(
         default,
         deserialize_with = "crate::schemas::serde::default_type",
@@ -558,6 +561,7 @@ impl From<SnapshotConfig> for ManifestSnapshotConfig {
             event_time: config.event_time,
             quoting: config.quoting,
             static_analysis: config.static_analysis,
+            static_analysis_config: config.static_analysis_config,
             meta: config.meta,
             group: config.group,
             quote_columns: config.quote_columns,
@@ -608,6 +612,7 @@ impl From<ManifestSnapshotConfig> for SnapshotConfig {
             event_time: config.event_time,
             quoting: config.quoting,
             static_analysis: config.static_analysis,
+            static_analysis_config: config.static_analysis_config,
             meta: config.meta,
             group: config.group,
             quote_columns: config.quote_columns,
@@ -992,6 +997,8 @@ pub struct ManifestModelConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub table_format: Option<String>,
     pub static_analysis: Option<Spanned<StaticAnalysisKind>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub static_analysis_config: Option<SqlStaticAnalysisConfig>,
     #[schemars(with = "ManifestModelRareFreshnessConfig")]
     pub __rare_freshness__: LazyDefault<ManifestModelRareFreshnessConfig>,
     #[serde(
@@ -1280,6 +1287,7 @@ impl From<ModelConfig> for ManifestModelConfig {
             access: config.access,
             table_format: config.table_format,
             static_analysis: config.static_analysis,
+            static_analysis_config: config.static_analysis_config,
             __rare_freshness__: ManifestModelRareFreshnessConfig {
                 freshness: config.freshness,
                 loaded_at_field: config.loaded_at_field,
@@ -1373,6 +1381,7 @@ impl From<ManifestModelConfig> for ModelConfig {
             access: config.access,
             table_format: config.table_format,
             static_analysis: config.static_analysis,
+            static_analysis_config: config.static_analysis_config,
             freshness: rare_freshness.freshness,
             loaded_at_field: rare_freshness.loaded_at_field,
             loaded_at_query: Verbatim::from(rare_freshness.loaded_at_query),

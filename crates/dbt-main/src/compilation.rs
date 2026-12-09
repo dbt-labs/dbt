@@ -17,7 +17,10 @@ use dbt_common::{
     stats::NodeStatus,
     tracing::{
         dbt_metrics::{FusionMetricKey, return_exit_code_from_error_counter},
-        invocation::{InjectedNodeCounts, record_injected_node_counts, record_resolved_flags},
+        invocation::{
+            InjectedNodeCounts, record_cli_flag_from_project, record_injected_node_counts,
+            record_resolved_flags,
+        },
         metrics::increment_metric,
     },
 };
@@ -72,9 +75,9 @@ use dbt_common::{
     fail_fast::FailFast,
     fs_err,
     io_args::{
-        EvalArgs, EvalArgsBuilder, ListOutputFormat, Phases, ShowOptions,
-        optimize_test_defaults_from_project_flags, project_flag_lookup,
-        resolve_effective_optimize_tests,
+        BATCH_TESTS_ENV, EvalArgs, EvalArgsBuilder, ListOutputFormat, OptimizeTestsOptions, Phases,
+        SKIP_REDUNDANT_TESTS_ENV, ShowOptions, optimize_test_defaults_from_project_flags,
+        project_flag_lookup, resolve_effective_optimize_tests,
     },
     io_utils::{checkpoint_error_count_maybe_exit, checkpoint_maybe_exit},
     path::DbtPath,
@@ -149,6 +152,7 @@ use std::{sync::Arc, time::SystemTime};
 use crate::utils::update_manifest_with_macro_depends_on;
 use dbt_common::io_args::LocalExecutionBackendKind;
 use dbt_common::telemetry_command::TelemetryCommand;
+use dbt_common::warn_error_options::project_flags_get_value;
 use dbt_schemas::state::NodeResolverTracker;
 use serde_json::to_string_pretty;
 
@@ -753,7 +757,6 @@ impl<'a> CompilationPhasesExecutor<'a> {
                     self.arg.command == FsCommand::Compile || self.arg.command == FsCommand::Test;
                 let node_resolver = NodeResolver::from_dbt_nodes(
                     &resolved_state.nodes,
-                    resolved_state.adapter_type,
                     root_project_name,
                     None,
                     RunFilter {
@@ -1228,6 +1231,14 @@ impl DbtProjectCompilation {
             &loaded_project.dbt_state(),
             loaded_project.adapter_type(),
         );
+        record_cli_flag_from_project(
+            "manage_state",
+            executor.arg.run_cache_service,
+            loaded_project
+                .dbt_state()
+                .flags_with_user_settings()
+                .user_set("manage_state"),
+        );
         token.check_cancellation()?;
 
         let metricflow_server_client =
@@ -1458,13 +1469,36 @@ impl DbtProjectCompilation {
         let maybe_previous_state = self.previous_state.clone();
         let run_cache_state_selector_args = self.run_cache_state_selector_args.as_ref();
         let root_project_quoting = self.resolved_state.root_project_quoting;
-        let project_optimize_tests =
-            optimize_test_defaults_from_project_flags(self.root_project().flags.as_ref());
+        let project_flags = self.root_project().flags.as_ref();
+        let project_optimize_tests = optimize_test_defaults_from_project_flags(project_flags);
         let optimize_tests = resolve_effective_optimize_tests(
             arg.command,
             &arg.optimize_tests,
             &project_optimize_tests,
         );
+        for (name, option, project_key, env_var) in [
+            (
+                "skip_redundant_tests",
+                OptimizeTestsOptions::TestStaticAnalysis,
+                "skip_redundant_tests",
+                SKIP_REDUNDANT_TESTS_ENV,
+            ),
+            (
+                "aggregate_tests",
+                OptimizeTestsOptions::TestAggregation,
+                "batch_tests",
+                BATCH_TESTS_ENV,
+            ),
+        ] {
+            record_cli_flag_from_project(
+                name,
+                optimize_tests.contains(&option),
+                project_flags
+                    .and_then(|flags| project_flags_get_value(flags, project_key))
+                    .is_some()
+                    || std::env::var_os(env_var).is_some_and(|value| !value.is_empty()),
+            );
+        }
 
         // ========================================================================
         // PHASE 3: Use Pipeline for Schedule
@@ -1720,6 +1754,7 @@ impl DbtProjectCompilation {
                 &arg.io.out_dir,
                 self.resolved_state.adapter_type,
                 extra_frontier_unique_ids,
+                feature_stack.adapter.type_ops_factory.as_ref(),
             )?)
         };
 
@@ -1770,6 +1805,7 @@ impl DbtProjectCompilation {
             } else {
                 AdapterConnectionMode::AllowRemote
             },
+            arg.command.executes_node_sql(),
         )?;
         let run_adapter_override = arg
             .adapter_override
@@ -2529,6 +2565,7 @@ fn set_eval_args_threads_and_target(arg: &EvalArgs, dbt_state: &DbtState) -> Eva
             dbt_state.dbt_profile.target.to_string(),
             dbt_state.dbt_profile.threads,
             dbt_state.dbt_profile.default_db_config().adapter_type(),
+            dbt_state.dbt_profile.is_multi_adapter(),
         )
         .build()
 }
@@ -2686,6 +2723,8 @@ async fn write_catalog(
         } else {
             AdapterConnectionMode::AllowRemote
         },
+        // No node is rendered with this adapter.
+        true,
     )?;
     let mut jinja_env = Arc::unwrap_or_clone(jinja_env.clone());
     configure_compile_and_run_jinja_environment(&mut jinja_env, adapter.clone());

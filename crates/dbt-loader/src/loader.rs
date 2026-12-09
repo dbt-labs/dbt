@@ -17,11 +17,12 @@ use dbt_common::tracing::dbt_emit::{
 };
 use dbt_common::tracing::dbt_metrics::NamedProbe;
 use dbt_common::tracing::invocation::{
-    record_cli_flag_from_project, record_resolved_warn_error_options,
+    record_cli_flag_from_project, record_resolved_flags, record_resolved_warn_error_options,
 };
 use dbt_common::tracing::span_info::SpanStatusRecorder;
 use dbt_common::warn_error_options::{
-    WarnErrorOptions, project_flags_get_value, resolve_warn_error_options,
+    WarnErrorOptions, project_flags_get_value, project_flags_warn_error_options,
+    resolve_warn_error_options,
 };
 use dbt_jinja_utils::invocation_args::InvocationArgs;
 use dbt_jinja_utils::jinja_environment::JinjaEnv;
@@ -31,7 +32,7 @@ use dbt_schemas::schemas::serde::{StringOrInteger, yaml_to_fs_error};
 use dbt_schemas::schemas::telemetry::{ExecutionPhase, PhaseExecuted};
 use dbt_schemas::state::DbtProfile;
 use dbt_schemas_core::dbt_cloud::{DbtCloudConfig, ResolvedCloudConfig};
-use dbt_telemetry::GenericOpItemProcessed;
+use dbt_telemetry::{GenericOpItemProcessed, InvocationFlag};
 use dbt_yaml;
 use fs_deps::get_or_install_packages;
 use fs_deps::private_package::PrivatePackageResolver;
@@ -183,15 +184,21 @@ pub(crate) fn resolve_and_reload_weo_from_project(
         tracing_handle.set_warn_error_options(warn_error_options.clone());
     }
     record_resolved_warn_error_options(warn_error, &warn_error_options);
+    let project_flags = simplified_dbt_project.flags.as_ref();
     record_cli_flag_from_project(
         "warn_error",
         warn_error,
-        simplified_dbt_project
-            .flags
-            .as_ref()
+        project_flags
             .and_then(|flags| project_flags_get_value(flags, "warn_error"))
             .is_some(),
     );
+    if let Some(options) = project_flags.and_then(project_flags_warn_error_options) {
+        record_resolved_flags(vec![InvocationFlag {
+            name: "warn_error_options".to_string(),
+            value: (options.error.len() + options.warn.len() + options.silence.len()).to_string(),
+            user_set: true,
+        }]);
+    }
 
     Ok(ResolvedWarnErrorOptions {
         warn_error,

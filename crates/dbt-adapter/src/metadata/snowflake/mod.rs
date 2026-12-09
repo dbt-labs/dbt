@@ -140,8 +140,7 @@ impl ConnectionFactory for MetadataWarehouseConnectionFactory {
         // next node to run there picks them up. A failed restore leaves the
         // connection stuck on the metadata warehouse, so drop it instead —
         // otherwise an unrelated node could silently inherit the metadata
-        // warehouse. Mirrors `reset_node_overrides` in
-        // dbt-tasks-sa/src/materialize.rs.
+        // warehouse. Mirrors `Adapter::end_node_transaction`.
         if self.active_warehouse().is_some() {
             if let Err(e) = (self.restore_warehouse)(&mut conn) {
                 tracing::warn!(

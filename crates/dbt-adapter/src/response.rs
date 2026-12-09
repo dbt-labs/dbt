@@ -14,7 +14,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::engine::AdapterEngine;
-use crate::record_batch::{SNOWFLAKE_DML_COLUMNS, SchemaExt};
+use crate::record_batch::{
+    SNOWFLAKE_DML_STATS, SNOWFLAKE_ROWS_DELETED, SNOWFLAKE_ROWS_DUPLICATES,
+    SNOWFLAKE_ROWS_INSERTED, SNOWFLAKE_ROWS_UPDATED,
+};
 use crate::value::none_value;
 use dbt_adapter_engine::record_batch::RecordBatchExt;
 
@@ -37,7 +40,15 @@ const KEY_WARNING: &str = "warning";
 
 /// Keys of the response that telemetry sends in `NodeAdapterResponse.extra`, for internal
 /// metrics. Every other key stays in the response but is not sent.
-const TELEMETRY_EXTRA_KEYS: &[&str] = &[KEY_BYTES_PROCESSED, KEY_BYTES_BILLED, KEY_SLOT_MS];
+const TELEMETRY_EXTRA_KEYS: &[&str] = &[
+    KEY_BYTES_PROCESSED,
+    KEY_BYTES_BILLED,
+    KEY_SLOT_MS,
+    SNOWFLAKE_ROWS_INSERTED.key,
+    SNOWFLAKE_ROWS_UPDATED.key,
+    SNOWFLAKE_ROWS_DELETED.key,
+    SNOWFLAKE_ROWS_DUPLICATES.key,
+];
 
 const KNOWN_KEYS: &[&str] = &[KEY_MESSAGE, KEY_CODE, KEY_ROWS_AFFECTED, KEY_QUERY_ID];
 
@@ -249,8 +260,14 @@ impl AdapterResponse {
         }
 
         // Add adapter-specific fields to the AdapterResponse
-        #[expect(clippy::single_match)]
         match adapter_type {
+            AdapterType::Snowflake => {
+                if let Some(counts) = snowflake_dml_counts(batch) {
+                    for (stat, count) in SNOWFLAKE_DML_STATS.iter().zip(counts) {
+                        response = response.with(stat.key, count);
+                    }
+                }
+            }
             AdapterType::Bigquery => {
                 use adbc::bigquery::schema_metadata::*;
 
@@ -309,15 +326,24 @@ fn rows_affected(batch: &RecordBatch, adapter_type: AdapterType) -> Option<i64> 
     if let Some(rows) = batch.meta_i64(crate::record_batch::ROWS_AFFECTED_META) {
         return Some(rows);
     }
-    if batch.schema().has_dml_columns(adapter_type) {
-        return Some(
-            SNOWFLAKE_DML_COLUMNS
-                .iter()
-                .filter_map(|col| batch.named_value_as_i64(col))
-                .sum(),
-        );
+    if adapter_type == AdapterType::Snowflake
+        && let Some([inserted, updated, deleted, _]) = snowflake_dml_counts(batch)
+    {
+        return Some(inserted + updated + deleted);
     }
     (batch.num_rows() > 0).then(|| batch.num_rows() as i64)
+}
+
+fn snowflake_dml_counts(batch: &RecordBatch) -> Option<[i64; 4]> {
+    let counts = SNOWFLAKE_DML_STATS.each_ref().map(|stat| {
+        batch
+            .named_value_as_i64(stat.column)
+            .or_else(|| batch.meta_i64(stat.metadata_key))
+    });
+    counts
+        .iter()
+        .any(Option::is_some)
+        .then(|| counts.map(|count| count.unwrap_or(0)))
 }
 
 /// How to describe the statement the warehouse ran, and how many rows it touched.
@@ -582,6 +608,70 @@ mod from_record_batch_tests {
     }
 
     #[test]
+    fn test_snowflake_dml_reports_per_kind_counts() {
+        let response =
+            AdapterResponse::from_record_batch(&dml_batch(100, 50, 10), AdapterType::Snowflake);
+        let json = json(&response);
+        assert_eq!(json["rows_inserted"], 100);
+        assert_eq!(json["rows_updated"], 50);
+        assert_eq!(json["rows_deleted"], 10);
+        assert_eq!(json["rows_duplicates"], 0);
+    }
+
+    #[test]
+    fn test_snowflake_update_reports_multi_joined_rows_as_duplicates() {
+        let batch = batch(
+            vec![
+                int_column("number of rows updated", vec![Some(7)]),
+                int_column("number of multi-joined rows updated", vec![Some(2)]),
+            ],
+            &[],
+        );
+        let response = AdapterResponse::from_record_batch(&batch, AdapterType::Snowflake);
+        let json = json(&response);
+        assert_eq!(json["rows_inserted"], 0);
+        assert_eq!(json["rows_updated"], 7);
+        assert_eq!(json["rows_duplicates"], 2);
+    }
+
+    #[test]
+    fn test_snowflake_ctas_reads_counts_from_driver_metadata() {
+        use adbc::snowflake::schema_metadata::NUM_ROWS_INSERTED;
+        let status = batch(
+            vec![(
+                "status",
+                Arc::new(arrow::array::StringArray::from(vec![
+                    "Table T successfully created.",
+                ])) as ArrayRef,
+            )],
+            &[(NUM_ROWS_INSERTED, "42")],
+        );
+        let response = AdapterResponse::from_record_batch(&status, AdapterType::Snowflake);
+        assert_eq!(response.known_rows_affected(), Some(42));
+        let json = json(&response);
+        assert_eq!(json["rows_inserted"], 42);
+        assert_eq!(json["rows_updated"], 0);
+    }
+
+    #[test]
+    fn test_snowflake_result_columns_win_over_driver_metadata() {
+        use adbc::snowflake::schema_metadata::NUM_ROWS_INSERTED;
+        let columns = batch(
+            vec![int_column("number of rows inserted", vec![Some(5)])],
+            &[(NUM_ROWS_INSERTED, "999")],
+        );
+        let response = AdapterResponse::from_record_batch(&columns, AdapterType::Snowflake);
+        assert_eq!(response.known_rows_affected(), Some(5));
+    }
+
+    #[test]
+    fn test_snowflake_non_dml_has_no_per_kind_counts() {
+        let response =
+            AdapterResponse::from_record_batch(&select_batch(3, &[]), AdapterType::Snowflake);
+        assert!(json(&response).get("rows_inserted").is_none());
+    }
+
+    #[test]
     fn test_snowflake_merge_decimal128_high_precision() {
         let decimal = |value: i128| {
             Arc::new(
@@ -640,8 +730,8 @@ mod from_record_batch_tests {
     fn test_empty_batch_reports_no_rows() {
         let batch = RecordBatch::new_empty(dml_batch(1, 1, 1).schema());
         let response = AdapterResponse::from_record_batch(&batch, AdapterType::Snowflake);
-        assert_eq!(response.known_rows_affected(), Some(0));
-        assert_eq!(response.message(), "SUCCESS 0");
+        assert_eq!(response.known_rows_affected(), None);
+        assert_eq!(response.message(), "SUCCESS");
     }
 
     #[test]
@@ -1100,6 +1190,31 @@ mod to_telemetry_tests {
                 extra: Default::default(),
             }
         );
+    }
+
+    #[test]
+    fn snowflake_dml_counts_are_sent_as_integers() {
+        let mut telemetry = AdapterResponse::new()
+            .with("rows_inserted", 3_i64)
+            .with("rows_updated", 2_i64)
+            .with("rows_deleted", 0_i64)
+            .with("rows_duplicates", 1_i64)
+            .to_telemetry()
+            .extra;
+
+        for (key, expected) in [
+            ("rows_inserted", 3),
+            ("rows_updated", 2),
+            ("rows_deleted", 0),
+            ("rows_duplicates", 1),
+        ] {
+            assert_eq!(
+                telemetry.remove(key).and_then(|value| value.value),
+                Some(adapter_response_value::Value::Int(expected)),
+                "{key}"
+            );
+        }
+        assert!(telemetry.is_empty(), "{telemetry:?}");
     }
 
     #[test]

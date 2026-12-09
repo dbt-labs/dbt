@@ -1,6 +1,5 @@
    dbt-oss 
    Loading profiles.yml
-debug:warning=static analysis for adapter: ClickHouse is disabled
    Parsing models/a.sql
 relation_with_partial_explicit_quoting: `schema`.a
 relation_with_full_explicit_quoting: `schema`.`a`
