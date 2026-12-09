@@ -533,6 +533,8 @@ fn retain_schedulable(selected_nodes: &mut BTreeSet<String>, nodes: &Nodes, args
 struct EvalResult {
     include: BTreeSet<String>,
     exclude: BTreeSet<String>,
+    /// Cautious tests awaiting eligibility after union selection.
+    pending_cautious: BTreeSet<String>,
     /// True iff this result represents a syntactic `exclude(...)` operand.
     ///
     /// We must preserve this even when the exclude matches zero nodes, otherwise
@@ -544,10 +546,34 @@ impl EvalResult {
     fn merge_or(mut self, other: EvalResult) -> Self {
         self.include.extend(other.include);
         self.exclude.extend(other.exclude);
+        self.pending_cautious.extend(other.pending_cautious);
         // OR-ing results produces an include set; it is not a "pure exclude" operand.
         self.exclude_operand = false;
         self
     }
+    fn reconsider_cautious(&mut self, deps: &BTreeMap<String, BTreeSet<String>>, nodes: &Nodes) {
+        if self.pending_cautious.is_empty() {
+            return;
+        }
+
+        self.pending_cautious
+            .retain(|id| !self.exclude.contains(id));
+
+        let selected = self.include.difference(&self.exclude).cloned().collect();
+
+        let expanded = incorporate_indirect_nodes(
+            selected,
+            self.pending_cautious.clone(),
+            deps,
+            nodes,
+            IndirectSelection::Cautious,
+        );
+
+        self.include.extend(expanded);
+        self.pending_cautious
+            .retain(|id| !self.include.contains(id));
+    }
+
     fn merge_and(mut self, other: EvalResult) -> Self {
         if self.include.is_empty() && other.include.is_empty() {
             return Self::default();
@@ -561,6 +587,7 @@ impl EvalResult {
             // (NOT A) AND (NOT B) == NOT (A OR B)
             self.exclude.extend(other.exclude);
             self.include.clear();
+            self.pending_cautious.clear();
             self.exclude_operand = true;
             return self;
         }
@@ -572,6 +599,7 @@ impl EvalResult {
             Self {
                 include: final_other.difference(&final_self).cloned().collect(),
                 exclude: BTreeSet::new(),
+                pending_cautious: BTreeSet::new(),
                 exclude_operand: false,
             }
         } else if other_is_exclude && !self_is_exclude {
@@ -581,6 +609,7 @@ impl EvalResult {
             Self {
                 include: final_self.difference(&final_other).cloned().collect(),
                 exclude: BTreeSet::new(),
+                pending_cautious: BTreeSet::new(),
                 exclude_operand: false,
             }
         } else {
@@ -589,6 +618,7 @@ impl EvalResult {
                 self.include = self.include.intersection(&other.include).cloned().collect();
             }
             self.exclude.extend(other.exclude);
+            self.pending_cautious.clear();
             self.exclude_operand = false;
             self
         }
@@ -596,6 +626,53 @@ impl EvalResult {
     fn into_final(self) -> BTreeSet<String> {
         self.include.difference(&self.exclude).cloned().collect()
     }
+}
+
+/// Apply graph operators using multi-source traversal.
+fn expand_graph_operators(
+    mut selected: BTreeSet<String>,
+    criteria: &dbt_common::node_selector::SelectionCriteria,
+    deps: &BTreeMap<String, BTreeSet<String>>,
+    nodes: &Nodes,
+) -> BTreeSet<String> {
+    if criteria.parents_depth.is_some() || criteria.children_depth.is_some() {
+        let mut expanded = selected.clone();
+
+        // Traverse upstream from all selected seeds.
+        if let Some(depth) = criteria.parents_depth {
+            expanded.extend(multi_source_bfs(deps, &selected, depth));
+        }
+
+        // Reverse the graph once for downstream traversal.
+        if let Some(depth) = criteria.children_depth {
+            let rev_deps = selection_children(deps, nodes);
+            expanded.extend(multi_source_bfs(&rev_deps, &selected, depth));
+        }
+
+        selected = expanded;
+    } else if criteria.childrens_parents {
+        selected = collect_childrens_parents(deps, nodes, &selected);
+    }
+
+    selected
+}
+
+/// Expand indirect selections while retaining unresolved cautious candidates.
+fn expand_indirect_selection_with_pending(
+    selected: &BTreeSet<String>,
+    mode: IndirectSelection,
+    deps: &BTreeMap<String, BTreeSet<String>>,
+    nodes: &Nodes,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let (expanded, indirect) = expand_selection(selected, mode, deps, nodes);
+    let mut pending_cautious = if mode == IndirectSelection::Cautious {
+        indirect.clone()
+    } else {
+        BTreeSet::new()
+    };
+    let selected = incorporate_indirect_nodes(expanded, indirect, deps, nodes, mode);
+    pending_cautious.retain(|id| !selected.contains(id));
+    (selected, pending_cautious)
 }
 
 /// Evaluate a `SelectExpression`, preserving the scope of nested `exclude:` handling
@@ -627,6 +704,7 @@ fn eval_selector(
                     resolution_stack,
                 )?);
             }
+            acc.reconsider_cautious(deps, nodes);
             Ok(acc)
         }
         And(children) => {
@@ -673,6 +751,7 @@ fn eval_selector(
             Ok(EvalResult {
                 include: BTreeSet::new(),
                 exclude: excl,
+                pending_cautious: BTreeSet::new(),
                 exclude_operand: true,
             })
         }
@@ -691,7 +770,7 @@ fn eval_selector(
             }
 
             // 1️⃣ base filter
-            let mut selected = filter_select_criteria_with_state_selector_results(
+            let selected = filter_select_criteria_with_state_selector_results(
                 nodes,
                 criteria,
                 previous_state,
@@ -705,31 +784,12 @@ fn eval_selector(
             // re-reverses the entire graph and re-walks overlapping sub-trees
             // for every seed), we perform a single BFS from all seeds at once
             // in each direction.  This reduces O(S × (V+E)) to O(V+E).
-            if criteria.parents_depth.is_some() || criteria.children_depth.is_some() {
-                let mut expanded = selected.clone();
-
-                // "+foo" — upstream: follow dep edges from all seeds
-                if let Some(depth) = criteria.parents_depth {
-                    expanded.extend(multi_source_bfs(deps, &selected, depth));
-                }
-
-                // "foo+" — downstream: reverse the graph once, then BFS
-                if let Some(depth) = criteria.children_depth {
-                    let rev_deps = selection_children(deps, nodes);
-                    expanded.extend(multi_source_bfs(&rev_deps, &selected, depth));
-                }
-
-                selected = expanded;
-            } else if criteria.childrens_parents {
-                // collect all lowest level descendants of the selected nodes
-                // then get all their anscestors
-                selected = collect_childrens_parents(deps, nodes, &selected);
-            }
+            let selected = expand_graph_operators(selected, criteria, deps, nodes);
 
             // 3️⃣ indirect selection
             let mode = criteria.indirect.unwrap_or(IndirectSelection::Eager);
-            let (expanded, indirect) = expand_selection(&selected, mode, deps, nodes);
-            let mut selected = incorporate_indirect_nodes(expanded, indirect, deps, nodes, mode);
+            let (mut selected, mut pending_cautious) =
+                expand_indirect_selection_with_pending(&selected, mode, deps, nodes);
 
             // 4️⃣ nested exclude inside this atom
             if let Some(ex) = &criteria.exclude {
@@ -745,11 +805,14 @@ fn eval_selector(
                 )?
                 .into_final();
                 selected.retain(|n| !excl_set.contains(n));
+                // Do not carry candidates across a scoped exclusion.
+                pending_cautious.clear();
             }
 
             Ok(EvalResult {
                 include: selected,
                 exclude: BTreeSet::new(),
+                pending_cautious,
                 exclude_operand: false,
             })
         }
@@ -812,27 +875,16 @@ fn eval_selector_method(
         combined = combined.merge_or(result);
     }
 
-    let mut selected = combined.into_final();
+    combined.reconsider_cautious(deps, nodes);
+    let selected = combined.into_final();
 
     // Apply graph operators on the combined result
-    if criteria.parents_depth.is_some() || criteria.children_depth.is_some() {
-        let mut expanded = selected.clone();
-        if let Some(depth) = criteria.parents_depth {
-            expanded.extend(multi_source_bfs(deps, &selected, depth));
-        }
-        if let Some(depth) = criteria.children_depth {
-            let rev_deps = selection_children(deps, nodes);
-            expanded.extend(multi_source_bfs(&rev_deps, &selected, depth));
-        }
-        selected = expanded;
-    } else if criteria.childrens_parents {
-        selected = collect_childrens_parents(deps, nodes, &selected);
-    }
+    let selected = expand_graph_operators(selected, criteria, deps, nodes);
 
     // Indirect selection
     let mode = criteria.indirect.unwrap_or(IndirectSelection::Eager);
-    let (expanded, indirect) = expand_selection(&selected, mode, deps, nodes);
-    let mut selected = incorporate_indirect_nodes(expanded, indirect, deps, nodes, mode);
+    let (mut selected, mut pending_cautious) =
+        expand_indirect_selection_with_pending(&selected, mode, deps, nodes);
 
     // Nested exclude
     if let Some(ex) = &criteria.exclude {
@@ -848,11 +900,13 @@ fn eval_selector_method(
         )?
         .into_final();
         selected.retain(|n| !excl_set.contains(n));
+        pending_cautious.clear();
     }
 
     Ok(EvalResult {
         include: selected,
         exclude: BTreeSet::new(),
+        pending_cautious,
         exclude_operand: false,
     })
 }
@@ -2314,6 +2368,206 @@ mod tests {
         // test.test_a should be selected (depends only on selected model.a)
         // test.test_b should not be selected (depends on unselected model.b)
         assert_eq!(result, vec!["model.a", "test.test_a"]);
+    }
+
+    fn cautious_atom(name: &str) -> SelectExpression {
+        SelectExpression::Atom(SelectionCriteria::new(
+            MethodName::Fqn,
+            vec![],
+            name.to_string(),
+            false,
+            None,
+            None,
+            Some(IndirectSelection::Cautious),
+            None,
+        ))
+    }
+
+    #[test]
+    fn test_cautious_union_multi_parent() {
+        let graph = TestGraphBuilder::new()
+            .add_edge("model.a", "model.b")
+            .add_edge("model.a", "test.both_parents")
+            .add_edge("model.b", "test.both_parents")
+            .build_graph();
+
+        let select = SelectExpression::Or(vec![cautious_atom("model.a"), cautious_atom("model.b")]);
+
+        assert_eq!(
+            schedule_test_graph(&graph, &select),
+            vec!["model.a", "model.b", "test.both_parents"]
+        );
+    }
+
+    #[test]
+    fn test_cautious_union_multi_parent_reversed() {
+        let graph = TestGraphBuilder::new()
+            .add_edge("model.a", "model.b")
+            .add_edge("model.a", "test.both_parents")
+            .add_edge("model.b", "test.both_parents")
+            .build_graph();
+
+        let select = SelectExpression::Or(vec![cautious_atom("model.b"), cautious_atom("model.a")]);
+
+        assert_eq!(
+            schedule_test_graph(&graph, &select),
+            vec!["model.a", "model.b", "test.both_parents"]
+        );
+    }
+
+    #[test]
+    fn test_cautious_union_missing_parent() {
+        let graph = TestGraphBuilder::new()
+            .add_edge("model.a", "test.all_parents")
+            .add_edge("model.b", "test.all_parents")
+            .add_edge("model.c", "test.all_parents")
+            .build_graph();
+
+        let select = SelectExpression::Or(vec![cautious_atom("model.a"), cautious_atom("model.b")]);
+
+        assert_eq!(
+            schedule_test_graph(&graph, &select),
+            vec!["model.a", "model.b"]
+        );
+    }
+
+    #[test]
+    fn test_cautious_union_three_parents() {
+        let graph = TestGraphBuilder::new()
+            .add_edge("model.a", "test.all_parents")
+            .add_edge("model.b", "test.all_parents")
+            .add_edge("model.c", "test.all_parents")
+            .build_graph();
+
+        let select = SelectExpression::Or(vec![
+            cautious_atom("model.a"),
+            cautious_atom("model.b"),
+            cautious_atom("model.c"),
+        ]);
+
+        assert_eq!(
+            schedule_test_graph(&graph, &select),
+            vec!["model.a", "model.b", "model.c", "test.all_parents"]
+        );
+    }
+
+    #[test]
+    fn test_cautious_union_single_parent() {
+        let graph = TestGraphBuilder::new()
+            .add_edge("model.a", "test.both_parents")
+            .add_edge("model.b", "test.both_parents")
+            .build_graph();
+
+        assert_eq!(
+            schedule_test_graph(&graph, &cautious_atom("model.a")),
+            vec!["model.a"]
+        );
+    }
+
+    #[test]
+    fn test_cautious_union_explicit_test_exclusion() {
+        let graph = TestGraphBuilder::new()
+            .add_edge("model.a", "test.both_parents")
+            .add_edge("model.b", "test.both_parents")
+            .build_graph();
+
+        let select = SelectExpression::Or(vec![cautious_atom("model.a"), cautious_atom("model.b")]);
+
+        let exclude = create_select_expression("test.both_parents");
+
+        assert_eq!(
+            schedule_graph_with_exclude(&graph, &select, &exclude),
+            vec!["model.a", "model.b"]
+        );
+    }
+
+    #[test]
+    fn test_cautious_union_nested() {
+        let graph = TestGraphBuilder::new()
+            .add_edge("model.a", "test.all_parents")
+            .add_edge("model.b", "test.all_parents")
+            .add_edge("model.c", "test.all_parents")
+            .build_graph();
+
+        let select = SelectExpression::Or(vec![
+            SelectExpression::Or(vec![cautious_atom("model.a"), cautious_atom("model.b")]),
+            cautious_atom("model.c"),
+        ]);
+
+        assert_eq!(
+            schedule_test_graph(&graph, &select),
+            vec!["model.a", "model.b", "model.c", "test.all_parents"]
+        );
+    }
+
+    #[test]
+    fn test_cautious_union_nested_missing_parent() {
+        let graph = TestGraphBuilder::new()
+            .add_edge("model.a", "test.all_parents")
+            .add_edge("model.b", "test.all_parents")
+            .add_edge("model.c", "test.all_parents")
+            .build_graph();
+
+        let select = SelectExpression::Or(vec![
+            SelectExpression::Or(vec![cautious_atom("model.a"), cautious_atom("model.b")]),
+            cautious_atom("model.a"),
+        ]);
+
+        assert_eq!(
+            schedule_test_graph(&graph, &select),
+            vec!["model.a", "model.b"]
+        );
+    }
+
+    #[test]
+    fn test_cautious_union_parent_exclusion() {
+        let graph = TestGraphBuilder::new()
+            .add_edge("model.a", "test.both_parents")
+            .add_edge("model.b", "test.both_parents")
+            .build_graph();
+
+        let select = SelectExpression::Or(vec![cautious_atom("model.a"), cautious_atom("model.b")]);
+
+        let exclude = create_select_expression("model.b");
+
+        assert_eq!(
+            schedule_graph_with_exclude(&graph, &select, &exclude),
+            vec!["model.a"]
+        );
+    }
+
+    #[test]
+    fn test_cautious_union_duplicate_operand() {
+        let graph = TestGraphBuilder::new()
+            .add_edge("model.a", "test.both_parents")
+            .add_edge("model.b", "test.both_parents")
+            .build_graph();
+
+        let select = SelectExpression::Or(vec![
+            cautious_atom("model.a"),
+            cautious_atom("model.a"),
+            cautious_atom("model.b"),
+        ]);
+
+        assert_eq!(
+            schedule_test_graph(&graph, &select),
+            vec!["model.a", "model.b", "test.both_parents"]
+        );
+    }
+
+    #[test]
+    fn test_cautious_union_intersection() {
+        let graph = TestGraphBuilder::new()
+            .add_edge("model.a", "test.both_parents")
+            .add_edge("model.b", "test.both_parents")
+            .build_graph();
+
+        let select = SelectExpression::And(vec![
+            SelectExpression::Or(vec![cautious_atom("model.a"), cautious_atom("model.b")]),
+            cautious_atom("model.a"),
+        ]);
+
+        assert_eq!(schedule_test_graph(&graph, &select), vec!["model.a"]);
     }
 
     #[test]
