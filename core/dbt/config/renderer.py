@@ -6,7 +6,7 @@ from dbt.adapters.contracts.connection import HasCredentials
 from dbt.clients.jinja import get_rendered
 from dbt.constants import DEPENDENCIES_FILE_NAME, SECRET_PLACEHOLDER
 from dbt.context.base import BaseContext
-from dbt.context.secret import SecretContext
+from dbt.context.secret import SecretContext, generate_restricted_context
 from dbt.context.target import TargetContext
 from dbt.exceptions import DbtProjectError
 from dbt_common.clients.jinja import catch_jinja
@@ -241,3 +241,19 @@ class PackageRenderer(SecretRenderer):
     @property
     def name(self):
         return "Packages config"
+
+
+class RestrictedPackageRenderer(BaseRenderer):
+    """Renderer for a downloaded package's own metadata during `dbt deps`.
+
+    Unlike PackageRenderer (a SecretRenderer), this cannot resolve env_var() to
+    host environment values, so a dependency's packages.yml / dbt_project.yml
+    cannot read a host env var. The secret-capable PackageRenderer stays reserved
+    for the root project's own files."""
+
+    def __init__(self, cli_vars: Dict[str, Any] = {}) -> None:
+        super().__init__(generate_restricted_context(cli_vars))
+
+    @property
+    def name(self):
+        return "Restricted packages config"

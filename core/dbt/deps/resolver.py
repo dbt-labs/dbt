@@ -2,7 +2,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Iterator, List, NoReturn, Set, Type
 
 from dbt.config import Project
-from dbt.config.renderer import PackageRenderer
+from dbt.config.renderer import BaseRenderer, RestrictedPackageRenderer
 from dbt.contracts.project import (
     GitPackage,
     LocalPackage,
@@ -100,7 +100,7 @@ class PackageListing:
 def _check_for_duplicate_project_names(
     final_deps: List[PinnedPackage],
     project: Project,
-    renderer: PackageRenderer,
+    renderer: BaseRenderer,
 ):
     seen: Set[str] = set()
     for package in final_deps:
@@ -120,7 +120,10 @@ def resolve_packages(
     pending = PackageListing.from_contracts(packages)
     final = PackageListing()
 
-    renderer = PackageRenderer(cli_vars)
+    # A downloaded package's own metadata is rendered with the restricted
+    # renderer, which cannot read host env vars. The root project's packages
+    # were already rendered at project load with the secret-capable renderer.
+    renderer = RestrictedPackageRenderer(cli_vars)
 
     while pending:
         next_pending = PackageListing()

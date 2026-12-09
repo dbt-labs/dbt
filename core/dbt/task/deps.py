@@ -1,7 +1,7 @@
 import json
 from hashlib import sha1
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 import yaml
 
@@ -10,7 +10,7 @@ import dbt.exceptions
 import dbt.utils
 from dbt.config import Project
 from dbt.config.project import load_yml_dict, package_config_from_data
-from dbt.config.renderer import PackageRenderer
+from dbt.config.renderer import BaseRenderer, PackageRenderer, RestrictedPackageRenderer
 from dbt.constants import PACKAGE_LOCK_FILE_NAME, PACKAGE_LOCK_HASH_KEY
 from dbt.contracts.project import PackageSpec
 from dbt.deps.base import downloads_directory
@@ -37,6 +37,81 @@ from dbt_common.events.types import Formatting
 class dbtPackageDumper(yaml.Dumper):
     def increase_indent(self, flow=False, indentless=False):
         return super(dbtPackageDumper, self).increase_indent(flow, False)
+
+
+# The keys that carry a package's source identifier, in the order dbt resolves them.
+_PACKAGE_IDENTIFIER_KEYS = ("package", "git", "private", "tarball", "local")
+
+# Package identity for telling a root-declared lock entry from a transitive one.
+PackageIdentity = Tuple[Optional[str], Optional[str], Optional[str]]
+
+
+def _identifier_key(entry: Dict[str, Any]) -> Optional[str]:
+    """Return which source-identifier key a package entry uses (git, tarball,
+    local, private, or package), or None."""
+    for key in _PACKAGE_IDENTIFIER_KEYS:
+        if isinstance(entry.get(key), str):
+            return key
+    return None
+
+
+def _package_identity(entry: Dict[str, Any]) -> PackageIdentity:
+    """Return a package entry's identity: its source type, its identifier string,
+    and its subdirectory. Two packages from the same repo but different
+    subdirectories have different identities, so a transitive package is not
+    mistaken for a root-declared one that merely shares a url."""
+    key = _identifier_key(entry)
+    value = entry.get(key) if key is not None else None
+    subdirectory = entry.get("subdirectory")
+    return (key, value if isinstance(value, str) else None, subdirectory)
+
+
+def _root_package_identities(root_packages: Iterable[Any]) -> Set[PackageIdentity]:
+    """Collect the identities the root project declared, used to tell a
+    root-declared lock entry from a transitive one.
+
+    The source identifier (for example a git url) is taken raw from the
+    unrendered entry, because the lock stores that identifier unrendered too.
+    The subdirectory is taken from the rendered package, because the lock stores
+    the rendered subdirectory (see GitPinnedPackage.to_dict). Pairing the raw
+    identifier with the rendered subdirectory lets a root-declared entry still
+    match its lock entry when the subdirectory uses env_var."""
+    identities: Set[PackageIdentity] = set()
+    for package in root_packages:
+        unrendered = getattr(package, "unrendered", None) or {}
+        key = _identifier_key(unrendered)
+        if key is None:
+            continue
+        identifier = unrendered.get(key)
+        subdirectory = getattr(package, "subdirectory", None) or None
+        identities.add((key, identifier if isinstance(identifier, str) else None, subdirectory))
+    return identities
+
+
+def _render_lock_entry(
+    entry: Dict[str, Any],
+    is_root: bool,
+    secret_renderer: BaseRenderer,
+    restricted_renderer: BaseRenderer,
+) -> Dict[str, Any]:
+    """Render one package-lock.yml entry.
+
+    Only the source identifier of a root-declared entry may carry a root
+    credential (for example a token in a git url), so that one field is the only
+    one rendered with secrets, and only for a root-declared entry. Every other
+    field is rendered with the restricted renderer, and `name` is kept literal:
+    it comes from the downloaded package's own dbt_project.yml, so it is
+    package-controlled and must never be evaluated as Jinja."""
+    identifier_key = _identifier_key(entry)
+    rendered_entry: Dict[str, Any] = {}
+    for key, value in entry.items():
+        if key == "name":
+            rendered_entry[key] = value
+        elif is_root and key == identifier_key:
+            rendered_entry[key] = secret_renderer.render_value(value)
+        else:
+            rendered_entry[key] = restricted_renderer.render_value(value)
+    return rendered_entry
 
 
 def _create_sha1_hash(packages: List[PackageSpec]) -> str:
@@ -262,7 +337,9 @@ class DepsTask(BaseTask):
 
         # this loop is to create the package-lock.yml in the same format as original packages.yml
         # package-lock.yml includes both the stated packages in packages.yml along with dependent packages
-        renderer = PackageRenderer(self.cli_vars)
+        # get_project_name reads a downloaded package's own dbt_project.yml, so it uses the
+        # restricted renderer, which cannot read host env vars.
+        renderer = RestrictedPackageRenderer(self.cli_vars)
         for package in resolved_deps:
             package_dict = package.to_dict()
             package_dict["name"] = package.get_project_name(self.project, renderer)
@@ -276,6 +353,34 @@ class DepsTask(BaseTask):
             yaml.dump(packages_installed, lock_obj, Dumper=dbtPackageDumper)
 
         fire_event(DepsLockUpdating(lock_filepath=lock_filepath))
+
+    def _render_lock_packages(self, packages_lock_dict: Dict[str, Any]) -> Dict[str, Any]:
+        """Render the entries of package-lock.yml.
+
+        package-lock.yml holds both the packages the root project declared and the
+        packages pulled in transitively. A root-declared entry is matched by its
+        full identity (source type, identifier, and subdirectory), so a transitive
+        package in another subdirectory of the same repo is not taken for it. Only
+        a root-declared entry's source identifier is rendered with secrets, so a
+        root git url may still use env_var (for example to supply a token); every
+        other field, and every transitive entry, is rendered with the restricted
+        renderer, and `name` is kept literal (see _render_lock_entry).
+        """
+        secret_renderer = PackageRenderer(self.cli_vars)
+        restricted_renderer = RestrictedPackageRenderer(self.cli_vars)
+        root_identities = _root_package_identities(self.project.packages.packages)
+
+        rendered = dict(packages_lock_dict)
+        rendered["packages"] = [
+            _render_lock_entry(
+                entry,
+                _package_identity(entry) in root_identities,
+                secret_renderer,
+                restricted_renderer,
+            )
+            for entry in packages_lock_dict.get("packages", []) or []
+        ]
+        return rendered
 
     def run(self) -> None:
         move_to_nearest_project_dir(self.args.project_dir)
@@ -308,9 +413,9 @@ class DepsTask(BaseTask):
 
         packages_lock_dict = load_yml_dict(f"{self.project.project_root}/{PACKAGE_LOCK_FILE_NAME}")
 
-        renderer = PackageRenderer(self.cli_vars)
+        rendered_lock_dict = self._render_lock_packages(packages_lock_dict)
         packages_lock_config = package_config_from_data(
-            renderer.render_data(packages_lock_dict), packages_lock_dict
+            rendered_lock_dict, packages_lock_dict
         ).packages
 
         if not packages_lock_config:
@@ -319,7 +424,9 @@ class DepsTask(BaseTask):
 
         with downloads_directory():
             lock_defined_deps = resolve_lock_packages(packages_lock_config)
-            renderer = PackageRenderer(self.cli_vars)
+            # install() reads each downloaded package's own metadata, so it uses the
+            # restricted renderer, which cannot read host env vars.
+            renderer = RestrictedPackageRenderer(self.cli_vars)
 
             packages_to_upgrade = []
 

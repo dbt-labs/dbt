@@ -57,3 +57,31 @@ def generate_secret_context(cli_vars: Dict[str, Any]) -> Dict[str, Any]:
     ctx = SecretContext(cli_vars)
     # This is not a Mashumaro to_dict call
     return ctx.to_dict()
+
+
+class RestrictedEnvVarContext(BaseContext):
+    """Render context for the metadata of a downloaded package during `dbt deps`.
+
+    A dependency's own files are rendered with this context instead of the
+    secret-capable one used for the root project. env_var() here does not read
+    the host environment: it returns a provided default, and otherwise raises as
+    an unset variable would. This keeps a dependency from reading a host env var
+    (for example into a nested git URL that dbt then connects to)."""
+
+    @contextmember()
+    def env_var(self, var: str, default: Optional[str] = None) -> str:
+        """The env_var() function, restricted to never read the host environment.
+
+        Return the default if one is given, otherwise raise for an undefined
+        variable. The actual value of the host environment variable is never
+        consulted or returned in this context.
+        """
+        if default is not None:
+            return default
+        raise EnvVarMissingError(var)
+
+
+def generate_restricted_context(cli_vars: Dict[str, Any]) -> Dict[str, Any]:
+    ctx = RestrictedEnvVarContext(cli_vars)
+    # This is not a Mashumaro to_dict call
+    return ctx.to_dict()
