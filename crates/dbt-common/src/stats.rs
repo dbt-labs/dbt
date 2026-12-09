@@ -118,6 +118,10 @@ pub struct Stat {
     /// Whether the node's result is an assertion, reported as `pass`/`fail` by its row count.
     /// Tests, unit tests and checks always are; see [`Stat::is_assertion_node`].
     pub assertion: bool,
+    /// Marks a microbatch model with mixed batch outcomes so `run_results.json`
+    /// and CLI progress report `partial success` while [`NodeStatus::Errored`]
+    /// still skips downstreams and fails the command.
+    pub partial_success: bool,
 }
 
 impl Stat {
@@ -143,6 +147,29 @@ impl Stat {
             thread_id: format!("Thread-{} (worker)", thread_id),
             message,
             assertion: false,
+            partial_success: false,
+        }
+    }
+
+    pub fn new_main(
+        unique_id: String,
+        start_time: SystemTime,
+        end_time: SystemTime,
+        status: NodeStatus,
+        message: Option<String>,
+    ) -> Self {
+        Stat {
+            unique_id,
+            num_rows: None,
+            rows_affected: None,
+            idle_time_ms: None,
+            start_time,
+            end_time,
+            status,
+            thread_id: "main".to_string(),
+            message,
+            assertion: false,
+            partial_success: false,
         }
     }
 
@@ -181,6 +208,9 @@ impl Stat {
         datetime.format("%H:%M:%S").to_string()
     }
     pub fn status_string(&self) -> String {
+        if self.partial_success {
+            return "partial success".to_string();
+        }
         if self.status == NodeStatus::Succeeded
             && (self.unique_id.starts_with("test.") || self.unique_id.starts_with("unit_test."))
         {
@@ -208,6 +238,9 @@ impl Stat {
     }
 
     pub fn result_status_string(&self) -> String {
+        if self.partial_success {
+            return "partial success".to_string();
+        }
         match self.status {
             NodeStatus::Succeeded if self.is_assertion_node() => {
                 match self.num_rows {
@@ -375,6 +408,21 @@ mod tests {
     }
 
     #[test]
+    fn result_status_override_replaces_the_node_status() {
+        let mut stat = Stat::new(
+            "model.my_project.microbatch".to_string(),
+            SystemTime::now(),
+            None,
+            NodeStatus::Errored,
+            Some("PARTIAL SUCCESS (2/3)".to_string()),
+            1,
+        );
+        stat.partial_success = true;
+        assert_eq!(stat.result_status_string(), "partial success");
+        assert_eq!(stat.status_string(), "partial success");
+    }
+
+    #[test]
     fn accumulate_sums_counters_every_response_reported() {
         let mut total = ExecutionMetrics {
             rows_affected: Some(10),
@@ -413,6 +461,7 @@ mod tests {
             thread_id: "Thread-1 (worker)".to_string(),
             message: None,
             assertion: false,
+            partial_success: false,
         }
     }
 

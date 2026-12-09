@@ -4,13 +4,14 @@ use crate::materialize::{
     materialize_latest_version_pointer, materialize_microbatch_model, materialize_model,
     should_create_latest_version_pointer,
 };
-use crate::microbatch::{BatchContext, MicrobatchBuilder};
+use crate::microbatch::{BatchContext, MicrobatchBuilder, batch_window, batches_from_windows};
 use crate::runnable::cache::cache_materialization_return_value;
 use crate::runnable::microbatch::{build_event_time_mapping, is_incremental};
 use chrono::{DateTime, Utc};
 use dbt_adapter_core::AdapterType;
 use dbt_common::FsResult;
 use dbt_common::stats::NodeStatus;
+use dbt_common::tracing::dbt_emit::{emit_debug_log_message, emit_error_log_from_fs_error};
 use dbt_common::tracing::span_info::{
     find_and_record_span_status_from_attrs, find_and_update_span_attrs,
 };
@@ -21,6 +22,7 @@ use dbt_schemas::schemas::common::{DbtBatchSize, DbtIncrementalStrategy, DbtMate
 use dbt_schemas::schemas::{InternalDbtNode, InternalDbtNodeAttributes};
 use dbt_schemas_core::filter::RunFilter;
 use dbt_tasks_core::context::{TaskRunnerCtx, record_microbatch_metrics};
+use dbt_tasks_core::task::TaskResult;
 use dbt_telemetry::{
     ExecutionPhase, MicrobatchBatchSize, MicrobatchEvaluated, NodeEvaluated, NodeEvent,
     NodeOutcome, has_node_warning,
@@ -28,9 +30,6 @@ use dbt_telemetry::{
 
 use minijinja::Value;
 use minijinja::value::OverlayMap;
-use tracing::debug;
-
-use dbt_tasks_core::task::TaskResult;
 
 /// Check if a model uses the microbatch incremental strategy.
 pub fn try_get_microbatch_model(node: &dyn InternalDbtNodeAttributes) -> Option<&DbtModel> {
@@ -78,12 +77,13 @@ fn max_concurrent_microbatch_batches(adapter_type: AdapterType) -> Option<usize>
 ///   See: https://docs.getdbt.com/docs/build/parallel-batch-execution#how-parallel-batch-execution-works
 ///   The actual logic from dbt-core: https://github.com/dbt-labs/dbt-core/blob/2857d45cc02c0b01cb018ec26be1a9079e1634a0/core/dbt/task/run.py#L413-L427
 ///
-/// TODO(chasewalden): `dbt retry` can be used to re-process only the failed batches.
-///  Seems like the `retry` subcommand doesn't exist in `fs` though...
+/// `retry_windows` is the previous run's failed batches. When set, those windows
+/// are what runs, and every batch is incremental so a retry cannot replace the table.
 pub async fn prepare_microbatch_batches(
     node: Arc<dyn InternalDbtNodeAttributes>,
     ctx: &TaskRunnerCtx,
     task_result: &TaskResult,
+    retry_windows: Option<&[(String, String)]>,
 ) -> FsResult<Vec<Vec<MicrobatchExecUnit>>> {
     let base_context = ctx.run_base_context(node.as_ref())?;
 
@@ -105,25 +105,19 @@ pub async fn prepare_microbatch_batches(
         )
     })?);
 
-    let (batch_builder, start_time, end_time, is_incremental) =
-        resolve_batch_window(model, ctx).await?;
-    let batches = batch_builder.build_batches(start_time, end_time);
+    let (batches, is_incremental) = resolve_batches_for_run(model, ctx, retry_windows).await?;
 
     if batches.is_empty() {
-        debug!(
-            "Microbatch model {} has no batches to process (start={}, end={})",
-            unique_id, start_time, end_time
-        );
+        emit_debug_log_message(format!(
+            "Microbatch model {unique_id} has no batches to process"
+        ));
         return Ok(vec![]);
     }
 
-    debug!(
-        "Executing microbatch model {} with {} batches (start={}, end={})",
-        unique_id,
-        batches.len(),
-        start_time,
-        end_time
-    );
+    emit_debug_log_message(format!(
+        "Executing microbatch model {unique_id} with {} batches",
+        batches.len()
+    ));
 
     let event_time_mapping = Arc::new(build_event_time_mapping(model, ctx.nodes()));
 
@@ -166,6 +160,31 @@ pub async fn prepare_microbatch_batches(
         None => groups,
     };
     Ok(groups)
+}
+
+/// Resolve the batch contexts and incremental flag for this invocation.
+async fn resolve_batches_for_run(
+    model: &DbtModel,
+    ctx: &TaskRunnerCtx,
+    retry_windows: Option<&[(String, String)]>,
+) -> FsResult<(Vec<BatchContext>, bool)> {
+    // A partial-success retry runs the saved failed windows, not the lookback
+    // window. Lookback would skip a failed day that is older than `lookback`.
+    if let Some(windows) = retry_windows {
+        let batch_builder = MicrobatchBuilder::from_config(
+            model.deprecated_config.batch_size.clone(),
+            model.deprecated_config.begin.as_deref(),
+            model.deprecated_config.lookback,
+        )?;
+        Ok((batches_from_windows(&batch_builder, windows)?, true))
+    } else {
+        let (batch_builder, start_time, end_time, is_incremental) =
+            resolve_batch_window(model, ctx).await?;
+        Ok((
+            batch_builder.build_batches(start_time, end_time),
+            is_incremental,
+        ))
+    }
 }
 
 /// Split any group larger than `max_size` into consecutive sub-groups of at
@@ -266,6 +285,19 @@ fn clamp_to_sample(
     (start_time, end_time)
 }
 
+/// Outcome of one microbatch. A materialization failure is [`Self::Failed`], not
+/// an `Err`, so later batches still run.
+pub enum MicrobatchBatchOutcome {
+    Succeeded((String, String)),
+    Failed {
+        window: (String, String),
+        error: Box<dbt_common::FsError>,
+    },
+    /// The batch did not run because the invocation is stopping.
+    /// Kept as `Ok` so a sibling that already finished is not dropped.
+    Canceled((String, String)),
+}
+
 /// Create the `MicrobatchEvaluated` span of one batch under the current span.
 pub fn create_microbatch_span(mb_unit: &MicrobatchExecUnit) -> tracing::Span {
     let model = mb_unit
@@ -301,33 +333,64 @@ pub fn create_microbatch_span(mb_unit: &MicrobatchExecUnit) -> tracing::Span {
 /// Execute a single microbatch task within its `MicrobatchEvaluated` span and
 /// record its outcome there.
 ///
-/// A `canceled` batch, e.g. one not yet started when another batch failed,
-/// skips execution and records a canceled outcome.
+/// A materialization failure is returned as [`MicrobatchBatchOutcome::Failed`]
+/// so the rest of the batches still run. `canceled` is set only when the run
+/// itself is stopping; that batch is skipped.
 pub fn execute_microbatch_batch(
     mb_unit: MicrobatchExecUnit,
     ctx: &TaskRunnerCtx,
     canceled: bool,
-) -> FsResult<()> {
+) -> FsResult<MicrobatchBatchOutcome> {
+    let node = Arc::clone(&mb_unit.node);
+    let window = batch_window(&mb_unit.batch_ctx);
     let result = if canceled {
         Err(fs_err!(
             ErrorCode::OperationCanceled,
-            "Batch {} canceled after another batch failed",
+            "Batch {} canceled",
             mb_unit.batch_ctx.id
         ))
     } else {
         materialize_microbatch_batch(mb_unit, ctx)
     };
 
+    let (span_outcome, batch_outcome) =
+        classify_batch_result(result, window, canceled || ctx.is_cancelled(node.as_ref()));
+
     // Runs within the batch span, which the worker entered on submission.
     find_and_record_span_status_from_attrs(|batch: &mut MicrobatchEvaluated| {
-        batch.set_node_outcome(match &result {
-            Ok(()) => NodeOutcome::Success,
-            Err(error) if error.code.is_cancellation() => NodeOutcome::Canceled,
-            Err(_) => NodeOutcome::Error,
-        });
+        batch.set_node_outcome(span_outcome);
         batch.dbt_core_event_code = Some("Q046".to_string());
     });
-    result
+
+    Ok(batch_outcome)
+}
+
+fn classify_batch_result(
+    result: FsResult<()>,
+    window: (String, String),
+    run_stopping: bool,
+) -> (NodeOutcome, MicrobatchBatchOutcome) {
+    let Err(error) = result else {
+        return (
+            NodeOutcome::Success,
+            MicrobatchBatchOutcome::Succeeded(window),
+        );
+    };
+    let span_outcome = if error.code.is_cancellation() {
+        NodeOutcome::Canceled
+    } else {
+        NodeOutcome::Error
+    };
+    if error.code.is_cancellation() && run_stopping {
+        return (span_outcome, MicrobatchBatchOutcome::Canceled(window));
+    }
+    // Logged here, inside the batch span. The model result records the
+    // window and must not log this error a second time.
+    emit_error_log_from_fs_error(error.clone_without_backtrace());
+    (
+        span_outcome,
+        MicrobatchBatchOutcome::Failed { window, error },
+    )
 }
 
 fn materialize_microbatch_batch(mb_unit: MicrobatchExecUnit, ctx: &TaskRunnerCtx) -> FsResult<()> {
@@ -563,5 +626,39 @@ mod tests {
             max_concurrent_microbatch_batches(AdapterType::Redshift),
             None
         );
+    }
+
+    #[test]
+    fn classify_batch_result_distinguishes_run_cancel_from_warehouse_cancel() {
+        let win = || {
+            (
+                "2024-01-01T00:00:00Z".to_string(),
+                "2024-01-02T00:00:00Z".to_string(),
+            )
+        };
+
+        // Run-wide cancellation becomes `Canceled` without treating it as a batch error.
+        let (span_outcome, batch_outcome) = classify_batch_result(
+            Err(fs_err!(ErrorCode::OperationCanceled, "Batch canceled")),
+            win(),
+            true,
+        );
+        assert_eq!(span_outcome, NodeOutcome::Canceled);
+        assert!(matches!(batch_outcome, MicrobatchBatchOutcome::Canceled(_)));
+
+        // Warehouse statement timeout/cancellation when the run is still active stays `Failed`.
+        let (span_outcome, batch_outcome) = classify_batch_result(
+            Err(fs_err!(
+                ErrorCode::OperationCanceled,
+                "Statement reached its timeout"
+            )),
+            win(),
+            false,
+        );
+        assert_eq!(span_outcome, NodeOutcome::Canceled);
+        assert!(matches!(
+            batch_outcome,
+            MicrobatchBatchOutcome::Failed { .. }
+        ));
     }
 }
