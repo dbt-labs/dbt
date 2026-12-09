@@ -311,6 +311,15 @@ impl FsCommand {
             FsCommand::Compile | FsCommand::Check | FsCommand::Build | FsCommand::Run
         )
     }
+
+    /// Whether this command executes the SQL of the nodes that it renders. False only for the
+    /// commands whose task graph stops after render and analyze; true for every other command.
+    pub fn executes_node_sql(&self) -> bool {
+        !matches!(
+            self,
+            FsCommand::Compile | FsCommand::Check | FsCommand::Extension("lineage")
+        )
+    }
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -2014,6 +2023,13 @@ pub fn validate_project_name(name: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_with_no_task_graph_executes_node_sql() {
+        for command in [FsCommand::Clone, FsCommand::Extension("compare")] {
+            assert!(command.executes_node_sql(), "{}", command.as_str());
+        }
+    }
 
     #[test]
     fn clap_resource_type_exposure_maps_to_node_type() {

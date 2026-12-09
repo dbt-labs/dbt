@@ -20,6 +20,7 @@ use crate::resolve::resolve_utils::{
     RawProjectConfigsByAdapter, err_resource_name_has_spaces, extract_config_map,
     resolve_node_quoting, select_node_adapter, validate_compute,
 };
+use crate::resolve::schema_origin::check_schema_origin;
 use crate::resolve::yaml_field_utils;
 use crate::sql_file_info::SqlFileInfo;
 use crate::utils::{
@@ -42,6 +43,7 @@ use dbt_jinja_utils::listener::DefaultJinjaTypeCheckEventListenerFactory;
 use dbt_jinja_utils::node_resolver::NodeResolver;
 use dbt_jinja_utils::phases::AdapterScopes;
 use dbt_jinja_utils::serde::into_typed_with_jinja;
+use dbt_schemas::schemas::common::resolved_sql_schema_origin;
 use dbt_schemas::schemas::common::{
     DbtChecksum, DbtQuoting, ModelFreshnessRules, NodeDependsOn,
     conform_normalized_snapshot_raw_code_to_mantle_format, normalize_sql,
@@ -494,6 +496,15 @@ pub async fn resolve_snapshots(
                 properties.columns.as_ref(),
                 snapshot_config.tags.inner().clone().map(|tags| tags.into()),
             )?;
+            if let Err(err) = check_schema_origin(
+                "snapshot",
+                snapshot_name,
+                snapshot_config.static_analysis_config.as_ref(),
+                &columns,
+            ) {
+                emit_error_log_from_fs_error(*err);
+                continue;
+            }
 
             // Mirror dbt-core's per-definition-style snapshot fqn so that
             // `state:modified` comparisons against a dbt-core-produced manifest
@@ -689,6 +700,9 @@ pub async fn resolve_snapshots(
                     } else {
                         IntrospectionKind::None
                     },
+                    schema_origin: resolved_sql_schema_origin(
+                        snapshot_config.static_analysis_config.as_ref(),
+                    ),
                     sync: snapshot_config.sync.clone(),
                     state: snapshot_config.state.clone(),
                     catalog_name: snapshot_config

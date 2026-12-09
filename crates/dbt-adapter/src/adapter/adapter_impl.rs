@@ -347,22 +347,30 @@ pub fn alias_types_from_state(state: &State) -> bool {
 
 /// Checks if the given [BaseRelation] matches the node currently being rendered
 pub(crate) fn matches_current_relation(state: &State, relation: &dyn BaseRelation) -> bool {
-    if let Some((database, schema, alias)) = database_schema_alias_from_state(state) {
-        // Lowercase name comparison because relation names from the local project
-        // are user specified, whereas the input relation may have been a normalized name
-        // from the warehouse
-        relation
-            .database_as_str()
-            .is_ok_and(|s| s.eq_ignore_ascii_case(&database))
-            && relation
-                .schema_as_str()
-                .is_ok_and(|s| s.eq_ignore_ascii_case(&schema))
-            && relation
-                .identifier_as_str()
-                .is_ok_and(|s| s.eq_ignore_ascii_case(&alias))
-    } else {
-        false
-    }
+    database_schema_alias_from_state(state).is_some_and(|(database, schema, alias)| {
+        relation_has_name(relation, &database, &schema, &alias)
+    })
+}
+
+/// Checks if the given [BaseRelation] has this database, this schema and this identifier
+pub fn relation_has_name(
+    relation: &dyn BaseRelation,
+    database: &str,
+    schema: &str,
+    identifier: &str,
+) -> bool {
+    // Lowercase name comparison because relation names from the local project
+    // are user specified, whereas the input relation may have been a normalized name
+    // from the warehouse
+    relation
+        .database_as_str()
+        .is_ok_and(|s| s.eq_ignore_ascii_case(database))
+        && relation
+            .schema_as_str()
+            .is_ok_and(|s| s.eq_ignore_ascii_case(schema))
+        && relation
+            .identifier_as_str()
+            .is_ok_and(|s| s.eq_ignore_ascii_case(identifier))
 }
 
 /// Discriminator for the adapter implementation path.
@@ -2531,7 +2539,14 @@ impl AdapterImpl {
         // being rendered and skip local compilation results for the current relation since the
         // compiled sql may represent a schema that the model will have when the run is done,
         // not the current state
-        if matches_current_relation(state, relation) {
+        //
+        // A node with `schema_origin: local` is the exception, in an invocation that executes
+        // no SQL. Its entry in the schema store is its YAML columns, which say what its table
+        // has, so the warehouse is not asked. An invocation that executes SQL asks the
+        // warehouse for every node: a materialization that compares the query with the table
+        // (`on_schema_change`) needs the columns that the table has now.
+        if matches_current_relation(state, relation) && !self.renders_local_node_without_sql(state)
+        {
             return Ok(None);
         };
 
@@ -5860,6 +5875,8 @@ fn builtin_incremental_strategies() -> Vec<DbtIncrementalStrategy> {
 pub struct AdapterImpl {
     inner: AdapterImplInner,
     schema_store: Option<Arc<dyn SchemaStoreTrait>>,
+    /// Whether the invocation executes the SQL it renders. Set when the adapter is built.
+    executes_sql: bool,
 }
 
 #[derive(Clone)]
@@ -6021,6 +6038,7 @@ impl AdapterImpl {
         Self {
             inner: AdapterImplInner::Impl(engine),
             schema_store,
+            executes_sql: true,
         }
     }
 
@@ -6031,6 +6049,7 @@ impl AdapterImpl {
         Self {
             inner: AdapterImplInner::Replay(replay),
             schema_store,
+            executes_sql: true,
         }
     }
 
@@ -6081,7 +6100,32 @@ impl AdapterImpl {
                 behavior,
             }),
             schema_store: None,
+            executes_sql: true,
         }
+    }
+
+    /// This adapter, for an invocation that executes none of the SQL it renders.
+    ///
+    /// It answers a node with `schema_origin: local` about its own relation from the YAML of
+    /// the node. An adapter answers from the warehouse unless it is built this way.
+    pub fn executing_no_sql(mut self) -> Self {
+        self.executes_sql = false;
+        self
+    }
+
+    /// Whether the node that is being rendered has `schema_origin: local` and
+    /// the invocation executes no SQL.
+    ///
+    /// The YAML of a local node says which columns its table has. It cannot
+    /// say whether the table exists, and it is not the table. An invocation
+    /// that executes SQL acts on the relation as the warehouse has it.
+    pub(crate) fn renders_local_node_without_sql(&self, state: &State) -> bool {
+        !self.executes_sql
+            && node_id_from_state(state).is_some_and(|unique_id| {
+                self.schema_store
+                    .as_ref()
+                    .is_some_and(|store| store.local_relation_of(&unique_id).is_some())
+            })
     }
 
     pub fn get_schema_from_cache(
@@ -6766,6 +6810,60 @@ mod tests {
                 "{adapter_type:?} must not register the Snowflake-only flag"
             );
         }
+    }
+
+    /// Hands `f` a Jinja state in which the node `unique_id` is being rendered.
+    fn with_rendered_node(unique_id: &str, f: impl FnOnce(&State)) {
+        use dbt_schemas::jinja_node::LazyNodeContext;
+        use dbt_schemas::schemas::DbtModel;
+        use dbt_schemas::schemas::serialization_utils::SerializationMode;
+
+        let mut model = DbtModel::default();
+        model.__common_attr__.unique_id = unique_id.to_string();
+        let model = Value::from_object(LazyNodeContext::from_node(
+            Arc::new(model),
+            SerializationMode::OmitNone,
+        ));
+        let env = Environment::new();
+        let template = env.template_from_str("").unwrap();
+        let state = template
+            .eval_to_state(BTreeMap::from([("model".to_string(), model)]), &[])
+            .unwrap();
+        f(&state);
+    }
+
+    #[test]
+    fn only_an_adapter_built_for_no_sql_answers_a_local_node_from_its_yaml() {
+        use crate::relation::do_create_relation;
+        use dbt_schema_store::mock_store::MockSchemaStore;
+
+        let local_node = "model.pkg.local";
+        let relation = do_create_relation(
+            DuckDB,
+            "db".to_string(),
+            "sch".to_string(),
+            Some("local".to_string()),
+            None,
+            DEFAULT_RESOLVED_QUOTING,
+        )
+        .unwrap();
+        let store = MockSchemaStore::new();
+        store.set_local_relation(
+            local_node.to_string(),
+            relation.get_canonical_fqn().unwrap(),
+        );
+        let store: Arc<dyn SchemaStoreTrait> = Arc::new(store);
+
+        let adapter = AdapterImpl::new(engine(DuckDB), Some(store));
+        let no_sql_adapter = adapter.clone().executing_no_sql();
+
+        with_rendered_node(local_node, |state| {
+            assert!(!adapter.renders_local_node_without_sql(state));
+            assert!(no_sql_adapter.renders_local_node_without_sql(state));
+        });
+        with_rendered_node("model.pkg.not_local", |state| {
+            assert!(!no_sql_adapter.renders_local_node_without_sql(state));
+        });
     }
 
     fn engine(adapter_type: AdapterType) -> Arc<dyn AdapterEngine> {
@@ -9220,5 +9318,54 @@ mod sidecar_relation_name_tests {
     #[test]
     fn sidecar_relation_name_leaves_plain_identifiers_unchanged() {
         assert_eq!(sidecar_relation_name("DB", "Sch_1", "t_x"), "DB.Sch_1.t_x");
+    }
+}
+
+#[cfg(test)]
+mod relation_has_name_tests {
+    use super::relation_has_name;
+    use crate::relation::do_create_relation;
+    use dbt_adapter_core::AdapterType;
+    use dbt_schemas::schemas::relations::DEFAULT_RESOLVED_QUOTING;
+    use dbt_schemas::schemas::relations::base::BaseRelation;
+
+    fn relation(database: &str, schema: &str, identifier: &str) -> Box<dyn BaseRelation> {
+        do_create_relation(
+            AdapterType::Snowflake,
+            database.to_string(),
+            schema.to_string(),
+            Some(identifier.to_string()),
+            None,
+            DEFAULT_RESOLVED_QUOTING,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn the_case_of_a_name_is_ignored() {
+        let relation = relation("ANALYTICS", "PUBLIC", "FCT_EVENTS");
+        assert!(relation_has_name(
+            relation.as_ref(),
+            "analytics",
+            "public",
+            "fct_events"
+        ));
+    }
+
+    #[test]
+    fn every_part_of_the_name_is_compared() {
+        let relation = relation("analytics", "public", "fct_events");
+        for (database, schema, identifier) in [
+            ("another_db", "public", "fct_events"),
+            ("analytics", "another_schema", "fct_events"),
+            ("analytics", "public", "another_table"),
+        ] {
+            assert!(!relation_has_name(
+                relation.as_ref(),
+                database,
+                schema,
+                identifier
+            ));
+        }
     }
 }

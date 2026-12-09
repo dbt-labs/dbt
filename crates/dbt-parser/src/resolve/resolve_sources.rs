@@ -24,6 +24,7 @@ use dbt_common::io_args::{StaticAnalysisKind, StaticAnalysisOffReason};
 use dbt_common::path::DbtPath;
 use dbt_common::tracing::dbt_emit::{
     emit_compatibility_probe, emit_error_log_from_fs_error, emit_warn_log_from_fs_error,
+    emit_warn_log_message, emit_warn_log_message_package_scoped,
 };
 use dbt_common::tracing::dbt_metrics::NamedProbe;
 use dbt_common::{ErrorCode, FsResult, err};
@@ -33,17 +34,21 @@ use dbt_jinja_utils::serde::{Omissible, into_typed_with_jinja};
 use dbt_jinja_utils::utils::generate_relation_name;
 use dbt_schemas::schemas::common::{
     DbtChecksum, DbtMaterialization, DbtQuoting, FreshnessDefinition, FreshnessRules,
-    NodeDependsOn, normalize_quoting,
+    NodeDependsOn, SchemaOrigin, StaticAnalysisConfig, normalize_quoting, resolved_schema_origin,
 };
 use dbt_schemas::schemas::dbt_catalogs_deprecated::LoadedCatalogs;
 use dbt_schemas::schemas::dbt_column::process_columns;
-use dbt_schemas::schemas::project::{ResolvableConfig, SourceConfig, Tags, WarningEmission};
+use dbt_schemas::schemas::project::{
+    ProjectSourceConfig, ResolvableConfig, SourceConfig, Tags, TypedRecursiveConfig,
+    WarningEmission,
+};
 use dbt_schemas::schemas::properties::{SourceProperties, Tables, TablesConfig};
 use dbt_schemas::schemas::relations::default_dbt_quoting_for;
 use dbt_schemas::schemas::serde::strip_one_trailing_newline_at_keys;
 use dbt_schemas::schemas::telemetry::NodeType;
 use dbt_schemas::schemas::{CommonAttributes, DbtSource, DbtSourceAttr, NodeBaseAttributes};
 use dbt_schemas::state::{DbtPackage, GenericTestAsset, ModelStatus, NodeResolverTracker};
+use dbt_yaml::ShouldBe;
 use minijinja::Value as MinijinjaValue;
 use regex::Regex;
 use std::collections::BTreeMap;
@@ -356,6 +361,10 @@ pub async fn resolve_sources(
         HashMap::new()
     };
 
+    if let Some(project_sources) = package.dbt_project.sources.as_ref() {
+        check_project_schema_origin_keys(project_sources, "sources")?;
+    }
+
     let config_resolver = ProjectConfigResolver::build(
         root_project_configs.sources.clone(),
         is_dependency,
@@ -376,6 +385,8 @@ pub async fn resolve_sources(
     ));
     // Source properties repeat per table; warn once while validating every copy.
     let mut warehouse_keys_stripped_for_source: HashSet<String> = HashSet::new();
+    // The source tables whose merged config sets the deprecated `schema_origin` key.
+    let mut deprecated_schema_origin_tables: Vec<String> = Vec::new();
     for ((source_name, table_name), mpe) in source_properties.into_iter() {
         // Extract raw (unrendered) database and schema from the YAML before Jinja rendering.
         // These preserve Jinja templates like `{{ env_var('DBT_ENV') }}` for state comparisons.
@@ -503,6 +514,11 @@ pub async fn resolve_sources(
             &[Some(&merged_schema_config)],
             |c: &mut SourceConfig| -> FsResult<()> {
                 probe_source_schema_origin(c);
+                // Still `Some` only where a config layer wrote the key:
+                // `finalize` has not yet replaced it with the resolved origin.
+                if c.schema_origin.is_some() {
+                    deprecated_schema_origin_tables.push(format!("{source_name}.{table_name}"));
+                }
                 apply_freshness_loaded_at_override(c, &source_name, &table_name)?;
                 Ok(())
             },
@@ -585,8 +601,8 @@ pub async fn resolve_sources(
         };
 
         // Validate local sources have data types defined
-        use dbt_schemas::schemas::common::SchemaOrigin;
-        if source_config.schema_origin == SchemaOrigin::Local {
+        let schema_origin = resolved_schema_origin(source_config.static_analysis_config.as_ref());
+        if schema_origin == SchemaOrigin::Local {
             if columns.is_empty() {
                 return err!(
                     ErrorCode::InvalidConfig,
@@ -708,7 +724,7 @@ pub async fn resolve_sources(
                 loaded_at_field: source_config.loaded_at_field.clone(),
                 loaded_at_query: source_config.loaded_at_query.0.clone(),
                 user_quoting,
-                schema_origin: source_config.schema_origin,
+                schema_origin,
                 sync: source_config.sync.clone(),
                 unrendered_database,
                 unrendered_schema,
@@ -765,7 +781,85 @@ pub async fn resolve_sources(
             ModelStatus::ParsingFailed => {}
         }
     }
+    warn_about_deprecated_schema_origin(
+        &mut deprecated_schema_origin_tables,
+        dependency_package_name,
+    );
     Ok((sources, disabled_sources, read_injected))
+}
+
+/// Whether one config block sets the origin of a source with both of its
+/// keys: the deprecated `schema_origin`, and
+/// `static_analysis_config.schema_origin`.
+fn sets_both_schema_origin_keys(
+    deprecated: Option<SchemaOrigin>,
+    config: Option<&StaticAnalysisConfig>,
+) -> bool {
+    deprecated.is_some() && config.is_some_and(|config| config.schema_origin.is_some())
+}
+
+/// The error for a config block that sets both keys. `place` names the block.
+///
+/// Two blocks may use different keys, and the more specific block wins. One
+/// block with both keys has no such order, so it is rejected and neither
+/// value is used.
+fn both_schema_origin_keys_error<T>(place: &str) -> FsResult<T> {
+    err!(
+        ErrorCode::InvalidConfig,
+        "{place} sets both `schema_origin` and `static_analysis_config.schema_origin`. \
+         `schema_origin` is deprecated: remove it and keep `static_analysis_config`."
+    )
+}
+
+/// Fails on the first config block under `sources:` in `dbt_project.yml` that
+/// sets both keys. `path` is the path of `config` in that file.
+fn check_project_schema_origin_keys(config: &ProjectSourceConfig, path: &str) -> FsResult<()> {
+    if sets_both_schema_origin_keys(config.schema_origin, config.static_analysis_config.as_ref()) {
+        return both_schema_origin_keys_error(&format!("`{path}` in dbt_project.yml"));
+    }
+    for (key, child) in config.iter_children() {
+        if let ShouldBe::AndIs(child) = child {
+            check_project_schema_origin_keys(child, &format!("{path}.{key}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Says once per package that the `schema_origin` config key of a source is
+/// deprecated, and names the source tables that set it.
+///
+/// One warning and not one per table: a project that sets `+schema_origin`
+/// in `dbt_project.yml` sets it on every source table at once.
+fn warn_about_deprecated_schema_origin(tables: &mut [String], package_name: Option<&str>) {
+    const NAMED: usize = 5;
+    if tables.is_empty() {
+        return;
+    }
+    tables.sort();
+    let named = tables
+        .iter()
+        .take(NAMED)
+        .map(|table| format!("source:{table}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = match tables.len().saturating_sub(NAMED) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    let message = format!(
+        "Config `schema_origin` for resource type `source` is deprecated and may stop being \
+         supported in a future release. It is still applied. Use \
+         `static_analysis_config: {{schema_origin: <local or remote>}}` instead. Set on \
+         {named}{more}."
+    );
+    match package_name {
+        Some(package_name) => emit_warn_log_message_package_scoped(
+            ErrorCode::DeprecatedConfigKey,
+            message,
+            package_name,
+        ),
+        None => emit_warn_log_message(ErrorCode::DeprecatedConfigKey, message),
+    }
 }
 
 /// Emit [`NamedProbe::SourceSchemaOriginConfig`] for a source table whose merged config sets
@@ -797,6 +891,18 @@ fn merge_table_into_schema_config(
     let default_source = SourceConfig::default();
     let source = source_config.unwrap_or(&default_source);
 
+    if sets_both_schema_origin_keys(source.schema_origin, source.static_analysis_config.as_ref()) {
+        return both_schema_origin_keys_error(&format!("The config of source `{source_name}`"));
+    }
+    if sets_both_schema_origin_keys(
+        table_config.schema_origin,
+        table_config.static_analysis_config.as_ref(),
+    ) {
+        return both_schema_origin_keys_error(&format!(
+            "The config of source table `{source_name}.{table_name}`"
+        ));
+    }
+
     // Build a SourceConfig from the table-level fields, then inherit source-level values
     // for any field the table didn't set (via `default_to`).
     let mut table_as_source = SourceConfig {
@@ -812,6 +918,7 @@ fn merge_table_into_schema_config(
         external_location: table_config.external_location.clone(),
         formatter: table_config.formatter.clone(),
         static_analysis: None,
+        static_analysis_config: table_config.static_analysis_config.clone(),
         __warehouse_specific_config__: Default::default(),
     };
 
@@ -1048,9 +1155,184 @@ fn apply_freshness_loaded_at_override(
 mod tests {
     use super::*;
     use dbt_jinja_utils::serde::Omissible;
-    use dbt_schemas::schemas::common::{
-        FreshnessDefinition, FreshnessPeriod, FreshnessRules, SchemaOrigin,
-    };
+    use dbt_schemas::schemas::common::{FreshnessDefinition, FreshnessPeriod, FreshnessRules};
+
+    fn static_analysis_config(origin: SchemaOrigin) -> Option<StaticAnalysisConfig> {
+        Some(StaticAnalysisConfig {
+            schema_origin: Some(dbt_yaml::Spanned::new(origin)),
+        })
+    }
+
+    fn schema_origin_of(config: &SourceConfig) -> SchemaOrigin {
+        config.resolved_schema_origin()
+    }
+
+    /// A table that sets the origin overrides its source. A table that does
+    /// not set it takes the origin of its source. With no origin at either
+    /// level the source is remote.
+    #[test]
+    fn a_table_overrides_the_schema_origin_of_its_source() {
+        use SchemaOrigin::{Local, Remote};
+        let source = |origin| SourceConfig {
+            static_analysis_config: static_analysis_config(origin),
+            ..Default::default()
+        };
+        let table = |origin| TablesConfig {
+            static_analysis_config: static_analysis_config(origin),
+            ..Default::default()
+        };
+        let merge = |source: Option<&SourceConfig>, table: &TablesConfig| {
+            merge_table_into_schema_config(source, table, "raw", "orders").unwrap()
+        };
+
+        assert_eq!(
+            schema_origin_of(&merge(Some(&source(Local)), &table(Remote))),
+            Remote
+        );
+        assert_eq!(
+            schema_origin_of(&merge(Some(&source(Remote)), &table(Local))),
+            Local
+        );
+        assert_eq!(
+            schema_origin_of(&merge(Some(&source(Local)), &TablesConfig::default())),
+            Local
+        );
+        assert_eq!(schema_origin_of(&merge(None, &table(Local))), Local);
+        assert_eq!(
+            schema_origin_of(&merge(None, &TablesConfig::default())),
+            Remote
+        );
+    }
+
+    /// The deprecated `schema_origin` key is still read, on a source and on a
+    /// table. A table overrides its source whichever key each of them uses.
+    #[test]
+    fn a_table_overrides_its_source_with_either_schema_origin_key() {
+        use SchemaOrigin::{Local, Remote};
+        let source_old = |origin| SourceConfig {
+            schema_origin: Some(origin),
+            ..Default::default()
+        };
+        let source_new = |origin| SourceConfig {
+            static_analysis_config: static_analysis_config(origin),
+            ..Default::default()
+        };
+        let table_old = |origin| TablesConfig {
+            schema_origin: Some(origin),
+            ..Default::default()
+        };
+        let table_new = |origin| TablesConfig {
+            static_analysis_config: static_analysis_config(origin),
+            ..Default::default()
+        };
+        let merge = |source: Option<&SourceConfig>, table: &TablesConfig| {
+            schema_origin_of(
+                &merge_table_into_schema_config(source, table, "raw", "orders").unwrap(),
+            )
+        };
+
+        // The deprecated key alone, on either level.
+        assert_eq!(
+            merge(Some(&source_old(Local)), &TablesConfig::default()),
+            Local
+        );
+        assert_eq!(merge(None, &table_old(Local)), Local);
+        // A table overrides its source with the same key and with the other.
+        assert_eq!(merge(Some(&source_old(Local)), &table_old(Remote)), Remote);
+        assert_eq!(merge(Some(&source_old(Local)), &table_new(Remote)), Remote);
+        assert_eq!(merge(Some(&source_new(Local)), &table_old(Remote)), Remote);
+        assert_eq!(merge(Some(&source_new(Remote)), &table_old(Local)), Local);
+    }
+
+    /// One config block sets the origin with one key. A block with both is an
+    /// error that names the block, at the source and at the table.
+    #[test]
+    fn a_block_with_both_schema_origin_keys_is_an_error() {
+        use SchemaOrigin::{Local, Remote};
+        let both_on_source = SourceConfig {
+            schema_origin: Some(Local),
+            static_analysis_config: static_analysis_config(Remote),
+            ..Default::default()
+        };
+        let both_on_table = TablesConfig {
+            schema_origin: Some(Local),
+            // The same value is no excuse: one of the two keys has to go.
+            static_analysis_config: static_analysis_config(Local),
+            ..Default::default()
+        };
+        let message = |source: Option<&SourceConfig>, table: &TablesConfig| {
+            let err = merge_table_into_schema_config(source, table, "raw", "orders")
+                .expect_err("a block with both keys must not merge");
+            assert_eq!(err.code, ErrorCode::InvalidConfig);
+            err.to_string()
+        };
+
+        let on_source = message(Some(&both_on_source), &TablesConfig::default());
+        assert!(on_source.contains("source `raw`"), "{on_source}");
+        let on_table = message(None, &both_on_table);
+        assert!(on_table.contains("source table `raw.orders`"), "{on_table}");
+        for text in [&on_source, &on_table] {
+            assert!(text.contains("`schema_origin`"), "{text}");
+            assert!(
+                text.contains("`static_analysis_config.schema_origin`"),
+                "{text}"
+            );
+        }
+
+        // An empty `static_analysis_config` block sets no origin.
+        let empty_block = TablesConfig {
+            schema_origin: Some(Local),
+            static_analysis_config: Some(StaticAnalysisConfig::default()),
+            ..Default::default()
+        };
+        assert_eq!(
+            schema_origin_of(
+                &merge_table_into_schema_config(None, &empty_block, "raw", "orders").unwrap()
+            ),
+            Local
+        );
+    }
+
+    /// The same rule for `dbt_project.yml`: the error names the path of the
+    /// block. Different keys on different levels are not an error.
+    #[test]
+    fn a_project_block_with_both_schema_origin_keys_is_an_error() {
+        let project = |yml: &str| -> ProjectSourceConfig {
+            dbt_jinja_utils::serde::from_yaml_raw(yml, None, false, None)
+                .expect("a valid sources block")
+        };
+
+        let both = project(
+            r#"
+my_project:
+  +schema_origin: local
+  legacy:
+    +schema_origin: local
+    +static_analysis_config:
+      schema_origin: remote
+"#,
+        );
+        let err = check_project_schema_origin_keys(&both, "sources")
+            .expect_err("a block with both keys must be rejected");
+        assert_eq!(err.code, ErrorCode::InvalidConfig);
+        let message = err.to_string();
+        assert!(
+            message.contains("`sources.my_project.legacy` in dbt_project.yml"),
+            "{message}"
+        );
+
+        let on_two_levels = project(
+            r#"
+my_project:
+  +schema_origin: local
+  legacy:
+    +static_analysis_config:
+      schema_origin: remote
+"#,
+        );
+        check_project_schema_origin_keys(&on_two_levels, "sources")
+            .expect("two levels may use different keys");
+    }
 
     fn source_with(name: &str, schema: Option<&str>) -> SourceProperties {
         SourceProperties {

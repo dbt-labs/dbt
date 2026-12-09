@@ -36,6 +36,7 @@ use dbt_schemas::schemas::project::ModelConfig;
 use dbt_schemas::schemas::properties::ModelConstraint;
 use dbt_schemas::schemas::relations::base::{BaseRelation, ComponentName};
 use dbt_schemas::schemas::serde::{minijinja_value_to_typed_struct, yml_value_to_minijinja};
+use dbt_schemas_core::dbt_types::RelationType;
 use indexmap::IndexMap;
 use minijinja::arg_utils::ArgsIter;
 use minijinja::constants::TARGET_UNIQUE_ID;
@@ -152,6 +153,16 @@ impl Adapter {
             time_machine,
             cancellation_token,
         }
+    }
+
+    /// This adapter, for an invocation that executes none of the SQL it renders. See
+    /// [`AdapterImpl::executing_no_sql`]. The parse-phase adapter is returned as it is.
+    pub fn executing_no_sql(&self) -> Adapter {
+        let mut adapter = self.clone();
+        if let Typed { adapter: typed } = &mut adapter.inner {
+            *typed = Arc::new(AdapterImpl::clone(typed).executing_no_sql());
+        }
+        adapter
     }
 
     pub fn new_parse_phase_adapter(
@@ -1469,14 +1480,32 @@ impl Adapter {
                 // Skip cache in replay mode
                 let is_replay = adapter.as_replay().is_some();
 
-                let temp_relation = crate::relation::do_create_relation(
-                    adapter.adapter_type(),
-                    database.to_string(),
-                    schema.to_string(),
-                    Some(identifier.to_string()),
-                    None,
-                    adapter.quoting(),
-                )?;
+                let relation_of_type = |relation_type: Option<RelationType>| {
+                    crate::relation::do_create_relation(
+                        adapter.adapter_type(),
+                        database.to_string(),
+                        schema.to_string(),
+                        Some(identifier.to_string()),
+                        relation_type,
+                        adapter.quoting(),
+                    )
+                };
+                let temp_relation = relation_of_type(None)?;
+
+                // A node with `schema_origin: local` that asks about its own
+                // relation is answered from its YAML, in an invocation that
+                // executes no SQL: the relation exists and is a table.
+                // `is_incremental()` asks this about `{{ this }}`, so the
+                // branch that reads `{{ this }}` is analyzed with no query.
+                // This comes before the cache: the cache is filled by a
+                // listing of the whole schema, which is a request to the
+                // warehouse.
+                if adapter_impl::matches_current_relation(state, temp_relation.as_ref())
+                    && adapter.renders_local_node_without_sql(state)
+                {
+                    let own_relation = relation_of_type(Some(RelationType::Table))?;
+                    return Ok(RelationObject::new(own_relation.into()).into_value());
+                }
 
                 let maybe_cache_result = if is_replay {
                     None

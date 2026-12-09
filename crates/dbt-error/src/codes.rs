@@ -202,6 +202,12 @@ pub enum ErrorCode {
     /// A BigQuery non-JavaScript function sets `external_libraries`, which dbt only applies to
     /// BigQuery JavaScript functions, so the setting is ignored.
     FunctionExternalLibrariesIgnored = 1172,
+    /// A column declares a `data_type` that the type parser does not know. The column is
+    /// analyzed as text.
+    UnknownDeclaredDataType = 1173,
+    /// A model or a snapshot has `schema_origin: local` and its YAML does not declare every
+    /// column with a `data_type`.
+    LocalSchemaNotDeclared = 1174,
 
     // Network/HTTP [1200–1249]
     NetworkError = 1200,

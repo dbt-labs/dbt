@@ -2,6 +2,7 @@ use crate::schemas::common::DbtQuoting;
 use crate::schemas::common::ExternalTable;
 use crate::schemas::common::FreshnessDefinition;
 use crate::schemas::common::SchemaOrigin;
+use crate::schemas::common::StaticAnalysisConfig;
 use crate::schemas::common::SyncConfig;
 use crate::schemas::data_tests::DataTests;
 use crate::schemas::dbt_column::ColumnProperties;
@@ -61,8 +62,10 @@ pub struct TablesConfig {
     pub tags: Option<StringOrArrayOfStrings>,
     pub loaded_at_field: Option<String>,
     pub loaded_at_query: Verbatim<Option<String>>,
+    /// Deprecated: use `static_analysis_config: {schema_origin: ...}`.
     pub schema_origin: Option<SchemaOrigin>,
     pub sync: Option<SyncConfig>,
+    pub static_analysis_config: Option<StaticAnalysisConfig>,
     pub external_location: Option<String>,
     pub formatter: Option<String>,
 }

@@ -1295,3 +1295,31 @@ pub fn print_task_graph(graph: &DiGraph<Arc<dyn Task>, ()>) -> Vec<(String, Stri
     }
     res
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_command_executes_node_sql_when_its_task_graph_runs_or_shows() {
+        for command in [
+            FsCommand::Run,
+            FsCommand::Test,
+            FsCommand::Build,
+            FsCommand::Seed,
+            FsCommand::Snapshot,
+            FsCommand::Show,
+            FsCommand::Compile,
+            FsCommand::Check,
+            FsCommand::Extension("lineage"),
+        ] {
+            let phases = task_graph_phases_for_command(command).unwrap();
+            assert_eq!(
+                command.executes_node_sql(),
+                phases.contains(&TP::Run) || phases.contains(&TP::Show),
+                "{}",
+                command.as_str()
+            );
+        }
+    }
+}
