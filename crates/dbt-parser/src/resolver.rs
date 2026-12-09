@@ -470,8 +470,7 @@ pub async fn resolve(
     } else {
         None
     };
-    check_compute_platform_upstreams(&nodes, catalogs, dbt_state.dbt_profile.default_adapter)?;
-    validate_bigquery_lakehouse_catalog_data_governance_tags(&nodes, catalogs)?;
+    check_nodes_against_catalogs(&nodes, catalogs, dbt_state.dbt_profile.default_adapter)?;
 
     // Check access
     let nodes_with_access_errors = check_access(&nodes, &all_runtime_configs);
@@ -1583,6 +1582,16 @@ pub fn check_compute_platform_upstreams(
         )?;
     }
     Ok(())
+}
+
+/// Runs the checks that read `catalogs.yml` beside the nodes.
+fn check_nodes_against_catalogs(
+    nodes: &Nodes,
+    catalogs: Option<&DbtCatalogs>,
+    default_adapter: AdapterType,
+) -> FsResult<()> {
+    check_compute_platform_upstreams(nodes, catalogs, default_adapter)?;
+    validate_bigquery_lakehouse_catalog_data_governance_tags(nodes, catalogs)
 }
 
 /// Function to check models, seeds, and snapshots for relation uniqueness

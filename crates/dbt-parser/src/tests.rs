@@ -2863,36 +2863,22 @@ mod tests {
         );
     }
 
-    fn data_governance_tag(
-        key: &str,
-        value: &str,
-    ) -> dbt_schemas::schemas::data_governance_tags::DataGovernanceTag {
-        dbt_schemas::schemas::data_governance_tags::DataGovernanceTag {
-            key: key.to_string(),
-            value: value.to_string(),
-        }
-    }
-
-    /// Renders the Jinja of a column's YAML with `ctx` and returns its `data_governance_tags`.
+    /// Renders the Jinja of a column's properties with `ctx` and returns its
+    /// `data_governance_tags` as `(key, value)` pairs.
     fn rendered_data_governance_tags(
         env: &JinjaEnv,
-        column_yaml: &str,
+        column: dbt_yaml::Value,
         ctx: &BTreeMap<String, Value>,
-    ) -> Option<Vec<dbt_schemas::schemas::data_governance_tags::DataGovernanceTag>> {
+    ) -> Vec<(String, String)> {
         use dbt_schemas::schemas::dbt_column::ColumnProperties;
 
         let listeners: Vec<Rc<dyn minijinja::listener::RenderingEventListener>> = Vec::new();
         let column: ColumnProperties = dbt_jinja_utils::serde::into_typed_with_jinja(
-            dbt_yaml::from_str(column_yaml).unwrap(),
-            false,
-            env,
-            ctx,
-            &listeners,
-            None,
-            false,
+            column, false, env, ctx, &listeners, None, false,
         )
         .expect("Jinja in the tag key and value should render and parse");
-        column.data_governance_tags
+        let tags = column.data_governance_tags.unwrap_or_default();
+        tags.into_iter().map(|tag| (tag.key, tag.value)).collect()
     }
 
     #[test]
@@ -2912,11 +2898,15 @@ data_governance_tags:
   value: "{{ email_tag_value }}"
 "#;
         assert_eq!(
-            rendered_data_governance_tags(&env, single_dict_yaml, &ctx),
-            Some(vec![data_governance_tag(
-                "my-project/data_classification",
-                "email"
-            )])
+            rendered_data_governance_tags(
+                &env,
+                dbt_yaml::from_str(single_dict_yaml).unwrap(),
+                &ctx
+            ),
+            vec![(
+                "my-project/data_classification".to_string(),
+                "email".to_string()
+            )]
         );
 
         // List form: multiple entries with Jinja in both `key` and `value`
@@ -2929,11 +2919,14 @@ data_governance_tags:
     value: finance
 "#;
         assert_eq!(
-            rendered_data_governance_tags(&env, list_yaml, &ctx),
-            Some(vec![
-                data_governance_tag("my-project/data_classification", "ssn"),
-                data_governance_tag("my-project/domain", "finance"),
-            ])
+            rendered_data_governance_tags(&env, dbt_yaml::from_str(list_yaml).unwrap(), &ctx),
+            vec![
+                (
+                    "my-project/data_classification".to_string(),
+                    "ssn".to_string()
+                ),
+                ("my-project/domain".to_string(), "finance".to_string()),
+            ]
         );
 
         // Whole-field Jinja expression returning a dict or list also parses
@@ -2942,11 +2935,11 @@ name: dynamic_col
 data_governance_tags: "{{ [{'key': project_id ~ '/data_classification', 'value': dg_tag_value}] }}"
 "#;
         assert_eq!(
-            rendered_data_governance_tags(&env, expr_yaml, &ctx),
-            Some(vec![data_governance_tag(
-                "my-project/data_classification",
-                "ssn"
-            )])
+            rendered_data_governance_tags(&env, dbt_yaml::from_str(expr_yaml).unwrap(), &ctx),
+            vec![(
+                "my-project/data_classification".to_string(),
+                "ssn".to_string()
+            )]
         );
     }
 
@@ -2990,11 +2983,15 @@ data_governance_tags:
 "#;
 
         assert_eq!(
-            rendered_data_governance_tags(&env, var_env_yaml, &var_ctx),
-            Some(vec![
-                data_governance_tag("var-project/data_class", "email"),
-                data_governance_tag("env-project/domain", "finance"),
-            ])
+            rendered_data_governance_tags(
+                &env,
+                dbt_yaml::from_str(var_env_yaml).unwrap(),
+                &var_ctx
+            ),
+            vec![
+                ("var-project/data_class".to_string(), "email".to_string()),
+                ("env-project/domain".to_string(), "finance".to_string()),
+            ]
         );
     }
 }

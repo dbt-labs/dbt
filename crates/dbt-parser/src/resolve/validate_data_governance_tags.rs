@@ -202,33 +202,37 @@ catalogs:
     }
 
     #[test]
-    fn rejects_data_governance_tags_on_bigquery_lrc_seed() {
-        let mut nodes = Nodes::default();
+    fn rejects_data_governance_tags_on_bigquery_lrc_seed_and_snapshot() {
         let mut seed = DbtSeed::default();
         seed.__common_attr__.name = "lrc_seed".to_string();
         seed.__base_attr__.adapter = AdapterType::Bigquery;
         seed.__seed_attr__.catalog_name = Some("bq_lrc".to_string());
         seed.__base_attr__.columns = vec![tagged_col("email", Some(sample_tag()))];
-        nodes
+        let mut seed_nodes = Nodes::default();
+        seed_nodes
             .seeds
             .insert("seed.p.lrc_seed".to_string(), Arc::new(seed));
 
-        assert!(validation_error(&nodes).contains("Lakehouse Iceberg REST Catalog"));
-    }
-
-    #[test]
-    fn rejects_data_governance_tags_on_bigquery_lrc_snapshot() {
-        let mut nodes = Nodes::default();
-        let mut snap = DbtSnapshot::default();
-        snap.__common_attr__.name = "lrc_snap".to_string();
-        snap.__base_attr__.adapter = AdapterType::Bigquery;
-        snap.__snapshot_attr__.catalog_name = Some("bq_lrc".to_string());
-        snap.__base_attr__.columns = vec![tagged_col("email", Some(sample_tag()))];
-        nodes
+        let mut snapshot = DbtSnapshot::default();
+        snapshot.__common_attr__.name = "lrc_snap".to_string();
+        snapshot.__base_attr__.adapter = AdapterType::Bigquery;
+        snapshot.__snapshot_attr__.catalog_name = Some("bq_lrc".to_string());
+        snapshot.__base_attr__.columns = vec![tagged_col("email", Some(sample_tag()))];
+        let mut snapshot_nodes = Nodes::default();
+        snapshot_nodes
             .snapshots
-            .insert("snapshot.p.lrc_snap".to_string(), Arc::new(snap));
+            .insert("snapshot.p.lrc_snap".to_string(), Arc::new(snapshot));
 
-        assert!(validation_error(&nodes).contains("Lakehouse Iceberg REST Catalog"));
+        for (nodes, label) in [
+            (seed_nodes, "seed 'lrc_seed'"),
+            (snapshot_nodes, "snapshot 'lrc_snap'"),
+        ] {
+            let err = validation_error(&nodes);
+            assert!(
+                err.contains("Lakehouse Iceberg REST Catalog") && err.contains(label),
+                "unexpected error: {err}"
+            );
+        }
     }
 
     #[test]
