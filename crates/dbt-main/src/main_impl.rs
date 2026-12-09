@@ -126,7 +126,7 @@ pub fn run_cli(cli: Box<Cli>, arg: SystemArgs, feature_stack: Arc<FeatureStack>)
 /// pass it to `std::process::exit`.
 pub fn run_cli_with_code(cli: Box<Cli>, arg: SystemArgs, feature_stack: Arc<FeatureStack>) -> u8 {
     let event_emitter = feature_stack.instrumentation.event_emitter.as_ref();
-    let fail_fast_flag = cli.common_args.fail_fast;
+    let fail_fast_flag = cli.common_args.resolve_fail_fast();
 
     if arg.io.send_anonymous_usage_stats {
         event_emitter.invocation_start_event(
