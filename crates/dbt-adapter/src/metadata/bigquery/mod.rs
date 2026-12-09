@@ -40,6 +40,7 @@ use std::sync::Arc;
 
 pub mod object_options;
 
+pub(crate) mod data_governance_tags;
 pub mod nested_projection;
 
 // See: https://docs.cloud.google.com/bigquery/docs/information-schema-intro#region_qualifier
@@ -378,35 +379,9 @@ impl NestedColumnDataTypes {
         let mut result = IndexMap::new();
         for (column_name, node) in &self.root.children {
             let display_name = node.explicit_name.as_deref().unwrap_or(column_name);
-            let data_type = match &node.data_type {
-                None => {
-                    let inner_data_type = node.format_data_type();
-                    format!("struct<{inner_data_type}>")
-                }
-                Some(data_type) => {
-                    let lower = data_type.to_ascii_lowercase();
-                    if lower == "struct" {
-                        let inner_data_type = node.format_data_type();
-                        format!("struct<{inner_data_type}>")
-                    } else if lower == "array"
-                        || (!node.children.is_empty()
-                            && is_bigquery_array_struct_parent_type(data_type))
-                    {
-                        let inner_data_type = node.format_data_type();
-                        format!("array<struct<{inner_data_type}>>")
-                    } else if node.children.is_empty() {
-                        data_type.to_owned()
-                    } else {
-                        // sub fields exist -> it's actually not a primitive type -> default to struct
-                        // this is to be consistent with dbt compile behavior
-                        let inner_data_type = node.format_data_type();
-                        format!("struct<{inner_data_type}>")
-                    }
-                }
-            };
             result.insert(
                 display_name.to_owned(),
-                node.append_rendered_constraints(data_type),
+                node.append_rendered_constraints(node.render_data_type()),
             );
         }
         result
@@ -414,47 +389,55 @@ impl NestedColumnDataTypes {
 }
 
 impl TrieNode {
-    // TODO: refactor since this method is very much overlapped with `format_top_level_columns_data_types`
-    fn format_data_type(&self) -> String {
-        let mut result = vec![];
-        for (column_name, node) in &self.children {
-            let display_name = node.explicit_name.as_deref().unwrap_or(column_name);
-            let formatted_name = if node.quote && !display_name.starts_with('`') {
-                format!("`{display_name}`")
-            } else {
-                display_name.to_owned()
-            };
-            let data_type = match &node.data_type {
-                None => {
-                    let inner_data_type = node.format_data_type();
-                    if inner_data_type.is_empty() {
-                        formatted_name
-                    } else {
-                        format!("{formatted_name} struct<{inner_data_type}>")
-                    }
-                }
-                Some(data_type) => {
-                    let lower = data_type.to_ascii_lowercase();
-                    if lower == "struct" {
-                        let inner_data_type = node.format_data_type();
-                        format!("{formatted_name} struct<{inner_data_type}>")
-                    } else if lower == "array"
-                        || (!node.children.is_empty()
-                            && is_bigquery_array_struct_parent_type(data_type))
-                    {
-                        let inner_data_type = node.format_data_type();
-                        format!("{formatted_name} array<struct<{inner_data_type}>>")
-                    } else if node.children.is_empty() {
-                        format!("{formatted_name} {data_type}")
-                    } else {
-                        let inner_data_type = node.format_data_type();
-                        format!("{formatted_name} struct<{inner_data_type}>")
-                    }
-                }
-            };
-            result.push(node.append_rendered_constraints(data_type));
+    /// Whether the declared type is an array whose nested fields form its element struct.
+    fn is_array_of_struct(&self, data_type: &str) -> bool {
+        if data_type.eq_ignore_ascii_case("array") {
+            return true;
         }
-        result.join(", ")
+        !self.children.is_empty() && is_bigquery_array_struct_parent_type(data_type)
+    }
+
+    /// The data type of this node, with its nested fields rendered inside it.
+    fn render_data_type(&self) -> String {
+        match self.data_type.as_deref() {
+            Some(data_type) if self.is_array_of_struct(data_type) => {
+                format!("array<struct<{}>>", self.format_data_type())
+            }
+            Some(data_type) if self.is_leaf_type(data_type) => data_type.to_owned(),
+            // No declared type, a declared `struct`, or a declared primitive that has sub
+            // fields: default to struct, to be consistent with dbt compile behavior.
+            _ => format!("struct<{}>", self.format_data_type()),
+        }
+    }
+
+    fn is_leaf_type(&self, data_type: &str) -> bool {
+        self.children.is_empty() && !data_type.eq_ignore_ascii_case("struct")
+    }
+
+    /// The nested fields of this node as `name type` pairs.
+    fn format_data_type(&self) -> String {
+        self.children
+            .iter()
+            .map(|(column_name, node)| node.format_field(column_name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn format_field(&self, column_name: &str) -> String {
+        let display_name = self.explicit_name.as_deref().unwrap_or(column_name);
+        let formatted_name = if self.quote && !display_name.starts_with('`') {
+            format!("`{display_name}`")
+        } else {
+            display_name.to_owned()
+        };
+        let data_type = self.render_data_type();
+        // A field that declares neither a type nor sub fields renders as its bare name.
+        let field = if self.data_type.is_none() && data_type == "struct<>" {
+            formatted_name
+        } else {
+            format!("{formatted_name} {data_type}")
+        };
+        self.append_rendered_constraints(field)
     }
 
     fn append_rendered_constraints(&self, data_type: String) -> String {
@@ -499,54 +482,18 @@ pub fn nest_column_data_types(
                 .find(|(k, _)| k.eq_ignore_ascii_case(column_name))
                 .map(|(_, v)| v)
         });
-        match matched {
-            Some(column) => result.insert(
-                column_name.clone(),
-                DbtColumn {
-                    name: column.name.clone(),
-                    data_type: Some(data_type.clone()),
-                    description: column.description.clone(),
-                    constraints: column.constraints.clone(),
-                    meta: column.meta.clone(),
-                    tags: column.tags.clone(),
-                    policy_tags: column.policy_tags.clone(),
-                    data_governance_tags: column.data_governance_tags.clone(),
-                    classifiers: column.classifiers.clone(),
-                    databricks_tags: column.databricks_tags.clone(),
-                    column_mask: column.column_mask.clone(),
-                    quote: column.quote,
-                    codec: column.codec.clone(),
-                    ttl: column.ttl.clone(),
-                    deprecated_config: column.deprecated_config.clone(),
-                    dimension: column.dimension.clone(),
-                    entity: column.entity.clone(),
-                    granularity: column.granularity.clone(),
-                },
-            ),
-            None => result.insert(
-                column_name.clone(),
-                DbtColumn {
-                    name: column_name.to_owned(),
-                    data_type: Some(data_type.clone()),
-                    description: None,
-                    constraints: vec![],
-                    meta: IndexMap::new(),
-                    tags: vec![],
-                    policy_tags: None,
-                    data_governance_tags: None,
-                    classifiers: None,
-                    databricks_tags: None,
-                    column_mask: None,
-                    quote: None,
-                    codec: None,
-                    ttl: None,
-                    deprecated_config: Default::default(),
-                    dimension: None,
-                    entity: None,
-                    granularity: None,
-                },
-            ),
+        let column = match matched {
+            Some(column) => DbtColumn {
+                data_type: Some(data_type.clone()),
+                ..column.clone()
+            },
+            None => DbtColumn {
+                name: column_name.to_owned(),
+                data_type: Some(data_type.clone()),
+                ..Default::default()
+            },
         };
+        result.insert(column_name.clone(), column);
     }
     Ok(result)
 }

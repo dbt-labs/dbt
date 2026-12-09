@@ -995,20 +995,24 @@ pub(crate) fn same_persisted_description(
             return false;
         }
 
-        let self_column_dgt: BTreeMap<&str, Option<&[crate::schemas::serde::DataGovernanceTag]>> =
-            self_base
-                .columns
-                .iter()
-                .filter(|column| column.data_governance_tags.is_some())
-                .map(|column| (column.name.as_str(), column.data_governance_tags.as_deref()))
-                .collect();
-        let other_column_dgt: BTreeMap<&str, Option<&[crate::schemas::serde::DataGovernanceTag]>> =
-            other_base
-                .columns
-                .iter()
-                .filter(|column| column.data_governance_tags.is_some())
-                .map(|column| (column.name.as_str(), column.data_governance_tags.as_deref()))
-                .collect();
+        let self_column_dgt: BTreeMap<
+            &str,
+            Option<&[crate::schemas::data_governance_tags::DataGovernanceTag]>,
+        > = self_base
+            .columns
+            .iter()
+            .filter(|column| column.data_governance_tags.is_some())
+            .map(|column| (column.name.as_str(), column.data_governance_tags.as_deref()))
+            .collect();
+        let other_column_dgt: BTreeMap<
+            &str,
+            Option<&[crate::schemas::data_governance_tags::DataGovernanceTag]>,
+        > = other_base
+            .columns
+            .iter()
+            .filter(|column| column.data_governance_tags.is_some())
+            .map(|column| (column.name.as_str(), column.data_governance_tags.as_deref()))
+            .collect();
 
         if self_column_dgt != other_column_dgt {
             log_state_mod_diff(
@@ -10211,8 +10215,8 @@ mod iter_tests {
 #[cfg(test)]
 mod data_governance_tags_state_tests {
     use super::*;
+    use crate::schemas::data_governance_tags::DataGovernanceTag;
     use crate::schemas::dbt_column::DbtColumn;
-    use crate::schemas::serde::DataGovernanceTag;
 
     fn make_model_with_dgt(
         persist_columns: bool,
@@ -10240,64 +10244,48 @@ mod data_governance_tags_state_tests {
         model
     }
 
+    fn tags(value: &str) -> Option<Vec<DataGovernanceTag>> {
+        Some(vec![DataGovernanceTag {
+            key: "proj/class".to_string(),
+            value: value.to_string(),
+        }])
+    }
+
+    fn same_description(current: &DbtModel, previous: &DbtModel) -> bool {
+        same_persisted_description(
+            &current.__common_attr__,
+            &current.__base_attr__,
+            &previous.__common_attr__,
+            &previous.__base_attr__,
+        )
+    }
+
     #[test]
     fn same_persisted_description_detects_data_governance_tags_changes() {
         let untagged = make_model_with_dgt(true, false, None);
-        let tagged_v1 = make_model_with_dgt(
-            true,
-            false,
-            Some(vec![DataGovernanceTag {
-                key: "proj/class".to_string(),
-                value: "email".to_string(),
-            }]),
-        );
-        let tagged_v2 = make_model_with_dgt(
-            true,
-            false,
-            Some(vec![DataGovernanceTag {
-                key: "proj/class".to_string(),
-                value: "pii".to_string(),
-            }]),
-        );
+        let tagged_v1 = make_model_with_dgt(true, false, tags("email"));
+        let tagged_v2 = make_model_with_dgt(true, false, tags("pii"));
         let cleared = make_model_with_dgt(true, false, Some(vec![]));
 
-        assert!(same_persisted_description(
-            &tagged_v1.__common_attr__,
-            &tagged_v1.__base_attr__,
-            &tagged_v1.__common_attr__,
-            &tagged_v1.__base_attr__,
-        ));
-        assert!(!same_persisted_description(
-            &tagged_v1.__common_attr__,
-            &tagged_v1.__base_attr__,
-            &untagged.__common_attr__,
-            &untagged.__base_attr__,
-        ));
-        assert!(!same_persisted_description(
-            &tagged_v2.__common_attr__,
-            &tagged_v2.__base_attr__,
-            &tagged_v1.__common_attr__,
-            &tagged_v1.__base_attr__,
-        ));
-        assert!(!same_persisted_description(
-            &cleared.__common_attr__,
-            &cleared.__base_attr__,
-            &tagged_v1.__common_attr__,
-            &tagged_v1.__base_attr__,
-        ));
+        assert!(same_description(&tagged_v1, &tagged_v1));
+        for (current, previous) in [
+            (&tagged_v1, &untagged),
+            (&tagged_v2, &tagged_v1),
+            (&cleared, &tagged_v1),
+        ] {
+            assert!(
+                !same_description(current, previous),
+                "expected a change from {:?} to {:?}",
+                previous.__base_attr__.columns[0].data_governance_tags,
+                current.__base_attr__.columns[0].data_governance_tags,
+            );
+        }
     }
 
     #[test]
     fn same_contract_detects_data_governance_tags_changes() {
         let untagged = make_model_with_dgt(false, true, None);
-        let tagged = make_model_with_dgt(
-            false,
-            true,
-            Some(vec![DataGovernanceTag {
-                key: "proj/class".to_string(),
-                value: "email".to_string(),
-            }]),
-        );
+        let tagged = make_model_with_dgt(false, true, tags("email"));
         let cleared = make_model_with_dgt(false, true, Some(vec![]));
 
         assert!(tagged.same_contract(&tagged, AdapterType::Bigquery));

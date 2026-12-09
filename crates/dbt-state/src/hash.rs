@@ -1232,7 +1232,7 @@ mod tests {
 
         #[test]
         fn node_persisted_docs_hash_detects_data_governance_tags_changes() {
-            use dbt_schemas::schemas::serde::DataGovernanceTag;
+            use dbt_schemas::schemas::data_governance_tags::DataGovernanceTag;
 
             let make_node = |dgt: Option<Vec<DataGovernanceTag>>| {
                 let mut node = test_node(&["project", "models", "test_model"]);
@@ -1614,7 +1614,7 @@ mod tests {
 
         #[test]
         fn build_contract_checksum_detects_data_governance_tags_changes() {
-            use dbt_schemas::schemas::serde::DataGovernanceTag;
+            use dbt_schemas::schemas::data_governance_tags::DataGovernanceTag;
 
             let make_node = |dgt: Option<Vec<DataGovernanceTag>>| {
                 let mut node = model_node(&["project", "models", "test_model"]);

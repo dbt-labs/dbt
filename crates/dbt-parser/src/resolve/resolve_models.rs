@@ -2684,12 +2684,12 @@ catalogs:
         assert_eq!(parse_source_from_constraint("source('my_source')"), None);
     }
 
-    #[test]
-    fn process_versioned_columns_inherits_and_overrides_data_governance_tags() {
+    /// The columns of v2 of a model whose columns each declare a data governance tag. v2
+    /// includes every column, overrides the tag of `ssn` and clears the tags of `phone`.
+    fn versioned_columns_with_data_governance_tags() -> Vec<super::DbtColumnRef> {
         use dbt_schemas::schemas::common::Versions;
         use dbt_schemas::schemas::dbt_column::{ColumnProperties, process_columns};
         use dbt_schemas::schemas::project::ModelConfig;
-        use dbt_schemas::schemas::serde::DataGovernanceTag;
 
         let model_cols: Vec<ColumnProperties> = dbt_yaml::from_str(
             r#"
@@ -2734,34 +2734,38 @@ catalogs:
         .unwrap();
 
         let v2 = "2".to_string();
-        let resolved = super::process_versioned_columns(
+        super::process_versioned_columns(
             &ModelConfig::default(),
             Some(&v2),
             &versions,
             base_columns,
         )
-        .unwrap();
+        .unwrap()
+    }
 
-        let email = resolved.iter().find(|c| c.name == "email").unwrap();
+    #[test]
+    fn process_versioned_columns_inherits_and_overrides_data_governance_tags() {
+        use dbt_schemas::schemas::data_governance_tags::DataGovernanceTag;
+
+        let resolved = versioned_columns_with_data_governance_tags();
+        let tags_of = |name: &str| {
+            let column = resolved.iter().find(|c| c.name == name).unwrap();
+            column.data_governance_tags.clone()
+        };
+        let tag = |key: &str, value: &str| DataGovernanceTag {
+            key: key.to_string(),
+            value: value.to_string(),
+        };
+
         assert_eq!(
-            email.data_governance_tags,
-            Some(vec![DataGovernanceTag {
-                key: "my-project/data_class".to_string(),
-                value: "email".to_string(),
-            }])
+            tags_of("email"),
+            Some(vec![tag("my-project/data_class", "email")])
         );
-
-        let ssn = resolved.iter().find(|c| c.name == "ssn").unwrap();
         assert_eq!(
-            ssn.data_governance_tags,
-            Some(vec![DataGovernanceTag {
-                key: "123456789012/classification".to_string(),
-                value: "restricted_ssn".to_string(),
-            }])
+            tags_of("ssn"),
+            Some(vec![tag("123456789012/classification", "restricted_ssn")])
         );
-
-        let phone = resolved.iter().find(|c| c.name == "phone").unwrap();
-        assert_eq!(phone.data_governance_tags, Some(Vec::new()));
+        assert_eq!(tags_of("phone"), Some(Vec::new()));
     }
 }
 

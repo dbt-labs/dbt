@@ -14,11 +14,11 @@ type YmlValue = dbt_yaml::Value;
 
 use crate::schemas::{
     common::DimensionValidityParams,
-    semantic_layer::semantic_manifest::SemanticLayerElementConfig,
-    serde::{
-        DataGovernanceTag, DataGovernanceTagOrList, StringOrArrayOfStrings, StringOrMap,
-        deserialize_data_governance_tags, policy_tags_from_scalar_or_list,
+    data_governance_tags::{
+        DataGovernanceTag, DataGovernanceTagOrList, deserialize_data_governance_tags,
     },
+    semantic_layer::semantic_manifest::SemanticLayerElementConfig,
+    serde::{StringOrArrayOfStrings, StringOrMap, policy_tags_from_scalar_or_list},
 };
 
 use super::{common::Constraint, data_tests::DataTests};
@@ -678,109 +678,6 @@ data_governance_tags:
             assert_eq!(result[0].data_governance_tags, Some(Vec::new()));
             let serialized = serde_json::to_value(&*result[0]).unwrap();
             assert_eq!(serialized["data_governance_tags"], serde_json::json!([]));
-        }
-    }
-
-    #[test]
-    fn test_column_properties_data_governance_tags_rejects_invalid_shapes_and_duplicates() {
-        let bad_top_level = [
-            "name: email\ndata_governance_tags: email\n",
-            "name: email\ndata_governance_tags: 123\n",
-            "name: email\ndata_governance_tags: true\n",
-        ];
-        for yaml in bad_top_level {
-            let err = dbt_yaml::from_str::<ColumnProperties>(yaml).unwrap_err();
-            assert!(
-                err.to_string().contains("expected a {'key':"),
-                "unexpected error for {yaml:?}: {err}"
-            );
-        }
-
-        let bad_entry_cases = [
-            "name: email\ndata_governance_tags:\n  - my-project/data_class\n",
-            "name: email\ndata_governance_tags:\n  my-project/data_class: email\n",
-            "name: email\ndata_governance_tags:\n  key: my-project/data_class\n",
-            "name: email\ndata_governance_tags:\n  value: email\n",
-            "name: email\ndata_governance_tags:\n  key: my-project/data_class\n  value: email\n  extra: nope\n",
-            "name: email\ndata_governance_tags:\n  - key: my-project/data_class\n",
-        ];
-        for yaml in bad_entry_cases {
-            let err = dbt_yaml::from_str::<ColumnProperties>(yaml).unwrap_err();
-            assert!(
-                err.to_string()
-                    .contains("expected a mapping with exact keys 'key' and 'value'"),
-                "unexpected error for {yaml:?}: {err}"
-            );
-        }
-
-        let yaml_non_string_key = "\
-name: email
-data_governance_tags:
-  key: 123
-  value: email
-";
-        let err_key = dbt_yaml::from_str::<ColumnProperties>(yaml_non_string_key).unwrap_err();
-        assert!(
-            err_key
-                .to_string()
-                .contains("expected string in '<parent_id>/<tag_key>' format"),
-            "unexpected error: {err_key}"
-        );
-
-        let yaml_non_string_val = "\
-name: email
-data_governance_tags:
-  key: my-project/data_class
-  value: 42
-";
-        let err_val = dbt_yaml::from_str::<ColumnProperties>(yaml_non_string_val).unwrap_err();
-        assert!(
-            err_val
-                .to_string()
-                .contains("expected a non-empty tag value short name string"),
-            "unexpected error: {err_val}"
-        );
-
-        let yaml_duplicate_key = "\
-name: email
-data_governance_tags:
-  - key: my-project/data_class
-    value: email
-  - key: my-project/data_class
-    value: ssn
-";
-        let err_dup = dbt_yaml::from_str::<ColumnProperties>(yaml_duplicate_key).unwrap_err();
-        assert!(
-            err_dup
-                .to_string()
-                .contains("Duplicate `data_governance_tags` key 'my-project/data_class'"),
-            "unexpected error: {err_dup}"
-        );
-
-        let bad_key_or_value_cases = [
-            ("my-project", "email", "expected '<parent_id>/<tag_key>'"),
-            ("a/b/c", "email", "expected '<parent_id>/<tag_key>'"),
-            ("/key", "email", "expected '<parent_id>/<tag_key>'"),
-            ("proj/", "email", "expected '<parent_id>/<tag_key>'"),
-            ("my proj/key", "email", "with no whitespace"),
-            ("my\u{00a0}proj/key", "email", "with no whitespace"),
-            ("my-project/key", "", "non-empty tag value short name"),
-            ("my-project/key", "   ", "non-empty tag value short name"),
-            (
-                "my-project/key",
-                " email ",
-                "leading or trailing whitespace",
-            ),
-            ("my-project/key", "pii/email", "leaf tag value short name"),
-        ];
-        for (key, value, expected) in bad_key_or_value_cases {
-            let yaml =
-                format!("name: email\ndata_governance_tags:\n  key: '{key}'\n  value: '{value}'\n");
-            let err = dbt_yaml::from_str::<ColumnProperties>(&yaml).unwrap_err();
-            assert!(
-                err.to_string().contains(expected),
-                "case ({key:?}, {value:?}) gave unexpected error: {err}"
-            );
         }
     }
 

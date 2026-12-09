@@ -17,6 +17,11 @@ use crate::macro_exec::{
     convert_macro_result_to_record_batch, execute_macro, execute_macro_with_package,
     execute_macro_wrapper, execute_macro_wrapper_with_package,
 };
+use crate::metadata::bigquery::data_governance_tags::{
+    merge_data_governance_tags_option, policy_tags_to_update,
+    reject_policy_tags_with_data_governance_tags, render_data_governance_tags_option,
+    struct_parent_paths,
+};
 use crate::metadata::bigquery::nested_projection::render_struct_projection;
 use crate::metadata::bigquery::{
     BIGQUERY_PSEUDOCOLUMNS, BigqueryMetadataAdapter, is_bigquery_not_found_error,
@@ -89,7 +94,7 @@ use dbt_schemas::schemas::profiles::{BigqueryPriority, DuckDBPathInfo};
 use dbt_schemas::schemas::project::ModelConfig;
 use dbt_schemas::schemas::properties::ModelConstraint;
 use dbt_schemas::schemas::relations::base::{BaseRelation, ComponentName, Policy};
-use dbt_schemas::schemas::serde::{StringOrMap, minijinja_value_to_typed_struct};
+use dbt_schemas::schemas::serde::minijinja_value_to_typed_struct;
 use dbt_schemas::schemas::{CommonAttributes, InternalDbtNodeAttributes, InternalDbtNodeWrapper};
 use dbt_schemas_core::dbt_types::RelationType;
 use dbt_yaml::Value as YmlValue;
@@ -3015,57 +3020,15 @@ impl AdapterImpl {
                     })
                     .collect::<BTreeMap<String, String>>();
 
-                // BigQuery policy tags are taxonomy resource-path strings, so mapping entries (e.g. Snowflake masking-policy config) are dropped here rather than sent to the REST API.
-                // If a column's tags are all mapping-valued, omit it entirely rather than
-                // sending an empty list, which BigQuery would interpret as clearing any
-                // existing policy tags on that column.
+                // Mapping entries (e.g. Snowflake masking-policy config) are not BigQuery
+                // policy tags and are dropped rather than sent to the REST API.
                 let column_to_policy_tags = columns
                     .iter()
-                    .filter_map(|(name, col)| {
-                        let has_dgt = col
-                            .data_governance_tags
-                            .as_ref()
-                            .is_some_and(|tags| !tags.is_empty());
-                        col.policy_tags.as_ref().and_then(|tags| {
-                            let string_tags = tags
-                                .iter()
-                                .filter_map(|tag| match tag {
-                                    StringOrMap::StringValue(s) => Some(s.clone()),
-                                    StringOrMap::MapValue(_) => None,
-                                })
-                                .collect::<Vec<String>>();
-                            if !string_tags.is_empty() {
-                                Some((name.to_string(), string_tags))
-                            } else if tags.is_empty() && has_dgt {
-                                // Explicit `policy_tags: []` alongside `data_governance_tags`
-                                // requests clearing any legacy policy tag before DDL attaches DGT.
-                                Some((name.to_string(), Vec::new()))
-                            } else {
-                                None
-                            }
-                        })
-                    })
+                    .filter_map(|(name, col)| Some((name.to_string(), policy_tags_to_update(col)?)))
                     .collect::<BTreeMap<String, Vec<String>>>();
 
-                // BigQuery prohibits attaching both legacy Data Catalog policy tags and
-                // IAM Data Governance tags to the same column.
                 for (name, col) in &columns {
-                    let has_dgt = col
-                        .data_governance_tags
-                        .as_ref()
-                        .is_some_and(|tags| !tags.is_empty());
-                    let has_non_empty_policy_tag = column_to_policy_tags
-                        .get(name)
-                        .is_some_and(|tags| tags.iter().any(|t| !t.trim().is_empty()));
-                    if has_dgt && has_non_empty_policy_tag {
-                        return Err(AdapterError::new(
-                            AdapterErrorKind::Configuration,
-                            format!(
-                                "Column '{name}' cannot specify both `policy_tags` and `data_governance_tags`. \
-                                BigQuery does not allow both on the same column."
-                            ),
-                        ));
-                    }
+                    reject_policy_tags_with_data_governance_tags(name, col)?;
                 }
 
                 // Skip the ADBC round-trip (and its ETag-race exposure) when
@@ -3188,77 +3151,71 @@ impl AdapterImpl {
                 }
                 Ok(result)
             }
-            adapter_type @ Bigquery => {
-                let mut parent_prefixes_lower: HashSet<String> = HashSet::new();
-                for col in columns_map.values() {
-                    let parts: Vec<&str> = col.name.split('.').collect();
-                    let mut prefix = String::new();
-                    for (idx, part) in parts.iter().enumerate() {
-                        if idx + 1 >= parts.len() {
-                            break;
-                        }
-                        if !prefix.is_empty() {
-                            prefix.push('.');
-                        }
-                        prefix.push_str(&part.to_ascii_lowercase());
-                        parent_prefixes_lower.insert(prefix.clone());
-                    }
-                }
+            Bigquery => self.render_bigquery_raw_columns_constraints(columns_map),
+        }
+    }
 
-                let mut rendered_constraints: BTreeMap<String, String> = BTreeMap::new();
-                for (_, column) in columns_map.iter() {
-                    for constraint in &column.constraints {
-                        warn_constraint_support(
-                            adapter_type,
-                            constraint.type_,
-                            self.get_constraint_support(constraint.type_),
-                            constraint.warn_unsupported,
-                            constraint.warn_unenforced,
-                        );
-                        if let Some(rendered) =
-                            render_column_constraint(adapter_type, constraint.clone())
-                        {
-                            rendered_constraints
-                                .entry(column.name.clone())
-                                .and_modify(|s| {
-                                    s.push(' ');
-                                    s.push_str(&rendered);
-                                })
-                                .or_insert(rendered);
-                        }
-                    }
-                    if let Some(dgt_entry) = render_bigquery_data_governance_tags_option_entry(
-                        column,
-                        &parent_prefixes_lower,
-                    )? {
-                        let existing = rendered_constraints.remove(&column.name);
-                        let merged = merge_bigquery_data_governance_tags_into_constraints(
-                            &column.name,
-                            existing,
-                            &dgt_entry,
-                        )?;
-                        rendered_constraints.insert(column.name.clone(), merged);
-                    }
-                }
-                let nested_columns =
-                    self.do_nest_column_data_types(columns_map, Some(rendered_constraints))?;
-                let result = nested_columns
-                    .into_values()
-                    .map(|column| {
-                        format!(
-                            "{} {}",
-                            if column.quote.unwrap_or(false) {
-                                self.quote(&column.name)
-                            } else {
-                                column.name.clone()
-                            },
-                            column.data_type.unwrap_or_default()
-                        )
+    /// Renders BigQuery column definitions. Constraints and `data_governance_tags` of dotted
+    /// columns render inside the STRUCT type of their top-level column.
+    fn render_bigquery_raw_columns_constraints(
+        &self,
+        columns_map: IndexMap<String, DbtColumn>,
+    ) -> AdapterResult<Vec<String>> {
+        let struct_parents = struct_parent_paths(&columns_map);
+        let mut rendered_constraints: BTreeMap<String, String> = BTreeMap::new();
+        for column in columns_map.values() {
+            if let Some(rendered) = self.render_bigquery_column_constraints(column) {
+                rendered_constraints
+                    .entry(column.name.clone())
+                    .and_modify(|constraints| {
+                        constraints.push(' ');
+                        constraints.push_str(&rendered);
                     })
-                    .collect();
-                Ok(result)
+                    .or_insert(rendered);
+            }
+            if let Some(dgt_entry) = render_data_governance_tags_option(column, &struct_parents)? {
+                let existing = rendered_constraints.remove(&column.name);
+                let merged = merge_data_governance_tags_option(&column.name, existing, &dgt_entry)?;
+                rendered_constraints.insert(column.name.clone(), merged);
             }
         }
+        let nested_columns =
+            self.do_nest_column_data_types(columns_map, Some(rendered_constraints))?;
+        let result = nested_columns
+            .into_values()
+            .map(|column| {
+                format!(
+                    "{} {}",
+                    if column.quote.unwrap_or(false) {
+                        self.quote(&column.name)
+                    } else {
+                        column.name.clone()
+                    },
+                    column.data_type.unwrap_or_default()
+                )
+            })
+            .collect();
+        Ok(result)
+    }
+
+    /// Renders the constraints of one BigQuery column, warning about each one that BigQuery
+    /// does not support or enforce.
+    fn render_bigquery_column_constraints(&self, column: &DbtColumn) -> Option<String> {
+        let rendered: Vec<String> = column
+            .constraints
+            .iter()
+            .filter_map(|constraint| {
+                warn_constraint_support(
+                    Bigquery,
+                    constraint.type_,
+                    self.get_constraint_support(constraint.type_),
+                    constraint.warn_unsupported,
+                    constraint.warn_unenforced,
+                );
+                render_column_constraint(Bigquery, constraint.clone())
+            })
+            .collect();
+        (!rendered.is_empty()).then(|| rendered.join(" "))
     }
 
     /// BaseAdapter https://github.com/dbt-labs/dbt-adapters/blob/0efd8d3d1081e1ab43e38797d5104f7b424a6284/dbt-adapters/src/dbt/adapters/base/impl.py#L1816
@@ -6739,265 +6696,9 @@ pub trait Replayer: fmt::Debug + Send + Sync {
     -> AdapterResult<Option<serde_json::Value>>;
 }
 
-fn is_bigquery_record_or_struct_column(
-    column_name: &str,
-    data_type: Option<&str>,
-    parent_prefixes_lower: &HashSet<String>,
-) -> bool {
-    let dtype_norm: String = data_type
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .split_whitespace()
-        .collect();
-    matches!(
-        dtype_norm.as_str(),
-        "record" | "struct" | "array<struct>" | "array<record>"
-    ) || dtype_norm.contains("struct<")
-        || dtype_norm.contains("record<")
-        || parent_prefixes_lower.contains(&column_name.to_ascii_lowercase())
-}
-
-fn render_bigquery_data_governance_tags_option_entry(
-    column: &DbtColumn,
-    parent_prefixes_lower: &HashSet<String>,
-) -> AdapterResult<Option<String>> {
-    let Some(tags) = column
-        .data_governance_tags
-        .as_deref()
-        .filter(|tags| !tags.is_empty())
-    else {
-        return Ok(None);
-    };
-
-    if is_bigquery_record_or_struct_column(
-        &column.name,
-        column.data_type.as_deref(),
-        parent_prefixes_lower,
-    ) {
-        return Err(AdapterError::new(
-            AdapterErrorKind::Configuration,
-            format!(
-                "Column '{}' is a RECORD/STRUCT column and cannot have `data_governance_tags` attached directly. Attach `data_governance_tags` to leaf fields instead.",
-                column.name
-            ),
-        ));
-    }
-
-    let has_non_empty_policy_tag = column.policy_tags.as_ref().is_some_and(|pts| {
-        pts.iter().any(|entry| match entry {
-            StringOrMap::StringValue(s) => !s.trim().is_empty(),
-            StringOrMap::MapValue(_) => false,
-        })
-    });
-    if has_non_empty_policy_tag {
-        return Err(AdapterError::new(
-            AdapterErrorKind::Configuration,
-            format!(
-                "Column '{}' cannot specify both `policy_tags` and `data_governance_tags`. BigQuery does not allow both on the same column.",
-                column.name
-            ),
-        ));
-    }
-
-    let escape_literal = |s: &str| {
-        format!(
-            "\"{}\"",
-            s.replace('\\', "\\\\")
-                .replace('"', "\\\"")
-                .replace('\n', "\\n")
-                .replace('\r', "\\r")
-        )
-    };
-
-    // Key and value formats are validated when the YAML is parsed (`deserialize_data_governance_tags`).
-    let tuples: Vec<String> = tags
-        .iter()
-        .map(|tag| {
-            format!(
-                "({}, {})",
-                escape_literal(&tag.key),
-                escape_literal(&tag.value)
-            )
-        })
-        .collect();
-
-    Ok(Some(format!(
-        "data_governance_tags=[{}]",
-        tuples.join(", ")
-    )))
-}
-
-/// Find `(open_paren_idx, close_paren_idx)` of the first top-level `OPTIONS(...)`
-/// clause outside SQL string literals.
-fn find_bigquery_options_clause(sql: &str) -> Option<(usize, usize)> {
-    let bytes = sql.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-    let mut quote: Option<u8> = None;
-
-    while i < len {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' && i + 1 < len {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'\'' || b == b'"' {
-            quote = Some(b);
-            i += 1;
-            continue;
-        }
-        let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-        if !prev_is_ident && i + 7 <= len && bytes[i..i + 7].eq_ignore_ascii_case(b"options") {
-            let mut j = i + 7;
-            while j < len && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < len && bytes[j] == b'(' {
-                let open_paren = j;
-                let mut depth = 1usize;
-                let mut k = j + 1;
-                let mut inner_quote: Option<u8> = None;
-                while k < len {
-                    let cb = bytes[k];
-                    if let Some(q) = inner_quote {
-                        if cb == b'\\' && k + 1 < len {
-                            k += 2;
-                            continue;
-                        }
-                        if cb == q {
-                            inner_quote = None;
-                        }
-                        k += 1;
-                        continue;
-                    }
-                    if cb == b'\'' || cb == b'"' {
-                        inner_quote = Some(cb);
-                    } else if cb == b'(' {
-                        depth += 1;
-                    } else if cb == b')' {
-                        depth -= 1;
-                        if depth == 0 {
-                            return Some((open_paren, k));
-                        }
-                    }
-                    k += 1;
-                }
-                return None;
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Return true if a top-level `key = ...` entry already exists inside an `OPTIONS(...)` body.
-fn bigquery_options_contains_key(inner: &str, key: &str) -> bool {
-    let bytes = inner.as_bytes();
-    let key_bytes = key.as_bytes();
-    let len = bytes.len();
-    let klen = key_bytes.len();
-    let mut i = 0;
-    let mut quote: Option<u8> = None;
-    let mut depth = 0usize;
-
-    while i < len {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' && i + 1 < len {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'\'' || b == b'"' {
-            quote = Some(b);
-            i += 1;
-            continue;
-        }
-        if b == b'(' || b == b'[' {
-            depth += 1;
-            i += 1;
-            continue;
-        }
-        if b == b')' || b == b']' {
-            depth = depth.saturating_sub(1);
-            i += 1;
-            continue;
-        }
-        if depth == 0 && i + klen <= len && bytes[i..i + klen].eq_ignore_ascii_case(key_bytes) {
-            let prev_is_ident =
-                i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-            if !prev_is_ident {
-                let mut j = i + klen;
-                while j < len && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j < len && bytes[j] == b'=' {
-                    return true;
-                }
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-fn merge_bigquery_data_governance_tags_into_constraints(
-    column_name: &str,
-    existing_constraints: Option<String>,
-    dgt_entry: &str,
-) -> AdapterResult<String> {
-    let Some(existing) = existing_constraints else {
-        return Ok(format!("options({dgt_entry})"));
-    };
-    if let Some((open_paren, close_paren)) = find_bigquery_options_clause(&existing) {
-        let inner = &existing[open_paren + 1..close_paren];
-        if bigquery_options_contains_key(inner, "data_governance_tags") {
-            return Err(AdapterError::new(
-                AdapterErrorKind::Configuration,
-                format!(
-                    "Column '{column_name}' specifies `data_governance_tags` both in a custom `OPTIONS(...)` constraint and via `data_governance_tags`. Define it in one place only."
-                ),
-            ));
-        }
-        let merged = if inner.trim().is_empty() {
-            format!(
-                "{}{dgt_entry}{}",
-                &existing[..open_paren + 1],
-                &existing[close_paren..]
-            )
-        } else if inner.trim_end().ends_with(',') {
-            format!(
-                "{} {dgt_entry}{}",
-                existing[..close_paren].trim_end(),
-                &existing[close_paren..]
-            )
-        } else {
-            format!(
-                "{}, {dgt_entry}{}",
-                existing[..close_paren].trim_end(),
-                &existing[close_paren..]
-            )
-        };
-        Ok(merged)
-    } else {
-        Ok(format!("{existing} options({dgt_entry})"))
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    mod data_governance_tags;
     mod update_columns;
 
     use super::*;
@@ -7018,7 +6719,6 @@ mod tests {
     use dbt_schemas::schemas::dbt_column::{DbtColumn, DbtColumnRef};
     use dbt_schemas::schemas::relations::base::ComponentName;
     use dbt_schemas::schemas::relations::{DEFAULT_RESOLVED_QUOTING, SNOWFLAKE_RESOLVED_QUOTING};
-    use dbt_schemas::schemas::serde::DataGovernanceTag;
     use dbt_yaml::Mapping;
 
     use minijinja::{Environment, State, Value};
@@ -9232,400 +8932,6 @@ mod tests {
             vec![
                 "loaded_at datetime DEFAULT CURRENT_DATETIME()",
                 "status_code string DEFAULT \"-1\"",
-            ]
-        );
-    }
-
-    /// BigQuery `data_governance_tags` render after constraints, inside STRUCTs and ARRAY<STRUCT>s for nested leaves.
-    #[test]
-    fn test_render_raw_columns_constraints_bigquery_data_governance_tags() {
-        let adapter = AdapterImpl::new(engine(Bigquery), None);
-        let tag = |key: &str, value: &str| DataGovernanceTag {
-            key: key.to_string(),
-            value: value.to_string(),
-        };
-        let column = |name: &str, data_type: &str, tags: Option<Vec<DataGovernanceTag>>| {
-            (
-                name.to_string(),
-                DbtColumn {
-                    name: name.to_string(),
-                    data_type: Some(data_type.to_string()),
-                    data_governance_tags: tags,
-                    ..Default::default()
-                },
-            )
-        };
-        let mut email = column("email", "string", Some(vec![tag("p/data_class", "email")]));
-        email.1.constraints = vec![Constraint {
-            type_: ConstraintType::NotNull,
-            ..Default::default()
-        }];
-        email.1.policy_tags = Some(vec![
-            StringOrMap::StringValue("   ".to_string()),
-            StringOrMap::MapValue(HashMap::from([(
-                "masking_policy".to_string(),
-                YmlValue::string("pii_mask".to_string()),
-            )])),
-        ]);
-        let mut phone = column("phone", "string", Some(vec![]));
-        phone.1.policy_tags = Some(vec![StringOrMap::StringValue(
-            "projects/p/locations/us/taxonomies/1/policyTags/2".to_string(),
-        )]);
-        let columns = IndexMap::from([
-            column("id", "int64", None),
-            email,
-            phone,
-            column("address", "struct", None),
-            column("address.city", "string", None),
-            column(
-                "address.email",
-                "string",
-                Some(vec![
-                    tag("123/data_class", "email"),
-                    tag("p/q\"k", "b\\v\nc\rd"),
-                ]),
-            ),
-            column("events", "array", None),
-            column(
-                "events.actor_email",
-                "string",
-                Some(vec![tag("p/data_class", "email")]),
-            ),
-        ]);
-
-        assert_eq!(
-            adapter.render_raw_columns_constraints(columns).unwrap(),
-            vec![
-                r#"id int64"#,
-                r#"email string not null options(data_governance_tags=[("p/data_class", "email")])"#,
-                r#"phone string"#,
-                r#"address struct<city string, email string options(data_governance_tags=[("123/data_class", "email"), ("p/q\"k", "b\\v\nc\rd")])>"#,
-                r#"events array<struct<actor_email string options(data_governance_tags=[("p/data_class", "email")])>>"#,
-            ]
-        );
-    }
-
-    #[test]
-    fn test_render_raw_columns_constraints_bigquery_data_governance_tags_validation() {
-        let adapter = AdapterImpl::new(engine(Bigquery), None);
-        let tag = |key: &str, value: &str| DataGovernanceTag {
-            key: key.to_string(),
-            value: value.to_string(),
-        };
-        let make_col = |name: &str, data_type: &str, tags: Vec<DataGovernanceTag>| {
-            (
-                name.to_string(),
-                DbtColumn {
-                    name: name.to_string(),
-                    data_type: Some(data_type.to_string()),
-                    data_governance_tags: Some(tags),
-                    ..Default::default()
-                },
-            )
-        };
-
-        // Direct tags on RECORD/STRUCT/ARRAY<STRUCT> or parent prefixes are rejected.
-        for (name, dtype) in [
-            ("address", "struct"),
-            ("rec", "RECORD"),
-            ("arr_struct", "ARRAY<STRUCT<a STRING>>"),
-        ] {
-            let err = adapter
-                .render_raw_columns_constraints(IndexMap::from([make_col(
-                    name,
-                    dtype,
-                    vec![tag("p/data_class", "email")],
-                )]))
-                .unwrap_err();
-            assert!(
-                err.message().contains("RECORD/STRUCT"),
-                "expected RECORD/STRUCT error for ({name}, {dtype}), got: {}",
-                err.message()
-            );
-        }
-
-        let parent_prefix_err = adapter
-            .render_raw_columns_constraints(IndexMap::from([
-                make_col("events", "array", vec![tag("p/data_class", "email")]),
-                (
-                    "events.actor_email".to_string(),
-                    DbtColumn {
-                        name: "events.actor_email".to_string(),
-                        data_type: Some("string".to_string()),
-                        ..Default::default()
-                    },
-                ),
-            ]))
-            .unwrap_err();
-        assert!(
-            parent_prefix_err.message().contains("RECORD/STRUCT"),
-            "expected RECORD/STRUCT error for parent prefix, got: {}",
-            parent_prefix_err.message()
-        );
-
-        // Mutual exclusivity with non-empty string policy_tags (top-level and nested).
-        let mut conflicting_nested = make_col(
-            "address.email",
-            "string",
-            vec![tag("p/data_class", "email")],
-        );
-        conflicting_nested.1.policy_tags = Some(vec![StringOrMap::StringValue(
-            "projects/p/locations/us/taxonomies/1/policyTags/2".to_string(),
-        )]);
-        let conflict_err = adapter
-            .render_raw_columns_constraints(IndexMap::from([
-                (
-                    "address".to_string(),
-                    DbtColumn {
-                        name: "address".to_string(),
-                        data_type: Some("struct".to_string()),
-                        ..Default::default()
-                    },
-                ),
-                conflicting_nested,
-            ]))
-            .unwrap_err();
-        assert!(
-            conflict_err
-                .message()
-                .contains("cannot specify both `policy_tags` and `data_governance_tags`"),
-            "unexpected conflict error: {}",
-            conflict_err.message()
-        );
-    }
-
-    #[test]
-    fn test_render_raw_columns_constraints_bigquery_data_governance_tags_edge_cases() {
-        let adapter = AdapterImpl::new(engine(Bigquery), None);
-        let tag = |key: &str, value: &str| DataGovernanceTag {
-            key: key.to_string(),
-            value: value.to_string(),
-        };
-        let custom = |expr: &str| Constraint {
-            type_: ConstraintType::Custom,
-            expression: Some(expr.to_string()),
-            ..Default::default()
-        };
-        let not_null = Constraint {
-            type_: ConstraintType::NotNull,
-            ..Default::default()
-        };
-
-        // 1. Custom OPTIONS(...) constraints merge with data_governance_tags into a single OPTIONS(...)
-        //    clause, without false-matching "options(...)" or "data_governance_tags=" inside string literals.
-        let columns = IndexMap::from([
-            (
-                "email".to_string(),
-                DbtColumn {
-                    name: "email".to_string(),
-                    data_type: Some("STRING".to_string()),
-                    constraints: vec![
-                        not_null.clone(),
-                        custom(r#"OPTIONS(description="Customer (primary) email")"#),
-                    ],
-                    data_governance_tags: Some(vec![tag("p/data_class", "email")]),
-                    ..Default::default()
-                },
-            ),
-            (
-                "note".to_string(),
-                DbtColumn {
-                    name: "note".to_string(),
-                    data_type: Some("STRING".to_string()),
-                    constraints: vec![custom(
-                        r#"OPTIONS(description="mentions data_governance_tags=foo",)"#,
-                    )],
-                    data_governance_tags: Some(vec![tag("p/data_class", "public")]),
-                    ..Default::default()
-                },
-            ),
-            (
-                "empty_opt".to_string(),
-                DbtColumn {
-                    name: "empty_opt".to_string(),
-                    data_type: Some("STRING".to_string()),
-                    constraints: vec![custom("OPTIONS()")],
-                    data_governance_tags: Some(vec![tag("p/data_class", "public")]),
-                    ..Default::default()
-                },
-            ),
-            (
-                "literal_default".to_string(),
-                DbtColumn {
-                    name: "literal_default".to_string(),
-                    data_type: Some("STRING".to_string()),
-                    constraints: vec![custom(r#"DEFAULT "options(fake)""#), not_null.clone()],
-                    data_governance_tags: Some(vec![tag("p/data_class", "public")]),
-                    ..Default::default()
-                },
-            ),
-            // 2. Uppercase ARRAY / STRUCT parents with nested OPTIONS(...) merging & DGT.
-            (
-                "events".to_string(),
-                DbtColumn {
-                    name: "events".to_string(),
-                    data_type: Some("ARRAY".to_string()),
-                    ..Default::default()
-                },
-            ),
-            (
-                "events.actor_email".to_string(),
-                DbtColumn {
-                    name: "events.actor_email".to_string(),
-                    data_type: Some("STRING".to_string()),
-                    constraints: vec![custom(r#"OPTIONS(description="nested")"#)],
-                    data_governance_tags: Some(vec![tag("p/data_class", "email")]),
-                    ..Default::default()
-                },
-            ),
-            // 3. Reserved keyword top-level and nested child columns with quote: true.
-            (
-                "select".to_string(),
-                DbtColumn {
-                    name: "select".to_string(),
-                    data_type: Some("STRUCT".to_string()),
-                    quote: Some(true),
-                    ..Default::default()
-                },
-            ),
-            (
-                "select.order".to_string(),
-                DbtColumn {
-                    name: "select.order".to_string(),
-                    data_type: Some("STRING".to_string()),
-                    quote: Some(true),
-                    data_governance_tags: Some(vec![tag("p/data_class", "ssn")]),
-                    ..Default::default()
-                },
-            ),
-            (
-                "select.items".to_string(),
-                DbtColumn {
-                    name: "select.items".to_string(),
-                    data_type: Some("ARRAY".to_string()),
-                    ..Default::default()
-                },
-            ),
-            (
-                "select.items.group".to_string(),
-                DbtColumn {
-                    name: "select.items.group".to_string(),
-                    data_type: Some("STRING".to_string()),
-                    quote: Some(true),
-                    data_governance_tags: Some(vec![tag("p/data_class", "email")]),
-                    ..Default::default()
-                },
-            ),
-        ]);
-
-        assert_eq!(
-            adapter.render_raw_columns_constraints(columns).unwrap(),
-            vec![
-                r#"email STRING not null OPTIONS(description="Customer (primary) email", data_governance_tags=[("p/data_class", "email")])"#,
-                r#"note STRING OPTIONS(description="mentions data_governance_tags=foo", data_governance_tags=[("p/data_class", "public")])"#,
-                r#"empty_opt STRING OPTIONS(data_governance_tags=[("p/data_class", "public")])"#,
-                r#"literal_default STRING DEFAULT "options(fake)" not null options(data_governance_tags=[("p/data_class", "public")])"#,
-                r#"events array<struct<actor_email STRING OPTIONS(description="nested", data_governance_tags=[("p/data_class", "email")])>>"#,
-                r#"`select` struct<`order` STRING options(data_governance_tags=[("p/data_class", "ssn")]), items array<struct<`group` STRING options(data_governance_tags=[("p/data_class", "email")])>>>"#,
-            ]
-        );
-
-        // 4. Duplicate data_governance_tags in custom OPTIONS(...) + YAML data_governance_tags errors cleanly.
-        let dup_opt_err = adapter
-            .render_raw_columns_constraints(IndexMap::from([(
-                "email".to_string(),
-                DbtColumn {
-                    name: "email".to_string(),
-                    data_type: Some("STRING".to_string()),
-                    constraints: vec![custom(
-                        r#"OPTIONS(data_governance_tags=[("p/data_class", "old")])"#,
-                    )],
-                    data_governance_tags: Some(vec![tag("p/data_class", "email")]),
-                    ..Default::default()
-                },
-            )]))
-            .unwrap_err();
-        assert!(
-            dup_opt_err.message().contains(
-                "both in a custom `OPTIONS(...)` constraint and via `data_governance_tags`"
-            ),
-            "unexpected error: {}",
-            dup_opt_err.message()
-        );
-
-        // 5. ARRAY<STRUCT> / ARRAY<RECORD> parents, mixed-case paths, and 3-level multi-field structs.
-        let multi_nested = IndexMap::from([
-            (
-                "events".to_string(),
-                DbtColumn {
-                    name: "events".to_string(),
-                    data_type: Some("ARRAY<STRUCT>".to_string()),
-                    ..Default::default()
-                },
-            ),
-            (
-                "EVENTS.actor.email".to_string(),
-                DbtColumn {
-                    name: "EVENTS.actor.email".to_string(),
-                    data_type: Some("STRING".to_string()),
-                    data_governance_tags: Some(vec![tag("p/data_class", "email")]),
-                    ..Default::default()
-                },
-            ),
-            (
-                "events.Actor.ssn".to_string(),
-                DbtColumn {
-                    name: "events.Actor.ssn".to_string(),
-                    data_type: Some("STRING".to_string()),
-                    constraints: vec![not_null.clone()],
-                    data_governance_tags: Some(vec![tag("p/data_class", "ssn")]),
-                    ..Default::default()
-                },
-            ),
-            (
-                "profile.contact.phone".to_string(),
-                DbtColumn {
-                    name: "profile.contact.phone".to_string(),
-                    data_type: Some("STRING".to_string()),
-                    data_governance_tags: Some(vec![tag("p/data_class", "phone")]),
-                    ..Default::default()
-                },
-            ),
-            (
-                "Profile".to_string(),
-                DbtColumn {
-                    name: "Profile".to_string(),
-                    data_type: Some("STRUCT".to_string()),
-                    constraints: vec![not_null],
-                    quote: Some(true),
-                    ..Default::default()
-                },
-            ),
-            (
-                "profile.items".to_string(),
-                DbtColumn {
-                    name: "profile.items".to_string(),
-                    data_type: Some("ARRAY<RECORD>".to_string()),
-                    ..Default::default()
-                },
-            ),
-            (
-                "profile.items.buyer.email".to_string(),
-                DbtColumn {
-                    name: "profile.items.buyer.email".to_string(),
-                    data_type: Some("STRING".to_string()),
-                    data_governance_tags: Some(vec![tag("p/data_class", "email")]),
-                    ..Default::default()
-                },
-            ),
-        ]);
-        assert_eq!(
-            adapter
-                .render_raw_columns_constraints(multi_nested)
-                .unwrap(),
-            vec![
-                r#"events array<struct<actor struct<email STRING options(data_governance_tags=[("p/data_class", "email")]), ssn STRING not null options(data_governance_tags=[("p/data_class", "ssn")])>>>"#,
-                r#"`Profile` struct<contact struct<phone STRING options(data_governance_tags=[("p/data_class", "phone")])>, items array<struct<buyer struct<email STRING options(data_governance_tags=[("p/data_class", "email")])>>>> not null"#,
             ]
         );
     }

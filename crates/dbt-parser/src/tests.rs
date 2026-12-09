@@ -2863,18 +2863,46 @@ mod tests {
         );
     }
 
+    fn data_governance_tag(
+        key: &str,
+        value: &str,
+    ) -> dbt_schemas::schemas::data_governance_tags::DataGovernanceTag {
+        dbt_schemas::schemas::data_governance_tags::DataGovernanceTag {
+            key: key.to_string(),
+            value: value.to_string(),
+        }
+    }
+
+    /// Renders the Jinja of a column's YAML with `ctx` and returns its `data_governance_tags`.
+    fn rendered_data_governance_tags(
+        env: &JinjaEnv,
+        column_yaml: &str,
+        ctx: &BTreeMap<String, Value>,
+    ) -> Option<Vec<dbt_schemas::schemas::data_governance_tags::DataGovernanceTag>> {
+        use dbt_schemas::schemas::dbt_column::ColumnProperties;
+
+        let listeners: Vec<Rc<dyn minijinja::listener::RenderingEventListener>> = Vec::new();
+        let column: ColumnProperties = dbt_jinja_utils::serde::into_typed_with_jinja(
+            dbt_yaml::from_str(column_yaml).unwrap(),
+            false,
+            env,
+            ctx,
+            &listeners,
+            None,
+            false,
+        )
+        .expect("Jinja in the tag key and value should render and parse");
+        column.data_governance_tags
+    }
+
     #[test]
     fn test_column_data_governance_tags_jinja_templating() {
-        use dbt_jinja_utils::ConfiguredVar;
-        use dbt_schemas::schemas::dbt_column::ColumnProperties;
-        use dbt_schemas::schemas::serde::DataGovernanceTag;
-
         let (env, _sql_resources, _init_cfg) = setup_test_env();
-        let mut ctx: BTreeMap<String, Value> = BTreeMap::new();
-        ctx.insert("project_id".to_string(), Value::from("my-project"));
-        ctx.insert("dg_tag_value".to_string(), Value::from("ssn"));
-        ctx.insert("email_tag_value".to_string(), Value::from("email"));
-        let listeners: Vec<Rc<dyn minijinja::listener::RenderingEventListener>> = Vec::new();
+        let ctx = BTreeMap::from([
+            ("project_id".to_string(), Value::from("my-project")),
+            ("dg_tag_value".to_string(), Value::from("ssn")),
+            ("email_tag_value".to_string(), Value::from("email")),
+        ]);
 
         // Single-dict form: Jinja interpolation works natively in BOTH `key` and `value`
         let single_dict_yaml = r#"
@@ -2883,17 +2911,12 @@ data_governance_tags:
   key: "{{ project_id }}/data_classification"
   value: "{{ email_tag_value }}"
 "#;
-        let val: dbt_yaml::Value = dbt_yaml::from_str(single_dict_yaml).unwrap();
-        let col: ColumnProperties = dbt_jinja_utils::serde::into_typed_with_jinja(
-            val, false, &env, &ctx, &listeners, None, false,
-        )
-        .expect("single-dict with Jinja in key and value should parse");
         assert_eq!(
-            col.data_governance_tags,
-            Some(vec![DataGovernanceTag {
-                key: "my-project/data_classification".to_string(),
-                value: "email".to_string(),
-            }])
+            rendered_data_governance_tags(&env, single_dict_yaml, &ctx),
+            Some(vec![data_governance_tag(
+                "my-project/data_classification",
+                "email"
+            )])
         );
 
         // List form: multiple entries with Jinja in both `key` and `value`
@@ -2905,22 +2928,11 @@ data_governance_tags:
   - key: "{{ project_id }}/domain"
     value: finance
 "#;
-        let val: dbt_yaml::Value = dbt_yaml::from_str(list_yaml).unwrap();
-        let col: ColumnProperties = dbt_jinja_utils::serde::into_typed_with_jinja(
-            val, false, &env, &ctx, &listeners, None, false,
-        )
-        .expect("list form with Jinja in key and value should parse");
         assert_eq!(
-            col.data_governance_tags,
+            rendered_data_governance_tags(&env, list_yaml, &ctx),
             Some(vec![
-                DataGovernanceTag {
-                    key: "my-project/data_classification".to_string(),
-                    value: "ssn".to_string(),
-                },
-                DataGovernanceTag {
-                    key: "my-project/domain".to_string(),
-                    value: "finance".to_string(),
-                },
+                data_governance_tag("my-project/data_classification", "ssn"),
+                data_governance_tag("my-project/domain", "finance"),
             ])
         );
 
@@ -2929,20 +2941,22 @@ data_governance_tags:
 name: dynamic_col
 data_governance_tags: "{{ [{'key': project_id ~ '/data_classification', 'value': dg_tag_value}] }}"
 "#;
-        let val: dbt_yaml::Value = dbt_yaml::from_str(expr_yaml).unwrap();
-        let col: ColumnProperties = dbt_jinja_utils::serde::into_typed_with_jinja(
-            val, false, &env, &ctx, &listeners, None, false,
-        )
-        .expect("whole-field Jinja list expression should parse");
         assert_eq!(
-            col.data_governance_tags,
-            Some(vec![DataGovernanceTag {
-                key: "my-project/data_classification".to_string(),
-                value: "ssn".to_string(),
-            }])
+            rendered_data_governance_tags(&env, expr_yaml, &ctx),
+            Some(vec![data_governance_tag(
+                "my-project/data_classification",
+                "ssn"
+            )])
         );
+    }
 
-        // `var()` and `env_var()` in nested column names (same parse path as persist/CREATE tags)
+    /// `var()` and `env_var()` in the tags of a nested column name (same parse path as
+    /// persist/CREATE tags).
+    #[test]
+    fn test_column_data_governance_tags_var_and_env_var_templating() {
+        use dbt_jinja_utils::ConfiguredVar;
+
+        let (env, _sql_resources, _init_cfg) = setup_test_env();
         struct EnvGuard(&'static str);
         impl Drop for EnvGuard {
             fn drop(&mut self) {
@@ -2974,27 +2988,12 @@ data_governance_tags:
   - key: "{{ env_var('DBT_DGT_TEST_PROJECT') }}/domain"
     value: "{{ env_var('DBT_DGT_TEST_UNSET', 'finance') }}"
 "#;
-        let col: ColumnProperties = dbt_jinja_utils::serde::into_typed_with_jinja(
-            dbt_yaml::from_str(var_env_yaml).unwrap(),
-            false,
-            &env,
-            &var_ctx,
-            &listeners,
-            None,
-            false,
-        )
-        .expect("var()/env_var() in tag key and value should parse");
+
         assert_eq!(
-            col.data_governance_tags,
+            rendered_data_governance_tags(&env, var_env_yaml, &var_ctx),
             Some(vec![
-                DataGovernanceTag {
-                    key: "var-project/data_class".to_string(),
-                    value: "email".to_string(),
-                },
-                DataGovernanceTag {
-                    key: "env-project/domain".to_string(),
-                    value: "finance".to_string(),
-                },
+                data_governance_tag("var-project/data_class", "email"),
+                data_governance_tag("env-project/domain", "finance"),
             ])
         );
     }

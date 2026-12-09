@@ -44,6 +44,8 @@ pub(crate) mod resolve_tests;
 pub(crate) mod resolve_utils;
 /// Checks on the schema origin of a model or a snapshot
 pub(crate) mod schema_origin;
+/// Checks on column-level `data_governance_tags` that need `catalogs.yml`
+pub(crate) mod validate_data_governance_tags;
 /// Functions for validating metrics
 pub(crate) mod validate_metrics;
 /// Functions for validating models
