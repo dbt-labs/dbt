@@ -1,0 +1,7 @@
+kind: Fixes
+body: '`dbt show` table output no longer leaves a trailing point on a whole-number DECIMAL value: `10.0000` now shows as `10`, not `10.`.'
+time: 2026-12-07T07:03:05.183369128-06:00
+custom:
+    author: ashwinkrkumar
+    issue: "17436"
+    project: dbt-core
