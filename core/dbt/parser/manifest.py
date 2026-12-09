@@ -61,7 +61,11 @@ from dbt.constants import (
 from dbt.context.configured import generate_macro_context
 from dbt.context.docs import generate_runtime_docs_context
 from dbt.context.macro_resolver import MacroResolver, TestMacroNamespace
-from dbt.context.providers import ParseProvider, generate_runtime_macro_context
+from dbt.context.providers import (
+    ParseProvider,
+    generate_runtime_macro_context,
+    should_defer_to_state,
+)
 from dbt.context.query_header import generate_query_header_context
 from dbt.contracts.files import ParseFileType, SchemaSourceFile
 from dbt.contracts.graph.manifest import (
@@ -2031,6 +2035,38 @@ def _process_docs_for_saved_query(context: Dict[str, Any], saved_query: SavedQue
         saved_query.description = get_rendered(saved_query.description, context)
 
 
+def update_semantic_models_for_defer(manifest: Manifest, config: RuntimeConfig) -> None:
+    """Sets the relation of each semantic model, applying deferral.
+
+    Uses the deferred relation of the referenced model if regular model refs
+    would use it, and the local relation of the model otherwise. Must run after
+    the manifest was merged with the deferred state, and after the nodes were
+    executed, so the adapter cache knows the relations built in this invocation.
+    Also updates the serialized semantic models in manifest.flat_graph.
+    """
+    for semantic_model in manifest.semantic_models.values():
+        if not semantic_model.depends_on_nodes:
+            continue
+        refd_node = manifest.nodes[semantic_model.depends_on_nodes[0]]
+        relation = refd_node
+        defer_relation = getattr(refd_node, "defer_relation", None)
+        if defer_relation is not None and should_defer_to_state(config, refd_node):
+            relation = defer_relation
+        node_relation = NodeRelation(
+            relation_name=relation.relation_name,
+            alias=relation.alias,
+            schema_name=relation.schema,
+            database=relation.database,
+        )
+        semantic_model.node_relation = node_relation
+        # The graph context variable serves this serialized snapshot, so keep it in step.
+        flat_semantic_model = manifest.flat_graph.get("semantic_models", {}).get(
+            semantic_model.unique_id
+        )
+        if flat_semantic_model is not None:
+            flat_semantic_model["node_relation"] = node_relation.to_dict(omit_none=False)
+
+
 def _process_refs(
     manifest: Manifest, current_project: str, node, dependencies: Optional[Mapping[str, Project]]
 ) -> None:
@@ -2630,6 +2666,65 @@ def enrich_manifest_with_plugin_artifacts(manifest: Manifest, project_name: str)
         )
 
 
+def patch_v2_semantic_manifest_relations(manifest: Manifest, target_path: str) -> None:
+    """Updates semantic model relations in the v2 parser's `semantic_manifest.json`
+    to match relations in the manifest.
+
+    This is needed to correctly apply semantic models' relations in case if they were deferred in the manifest.
+    v2 parser may not defer these relations correctly. Only `node_relation` fields are updated, the semantic manifest
+    file is rewritten only if anything is actually updated.
+    """
+    path = os.path.join(target_path, SEMANTIC_MANIFEST_FILE_NAME)
+    if not os.path.exists(path):
+        return
+
+    relations_by_name = {
+        semantic_model.name: semantic_model.node_relation
+        for semantic_model in manifest.semantic_models.values()
+        if semantic_model.node_relation is not None
+    }
+    semantic_manifest = read_json(path)
+    is_changed = False
+    for semantic_model in semantic_manifest.get("semantic_models", []):
+        is_changed |= _patch_semantic_model_relation(semantic_model, relations_by_name)
+
+    if is_changed:
+        write_file(path, json.dumps(semantic_manifest))
+
+
+def _patch_semantic_model_relation(
+    semantic_model: Dict[str, Any], relations_by_name: Dict[str, NodeRelation]
+) -> bool:
+    """Updates `node_relation` of a semantic model from `semantic_manifest.json`.
+
+    Returns True if any field was changed.
+    """
+    manifest_relation = relations_by_name.get(semantic_model.get("name", ""))
+    sm_relation = semantic_model.get("node_relation")
+    if manifest_relation is None or sm_relation is None:
+        return False
+    return _copy_relation_fields(manifest_relation, sm_relation)
+
+
+def _copy_relation_fields(manifest_relation: NodeRelation, sm_relation: Dict[str, Any]) -> bool:
+    """Copies the relation fields of the manifest relation into a raw relation dict.
+
+    Returns True if any field was changed.
+    """
+    updated_fields = {
+        "alias": manifest_relation.alias,
+        "schema_name": manifest_relation.schema_name,
+        "database": manifest_relation.database,
+        "relation_name": manifest_relation.relation_name,
+    }
+    is_changed = False
+    for key, value in updated_fields.items():
+        if sm_relation.get(key) != value:
+            sm_relation[key] = value
+            is_changed = True
+    return is_changed
+
+
 def write_semantic_manifest(manifest: Manifest, target_path: str) -> None:
     semantic_manifest = SemanticManifest(manifest)
     semantic_manifest_path = os.path.join(target_path, SEMANTIC_MANIFEST_FILE_NAME)
@@ -2651,6 +2746,7 @@ def write_manifest(manifest: Manifest, target_path: str, which: Optional[str] = 
     # it still needs to be (re)written after compile/run so runtime-populated
     # fields like compiled_code make it to disk.
     if get_flags().USE_V2_PARSER:
+        patch_v2_semantic_manifest_relations(manifest=manifest, target_path=target_path)
         return
 
     write_semantic_manifest(manifest=manifest, target_path=target_path)
