@@ -324,6 +324,17 @@ pub trait CliExtensionHooks: Send + Sync {
         feature_stack: &Arc<FeatureStack>,
     ) -> FsResult<()>;
 
+    /// Called once the invocation is over: its span is closed and its telemetry
+    /// is flushed. Runs only for CLI invocations, not for embedded ones such as
+    /// the Python binding.
+    async fn did_finish_invocation(
+        &self,
+        _cli: &Cli,
+        _eval_arg: &EvalArgs,
+        _result: &FsResult<()>,
+    ) {
+    }
+
     /// Called after the project has been resolved, before task scheduling
     /// and execution.
     ///

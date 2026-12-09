@@ -159,6 +159,10 @@ message Invocation {
   // and skipped nodes, the same as dbt Core's RunModel `total`. Set only on
   // the end event. 0 when the command does not run nodes.
   int32 node_count = 13;
+
+  // The TERM_PROGRAM environment variable of the terminal that ran this
+  // command, e.g. vscode, iTerm.app, Apple_Terminal. Empty if unset.
+  string terminal_program = 14;
 }
 
 // Invocation Environment Event is the primary way we are able to associate

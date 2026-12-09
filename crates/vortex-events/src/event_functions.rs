@@ -138,6 +138,8 @@ impl DiscreteEventEmitter for DefaultEventEmitter {
             common_context: None,
             //  node_count - only provided on invocation_end
             node_count: 0,
+            //  terminal_program - TERM_PROGRAM of the terminal running dbt
+            terminal_program: std::env::var("TERM_PROGRAM").unwrap_or_default(),
         };
 
         let _ = log_proto(message);
@@ -209,6 +211,8 @@ pub fn invocation_end_event(
         common_context: None,
         //  node_count - selected nodes the run executes, not counting ephemeral models
         node_count,
+        //  terminal_program - only provided on invocation_start
+        terminal_program: "".to_string(),
     };
 
     if shutdown {

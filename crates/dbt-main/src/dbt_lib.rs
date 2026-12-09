@@ -270,7 +270,8 @@ pub async fn setup_and_execute_fs(
     // We are forced to use a mutable argument, because we want to recover artifcats
     // even when execution is short-circuited on Err and thus can't return it as the result type
     let mut artifacts_sink = DbtCommandExecutionArtifacts::default();
-    let result = do_execute_fs(&eval_arg, cli, &mut artifacts_sink, feature_stack, &token)
+    let hooks_feature_stack = Arc::clone(&feature_stack);
+    let result = do_execute_fs(&eval_arg, &cli, &mut artifacts_sink, feature_stack, &token)
         .instrument(invocation_span.clone())
         .await;
 
@@ -357,6 +358,14 @@ is false. This should not happen."
     // (final metrics, execution summary) must be delivered before telemetry shuts down.
     force_close_span(invocation_span);
 
+    if shutdown {
+        hooks_feature_stack
+            .cli
+            .hooks
+            .did_finish_invocation(&cli, &eval_arg, &result)
+            .await;
+    }
+
     // Hand the captured artifacts (if any) to the caller. Phase-checkpoint
     // commands (parse, list, ...) signal success via Err(exit_status == 0) — a
     // success sentinel — after the artifacts have been captured, so treat that
@@ -442,7 +451,7 @@ fn refresh_invocation_artifacts(eval_arg: &EvalArgs, flags: MetadataFlags) {
 #[allow(clippy::cognitive_complexity)]
 async fn do_execute_fs(
     eval_arg: &EvalArgs,
-    cli: Box<Cli>,
+    cli: &Cli,
     artifacts_sink: &mut DbtCommandExecutionArtifacts,
     feature_stack: Arc<FeatureStack>,
     token: &CancellationToken,
@@ -465,7 +474,7 @@ async fn do_execute_fs(
     feature_stack
         .cli
         .hooks
-        .will_execute(&cli, eval_arg, &feature_stack)
+        .will_execute(cli, eval_arg, &feature_stack)
         .await?;
 
     if let Command::Core(State(state_args)) = &cli.command {
@@ -546,7 +555,7 @@ async fn do_execute_fs(
                 .await
             }
             Some(DocsSubcommand::Generate(generate_args)) => {
-                run_docs_generate(generate_args.clone(), eval_arg, &cli, feature_stack, token).await
+                run_docs_generate(generate_args.clone(), eval_arg, cli, feature_stack, token).await
             }
             // An unrecognized subcommand is a typo, not a request. Naming it beats
             // the silent success this arm used to return.
@@ -578,7 +587,7 @@ async fn do_execute_fs(
         feature_stack
             .cli
             .hooks
-            .will_init_project(eval_arg.io.invocation_id, &cli, init_args)
+            .will_init_project(eval_arg.io.invocation_id, cli, init_args)
             .await?;
 
         // An extension that supports a mode handles it in its hooks and exits.
@@ -675,7 +684,7 @@ async fn do_execute_fs(
     let hooks_factory = Arc::clone(&feature_stack.task_runner.hooks_factory);
     execute_setup_and_all_phases(
         eval_arg,
-        &cli,
+        cli,
         artifacts_sink,
         feature_stack,
         hooks_factory,
