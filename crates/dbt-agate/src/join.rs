@@ -1105,4 +1105,49 @@ mod tests {
             vec!["1|Sherlock Holmes|10|None", "2|Hercule Poirot|20|None"]
         );
     }
+
+    #[test]
+    fn uuid_key_does_not_match_plain_fixed_size_binary_key() {
+        use arrow_array::FixedSizeBinaryArray;
+        use arrow_schema::extension::Uuid;
+
+        let bytes = [0x55u8; 16];
+        let col: ArrayRef =
+            Arc::new(FixedSizeBinaryArray::try_from_iter([bytes].into_iter()).unwrap());
+
+        let left = AgateTable::from_record_batch(Arc::new(
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::FixedSizeBinary(16), true).with_extension_type(Uuid),
+                ])),
+                vec![Arc::clone(&col)],
+            )
+            .unwrap(),
+        ));
+        let right = AgateTable::from_record_batch(Arc::new(
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::FixedSizeBinary(16), true),
+                    Field::new("label", DataType::Utf8, true),
+                ])),
+                vec![col, Arc::new(StringArray::from(vec!["raw"]))],
+            )
+            .unwrap(),
+        ));
+
+        let joined = left
+            .join(
+                &right,
+                Some(&Value::from("id")),
+                None,
+                JoinType::LeftOuter,
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            rows_of(&joined),
+            vec!["55555555-5555-5555-5555-555555555555|None"]
+        );
+    }
 }

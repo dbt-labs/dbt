@@ -28,10 +28,9 @@ impl Grouper {
             let schema_ref = record_batch.schema_ref();
             let mut initial_hasher = sip128::SipHasher13::new();
             for column_idx in column_indices {
-                schema_ref
-                    .field(*column_idx)
-                    .data_type()
-                    .hash(&mut initial_hasher);
+                let field = schema_ref.field(*column_idx);
+                field.data_type().hash(&mut initial_hasher);
+                field.extension_type_name().hash(&mut initial_hasher);
                 initial_hasher.write_u64(MARKER);
             }
             initial_hasher
