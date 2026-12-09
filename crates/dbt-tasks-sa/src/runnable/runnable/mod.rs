@@ -551,6 +551,7 @@ impl Task for RunTask {
                                         Ok(adapter) => crate::materialize::end_node_transaction(
                                             &adapter,
                                             unit_test.unique_id(),
+                                            &[],
                                             result,
                                         ),
                                         Err(_) => result,
@@ -1456,7 +1457,9 @@ fn execute_remote_node(
 ) -> FsResult<NodeStatus> {
     let result = execute_remote_node_inner(node, ctx, task_result);
     match ctx.adapter_for(node) {
-        Ok(adapter) => crate::materialize::end_node_transaction(&adapter, node.unique_id(), result),
+        Ok(adapter) => {
+            crate::materialize::end_node_transaction(&adapter, node.unique_id(), &[], result)
+        }
         Err(_) => result,
     }
 }

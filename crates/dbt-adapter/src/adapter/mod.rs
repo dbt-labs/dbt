@@ -26,7 +26,7 @@ use dbt_agate::AgateTable;
 use dbt_auth::{AdapterConfig, Auth, auth_for_backend};
 use dbt_common::behavior_flags::Behavior;
 use dbt_common::cancellation::{CancellationToken, never_cancels};
-use dbt_common::{AdapterError, AdapterErrorKind, FsResult};
+use dbt_common::{AdapterError, AdapterErrorKind, ErrorCode, FsResult, fs_err};
 use dbt_schemas::schemas::InternalDbtNodeWrapper;
 use dbt_schemas::schemas::common::{ClusterConfig, DbtQuoting, PartitionConfig};
 use dbt_schemas::schemas::dbt_catalogs_deprecated::DbtCatalogs;
@@ -3764,29 +3764,6 @@ impl Adapter {
         }
     }
 
-    /// Used internally to attempt executing a Snowflake `use warehouse [name]` statement.
-    ///
-    /// To restore to the warehouse configured in profiles.yml
-    #[tracing::instrument(skip(self), level = "trace")]
-    pub fn restore_warehouse(&self, node_id: &str) -> FsResult<()> {
-        // TODO(jason): Record/replay non-jinja internal calls non-invasively
-        // https://github.com/dbt-labs/fs/issues/7736
-        if let Some(tm) = self.time_machine()
-            && tm.is_replaying()
-        {
-            return Ok(());
-        }
-
-        match &self.inner {
-            Typed { adapter, .. } => {
-                let mut conn = adapter.borrow_tlocal_connection(None, Some(node_id.to_string()))?;
-                adapter.restore_warehouse(&mut conn, node_id, self.cancellation_token.clone())?;
-                Ok(())
-            }
-            Parse(_) => Ok(()),
-        }
-    }
-
     /// Used internally to execute a Redshift `USE <database>` statement, switching the active
     /// database for a cross-database node. Returns the required reset state for the caller to
     /// restore after materialization if `USE` ran. Only valid during runtime for Redshift.
@@ -3839,9 +3816,20 @@ impl Adapter {
         }
     }
 
-    /// Used internally to execute a Redshift `RESET USE` statement.
+    /// Ends a node's work on this thread's connection. Rolls back the transaction the node left
+    /// open, if transactions are managed, then resets the node's `overrides`. Call it when a node or
+    /// one of its materializations finishes, so its locks are not held until the next node on this
+    /// thread.
+    ///
+    /// Then, for Bridge, marks a safe point so the driver may move the connection to a new
+    /// session. The driver clears the mark on the next call, so it must come after the resets.
+    ///
+    /// If a step fails, the session is in an unknown state or the wrong scope, so the thread's
+    /// connection is dropped instead of being left for the next node, and no safe point is
+    /// marked. The fingerprint check in `borrow_tlocal_connection` can't catch this: the
+    /// connection's configuration is unchanged, only its session is wrong.
     #[tracing::instrument(skip(self), level = "trace")]
-    pub fn reset_database(&self, node_id: &str) -> FsResult<()> {
+    pub fn end_node_transaction(&self, node_id: &str, overrides: &[NodeOverride]) -> FsResult<()> {
         // TODO(jason): Record/replay non-jinja internal calls non-invasively
         // https://github.com/dbt-labs/fs/issues/7736
         if let Some(tm) = self.time_machine()
@@ -3849,38 +3837,58 @@ impl Adapter {
         {
             return Ok(());
         }
+        let Typed { adapter, .. } = &self.inner else {
+            return Ok(());
+        };
 
-        match &self.inner {
-            Typed { adapter, .. } => {
-                let mut conn = adapter.borrow_tlocal_connection(None, Some(node_id.to_string()))?;
-                adapter.reset_database(&mut conn, node_id, self.cancellation_token.clone())?;
-                Ok(())
-            }
-            Parse(_) => Ok(()),
+        // The connection is parked again when `rollback_and_reset` returns, unless its guard
+        // discarded it, so the drop and the mark find it in the slot.
+        self.rollback_and_reset(adapter, node_id, overrides)
+            .inspect_err(|_| crate::connection::drop_thread_local_connection())?;
+        if adapter.engine().get_config().use_dbt_cloud_credentials() {
+            crate::connection::mark_parked_connection_safe_point(adapter.adapter_type());
         }
+        Ok(())
     }
 
-    /// Ends the transaction a node left open, if transactions are managed. Call it when the
-    /// node finishes, so its locks are not held until the next node on this thread.
-    #[tracing::instrument(skip(self), level = "trace")]
-    pub fn end_node_transaction(&self, node_id: &str) -> FsResult<()> {
-        if let Some(tm) = self.time_machine()
-            && tm.is_replaying()
-        {
+    fn rollback_and_reset(
+        &self,
+        adapter: &AdapterImpl,
+        node_id: &str,
+        overrides: &[NodeOverride],
+    ) -> FsResult<()> {
+        let has_open_transaction = adapter.has_open_transaction();
+        if !has_open_transaction && overrides.is_empty() {
             return Ok(());
         }
-
-        match &self.inner {
-            Typed { adapter, .. } if adapter.has_open_transaction() => {
-                let mut conn = adapter.borrow_tlocal_connection(None, Some(node_id.to_string()))?;
-                adapter.rollback_open_transaction(
-                    &mut conn,
-                    node_id,
-                    self.cancellation_token.clone(),
-                )
-            }
-            _ => Ok(()),
+        let mut conn = adapter.borrow_tlocal_connection(None, Some(node_id.to_string()))?;
+        let token = &self.cancellation_token;
+        if has_open_transaction {
+            adapter.rollback_open_transaction(&mut conn, node_id, token.clone())?;
         }
+        for target in overrides.iter().copied() {
+            let (result, failure) = match target {
+                NodeOverride::Database => (
+                    adapter.reset_database(&mut conn, node_id, token.clone()),
+                    "reset database context (RESET USE)",
+                ),
+                NodeOverride::Warehouse => (
+                    adapter.restore_warehouse(&mut conn, node_id, token.clone()),
+                    "restore warehouse",
+                ),
+            };
+            result.map_err(|e| {
+                // Keep the code so the task runner sees the run being cancelled.
+                if e.code.is_cancellation() && token.is_cancelled() {
+                    return e;
+                }
+                fs_err!(
+                    ErrorCode::ExecutionError,
+                    "Failed to {failure} for node '{node_id}': {e}"
+                )
+            })?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
