@@ -65,6 +65,32 @@ fn ci_merge_body(sql: &str) -> String {
     )
 }
 
+/// [`CI_UPDATE_SET`] with `is_deleted` excluded.
+const CI_UPDATE_SET_WITHOUT_IS_DELETED: &str =
+    r#"update set "ID" = DBT_INTERNAL_SOURCE."ID", "AMOUNT" = DBT_INTERNAL_SOURCE."AMOUNT""#;
+
+/// The `on` clause of [`ci_local_config`]'s merge.
+const CI_ON_ID: &str = "DBT_INTERNAL_DEST.id = DBT_INTERNAL_SOURCE.id";
+
+/// A merge body over [`CI_SQL`] matching on `on`, with `update` as the matched-row action (none
+/// leaves matched rows alone).
+fn ci_merge_body_with(on: &str, update: Option<&str>) -> String {
+    let when_matched = update.map_or(String::new(), |u| format!(" when matched then {u}"));
+    format!(
+        "merge into SELF as DBT_INTERNAL_DEST using ( {CI_SQL} ) as DBT_INTERNAL_SOURCE on {on}{when_matched} when not matched then {CI_INSERT}"
+    )
+}
+
+/// Creates a CI DT from `local` with no existing relation, and returns its DDL (the statement
+/// after discovery).
+fn ci_create_ddl_for(local: &LocalConfig) -> String {
+    let fixture = fixture(None, RemoteState::default());
+    render_ci(&fixture, local, false).expect("CI DT should render");
+    let executed = fixture.executed();
+    assert_eq!(executed[0], ci_discovery_sql());
+    executed[1].clone()
+}
+
 fn ci_ddl(verb: &str, body: &str) -> String {
     format!(
         "{verb} dynamic table {RENDERED_RELATION} {CI_COLUMNS_DDL} target_lag = '1 minute' warehouse = WH refresh_mode = CUSTOM_INCREMENTAL initialize = ON_CREATE scheduler = 'ENABLE' refresh using ( {body} )"
@@ -134,7 +160,6 @@ fn ci_full_refresh_replaces_with_the_same_body_as_create() {
 
 #[test]
 fn ci_composite_key_and_delete_condition() {
-    let fixture = fixture(None, RemoteState::default());
     let local = LocalConfig {
         refresh_using: refresh_using(&[
             ("unique_key", Value::from(vec!["id", "amount"])),
@@ -145,12 +170,11 @@ fn ci_composite_key_and_delete_condition() {
         ]),
         ..ci_local_config()
     };
-    render_ci(&fixture, &local, false).expect("CI DT should render");
 
     let body = format!(
         "merge into SELF as DBT_INTERNAL_DEST using ( {CI_SQL} ) as DBT_INTERNAL_SOURCE on DBT_INTERNAL_DEST.id = DBT_INTERNAL_SOURCE.id and DBT_INTERNAL_DEST.amount = DBT_INTERNAL_SOURCE.amount when matched and coalesce(DBT_INTERNAL_SOURCE.is_deleted, false) then delete when matched then {CI_UPDATE_SET} when not matched and not coalesce(DBT_INTERNAL_SOURCE.is_deleted, false) then {CI_INSERT}"
     );
-    assert_eq!(fixture.executed()[1], ci_ddl("create", &body));
+    assert_eq!(ci_create_ddl_for(&local), ci_ddl("create", &body));
 }
 
 #[test]
@@ -321,50 +345,39 @@ fn ci_without_target_lag_is_refreshed_after_the_build() {
 
 #[test]
 fn ci_merge_column_lists_accept_a_single_column_name() {
-    let excluded = fixture(None, RemoteState::default());
     let local = LocalConfig {
         refresh_using: refresh_using(&[("merge_exclude_columns", Value::from("is_deleted"))]),
         ..ci_local_config()
     };
-    render_ci(&excluded, &local, false).expect("CI DT should render");
-    let body = format!(
-        r#"merge into SELF as DBT_INTERNAL_DEST using ( {CI_SQL} ) as DBT_INTERNAL_SOURCE on DBT_INTERNAL_DEST.id = DBT_INTERNAL_SOURCE.id when matched then update set "ID" = DBT_INTERNAL_SOURCE."ID", "AMOUNT" = DBT_INTERNAL_SOURCE."AMOUNT" when not matched then {CI_INSERT}"#
-    );
-    assert_eq!(excluded.executed()[1], ci_ddl("create", &body));
+    let body = ci_merge_body_with(CI_ON_ID, Some(CI_UPDATE_SET_WITHOUT_IS_DELETED));
+    assert_eq!(ci_create_ddl_for(&local), ci_ddl("create", &body));
 
-    let updated = fixture(None, RemoteState::default());
     let local = LocalConfig {
         merge_update_columns: Some(Value::from("amount")),
         refresh_using: refresh_using(&[]),
         ..ci_local_config()
     };
-    render_ci(&updated, &local, false).expect("CI DT should render");
-    let body = format!(
-        "merge into SELF as DBT_INTERNAL_DEST using ( {CI_SQL} ) as DBT_INTERNAL_SOURCE on DBT_INTERNAL_DEST.id = DBT_INTERNAL_SOURCE.id when matched then update set amount = DBT_INTERNAL_SOURCE.amount when not matched then {CI_INSERT}"
+    let body = ci_merge_body_with(
+        CI_ON_ID,
+        Some("update set amount = DBT_INTERNAL_SOURCE.amount"),
     );
-    assert_eq!(updated.executed()[1], ci_ddl("create", &body));
+    assert_eq!(ci_create_ddl_for(&local), ci_ddl("create", &body));
 }
-
 #[test]
 fn ci_merge_column_lists_fall_back_as_a_pair() {
     // A block setting only `merge_exclude_columns` doesn't meet a top-level
     // `merge_update_columns` (from a folder, say): the block's pair is used.
-    let fixture = fixture(None, RemoteState::default());
     let local = LocalConfig {
         merge_update_columns: Some(Value::from(vec!["amount"])),
         refresh_using: refresh_using(&[("merge_exclude_columns", Value::from(vec!["is_deleted"]))]),
         ..ci_local_config()
     };
-    render_ci(&fixture, &local, false).expect("CI DT should render");
-    let body = format!(
-        r#"merge into SELF as DBT_INTERNAL_DEST using ( {CI_SQL} ) as DBT_INTERNAL_SOURCE on DBT_INTERNAL_DEST.id = DBT_INTERNAL_SOURCE.id when matched then update set "ID" = DBT_INTERNAL_SOURCE."ID", "AMOUNT" = DBT_INTERNAL_SOURCE."AMOUNT" when not matched then {CI_INSERT}"#
-    );
-    assert_eq!(fixture.executed()[1], ci_ddl("create", &body));
+    let body = ci_merge_body_with(CI_ON_ID, Some(CI_UPDATE_SET_WITHOUT_IS_DELETED));
+    assert_eq!(ci_create_ddl_for(&local), ci_ddl("create", &body));
 }
 
 #[test]
 fn ci_every_column_excluded_leaves_matched_rows_alone() {
-    let fixture = fixture(None, RemoteState::default());
     let local = LocalConfig {
         refresh_using: refresh_using(&[(
             "merge_exclude_columns",
@@ -372,11 +385,8 @@ fn ci_every_column_excluded_leaves_matched_rows_alone() {
         )]),
         ..ci_local_config()
     };
-    render_ci(&fixture, &local, false).expect("CI DT should render");
-    let body = format!(
-        "merge into SELF as DBT_INTERNAL_DEST using ( {CI_SQL} ) as DBT_INTERNAL_SOURCE on DBT_INTERNAL_DEST.id = DBT_INTERNAL_SOURCE.id when not matched then {CI_INSERT}"
-    );
-    assert_eq!(fixture.executed()[1], ci_ddl("create", &body));
+    let body = ci_merge_body_with(CI_ON_ID, None);
+    assert_eq!(ci_create_ddl_for(&local), ci_ddl("create", &body));
 }
 
 #[test]
@@ -485,45 +495,37 @@ fn ci_requires_a_refresh_using_strategy() {
 
 #[test]
 fn ci_ignores_a_top_level_incremental_strategy() {
-    let fixture = fixture(None, RemoteState::default());
     let local = LocalConfig {
         incremental_strategy: Some("append"),
         ..ci_local_config()
     };
-    render_ci(&fixture, &local, false).expect("CI DT should render");
     assert_eq!(
-        fixture.executed()[1],
+        ci_create_ddl_for(&local),
         ci_ddl("create", &ci_merge_body(CI_SQL))
     );
 }
 
 #[test]
 fn ci_falls_back_to_the_top_level_unique_key_and_merge_columns() {
-    let fixture = fixture(None, RemoteState::default());
     let local = LocalConfig {
         refresh_using: refresh_using(&[("unique_key", Value::UNDEFINED)]),
         unique_key: Some(Value::from("id")),
         merge_exclude_columns: Some(Value::from(vec!["is_deleted"])),
         ..ci_local_config()
     };
-    render_ci(&fixture, &local, false).expect("CI DT should render");
 
-    let body = format!(
-        r#"merge into SELF as DBT_INTERNAL_DEST using ( {CI_SQL} ) as DBT_INTERNAL_SOURCE on DBT_INTERNAL_DEST.id = DBT_INTERNAL_SOURCE.id when matched then update set "ID" = DBT_INTERNAL_SOURCE."ID", "AMOUNT" = DBT_INTERNAL_SOURCE."AMOUNT" when not matched then {CI_INSERT}"#
-    );
-    assert_eq!(fixture.executed()[1], ci_ddl("create", &body));
+    let body = ci_merge_body_with(CI_ON_ID, Some(CI_UPDATE_SET_WITHOUT_IS_DELETED));
+    assert_eq!(ci_create_ddl_for(&local), ci_ddl("create", &body));
 }
 
 #[test]
 fn ci_refresh_using_unique_key_takes_precedence_over_top_level() {
-    let fixture = fixture(None, RemoteState::default());
     let local = LocalConfig {
         unique_key: Some(Value::from("amount")),
         ..ci_local_config()
     };
-    render_ci(&fixture, &local, false).expect("CI DT should render");
     assert_eq!(
-        fixture.executed()[1],
+        ci_create_ddl_for(&local),
         ci_ddl("create", &ci_merge_body(CI_SQL))
     );
 }
@@ -739,32 +741,27 @@ fn ci_empty_run_leaves_the_changes_macro_form_alone() {
 
 #[test]
 fn ci_merge_update_columns_narrow_the_update() {
-    let fixture = fixture(None, RemoteState::default());
     let local = LocalConfig {
         refresh_using: refresh_using(&[("merge_update_columns", Value::from(vec!["amount"]))]),
         ..ci_local_config()
     };
-    render_ci(&fixture, &local, false).expect("CI DT should render");
 
-    let body = format!(
-        "merge into SELF as DBT_INTERNAL_DEST using ( {CI_SQL} ) as DBT_INTERNAL_SOURCE on DBT_INTERNAL_DEST.id = DBT_INTERNAL_SOURCE.id when matched then update set amount = DBT_INTERNAL_SOURCE.amount when not matched then {CI_INSERT}"
+    let body = ci_merge_body_with(
+        CI_ON_ID,
+        Some("update set amount = DBT_INTERNAL_SOURCE.amount"),
     );
-    assert_eq!(fixture.executed()[1], ci_ddl("create", &body));
+    assert_eq!(ci_create_ddl_for(&local), ci_ddl("create", &body));
 }
 
 #[test]
 fn ci_merge_exclude_columns_are_not_updated() {
-    let fixture = fixture(None, RemoteState::default());
     let local = LocalConfig {
         refresh_using: refresh_using(&[("merge_exclude_columns", Value::from(vec!["is_deleted"]))]),
         ..ci_local_config()
     };
-    render_ci(&fixture, &local, false).expect("CI DT should render");
 
-    let body = format!(
-        r#"merge into SELF as DBT_INTERNAL_DEST using ( {CI_SQL} ) as DBT_INTERNAL_SOURCE on DBT_INTERNAL_DEST.id = DBT_INTERNAL_SOURCE.id when matched then update set "ID" = DBT_INTERNAL_SOURCE."ID", "AMOUNT" = DBT_INTERNAL_SOURCE."AMOUNT" when not matched then {CI_INSERT}"#
-    );
-    assert_eq!(fixture.executed()[1], ci_ddl("create", &body));
+    let body = ci_merge_body_with(CI_ON_ID, Some(CI_UPDATE_SET_WITHOUT_IS_DELETED));
+    assert_eq!(ci_create_ddl_for(&local), ci_ddl("create", &body));
 }
 
 #[test]
@@ -867,8 +864,9 @@ fn ci_create_or_alter_deploys_a_refresh_using_change_in_place() {
     };
     render_ci(&fixture, &local, false).expect("CI DT should render");
 
-    let body = format!(
-        "merge into SELF as DBT_INTERNAL_DEST using ( {CI_SQL} ) as DBT_INTERNAL_SOURCE on DBT_INTERNAL_DEST.id = DBT_INTERNAL_SOURCE.id and DBT_INTERNAL_DEST.amount = DBT_INTERNAL_SOURCE.amount when matched then {CI_UPDATE_SET} when not matched then {CI_INSERT}"
+    let body = ci_merge_body_with(
+        "DBT_INTERNAL_DEST.id = DBT_INTERNAL_SOURCE.id and DBT_INTERNAL_DEST.amount = DBT_INTERNAL_SOURCE.amount",
+        Some(CI_UPDATE_SET),
     );
     assert_eq!(
         fixture.executed(),
