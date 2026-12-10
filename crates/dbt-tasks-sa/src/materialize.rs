@@ -139,6 +139,33 @@ fn execute_materialization_macro(
     })
 }
 
+/// Cleans up after a failed incremental run. Only MotherDuck has anything to clean up: it drops
+/// the run's staging relation. Does nothing for other adapters.
+///
+/// A failed run can leave its staging relation behind. Either the database removes it
+/// (temporary tables) or it stays. MotherDuck has no temporary tables, so we drop it explicitly
+/// instead of leaving clutter in the user's schema. The drop is the macro
+/// `motherduck__drop_incremental_staging`.
+fn on_run_failure(
+    adapter_type: AdapterType,
+    materialization: &DbtMaterialization,
+    jinja_env: &JinjaEnv,
+    context: &mut OverlayMap,
+) -> FsResult<()> {
+    if adapter_type != AdapterType::MotherDuck
+        || *materialization != DbtMaterialization::Incremental
+    {
+        return Ok(());
+    }
+    let expr = jinja_env.compile_expression("motherduck__drop_incremental_staging()")?;
+    let rendered = expr.eval(&*context, &[])?;
+    debug_assert!(
+        rendered.to_string().is_empty(),
+        "motherduck__drop_incremental_staging rendered {rendered:?}"
+    );
+    Ok(())
+}
+
 fn apply_node_overrides(
     adapter: &Adapter,
     custom_warehouse: Option<String>,
@@ -159,6 +186,11 @@ fn apply_node_overrides(
         node_overrides.push(node_override);
     }
     Ok(node_overrides)
+}
+
+/// Whether the run failed with an error of its own, not because it was cancelled.
+fn did_fail<T>(result: &FsResult<T>, adapter: &Adapter) -> bool {
+    matches!(result, Err(e) if !is_run_cancellation(e, adapter))
 }
 
 /// Whether `e` is the run being cancelled (Ctrl+C or `--fail-fast`). The code alone does not say
@@ -913,7 +945,7 @@ pub fn materialize_model(
     )?;
 
     let result = execute_materialization_macro(
-        jinja_env,
+        jinja_env.clone(),
         &macro_name,
         &mut context,
         "model",
@@ -922,6 +954,10 @@ pub fn materialize_model(
         run_path,
     );
 
+    if did_fail(&result, adapter) {
+        // The run already failed and its error is the one to report, so a failed drop is ignored.
+        let _ = on_run_failure(adapter_type, &materialization, &jinja_env, &mut context);
+    }
     end_node_transaction(adapter, &unique_id, &node_overrides, result)
         .map(|value| (value, result_store.main_adapter_response()))
 }
@@ -1295,7 +1331,7 @@ pub fn materialize_microbatch_model(
     )?;
 
     let result = execute_materialization_macro(
-        jinja_env,
+        jinja_env.clone(),
         &macro_name,
         &mut run_node_context,
         "model",
@@ -1304,6 +1340,15 @@ pub fn materialize_microbatch_model(
         run_path,
     );
 
+    if did_fail(&result, adapter) {
+        // The run already failed and its error is the one to report, so a failed drop is ignored.
+        let _ = on_run_failure(
+            adapter_type,
+            &model.__base_attr__.materialized,
+            &jinja_env,
+            &mut run_node_context,
+        );
+    }
     end_node_transaction(adapter, &unique_id, &node_overrides, result)
 }
 

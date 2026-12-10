@@ -235,3 +235,75 @@ fn seed_insert_uses_the_adapter_binding_char() {
     assert!(sql.contains("(?,?),(?,?)"), "{rendered}");
     assert!(!sql.contains("%s"), "{rendered}");
 }
+
+/// The `batch_id` keyword the macro passed to `get_incremental_staging_path`.
+fn batch_id_kwarg(args: &[Value]) -> String {
+    args.last()
+        .and_then(|kwargs| kwargs.get_item(&Value::from("batch_id")).ok())
+        .map(|v| v.to_string())
+        .unwrap_or_default()
+}
+
+/// Renders `motherduck__drop_incremental_staging` with `model` and returns the batch id it asked
+/// the staging path for and the relations it dropped.
+fn render_drop_staging(model: Value) -> (Vec<String>, Vec<String>) {
+    use std::sync::{Arc, Mutex};
+
+    let harness = harness();
+    let batch_ids = Arc::new(Mutex::new(Vec::new()));
+    let dropped = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&batch_ids);
+    harness
+        .mock()
+        .on("get_incremental_staging_path", move |args| {
+            seen.lock().unwrap().push(batch_id_kwarg(args));
+            Ok(Value::from_serialize(BTreeMap::from([
+                ("database", Value::from("TEST_DB")),
+                ("schema", Value::from("main")),
+                ("identifier", Value::from("orders__dbt_tmp")),
+            ])))
+        });
+    let seen = Arc::clone(&dropped);
+    harness.mock().on("drop_relation", move |args| {
+        seen.lock()
+            .unwrap()
+            .push(args.first().map(|v| v.to_string()).unwrap_or_default());
+        Ok(Value::UNDEFINED)
+    });
+    let ctx = harness
+        .materialization_context("orders", "")
+        .relation_type(RelationType::Table)
+        .with("model", model)
+        .build();
+    let rendered = harness
+        .render("{{ motherduck__drop_incremental_staging() }}", ctx)
+        .expect("drop_incremental_staging should render");
+    assert_eq!(rendered, "");
+    let batch_ids = batch_ids.lock().unwrap().clone();
+    let dropped = dropped.lock().unwrap().clone();
+    (batch_ids, dropped)
+}
+
+#[test]
+fn drop_incremental_staging_drops_the_staging_table() {
+    let model = Value::from_serialize(BTreeMap::<String, String>::new());
+    let (batch_ids, dropped) = render_drop_staging(model);
+    assert_eq!(batch_ids, [""]);
+    assert_eq!(dropped.len(), 1, "{dropped:?}");
+    assert!(dropped[0].contains("orders__dbt_tmp"), "{dropped:?}");
+    assert!(!dropped[0].contains("\"orders\""), "{dropped:?}");
+}
+
+#[test]
+fn drop_incremental_staging_names_the_microbatch_batch() {
+    let model = Value::from_serialize(BTreeMap::from([(
+        "batch",
+        BTreeMap::from([
+            ("id", "20250101"),
+            ("event_time_start", "2025-01-01 00:00:00+00:00"),
+        ]),
+    )]));
+    let (batch_ids, dropped) = render_drop_staging(model);
+    assert_eq!(batch_ids, ["20250101"]);
+    assert_eq!(dropped.len(), 1, "{dropped:?}");
+}
