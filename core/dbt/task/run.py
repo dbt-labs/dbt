@@ -777,6 +777,11 @@ class MicrobatchModelRunner(ModelRunner):
             and relation.type == "table"
             and model.config.materialized == "incremental"
         ):
+            # `dbt retry` only sets previous_batch_results when some batches already
+            # succeeded (see RetryTask). Those batches are in the relation, so the
+            # retried batches must not rebuild it, even when full refresh is set.
+            if model.previous_batch_results is not None:
+                return True
             if model.config.full_refresh is not None:
                 return not model.config.full_refresh
             else:
