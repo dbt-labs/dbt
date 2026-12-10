@@ -23,13 +23,18 @@
 -- funcsign: () -> dict[string, any]
 {% macro snowflake__custom_incremental_settings() -%}
 {#- The settings in `snowflake.refresh_using`. `unique_key` and the merge column lists fall back to
-    the model's top-level configs; `strategy` and `delete_condition` are only read from the block. -#}
+    the model's top-level configs; `strategy` and `delete_condition` are only read from the block.
+    The two column lists fall back as a pair, so a block setting one never meets the other from
+    the model's top level. A single column name becomes a one-element list. -#}
     {%- set block = snowflake__custom_incremental_refresh_using() or {} -%}
+    {%- set columns_from = block if (block.get('merge_update_columns') or block.get('merge_exclude_columns')) else config -%}
+    {%- set merge_update_columns = columns_from.get('merge_update_columns') -%}
+    {%- set merge_exclude_columns = columns_from.get('merge_exclude_columns') -%}
     {{ return({
         'strategy': (block.get('strategy') or '') | lower,
         'unique_key': block.get('unique_key') or config.get('unique_key'),
-        'merge_update_columns': block.get('merge_update_columns') or config.get('merge_update_columns'),
-        'merge_exclude_columns': block.get('merge_exclude_columns') or config.get('merge_exclude_columns'),
+        'merge_update_columns': [merge_update_columns] if merge_update_columns is string else merge_update_columns,
+        'merge_exclude_columns': [merge_exclude_columns] if merge_exclude_columns is string else merge_exclude_columns,
         'delete_condition': block.get('delete_condition'),
     }) }}
 {%- endmacro %}
@@ -106,10 +111,12 @@
 {% macro snowflake__custom_incremental_discover_columns(relation, sql) -%}
 {#-
     Learn the model's output columns, which a CI DT must declare because Snowflake cannot infer
-    them from DML. The compiled model SQL runs zero-row into a temporary table, which is described.
-    An unbounded CHANGES only runs inside a refresh, so the clauses `changes()` emitted start now
-    here: `at(offset => 0)` returns no rows but the same columns. CHANGES written by hand in
-    another form runs as written.
+    them from DML. Outside a refresh, Snowflake documents CHANGES with a start point (AT / BEFORE),
+    so the clauses `changes()` emitted start now here: `at(offset => 0)` returns no rows but the
+    same columns. CHANGES written by hand in another form runs unbounded, which a Snowflake beta
+    build accepted in a plain SELECT (zero rows). Hand-written text identical to `changes()`'s
+    output gets the start point too, so one followed by its own AT / BEFORE fails here; a refresh
+    body rejects AT / BEFORE anyway.
 -#}
     {%- set default_clause = snowflake__changes_clause('DEFAULT') -%}
     {%- set append_only_clause = snowflake__changes_clause('APPEND_ONLY') -%}
@@ -158,11 +165,8 @@ refresh using (
 {% macro snowflake__custom_incremental_merge_sql(sql, columns, settings) -%}
 {#-
     The model SQL is wrapped in a subquery: a CI DT body cannot start with WITH (a syntax error),
-    while a WITH inside the USING subquery is accepted.
-    `delete_condition` is tested against the incoming row: a matched row it holds for is deleted,
-    and an unmatched one is not inserted.
-    `merge_update_columns` / `merge_exclude_columns` narrow the updated columns, as in the
-    incremental merge. `settings` is `snowflake__custom_incremental_settings()`.
+    while a WITH inside the USING subquery is accepted. With every column excluded from the update,
+    a matched row is left as it is. `settings` is `snowflake__custom_incremental_settings()`.
 -#}
     {%- set unique_key = settings.unique_key -%}
     {%- set unique_keys = [unique_key] if unique_key is string else unique_key -%}
@@ -177,6 +181,8 @@ on {% for key in unique_keys %}DBT_INTERNAL_DEST.{{ key }} = DBT_INTERNAL_SOURCE
 {%- if delete_condition %}
 when matched and coalesce({{ delete_condition }}, false) then delete
 {%- endif %}
+{%- if update_columns %}
 when matched then update set {% for name in update_columns %}{{ name }} = DBT_INTERNAL_SOURCE.{{ name }}{% if not loop.last %}, {% endif %}{% endfor %}
+{%- endif %}
 when not matched{% if delete_condition %} and not coalesce({{ delete_condition }}, false){% endif %} then insert ({{ column_names | join(', ') }}) values ({% for name in column_names %}DBT_INTERNAL_SOURCE.{{ name }}{% if not loop.last %}, {% endif %}{% endfor %})
 {%- endmacro %}

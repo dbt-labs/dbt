@@ -221,9 +221,19 @@ fn ci_switch_respects_on_configuration_change() {
     // CI DT -> regular: the refresh_mode diff flags AUTO vs. CUSTOM_INCREMENTAL.
     let fixture_back = fixture(Some(RelationType::DynamicTable), ci_matching_remote_state());
     let result = render(&fixture_back, &base_local_config(), false, "fail");
+    assert_render_error(
+        result,
+        &fixture_back,
+        "`on_configuration_change` was set to `fail`",
+    );
+
+    let fixture_back = fixture(Some(RelationType::DynamicTable), ci_matching_remote_state());
+    render(&fixture_back, &base_local_config(), false, "continue")
+        .expect("`continue` must not raise");
     assert!(
-        result.is_err(),
-        "`fail` must raise on CI DT -> regular, got: {result:?}"
+        fixture_back.executed().is_empty(),
+        "`continue` must skip CI DT -> regular, got: {:?}",
+        fixture_back.executed()
     );
 }
 
@@ -293,17 +303,153 @@ fn ci_without_target_lag_is_refreshed_after_the_build() {
     };
     render_ci(&fixture, &local, false).expect("CI DT should render");
 
-    let executed = fixture.executed();
-    assert_eq!(executed.len(), 3, "got: {executed:?}");
-    assert!(
-        executed[1].contains("scheduler = 'DISABLE' refresh using ("),
-        "got: {}",
-        executed[1]
-    );
     assert_eq!(
-        executed[2],
-        format!("alter dynamic table {RENDERED_RELATION} refresh")
+        fixture.executed(),
+        vec![
+            ci_discovery_sql(),
+            format!(
+                "create dynamic table {RENDERED_RELATION} {CI_COLUMNS_DDL} warehouse = WH refresh_mode = CUSTOM_INCREMENTAL initialize = ON_CREATE scheduler = 'DISABLE' refresh using ( {} )",
+                ci_merge_body(CI_SQL)
+            ),
+            format!("alter dynamic table {RENDERED_RELATION} refresh"),
+        ]
     );
+}
+
+#[test]
+fn ci_merge_column_lists_accept_a_single_column_name() {
+    let excluded = fixture(None, RemoteState::default());
+    let local = LocalConfig {
+        refresh_using: refresh_using(&[("merge_exclude_columns", Value::from("is_deleted"))]),
+        ..ci_local_config()
+    };
+    render_ci(&excluded, &local, false).expect("CI DT should render");
+    let body = format!(
+        r#"merge into SELF as DBT_INTERNAL_DEST using ( {CI_SQL} ) as DBT_INTERNAL_SOURCE on DBT_INTERNAL_DEST.id = DBT_INTERNAL_SOURCE.id when matched then update set "ID" = DBT_INTERNAL_SOURCE."ID", "AMOUNT" = DBT_INTERNAL_SOURCE."AMOUNT" when not matched then {CI_INSERT}"#
+    );
+    assert_eq!(excluded.executed()[1], ci_ddl("create", &body));
+
+    let updated = fixture(None, RemoteState::default());
+    let local = LocalConfig {
+        merge_update_columns: Some(Value::from("amount")),
+        refresh_using: refresh_using(&[]),
+        ..ci_local_config()
+    };
+    render_ci(&updated, &local, false).expect("CI DT should render");
+    let body = format!(
+        "merge into SELF as DBT_INTERNAL_DEST using ( {CI_SQL} ) as DBT_INTERNAL_SOURCE on DBT_INTERNAL_DEST.id = DBT_INTERNAL_SOURCE.id when matched then update set amount = DBT_INTERNAL_SOURCE.amount when not matched then {CI_INSERT}"
+    );
+    assert_eq!(updated.executed()[1], ci_ddl("create", &body));
+}
+
+#[test]
+fn ci_merge_column_lists_fall_back_as_a_pair() {
+    // A block setting only `merge_exclude_columns` doesn't meet a top-level
+    // `merge_update_columns` (from a folder, say): the block's pair is used.
+    let fixture = fixture(None, RemoteState::default());
+    let local = LocalConfig {
+        merge_update_columns: Some(Value::from(vec!["amount"])),
+        refresh_using: refresh_using(&[("merge_exclude_columns", Value::from(vec!["is_deleted"]))]),
+        ..ci_local_config()
+    };
+    render_ci(&fixture, &local, false).expect("CI DT should render");
+    let body = format!(
+        r#"merge into SELF as DBT_INTERNAL_DEST using ( {CI_SQL} ) as DBT_INTERNAL_SOURCE on DBT_INTERNAL_DEST.id = DBT_INTERNAL_SOURCE.id when matched then update set "ID" = DBT_INTERNAL_SOURCE."ID", "AMOUNT" = DBT_INTERNAL_SOURCE."AMOUNT" when not matched then {CI_INSERT}"#
+    );
+    assert_eq!(fixture.executed()[1], ci_ddl("create", &body));
+}
+
+#[test]
+fn ci_every_column_excluded_leaves_matched_rows_alone() {
+    let fixture = fixture(None, RemoteState::default());
+    let local = LocalConfig {
+        refresh_using: refresh_using(&[(
+            "merge_exclude_columns",
+            Value::from(vec!["id", "amount", "is_deleted"]),
+        )]),
+        ..ci_local_config()
+    };
+    render_ci(&fixture, &local, false).expect("CI DT should render");
+    let body = format!(
+        "merge into SELF as DBT_INTERNAL_DEST using ( {CI_SQL} ) as DBT_INTERNAL_SOURCE on DBT_INTERNAL_DEST.id = DBT_INTERNAL_SOURCE.id when not matched then {CI_INSERT}"
+    );
+    assert_eq!(fixture.executed()[1], ci_ddl("create", &body));
+}
+
+#[test]
+fn ci_refresh_using_change_without_create_or_alter_is_a_no_op() {
+    // With the flag off, `snowflake.refresh_using` isn't a configuration change Snowflake can
+    // read back, so editing it, like editing the model SQL, needs --full-refresh.
+    let fixture = fixture(Some(RelationType::DynamicTable), ci_matching_remote_state());
+    let local = LocalConfig {
+        refresh_using: refresh_using(&[("unique_key", Value::from("amount"))]),
+        ..ci_local_config()
+    };
+    render_ci(&fixture, &local, false).expect("CI DT should render");
+    assert!(
+        fixture.executed().is_empty(),
+        "got: {:?}",
+        fixture.executed()
+    );
+    assert_eq!(fixture.raw_results(), vec!["main=skip".to_string()]);
+}
+
+#[test]
+fn ci_transient_change_replaces() {
+    for create_or_alter in [false, true] {
+        let fixture = fixture_with(
+            Some(RelationType::DynamicTable),
+            RemoteState {
+                transient: Some(false),
+                ..ci_matching_remote_state()
+            },
+            FixtureOptions {
+                create_or_alter,
+                ..Default::default()
+            },
+        );
+        let local = LocalConfig {
+            transient: Some(true),
+            ..ci_local_config()
+        };
+        render_ci(&fixture, &local, false).expect("CI DT should render");
+        assert_eq!(
+            fixture.executed(),
+            vec![
+                ci_discovery_sql(),
+                ci_ddl("create or replace transient", &ci_merge_body(CI_SQL)),
+            ],
+            "create_or_alter={create_or_alter}"
+        );
+    }
+}
+
+#[test]
+fn ci_over_an_existing_table_replaces_it() {
+    for create_or_alter in [false, true] {
+        let fixture = fixture_with(
+            Some(RelationType::Table),
+            RemoteState::default(),
+            FixtureOptions {
+                create_or_alter,
+                ..Default::default()
+            },
+        );
+        render_ci(&fixture, &ci_local_config(), false).expect("CI DT should render");
+        // The table is moved aside, the CI DT created, then the backup dropped.
+        let backup = format!("{DATABASE}.{SCHEMA}.{IDENTIFIER}__dbt_backup");
+        assert_eq!(
+            fixture.executed(),
+            vec![
+                ci_discovery_sql(),
+                format!(
+                    "-- get the standard backup name -- drop any pre-existing backup drop table if exists {backup} cascade ; -- use `render` to ensure that the fully qualified name is used alter table {RENDERED_RELATION} rename to {backup} ; {} ; -- get the standard backup name drop table if exists {backup} cascade",
+                    ci_ddl("create", &ci_merge_body(CI_SQL))
+                ),
+            ],
+            "create_or_alter={create_or_alter}"
+        );
+    }
 }
 
 #[test]
@@ -429,7 +575,8 @@ fn ci_delete_condition_cannot_reference_the_target_row() {
 #[test]
 fn ci_hand_written_changes_is_discovered_unbounded_and_stored_as_written() {
     // Only the `changes()` macro's own text gets discovery's `at(offset => 0)`; CHANGES written
-    // another way runs as written (a bare CHANGES in a plain SELECT returns zero rows).
+    // another way runs unbounded (a Snowflake beta build returned zero rows for it in a plain
+    // SELECT).
     let fixture = fixture(None, RemoteState::default());
     let sql =
         "select o.id, o.amount from RAW.PUBLIC.ORDERS CHANGES ( INFORMATION => default ) as o";
@@ -461,24 +608,35 @@ fn ci_discovery_bounds_both_changes_modes() {
 
 #[test]
 fn ci_metadata_column_in_the_output_is_rejected() {
-    let fixture = fixture_with(
-        None,
-        RemoteState::default(),
-        FixtureOptions {
-            columns: Some(&[("ID", "NUMBER(38,0)"), ("METADATA$ACTION", "VARCHAR(6)")]),
-            ..Default::default()
-        },
-    );
-    let err = render_ci(&fixture, &ci_local_config(), false).expect_err("must raise");
-    assert!(
-        format!("{err:?}").contains("METADATA$ACTION"),
-        "got: {err:?}"
-    );
-    assert_eq!(
-        fixture.executed(),
-        vec![ci_discovery_sql()],
-        "only discovery runs before the error"
-    );
+    const OUTPUTS: [&[(&str, &str)]; 3] = [
+        &[("ID", "NUMBER(38,0)"), ("METADATA$ACTION", "VARCHAR(6)")],
+        &[("ID", "NUMBER(38,0)"), ("METADATA$ISUPDATE", "BOOLEAN")],
+        &[
+            ("ID", "NUMBER(38,0)"),
+            ("METADATA$ROW_ID", "VARCHAR(16777216)"),
+        ],
+    ];
+    for columns in OUTPUTS {
+        let name = columns[1].0;
+        let fixture = fixture_with(
+            None,
+            RemoteState::default(),
+            FixtureOptions {
+                columns: Some(columns),
+                ..Default::default()
+            },
+        );
+        let err = render_ci(&fixture, &ci_local_config(), false).expect_err("must raise");
+        assert!(
+            format!("{err:?}").contains(&format!("outputs a column named {name}")),
+            "got: {err:?}"
+        );
+        assert_eq!(
+            fixture.executed(),
+            vec![ci_discovery_sql()],
+            "only discovery runs before the error"
+        );
+    }
 }
 
 #[test]
@@ -691,6 +849,29 @@ fn ci_create_or_alter_applies_config_changes_with_the_definition() {
         vec![
             ci_discovery_sql(),
             ci_create_or_alter_ddl("5 minutes", &ci_merge_body(CI_SQL))
+        ]
+    );
+}
+
+#[test]
+fn ci_create_or_alter_deploys_a_refresh_using_change_in_place() {
+    // A `unique_key` or `delete_condition` change is a definition change: CREATE OR ALTER applies
+    // it to the changes after it, over rows merged under the old settings. --full-refresh rebuilds.
+    let fixture = ci_create_or_alter_fixture(ci_matching_remote_state());
+    let local = LocalConfig {
+        refresh_using: refresh_using(&[("unique_key", Value::from(vec!["id", "amount"]))]),
+        ..ci_local_config()
+    };
+    render_ci(&fixture, &local, false).expect("CI DT should render");
+
+    let body = format!(
+        "merge into SELF as DBT_INTERNAL_DEST using ( {CI_SQL} ) as DBT_INTERNAL_SOURCE on DBT_INTERNAL_DEST.id = DBT_INTERNAL_SOURCE.id and DBT_INTERNAL_DEST.amount = DBT_INTERNAL_SOURCE.amount when matched then {CI_UPDATE_SET} when not matched then {CI_INSERT}"
+    );
+    assert_eq!(
+        fixture.executed(),
+        vec![
+            ci_discovery_sql(),
+            ci_create_or_alter_ddl("1 minute", &body)
         ]
     );
 }

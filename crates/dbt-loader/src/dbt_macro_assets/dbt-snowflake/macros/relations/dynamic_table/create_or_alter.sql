@@ -119,14 +119,16 @@
     if the effective transient default diverges from the live table (default flag changed, or an
     explicit `transient` was removed) this macro re-declares transient and Snowflake rejects the
     in-place flip (error 001521). The documented recovery is --full-refresh. (A refresh_mode change
-    to AUTO is likewise undetected, but CREATE OR ALTER applies it in place -- AUTO resolves to a
-    concrete mode -- so it is not an error.) See the flag description in behavior.rs.
+    to AUTO against a regular dynamic table is likewise undetected, but CREATE OR ALTER applies it
+    in place -- AUTO resolves to a concrete mode -- so it is not an error. Against a live
+    CUSTOM_INCREMENTAL table it is detected, and replaced.) See the flag description in behavior.rs.
 
-    Query layout: the `as ( ... )` block at the end must stay byte-identical to create.sql and
-    replace.sql. Snowflake compares the stored query text literally (whitespace included), so a
-    different layout makes the first sync after a CREATE look like a definition change and
-    reinitializes INCREMENTAL tables. Pinned by the loader test
-    `create_or_alter_query_text_matches_create_and_replace_byte_for_byte`.
+    Query layout: the `as ( ... )` block at the end, or a CI DT's `refresh using ( ... )` block,
+    must stay byte-identical to create.sql and replace.sql. Snowflake compares the stored query
+    text literally (whitespace included), so a different layout makes the first sync after a
+    CREATE look like a definition change and reinitializes INCREMENTAL tables. Pinned by the loader
+    tests `create_or_alter_query_text_matches_create_and_replace_byte_for_byte` and
+    `ci_create_or_alter_body_matches_create_and_replace_byte_for_byte`.
 
     Args:
     - dynamic_table: the dynamic table config built from the model (relation.from_config)
