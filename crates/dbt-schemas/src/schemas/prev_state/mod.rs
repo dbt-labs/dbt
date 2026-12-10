@@ -1,6 +1,7 @@
 use super::{RunResultsArtifact, manifest::DbtManifest, sources::FreshnessResultsArtifact};
 use crate::schemas::DbtSource;
 use crate::schemas::common::{DbtQuoting, ResolvedQuoting};
+use crate::schemas::macros::resolve_macro_tree;
 use crate::schemas::manifest::nodes_from_dbt_manifest;
 use crate::schemas::project::configs::common::{log_state_mod_diff, unrendered_value_eq};
 use crate::schemas::serde::typed_struct_from_json_file;
@@ -573,72 +574,44 @@ impl StateArtifacts {
         current_node: &dyn InternalDbtNode,
         current_nodes: Option<&Nodes>,
     ) -> bool {
-        if let (Some(current_nodes), Some(prev_nodes)) = (current_nodes, self.nodes.as_ref()) {
-            for macro_uid in &current_node.base().depends_on.macros {
-                let current_macro = current_nodes.macros.get(macro_uid);
-                let previous_macro = prev_nodes.macros.get(macro_uid);
-                match (current_macro, previous_macro) {
-                    (Some(cur), Some(prev)) => {
-                        if cur.macro_sql.trim() != prev.macro_sql.trim() {
-                            log_state_mod_diff(
-                                &current_node.common().unique_id,
-                                "macro_dependency",
-                                [(
-                                    "macro_content_changed",
-                                    false,
-                                    Some((macro_uid.clone(), macro_uid.clone())),
-                                )],
-                            );
-                            log_state_mod_diff(
-                                macro_uid,
-                                "macro",
-                                [(
-                                    "macro_content_changed",
-                                    false,
-                                    Some((
-                                        format!("{:?}", cur.macro_sql),
-                                        format!("{:?}", prev.macro_sql),
-                                    )),
-                                )],
-                            );
-                            return true;
-                        }
-                    }
-                    (None, Some(_)) | (Some(_), None) => {
-                        // TODO: This code path has been intentionally disabled for now
-                        // because it is triggered by auto-generated macro calls created
-                        // by tests such as not_null as can be seen from the trace output
-                        // below where macro.dbt.get_where_subquery is in an
-                        // auto-generated macro from a not_null test:
-                        // [state_mod_diff] unique_id=test.simplified_client.not_null_cont_bespoke_calendar_effective_date.01fb677460, node_type_or_category=macro_dependency, check=macro_added_or_removed
-                        //    self:  "macro.dbt.get_where_subquery"
-                        //    other:  "macro.dbt.get_where_subquery"
-                        // [state_mod_diff] unique_id=test.simplified_client.unique_cont_bespoke_calendar_effective_date.faaf6305b3, node_type_or_category=macro_dependency, check=macro_added_or_removed
-                        //    self:  "macro.dbt.get_where_subquery"
-                        //    other:  "macro.dbt.get_where_subquery"
-                        //
-                        // Even with this branch disabled, the code will work correctly for
-                        // most known cases because removal of a macro should also lead
-                        // to a code change which the previous branch will detect.
-                        // This branch exists for completeness, and can be fully
-                        // tightened once we have the time to come up with a solution
-                        // that handles auto-generated macro calls.
-                        /*
-                        log_state_mod_diff(
-                            &current_node.common().unique_id,
-                            "macro_dependency",
-                            [(
-                                "macro_added_or_removed",
-                                false,
-                                Some((macro_uid.clone(), macro_uid.clone())),
-                            )],
-                        );
-                        return true;
-                        */
-                    }
-                    (None, None) => {}
-                }
+        let (Some(current_nodes), Some(prev_nodes)) = (current_nodes, self.nodes.as_ref()) else {
+            return false;
+        };
+
+        for (macro_uid, current) in resolve_macro_tree(current_node, |id| {
+            current_nodes.macros.get(id).map(Arc::as_ref)
+        }) {
+            // Generated tests can add macro dependencies such as get_where_subquery.
+            // Only compare macros that exist in both manifests.
+            let Some(previous) = prev_nodes.macros.get(macro_uid) else {
+                continue;
+            };
+            if current.macro_sql.trim() == previous.macro_sql.trim() {
+                continue;
             }
+
+            log_state_mod_diff(
+                &current_node.common().unique_id,
+                "macro_dependency",
+                [(
+                    "macro_content_changed",
+                    false,
+                    Some((macro_uid.clone(), macro_uid.clone())),
+                )],
+            );
+            log_state_mod_diff(
+                macro_uid,
+                "macro",
+                [(
+                    "macro_content_changed",
+                    false,
+                    Some((
+                        format!("{:?}", current.macro_sql),
+                        format!("{:?}", previous.macro_sql),
+                    )),
+                )],
+            );
+            return true;
         }
         false
     }
@@ -1449,6 +1422,43 @@ mod tests {
             test_sig_index: Default::default(),
             test_full_name_index: Default::default(),
             truncated_name_to_state_uid: std::sync::OnceLock::new(),
+        }
+    }
+
+    #[test]
+    fn modified_macros_follows_dispatched_macro_dependencies() {
+        use crate::schemas::macros::{DbtMacro, MacroDependsOn};
+
+        let dispatcher = "macro.pkg.price";
+        let implementation = "macro.pkg.default__price";
+        let mut model = make_model_with_unrendered_config("model.pkg.prices", BTreeMap::new());
+        model.__base_attr__.depends_on.macros = vec![dispatcher.into()];
+
+        let mut state = state_with_previous_model(model.clone());
+        let previous = state.nodes.as_mut().unwrap();
+        previous.macros.insert(
+            dispatcher.into(),
+            Arc::new(DbtMacro {
+                depends_on: MacroDependsOn {
+                    macros: vec![implementation.into()],
+                },
+                ..Default::default()
+            }),
+        );
+        previous.macros.insert(
+            implementation.into(),
+            Arc::new(DbtMacro {
+                macro_sql: "price / 100".into(),
+                ..Default::default()
+            }),
+        );
+        let mut current = previous.clone();
+        assert!(!state.check_modified_macros(&model, Some(&current)));
+
+        Arc::make_mut(current.macros.get_mut(implementation).unwrap()).macro_sql =
+            "price / 100.0".into();
+        for selector in [ModificationType::Macros, ModificationType::Any] {
+            assert!(state.is_modified(&model, Some(selector), Some(&current), AdapterType::DuckDB));
         }
     }
 

@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -15,6 +15,37 @@ use serde_with::skip_serializing_none;
 
 use super::common::DocsConfig;
 use super::nodes::{InternalDbtNode, NodePathKind};
+
+/// Resolve a node's macro dependencies, including the macros they call.
+pub fn resolve_macro_tree<'a>(
+    node: &'a dyn InternalDbtNode,
+    macro_resolver: impl Fn(&str) -> Option<&'a DbtMacro>,
+) -> BTreeMap<&'a String, &'a DbtMacro> {
+    let mut all_macros = BTreeMap::new();
+
+    let mut queue = node
+        .base()
+        .depends_on
+        .macros
+        .iter()
+        .collect::<BTreeSet<_>>();
+
+    while let Some(next_id) = queue.pop_first() {
+        let Some(resolved) = macro_resolver(next_id) else {
+            continue;
+        };
+        all_macros.insert(next_id, resolved);
+        queue.extend(
+            resolved
+                .depends_on
+                .macros
+                .iter()
+                .filter(|id| !all_macros.contains_key(*id)),
+        );
+    }
+
+    all_macros
+}
 
 /// Macro argument as defined in v12 manifest schema
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
