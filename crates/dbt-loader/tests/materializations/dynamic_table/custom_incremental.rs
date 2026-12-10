@@ -215,8 +215,11 @@ fn ci_switch_respects_on_configuration_change() {
 
     let fixture_fail = fixture(Some(RelationType::DynamicTable), regular());
     let result = render_sql(&fixture_fail, &ci_local_config(), CI_SQL, false, "fail");
-    assert!(result.is_err(), "`fail` must raise, got: {result:?}");
-    assert!(fixture_fail.executed().is_empty());
+    assert_render_error(
+        result,
+        &fixture_fail,
+        "`on_configuration_change` was set to `fail`",
+    );
 
     // CI DT -> regular: the refresh_mode diff flags AUTO vs. CUSTOM_INCREMENTAL.
     let fixture_back = fixture(Some(RelationType::DynamicTable), ci_matching_remote_state());
