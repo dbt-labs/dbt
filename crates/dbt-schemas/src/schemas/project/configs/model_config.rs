@@ -2425,6 +2425,25 @@ __additional_properties__: {}
         assert_eq!(overridden.snowflake, block(None, Some("id")));
     }
 
+    /// `snowflake: {}` on a model drops a block inherited from a folder.
+    #[test]
+    fn test_empty_snowflake_block_drops_the_inherited_refresh_using() {
+        let parent = ModelConfig {
+            snowflake: Some(ModelSnowflakeConfig {
+                refresh_using: Some(SnowflakeRefreshUsingConfig {
+                    strategy: Some("merge".to_string()),
+                    ..Default::default()
+                }),
+            }),
+            ..Default::default()
+        };
+        let project: ProjectModelConfig =
+            dbt_yaml::from_str("+snowflake: {}\n__additional_properties__: {}\n").unwrap();
+        let mut child = ModelConfig::from(project);
+        child.default_to(&parent);
+        assert_eq!(child.snowflake, Some(ModelSnowflakeConfig::default()));
+    }
+
     #[test]
     fn test_snowflake_refresh_using_change_is_a_config_change() {
         let config = |strategy: &str| ModelConfig {
