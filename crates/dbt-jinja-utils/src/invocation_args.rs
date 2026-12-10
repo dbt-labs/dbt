@@ -129,6 +129,13 @@ impl Default for InvocationArgs {
     }
 }
 
+fn to_jinja_values(values: &BTreeMap<String, dbt_yaml::Value>) -> BTreeMap<String, Value> {
+    values
+        .iter()
+        .map(|(k, v)| (k.clone(), Value::from_serialize(v)))
+        .collect()
+}
+
 impl InvocationArgs {
     /// Create an InvocationArgs from an EvalArgs.
     pub fn from_eval_args(arg: &EvalArgs) -> Self {
@@ -141,20 +148,9 @@ impl InvocationArgs {
 
         InvocationArgs {
             invocation_command: arg.command.as_str().to_string(),
-            vars: arg
-                .vars
-                .iter()
-                .map(|(k, v)| {
-                    let value = Value::from_serialize(v);
-                    (k.clone(), value)
-                })
-                .collect(),
+            vars: to_jinja_values(&arg.vars),
             macro_name: arg.macro_name.clone(),
-            macro_args: arg
-                .macro_args
-                .iter()
-                .map(|(k, v)| (k.clone(), Value::from_serialize(v)))
-                .collect(),
+            macro_args: to_jinja_values(&arg.macro_args),
             select: arg.select.clone().map(|select| select.to_string()),
             exclude: arg.exclude.clone().map(|exclude| exclude.to_string()),
             profiles_dir: arg
@@ -211,6 +207,18 @@ impl InvocationArgs {
         }
     }
 
+    /// `macro`, and `args` when `--args` is given: dbt-core only has them in a `run-operation`.
+    fn run_operation_keys(&self) -> BTreeMap<String, Value> {
+        let mut keys = BTreeMap::new();
+        if let Some(macro_name) = &self.macro_name {
+            keys.insert("macro".to_string(), Value::from(macro_name.clone()));
+            if !self.macro_args.is_empty() {
+                keys.insert("args".to_string(), Value::from_serialize(&self.macro_args));
+            }
+        }
+        keys
+    }
+
     /// Convert the InvocationArgs to a dictionary.
     pub fn to_dict(&self) -> BTreeMap<String, Value> {
         let mut dict = BTreeMap::new();
@@ -225,13 +233,7 @@ impl InvocationArgs {
         );
 
         dict.insert("vars".to_string(), Value::from_serialize(&self.vars));
-        // dbt-core only has `macro` in a `run-operation`, and `args` when `--args` is given.
-        if let Some(macro_name) = &self.macro_name {
-            dict.insert("macro".to_string(), Value::from(macro_name.clone()));
-            if !self.macro_args.is_empty() {
-                dict.insert("args".to_string(), Value::from_serialize(&self.macro_args));
-            }
-        }
+        dict.extend(self.run_operation_keys());
         dict.insert("SELECT".to_string(), Value::from(self.select.clone()));
         dict.insert("EXCLUDE".to_string(), Value::from(self.exclude.clone()));
         dict.insert(

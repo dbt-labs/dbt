@@ -554,22 +554,7 @@ pub async fn run_operation(
                 .expect("target is required in operation"),
         ),
     );
-    // dbt-core binds `model` to the macro being run.
-    if let Some(m) = resolver_state
-        .macros
-        .macros
-        .get(&format!("macro.{template_name}"))
-    {
-        let mut model = BTreeMap::new();
-        model.insert("resource_type".to_string(), Value::from("macro"));
-        model.insert("name".to_string(), Value::from(m.name.clone()));
-        model.insert(
-            "package_name".to_string(),
-            Value::from(m.package_name.clone()),
-        );
-        model.insert("unique_id".to_string(), Value::from(m.unique_id.clone()));
-        run_operation_context.insert("model".to_string(), Value::from_iter(model));
-    }
+    run_operation_context.extend(macro_as_model(resolver_state, &template_name));
     // Build packages from runtime config dependencies
     let mut packages: BTreeSet<String> = resolver_state
         .runtime_config
@@ -603,6 +588,24 @@ pub async fn run_operation(
     })
     .await
     .map_err(|e| fs_err!(ErrorCode::Generic, "spawn_blocking join error: {}", e))?
+}
+
+/// The `model` entry of a `run-operation` context: dbt-core binds it to the macro being run.
+fn macro_as_model(resolver_state: &ResolverState, template_name: &str) -> Option<(String, Value)> {
+    let m = resolver_state
+        .macros
+        .macros
+        .get(&format!("macro.{template_name}"))?;
+    let model = BTreeMap::from([
+        ("resource_type".to_string(), Value::from("macro")),
+        ("name".to_string(), Value::from(m.name.clone())),
+        (
+            "package_name".to_string(),
+            Value::from(m.package_name.clone()),
+        ),
+        ("unique_id".to_string(), Value::from(m.unique_id.clone())),
+    ]);
+    Some(("model".to_string(), Value::from_iter(model)))
 }
 
 fn search_resolved_macro(

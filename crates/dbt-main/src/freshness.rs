@@ -16,10 +16,26 @@ use dbt_freshness::freshness::{
 use dbt_jinja_utils::jinja_environment::JinjaEnv;
 use dbt_jinja_utils::phases::compile::{DependencyValidationConfig, build_compile_node_context};
 use dbt_schemas::schemas::DbtCommandExecutionArtifacts;
+use dbt_schemas::schemas::manifest::DbtOperation;
 use dbt_schemas::state::ResolverState;
 use dbt_tasks_core::PreTaskRunData;
 use dbt_tasks_sa::run_operation::run_operation_on_run;
 use minijinja::Value;
+
+/// Context of an on-run hook, with `model` bound to the hook as `run` and `build` do.
+fn hook_context(
+    operation: &DbtOperation,
+    resolved_state: &ResolverState,
+    base_context: &Value,
+) -> FsResult<Value> {
+    let (ctx, _) = build_compile_node_context(
+        Arc::new(operation.clone()),
+        resolved_state,
+        base_context,
+        DependencyValidationConfig::new_unvalidated(),
+    )?;
+    Ok(Value::from(ctx))
+}
 
 /// Runs the freshness command to completion: on-run-start operations, the
 /// freshness checks themselves, stats output, artifact writes (`sources.json` when
@@ -49,13 +65,6 @@ pub async fn run_freshness_command(
     let base_context = Value::from_dyn_object(Arc::clone(base_context));
     let empty_results: Vec<()> = vec![];
     for operation in resolved_state.operations.on_run_start.iter() {
-        // Binds `model` to the hook, as `run` and `build` do.
-        let (operation_ctx, _) = build_compile_node_context(
-            Arc::new((**operation).clone()),
-            resolved_state,
-            &base_context,
-            DependencyValidationConfig::new_unvalidated(),
-        )?;
         run_operation_on_run(
             operation,
             &arg.io,
@@ -63,7 +72,7 @@ pub async fn run_freshness_command(
             &None,
             None,
             jinja_env,
-            &Value::from(operation_ctx),
+            &hook_context(operation, resolved_state, &base_context)?,
             Value::from_serialize(&empty_results),
         )
         .await?;
@@ -128,12 +137,6 @@ pub async fn run_freshness_command(
 
     let freshness_context_results = freshness_results_to_context(resolved_state, &results);
     for operation in resolved_state.operations.on_run_end.iter() {
-        let (operation_ctx, _) = build_compile_node_context(
-            Arc::new((**operation).clone()),
-            resolved_state,
-            &base_context,
-            DependencyValidationConfig::new_unvalidated(),
-        )?;
         run_operation_on_run(
             operation,
             &arg.io,
@@ -141,7 +144,7 @@ pub async fn run_freshness_command(
             &None,
             None,
             jinja_env,
-            &Value::from(operation_ctx),
+            &hook_context(operation, resolved_state, &base_context)?,
             Value::from_serialize(&freshness_context_results),
         )
         .await?;
