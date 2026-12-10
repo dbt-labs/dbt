@@ -219,7 +219,12 @@
           {{ apply_constraints(target_relation, constraints) }}
         {% endif %}
       {%- endif -%}
-      {% do persist_docs(target_relation, model, for_relation=True) %}
+      {#-- DIVERGENCE START: the comments are table metadata, so a concurrent microbatch run applies
+        -- them once, in the first batch, which runs alone. #}
+      {% if not is_concurrent_microbatch() or is_first_batch() %}
+        {% do persist_docs(target_relation, model, for_relation=True) %}
+      {% endif %}
+      {#-- DIVERGENCE END #}
     {%- endif -%}
 
     {% set should_revoke = should_revoke(existing_relation, full_refresh_mode) %}
@@ -273,12 +278,22 @@
 {#-- DIVERGENCE START: the middle batches of a concurrent microbatch run write to the table at the
   -- same time, so statements that change table metadata or compact files would collide with those
   -- writes (databricks/dbt-databricks#1443). The first and last batch run alone and keep them. #}
-{% macro is_concurrent_middle_batch() %}
+{% macro is_concurrent_microbatch() %}
   {{ return(
     __dbt_microbatch_is_first_batch__ is defined
     and config.get('concurrent_batches')
     and adapter.behavior.use_concurrent_microbatch
-    and not __dbt_microbatch_is_first_batch__
+  ) }}
+{% endmacro %}
+
+{% macro is_first_batch() %}
+  {{ return(__dbt_microbatch_is_first_batch__) }}
+{% endmacro %}
+
+{% macro is_concurrent_middle_batch() %}
+  {{ return(
+    is_concurrent_microbatch()
+    and not is_first_batch()
     and not __dbt_microbatch_is_last_batch__
   ) }}
 {% endmacro %}

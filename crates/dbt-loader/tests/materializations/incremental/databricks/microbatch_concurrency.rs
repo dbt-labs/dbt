@@ -50,7 +50,18 @@ fn render_batch(
             ("zorder", Value::from(vec![Value::from("id")])),
         ]),
     );
+    config.on("persist_relation_docs", |_args| Ok(Value::from(true)));
     let mut ctx = incremental_ctx_with_config(&harness, config);
+    ctx.insert(
+        "model".to_string(),
+        Value::from_serialize(BTreeMap::from([
+            ("name", Value::from("my_incr")),
+            ("description", Value::from("a model")),
+            ("columns", Value::from(BTreeMap::<String, Value>::new())),
+            ("language", Value::from("sql")),
+            ("compiled_code", Value::from("SELECT id, name FROM source")),
+        ])),
+    );
     if let Some(position) = position {
         ctx.insert(
             "__dbt_microbatch_is_first_batch__".to_string(),
@@ -116,5 +127,21 @@ fn runs_that_are_not_concurrent_keep_table_maintenance_in_every_batch() {
         // `concurrent_batches: true` for every model.
         let harness = render_batch(materialization_v2, None, Mode::Concurrent);
         assert_runs_table_maintenance(&harness, &format!("v2={materialization_v2} not microbatch"));
+    }
+}
+
+/// The v1 materialization comments on the table after every batch. The v2 one does not.
+/// A concurrent run comments once, in the first batch, which runs alone.
+#[test]
+fn a_concurrent_run_comments_on_the_table_only_in_the_first_batch() {
+    let first = render_batch(false, Some(Position::First), Mode::Concurrent);
+    assert_executed_contains(first.mock(), "comment on");
+    for position in [Position::Middle, Position::Last] {
+        let harness = render_batch(false, Some(position), Mode::Concurrent);
+        assert_not_executed_contains(harness.mock(), "comment on");
+    }
+    for mode in [Mode::FlagOff, Mode::ConfigUnset] {
+        let harness = render_batch(false, Some(Position::Last), mode);
+        assert_executed_contains(harness.mock(), "comment on");
     }
 }
