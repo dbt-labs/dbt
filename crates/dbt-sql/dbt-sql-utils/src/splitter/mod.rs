@@ -52,16 +52,59 @@ fn do_sql_find_statement_delimiters<'input, 'arena>(
         _ => dialect_dispatch!(dbt_lexer_trino, trinolexer),
     };
 
+    // Databricks SQL scripting (`BEGIN ... END`) is a single statement that
+    // contains semicolons, so we must not split on those.
+    //
+    // The Databricks lexer only recognises upper-case keywords, so lower-case
+    // `begin` arrives as single characters (outside of strings and comments,
+    // every character is its own token). Rebuild words by joining adjacent
+    // word characters first.
+    let block_depths: Vec<usize> = if matches!(dialect, Dialect::Databricks) {
+        let mut words: Vec<String> = vec![];
+        let mut token_word = vec![];
+        let mut prev_stop = None;
+        for token in token_stream.iter().filter(|token| token.get_channel() == 0) {
+            let text = token.get_text().to_ascii_uppercase();
+            let is_word_char = |c: char| c.is_ascii_alphanumeric() || c == '_';
+            // Token indexes are `isize`, so `start - 1` is -1 (no match) for
+            // the first token and cannot underflow.
+            let continues_word = text.chars().all(is_word_char)
+                && prev_stop == Some(token.get_start_index() - 1)
+                && words.last().is_some_and(|w| w.chars().all(is_word_char));
+            if continues_word {
+                words.last_mut().unwrap().push_str(&text);
+            } else {
+                words.push(text);
+            }
+            token_word.push(words.len() - 1);
+            prev_stop = Some(token.get_stop_index());
+        }
+        let word_depths = compound_block_depths(&words);
+        token_word.iter().map(|&w| word_depths[w]).collect()
+    } else {
+        vec![]
+    };
+    let mut default_channel_idx = 0;
+
     let mut result = vec![];
     let mut start_token = None;
     let mut last_token = None;
     let mut unpaired_token_found = false;
     for token in token_stream {
+        // Nesting depth of compound statements at this token.
+        let block_depth = if token.get_channel() == 0 {
+            let depth = block_depths.get(default_channel_idx).copied().unwrap_or(0);
+            default_channel_idx += 1;
+            depth
+        } else {
+            0
+        };
         if start_token.is_none() {
             start_token = Some(token.clone());
         }
         if !unpaired_token_found {
-            if token.get_channel() == 0 && token.get_token_type() == semi_colon {
+            if token.get_channel() == 0 && token.get_token_type() == semi_colon && block_depth == 0
+            {
                 let start_token_ = start_token.unwrap();
                 let span = Span::new(
                     CodeLocation::new(
@@ -107,6 +150,67 @@ fn do_sql_find_statement_delimiters<'input, 'arena>(
         }
     }
     result
+}
+
+/// Given the upper-cased default-channel tokens of a Databricks SQL string,
+/// returns how deeply nested each token is inside a SQL scripting compound
+/// statement (`BEGIN ... END`).
+///
+/// A semicolon at depth > 0 does not end the statement.
+///
+/// This is an interim keyword heuristic over lexer tokens, not a parse: the
+/// splitter has no Databricks parser to ask.
+///
+/// TODO(https://github.com/dbt-labs/fs/issues/18651): find statement
+/// boundaries with the parser when one is registered, and keep this as the
+/// fallback.
+///
+/// Known gap: labelled blocks
+/// (`lbl: BEGIN ... END lbl`) are not recognised, because `BEGIN` must be the
+/// first word of a statement, so they still split at inner semicolons. If a
+/// block is still open at the end of the input (an unclosed `BEGIN`), every
+/// token is reported at depth 0, i.e. plain semicolon splitting.
+///
+/// `BEGIN` opens a block when it starts a statement (and isn't a transaction
+/// `BEGIN;`) or when we're already inside one. `CASE` opens a block inside a
+/// compound statement, and `END` closes one unless it terminates an `IF`,
+/// `WHILE`, `LOOP`, `REPEAT` or `FOR` (which are not counted as openers). A
+/// trailing `END CASE` closes the `CASE` opened earlier, so its `CASE` is not
+/// counted again.
+fn compound_block_depths(words: &[String]) -> Vec<usize> {
+    let mut depths = Vec::with_capacity(words.len());
+    let mut depth = 0usize;
+    let mut stmt_start = true;
+    let mut prev = "";
+    for (i, word) in words.iter().enumerate() {
+        depths.push(depth);
+        let next = words.get(i + 1).map(String::as_str);
+        match word.as_str() {
+            "BEGIN"
+                if depth > 0
+                    || (stmt_start
+                        && !matches!(next, None | Some(";" | "TRANSACTION" | "WORK"))) =>
+            {
+                depth += 1
+            }
+            "CASE" if depth > 0 && prev != "END" => depth += 1,
+            "END"
+                if depth > 0
+                    && !matches!(next, Some("IF" | "WHILE" | "LOOP" | "REPEAT" | "FOR")) =>
+            {
+                depth -= 1
+            }
+            _ => {}
+        }
+        stmt_start = word == ";";
+        prev = word;
+    }
+    // A block that is never closed would swallow the rest of the input, so
+    // fall back to plain semicolon splitting.
+    if depth > 0 {
+        return vec![0; words.len()];
+    }
+    depths
 }
 
 /// An input stream that can "mask" off parts of the input so they're
