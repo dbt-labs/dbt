@@ -7375,6 +7375,12 @@
     "ProjectSourceConfig": {
       "type": "object",
       "properties": {
+        "+adapter": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "+as_columnstore": {
           "anyOf": [
             {
