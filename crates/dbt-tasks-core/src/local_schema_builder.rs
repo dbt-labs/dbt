@@ -348,6 +348,43 @@ pub fn init_schema_store(
     Ok(store)
 }
 
+/// Gives a schema store that is kept from the compile before this one the YAML
+/// columns of its local nodes, as the project has them now.
+///
+/// [`init_schema_store`] reads them when it makes the store, and a kept store
+/// does not go through it again. Without this, an edit of the columns does not
+/// reach the nodes that read the node.
+///
+/// Which nodes are local is fixed when the store is made. A node that gets or
+/// loses `schema_origin: local`, or that is no longer in the project, keeps
+/// the entries it has until the store is made again.
+pub fn refresh_local_schemas(
+    store: &SchemaStore,
+    nodes: &Nodes,
+    adapter_type: AdapterType,
+    type_ops_factory: &dyn TypeOpsFactory,
+) -> FsResult<()> {
+    let type_ops = type_ops_factory.create(adapter_type);
+    let mut local_schemas = Vec::new();
+    for (cfqn, unique_id) in store.local_nodes() {
+        let Some(node) = nodes.get_node(unique_id) else {
+            continue;
+        };
+        if !node.has_local_schema() {
+            continue;
+        }
+        local_schemas.push(build_local_schema(
+            node,
+            nodes,
+            cfqn.clone(),
+            unique_id,
+            type_ops.as_ref(),
+        )?);
+    }
+    store.refresh_local_schemas(local_schemas);
+    Ok(())
+}
+
 pub fn init_data_store(cache_dir: &Path) -> DataStore {
     DataStore::new(cache_dir.to_path_buf())
 }
