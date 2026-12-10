@@ -604,15 +604,12 @@ fn with_macro_model(
     else {
         return context;
     };
+    // `AsValue` serializes the macro as the manifest writer does.
     let Ok(serde_json::Value::Object(mut model)) =
-        serde_json::to_value(ManifestMacro::from(m.clone()))
+        serde_json::to_value(dbt_yaml::AsValue(&ManifestMacro::from(m.clone())))
     else {
         return context;
     };
-    // Same shape as the macro's entry in the manifest.
-    if let Some(serde_json::Value::Object(other)) = model.remove("__other__") {
-        model.extend(other);
-    }
     model.insert("resource_type".to_string(), "macro".into());
     context.insert("model".to_string(), Value::from_serialize(model));
     context
