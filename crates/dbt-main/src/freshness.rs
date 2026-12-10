@@ -22,7 +22,7 @@ use dbt_tasks_core::PreTaskRunData;
 use dbt_tasks_sa::run_operation::run_operation_on_run;
 use minijinja::Value;
 
-/// Context of an on-run hook, with `model` bound to the hook as `run` and `build` do.
+/// The base context compiled for an on-run hook, which binds `model` to the hook.
 fn hook_context(
     operation: &DbtOperation,
     resolved_state: &ResolverState,

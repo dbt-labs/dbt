@@ -208,7 +208,7 @@ impl InvocationArgs {
     }
 
     /// `macro`, and `args` when `--args` is given: dbt-core only has them in a `run-operation`.
-    fn run_operation_keys(&self) -> BTreeMap<String, Value> {
+    pub(crate) fn run_operation_keys(&self) -> BTreeMap<String, Value> {
         let mut keys = BTreeMap::new();
         if let Some(macro_name) = &self.macro_name {
             keys.insert("macro".to_string(), Value::from(macro_name.clone()));
@@ -221,7 +221,7 @@ impl InvocationArgs {
 
     /// Convert the InvocationArgs to a dictionary.
     pub fn to_dict(&self) -> BTreeMap<String, Value> {
-        let mut dict = self.run_operation_keys();
+        let mut dict = BTreeMap::new();
         dict.insert(
             "WHICH".to_string(),
             Value::from(self.invocation_command.clone()),
@@ -366,13 +366,13 @@ mod tests {
     }
 
     #[test]
-    fn to_dict_names_the_run_operation_macro() {
+    fn run_operation_keys_name_the_macro() {
         let args = InvocationArgs {
             macro_name: Some("my_macro".to_string()),
             macro_args: BTreeMap::from([("key".to_string(), Value::from("value"))]),
             ..InvocationArgs::default()
         };
-        let d = args.to_dict();
+        let d = args.run_operation_keys();
         assert_eq!(d.get("macro").and_then(|v| v.as_str()), Some("my_macro"));
         let key = d
             .get("args")
@@ -383,10 +383,8 @@ mod tests {
             macro_name: Some("my_macro".to_string()),
             ..InvocationArgs::default()
         };
-        assert!(!no_args.to_dict().contains_key("args"));
+        assert!(!no_args.run_operation_keys().contains_key("args"));
 
-        let d2 = InvocationArgs::default().to_dict();
-        assert!(!d2.contains_key("macro"));
-        assert!(!d2.contains_key("args"));
+        assert!(InvocationArgs::default().run_operation_keys().is_empty());
     }
 }

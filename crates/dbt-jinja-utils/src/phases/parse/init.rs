@@ -271,5 +271,6 @@ fn invocation_args_to_dict(
 
         dict_args.insert(key.clone(), value.clone());
     }
+    dict_args.extend(args.run_operation_keys());
     dict_args
 }

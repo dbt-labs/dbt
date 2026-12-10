@@ -21,7 +21,8 @@ use dbt_jinja_utils::{
 };
 use dbt_schemas::schemas::{
     ContextRunResult, InternalDbtNode, InternalDbtNodeAttributes, NodePathKind, TimingInfo,
-    common::DbtMaterialization, manifest::DbtOperation,
+    common::DbtMaterialization,
+    manifest::{DbtOperation, ManifestMacro},
 };
 use dbt_schemas::state::ResolverState;
 use dbt_tasks_core::context::TaskRunnerCtx;
@@ -603,16 +604,17 @@ fn with_macro_model(
     else {
         return context;
     };
-    let model = BTreeMap::from([
-        ("resource_type".to_string(), Value::from("macro")),
-        ("name".to_string(), Value::from(m.name.clone())),
-        (
-            "package_name".to_string(),
-            Value::from(m.package_name.clone()),
-        ),
-        ("unique_id".to_string(), Value::from(m.unique_id.clone())),
-    ]);
-    context.insert("model".to_string(), Value::from_iter(model));
+    let Ok(serde_json::Value::Object(mut model)) =
+        serde_json::to_value(ManifestMacro::from(m.clone()))
+    else {
+        return context;
+    };
+    // Same shape as the macro's entry in the manifest.
+    if let Some(serde_json::Value::Object(other)) = model.remove("__other__") {
+        model.extend(other);
+    }
+    model.insert("resource_type".to_string(), "macro".into());
+    context.insert("model".to_string(), Value::from_serialize(model));
     context
 }
 
