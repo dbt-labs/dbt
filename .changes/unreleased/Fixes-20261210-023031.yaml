@@ -1,0 +1,6 @@
+kind: Fixes
+body: Don't re-run a `dbt_*.py` script that invokes dbt programmatically when plugin discovery scans `sys.path`
+time: 2026-12-10T02:30:31.9231962-06:00
+custom:
+    Author: Bishesh-Shahi
+    Issue: "8562"
