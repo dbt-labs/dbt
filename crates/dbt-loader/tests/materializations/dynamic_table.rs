@@ -111,7 +111,8 @@ struct LocalConfig {
     iceberg: bool,
     incremental_strategy: Option<&'static str>,
     unique_key: Option<Value>,
-    delete_condition: Option<&'static str>,
+    /// The `snowflake.refresh_using` block of a custom incremental dynamic table.
+    refresh_using: Option<Value>,
     merge_update_columns: Option<Value>,
     merge_exclude_columns: Option<Value>,
 }
@@ -199,7 +200,7 @@ fn dynamic_config(
     let immutable_where = local.immutable_where.clone();
     let incremental_strategy = local.incremental_strategy;
     let unique_key = local.unique_key.clone();
-    let delete_condition = local.delete_condition;
+    let refresh_using = local.refresh_using.clone();
     let merge_update_columns = local.merge_update_columns.clone();
     let merge_exclude_columns = local.merge_exclude_columns.clone();
     mock.on("get", move |args| {
@@ -223,7 +224,9 @@ fn dynamic_config(
             Some("immutable_where") => Ok(immutable_where.clone().map_or(default, Value::from)),
             Some("incremental_strategy") => Ok(incremental_strategy.map_or(default, Value::from)),
             Some("unique_key") => Ok(unique_key.clone().unwrap_or(default)),
-            Some("delete_condition") => Ok(delete_condition.map_or(default, Value::from)),
+            Some("snowflake") => Ok(refresh_using.clone().map_or(default, |block| {
+                Value::from_serialize(BTreeMap::from([("refresh_using".to_string(), block)]))
+            })),
             Some("merge_update_columns") => Ok(merge_update_columns.clone().unwrap_or(default)),
             Some("merge_exclude_columns") => Ok(merge_exclude_columns.clone().unwrap_or(default)),
             _ => Ok(default),

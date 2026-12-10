@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use dbt_adapter::relation::{RelationObject, create_relation};
 use dbt_adapter_core::AdapterType;
-use dbt_schemas::filter::RunFilter;
 use dbt_schemas::schemas::relations::SNOWFLAKE_RESOLVED_QUOTING;
+use dbt_schemas_core::filter::RunFilter;
 use minijinja::Value;
 
 use crate::macro_test_harness::MacroTestHarness;
@@ -63,6 +63,7 @@ fn orders_relation(empty: bool) -> Value {
             relation,
             RunFilter {
                 empty: true,
+                empty_marker: false,
                 sample: None,
             },
             None,

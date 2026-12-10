@@ -7,6 +7,8 @@
 
     {% if snowflake__dynamic_table_is_custom_incremental() %}
         {% do snowflake__validate_custom_incremental_config() %}
+    {% else %}
+        {% do snowflake__validate_refresh_using_requires_custom_incremental() %}
     {% endif %}
 
     {{ run_hooks(pre_hooks) }}

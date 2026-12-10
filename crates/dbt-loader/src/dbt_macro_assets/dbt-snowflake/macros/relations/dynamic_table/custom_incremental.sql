@@ -3,13 +3,35 @@
     against SELF, `create dynamic table X (<columns>) ... refresh using (<dml>)`.
     https://docs.snowflake.com/en/user-guide/dynamic-tables/custom-incrementalization
 
-    A model opts in with `refresh_mode='CUSTOM_INCREMENTAL'` and picks the DML with
-    `incremental_strategy`. The model's SELECT reads its change source with `{{ changes(...) }}`.
+    A model opts in with `refresh_mode='CUSTOM_INCREMENTAL'` and configures the DML in
+    `snowflake.refresh_using` (`strategy`, `unique_key`, ...). The model's SELECT reads its change
+    source with `{{ changes(...) }}`.
 -#}
 
 -- funcsign: () -> bool
 {% macro snowflake__dynamic_table_is_custom_incremental() -%}
     {{ return((config.get('refresh_mode') or '') | upper == 'CUSTOM_INCREMENTAL') }}
+{%- endmacro %}
+
+
+-- funcsign: () -> optional[dict[string, any]]
+{% macro snowflake__custom_incremental_refresh_using() -%}
+    {{ return((config.get('snowflake') or {}).get('refresh_using')) }}
+{%- endmacro %}
+
+
+-- funcsign: () -> dict[string, any]
+{% macro snowflake__custom_incremental_settings() -%}
+{#- The settings in `snowflake.refresh_using`. `unique_key` and the merge column lists fall back to
+    the model's top-level configs; `strategy` and `delete_condition` are only read from the block. -#}
+    {%- set block = snowflake__custom_incremental_refresh_using() or {} -%}
+    {{ return({
+        'strategy': (block.get('strategy') or '') | lower,
+        'unique_key': block.get('unique_key') or config.get('unique_key'),
+        'merge_update_columns': block.get('merge_update_columns') or config.get('merge_update_columns'),
+        'merge_exclude_columns': block.get('merge_exclude_columns') or config.get('merge_exclude_columns'),
+        'delete_condition': block.get('delete_condition'),
+    }) }}
 {%- endmacro %}
 
 
@@ -22,23 +44,22 @@
 
 
 -- funcsign: () -> string
-{% macro snowflake__custom_incremental_strategy() -%}
-    {{ return((config.get('incremental_strategy') or '') | lower) }}
-{%- endmacro %}
-
-
--- funcsign: () -> string
 {% macro snowflake__validate_custom_incremental_config() -%}
-    {%- set strategy = snowflake__custom_incremental_strategy() -%}
+    {%- set settings = snowflake__custom_incremental_settings() -%}
+    {%- set strategy = settings.strategy -%}
     {%- set strategies = snowflake__custom_incremental_strategies() -%}
 
-    {%- if not strategy -%}
+    {%- if snowflake__custom_incremental_refresh_using() is none -%}
         {% do exceptions.raise_compiler_error(
-            "Dynamic table `" ~ this ~ "` has refresh_mode='CUSTOM_INCREMENTAL' but no `incremental_strategy`. Supported strategies: '" ~ strategies | join("', '") ~ "'."
+            "Dynamic table `" ~ this ~ "` has refresh_mode='CUSTOM_INCREMENTAL' but no `snowflake.refresh_using` config, e.g. snowflake={'refresh_using': {'strategy': 'merge', 'unique_key': 'id'}}."
+        ) %}
+    {%- elif not strategy -%}
+        {% do exceptions.raise_compiler_error(
+            "Dynamic table `" ~ this ~ "` has refresh_mode='CUSTOM_INCREMENTAL' but no `snowflake.refresh_using.strategy`. Supported strategies: '" ~ strategies | join("', '") ~ "'."
         ) %}
     {%- elif strategy not in strategies -%}
         {% do exceptions.raise_compiler_error(
-            "Dynamic table `" ~ this ~ "` has refresh_mode='CUSTOM_INCREMENTAL' with unsupported incremental_strategy '" ~ strategy ~ "'. Supported strategies: '" ~ strategies | join("', '") ~ "'."
+            "Dynamic table `" ~ this ~ "` has refresh_mode='CUSTOM_INCREMENTAL' with unsupported `snowflake.refresh_using.strategy` '" ~ strategy ~ "'. Supported strategies: '" ~ strategies | join("', '") ~ "'."
         ) %}
     {%- endif -%}
 
@@ -55,23 +76,33 @@
     {%- endif -%}
 
     {%- if strategy == 'merge' -%}
-        {% do snowflake__validate_custom_incremental_merge_config() %}
+        {% do snowflake__validate_custom_incremental_merge_config(settings) %}
+    {%- endif -%}
+{%- endmacro %}
+
+
+-- funcsign: (dict[string, any]) -> string
+{% macro snowflake__validate_custom_incremental_merge_config(settings) -%}
+    {%- if not settings.unique_key -%}
+        {% do exceptions.raise_compiler_error(
+            "Dynamic table `" ~ this ~ "`: strategy 'merge' in `snowflake.refresh_using` requires `snowflake.refresh_using.unique_key` (or a model-level `unique_key`)."
+        ) %}
+    {%- endif -%}
+
+    {%- set delete_condition = settings.delete_condition -%}
+    {%- if delete_condition and 'dbt_internal_dest' in delete_condition | lower -%}
+        {% do exceptions.raise_compiler_error(
+            "Dynamic table `" ~ this ~ "`: with strategy 'merge', `snowflake.refresh_using.delete_condition` is tested against the incoming row, so it must reference DBT_INTERNAL_SOURCE, not DBT_INTERNAL_DEST."
+        ) %}
     {%- endif -%}
 {%- endmacro %}
 
 
 -- funcsign: () -> string
-{% macro snowflake__validate_custom_incremental_merge_config() -%}
-    {%- if not config.get('unique_key') -%}
+{% macro snowflake__validate_refresh_using_requires_custom_incremental() -%}
+    {%- if snowflake__custom_incremental_refresh_using() is not none -%}
         {% do exceptions.raise_compiler_error(
-            "Dynamic table `" ~ this ~ "` uses incremental_strategy='merge' with refresh_mode='CUSTOM_INCREMENTAL', which requires `unique_key`."
-        ) %}
-    {%- endif -%}
-
-    {%- set delete_condition = config.get('delete_condition') -%}
-    {%- if delete_condition and 'dbt_internal_dest' in delete_condition | lower -%}
-        {% do exceptions.raise_compiler_error(
-            "Dynamic table `" ~ this ~ "`: with incremental_strategy='merge', `delete_condition` is tested against the incoming row, so it must reference DBT_INTERNAL_SOURCE, not DBT_INTERNAL_DEST."
+            "Dynamic table `" ~ this ~ "` sets `snowflake.refresh_using`, which only applies with refresh_mode='CUSTOM_INCREMENTAL'. Set refresh_mode='CUSTOM_INCREMENTAL', or set `snowflake: {}` on this model to drop a block inherited from a folder."
         ) %}
     {%- endif -%}
 {%- endmacro %}
@@ -116,9 +147,10 @@
 
 -- funcsign: (string, list[base_column]) -> string
 {% macro snowflake__custom_incremental_refresh_using_sql(sql, columns) -%}
-    {%- set strategy = snowflake__custom_incremental_strategy() -%}
+    {%- set settings = snowflake__custom_incremental_settings() -%}
+    {%- set strategy = settings.strategy -%}
     {%- if strategy == 'merge' -%}
-        {%- set dml = snowflake__custom_incremental_merge_sql(sql, columns) -%}
+        {%- set dml = snowflake__custom_incremental_merge_sql(sql, columns, settings) -%}
     {%- else -%}
         {% do exceptions.raise_compiler_error("Unexpected custom incremental strategy '" ~ strategy ~ "' for " ~ this) %}
     {%- endif -%}
@@ -128,21 +160,21 @@ refresh using (
 {%- endmacro %}
 
 
--- funcsign: (string, list[base_column]) -> string
-{% macro snowflake__custom_incremental_merge_sql(sql, columns) -%}
+-- funcsign: (string, list[base_column], dict[string, any]) -> string
+{% macro snowflake__custom_incremental_merge_sql(sql, columns, settings) -%}
 {#-
     The model SQL is wrapped in a subquery: a CI DT body cannot start with WITH (a syntax error),
     while a WITH inside the USING subquery is accepted.
     `delete_condition` is tested against the incoming row: a matched row it holds for is deleted,
     and an unmatched one is not inserted.
     `merge_update_columns` / `merge_exclude_columns` narrow the updated columns, as in the
-    incremental merge.
+    incremental merge. `settings` is `snowflake__custom_incremental_settings()`.
 -#}
-    {%- set unique_key = config.get('unique_key') -%}
+    {%- set unique_key = settings.unique_key -%}
     {%- set unique_keys = [unique_key] if unique_key is string else unique_key -%}
-    {%- set delete_condition = config.get('delete_condition') -%}
+    {%- set delete_condition = settings.delete_condition -%}
     {%- set column_names = columns | map(attribute='quoted') | list -%}
-    {%- set update_columns = get_merge_update_columns(config.get('merge_update_columns'), config.get('merge_exclude_columns'), columns) -%}
+    {%- set update_columns = get_merge_update_columns(settings.merge_update_columns, settings.merge_exclude_columns, columns) -%}
 merge into SELF as DBT_INTERNAL_DEST
 using (
 {{ sql }}

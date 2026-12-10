@@ -8,12 +8,28 @@ const CI_COLUMNS_DDL: &str = r#"("ID" NUMBER(38,0), "AMOUNT" NUMBER(38,2), "IS_D
 const CI_UPDATE_SET: &str = r#"update set "ID" = DBT_INTERNAL_SOURCE."ID", "AMOUNT" = DBT_INTERNAL_SOURCE."AMOUNT", "IS_DELETED" = DBT_INTERNAL_SOURCE."IS_DELETED""#;
 const CI_INSERT: &str = r#"insert ("ID", "AMOUNT", "IS_DELETED") values (DBT_INTERNAL_SOURCE."ID", DBT_INTERNAL_SOURCE."AMOUNT", DBT_INTERNAL_SOURCE."IS_DELETED")"#;
 
+/// A `snowflake.refresh_using` block: `strategy='merge'` and `unique_key='id'`, with `entries`
+/// added or replaced. An undefined value drops the key.
+fn refresh_using(entries: &[(&str, Value)]) -> Option<Value> {
+    let mut block = BTreeMap::from([
+        ("strategy".to_string(), Value::from("merge")),
+        ("unique_key".to_string(), Value::from("id")),
+    ]);
+    for (key, value) in entries {
+        if value.is_undefined() {
+            block.remove(*key);
+        } else {
+            block.insert(key.to_string(), value.clone());
+        }
+    }
+    Some(Value::from_serialize(block))
+}
+
 /// A merge CI DT with a refreshing schedule.
 fn ci_local_config() -> LocalConfig {
     LocalConfig {
         refresh_mode: Some("CUSTOM_INCREMENTAL".to_string()),
-        incremental_strategy: Some("merge"),
-        unique_key: Some(Value::from("id")),
+        refresh_using: refresh_using(&[]),
         ..base_local_config()
     }
 }
@@ -120,8 +136,13 @@ fn ci_full_refresh_replaces_with_the_same_body_as_create() {
 fn ci_composite_key_and_delete_condition() {
     let fixture = fixture(None, RemoteState::default());
     let local = LocalConfig {
-        unique_key: Some(Value::from(vec!["id", "amount"])),
-        delete_condition: Some("DBT_INTERNAL_SOURCE.is_deleted"),
+        refresh_using: refresh_using(&[
+            ("unique_key", Value::from(vec!["id", "amount"])),
+            (
+                "delete_condition",
+                Value::from("DBT_INTERNAL_SOURCE.is_deleted"),
+            ),
+        ]),
         ..ci_local_config()
     };
     render_ci(&fixture, &local, false).expect("CI DT should render");
@@ -286,16 +307,75 @@ fn ci_without_target_lag_is_refreshed_after_the_build() {
 }
 
 #[test]
-fn ci_requires_an_incremental_strategy() {
+fn ci_requires_a_refresh_using_block() {
     let fixture = fixture(None, RemoteState::default());
     let local = LocalConfig {
-        incremental_strategy: None,
+        refresh_using: None,
         ..ci_local_config()
     };
     assert_render_error(
         render_ci(&fixture, &local, false),
         &fixture,
-        "no `incremental_strategy`",
+        "no `snowflake.refresh_using` config",
+    );
+}
+
+#[test]
+fn ci_requires_a_refresh_using_strategy() {
+    let fixture = fixture(None, RemoteState::default());
+    let local = LocalConfig {
+        refresh_using: refresh_using(&[("strategy", Value::UNDEFINED)]),
+        ..ci_local_config()
+    };
+    assert_render_error(
+        render_ci(&fixture, &local, false),
+        &fixture,
+        "no `snowflake.refresh_using.strategy`",
+    );
+}
+
+#[test]
+fn ci_ignores_a_top_level_incremental_strategy() {
+    let fixture = fixture(None, RemoteState::default());
+    let local = LocalConfig {
+        incremental_strategy: Some("append"),
+        ..ci_local_config()
+    };
+    render_ci(&fixture, &local, false).expect("CI DT should render");
+    assert_eq!(
+        fixture.executed()[1],
+        ci_ddl("create", &ci_merge_body(CI_SQL))
+    );
+}
+
+#[test]
+fn ci_falls_back_to_the_top_level_unique_key_and_merge_columns() {
+    let fixture = fixture(None, RemoteState::default());
+    let local = LocalConfig {
+        refresh_using: refresh_using(&[("unique_key", Value::UNDEFINED)]),
+        unique_key: Some(Value::from("id")),
+        merge_exclude_columns: Some(Value::from(vec!["is_deleted"])),
+        ..ci_local_config()
+    };
+    render_ci(&fixture, &local, false).expect("CI DT should render");
+
+    let body = format!(
+        r#"merge into SELF as DBT_INTERNAL_DEST using ( {CI_SQL} ) as DBT_INTERNAL_SOURCE on DBT_INTERNAL_DEST.id = DBT_INTERNAL_SOURCE.id when matched then update set "ID" = DBT_INTERNAL_SOURCE."ID", "AMOUNT" = DBT_INTERNAL_SOURCE."AMOUNT" when not matched then {CI_INSERT}"#
+    );
+    assert_eq!(fixture.executed()[1], ci_ddl("create", &body));
+}
+
+#[test]
+fn ci_refresh_using_unique_key_takes_precedence_over_top_level() {
+    let fixture = fixture(None, RemoteState::default());
+    let local = LocalConfig {
+        unique_key: Some(Value::from("amount")),
+        ..ci_local_config()
+    };
+    render_ci(&fixture, &local, false).expect("CI DT should render");
+    assert_eq!(
+        fixture.executed()[1],
+        ci_ddl("create", &ci_merge_body(CI_SQL))
     );
 }
 
@@ -304,13 +384,13 @@ fn ci_rejects_strategies_other_than_merge() {
     for strategy in ["append", "delete+insert", "microbatch"] {
         let fixture = fixture(None, RemoteState::default());
         let local = LocalConfig {
-            incremental_strategy: Some(strategy),
+            refresh_using: refresh_using(&[("strategy", Value::from(strategy))]),
             ..ci_local_config()
         };
         assert_render_error(
             render_ci(&fixture, &local, false),
             &fixture,
-            "unsupported incremental_strategy",
+            "unsupported `snowflake.refresh_using.strategy`",
         );
     }
 }
@@ -319,13 +399,13 @@ fn ci_rejects_strategies_other_than_merge() {
 fn ci_merge_requires_a_unique_key() {
     let fixture = fixture(None, RemoteState::default());
     let local = LocalConfig {
-        unique_key: None,
+        refresh_using: refresh_using(&[("unique_key", Value::UNDEFINED)]),
         ..ci_local_config()
     };
     assert_render_error(
         render_ci(&fixture, &local, false),
         &fixture,
-        "requires `unique_key`",
+        "requires `snowflake.refresh_using.unique_key`",
     );
 }
 
@@ -333,7 +413,10 @@ fn ci_merge_requires_a_unique_key() {
 fn ci_delete_condition_cannot_reference_the_target_row() {
     let fixture = fixture(None, RemoteState::default());
     let local = LocalConfig {
-        delete_condition: Some("dbt_internal_dest.is_deleted"),
+        refresh_using: refresh_using(&[(
+            "delete_condition",
+            Value::from("dbt_internal_dest.is_deleted"),
+        )]),
         ..ci_local_config()
     };
     assert_render_error(
@@ -399,6 +482,20 @@ fn ci_metadata_column_in_the_output_is_rejected() {
 }
 
 #[test]
+fn refresh_using_without_custom_incremental_raises() {
+    let fixture = fixture(None, RemoteState::default());
+    let local = LocalConfig {
+        refresh_using: refresh_using(&[]),
+        ..base_local_config()
+    };
+    assert_render_error(
+        render_sql(&fixture, &local, MODEL_SQL, false, "apply"),
+        &fixture,
+        "only applies with refresh_mode='CUSTOM_INCREMENTAL'",
+    );
+}
+
+#[test]
 fn incremental_strategy_without_custom_incremental_builds_a_regular_dynamic_table() {
     let fixture = fixture(None, RemoteState::default());
     let local = LocalConfig {
@@ -434,7 +531,7 @@ fn ci_cannot_be_an_iceberg_table() {
 fn ci_strategy_is_case_insensitive() {
     let fixture = fixture(None, RemoteState::default());
     let local = LocalConfig {
-        incremental_strategy: Some("MERGE"),
+        refresh_using: refresh_using(&[("strategy", Value::from("MERGE"))]),
         ..ci_local_config()
     };
     render_ci(&fixture, &local, false).expect("'MERGE' should be accepted");
@@ -483,7 +580,7 @@ fn ci_empty_run_leaves_the_changes_macro_form_alone() {
 fn ci_merge_update_columns_narrow_the_update() {
     let fixture = fixture(None, RemoteState::default());
     let local = LocalConfig {
-        merge_update_columns: Some(Value::from(vec!["amount"])),
+        refresh_using: refresh_using(&[("merge_update_columns", Value::from(vec!["amount"]))]),
         ..ci_local_config()
     };
     render_ci(&fixture, &local, false).expect("CI DT should render");
@@ -498,7 +595,7 @@ fn ci_merge_update_columns_narrow_the_update() {
 fn ci_merge_exclude_columns_are_not_updated() {
     let fixture = fixture(None, RemoteState::default());
     let local = LocalConfig {
-        merge_exclude_columns: Some(Value::from(vec!["is_deleted"])),
+        refresh_using: refresh_using(&[("merge_exclude_columns", Value::from(vec!["is_deleted"]))]),
         ..ci_local_config()
     };
     render_ci(&fixture, &local, false).expect("CI DT should render");
@@ -513,8 +610,10 @@ fn ci_merge_exclude_columns_are_not_updated() {
 fn ci_merge_update_and_exclude_columns_together_raise() {
     let fixture = fixture(None, RemoteState::default());
     let local = LocalConfig {
-        merge_update_columns: Some(Value::from(vec!["amount"])),
-        merge_exclude_columns: Some(Value::from(vec!["is_deleted"])),
+        refresh_using: refresh_using(&[
+            ("merge_update_columns", Value::from(vec!["amount"])),
+            ("merge_exclude_columns", Value::from(vec!["is_deleted"])),
+        ]),
         ..ci_local_config()
     };
     let err = render_ci(&fixture, &local, false).expect_err("must raise");
