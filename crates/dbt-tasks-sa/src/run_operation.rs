@@ -22,6 +22,7 @@ use dbt_jinja_utils::{
 use dbt_schemas::schemas::{
     ContextRunResult, InternalDbtNode, InternalDbtNodeAttributes, NodePathKind, TimingInfo,
     common::DbtMaterialization,
+    macros::DbtMacro,
     manifest::{DbtOperation, ManifestMacro},
 };
 use dbt_schemas::state::ResolverState;
@@ -597,22 +598,17 @@ fn with_macro_model(
     template_name: &str,
 ) -> BTreeMap<String, Value> {
     let mut context = base_context.clone();
-    let Some(m) = resolver_state
-        .macros
-        .macros
-        .get(&format!("macro.{template_name}"))
-    else {
-        return context;
-    };
-    // `AsValue` serializes the macro as the manifest writer does.
-    let Ok(serde_json::Value::Object(mut model)) =
-        serde_json::to_value(dbt_yaml::AsValue(&ManifestMacro::from(m.clone())))
-    else {
-        return context;
-    };
-    model.insert("resource_type".to_string(), "macro".into());
-    context.insert("model".to_string(), Value::from_serialize(model));
+    let macros = &resolver_state.macros.macros;
+    if let Some(m) = macros.get(&format!("macro.{template_name}")) {
+        context.insert("model".to_string(), macro_as_model(m));
+    }
     context
+}
+
+/// A macro in the shape of its entry in the manifest.
+fn macro_as_model(m: &DbtMacro) -> Value {
+    let manifest_macro = ManifestMacro::from(m.clone());
+    Value::from_serialize(dbt_yaml::AsValue(&manifest_macro).with_entry("resource_type", "macro"))
 }
 
 fn search_resolved_macro(
@@ -629,5 +625,30 @@ fn search_resolved_macro(
         Some((template_name, macro_name.to_string()))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_macro_is_bound_to_model_as_its_manifest_entry() {
+        let m = DbtMacro {
+            name: "my_macro".to_string(),
+            package_name: "pkg".to_string(),
+            unique_id: "macro.pkg.my_macro".to_string(),
+            __other__: BTreeMap::from([("extra".to_string(), dbt_yaml::Value::from("kept"))]),
+            ..DbtMacro::default()
+        };
+        let model = macro_as_model(&m);
+        let read = |key: &str| model.get_attr(key).ok();
+        let text = |key: &str| read(key).and_then(|v| v.as_str().map(str::to_owned));
+
+        assert_eq!(text("resource_type").as_deref(), Some("macro"));
+        assert_eq!(text("name").as_deref(), Some("my_macro"));
+        assert_eq!(text("unique_id").as_deref(), Some("macro.pkg.my_macro"));
+        assert_eq!(text("extra").as_deref(), Some("kept"));
+        assert!(read("__other__").is_none_or(|v| v.is_undefined()));
     }
 }
