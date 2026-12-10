@@ -554,6 +554,22 @@ pub async fn run_operation(
                 .expect("target is required in operation"),
         ),
     );
+    // dbt-core binds `model` to the macro being run.
+    if let Some(m) = resolver_state
+        .macros
+        .macros
+        .get(&format!("macro.{template_name}"))
+    {
+        let mut model = BTreeMap::new();
+        model.insert("resource_type".to_string(), Value::from("macro"));
+        model.insert("name".to_string(), Value::from(m.name.clone()));
+        model.insert(
+            "package_name".to_string(),
+            Value::from(m.package_name.clone()),
+        );
+        model.insert("unique_id".to_string(), Value::from(m.unique_id.clone()));
+        run_operation_context.insert("model".to_string(), Value::from_iter(model));
+    }
     // Build packages from runtime config dependencies
     let mut packages: BTreeSet<String> = resolver_state
         .runtime_config
