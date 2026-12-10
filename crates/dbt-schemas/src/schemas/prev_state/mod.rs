@@ -734,7 +734,7 @@ impl StateArtifacts {
             // real edits to `severity`/`tags`/`phase`. `DbtCheck::has_same_config` compares the
             // rendered config instead. Moving checks to Approach A requires populating
             // `unrendered_config` first, as a prerequisite commit
-            // (see `.agents/state-modified-conformance.md`).
+            // (see `.agents/skills/state-modified-conformance/SKILL.md`).
             NodeType::Exposure
             | NodeType::Analysis
             | NodeType::Macro
@@ -887,11 +887,30 @@ impl StateArtifacts {
         // generate_*_name macros).
         //
         // Missing keys compare as `None`, which intentionally ignores target-only differences.
-        let db_eq = get(current_uc, "database") == get(previous_uc, "database");
-        let schema_eq = get(current_uc, "schema") == get(previous_uc, "schema");
+        //
+        // Fusion before dbt-labs/dbt#17309 left a Python model's `dbt.config(...)` kwargs out of
+        // `unrendered_config`, so a relation key set there is missing only on the previous side.
+        // Compare such a key's rendered value instead; a real new key still changes it.
+        let python_key_missing_from_previous = |key: &str| {
+            previous_node.common().language.as_deref() == Some("python")
+                && current_uc.contains_key(key)
+                && !previous_uc.contains_key(key)
+        };
+        let db_eq = if python_key_missing_from_previous("database") {
+            current_node.base().database == previous_node.base().database
+        } else {
+            get(current_uc, "database") == get(previous_uc, "database")
+        };
+        let schema_eq = if python_key_missing_from_previous("schema") {
+            current_node.base().schema == previous_node.base().schema
+        } else {
+            get(current_uc, "schema") == get(previous_uc, "schema")
+        };
         let current_alias = get(current_uc, "alias");
         let previous_alias = get(previous_uc, "alias");
-        let alias_eq = if current_node.resource_type() == NodeType::Test
+        let alias_eq = if python_key_missing_from_previous("alias") {
+            current_node.base().alias == previous_node.base().alias
+        } else if current_node.resource_type() == NodeType::Test
             && previous_node.resource_type() == NodeType::Test
         {
             test_alias_config_equal(
@@ -1120,11 +1139,19 @@ impl UnrenderedKeyRelevance {
             // whose set of non-modification keys is exactly the `CompareBehavior.Exclude` fields of
             // `NodeAndTestConfig` — the five below (core/dbt/artifacts/resources/v1/config.py @
             // v1.10.0).
-            NodeType::Model
-            | NodeType::Seed
-            | NodeType::Snapshot
-            | NodeType::Function
-            | NodeType::Test => {
+            // A model and a snapshot also have `static_analysis_config`.
+            NodeType::Model | NodeType::Snapshot => {
+                &[
+                    "tags",
+                    "group",                  // parity-excludes
+                    "static_analysis", // parity-exclude: Fusion-only, invocation-driven, no dbt-core equivalent
+                    "static_analysis_config", // parity-exclude: Fusion-only, no dbt-core equivalent
+                    "schema",
+                    "database",
+                    "alias", // ownership-excludes, counted in `check_relation_modified`
+                ]
+            }
+            NodeType::Seed | NodeType::Function | NodeType::Test => {
                 &[
                     "tags",
                     "group",           // parity-excludes
@@ -1141,8 +1168,9 @@ impl UnrenderedKeyRelevance {
             // via `same_database_representation`.
             NodeType::Source => {
                 &[
-                    "tags",            // parity-exclude
+                    "tags",                   // parity-exclude
                     "static_analysis", // parity-exclude: Fusion-only, invocation-driven, no dbt-core equivalent
+                    "static_analysis_config", // parity-exclude: Fusion-only, no dbt-core equivalent
                     "schema",
                     "database",
                     "alias", // ownership-excludes, counted in `check_relation_modified`
@@ -2079,6 +2107,18 @@ mod tests {
                         Some(Spanned::new(StaticAnalysisKind::Off))
                 }),
             ),
+            (
+                "static_analysis_config",
+                ExcludeKind::Parity,
+                Box::new(|n| {
+                    n.deprecated_config.static_analysis_config =
+                        Some(crate::schemas::common::StaticAnalysisConfig {
+                            schema_origin: Some(Spanned::new(
+                                crate::schemas::common::SchemaOrigin::Local,
+                            )),
+                        })
+                }),
+            ),
             // --- ownership-excludes: owned by `check_relation_modified`, not this comparator ---
             (
                 "schema",
@@ -2351,6 +2391,14 @@ mod tests {
                 }),
             ),
             (
+                "external_libraries",
+                ExcludeKind::Relevant,
+                Box::new(|n| {
+                    n.deprecated_config.external_libraries =
+                        Some(vec!["gs://bucket/lib.js".to_string()])
+                }),
+            ),
+            (
                 "snowflake",
                 ExcludeKind::Relevant,
                 Box::new(|n| {
@@ -2608,6 +2656,18 @@ mod tests {
                 Box::new(|n| {
                     n.deprecated_config.static_analysis =
                         Some(Spanned::new(StaticAnalysisKind::Off))
+                }),
+            ),
+            (
+                "static_analysis_config",
+                ExcludeKind::Parity,
+                Box::new(|n| {
+                    n.deprecated_config.static_analysis_config =
+                        Some(crate::schemas::common::SqlStaticAnalysisConfig {
+                            schema_origin: Some(Spanned::new(
+                                crate::schemas::common::SqlSchemaOrigin::Local,
+                            )),
+                        })
                 }),
             ),
             (
@@ -2915,6 +2975,18 @@ mod tests {
                 Box::new(|n| {
                     n.deprecated_config.static_analysis =
                         Some(Spanned::new(dbt_common::io_args::StaticAnalysisKind::Off))
+                }),
+            ),
+            (
+                "static_analysis_config",
+                ExcludeKind::Parity,
+                Box::new(|n| {
+                    n.deprecated_config.static_analysis_config =
+                        Some(crate::schemas::common::SqlStaticAnalysisConfig {
+                            schema_origin: Some(Spanned::new(
+                                crate::schemas::common::SqlSchemaOrigin::Local,
+                            )),
+                        })
                 }),
             ),
             // --- ownership-excludes: owned by `check_relation_modified`, not this comparator ---

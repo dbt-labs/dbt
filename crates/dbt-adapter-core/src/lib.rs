@@ -27,7 +27,11 @@ pub const STATIC_ANALYSIS_SUPPORTED_ADAPTERS: &[AdapterType] = &[
 /// Adapters that support concurrent execution of microbatch models.
 ///
 /// This mirrors dbt-core's adapter capability for `Capability.MicrobatchConcurrency`.
-pub const MICROBATCH_SUPPORTED_ADAPTERS: &[AdapterType] = &[AdapterType::Snowflake];
+pub const CONCURRENT_MICROBATCH_ADAPTERS: &[AdapterType] = &[
+    AdapterType::Snowflake,
+    AdapterType::DuckDB,
+    AdapterType::MotherDuck,
+];
 
 /// The type of the adapter.
 ///

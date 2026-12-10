@@ -15,7 +15,7 @@ pub mod types;
 
 mod keywords;
 
-pub use keywords::is_keyword_ignore_ascii_case;
+pub use keywords::{IdentContext, is_keyword_ignore_ascii_case};
 
 /// Joins [Display](fmt::Display) values with a dot separator.
 ///

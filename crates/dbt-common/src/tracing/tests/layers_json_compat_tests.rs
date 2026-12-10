@@ -848,6 +848,7 @@ fn test_node_events() {
             Some(1),
             Some(0),
             TEST_NODE_CHECKSUM.to_string(),
+            Default::default(),
         ))
     };
 
@@ -1135,6 +1136,7 @@ fn test_microbatch_events_use_best_effort_core_fields() {
                 None,
                 None,
                 TEST_NODE_CHECKSUM.to_string(),
+                Default::default(),
             ));
             parent.in_scope(|| {
                 let batch = create_info_span(MicrobatchEvaluated::start(

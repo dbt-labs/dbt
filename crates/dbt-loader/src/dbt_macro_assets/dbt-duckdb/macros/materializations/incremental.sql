@@ -43,7 +43,7 @@
     {%- if batch_ctx and batch_ctx.get('event_time_start') -%}
         {%- set batch_id = batch_ctx.get('event_time_start') | string | replace('-', '') | replace(':', '') | replace(' ', '_') | replace('+', '') -%}
     {%- endif -%}
-    {% set temp_relation = temp_relation.incorporate(path=adapter.get_temp_relation_path(this, batch_id)) %}
+    {% set temp_relation = temp_relation.incorporate(path=adapter.get_incremental_staging_path(this, batch_id)) %}
     {% do run_query(create_schema(temp_relation)) %}
     {# DIVERGENCE: Fusion uses adapter.has_feature("transactions"); v1 dbt-duckdb exposes
        adapter.disable_transactions (note inverted polarity). Gate on dbt_version. #}

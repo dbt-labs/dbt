@@ -24,7 +24,6 @@ use dbt_schemas::schemas::{
     telemetry::NodeType,
 };
 use dbt_schemas::{
-    dbt_types::RelationType,
     schemas::{
         CommonAttributes, DbtAnalysis, DbtCheck, DbtFunction, DbtModel, DbtSnapshot, DbtTest,
         NodeBaseAttributes,
@@ -34,6 +33,7 @@ use dbt_schemas::{
     },
     state::DbtRuntimeConfig,
 };
+use dbt_schemas_core::dbt_types::RelationType;
 use minijinja::{
     Error as MinijinjaError, ErrorKind as MinijinjaErrorKind, State,
     arg_utils::ArgParser,

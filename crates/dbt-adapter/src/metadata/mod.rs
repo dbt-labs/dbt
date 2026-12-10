@@ -256,6 +256,9 @@ impl From<&Arc<dyn BaseRelation>> for CatalogAndSchema {
 pub struct MetadataFreshness {
     pub last_altered: DateTime<Utc>,
     pub is_view: bool,
+    /// The warehouse's own object type (e.g. Snowflake `TABLE_TYPE`), when the
+    /// adapter reports it. Interpreted by the adapter, never compared across adapters.
+    pub object_type: Option<String>,
 }
 
 /// Per-source freshness override. Mirrors the dbt-core plugin's `loaded_at_query` /
@@ -277,6 +280,11 @@ pub enum FreshnessOverride {
 }
 
 impl MetadataFreshness {
+    pub fn with_object_type(mut self, object_type: Option<String>) -> Self {
+        self.object_type = object_type;
+        self
+    }
+
     /// Create from seconds
     pub fn from_secs(timestamp: i64, is_view: bool) -> AdapterResult<Self> {
         let last_altered = DateTime::from_timestamp(timestamp, 0).ok_or_else(|| {
@@ -289,6 +297,7 @@ impl MetadataFreshness {
         Ok(Self {
             last_altered,
             is_view,
+            object_type: None,
         })
     }
 
@@ -304,6 +313,7 @@ impl MetadataFreshness {
         Ok(Self {
             last_altered,
             is_view,
+            object_type: None,
         })
     }
 
@@ -319,6 +329,7 @@ impl MetadataFreshness {
         Ok(Self {
             last_altered,
             is_view,
+            object_type: None,
         })
     }
 
@@ -329,6 +340,7 @@ impl MetadataFreshness {
         Ok(Self {
             last_altered,
             is_view,
+            object_type: None,
         })
     }
 }

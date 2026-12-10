@@ -533,6 +533,12 @@ pub async fn resolve_functions(
                 volatility: model_config.volatility.clone(),
                 runtime_version: model_config.runtime_version.clone(),
                 entry_point: model_config.entry_point.clone(),
+                // An explicit `[]` survives inheritance (it clears a project-level list) and
+                // renders the same DDL as no key, so it is dropped only here, after the merge.
+                external_libraries: model_config
+                    .external_libraries
+                    .clone()
+                    .filter(|libraries| !libraries.is_empty()),
                 packages: model_config.packages.clone(),
                 snowflake: model_config.snowflake.clone(),
                 pre_hook: model_config.pre_hook.clone(),
@@ -572,6 +578,13 @@ pub async fn resolve_functions(
 
         match status {
             ModelStatus::Enabled | ModelStatus::ParsingFailed => {
+                if status == ModelStatus::Enabled {
+                    crate::validation::check_function_external_libraries(
+                        &function,
+                        unique_id.as_str(),
+                        selected_adapter,
+                    )?;
+                }
                 function_bodies.insert(unique_id.clone(), rendered_sql);
                 functions.insert(unique_id, Arc::new(function));
             }

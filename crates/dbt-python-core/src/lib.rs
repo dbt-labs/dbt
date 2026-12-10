@@ -169,6 +169,7 @@ fn trace_config(cli: &Cli, cli_parser: &CliParser, arg: &SystemArgs) -> FsTraceC
         .with_warn_error_options(cli.common_args().get_cli_warn_error_options())
         .with_skip_fusion_only_upgrades(cli.common_args().skip_fusion_only_upgrades())
         .with_quiet(cli.common_args().get_quiet())
+        .with_usage_stats_consumer(vortex_events::run_model_consumer)
         .build()
 }
 

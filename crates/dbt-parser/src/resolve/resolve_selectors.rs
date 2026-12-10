@@ -4,13 +4,11 @@ use dbt_common::{ErrorCode, FsResult, err, fs_err};
 use dbt_jinja_utils::jinja_environment::JinjaEnv;
 use dbt_jinja_utils::phases::parse::build_resolve_context;
 use dbt_jinja_utils::serde::value_from_file;
-use dbt_schemas::schemas::{
-    manifest::DbtSelector,
-    selectors::{
-        AtomExpr, CompositeExpr, MethodAtomExpr, SelectorDefinitionValue, SelectorEntry,
-        SelectorExpr, SelectorFile, SelectorMethodValue,
-    },
+use dbt_schemas::schemas::selectors::{
+    AtomExpr, CompositeExpr, MethodAtomExpr, SelectorDefinitionValue, SelectorEntry, SelectorExpr,
+    SelectorFile, SelectorMethodValue,
 };
+use dbt_schemas_core::manifest::selector::DbtSelector;
 use dbt_selector_parser::{ResolvedSelector, SelectorParser};
 use dbt_yaml::Value as YmlValue;
 use std::collections::{BTreeMap, HashMap};

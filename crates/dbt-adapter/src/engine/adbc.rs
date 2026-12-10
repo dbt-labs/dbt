@@ -3,12 +3,14 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::time::{Duration, SystemTime};
 
+use adbc_core::options::{OptionDatabase, OptionValue};
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, RecordBatch};
 use arrow_schema::Schema;
 use minijinja::State;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
 use dbt_adapter_core::AdapterType;
 use dbt_adapter_engine::Options;
@@ -22,7 +24,9 @@ use dbt_auth::{AdapterConfig, Auth, AuthError};
 use dbt_common::AdapterResult;
 use dbt_common::behavior_flags::Behavior;
 use dbt_common::cancellation::CancellationToken;
-use dbt_common::tracing::emit::emit_trace_event;
+use dbt_common::tracing::dbt_emit::emit_debug_log_message;
+use dbt_common::tracing::emit::{create_info_span, emit_trace_event};
+use dbt_common::tracing::layers::tui_layer::TuiSuspendProgressBars;
 use dbt_schemas::schemas::common::ResolvedQuoting;
 use dbt_telemetry::AdapterConnectionOpen;
 
@@ -40,6 +44,115 @@ use crate::stmt_splitter::StmtSplitter;
 #[derive(Default)]
 pub struct DatabaseMap {
     inner: HashMap<database::Fingerprint, Box<dyn Database>, IdentityBuildHasher>,
+}
+
+/// Database option the Bridge driver reads the platform token from, both when
+/// the database is built and on each refresh.
+const PLATFORM_TOKEN_OPTION: &str = "dbt_cloud.token";
+
+/// How long before a platform token expires to start pushing a fresh one.
+const PLATFORM_TOKEN_REFRESH_SKEW: Duration = Duration::from_secs(5 * 60);
+
+fn is_platform_token_option(key: &OptionDatabase) -> bool {
+    matches!(key, OptionDatabase::Other(name) if name == PLATFORM_TOKEN_OPTION)
+}
+
+fn platform_token(opts: &[(OptionDatabase, OptionValue)]) -> Option<&str> {
+    opts.iter().find_map(|(key, value)| match value {
+        OptionValue::String(token) if is_platform_token_option(key) => Some(token.as_str()),
+        _ => None,
+    })
+}
+
+/// Fingerprints database options without the platform token. The token rotates
+/// during a run and is pushed into the existing database instead, so a new
+/// token must not select a new database or orphan parked connections.
+pub(crate) fn config_fingerprint(opts: &[(OptionDatabase, OptionValue)]) -> database::Fingerprint {
+    database::Builder::fingerprint(
+        opts.iter()
+            .filter(|(key, _)| !is_platform_token_option(key)),
+    )
+}
+
+/// When to resolve the platform credential again. `None` means never, for
+/// credentials that don't expire.
+///
+/// The resolver returns its cached token until that token expires, so a check
+/// inside the skew can get the same token back. The next check then waits for
+/// the expiry itself, when the resolver must refresh.
+fn next_platform_token_refresh(
+    expires_at: Option<SystemTime>,
+    now: SystemTime,
+) -> Option<SystemTime> {
+    let expires_at = expires_at?;
+    let early = expires_at
+        .checked_sub(PLATFORM_TOKEN_REFRESH_SKEW)
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    Some(if early > now {
+        early
+    } else if expires_at > now {
+        expires_at
+    } else {
+        now + PLATFORM_TOKEN_REFRESH_SKEW
+    })
+}
+
+#[derive(Default)]
+struct PlatformTokenState {
+    /// The token the configured databases hold.
+    token: Option<String>,
+    /// When to resolve the platform credential again. `None` until a database
+    /// holds an expiring token.
+    refresh_at: Option<SystemTime>,
+}
+
+/// Pushes `token` only when the databases don't hold it yet. A push takes each
+/// database's write lock, which waits for every connection still opening on
+/// it. State is only advanced after a successful push, so a failure retries on
+/// the next call.
+fn sync_platform_token(
+    state: &mut PlatformTokenState,
+    token: &str,
+    expires_at: Option<SystemTime>,
+    now: SystemTime,
+    push: impl FnOnce(&str) -> AdapterResult<()>,
+) -> AdapterResult<()> {
+    if state.token.as_deref() != Some(token) {
+        push(token)?;
+        state.token = Some(token.to_owned());
+    }
+    state.refresh_at = next_platform_token_refresh(expires_at, now);
+    Ok(())
+}
+
+/// Resolves the platform credential once `refresh_at` is due and syncs its
+/// token into the databases.
+fn refresh_platform_token(
+    state: &mut PlatformTokenState,
+    now: SystemTime,
+    resolve: impl FnOnce() -> AdapterResult<(String, Option<SystemTime>)>,
+    push: impl FnOnce(&str) -> AdapterResult<()>,
+) -> AdapterResult<()> {
+    if !matches!(state.refresh_at, Some(at) if now >= at) {
+        return Ok(());
+    }
+    let (token, expires_at) = resolve()?;
+    sync_platform_token(state, &token, expires_at, now, push)
+}
+
+fn set_platform_token<'a>(
+    databases: impl IntoIterator<Item = &'a mut Box<dyn Database>>,
+    token: &str,
+) -> AdapterResult<()> {
+    for database in databases {
+        database
+            .set_option(
+                OptionDatabase::Other(PLATFORM_TOKEN_OPTION.to_string()),
+                OptionValue::String(token.to_string()),
+            )
+            .map_err(adbc_error_to_adapter_error)?;
+    }
+    Ok(())
 }
 
 /// Operational mode for [`AdbcEngine`].
@@ -71,7 +184,7 @@ pub struct AdbcEngine {
     quoting: ResolvedQuoting,
     /// Query comment config
     query_comment: QueryCommentConfig,
-    /// Retry policy for transient query-execution errors (Redshift-only).
+    /// Retry policy for transient query-execution errors.
     query_retry_policy: QueryRetryPolicy,
     /// Type operations (e.g. parsing, formatting) for the dialect this engine is for
     pub type_ops: Arc<dyn TypeOps>,
@@ -98,6 +211,9 @@ pub struct AdbcEngine {
     dbt_cloud_project_id: Option<String>,
     /// See [`AdapterEngine::clickhouse_capabilities`].
     clickhouse_capabilities: OnceLock<ClickHouseCapabilities>,
+    /// The platform token `configured_databases` hold and when to resolve the
+    /// credential again. Lock it before `configured_databases`.
+    platform_token_state: Mutex<PlatformTokenState>,
 }
 
 impl AdbcEngine {
@@ -136,6 +252,7 @@ impl AdbcEngine {
             connection_fingerprint: std::sync::atomic::AtomicU64::new(0),
             dbt_cloud_project_id,
             clickhouse_capabilities: OnceLock::new(),
+            platform_token_state: Mutex::new(PlatformTokenState::default()),
         }
     }
 
@@ -217,9 +334,12 @@ impl AdbcEngine {
         let use_cloud_credentials = config.use_dbt_cloud_credentials();
         let backend = self.auth.backend();
 
+        let mut platform_token_expires_at = None;
         let database_builder = config
             .build_connection_builder(self.auth.as_ref(), |backend| {
-                self.configure_cloud_database(backend)
+                let (builder, expires_at) = self.configure_cloud_database(backend)?;
+                platform_token_expires_at = expires_at;
+                Ok(builder)
             })
             .map_err(crate::errors::auth_error_to_adapter_error)?;
         let load_strategy = match (use_cloud_credentials, self.adapter_type) {
@@ -236,18 +356,41 @@ impl AdbcEngine {
         // The database is configured only once even if this runs multiple times,
         // unless a different configuration is provided.
         let opts = database_builder.into_iter().collect::<Vec<_>>();
-        let fingerprint = database::Builder::fingerprint(opts.iter());
+        let fingerprint = config_fingerprint(&opts);
+        let token = platform_token(&opts)
+            .filter(|_| use_cloud_credentials)
+            .map(str::to_owned);
+        let database = self.get_or_create_database(&mut driver, opts, fingerprint, config)?;
+        if let Some(token) = token {
+            // Cached databases hold the last pushed token; push only if it rotated.
+            sync_platform_token(
+                &mut self.platform_token_state.lock(),
+                &token,
+                platform_token_expires_at,
+                SystemTime::now(),
+                |token| self.push_platform_token(token),
+            )?;
+        }
+        Ok((database, fingerprint))
+    }
+
+    fn get_or_create_database(
+        &self,
+        driver: &mut Box<dyn Driver>,
+        opts: Vec<(OptionDatabase, OptionValue)>,
+        fingerprint: database::Fingerprint,
+        config: &AdapterConfig,
+    ) -> AdapterResult<Box<dyn Database>> {
         {
             let read_guard = self.configured_databases.read();
             if let Some(database) = read_guard.inner.get(&fingerprint) {
-                return Ok((database.clone(), fingerprint));
+                return Ok(database.clone());
             }
         }
         {
             let mut write_guard = self.configured_databases.write();
             if let Some(database) = write_guard.inner.get(&fingerprint) {
-                let database: Box<dyn Database> = database.clone();
-                Ok((database, fingerprint))
+                Ok(database.clone())
             } else {
                 let database = driver
                     .new_database_with_opts(opts)
@@ -267,16 +410,39 @@ impl AdbcEngine {
                     _ => {}
                 }
                 write_guard.inner.insert(fingerprint, database.clone());
-                Ok((database, fingerprint))
+                Ok(database)
             }
         }
+    }
+
+    fn push_platform_token(&self, token: &str) -> AdapterResult<()> {
+        set_platform_token(self.configured_databases.write().inner.values_mut(), token)
+    }
+
+    /// Resolves the platform credential and returns its token and expiry.
+    fn resolve_platform_token(&self) -> AdapterResult<(String, Option<SystemTime>)> {
+        let (builder, expires_at) = self
+            .configure_cloud_database(self.auth.backend())
+            .map_err(crate::errors::auth_error_to_adapter_error)?;
+        let opts = builder.into_iter().collect::<Vec<_>>();
+        let token = platform_token(&opts).ok_or_else(|| {
+            AdapterError::new(
+                AdapterErrorKind::Internal,
+                "resolved platform credential has no token",
+            )
+        })?;
+        Ok((token.to_owned(), expires_at))
     }
 
     /// Build a [database::Builder] configured with dbt platform credentials, resolved via
     /// `dbt-platform-auth`'s credential chain. Platform credentials are only used when the
     /// user has explicitly opted in via configuration (`use_dbt_cloud_credentials`), so a
     /// resolution failure here is a hard configuration error rather than a silent no-op.
-    fn configure_cloud_database(&self, backend: Backend) -> Result<database::Builder, AuthError> {
+    /// Also returns when the resolved token expires, if it does.
+    fn configure_cloud_database(
+        &self,
+        backend: Backend,
+    ) -> Result<(database::Builder, Option<SystemTime>), AuthError> {
         Self::configure_cloud_database_with_chain(
             backend,
             dbt_platform_auth::AuthChainBuilder::default().build(),
@@ -290,10 +456,15 @@ impl AdbcEngine {
         backend: Backend,
         chain: dbt_platform_auth::AuthChain,
         project_id: Option<&str>,
-    ) -> Result<database::Builder, AuthError> {
+    ) -> Result<(database::Builder, Option<SystemTime>), AuthError> {
         let credential: Result<dbt_platform_auth::Credential, dbt_platform_auth::AuthError> =
             dbt_common::tracing::spawn_traced_block_in_place(async move { chain.resolve().await });
-        Self::apply_cloud_credential(backend, credential, project_id)
+        let expires_at = match &credential {
+            Ok(dbt_platform_auth::Credential::OAuth(session)) => Some(session.expires_at),
+            _ => None,
+        };
+        let builder = Self::apply_cloud_credential(backend, credential, project_id)?;
+        Ok((builder, expires_at))
     }
 
     /// Pure helper split out of [`Self::configure_cloud_database`] so the credential →
@@ -325,7 +496,7 @@ impl AdbcEngine {
             ));
         }
 
-        builder.with_named_option("dbt_cloud.token", credential.token())?;
+        builder.with_named_option(PLATFORM_TOKEN_OPTION, credential.token())?;
         builder.with_named_option("dbt_cloud.host", credential.account_host())?;
         builder.with_named_option("dbt_cloud.account_id", credential.account_id().to_string())?;
         if let Some(project_id) = project_id {
@@ -589,11 +760,30 @@ impl AdapterEngine for AdbcEngine {
                 let builder = config
                     .build_connection_builder(self.auth.as_ref(), |backend| {
                         self.configure_cloud_database(backend)
+                            .map(|(builder, _)| builder)
                     })
                     .map_err(crate::errors::auth_error_to_adapter_error)?;
                 let opts = builder.into_iter().collect::<Vec<_>>();
-                Ok(database::Builder::fingerprint(opts.iter()).as_u64())
+                let database_fp = config_fingerprint(&opts).as_u64();
+                session_fingerprint(self.adapter_type, database_fp, config)
             }
+        }
+    }
+
+    fn refresh_platform_credential(&self) {
+        if !self.mode.has_real_connections() || !self.config.use_dbt_cloud_credentials() {
+            return;
+        }
+        let result = refresh_platform_token(
+            &mut self.platform_token_state.lock(),
+            SystemTime::now(),
+            || self.resolve_platform_token(),
+            |token| self.push_platform_token(token),
+        );
+        // Parked connections stay usable, and a new connection resolves the
+        // credential itself and reports the error.
+        if let Err(err) = result {
+            emit_debug_log_message(format!("failed to refresh the platform token: {err}"));
         }
     }
 
@@ -614,6 +804,12 @@ impl AdapterEngine for AdbcEngine {
             });
             return Ok(Box::new(NoopConnection));
         }
+        // A browser login prints a link and waits for a pasted reply. Keep progress bars off
+        // the terminal until this connection is open, or they redraw over the prompt.
+        let _suspend_progress_bars = self
+            .auth
+            .is_interactive_auth(config)
+            .then(|| create_info_span(TuiSuspendProgressBars));
         let (mut database, fingerprint) = self.load_driver_and_configure_database(config)?;
         let connect = || {
             let mut builder = connection::Builder::default();
@@ -634,23 +830,31 @@ impl AdapterEngine for AdbcEngine {
         let mut conn = retry_policy
             .execute(config, connect)
             .map_err(|e| enrich_connection_error(self.adapter_type(), e, config))?;
-        // Relation listing only needs table names and types. We're also not using
-        // wildcards.
-        if self.adapter_type == AdapterType::Bigquery && !config.use_dbt_cloud_credentials() {
-            for key in [
-                bigquery::GET_OBJECTS_SKIP_TABLE_METADATA,
-                bigquery::GET_OBJECTS_DISABLE_WILDCARDS,
-            ] {
-                let _ = conn.set_option(
-                    adbc_core::options::OptionConnection::Other(key.to_string()),
-                    adbc_core::options::OptionValue::String("true".to_string()),
-                );
+        match self.adapter_type {
+            // Relation listing only needs table names and types. We're also not using
+            // wildcards.
+            AdapterType::Bigquery if !config.use_dbt_cloud_credentials() => {
+                for key in [
+                    bigquery::GET_OBJECTS_SKIP_TABLE_METADATA,
+                    bigquery::GET_OBJECTS_DISABLE_WILDCARDS,
+                ] {
+                    let _ = conn.set_option(
+                        adbc_core::options::OptionConnection::Other(key.to_string()),
+                        OptionValue::String("true".to_string()),
+                    );
+                }
             }
+            AdapterType::MotherDuck => {
+                dbt_auth::DuckDbSettings::from_config(config)
+                    .and_then(|settings| settings.apply(conn.as_mut()))
+                    .map_err(crate::errors::auth_error_to_adapter_error)?;
+            }
+            _ => {}
         }
         // Tag the connection with its config fingerprint and cache it on the
         // engine, so the pool reuses a connection only among engines with an
         // identical connection configuration.
-        let fp = fingerprint.as_u64();
+        let fp = session_fingerprint(self.adapter_type, fingerprint.as_u64(), config)?;
         conn.set_fingerprint(fp);
         self.connection_fingerprint
             .store(fp, std::sync::atomic::Ordering::Relaxed);
@@ -779,6 +983,25 @@ Original error: {}",
     }
 }
 
+/// Hook for adapters that need to differentiate connection settings.
+fn session_fingerprint(
+    adapter_type: AdapterType,
+    database_fp: u64,
+    config: &AdapterConfig,
+) -> AdapterResult<u64> {
+    match adapter_type {
+        AdapterType::MotherDuck => {
+            let settings = dbt_auth::DuckDbSettings::from_config(config)
+                .map_err(crate::errors::auth_error_to_adapter_error)?;
+            let mut hasher = std::hash::DefaultHasher::new();
+            std::hash::Hash::hash(&database_fp, &mut hasher);
+            std::hash::Hash::hash(&settings, &mut hasher);
+            Ok(std::hash::Hasher::finish(&hasher))
+        }
+        _ => Ok(database_fp),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -789,6 +1012,33 @@ mod tests {
     use minijinja::Environment;
     use minijinja::value::Value;
     use std::collections::BTreeMap;
+
+    fn settings_config(yaml: &str) -> AdapterConfig {
+        AdapterConfig::new(dbt_yaml::from_str(yaml).unwrap())
+    }
+
+    #[test]
+    fn motherduck_settings_change_the_connection_fingerprint() {
+        let utc = settings_config("settings: {TimeZone: UTC}");
+        let ny = settings_config("settings: {TimeZone: America/New_York}");
+        let token_only = settings_config("settings: {motherduck_token: t}");
+        let none = settings_config("database: d");
+        let fp = |t, c| session_fingerprint(t, 7, c).unwrap();
+
+        assert_ne!(
+            fp(AdapterType::MotherDuck, &utc),
+            fp(AdapterType::MotherDuck, &ny)
+        );
+        assert_eq!(
+            fp(AdapterType::MotherDuck, &utc),
+            fp(AdapterType::MotherDuck, &utc)
+        );
+        assert_eq!(
+            fp(AdapterType::MotherDuck, &token_only),
+            fp(AdapterType::MotherDuck, &none)
+        );
+        assert_eq!(fp(AdapterType::DuckDB, &utc), 7);
+    }
 
     #[dbt_runtime::worker_test]
     fn duckdb_initialization_preserves_row_numbers_and_profile_optimizers() {
@@ -943,14 +1193,22 @@ settings:
 
 #[cfg(test)]
 mod cloud_credential_tests {
+    use std::sync::Arc;
     use std::time::{Duration, SystemTime};
 
-    use adbc_core::options::{OptionDatabase, OptionValue};
+    use adbc_core::options::{InfoCode, OptionConnection, OptionDatabase, OptionValue};
     use dbt_platform_auth::resolver::{AuthResolver, OAuthPassiveResolver};
     use dbt_platform_auth::{AuthChain, AuthError, Credential, OAuthSession, OAuthSessionCache};
+    use parking_lot::Mutex;
 
-    use super::AdbcEngine;
-    use dbt_adbc::Backend;
+    use super::{
+        AdbcEngine, PLATFORM_TOKEN_REFRESH_SKEW, PlatformTokenState, config_fingerprint,
+        next_platform_token_refresh, refresh_platform_token, set_platform_token,
+        sync_platform_token,
+    };
+    use crate::errors::{AdapterError, AdapterErrorKind};
+    use dbt_adbc::database::DatabaseInfo;
+    use dbt_adbc::{Backend, Connection, Database};
 
     fn opt_string(opts: &[(OptionDatabase, OptionValue)], name: &str) -> Option<String> {
         opts.iter().find_map(|(key, value)| {
@@ -1077,6 +1335,366 @@ mod cloud_credential_tests {
         assert!(!message.contains("dbt login"));
     }
 
+    fn oauth_opts(token: &str, account_host: &str) -> Vec<(OptionDatabase, OptionValue)> {
+        let credential = Credential::OAuth(OAuthSession {
+            access_token: token.to_string(),
+            account_host: account_host.to_string(),
+            ..match oauth_credential() {
+                Credential::OAuth(session) => session,
+                _ => unreachable!(),
+            }
+        });
+        AdbcEngine::apply_cloud_credential(Backend::Snowflake, Ok(credential), None)
+            .expect("should succeed")
+            .into_iter()
+            .collect()
+    }
+
+    #[test]
+    fn fingerprint_ignores_the_platform_token() {
+        let host = "ab123.us1.dbt.com";
+        assert_eq!(
+            config_fingerprint(&oauth_opts("token-a", host)),
+            config_fingerprint(&oauth_opts("token-b", host)),
+        );
+        assert_ne!(
+            config_fingerprint(&oauth_opts("token-a", host)),
+            config_fingerprint(&oauth_opts("token-a", "cd456.us1.dbt.com")),
+            "other options still select the database"
+        );
+    }
+
+    #[test]
+    fn next_refresh_starts_a_skew_before_expiry_then_waits_for_expiry() {
+        let now = SystemTime::now();
+        let hour = Duration::from_secs(3600);
+        assert_eq!(next_platform_token_refresh(None, now), None);
+        assert_eq!(
+            next_platform_token_refresh(Some(now + hour), now),
+            Some(now + hour - PLATFORM_TOKEN_REFRESH_SKEW)
+        );
+        // Inside the skew the resolver hands back the same token, so wait for
+        // the expiry, when it must refresh.
+        let soon = now + PLATFORM_TOKEN_REFRESH_SKEW / 2;
+        assert_eq!(next_platform_token_refresh(Some(soon), now), Some(soon));
+        assert_eq!(
+            next_platform_token_refresh(Some(now - hour), now),
+            Some(now + PLATFORM_TOKEN_REFRESH_SKEW)
+        );
+    }
+
+    /// Records the tokens pushed into it. Clones share the record, like
+    /// clones of a real database share its handle.
+    #[derive(Clone, Default)]
+    struct FakeDatabase {
+        tokens: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl DatabaseInfo for FakeDatabase {
+        fn get_info(
+            &mut self,
+            _: InfoCode,
+        ) -> adbc_core::error::Result<Arc<dyn arrow_array::Array>> {
+            unimplemented!()
+        }
+    }
+
+    impl Database for FakeDatabase {
+        fn new_connection(&self) -> adbc_core::error::Result<Box<dyn Connection>> {
+            unimplemented!()
+        }
+        fn new_connection_with_opts(
+            &self,
+            _: Vec<(OptionConnection, OptionValue)>,
+        ) -> adbc_core::error::Result<Box<dyn Connection>> {
+            unimplemented!()
+        }
+        fn set_option(
+            &mut self,
+            key: OptionDatabase,
+            value: OptionValue,
+        ) -> adbc_core::error::Result<()> {
+            match (key, value) {
+                (OptionDatabase::Other(name), OptionValue::String(token))
+                    if name == "dbt_cloud.token" =>
+                {
+                    self.tokens.lock().push(token);
+                    Ok(())
+                }
+                _ => unimplemented!(),
+            }
+        }
+        fn get_option_string(&self, _: OptionDatabase) -> adbc_core::error::Result<String> {
+            unimplemented!()
+        }
+        fn get_option_bytes(&self, _: OptionDatabase) -> adbc_core::error::Result<Vec<u8>> {
+            unimplemented!()
+        }
+        fn get_option_int(&self, _: OptionDatabase) -> adbc_core::error::Result<i64> {
+            unimplemented!()
+        }
+        fn get_option_double(&self, _: OptionDatabase) -> adbc_core::error::Result<f64> {
+            unimplemented!()
+        }
+        fn clone_box(&self) -> Box<dyn Database> {
+            Box::new(self.clone())
+        }
+    }
+
+    fn due_at(refresh_at: Option<SystemTime>) -> PlatformTokenState {
+        PlatformTokenState {
+            refresh_at,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn platform_token_is_not_resolved_before_it_is_due() {
+        let now = SystemTime::now();
+        let fake = FakeDatabase::default();
+        let mut databases: Vec<Box<dyn Database>> = vec![fake.clone_box()];
+        let due = now + Duration::from_secs(60);
+        let mut state = due_at(Some(due));
+
+        refresh_platform_token(
+            &mut state,
+            now,
+            || panic!("must not resolve before the refresh time"),
+            |token| set_platform_token(databases.iter_mut(), token),
+        )
+        .unwrap();
+
+        assert!(fake.tokens.lock().is_empty());
+        assert_eq!(state.refresh_at, Some(due));
+    }
+
+    #[test]
+    fn platform_token_is_resolved_and_pushed_into_every_database_once_due() {
+        let now = SystemTime::now();
+        let (a, b) = (FakeDatabase::default(), FakeDatabase::default());
+        let mut databases: Vec<Box<dyn Database>> = vec![a.clone_box(), b.clone_box()];
+        let mut state = due_at(Some(now));
+        let expires_at = now + Duration::from_secs(3600);
+
+        refresh_platform_token(
+            &mut state,
+            now,
+            || Ok(("fresh-token".to_string(), Some(expires_at))),
+            |token| set_platform_token(databases.iter_mut(), token),
+        )
+        .unwrap();
+
+        assert_eq!(*a.tokens.lock(), ["fresh-token"]);
+        assert_eq!(*b.tokens.lock(), ["fresh-token"]);
+        assert_eq!(
+            state.refresh_at,
+            Some(expires_at - PLATFORM_TOKEN_REFRESH_SKEW)
+        );
+    }
+
+    #[test]
+    fn failed_platform_token_resolve_stays_due() {
+        let now = SystemTime::now();
+        let mut state = due_at(Some(now));
+
+        let result = refresh_platform_token(
+            &mut state,
+            now,
+            || {
+                Err(crate::errors::auth_error_to_adapter_error(
+                    dbt_auth::AuthError::config("no session"),
+                ))
+            },
+            |_| panic!("nothing to push"),
+        );
+
+        assert!(result.is_err());
+        assert_eq!(state.refresh_at, Some(now), "the next checkout retries");
+    }
+
+    #[test]
+    fn same_platform_token_synced_twice_is_pushed_once() {
+        let now = SystemTime::now();
+        let fake = FakeDatabase::default();
+        let mut databases: Vec<Box<dyn Database>> = vec![fake.clone_box()];
+        let mut state = PlatformTokenState::default();
+        let expires_at = now + Duration::from_secs(3600);
+
+        for _ in 0..2 {
+            sync_platform_token(&mut state, "token", Some(expires_at), now, |token| {
+                set_platform_token(databases.iter_mut(), token)
+            })
+            .unwrap();
+        }
+
+        assert_eq!(*fake.tokens.lock(), ["token"]);
+        assert_eq!(
+            state.refresh_at,
+            Some(expires_at - PLATFORM_TOKEN_REFRESH_SKEW)
+        );
+    }
+
+    #[test]
+    fn failed_platform_token_push_is_retried_on_the_next_sync() {
+        let now = SystemTime::now();
+        let (a, b) = (FakeDatabase::default(), FakeDatabase::default());
+        let mut databases: Vec<Box<dyn Database>> = vec![a.clone_box(), b.clone_box()];
+        let mut state = PlatformTokenState {
+            token: Some("old-token".to_string()),
+            refresh_at: Some(now),
+        };
+        let expires_at = now + Duration::from_secs(3600);
+
+        let result = sync_platform_token(&mut state, "new-token", Some(expires_at), now, |_| {
+            Err(AdapterError::new(AdapterErrorKind::Internal, "push failed"))
+        });
+
+        assert!(result.is_err());
+        assert_eq!(state.token.as_deref(), Some("old-token"));
+        assert_eq!(state.refresh_at, Some(now), "the next checkout retries");
+
+        sync_platform_token(&mut state, "new-token", Some(expires_at), now, |token| {
+            set_platform_token(databases.iter_mut(), token)
+        })
+        .unwrap();
+
+        assert_eq!(*a.tokens.lock(), ["new-token"]);
+        assert_eq!(*b.tokens.lock(), ["new-token"]);
+        assert_eq!(state.token.as_deref(), Some("new-token"));
+    }
+
+    #[test]
+    fn due_refresh_of_the_same_platform_token_only_advances_refresh_at() {
+        let now = SystemTime::now();
+        let expires_at = now + Duration::from_secs(3600);
+        let mut state = PlatformTokenState {
+            token: Some("token".to_string()),
+            refresh_at: Some(now),
+        };
+
+        refresh_platform_token(
+            &mut state,
+            now,
+            || Ok(("token".to_string(), Some(expires_at))),
+            |_| panic!("the databases already hold this token"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            state.refresh_at,
+            Some(expires_at - PLATFORM_TOKEN_REFRESH_SKEW)
+        );
+    }
+
+    /// Models `AdbcDatabase`: `set_option` takes the write lock and a
+    /// connection holds the read lock while the driver initializes. Here the
+    /// init lasts until `OPENERS` connections are inside, or the wait times out.
+    #[derive(Default)]
+    struct LockedDatabaseInner {
+        lock: parking_lot::RwLock<()>,
+        inside: Mutex<usize>,
+        changed: parking_lot::Condvar,
+        overlapped: Mutex<Vec<bool>>,
+    }
+
+    const OPENERS: usize = 2;
+    const OVERLAP_TIMEOUT: Duration = Duration::from_secs(5);
+
+    #[derive(Clone, Default)]
+    struct LockedDatabase(Arc<LockedDatabaseInner>);
+
+    impl LockedDatabase {
+        fn wait_until_inside(&self, count: usize) -> bool {
+            let deadline = std::time::Instant::now() + OVERLAP_TIMEOUT;
+            let mut inside = self.0.inside.lock();
+            while *inside < count {
+                if self.0.changed.wait_until(&mut inside, deadline).timed_out() {
+                    return *inside >= count;
+                }
+            }
+            true
+        }
+    }
+
+    impl DatabaseInfo for LockedDatabase {
+        fn get_info(
+            &mut self,
+            _: InfoCode,
+        ) -> adbc_core::error::Result<Arc<dyn arrow_array::Array>> {
+            unimplemented!()
+        }
+    }
+
+    impl Database for LockedDatabase {
+        fn new_connection(&self) -> adbc_core::error::Result<Box<dyn Connection>> {
+            let _init = self.0.lock.read();
+            *self.0.inside.lock() += 1;
+            self.0.changed.notify_all();
+            let overlapped = self.wait_until_inside(OPENERS);
+            self.0.overlapped.lock().push(overlapped);
+            Err(adbc_core::error::Error::with_message_and_status(
+                "fake connection",
+                adbc_core::error::Status::Internal,
+            ))
+        }
+        fn new_connection_with_opts(
+            &self,
+            _: Vec<(OptionConnection, OptionValue)>,
+        ) -> adbc_core::error::Result<Box<dyn Connection>> {
+            unimplemented!()
+        }
+        fn set_option(
+            &mut self,
+            _: OptionDatabase,
+            _: OptionValue,
+        ) -> adbc_core::error::Result<()> {
+            let _write = self.0.lock.write();
+            Ok(())
+        }
+        fn get_option_string(&self, _: OptionDatabase) -> adbc_core::error::Result<String> {
+            unimplemented!()
+        }
+        fn get_option_bytes(&self, _: OptionDatabase) -> adbc_core::error::Result<Vec<u8>> {
+            unimplemented!()
+        }
+        fn get_option_int(&self, _: OptionDatabase) -> adbc_core::error::Result<i64> {
+            unimplemented!()
+        }
+        fn get_option_double(&self, _: OptionDatabase) -> adbc_core::error::Result<f64> {
+            unimplemented!()
+        }
+        fn clone_box(&self) -> Box<dyn Database> {
+            Box::new(self.clone())
+        }
+    }
+
+    #[test]
+    fn connections_with_the_same_platform_token_open_concurrently() {
+        let database = LockedDatabase::default();
+        let databases = parking_lot::RwLock::new(vec![database.clone_box()]);
+        let state = Mutex::new(PlatformTokenState::default());
+        let open = || {
+            sync_platform_token(
+                &mut state.lock(),
+                "same-token",
+                None,
+                SystemTime::now(),
+                |token| set_platform_token(databases.write().iter_mut(), token),
+            )
+            .unwrap();
+            let _ = database.new_connection();
+        };
+
+        std::thread::scope(|scope| {
+            scope.spawn(open);
+            // The second open starts once the first is mid-init.
+            assert!(database.wait_until_inside(1));
+            scope.spawn(open);
+        });
+
+        assert_eq!(*database.0.overlapped.lock(), [true; OPENERS]);
+    }
+
     #[dbt_runtime::test(flavor = "multi_thread")]
     async fn configure_cloud_database_with_chain_reads_seeded_oauth_session() {
         // No dbt_cloud.yml involved in this test — the OAuth session file is the only
@@ -1104,12 +1722,13 @@ mod cloud_credential_tests {
         resolver.cache_path = Some(cache_path);
         let chain = AuthChain::new(vec![AuthResolver::OAuthPassive(resolver)]);
 
-        let builder = AdbcEngine::configure_cloud_database_with_chain(
+        let (builder, expires_at) = AdbcEngine::configure_cloud_database_with_chain(
             Backend::Snowflake,
             chain,
             Some("proj-999"),
         )
         .expect("should resolve the seeded OAuth session");
+        assert!(expires_at.is_some(), "an OAuth token reports its expiry");
         let opts: Vec<_> = builder.into_iter().collect();
         assert_eq!(
             opt_string(&opts, "dbt_cloud.token"),

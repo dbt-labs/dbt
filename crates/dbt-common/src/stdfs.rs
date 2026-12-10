@@ -13,8 +13,7 @@ pub fn canonicalize<P: AsRef<Path>>(path: P) -> FsResult<PathBuf> {
 
 /// Wrapper around [`std::fs::create_dir_all`] that returns a useful error in case of failure.
 pub fn create_dir_all<P: AsRef<Path>>(path: P) -> FsResult<()> {
-    let path = path.as_ref();
-    std::fs::create_dir_all(path).lift(ectx!("Failed to create directory: {}", path.display()))
+    dbt_error::stdfs::create_dir_all(path)
 }
 
 /// Wrapper around [`std::fs::remove_dir_all`] that returns a useful error in case of failure.
@@ -103,13 +102,7 @@ pub fn read_dir<P: AsRef<Path>>(path: P) -> FsResult<std::fs::ReadDir> {
 
 /// Wrapper around [`std::fs::rename`] that returns a useful error in case of failure.
 pub fn rename<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> FsResult<()> {
-    let from = from.as_ref();
-    let to = to.as_ref();
-    std::fs::rename(from, to).lift(ectx!(
-        "Failed to move file {} to {}",
-        from.display(),
-        to.display()
-    ))
+    dbt_error::stdfs::rename(from, to)
 }
 
 /// Wrapper around [`pathdiff::diff_paths`] that returns a useful error in case of failure.
@@ -166,8 +159,7 @@ impl File {
 
     /// Wrapper around [`std::fs::File::create`] that returns a useful error in case of failure.
     pub fn create<P: AsRef<Path>>(path: P) -> FsResult<std::fs::File> {
-        let path = path.as_ref();
-        std::fs::File::create(path).lift(ectx!("Failed to create file: {}", path.display()))
+        dbt_error::stdfs::create_file(path)
     }
 }
 

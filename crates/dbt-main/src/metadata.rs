@@ -1,21 +1,21 @@
 use std::collections::HashSet;
+use std::path::Path;
 
 use dbt_adapter::sql_types::TypeOpsFactory;
-use dbt_common::io_args::project_flag_lookup;
 use dbt_common::{
     ErrorCode, FsResult,
     artifact_io::{ArtifactSerialization, write_artifact_to_file},
-    constants::{DBT_CATALOG_JSON, DBT_PROJECT_YML},
+    constants::DBT_CATALOG_JSON,
+    fs_err,
     io_args::{EvalArgs, FsCommand},
     tracing::dbt_emit::{
-        emit_error_log_from_fs_error, emit_info_log_message, emit_warn_log_from_fs_error,
-        emit_warn_log_message,
+        emit_error_log_from_fs_error, emit_info_log_message, emit_warn_log_message,
     },
 };
 use dbt_compilation::traits::{MetadataOutputFamily, MetadataWriteReport};
 use dbt_features::feature_stack::FeatureStack;
 use dbt_features::index::{IndexHooks, write_metadata_parquet_with_errors};
-use dbt_flags::{NoProjectFlags, ProjectFlags};
+use dbt_flags::ProjectFlags;
 use dbt_index_core::info_schema::injected::{self, ResolvedInjectedTable};
 use dbt_index_core::{
     WriteSource,
@@ -25,7 +25,6 @@ use dbt_index_core::{
     },
     save_artifact_meta, write_info_schema_with_injected,
 };
-use dbt_loader::{args::LoadArgs, load_simplified_project_only};
 use dbt_schema_store::SchemaStoreTrait;
 use dbt_schemas::{
     schemas::{legacy_catalog::DbtCatalog, manifest::DbtManifest},
@@ -159,7 +158,8 @@ async fn write_metadata_impl(
             .await
         {
             Ok(column_lineage) => {
-                if column_lineage.is_empty() {
+                // A default that finds nothing to trace (e.g. no refs) is not worth a warning.
+                if column_lineage.is_empty() && !arg.write_lineage_implied {
                     emit_warn_log_message(
                         ErrorCode::Generic,
                         "column-level lineage requires --static-analysis strict; no column lineage written.",
@@ -380,30 +380,35 @@ pub(crate) fn resolved_injected_tables(
     )
 }
 
-/// [`resolved_injected_tables`], for a command that reads what an earlier command wrote and
-/// loads no project: `dbt show --info`, `dbt docs`.
+/// The injected tables that `dbt show --info` knows: the ones that a feature has written
+/// rows for under `metadata_dir`.
 ///
-/// The root project's `flags:` come from the loader, which loads `dbt_project.yml` alone, as
-/// it does for `dbt deps`. Nothing is loaded for a build that injects no table. Where there
-/// is no `dbt_project.yml`, or it does not load (with a warning), a flag is as the invocation
-/// sets it.
-pub(crate) fn resolved_injected_tables_without_project(
+/// `dbt show --info` loads no project, so it resolves no flag. It reads what an earlier
+/// command wrote, and a feature writes only while its flag is on.
+pub(crate) fn written_injected_tables(
     feature_stack: &FeatureStack,
-    arg: &EvalArgs,
+    metadata_dir: &Path,
+) -> FsResult<Vec<ResolvedInjectedTable<'static>>> {
+    injected::written(
+        feature_stack.injected_kinds.kinds.injected_tables(),
+        metadata_dir,
+    )
+    .map_err(|e| fs_err!(ErrorCode::InfoSchemaUnavailable, "{e}"))
+}
+
+/// The injected tables that `dbt docs` keeps when it writes the information schema under
+/// `info_schema_dir` anew: the ones that are published in it.
+///
+/// `dbt docs` loads no project, so it resolves no flag. The command that published a table
+/// did: `dbt docs` adds no table and removes none.
+pub(crate) fn published_injected_tables(
+    feature_stack: &FeatureStack,
+    info_schema_dir: &Path,
 ) -> Vec<ResolvedInjectedTable<'static>> {
-    let declared = feature_stack.injected_kinds.kinds.injected_tables();
-    if declared.is_empty() || !arg.io.in_dir.join(DBT_PROJECT_YML).exists() {
-        return resolved_injected_tables(feature_stack, &NoProjectFlags);
-    }
-    match load_simplified_project_only(&LoadArgs::from_eval_args(arg)) {
-        Ok(project) => {
-            resolved_injected_tables(feature_stack, &project_flag_lookup(project.flags.as_ref()))
-        }
-        Err(error) => {
-            emit_warn_log_from_fs_error(*error);
-            resolved_injected_tables(feature_stack, &NoProjectFlags)
-        }
-    }
+    injected::published(
+        feature_stack.injected_kinds.kinds.injected_tables(),
+        &dbt_index_core::info_schema::versioned_dir(info_schema_dir),
+    )
 }
 
 /// Writes anew the tables that the build adds to the information schema, in an information

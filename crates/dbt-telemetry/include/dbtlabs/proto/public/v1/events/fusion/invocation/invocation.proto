@@ -28,6 +28,7 @@ message InvocationMetrics {
 }
 
 // Structured evaluation arguments for the invocation.
+// Do not add a field here for a new flag: every flag goes in `Invocation.flags`.
 message InvocationEvalArgs {
   // The dbt command executed, e.g. "run", "test", "build".
   string command = 1;
@@ -131,4 +132,28 @@ message Invocation {
   // Optional parent span ID for trace correlation.
   // This allows linking this invocation to an external trace.
   optional uint64 parent_span_id = 6;
+
+  // The flags of the invocation, defaults included, one entry per flag: the
+  // parsed CLI flags and, once the project is loaded, feature flags and behavior
+  // change flags. Empty when the invocation did not parse a command line.
+  repeated InvocationFlag flags = 7;
+}
+
+// One flag of an invocation, limited to what anonymous usage telemetry may
+// record about it.
+message InvocationFlag {
+  // The CLI arg id, e.g. "fail_fast" or "static_analysis", or the name of a
+  // feature flag or behavior change flag.
+  string name = 1;
+
+  // The value as text, e.g. "true", "4" or "strict". For list and map flags
+  // such as `--vars` and `--warn-error-options`, the number of entries. For
+  // selectors, paths, and target and profile names, `h:` and the SHA-256 hex
+  // of each value, joined with `,`. Empty for ids, URLs and credentials. Flags
+  // that take SQL or command text have no entry.
+  string value = 2;
+
+  // True when the flag was set on the command line, in an environment variable,
+  // in dbt_project.yml or in user_settings.yml. False when the default applies.
+  bool user_set = 3;
 }

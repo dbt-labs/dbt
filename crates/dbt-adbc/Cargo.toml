@@ -57,6 +57,10 @@ tempfile = { workspace = true }
 test-with = { version = "0.14.7", default-features = false }
 
 [[bin]]
+name = "adbc-install"
+path = "src/bin/adbc_install.rs"
+
+[[bin]]
 name = "adbc-sync"
 path = "src/bin/adbc_sync.rs"
 
@@ -72,7 +76,7 @@ path = "../dbt-pretty-table"
 [dependencies.dialoguer]
 features = ["history"]
 optional = true
-version = "0.11.0"
+workspace = true
 
 [dependencies.clap]
 features = ["derive"]

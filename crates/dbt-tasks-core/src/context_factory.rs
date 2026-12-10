@@ -75,6 +75,7 @@ pub trait TaskRunnerCtxFactory: Send + Sync + 'static {
                 run_task_args.io.in_dir.as_ref(),
                 run_task_args.io.out_dir.as_ref(),
                 &schedule.selected_nodes,
+                resolver_state.adapter_type,
             );
             sm
         });

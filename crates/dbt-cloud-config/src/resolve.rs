@@ -1,7 +1,5 @@
-use crate::DbtCloudConfig;
 use dbt_schemas::schemas::project::ProjectDbtCloudConfig;
-
-pub use dbt_schemas::schemas::{CloudCredentials, ResolvedCloudConfig};
+use dbt_schemas_core::dbt_cloud::{CloudCredentials, DbtCloudConfig, ResolvedCloudConfig};
 
 /// Returns the value of the environment variable `name`, or `None` if it is
 /// unset or empty. This prevents empty env vars from overriding valid config
@@ -172,7 +170,7 @@ fn resolve_cloud_config_with_env_reader(
 mod tests {
     use super::*;
     use dbt_schemas::schemas::serde::StringOrInteger;
-    use dbt_schemas::schemas::{DbtCloudContext, DbtCloudProject};
+    use dbt_schemas_core::dbt_cloud::{DbtCloudContext, DbtCloudProject};
     use dbt_yaml::Spanned;
     use std::collections::HashMap;
 

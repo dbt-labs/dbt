@@ -31,11 +31,9 @@ pub(crate) mod test_helpers;
 #[cfg(test)]
 mod tests {
     use chrono::{DateTime, NaiveDate, Utc};
-    use dbt_schemas::dbt_types::RelationType;
-    use dbt_schemas::{
-        filter::{RunFilter, Sample},
-        schemas::{common::ResolvedQuoting, relations::base::BaseRelation as _},
-    };
+    use dbt_schemas::schemas::{common::ResolvedQuoting, relations::base::BaseRelation as _};
+    use dbt_schemas_core::dbt_types::RelationType;
+    use dbt_schemas_core::filter::{RunFilter, Sample};
 
     use crate::AdapterType;
 

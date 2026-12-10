@@ -6,7 +6,7 @@
 //! key order (deterministic).
 
 use dbt_common::{FsResult, stdfs};
-use dbt_schemas::schemas::packages::{
+use dbt_schemas_core::packages::{
     DbtPackageEntry, DbtPackageLock, GitPackageLock, HubPackageLock, LocalPackageLock,
     PackageVersion, PrivatePackageLock, TarballPackageLock,
 };

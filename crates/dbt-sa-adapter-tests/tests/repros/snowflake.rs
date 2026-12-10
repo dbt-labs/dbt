@@ -68,6 +68,19 @@ async fn adapters_snowflake_repros_seed_empty_column() -> FsResult<()> {
     .await
 }
 
+/// From https://github.com/dbt-labs/dbt/issues/16519
+/// The second run inserts into the existing table, so its row counts must be reported.
+/// A `create table as` reports the rows it wrote, and one that writes none reports no count.
+#[dbt_runtime::test]
+async fn adapters_snowflake_repros_rows_affected() -> FsResult<()> {
+    run_fs_record_replay_snowflake(
+        current_function_name!(),
+        "tests/data/repros/snowflake_rows_affected",
+        &["run", "run"],
+    )
+    .await
+}
+
 #[dbt_runtime::test]
 async fn adapters_snowflake_repros_snowflake_incremental_transient() -> FsResult<()> {
     run_fs_record_replay_snowflake(

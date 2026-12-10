@@ -63,9 +63,11 @@ fn schema_owner_follows_registration_lookup_precedence() {
     let local_id = "source.pkg.local";
     let frontier_id = "source.pkg.remote";
     let deferred_id = "model.pkg.deferred";
+    // `local` is first: the schema of a local node is its YAML columns, also
+    // when the node is in the selection.
     let expected = [
-        Some(SchemaOwner::Current(selected_id.to_string())),
         Some(SchemaOwner::Current(local_id.to_string())),
+        Some(SchemaOwner::Current(selected_id.to_string())),
         Some(SchemaOwner::Current(frontier_id.to_string())),
         Some(SchemaOwner::Deferred(deferred_id.to_string())),
         None,
@@ -81,9 +83,9 @@ fn schema_owner_follows_registration_lookup_precedence() {
         };
         let store = SchemaStore::new(
             dir.path().to_path_buf(),
-            mapping(0, selected_id),
+            mapping(1, selected_id),
             mapping(2, frontier_id),
-            mapping(1, local_id),
+            mapping(0, local_id),
             vec![],
             HashMap::new(),
         );
@@ -98,7 +100,7 @@ fn schema_owner_follows_registration_lookup_precedence() {
             .unwrap();
         assert_eq!(store.get_schema(&c).unwrap().inner(), &schema);
         assert_eq!(store.schema_owner(&c), owner);
-        if first == 0 {
+        if first == 1 {
             assert_eq!(
                 store.get_schema_by_unique_id(selected_id).unwrap().inner(),
                 &schema

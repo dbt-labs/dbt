@@ -16,10 +16,10 @@ use dbt_common::tracing::span_info::{
 };
 use dbt_common::{ErrorCode, create_info_span, fs_err};
 use dbt_jinja_utils::phases::run::{build_run_node_context_from_arc, reset_result_store};
-use dbt_schemas::filter::RunFilter;
 use dbt_schemas::schemas::DbtModel;
 use dbt_schemas::schemas::common::{DbtBatchSize, DbtIncrementalStrategy, DbtMaterialization};
 use dbt_schemas::schemas::{InternalDbtNode, InternalDbtNodeAttributes};
+use dbt_schemas_core::filter::RunFilter;
 use dbt_tasks_core::context::{TaskRunnerCtx, record_microbatch_metrics};
 use dbt_telemetry::{
     ExecutionPhase, MicrobatchBatchSize, MicrobatchEvaluated, NodeEvaluated, NodeEvent,
@@ -466,8 +466,8 @@ pub fn execute_model_remote(
 mod tests {
     use super::*;
     use chrono::NaiveDate;
-    use dbt_schemas::filter::Sample;
     use dbt_schemas::schemas::common::DbtBatchSize;
+    use dbt_schemas_core::filter::Sample;
 
     fn dt(year: i32, month: u32, day: u32) -> DateTime<Utc> {
         DateTime::<Utc>::from_naive_utc_and_offset(

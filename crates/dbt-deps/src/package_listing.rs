@@ -10,8 +10,8 @@ use dbt_common::{FsError, tracing::dbt_emit::emit_info_log_message};
 use dbt_jinja_utils::{
     jinja_environment::JinjaEnv, phases::load::LoadContext, serde::into_typed_with_jinja,
 };
-use dbt_schemas::schemas::ResolvedCloudConfig;
-use dbt_schemas::schemas::packages::{
+use dbt_schemas_core::dbt_cloud::ResolvedCloudConfig;
+use dbt_schemas_core::packages::{
     DbtPackageEntry, DbtPackages, DbtPackagesLock, GitPackage, HubPackage, LocalPackage,
     PrivatePackage, PrivatePackageProvider, TarballPackage,
 };
@@ -767,7 +767,7 @@ mod tests {
         use super::*;
         use async_trait::async_trait;
         use dbt_jinja_utils::phases::load::init::initialize_load_profile_jinja_environment;
-        use dbt_schemas::schemas::packages::{DbtPackageLock, PrivatePackageLock};
+        use dbt_schemas_core::packages::{DbtPackageLock, PrivatePackageLock};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         /// Fake [`PrivatePackageResolver`] used to test batching behavior

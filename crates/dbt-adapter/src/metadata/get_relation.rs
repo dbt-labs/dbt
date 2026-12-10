@@ -10,9 +10,9 @@ use dbt_adapter_sql::literal::escape_string_literal;
 use dbt_adbc::QueryCtx;
 use dbt_common::tracing::dbt_emit::emit_warn_log_message;
 use dbt_common::{AdapterError, AdapterErrorKind, AdapterResult, ErrorCode};
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::common::normalize_quote;
 use dbt_schemas::schemas::relations::base::{BaseRelation, Policy, TableFormat};
+use dbt_schemas_core::dbt_types::RelationType;
 use minijinja::State;
 
 use crate::adapter::adapter_impl::AdapterImpl;
@@ -1074,18 +1074,37 @@ fn duckdb_get_relation(
         }
     }
 
-    // Query INFORMATION_SCHEMA.TABLES for relation metadata
-    // DuckDB's table_type values: BASE TABLE, VIEW, LOCAL TEMPORARY
-    let sql = format!(
-        r#"
+    let sql = match adapter.adapter_type() {
+        // The MotherDuck endpoint runs DuckDB SQL but its information_schema is
+        // PostgreSQL-shaped, so look up from DuckDB's catalog functions instead.
+        AdapterType::MotherDuck => {
+            use crate::metadata::duckdb::{motherduck_database_and, motherduck_name_eq};
+            let quoting = adapter.quoting();
+            let schema_filter = motherduck_name_eq("schema_name", &query_schema, quoting.schema);
+            let table_filter =
+                motherduck_name_eq("table_name", &query_identifier, quoting.identifier);
+            let view_filter =
+                motherduck_name_eq("view_name", &query_identifier, quoting.identifier);
+            let database_filter = motherduck_database_and(database);
+            format!(
+                "SELECT 'BASE TABLE' AS type FROM duckdb_tables() \
+                 WHERE {schema_filter} AND {table_filter}{database_filter} UNION ALL \
+                 SELECT 'VIEW' AS type FROM duckdb_views() \
+                 WHERE {schema_filter} AND {view_filter}{database_filter}",
+            )
+        }
+        // DuckDB's table_type values: BASE TABLE, VIEW, LOCAL TEMPORARY
+        _ => format!(
+            r#"
             SELECT table_type as type
             FROM information_schema.tables
             WHERE table_schema = '{}'
               AND table_name = '{}'
         "#,
-        escape_string_literal(&query_schema, AdapterType::DuckDB),
-        escape_string_literal(&query_identifier, AdapterType::DuckDB),
-    );
+            escape_string_literal(&query_schema, AdapterType::DuckDB),
+            escape_string_literal(&query_identifier, AdapterType::DuckDB),
+        ),
+    };
 
     let batch = adapter
         .engine()

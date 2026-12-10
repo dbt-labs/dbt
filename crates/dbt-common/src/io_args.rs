@@ -1,12 +1,13 @@
 use crate::{
-    tracing::dbt_convert::log_level_filter_to_tracing,
+    static_analysis::adapter_disables_static_analysis,
+    tracing::{dbt_convert::log_level_filter_to_tracing, dbt_emit::emit_debug_log_message},
     warn_error_options::{WarnErrorOptions, project_flags_get_value},
 };
 use clap::{
     ValueEnum,
     builder::{BoolishValueParser, TypedValueParser},
 };
-use dbt_adapter_core::{AdapterType, STATIC_ANALYSIS_SUPPORTED_ADAPTERS};
+use dbt_adapter_core::AdapterType;
 use dbt_base::{HashMap, HashSet};
 use dbt_telemetry::NodeType;
 use dbt_yaml::{JsonSchema, Value};
@@ -308,6 +309,15 @@ impl FsCommand {
         matches!(
             self,
             FsCommand::Compile | FsCommand::Check | FsCommand::Build | FsCommand::Run
+        )
+    }
+
+    /// Whether this command executes the SQL of the nodes that it renders. False only for the
+    /// commands whose task graph stops after render and analyze; true for every other command.
+    pub fn executes_node_sql(&self) -> bool {
+        !matches!(
+            self,
+            FsCommand::Compile | FsCommand::Check | FsCommand::Extension("lineage")
         )
     }
 }
@@ -711,6 +721,9 @@ pub struct EvalArgs {
     pub skip_creating_generic_tests: bool,
     /// Compute and write column-level lineage into compile/cll parquet (requires --write-metadata and --static-analysis strict)
     pub write_lineage: bool,
+    /// True when `write_lineage` came from the information schema default rather than from the
+    /// command line. Same role as `generate_info_schema_implied`.
+    pub write_lineage_implied: bool,
     /// Positional check names from `dbt check <name>...`. Empty means every check.
     ///
     /// A filter on which checks run, not a node selection: the parse-time gate still
@@ -767,16 +780,21 @@ impl EvalArgsBuilder {
 }
 
 impl EvalArgsBuilder {
-    /// Configure additional arguments
+    /// Configure additional arguments. A multi-adapter run skips the default adapter's
+    /// `static_analysis` gate: each node's adapter decides.
     pub fn with_additional(
         self,
         target: String,
         threads: Option<usize>,
         adapter_type: AdapterType,
+        multi_adapter: bool,
     ) -> Self {
-        self.with_target(target)
-            .with_threads(threads)
-            .disable_static_analysis_if_not_supported(adapter_type)
+        let builder = self.with_target(target).with_threads(threads);
+        if multi_adapter {
+            builder
+        } else {
+            builder.disable_static_analysis_if_not_supported(adapter_type)
+        }
     }
 
     fn with_target(mut self, target: String) -> Self {
@@ -803,30 +821,16 @@ impl EvalArgsBuilder {
         self
     }
 
-    /// Disable the static analysis for a specific adapter if the relevant dialect is unsupported.
-    /// Otherwise, it's a noop
+    /// Sets `static_analysis` off when the default adapter `adapter_type` has no static analysis.
+    /// Otherwise, it's a noop.
     pub fn disable_static_analysis_if_not_supported(mut self, adapter_type: AdapterType) -> Self {
-        let supported = STATIC_ANALYSIS_SUPPORTED_ADAPTERS.contains(&adapter_type);
-
-        // FIXME(serramatutu): there is a bug in Postgres' frontend parser that makes
-        // all our recordings invalid if enable it, but we can't disable it otherwise
-        // the recordings will break too. This line should be removed when we fix the
-        // following for Postgres:
-        // dbt1058: Column 'id' in node 'model.test.a' has a type mismatch. Overriding
-        // 'int' with 'integer'.
-        let skip = adapter_type == AdapterType::Postgres;
-
-        if !supported && !skip {
-            #[cfg(debug_assertions)]
-            {
-                println!(
-                    "debug:warning=static analysis for adapter: {:?} is disabled",
-                    adapter_type
-                );
-            }
+        if adapter_disables_static_analysis(adapter_type) {
+            emit_debug_log_message(format!(
+                "Static analysis is off for nodes on the default adapter '{adapter_type}', which \
+                 it does not support"
+            ));
             self.args.static_analysis = Some(StaticAnalysisKind::Off);
         }
-
         self
     }
 
@@ -1477,6 +1481,8 @@ pub enum StaticAnalysisOffReason {
     /// `RunResultOutput` deserializes this field, so a `run_results.json`
     /// written by an older Fusion must still parse (e.g. `dbt retry`).
     CustomMaterialization,
+    /// The node's adapter has no static analysis.
+    UnsupportedAdapter,
 }
 
 impl FromStr for StaticAnalysisKind {
@@ -1539,6 +1545,7 @@ pub enum OptimizeTestsOptions {
 
 pub const SKIP_REDUNDANT_TESTS_ENV: &str = "DBT_ENGINE_SKIP_REDUNDANT_TESTS";
 pub const BATCH_TESTS_ENV: &str = "DBT_ENGINE_BATCH_TESTS";
+pub const MANAGE_STATE_ENV: &str = "DBT_ENGINE_MANAGE_STATE";
 
 pub fn optimize_test_defaults_from_project_flags(
     project_flags: Option<&Value>,
@@ -2016,6 +2023,13 @@ pub fn validate_project_name(name: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_with_no_task_graph_executes_node_sql() {
+        for command in [FsCommand::Clone, FsCommand::Extension("compare")] {
+            assert!(command.executes_node_sql(), "{}", command.as_str());
+        }
+    }
 
     #[test]
     fn clap_resource_type_exposure_maps_to_node_type() {

@@ -80,6 +80,8 @@ mod tests {
         pub reserved: &'a [&'static str],
         pub strict_non_reserved: &'a [&'static str],
         pub non_reserved: &'a [&'static str],
+        pub func_name: &'a [&'static str],
+        pub type_name: &'a [&'static str],
     }
 
     static KEYWORD_LISTS: [KeywordLists; 8] = [
@@ -88,48 +90,64 @@ mod tests {
             reserved: bigquery::RESERVED_KEYWORDS,
             strict_non_reserved: bigquery::STRICT_NON_RESERVED_KEYWORDS,
             non_reserved: bigquery::NON_RESERVED_KEYWORDS,
+            func_name: bigquery::FUNC_NAME_KEYWORDS,
+            type_name: bigquery::TYPE_NAME_KEYWORDS,
         },
         KeywordLists {
             name: "databricks",
             reserved: databricks::RESERVED_KEYWORDS,
             strict_non_reserved: databricks::STRICT_NON_RESERVED_KEYWORDS,
             non_reserved: databricks::NON_RESERVED_KEYWORDS,
+            func_name: databricks::FUNC_NAME_KEYWORDS,
+            type_name: databricks::TYPE_NAME_KEYWORDS,
         },
         KeywordLists {
             name: "duckdb",
             reserved: duckdb::RESERVED_KEYWORDS,
             strict_non_reserved: duckdb::STRICT_NON_RESERVED_KEYWORDS,
             non_reserved: duckdb::NON_RESERVED_KEYWORDS,
+            func_name: duckdb::FUNC_NAME_KEYWORDS,
+            type_name: duckdb::TYPE_NAME_KEYWORDS,
         },
         KeywordLists {
             name: "exasol",
             reserved: exasol::RESERVED_KEYWORDS,
             strict_non_reserved: exasol::STRICT_NON_RESERVED_KEYWORDS,
             non_reserved: exasol::NON_RESERVED_KEYWORDS,
+            func_name: exasol::FUNC_NAME_KEYWORDS,
+            type_name: exasol::TYPE_NAME_KEYWORDS,
         },
         KeywordLists {
             name: "mssql",
             reserved: mssql::RESERVED_KEYWORDS,
             strict_non_reserved: mssql::STRICT_NON_RESERVED_KEYWORDS,
             non_reserved: mssql::NON_RESERVED_KEYWORDS,
+            func_name: mssql::FUNC_NAME_KEYWORDS,
+            type_name: mssql::TYPE_NAME_KEYWORDS,
         },
         KeywordLists {
             name: "redshift",
             reserved: redshift::RESERVED_KEYWORDS,
             strict_non_reserved: redshift::STRICT_NON_RESERVED_KEYWORDS,
             non_reserved: redshift::NON_RESERVED_KEYWORDS,
+            func_name: redshift::FUNC_NAME_KEYWORDS,
+            type_name: redshift::TYPE_NAME_KEYWORDS,
         },
         KeywordLists {
             name: "snowflake",
             reserved: snowflake::RESERVED_KEYWORDS,
             strict_non_reserved: snowflake::STRICT_NON_RESERVED_KEYWORDS,
             non_reserved: snowflake::NON_RESERVED_KEYWORDS,
+            func_name: snowflake::FUNC_NAME_KEYWORDS,
+            type_name: snowflake::TYPE_NAME_KEYWORDS,
         },
         KeywordLists {
             name: "trino",
             reserved: trino::RESERVED_KEYWORDS,
             strict_non_reserved: trino::STRICT_NON_RESERVED_KEYWORDS,
             non_reserved: trino::NON_RESERVED_KEYWORDS,
+            func_name: trino::FUNC_NAME_KEYWORDS,
+            type_name: trino::TYPE_NAME_KEYWORDS,
         },
     ];
 
@@ -153,6 +171,10 @@ mod tests {
             assert_sorted(&name, lists.strict_non_reserved);
             let name = format!("{}.{}", lists.name, "NON_RESERVED_KEYWORDS");
             assert_sorted(&name, lists.non_reserved);
+            let name = format!("{}.{}", lists.name, "FUNC_NAME_KEYWORDS");
+            assert_sorted(&name, lists.func_name);
+            let name = format!("{}.{}", lists.name, "TYPE_NAME_KEYWORDS");
+            assert_sorted(&name, lists.type_name);
         }
     }
 

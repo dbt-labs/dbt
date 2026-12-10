@@ -6,12 +6,41 @@ use arrow::array::{
 };
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema};
 use arrow_json::writer::{EncoderOptions, make_encoder};
+use dbt_adbc as adbc;
 use std::sync::Arc;
 
-pub(crate) const SNOWFLAKE_DML_COLUMNS: &[&str] = &[
-    "number of rows inserted",
-    "number of rows updated",
-    "number of rows deleted",
+pub(crate) struct DmlStat {
+    pub key: &'static str,
+    pub column: &'static str,
+    pub metadata_key: &'static str,
+}
+
+pub(crate) const SNOWFLAKE_ROWS_INSERTED: DmlStat = DmlStat {
+    key: "rows_inserted",
+    column: "number of rows inserted",
+    metadata_key: adbc::snowflake::schema_metadata::NUM_ROWS_INSERTED,
+};
+pub(crate) const SNOWFLAKE_ROWS_UPDATED: DmlStat = DmlStat {
+    key: "rows_updated",
+    column: "number of rows updated",
+    metadata_key: adbc::snowflake::schema_metadata::NUM_ROWS_UPDATED,
+};
+pub(crate) const SNOWFLAKE_ROWS_DELETED: DmlStat = DmlStat {
+    key: "rows_deleted",
+    column: "number of rows deleted",
+    metadata_key: adbc::snowflake::schema_metadata::NUM_ROWS_DELETED,
+};
+pub(crate) const SNOWFLAKE_ROWS_DUPLICATES: DmlStat = DmlStat {
+    key: "rows_duplicates",
+    column: "number of multi-joined rows updated",
+    metadata_key: adbc::snowflake::schema_metadata::NUM_DML_DUPLICATES,
+};
+
+pub(crate) const SNOWFLAKE_DML_STATS: [DmlStat; 4] = [
+    SNOWFLAKE_ROWS_INSERTED,
+    SNOWFLAKE_ROWS_UPDATED,
+    SNOWFLAKE_ROWS_DELETED,
+    SNOWFLAKE_ROWS_DUPLICATES,
 ];
 
 pub(crate) const ROWS_AFFECTED_META: &str = "rows_affected";
@@ -45,7 +74,7 @@ impl SchemaExt for Schema {
             AdapterType::Snowflake => self
                 .fields()
                 .iter()
-                .any(|f| SNOWFLAKE_DML_COLUMNS.contains(&f.name().as_str())),
+                .any(|f| SNOWFLAKE_DML_STATS.iter().any(|s| s.column == f.name())),
             _ => false,
         }
     }

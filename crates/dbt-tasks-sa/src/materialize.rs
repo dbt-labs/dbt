@@ -34,7 +34,6 @@ use chrono::DateTime;
 use dbt_adapter::Adapter;
 use dbt_adapter::LATEST_VERSION_POINTER_SUFFIX;
 use dbt_adapter::adapter::NodeOverride;
-use dbt_adapter::connection::drop_thread_local_connection;
 use dbt_adapter::relation::{RelationObject, do_create_relation};
 use dbt_adapter::response::AdapterResponse;
 use dbt_adapter::stmt_splitter::StmtSplitter;
@@ -82,6 +81,7 @@ pub struct CompareRecordBatchResult {
     pub expected_rows: usize,
     pub diff_batch: RecordBatch,
     pub has_differences: bool,
+    pub differing_rows: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -139,6 +139,33 @@ fn execute_materialization_macro(
     })
 }
 
+/// Cleans up after a failed incremental run. Only MotherDuck has anything to clean up: it drops
+/// the run's staging relation. Does nothing for other adapters.
+///
+/// A failed run can leave its staging relation behind. Either the database removes it
+/// (temporary tables) or it stays. MotherDuck has no temporary tables, so we drop it explicitly
+/// instead of leaving clutter in the user's schema. The drop is the macro
+/// `motherduck__drop_incremental_staging`.
+fn on_run_failure(
+    adapter_type: AdapterType,
+    materialization: &DbtMaterialization,
+    jinja_env: &JinjaEnv,
+    context: &mut OverlayMap,
+) -> FsResult<()> {
+    if adapter_type != AdapterType::MotherDuck
+        || *materialization != DbtMaterialization::Incremental
+    {
+        return Ok(());
+    }
+    let expr = jinja_env.compile_expression("motherduck__drop_incremental_staging()")?;
+    let rendered = expr.eval(&*context, &[])?;
+    debug_assert!(
+        rendered.to_string().is_empty(),
+        "motherduck__drop_incremental_staging rendered {rendered:?}"
+    );
+    Ok(())
+}
+
 fn apply_node_overrides(
     adapter: &Adapter,
     custom_warehouse: Option<String>,
@@ -161,86 +188,31 @@ fn apply_node_overrides(
     Ok(node_overrides)
 }
 
+/// Whether the run failed with an error of its own, not because it was cancelled.
+fn did_fail<T>(result: &FsResult<T>, adapter: &Adapter) -> bool {
+    matches!(result, Err(e) if !is_run_cancellation(e, adapter))
+}
+
 /// Whether `e` is the run being cancelled (Ctrl+C or `--fail-fast`). The code alone does not say
 /// so: a statement the warehouse cancelled carries one too, and that is an error of the node.
 fn is_run_cancellation(e: &dbt_common::FsError, adapter: &Adapter) -> bool {
     e.code.is_cancellation() && adapter.cancellation_token().is_cancelled()
 }
 
-/// Reset the per-node connection overrides (`USE` database / `use warehouse`) after a
-/// materialization. If a reset fails the connection is stuck in the wrong scope, so drop it
-/// (do NOT leave it in the thread-local slot) so no other node inherits it, then fail this
-/// node loudly with a clear
-/// error; the run continues on other nodes.
+/// Ends a node's work on this thread's connection with `Adapter::end_node_transaction`, then
+/// returns the node's `result`. The node's own error wins over a failed end, since it is the more
+/// actionable one.
 ///
-/// The fingerprint check in `borrow_tlocal_connection_impl` does not help here:
-/// the connection's *configuration* is unchanged, only its session scope is
-/// wrong.
-fn reset_node_overrides(
-    adapter: &Adapter,
-    unique_id: &str,
-    targets: &[NodeOverride],
-) -> FsResult<()> {
-    // dbt-adapters rolls back an open transaction when it releases the node's connection.
-    if let Err(err) = adapter.end_node_transaction(unique_id) {
-        // The rollback failed, so the session's state is unknown: drop the connection.
-        drop_thread_local_connection();
-        return Err(err);
-    }
-    for target in targets.iter().copied() {
-        let result = match target {
-            NodeOverride::Database => adapter.reset_database(unique_id).map_err(|e| {
-                // Keep the code so the task runner sees the cancel.
-                if is_run_cancellation(&e, adapter) {
-                    return e;
-                }
-                fs_err!(
-                    ErrorCode::ExecutionError,
-                    "Failed to reset database context (RESET USE) for node '{unique_id}': {e}"
-                )
-            }),
-            NodeOverride::Warehouse => adapter.restore_warehouse(unique_id).map_err(|e| {
-                // Keep the code so the task runner sees the cancel.
-                if is_run_cancellation(&e, adapter) {
-                    return e;
-                }
-                fs_err!(
-                    ErrorCode::ExecutionError,
-                    "Failed to restore warehouse for node '{unique_id}': {e}"
-                )
-            }),
-        };
-
-        if let Err(err) = result {
-            // A failed reset leaves the connection in the wrong scope: drop it
-            // so no other node inherits it.
-            drop_thread_local_connection();
-            return Err(err);
-        }
-    }
-    Ok(())
-}
-
-/// Ends the transaction a node left open on this thread's connection, then returns the node's
-/// result. Does nothing unless the adapter manages transactions (`redshift_use_transactions`).
-///
-/// dbt-adapters rolls a transaction back when a node releases its connection. Here only the
-/// materializations that call `reset_node_overrides` did, so a unit test or a function kept its
-/// transaction open until another node reached the thread. Call it on the thread that ran the
-/// node's statements: a unit test's render phase and run phase are separate blocking tasks.
-/// The node's own error wins over a failed rollback, and a failed rollback drops the connection.
+/// dbt-adapters does the same when a node releases its connection. Call it on the thread that ran
+/// the node's statements: a unit test's render phase and run phase are separate blocking tasks.
 pub(crate) fn end_node_transaction<T>(
     adapter: &Adapter,
     unique_id: &str,
+    overrides: &[NodeOverride],
     result: FsResult<T>,
 ) -> FsResult<T> {
-    match adapter.end_node_transaction(unique_id) {
-        Ok(()) => result,
-        Err(err) => {
-            drop_thread_local_connection();
-            result.and(Err(err))
-        }
-    }
+    let ended = adapter.end_node_transaction(unique_id, overrides);
+    result.and_then(|value| ended.map(|()| value))
 }
 
 fn with_jinja_trace<F, T>(compiled_path: &Path, unique_id: &str, f: F) -> FsResult<T>
@@ -318,44 +290,81 @@ pub fn model_hook_style(
     }
 }
 
+/// The expressions that run one hook phase, evaluated in order. Post phases use
+/// `run_hooks_collect` so the rendered post-hook SQL can be read back.
 fn node_hook_expression(
     context: &OverlayMap,
     style: NodeHookStyle,
     phase: NodeHookPhase,
-) -> Option<&'static str> {
+) -> Option<&'static [&'static str]> {
     match style {
         NodeHookStyle::Plain => match phase {
             NodeHookPhase::Pre => context
                 .contains_key("pre_hooks")
-                .then_some("run_hooks(pre_hooks)"),
+                .then_some(&["run_hooks(pre_hooks)"][..]),
             // A plain materialization runs its post-hooks in one step, with
             // no transaction to split them around.
             NodeHookPhase::Post | NodeHookPhase::PostInsideTransaction => context
                 .contains_key("post_hooks")
-                .then_some("run_hooks(post_hooks)"),
+                .then_some(&["run_hooks_collect(post_hooks)"][..]),
             NodeHookPhase::PostOutsideTransaction => None,
         },
         NodeHookStyle::SplitTransaction => match phase {
             NodeHookPhase::Pre => context.contains_key("pre_hooks").then_some(
-                "run_hooks(pre_hooks, inside_transaction=False) ~ run_hooks(pre_hooks, inside_transaction=True)",
+                &["run_hooks(pre_hooks, inside_transaction=False) ~ run_hooks(pre_hooks, inside_transaction=True)"][..],
             ),
             NodeHookPhase::Post => {
                 if context.contains_key("post_hooks") {
                     Some(
-                        "run_hooks(post_hooks, inside_transaction=True) ~ adapter.commit() ~ run_hooks(post_hooks, inside_transaction=False)",
+                        &[
+                            "run_hooks_collect(post_hooks, inside_transaction=True)",
+                            "adapter.commit()",
+                            "run_hooks_collect(post_hooks, inside_transaction=False)",
+                        ][..],
                     )
                 } else {
-                    Some("adapter.commit()")
+                    Some(&["adapter.commit()"][..])
                 }
             }
             NodeHookPhase::PostInsideTransaction => context
                 .contains_key("post_hooks")
-                .then_some("run_hooks(post_hooks, inside_transaction=True)"),
+                .then_some(&["run_hooks_collect(post_hooks, inside_transaction=True)"][..]),
             NodeHookPhase::PostOutsideTransaction => context
                 .contains_key("post_hooks")
-                .then_some("run_hooks(post_hooks, inside_transaction=False)"),
+                .then_some(&["run_hooks_collect(post_hooks, inside_transaction=False)"][..]),
         },
     }
+}
+
+const RUN_HOOKS_COLLECT_CALL: &str = "run_hooks_collect(";
+
+/// Whether an unprefixed `run_hooks` call from `package_name` resolves to a
+/// project or package override rather than the built-in macro. Mirrors the
+/// lookup order of `macro_namespace_template_resolver`: the node's own package,
+/// then the root package, before the internal packages.
+fn run_hooks_is_overridden(jinja_env: &JinjaEnv, package_name: &str) -> bool {
+    let root_package = jinja_env.env.get_root_package_name();
+    [package_name, root_package.as_str()]
+        .into_iter()
+        .any(|package| {
+            jinja_env
+                .get_template(&format!("{package}.run_hooks"))
+                .is_ok()
+        })
+}
+
+/// The rendered hook SQL a `run_hooks_collect` call returned. Empty strings are
+/// kept: an empty render means the hook may have written during rendering.
+/// A non-list value (`adapter.commit()`, an overridden macro) yields nothing.
+fn rendered_hook_sqls_from_value(value: &Value) -> Vec<String> {
+    value
+        .try_iter()
+        .map(|items| {
+            items
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -371,7 +380,7 @@ pub fn execute_node_hooks<S: serde::Serialize>(
     style: NodeHookStyle,
     error_path_kind: NodePathKind,
     phase: NodeHookPhase,
-) -> FsResult<()> {
+) -> FsResult<Vec<String>> {
     let (mut context, _result_store) = build_run_node_context(
         node,
         deprecated_config,
@@ -395,33 +404,59 @@ pub fn execute_node_hooks<S: serde::Serialize>(
         | NodeHookPhase::PostInsideTransaction
         | NodeHookPhase::PostOutsideTransaction => "post_hooks",
     };
-    let Some(hook_expression) = node_hook_expression(&context, style, phase) else {
-        return Ok(());
+    let Some(hook_expressions) = node_hook_expression(&context, style, phase) else {
+        return Ok(Vec::new());
     };
-    let expr = jinja_env.compile_expression(hook_expression)?;
-    expr.eval(&context, &[]).map(|_| ()).map_err(|e| {
-        let resource_type = node.resource_type().as_static_ref();
-        let message = format!(
-            "Error executing {hook_name} for {resource_type} {}: {}",
-            node.common().unique_id,
-            e.context
-        );
-        Box::new(
-            e.with_location(node.get_node_path_abs(
-                error_path_kind,
-                &io_args.in_dir,
-                &io_args.out_dir,
+    // `run_hooks_collect` is the built-in macro's sibling, so it can only stand in
+    // for `run_hooks` when `run_hooks` is the built-in one. When a project or
+    // package overrides it, call the override and report one blank SQL, which
+    // downstream means "assume the hooks touch the target".
+    let run_hooks_overridden = run_hooks_is_overridden(&jinja_env, &node.common().package_name);
+    let mut rendered_sqls = Vec::new();
+    for hook_expression in hook_expressions {
+        let overridden_collect = run_hooks_overridden
+            && hook_expression.starts_with(RUN_HOOKS_COLLECT_CALL)
+            && !matches!(phase, NodeHookPhase::Pre);
+        let hook_expression = if overridden_collect {
+            std::borrow::Cow::Owned(hook_expression.replacen(
+                RUN_HOOKS_COLLECT_CALL,
+                "run_hooks(",
+                1,
             ))
-            .with_context(message),
-        )
-    })
+        } else {
+            std::borrow::Cow::Borrowed(*hook_expression)
+        };
+        let expr = jinja_env.compile_expression(&hook_expression)?;
+        let value = expr.eval(&context, &[]).map_err(|e| {
+            let resource_type = node.resource_type().as_static_ref();
+            let message = format!(
+                "Error executing {hook_name} for {resource_type} {}: {}",
+                node.common().unique_id,
+                e.context
+            );
+            Box::new(
+                e.with_location(node.get_node_path_abs(
+                    error_path_kind,
+                    &io_args.in_dir,
+                    &io_args.out_dir,
+                ))
+                .with_context(message),
+            )
+        })?;
+        if overridden_collect {
+            rendered_sqls.push(String::new());
+        } else if !matches!(phase, NodeHookPhase::Pre) {
+            rendered_sqls.extend(rendered_hook_sqls_from_value(&value));
+        }
+    }
+    Ok(rendered_sqls)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         NodeHookPhase, NodeHookStyle, body_for_materialization, cell_as_bool, model_hook_style,
-        node_hook_expression,
+        node_hook_expression, rendered_hook_sqls_from_value,
     };
     use dbt_adapter::stmt_splitter::DefaultStmtSplitter;
     use dbt_adapter_core::AdapterType;
@@ -498,7 +533,7 @@ mod tests {
                 NodeHookStyle::SplitTransaction,
                 NodeHookPhase::Post
             ),
-            Some("adapter.commit()")
+            Some(&["adapter.commit()"][..])
         );
     }
 
@@ -514,7 +549,11 @@ mod tests {
                 NodeHookPhase::Post
             ),
             Some(
-                "run_hooks(post_hooks, inside_transaction=True) ~ adapter.commit() ~ run_hooks(post_hooks, inside_transaction=False)"
+                &[
+                    "run_hooks_collect(post_hooks, inside_transaction=True)",
+                    "adapter.commit()",
+                    "run_hooks_collect(post_hooks, inside_transaction=False)",
+                ][..]
             )
         );
     }
@@ -531,7 +570,7 @@ mod tests {
                 NodeHookStyle::SplitTransaction,
                 NodeHookPhase::PostInsideTransaction
             ),
-            Some("run_hooks(post_hooks, inside_transaction=True)")
+            Some(&["run_hooks_collect(post_hooks, inside_transaction=True)"][..])
         );
         assert_eq!(
             node_hook_expression(
@@ -539,7 +578,7 @@ mod tests {
                 NodeHookStyle::SplitTransaction,
                 NodeHookPhase::PostOutsideTransaction
             ),
-            Some("run_hooks(post_hooks, inside_transaction=False)")
+            Some(&["run_hooks_collect(post_hooks, inside_transaction=False)"][..])
         );
         for phase in [
             NodeHookPhase::PostInsideTransaction,
@@ -567,7 +606,7 @@ mod tests {
                 NodeHookStyle::Plain,
                 NodeHookPhase::PostInsideTransaction
             ),
-            Some("run_hooks(post_hooks)")
+            Some(&["run_hooks_collect(post_hooks)"][..])
         );
         assert_eq!(
             node_hook_expression(
@@ -599,11 +638,11 @@ mod tests {
 
         assert_eq!(
             node_hook_expression(&context, NodeHookStyle::Plain, NodeHookPhase::Pre),
-            Some("run_hooks(pre_hooks)")
+            Some(&["run_hooks(pre_hooks)"][..])
         );
         assert_eq!(
             node_hook_expression(&context, NodeHookStyle::Plain, NodeHookPhase::Post),
-            Some("run_hooks(post_hooks)")
+            Some(&["run_hooks_collect(post_hooks)"][..])
         );
     }
 
@@ -671,6 +710,17 @@ mod tests {
         assert!(cell_as_bool(&Value::from(1i64)));
         assert!(!cell_as_bool(&Value::from(0i64)));
         assert!(!cell_as_bool(&Value::from(())));
+    }
+
+    #[test]
+    fn rendered_hook_sqls_keep_empty_strings_and_ignore_non_lists() {
+        let rendered = Value::from(vec![Value::from("grant select"), Value::from("")]);
+        assert_eq!(
+            rendered_hook_sqls_from_value(&rendered),
+            vec!["grant select".to_string(), String::new()]
+        );
+        assert!(rendered_hook_sqls_from_value(&Value::from("")).is_empty());
+        assert!(rendered_hook_sqls_from_value(&Value::from(1)).is_empty());
     }
 }
 
@@ -751,8 +801,7 @@ pub fn materialize_clone<S: serde::Serialize>(
         run_path,
     );
 
-    reset_node_overrides(adapter, &unique_id, &node_overrides)?;
-    res
+    end_node_transaction(adapter, &unique_id, &node_overrides, res)
 }
 #[allow(clippy::too_many_arguments)]
 pub fn materialize_seed(
@@ -808,13 +857,7 @@ pub fn materialize_seed(
         run_path,
     );
 
-    // Surface a failed reset only when the seed itself succeeded: `reset_node_overrides`
-    // already drops the poisoned connection, and a seed error is far more actionable than the
-    // restore error it would otherwise mask. It also keeps the CSV-column hint that
-    // `chain_materialize_seed_error_with_pending_hint` appends attached to a real seed error.
-    let reset = reset_node_overrides(adapter, &unique_id, &node_overrides);
-    let value = result?;
-    reset?;
+    let value = end_node_transaction(adapter, &unique_id, &node_overrides, result)?;
     Ok((value, result_store.main_adapter_response()))
 }
 
@@ -902,7 +945,7 @@ pub fn materialize_model(
     )?;
 
     let result = execute_materialization_macro(
-        jinja_env,
+        jinja_env.clone(),
         &macro_name,
         &mut context,
         "model",
@@ -911,8 +954,12 @@ pub fn materialize_model(
         run_path,
     );
 
-    reset_node_overrides(adapter, &unique_id, &node_overrides)?;
-    result.map(|value| (value, result_store.main_adapter_response()))
+    if did_fail(&result, adapter) {
+        // The run already failed and its error is the one to report, so a failed drop is ignored.
+        let _ = on_run_failure(adapter_type, &materialization, &jinja_env, &mut context);
+    }
+    end_node_transaction(adapter, &unique_id, &node_overrides, result)
+        .map(|value| (value, result_store.main_adapter_response()))
 }
 
 /// Checks whether the latest version pointer should be created for this model.
@@ -1284,7 +1331,7 @@ pub fn materialize_microbatch_model(
     )?;
 
     let result = execute_materialization_macro(
-        jinja_env,
+        jinja_env.clone(),
         &macro_name,
         &mut run_node_context,
         "model",
@@ -1293,8 +1340,16 @@ pub fn materialize_microbatch_model(
         run_path,
     );
 
-    reset_node_overrides(adapter, &unique_id, &node_overrides)?;
-    result
+    if did_fail(&result, adapter) {
+        // The run already failed and its error is the one to report, so a failed drop is ignored.
+        let _ = on_run_failure(
+            adapter_type,
+            &model.__base_attr__.materialized,
+            &jinja_env,
+            &mut run_node_context,
+        );
+    }
+    end_node_transaction(adapter, &unique_id, &node_overrides, result)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1362,8 +1417,8 @@ pub fn materialize_snapshot(
         run_path,
     );
 
-    reset_node_overrides(adapter, &unique_id, &node_overrides)?;
-    result.map(|value| (value, result_store.main_adapter_response()))
+    end_node_transaction(adapter, &unique_id, &node_overrides, result)
+        .map(|value| (value, result_store.main_adapter_response()))
 }
 
 pub fn materialize_unit_test(
@@ -1534,16 +1589,16 @@ pub fn materialize_unit_test_fast_pass(
         diff_batch,
         actual_rows,
         expected_rows,
+        differing_rows,
     } = compare_record_batches(table.original_record_batch().as_ref())?;
-    let diff_num_rows = diff_batch.num_rows();
 
     Ok((
         !has_differences,
-        diff_num_rows,
+        differing_rows,
         {
             let mut s = pretty_format_batches(&[diff_batch])?.to_string();
             s.push('\n');
-            s.push_str(&format!("{diff_num_rows} row(s) differ."));
+            s.push_str(&format!("{differing_rows} row(s) differ."));
 
             if actual_rows != expected_rows {
                 s.push_str(&format!(
@@ -1788,12 +1843,10 @@ pub fn materialize_test(
             })
     });
 
-    reset_node_overrides(adapter, &unique_id, &node_overrides)?;
-
     // Any render/execution error (including database errors) is a hard error,
     // independent of severity. Severity only governs successfully-returned test
     // results, so it must not downgrade an execution failure to a warning.
-    let _ = render_result?;
+    let _ = end_node_transaction(adapter, &unique_id, &node_overrides, render_result)?;
 
     let expr = jinja_env.compile_expression("load_result('main').table")?;
     let table = expr
@@ -1914,6 +1967,7 @@ pub fn compare_record_batches_with_json_columns(
             expected_rows: 0,
             diff_batch: batch.clone(),
             has_differences: false,
+            differing_rows: 0,
         });
     }
 
@@ -2018,6 +2072,10 @@ pub fn compare_record_batches_with_json_columns(
     let mut new_columns: Vec<ArrayRef> = vec![];
     let mut new_fields: Vec<Field> = vec![];
     let mut has_differences = actual_rows.len() != expected_rows.len();
+    let paired_rows = actual_rows.len().min(expected_rows.len());
+    let mut row_has_difference: Vec<bool> = (0..actual_rows.len().max(expected_rows.len()))
+        .map(|row| row >= paired_rows)
+        .collect();
 
     for (col_index, field) in schema.fields().iter().enumerate() {
         if col_index == label_col_index {
@@ -2037,7 +2095,8 @@ pub fn compare_record_batches_with_json_columns(
         let diffs: Vec<String> = actual_rows
             .iter()
             .zip_longest(expected_rows.iter())
-            .map(|pair| match pair {
+            .enumerate()
+            .map(|(row, pair)| match pair {
                 EitherOrBoth::Both(a, e) => {
                     // JSON object key order is not meaningful. Other columns
                     // use native equality or the canonical fallback, independent
@@ -2059,6 +2118,7 @@ pub fn compare_record_batches_with_json_columns(
                         Ok(expected_val)
                     } else {
                         has_differences = true;
+                        row_has_difference[row] = true;
                         let actual_val =
                             value_as_string(col, *a, data_type, &formatters[col_index])?;
                         Ok(format!("{expected_val} -> {actual_val}"))
@@ -2107,6 +2167,7 @@ pub fn compare_record_batches_with_json_columns(
         expected_rows: expected_rows.len(),
         diff_batch,
         has_differences,
+        differing_rows: row_has_difference.iter().filter(|has| **has).count(),
     })
 }
 
@@ -3248,6 +3309,41 @@ mod compare_record_batches_tests {
 
         let result = compare_record_batches(&batch).unwrap();
         assert!(!result.has_differences);
+    }
+
+    #[test]
+    fn differing_rows_excludes_rows_that_match() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("actual_or_expected", DataType::Utf8, false),
+            Field::new("id", DataType::Int32, false),
+            Field::new("val", DataType::Utf8, false),
+        ]));
+        let actual = [(1, "a"), (2, "b"), (3, "c")];
+        let cases: [(&[(i32, &str)], usize); 4] = [
+            (&[(1, "a"), (2, "WRONG"), (3, "c")], 1),
+            (&[(1, "a"), (2, "WRONG"), (3, "WRONG")], 2),
+            (&[(1, "a"), (2, "b")], 1),
+            (&[(1, "a"), (2, "b"), (3, "c")], 0),
+        ];
+        for (expected, differing_rows) in cases {
+            let rows = expected
+                .iter()
+                .map(|row| ("expected", row))
+                .chain(actual.iter().map(|row| ("actual", row)))
+                .collect::<Vec<_>>();
+            let batch = arrow::array::RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.0))),
+                    Arc::new(Int32Array::from_iter_values(rows.iter().map(|r| r.1.0))),
+                    Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.1.1))),
+                ],
+            )
+            .unwrap();
+
+            let result = compare_record_batches(&batch).unwrap();
+            assert_eq!(result.differing_rows, differing_rows, "{expected:?}");
+        }
     }
 
     #[test]

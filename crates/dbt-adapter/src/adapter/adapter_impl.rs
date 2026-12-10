@@ -20,7 +20,7 @@ use crate::macro_exec::{
 use crate::metadata::bigquery::nested_projection::render_struct_projection;
 use crate::metadata::bigquery::{
     BIGQUERY_PSEUDOCOLUMNS, BigqueryMetadataAdapter, is_bigquery_not_found_error,
-    nest_column_data_types,
+    is_hidden_dataset, nest_column_data_types,
 };
 use crate::metadata::clickhouse::ClickHouseMetadataAdapter;
 use crate::metadata::databricks::DatabricksMetadataAdapter;
@@ -29,7 +29,9 @@ use crate::metadata::databricks::dbr_capabilities::DbrComputeContext;
 use crate::metadata::databricks::is_databricks_relation_not_found;
 use crate::metadata::databricks::version::EngineVersion;
 use crate::metadata::duckdb::DuckDBMetadataAdapter;
-use crate::metadata::duckdb::{classify_attach_entry, duckdb_table_format_for_database};
+use crate::metadata::duckdb::{
+    classify_attach_entry, duckdb_table_format_for_database, is_lake_compute_missing_relation_error,
+};
 use crate::metadata::exasol::ExasolMetadataAdapter;
 use crate::metadata::fabric::FabricMetadataAdapter;
 use crate::metadata::postgres::PostgresMetadataAdapter;
@@ -62,7 +64,7 @@ use dbt_adapter_core::AdapterType;
 use dbt_adapter_engine::cow::lowercase;
 use dbt_adapter_engine::databricks::query_tags::QueryTags;
 use dbt_adapter_sql::ident::escaped_identifier;
-use dbt_adapter_sql::is_keyword_ignore_ascii_case;
+use dbt_adapter_sql::{IdentContext, is_keyword_ignore_ascii_case};
 use dbt_adbc::bigquery::*;
 use dbt_adbc::salesforce::DATA_TRANSFORM_RUN_TIMEOUT;
 use dbt_adbc::{Connection, QueryCtx};
@@ -73,7 +75,6 @@ use dbt_common::collections::SccHashMap;
 use dbt_common::tracing::dbt_emit::{emit_info_log_message, emit_warn_log_message};
 use dbt_common::{ErrorCode, FsResult, unexpected_fs_err};
 use dbt_schema_store::SchemaStoreTrait;
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::common::DbtIncrementalStrategy;
 use dbt_schemas::schemas::common::DbtMaterialization;
 use dbt_schemas::schemas::common::ResolvedQuoting;
@@ -90,6 +91,7 @@ use dbt_schemas::schemas::properties::ModelConstraint;
 use dbt_schemas::schemas::relations::base::{BaseRelation, ComponentName, Policy};
 use dbt_schemas::schemas::serde::{StringOrMap, minijinja_value_to_typed_struct};
 use dbt_schemas::schemas::{CommonAttributes, InternalDbtNodeAttributes, InternalDbtNodeWrapper};
+use dbt_schemas_core::dbt_types::RelationType;
 use dbt_yaml::Value as YmlValue;
 use indexmap::IndexMap;
 use minijinja::dispatch_object::DispatchObject;
@@ -345,22 +347,30 @@ pub fn alias_types_from_state(state: &State) -> bool {
 
 /// Checks if the given [BaseRelation] matches the node currently being rendered
 pub(crate) fn matches_current_relation(state: &State, relation: &dyn BaseRelation) -> bool {
-    if let Some((database, schema, alias)) = database_schema_alias_from_state(state) {
-        // Lowercase name comparison because relation names from the local project
-        // are user specified, whereas the input relation may have been a normalized name
-        // from the warehouse
-        relation
-            .database_as_str()
-            .is_ok_and(|s| s.eq_ignore_ascii_case(&database))
-            && relation
-                .schema_as_str()
-                .is_ok_and(|s| s.eq_ignore_ascii_case(&schema))
-            && relation
-                .identifier_as_str()
-                .is_ok_and(|s| s.eq_ignore_ascii_case(&alias))
-    } else {
-        false
-    }
+    database_schema_alias_from_state(state).is_some_and(|(database, schema, alias)| {
+        relation_has_name(relation, &database, &schema, &alias)
+    })
+}
+
+/// Checks if the given [BaseRelation] has this database, this schema and this identifier
+pub fn relation_has_name(
+    relation: &dyn BaseRelation,
+    database: &str,
+    schema: &str,
+    identifier: &str,
+) -> bool {
+    // Lowercase name comparison because relation names from the local project
+    // are user specified, whereas the input relation may have been a normalized name
+    // from the warehouse
+    relation
+        .database_as_str()
+        .is_ok_and(|s| s.eq_ignore_ascii_case(database))
+        && relation
+            .schema_as_str()
+            .is_ok_and(|s| s.eq_ignore_ascii_case(schema))
+        && relation
+            .identifier_as_str()
+            .is_ok_and(|s| s.eq_ignore_ascii_case(identifier))
 }
 
 /// Discriminator for the adapter implementation path.
@@ -466,7 +476,7 @@ impl AdapterImpl {
             && unquoted.as_bytes().iter().skip(1).all(|byte| {
                 byte.is_ascii_uppercase() || byte.is_ascii_digit() || [b'_', b'$'].contains(byte)
             })
-            && is_keyword_ignore_ascii_case(&unquoted, Snowflake).is_none();
+            && is_keyword_ignore_ascii_case(&unquoted, Snowflake, IdentContext::Unknown).is_none();
         if quoted && is_canonical {
             Cow::Owned(unquoted)
         } else if warehouse.contains('"') {
@@ -838,8 +848,8 @@ impl AdapterImpl {
         let result = self.execute_statements(
             engine, state, conn, ctx, sql, auto_begin, fetch, limit, options, token,
         );
-        if bridge && let Err(err) = &result {
-            conn.discard_on_bridge_error(err);
+        if let Err(err) = &result {
+            conn.discard_on_lost_session(self.adapter_type(), bridge, err);
         }
         result
     }
@@ -870,7 +880,14 @@ impl AdapterImpl {
             // execute() call avoids the need for cross-call connection caching.
             //
             // Lake compute: also supports batching
-            Bigquery | DuckDB | LakeCompute => vec![sql],
+            //
+            // ClickHouse and MotherDuck: the script is not split on the client side.
+            // - CH: server rejects multi-statement requests. dbt-clickhouse 1.x sends
+            //   every SQL string as one statement.
+            // - MD: the ADBC driver splits the script itself, using the connection's
+            //   backslash-escape setting. The client-side splitter lexes `\'` as an escape,
+            //   which DuckDB does not.
+            Bigquery | DuckDB | LakeCompute | ClickHouse | MotherDuck => vec![sql],
             _ => splitter.split(sql, adapter_type),
         };
         // Filter out empty and comment-only statements.
@@ -907,7 +924,7 @@ impl AdapterImpl {
             _ => {}
         }
 
-        let mut last_batch = None;
+        let mut response_batch = None;
         let mut transaction_open = false;
         let manages_transactions = self.manages_transactions();
         let node_id = state.and_then(node_id_from_state);
@@ -969,14 +986,15 @@ impl AdapterImpl {
                 token.clone(),
             ) {
                 Ok(batch) => {
-                    match transaction_boundary(sql) {
+                    let boundary = transaction_boundary(sql);
+                    match boundary {
                         Some(TransactionBoundary::Begin) => {
                             transaction_open = true;
                             if manages_transactions {
                                 set_open_transaction(node_id.clone());
                             }
                         }
-                        Some(TransactionBoundary::End) => {
+                        Some(TransactionBoundary::Commit | TransactionBoundary::Rollback) => {
                             transaction_open = false;
                             if manages_transactions {
                                 clear_open_transaction();
@@ -984,7 +1002,16 @@ impl AdapterImpl {
                         }
                         None => {}
                     }
-                    last_batch = Some(batch);
+                    // `begin` and `commit` carry no result, so they must not replace the
+                    // result of the statement they wrap. `rollback` undoes the preceding
+                    // statements, so it does replace the response.
+                    if !matches!(
+                        boundary,
+                        Some(TransactionBoundary::Begin | TransactionBoundary::Commit)
+                    ) || response_batch.is_none()
+                    {
+                        response_batch = Some(batch);
+                    }
                 }
                 Err(err) => {
                     if transaction_open {
@@ -1032,33 +1059,32 @@ impl AdapterImpl {
             }
         }
 
-        let last_batch = last_batch.expect("last_batch should never be None");
-
-        let response = AdapterResponse::from_record_batch(&last_batch, self.adapter_type())
+        let response_batch = response_batch.expect("response_batch should never be None");
+        let response = AdapterResponse::from_record_batch(&response_batch, self.adapter_type())
             .with_connection_info(self.adapter_type(), engine.as_ref());
 
         // Deduplicate column names to match dbt-core's behavior, which renames
         // duplicate columns to `col_2`, `col_3`, etc.
         // BigQuery is the exception to this deduping
-        let last_batch = match self.adapter_type() {
-            Bigquery => last_batch,
+        let response_batch = match self.adapter_type() {
+            Bigquery => response_batch,
             _ => {
                 let node_id = state.and_then(node_id_from_state);
-                last_batch.disambiguate_column_names(Some(warn_duplicate_columns(node_id)))
+                response_batch.disambiguate_column_names(Some(warn_duplicate_columns(node_id)))
             }
         };
 
         // Keep native query values when the display uses JSON strings.
         let table = match self.adapter_type() {
             Databricks => {
-                let original = Arc::new(last_batch);
+                let original = Arc::new(response_batch);
                 let display = original
                     .as_ref()
                     .clone()
                     .jsonify_nested_columns(jsonify_column);
                 AgateTable::from_record_batch_impl(Arc::new(display), Some(original), None)
             }
-            _ => AgateTable::from_record_batch(Arc::new(last_batch)),
+            _ => AgateTable::from_record_batch(Arc::new(response_batch)),
         };
 
         Ok((response, table))
@@ -1436,15 +1462,58 @@ impl AdapterImpl {
             .iter()
             .flatten();
 
-        // In Core, `list_datasets` is called without the `include_all` parameter,
-        // which filters out hidden datasets.
-        // Reference: https://github.com/dbt-labs/dbt-adapters/blob/860da89225e2ecf1bf47038f5ac40d4eaa4019a2/dbt-bigquery/src/dbt/adapters/bigquery/connections.py#L619
         let db_schema_names = db_schema_names
-            .filter(|s| !s.starts_with('_'))
+            .filter(|s| !is_hidden_dataset(s))
             .map(|s| s.to_string())
             .collect();
 
         Ok(db_schema_names)
+    }
+
+    /// Which of `wanted` are missing from `database`, asking for each one.
+    ///
+    /// BigQuery only: one `datasets.get` call per wanted dataset, through
+    /// [`Self::get_dataset_location`]. Listing the catalog instead
+    /// ([`Self::list_schemas`]) costs one metadata round trip per 50 datasets in
+    /// the whole project, which on a project shared by many teams takes minutes
+    /// before any node runs.
+    ///
+    /// BigQueryAdapter https://github.com/dbt-labs/dbt-adapters/blob/0efd8d3d1081e1ab43e38797d5104f7b424a6284/dbt-bigquery/src/dbt/adapters/bigquery/impl.py#L303
+    pub(crate) fn missing_schemas_via_dataset_get<'a>(
+        &self,
+        state: &State,
+        database: &str,
+        wanted: &[&'a str],
+        token: CancellationToken,
+    ) -> AdapterResult<Vec<&'a str>> {
+        let (catalog, _) = normalize_quote(false, self.adapter_type(), database);
+        let mut conn = self.borrow_tlocal_connection(Some(state), node_id_from_state(state))?;
+        let mut missing = Vec::new();
+        for &schema in wanted {
+            // A listing reports a hidden dataset as absent, so this does too.
+            if is_hidden_dataset(schema) {
+                missing.push(schema);
+                continue;
+            }
+            // DIVERGENCE: dbt Core lowercases both sides when deciding which schemas to create.
+            // Upstream: https://github.com/dbt-labs/dbt-core/blob/d97d5c5b711e61eb8c486083aa1c84ec041808cf/core/dbt/task/runnable.py#L713-L773
+            let relation = Relation::new(
+                self.adapter_type(),
+                catalog.clone(),
+                schema.to_string(),
+                None::<String>,
+            );
+            match self.get_dataset_location(state, conn.as_mut(), &relation, token.clone()) {
+                Ok(Some(_)) => {}
+                Err(err) if err.kind() == AdapterErrorKind::Cancelled || err.is_bridge() => {
+                    return Err(err);
+                }
+                // Any other failed lookup counts as missing for this dataset only: the
+                // follow-up `create schema if not exists` leaves an existing dataset alone.
+                Ok(None) | Err(_) => missing.push(schema),
+            }
+        }
+        Ok(missing)
     }
 
     pub fn list_schemas_inner(&self, result_set: Arc<RecordBatch>) -> AdapterResult<Vec<String>> {
@@ -2083,7 +2152,11 @@ impl AdapterImpl {
         name: &str,
         token: CancellationToken,
     ) -> AdapterResult<Option<bool>> {
-        let duckdb_is_motherduck = |config: &AdapterConfig| -> bool {
+        let adapter_type = self.adapter_type();
+
+        let duckdb_is_motherduck = || -> bool {
+            debug_assert!(matches!(adapter_type, DuckDB));
+            let config = self.engine().get_config();
             matches!(
                 dbt_auth::DuckDbTarget::from_config(config),
                 Ok(dbt_auth::DuckDbTarget::MotherduckBrowserLogin { .. })
@@ -2093,87 +2166,110 @@ impl AdapterImpl {
             )
         };
 
-        // All-platform features.
-        if name == "transactions" {
-            if self.adapter_type() == DuckDB && duckdb_is_motherduck(self.engine().get_config()) {
-                return Ok(Some(false));
-            }
-            if self.adapter_type() == MotherDuck {
-                return Ok(Some(false));
-            }
-            return Ok(Some(true));
-        }
+        let unrecognized_feature_warn = |name: &str| {
+            emit_warn_log_message(
+                ErrorCode::InvalidArgument,
+                format!("Unrecognized feature: {name} for {adapter_type} adapter"),
+            );
+            Ok(None)
+        };
 
-        // platform-specific features.
-        match self.adapter_type() {
-            DuckDB => match name {
-                "motherduck" => Ok(Some(duckdb_is_motherduck(self.engine().get_config()))),
-                _ => {
-                    emit_warn_log_message(
-                        ErrorCode::InvalidArgument,
-                        format!("Unrecognized feature: {name} for {} adapter", DuckDB),
-                    );
-                    Ok(None)
-                }
-            },
-            // FIXME: may be dead code, kept for safety
-            MotherDuck => match name {
-                "motherduck" => Ok(Some(true)),
-                _ => {
-                    emit_warn_log_message(
-                        ErrorCode::InvalidArgument,
-                        format!("Unrecognized feature: {name} for {} adapter", MotherDuck),
-                    );
-                    Ok(None)
-                }
-            },
-            Redshift => match name {
-                "datasharing" => Ok(Some(get_bool_config(
-                    self.engine().as_ref(),
-                    "datasharing",
-                )?)),
-                "drop_without_cascade" => Ok(Some(get_bool_config(
-                    self.engine().as_ref(),
-                    "drop_without_cascade",
-                )?)),
-                _ => {
-                    emit_warn_log_message(
-                        ErrorCode::InvalidArgument,
-                        format!("Unrecognized feature: {name} for {} adapter", Redshift),
-                    );
-                    Ok(None)
-                }
-            },
-            Databricks => {
+        match (name, adapter_type) {
+            // -- "motherduck"
+            ("motherduck", DuckDB) => {
+                let is_motherduck = duckdb_is_motherduck();
+                Ok(Some(is_motherduck))
+            }
+            ("motherduck", MotherDuck) => Ok(Some(true)),
+            ("motherduck", _) => Ok(Some(false)),
+
+            // -- "transactions"
+            ("transactions", MotherDuck) => {
+                // MotherDuck doesn't support transactions (as an adapter and as a DuckDB variant).
+                Ok(Some(false))
+            }
+            ("transactions", DuckDB) => {
+                let transactions = !duckdb_is_motherduck();
+                Ok(Some(transactions))
+            }
+            ("transactions", _) => {
+                // Not necessarily correct, but assume "transactions" are supported for every
+                // other adapter. Not necessarily correct, but it's unusual for non-DuckDB
+                // projects to probe for "transactions" support.
+                Ok(Some(true))
+            }
+
+            // -- Redshift-only features
+            ("datasharing" | "drop_without_cascade", Redshift) => {
+                let enabled = get_bool_config(self.engine().as_ref(), name)?;
+                Ok(Some(enabled))
+            }
+
+            // -- Databricks: every other name is a DBR capability
+            (_, Databricks) => {
                 let mut conn =
                     self.borrow_tlocal_connection(Some(state), node_id_from_state(state))?;
                 let has_capability = self.has_dbr_capability(state, &mut conn, name, token)?;
                 Ok(Some(has_capability))
             }
-            adapter_type => {
-                emit_warn_log_message(
-                    ErrorCode::InvalidArgument,
-                    format!("Unrecognized feature: {name} for {adapter_type} adapter"),
-                );
-                Ok(None)
-            }
+
+            _ => unrecognized_feature_warn(name),
         }
     }
 
-    /// Returns a dict with database/schema/identifier for temp tables on MotherDuck.
-    pub fn get_temp_relation_path(
+    /// Returns a dict with database/schema/identifier for the staging table of an incremental
+    /// run on DuckDB or MotherDuck.
+    ///
+    /// DuckDB keeps its existing convention: the `dbt_temp` schema, with the identifier
+    /// suffixed by `__<batch_id>`.
+    ///
+    /// MotherDuck has no temporary tables, so staging uses a regular table. It follows the
+    /// default `make_temp_relation` convention: the target's own database and schema, with the
+    /// identifier suffixed by `__dbt_tmp` (and `_<batch_id>` for a microbatch batch).
+    pub fn get_incremental_staging_path(
         &self,
-        database: &str,
-        identifier: &str,
+        relation: &Arc<dyn BaseRelation>,
         batch_id: &str,
     ) -> AdapterResult<BTreeMap<String, Value>> {
+        let identifier = relation.identifier_as_str()?;
+        let (database, schema, identifier) = match self.adapter_type() {
+            DuckDB => (
+                relation.database_as_str()?,
+                "dbt_temp".to_owned(),
+                format!("{identifier}__{batch_id}"),
+            ),
+            MotherDuck => {
+                // The staging table must land next to the target, so the relation has to name
+                // its database. A relation can carry an empty one.
+                let database = match relation.database() {
+                    Some(database) if !database.is_empty() => database.to_owned(),
+                    _ => {
+                        return Err(AdapterError::new(
+                            AdapterErrorKind::Configuration,
+                            "get_incremental_staging_path: MotherDuck relation.database is required",
+                        ));
+                    }
+                };
+                let identifier = if batch_id.is_empty() {
+                    format!("{identifier}__dbt_tmp")
+                } else {
+                    format!("{identifier}__dbt_tmp_{batch_id}")
+                };
+                (database, relation.schema_as_str()?, identifier)
+            }
+            adapter_type => {
+                return Err(AdapterError::new(
+                    AdapterErrorKind::NotSupported,
+                    format!(
+                        "get_incremental_staging_path is not available for the {adapter_type} adapter"
+                    ),
+                ));
+            }
+        };
         let mut path = BTreeMap::new();
         path.insert("database".to_owned(), Value::from(database));
-        path.insert("schema".to_owned(), Value::from("dbt_temp"));
-        path.insert(
-            "identifier".to_owned(),
-            Value::from(format!("{identifier}__{batch_id}")),
-        );
+        path.insert("schema".to_owned(), Value::from(schema));
+        path.insert("identifier".to_owned(), Value::from(identifier));
         Ok(path)
     }
 
@@ -2344,14 +2440,18 @@ impl AdapterImpl {
             .or_else(|err| {
                 // TODO: switch to checking the vendor error code when available.
                 // See https://github.com/dbt-labs/fs/pull/4267#discussion_r2182835729
-                let ignored_error = match self.adapter_type() {
-                    Snowflake => Some("does not exist or not authorized"),
-                    _ => None,
+                let is_missing_relation = match self.adapter_type() {
+                    Snowflake => err.message().contains("does not exist or not authorized"),
+                    // `describe` fails for a missing relation; dbt-duckdb returns no columns.
+                    // https://github.com/duckdb/dbt-duckdb/blob/788b928ad4e5d7d7386e48c8b13d5c666a839eb1/dbt/adapters/duckdb/impl.py#L182-L190
+                    LakeCompute => is_lake_compute_missing_relation_error(
+                        &err,
+                        relation.database().unwrap_or_default(),
+                    ),
+                    _ => false,
                 };
 
-                if let Some(ignored_error) = ignored_error
-                    && err.message().contains(ignored_error)
-                {
+                if is_missing_relation {
                     Ok(Value::from(Vec::<()>::default()))
                 } else {
                     Err(err)
@@ -2439,7 +2539,14 @@ impl AdapterImpl {
         // being rendered and skip local compilation results for the current relation since the
         // compiled sql may represent a schema that the model will have when the run is done,
         // not the current state
-        if matches_current_relation(state, relation) {
+        //
+        // A node with `schema_origin: local` is the exception, in an invocation that executes
+        // no SQL. Its entry in the schema store is its YAML columns, which say what its table
+        // has, so the warehouse is not asked. An invocation that executes SQL asks the
+        // warehouse for every node: a materialization that compares the query with the table
+        // (`on_schema_change`) needs the columns that the table has now.
+        if matches_current_relation(state, relation) && !self.renders_local_node_without_sql(state)
+        {
             return Ok(None);
         };
 
@@ -4052,6 +4159,28 @@ impl AdapterImpl {
                     })
                     .collect())
             }
+            Impl(MotherDuck, engine) => {
+                // DESCRIBE returns the DuckDB type strings, which the endpoint's
+                // PostgreSQL wire types would lose (e.g. `STRUCT`, `HUGEINT`).
+                let describe_sql = format!("DESCRIBE {}", sql.trim().trim_end_matches(';'));
+                let batch =
+                    engine.execute(Some(state), conn.as_mut(), ctx, &describe_sql, token)?;
+                let names = batch.column_values::<StringArray>("column_name")?;
+                let types = batch.column_values::<StringArray>("column_type")?;
+                Ok((0..batch.num_rows())
+                    .map(|i| {
+                        let column = Column::new(
+                            self.adapter_type(),
+                            names.value(i).to_string(),
+                            types.value(i).to_string(),
+                            None,
+                            None,
+                            None,
+                        );
+                        Arc::new(column)
+                    })
+                    .collect())
+            }
             Impl(_, engine) => {
                 let (_, table) = self.execute_inner(
                     Arc::clone(engine),
@@ -4082,8 +4211,11 @@ impl AdapterImpl {
     ) -> AdapterResult<Vec<Arc<Column>>> {
         match self.inner_adapter() {
             Replay(_, replay) => replay.replay_get_columns_in_select_sql(state),
-            Impl(Bigquery, _) => {
-                self.get_column_schema_from_query(state, conn, ctx, sql, None, token)
+            // Unlike get_column_schema_from_query, dbt-bigquery does not flatten here: the
+            // result feeds CREATE TABLE column DDL, where STRUCTs must stay whole.
+            Impl(Bigquery, engine) => {
+                let batch = engine.execute(Some(state), conn.as_mut(), ctx, sql, token)?;
+                self.schema_to_columns(None, &batch.schema())
             }
             Impl(_, _) => unimplemented!("only available with BigQuery adapter"),
         }
@@ -5743,6 +5875,8 @@ fn builtin_incremental_strategies() -> Vec<DbtIncrementalStrategy> {
 pub struct AdapterImpl {
     inner: AdapterImplInner,
     schema_store: Option<Arc<dyn SchemaStoreTrait>>,
+    /// Whether the invocation executes the SQL it renders. Set when the adapter is built.
+    executes_sql: bool,
 }
 
 #[derive(Clone)]
@@ -5759,9 +5893,11 @@ enum AdapterImplInner {
     Mock(MockState),
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum TransactionBoundary {
     Begin,
-    End,
+    Commit,
+    Rollback,
 }
 
 /// Whether the warehouse itself rejected the statement, so the session is idle and usable.
@@ -5772,13 +5908,37 @@ fn is_server_error(err: &AdapterError) -> bool {
     err.kind() == AdapterErrorKind::Driver && err.sqlstate() != "00000"
 }
 
+fn strip_leading_comments(mut sql: &str) -> &str {
+    loop {
+        sql = sql.trim_start();
+        if let Some(rest) = sql.strip_prefix("--") {
+            sql = match rest.find('\n') {
+                Some(i) => &rest[i + 1..],
+                None => return "",
+            };
+        } else if let Some(rest) = sql.strip_prefix("/*") {
+            sql = match rest.find("*/") {
+                Some(i) => &rest[i + 2..],
+                None => return "",
+            };
+        } else {
+            return sql;
+        }
+    }
+}
+
 fn transaction_boundary(sql: &str) -> Option<TransactionBoundary> {
-    let sql = sql.trim().trim_end_matches(';').trim().to_ascii_lowercase();
+    let sql = strip_leading_comments(sql)
+        .trim_end()
+        .trim_end_matches(';')
+        .trim_end()
+        .to_ascii_lowercase();
     let mut words = sql.split_whitespace();
     match (words.next()?, words.next()) {
         ("begin", None | Some("transaction" | "work" | "name"))
         | ("start", Some("transaction")) => Some(TransactionBoundary::Begin),
-        ("commit" | "rollback", _) => Some(TransactionBoundary::End),
+        ("commit", _) => Some(TransactionBoundary::Commit),
+        ("rollback", _) => Some(TransactionBoundary::Rollback),
         _ => None,
     }
 }
@@ -5878,6 +6038,7 @@ impl AdapterImpl {
         Self {
             inner: AdapterImplInner::Impl(engine),
             schema_store,
+            executes_sql: true,
         }
     }
 
@@ -5888,6 +6049,7 @@ impl AdapterImpl {
         Self {
             inner: AdapterImplInner::Replay(replay),
             schema_store,
+            executes_sql: true,
         }
     }
 
@@ -5938,7 +6100,32 @@ impl AdapterImpl {
                 behavior,
             }),
             schema_store: None,
+            executes_sql: true,
         }
+    }
+
+    /// This adapter, for an invocation that executes none of the SQL it renders.
+    ///
+    /// It answers a node with `schema_origin: local` about its own relation from the YAML of
+    /// the node. An adapter answers from the warehouse unless it is built this way.
+    pub fn executing_no_sql(mut self) -> Self {
+        self.executes_sql = false;
+        self
+    }
+
+    /// Whether the node that is being rendered has `schema_origin: local` and
+    /// the invocation executes no SQL.
+    ///
+    /// The YAML of a local node says which columns its table has. It cannot
+    /// say whether the table exists, and it is not the table. An invocation
+    /// that executes SQL acts on the relation as the warehouse has it.
+    pub(crate) fn renders_local_node_without_sql(&self, state: &State) -> bool {
+        !self.executes_sql
+            && node_id_from_state(state).is_some_and(|unique_id| {
+                self.schema_store
+                    .as_ref()
+                    .is_some_and(|store| store.local_relation_of(&unique_id).is_some())
+            })
     }
 
     pub fn get_schema_from_cache(
@@ -6546,7 +6733,7 @@ mod tests {
             ..Default::default()
         };
 
-        let mut conn = ConnectionGuard::new(Box::new(NoopConnection));
+        let mut conn = ConnectionGuard::new(Databricks, Box::new(NoopConnection));
         let result = adapter.is_uniform(&state, &mut conn, config, &node, never_cancels());
         // Don't park the throwaway connection: a second one in the slot trips the
         // nested-guard assertion.
@@ -6623,6 +6810,60 @@ mod tests {
                 "{adapter_type:?} must not register the Snowflake-only flag"
             );
         }
+    }
+
+    /// Hands `f` a Jinja state in which the node `unique_id` is being rendered.
+    fn with_rendered_node(unique_id: &str, f: impl FnOnce(&State)) {
+        use dbt_schemas::jinja_node::LazyNodeContext;
+        use dbt_schemas::schemas::DbtModel;
+        use dbt_schemas::schemas::serialization_utils::SerializationMode;
+
+        let mut model = DbtModel::default();
+        model.__common_attr__.unique_id = unique_id.to_string();
+        let model = Value::from_object(LazyNodeContext::from_node(
+            Arc::new(model),
+            SerializationMode::OmitNone,
+        ));
+        let env = Environment::new();
+        let template = env.template_from_str("").unwrap();
+        let state = template
+            .eval_to_state(BTreeMap::from([("model".to_string(), model)]), &[])
+            .unwrap();
+        f(&state);
+    }
+
+    #[test]
+    fn only_an_adapter_built_for_no_sql_answers_a_local_node_from_its_yaml() {
+        use crate::relation::do_create_relation;
+        use dbt_schema_store::mock_store::MockSchemaStore;
+
+        let local_node = "model.pkg.local";
+        let relation = do_create_relation(
+            DuckDB,
+            "db".to_string(),
+            "sch".to_string(),
+            Some("local".to_string()),
+            None,
+            DEFAULT_RESOLVED_QUOTING,
+        )
+        .unwrap();
+        let store = MockSchemaStore::new();
+        store.set_local_relation(
+            local_node.to_string(),
+            relation.get_canonical_fqn().unwrap(),
+        );
+        let store: Arc<dyn SchemaStoreTrait> = Arc::new(store);
+
+        let adapter = AdapterImpl::new(engine(DuckDB), Some(store));
+        let no_sql_adapter = adapter.clone().executing_no_sql();
+
+        with_rendered_node(local_node, |state| {
+            assert!(!adapter.renders_local_node_without_sql(state));
+            assert!(no_sql_adapter.renders_local_node_without_sql(state));
+        });
+        with_rendered_node("model.pkg.not_local", |state| {
+            assert!(!no_sql_adapter.renders_local_node_without_sql(state));
+        });
     }
 
     fn engine(adapter_type: AdapterType) -> Arc<dyn AdapterEngine> {
@@ -6776,7 +7017,7 @@ mod tests {
 
     #[test]
     fn transaction_boundary_recognises_explicit_transaction_statements() {
-        use TransactionBoundary::{Begin, End};
+        use TransactionBoundary::{Begin, Commit, Rollback};
         let cases = [
             ("begin", Some(Begin)),
             (" BEGIN;", Some(Begin)),
@@ -6784,20 +7025,22 @@ mod tests {
             ("begin work", Some(Begin)),
             ("begin name t1", Some(Begin)),
             ("start transaction", Some(Begin)),
-            ("commit", Some(End)),
-            ("COMMIT;", Some(End)),
-            ("rollback work", Some(End)),
+            ("commit", Some(Commit)),
+            ("COMMIT;", Some(Commit)),
+            ("/* Foo Bar */ COMMIT;", Some(Commit)),
+            ("-- comment\n/* block */ BEGIN;", Some(Begin)),
+            ("-- comment\nrollback work", Some(Rollback)),
+            ("rollback work", Some(Rollback)),
             ("begin\n  select 1;\nend", None),
             ("select 'begin'", None),
             ("insert into t select 1", None),
         ];
         for (sql, expected) in cases {
-            let got = transaction_boundary(sql);
-            let same = matches!(
-                (&got, &expected),
-                (Some(Begin), Some(Begin)) | (Some(End), Some(End)) | (None, None)
+            assert_eq!(
+                transaction_boundary(sql),
+                expected,
+                "unexpected classification for {sql:?}"
             );
-            assert!(same, "unexpected classification for {sql:?}");
         }
     }
 
@@ -6936,8 +7179,58 @@ mod tests {
         assert_eq!(adapter.quote("abc"), "`abc`");
     }
 
+    /// `get_columns_in_select_sql` feeds CREATE TABLE column DDL, so a STRUCT must stay
+    /// a single column carrying its full nested type rather than flattened leaves.
+    #[test]
+    fn test_schema_to_columns_keeps_bigquery_struct_whole() {
+        let adapter = AdapterImpl::new(engine(Bigquery), None);
+        let struct_fields = vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Utf8, true),
+        ];
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "s",
+            DataType::Struct(struct_fields.into()),
+            true,
+        )]));
+
+        let columns = adapter.schema_to_columns(None, &schema).unwrap();
+
+        assert_eq!(columns.len(), 1);
+        assert_eq!(columns[0].name(), "s");
+        assert_eq!(columns[0].data_type(), "STRUCT<`a` INT64, `b` STRING>");
+        assert_eq!(columns[0].flatten().len(), 2);
+    }
+
     fn clickhouse_adapter(config: Mapping) -> AdapterImpl {
         AdapterImpl::new(build_engine(ClickHouse, config), None)
+    }
+
+    #[test]
+    fn motherduck_incremental_staging_path_stages_next_to_the_target() {
+        let adapter = AdapterImpl::new(build_engine(MotherDuck, Mapping::new()), None);
+        let target: Arc<dyn BaseRelation> = crate::relation::do_create_relation(
+            MotherDuck,
+            "analytics".to_string(),
+            "dbt_alice".to_string(),
+            Some("orders".to_string()),
+            Some(RelationType::Table),
+            DEFAULT_RESOLVED_QUOTING,
+        )
+        .unwrap()
+        .into();
+        let plain = adapter.get_incremental_staging_path(&target, "").unwrap();
+        assert_eq!(plain["database"].as_str(), Some("analytics"));
+        assert_eq!(plain["schema"].as_str(), Some("dbt_alice"));
+        assert_eq!(plain["identifier"].as_str(), Some("orders__dbt_tmp"));
+
+        let batch = adapter
+            .get_incremental_staging_path(&target, "20260101_000000")
+            .unwrap();
+        assert_eq!(
+            batch["identifier"].as_str(),
+            Some("orders__dbt_tmp_20260101_000000")
+        );
     }
 
     #[test]
@@ -7088,6 +7381,74 @@ mod tests {
             adapter.table_format_for_database("anything_else"),
             "iceberg"
         );
+    }
+
+    /// `get_columns_in_relation` on lake compute relation `D.new_schema.t` whose column
+    /// query fails the way the lake compute driver reports a failed query.
+    fn lake_compute_get_columns_failing_with(
+        message: &'static str,
+    ) -> AdapterResult<Vec<Arc<Column>>> {
+        let mut env = Environment::new();
+        env.add_function("fail_query", move || -> Result<Value, minijinja::Error> {
+            let err = adbc_core::error::Error::with_message_and_status(
+                message,
+                adbc_core::error::Status::Internal,
+            );
+            Err(adbc_error_to_adapter_error(err).into())
+        });
+        env.add_template(
+            "dbt.get_columns_in_relation",
+            "{% macro get_columns_in_relation(relation) %}{{ fail_query() }}{% endmacro %}",
+        )
+        .unwrap();
+        let state = State::new_for_env(&env);
+        let relation = crate::relation::do_create_relation(
+            LakeCompute,
+            "D".to_string(),
+            "new_schema".to_string(),
+            Some("t".to_string()),
+            Some(RelationType::Table),
+            DEFAULT_RESOLVED_QUOTING,
+        )
+        .unwrap();
+        AdapterImpl::new(build_engine(LakeCompute, Mapping::new()), None)
+            .get_columns_in_relation(&state, relation.as_ref())
+    }
+
+    /// Lake compute reads columns with `describe` (see
+    /// `test_table_format_lake_compute_is_iceberg_without_any_attach_entry`), which fails for a
+    /// relation that does not exist yet. dbt-core returns no columns for it.
+    #[test]
+    fn lake_compute_get_columns_in_relation_is_empty_for_a_missing_relation() {
+        for message in [
+            // the schema does not exist
+            "[CatalogException] Catalog Error: Table with name \"new_schema.t\" does not exist \
+             because schema \"new_schema\" does not exist.\n\nLINE 1: describe D.new_schema.t \
+             (query q-1)",
+            // the table does not exist
+            "[CatalogException] Catalog Error: Table with name T does not exist!\n\
+             Did you mean \"u\"? (query q-2)",
+            // a relation that was never created, reported as its own database
+            "[BinderException] Binder Error: Catalog \"D\" does not exist! (query q-3)",
+        ] {
+            let columns = lake_compute_get_columns_failing_with(message)
+                .unwrap_or_else(|e| panic!("{message:?} must mean no columns, got: {e}"));
+            assert!(columns.is_empty(), "{message:?}");
+        }
+    }
+
+    #[test]
+    fn lake_compute_get_columns_in_relation_keeps_other_errors() {
+        for message in [
+            "[BinderException] Binder Error: Catalog \"OTHER\" does not exist! (query q-4)",
+            "[HTTPException] HTTP Error: HTTP GET error on \
+             's3://bucket/t/metadata/00001-abc.metadata.json' (HTTP 403) \
+             No credentials are provided (query q-6)",
+        ] {
+            let err = lake_compute_get_columns_failing_with(message)
+                .expect_err("only a missing relation means no columns");
+            assert!(err.to_string().contains(message), "{message:?}, got: {err}");
+        }
     }
 
     #[test]
@@ -8520,6 +8881,42 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_render_raw_columns_constraints_bigquery_custom() {
+        let adapter = AdapterImpl::new(engine(Bigquery), None);
+        let column = |name: &str, data_type: &str, expression: &str| {
+            (
+                name.to_string(),
+                DbtColumn {
+                    name: name.to_string(),
+                    data_type: Some(data_type.to_string()),
+                    constraints: vec![Constraint {
+                        type_: ConstraintType::Custom,
+                        expression: Some(expression.to_string()),
+                        name: None,
+                        to: None,
+                        to_columns: None,
+                        warn_unsupported: None,
+                        warn_unenforced: None,
+                    }],
+                    ..Default::default()
+                },
+            )
+        };
+        let columns = IndexMap::from([
+            column("loaded_at", "datetime", "DEFAULT CURRENT_DATETIME()"),
+            column("status_code", "string", "DEFAULT \"-1\""),
+        ]);
+
+        assert_eq!(
+            adapter.render_raw_columns_constraints(columns).unwrap(),
+            vec![
+                "loaded_at datetime DEFAULT CURRENT_DATETIME()",
+                "status_code string DEFAULT \"-1\"",
+            ]
+        );
+    }
+
     /// Build a single-column `show databases` style result with the given column
     /// name and schema values.
     fn schemas_batch(col_name: &str, values: &[&str]) -> Arc<RecordBatch> {
@@ -8921,5 +9318,54 @@ mod sidecar_relation_name_tests {
     #[test]
     fn sidecar_relation_name_leaves_plain_identifiers_unchanged() {
         assert_eq!(sidecar_relation_name("DB", "Sch_1", "t_x"), "DB.Sch_1.t_x");
+    }
+}
+
+#[cfg(test)]
+mod relation_has_name_tests {
+    use super::relation_has_name;
+    use crate::relation::do_create_relation;
+    use dbt_adapter_core::AdapterType;
+    use dbt_schemas::schemas::relations::DEFAULT_RESOLVED_QUOTING;
+    use dbt_schemas::schemas::relations::base::BaseRelation;
+
+    fn relation(database: &str, schema: &str, identifier: &str) -> Box<dyn BaseRelation> {
+        do_create_relation(
+            AdapterType::Snowflake,
+            database.to_string(),
+            schema.to_string(),
+            Some(identifier.to_string()),
+            None,
+            DEFAULT_RESOLVED_QUOTING,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn the_case_of_a_name_is_ignored() {
+        let relation = relation("ANALYTICS", "PUBLIC", "FCT_EVENTS");
+        assert!(relation_has_name(
+            relation.as_ref(),
+            "analytics",
+            "public",
+            "fct_events"
+        ));
+    }
+
+    #[test]
+    fn every_part_of_the_name_is_compared() {
+        let relation = relation("analytics", "public", "fct_events");
+        for (database, schema, identifier) in [
+            ("another_db", "public", "fct_events"),
+            ("analytics", "another_schema", "fct_events"),
+            ("analytics", "public", "another_table"),
+        ] {
+            assert!(!relation_has_name(
+                relation.as_ref(),
+                database,
+                schema,
+                identifier
+            ));
+        }
     }
 }
