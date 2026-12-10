@@ -17,6 +17,7 @@ fn incremental_macro_name(adapter_type: AdapterType) -> &'static str {
     match adapter_type {
         AdapterType::Databricks => "materialization_incremental_databricks",
         AdapterType::Bigquery => "materialization_incremental_bigquery",
+        AdapterType::Spark => "materialization_incremental_spark",
         other => panic!("unsupported adapter for incremental materialization test: {other:?}"),
     }
 }
@@ -1095,5 +1096,289 @@ mod spark {
         assert!(lower.contains("insert overwrite table"), "got: {sql}");
         assert!(sql.contains("`order_id`, `order_date`"), "got: {sql}");
         assert!(lower.contains("select"), "got: {sql}");
+    }
+
+    // The full materialization against an existing table. On Fabric every strategy
+    // reads the model SQL as a subquery, not a temp view (dbt-labs/dbt#17474).
+
+    const FABRIC: &str = "fabric_lakehouse";
+    const VANILLA: &str = "vanilla";
+
+    /// Both targets set `endpoint`, as a Fabric Lakehouse profile does.
+    fn target(platform: &str) -> Value {
+        let mut target = BTreeMap::from([
+            ("method", Value::from("livy")),
+            ("endpoint", Value::from("https://api.fabric.microsoft.com/v1")),
+        ]);
+        if platform == FABRIC {
+            target.insert("platform_hint", Value::from(FABRIC));
+        }
+        Value::from_serialize(target)
+    }
+
+    /// The target table has the columns `id` and `name`, both `string`.
+    fn existing_table_harness() -> MacroTestHarness {
+        let harness = build_harness();
+        let existing = harness.relation(
+            "TEST_DB",
+            "TEST_SCHEMA",
+            "my_incr",
+            Some(RelationType::Table),
+        );
+        let mock = harness.mock();
+        mock.on("get_relation", move |_| {
+            Ok(RelationObject::new(Arc::clone(&existing)).into_value())
+        });
+        mock.on("get_columns_in_relation", |_| {
+            Ok(Value::from_serialize(
+                ["id", "name"]
+                    .iter()
+                    .map(|name| {
+                        BTreeMap::from([
+                            ("name", name.to_string()),
+                            ("column", name.to_string()),
+                            ("quoted", format!("`{name}`")),
+                            ("data_type", "string".to_string()),
+                            ("expanded_data_type", "string".to_string()),
+                        ])
+                    })
+                    .collect::<Vec<_>>(),
+            ))
+        });
+        mock.on("drop_relation", |_| Ok(Value::UNDEFINED));
+        harness
+    }
+
+    fn config(strategy: &'static str, on_schema_change: &'static str) -> Value {
+        let mock = default_mock_config();
+        mock.set_attr("materialized", Value::from("incremental"));
+        mock.on("get", move |args| {
+            let default = args.get(1).cloned().unwrap_or(Value::UNDEFINED);
+            match args.first().and_then(|v| v.as_str()) {
+                Some("contract") => Ok(Value::from_serialize(BTreeMap::from([(
+                    "enforced",
+                    false,
+                )]))),
+                Some("file_format") => Ok(Value::from("delta")),
+                Some("full_refresh") => Ok(Value::from(false)),
+                Some("incremental_strategy") => Ok(Value::from(strategy)),
+                Some("on_schema_change") => Ok(Value::from(on_schema_change)),
+                Some("unique_key") if strategy == "merge" => Ok(Value::from("id")),
+                Some("partition_by") if strategy == "insert_overwrite" => Ok(Value::from("dt")),
+                _ => Ok(default),
+            }
+        });
+        Value::from_dyn_object(mock)
+    }
+
+    fn render_existing(
+        harness: &MacroTestHarness,
+        platform: &str,
+        config: Value,
+        sql: &str,
+    ) -> Vec<String> {
+        let ctx = harness
+            .materialization_context("my_incr", sql)
+            .relation_type(RelationType::Table)
+            .config(config)
+            .with("model", incremental_model("my_incr", sql))
+            .with("target", target(platform))
+            .with("sql_header", Value::from(()))
+            .build();
+        render_incremental(harness, ADAPTER, ctx)
+            .unwrap_or_else(|e| panic!("spark incremental materialization failed: {e:?}"));
+        executed_sql(harness.mock())
+    }
+
+    fn assert_no_temp_view(sqls: &[String]) {
+        assert!(
+            sqls.iter()
+                .all(|s| !s.contains("__dbt_tmp") && !s.contains("temporary view")),
+            "no temp view expected, got: {sqls:?}",
+        );
+    }
+
+    fn main_statement<'a>(sqls: &'a [String], keyword: &str) -> &'a str {
+        sqls.iter()
+            .find(|s| s.to_lowercase().contains(keyword))
+            .unwrap_or_else(|| panic!("expected a `{keyword}` statement, got: {sqls:?}"))
+    }
+
+    #[test]
+    fn fabric_append_inserts_from_a_subquery() {
+        let harness = existing_table_harness();
+        // A trailing `;` must not land inside the subquery.
+        let sqls = render_existing(
+            &harness,
+            FABRIC,
+            config("append", "ignore"),
+            "select id, name from lh.dbo.src;",
+        );
+
+        assert_no_temp_view(&sqls);
+        assert!(
+            sqls.iter().all(|s| !s.contains("describe query")),
+            "on_schema_change: ignore must not read the source columns, got: {sqls:?}",
+        );
+        // Only the source is asserted: this harness resolves `get_insert_into_sql`
+        // to the dbt-adapters macro rather than the dbt-spark one.
+        let insert = main_statement(&sqls, "insert into");
+        assert!(
+            insert.contains("(\nselect id, name from lh.dbo.src\n)"),
+            "got: {insert}",
+        );
+    }
+
+    #[test]
+    fn fabric_merge_uses_a_subquery_with_a_cte() {
+        let harness = existing_table_harness();
+        // A trailing comment must not hide the closing paren.
+        let sql = "with c as (select id, name from lh.dbo.src)\nselect * from c -- note";
+        let sqls = render_existing(&harness, FABRIC, config("merge", "ignore"), sql);
+
+        assert_no_temp_view(&sqls);
+        let merge = main_statement(&sqls, "merge into");
+        assert!(
+            merge.contains(
+                "using (\nwith c as (select id, name from lh.dbo.src)\nselect * from c -- note\n) as DBT_INTERNAL_SOURCE"
+            ),
+            "got: {merge}",
+        );
+        assert!(
+            merge.contains("DBT_INTERNAL_SOURCE.id = DBT_INTERNAL_DEST.id"),
+            "got: {merge}",
+        );
+    }
+
+    #[test]
+    fn non_fabric_append_still_reads_the_temp_view() {
+        let harness = existing_table_harness();
+        let sqls = render_existing(
+            &harness,
+            VANILLA,
+            config("append", "ignore"),
+            "select id, name from src",
+        );
+
+        assert!(
+            sqls.iter()
+                .any(|s| s.contains("create or replace temporary view `my_incr__dbt_tmp`")),
+            "got: {sqls:?}",
+        );
+        let insert = main_statement(&sqls, "insert into");
+        assert!(insert.contains("`my_incr__dbt_tmp`"), "got: {insert}");
+    }
+
+    #[test]
+    fn fabric_insert_overwrite_overwrites_partitions_from_a_subquery() {
+        let harness = existing_table_harness();
+        let sqls = render_existing(
+            &harness,
+            FABRIC,
+            config("insert_overwrite", "ignore"),
+            "select id, name, dt from lh.dbo.src",
+        );
+
+        assert_no_temp_view(&sqls);
+        assert!(
+            sqls.iter()
+                .any(|s| s.contains("set spark.sql.sources.partitionOverwriteMode = DYNAMIC")),
+            "got: {sqls:?}",
+        );
+        let insert = main_statement(&sqls, "insert overwrite table");
+        assert!(insert.contains("partition (dt)"), "got: {insert}");
+        assert!(
+            insert.contains("select `id`, `name` from (\nselect id, name, dt from lh.dbo.src\n)"),
+            "got: {insert}",
+        );
+    }
+
+    fn validate_insert_overwrite(platform: &str) -> dbt_common::FsResult<String> {
+        let harness = build_harness();
+        harness.render(
+            "{{ dbt_spark_validate_get_incremental_strategy('insert_overwrite', 'delta') }}",
+            BTreeMap::from([("target".to_string(), target(platform))]),
+        )
+    }
+
+    #[test]
+    fn insert_overwrite_with_an_endpoint_is_allowed_only_on_fabric() {
+        validate_insert_overwrite(FABRIC)
+            .unwrap_or_else(|e| panic!("insert_overwrite should be valid on Fabric: {e:?}"));
+
+        let err = validate_insert_overwrite(VANILLA)
+            .expect_err("insert_overwrite with an endpoint should be rejected off Fabric");
+        assert!(
+            format!("{err:?}").contains("You cannot use this strategy when connecting via endpoint"),
+            "got: {err:?}",
+        );
+    }
+
+    /// `describe query` returns the target's columns plus `added bigint`.
+    fn harness_with_an_added_source_column() -> MacroTestHarness {
+        let mut harness = existing_table_harness();
+        harness.env_mut().env.add_function("load_result", |name: Value| {
+            let rows: Vec<Vec<&str>> = if name.as_str() == Some("describe_query") {
+                vec![
+                    vec!["id", "string", ""],
+                    vec!["name", "string", ""],
+                    vec!["added", "bigint", ""],
+                ]
+            } else {
+                vec![]
+            };
+            Ok(Value::from_serialize(BTreeMap::from([("table", rows)])))
+        });
+        harness
+    }
+
+    #[test]
+    fn fabric_on_schema_change_fail_raises_for_a_new_source_column() {
+        let harness = harness_with_an_added_source_column();
+        let sql = "select id, name, 1 as added from lh.dbo.src";
+        let ctx = harness
+            .materialization_context("my_incr", sql)
+            .relation_type(RelationType::Table)
+            .config(config("append", "fail"))
+            .with("model", incremental_model("my_incr", sql))
+            .with("target", target(FABRIC))
+            .build();
+
+        let err = render_incremental(&harness, ADAPTER, ctx)
+            .expect_err("a new source column must fail with on_schema_change: fail");
+        assert!(format!("{err:?}").contains("out of sync"), "got: {err:?}");
+        assert!(
+            executed_sql(harness.mock())
+                .iter()
+                .all(|s| !s.to_lowercase().contains("insert into")),
+            "nothing may be inserted after the failure",
+        );
+    }
+
+    #[test]
+    fn fabric_append_new_columns_reads_source_columns_from_describe_query() {
+        let harness = harness_with_an_added_source_column();
+
+        let sqls = render_existing(
+            &harness,
+            FABRIC,
+            config("append", "append_new_columns"),
+            "select id, name, 1 as added from lh.dbo.src",
+        );
+
+        assert_no_temp_view(&sqls);
+        let describe = sqls.iter().position(|s| {
+            s.contains("describe query select id, name, 1 as added from lh.dbo.src")
+        });
+        let alter = sqls
+            .iter()
+            .position(|s| s.contains("add columns") && s.contains("added bigint"));
+        let insert = sqls
+            .iter()
+            .position(|s| s.to_lowercase().contains("insert into"));
+        assert!(
+            matches!((describe, alter, insert), (Some(d), Some(a), Some(i)) if d < a && a < i),
+            "expected describe query, then add columns, then insert; got: {sqls:?}",
+        );
     }
 }
