@@ -3,8 +3,10 @@
     materialized='dynamic_table',
     snowflake_warehouse='FUSION_SLT_WAREHOUSE',
     refresh_mode='CUSTOM_INCREMENTAL',
-    incremental_strategy='merge',
-    unique_key='order_id',
+    snowflake={'refresh_using': {
+        'strategy': 'merge',
+        'unique_key': 'order_id',
+    }},
     snowflake_initialization_warehouse='FUSION_ADAPTER_TESTING',
     target_lag=var('attrs_target_lag'),
     cluster_by=[var('cluster_key')],

@@ -2,9 +2,11 @@
     materialized='dynamic_table',
     snowflake_warehouse='FUSION_SLT_WAREHOUSE',
     refresh_mode='CUSTOM_INCREMENTAL',
-    incremental_strategy='merge',
-    unique_key='order_id',
-    delete_condition='DBT_INTERNAL_SOURCE.is_deleted',
+    snowflake={'refresh_using': {
+        'strategy': 'merge',
+        'unique_key': 'order_id',
+        'delete_condition': 'DBT_INTERNAL_SOURCE.is_deleted',
+    }},
 ) }}
 
 -- Reads stg_orders, a table model every dbt run replaces. The replacement's change history starts

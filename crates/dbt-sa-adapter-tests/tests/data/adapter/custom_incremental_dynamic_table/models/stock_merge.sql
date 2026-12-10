@@ -2,9 +2,11 @@
     materialized='dynamic_table',
     snowflake_warehouse='FUSION_SLT_WAREHOUSE',
     refresh_mode='CUSTOM_INCREMENTAL',
-    incremental_strategy='merge',
-    unique_key=['warehouse_id', 'sku'],
-    delete_condition='DBT_INTERNAL_SOURCE.is_deleted',
+    snowflake={'refresh_using': {
+        'strategy': 'merge',
+        'unique_key': ['warehouse_id', 'sku'],
+        'delete_condition': 'DBT_INTERNAL_SOURCE.is_deleted',
+    }},
 ) }}
 
 -- Starts with a CTE, which a refresh body cannot: the merge wraps it in a subquery.
