@@ -1,5 +1,5 @@
 use dbt_common::FsResult;
-use dbt_schemas::schemas::packages::{DbtPackages, DbtPackagesLock};
+use dbt_schemas_core::packages::{DbtPackages, DbtPackagesLock};
 use std::collections::HashSet;
 
 use crate::notices::{PackageNotice, PackageNoticeKind};

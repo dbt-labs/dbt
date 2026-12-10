@@ -2,7 +2,7 @@ use std::path::Path;
 
 use dbt_common::{ErrorCode, FsResult, fs_err};
 use dbt_platform_auth::Credential;
-use dbt_schemas::schemas::UserSettings;
+use dbt_schemas_core::user_settings::UserSettings;
 
 const MANAGE_STATE_ENV: &str = "DBT_ENGINE_MANAGE_STATE";
 

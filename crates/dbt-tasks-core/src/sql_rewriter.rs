@@ -12,7 +12,7 @@ use crate::metricflow::is_metricflow_sql;
 pub trait SqlRewriter: Send + Sync {
     /// Whether [`Self::rewrite`] applies `--empty` to the SQL of `adapter_type`
     /// nodes. Where it does, relations render after
-    /// [`EMPTY_TABLE_MARKER`](dbt_schemas::filter::EMPTY_TABLE_MARKER) and
+    /// [`EMPTY_TABLE_MARKER`](dbt_schemas_core::filter::EMPTY_TABLE_MARKER) and
     /// `rewrite` empties the marked tables. Where it does not, each relation
     /// renders as a zero-row subquery.
     fn applies_empty(&self, adapter_type: AdapterType) -> bool;

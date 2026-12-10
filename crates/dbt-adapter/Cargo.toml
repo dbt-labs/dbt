@@ -28,6 +28,7 @@ dbt-platform-auth = { workspace = true }
 dbt-runtime = { workspace = true }
 dbt-schema-store = { workspace = true }
 dbt-schemas = { workspace = true }
+dbt-schemas-core = { workspace = true }
 dbt-sql-keywords = { workspace = true }
 dbt-sql-utils = { workspace = true }
 dbt-telemetry = { workspace = true }
@@ -38,7 +39,8 @@ dbt-yaml = { workspace = true }
 adbc-core = { workspace = true }
 arrow = { workspace = true }
 arrow-array = { workspace = true }
-arrow-ipc = { workspace = true }
+# The time machine writes its recorded tables LZ4-compressed.
+arrow-ipc = { workspace = true, features = ["lz4"] }
 arrow-json = { workspace = true }
 arrow-schema = { workspace = true }
 base64 = { workspace = true }
@@ -63,6 +65,9 @@ tracing = { workspace = true }
 tracy-client = { workspace = true }
 ureq = { workspace = true }
 uuid = { workspace = true }
+
+[features]
+time-machine-replay = []
 
 [dev-dependencies]
 dbt-runtime = { workspace = true }

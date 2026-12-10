@@ -5,9 +5,9 @@ use crate::relation::config_v2::{
 };
 use crate::relation::databricks::config::components;
 use crate::relation::databricks::typed_constraint::TypedConstraint;
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::dbt_column::ColumnMask;
 use dbt_schemas::schemas::properties::ModelConstraint;
+use dbt_schemas_core::dbt_types::RelationType;
 use indexmap::{IndexMap, IndexSet};
 
 pub(crate) mod incremental_table;

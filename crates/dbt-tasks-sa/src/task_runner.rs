@@ -21,6 +21,7 @@ use dbt_scheduler::schedule::summarize_stats;
 use dbt_schema_store::DataStoreTrait;
 use dbt_schema_store::SchemaStoreTrait;
 use dbt_schema_store::store::SchemaStore;
+use dbt_schemas::schemas::common::DbtMaterialization;
 use dbt_schemas::schemas::profiles::Execute;
 use dbt_schemas::state::ResolverState;
 use dbt_schemas::stats::Stats;
@@ -32,7 +33,7 @@ use dbt_tasks_core::context::TaskRunnerCtx;
 use dbt_tasks_core::context_factory::TaskRunnerCtxFactory;
 use dbt_tasks_core::run_cache_lifecycle::RunCacheLifecycle;
 use dbt_tasks_core::static_analysis_buckets::StaticAnalysisBuckets;
-use dbt_tasks_core::task::Task;
+use dbt_tasks_core::task::{TP, Task};
 use dbt_tasks_core::task_runner_hooks::TaskRunnerHooks;
 use dbt_tasks_core::test_aggregation::GenericTestRelationships;
 use dbt_tasks_core::{CompiledSqlCache, PreTaskRunData};
@@ -45,6 +46,7 @@ use tracing::Instrument;
 use tracing::instrument;
 
 use crate::register_seeds;
+use crate::render_trace_parquet::write_collected_render_traces;
 use crate::run_operation::run_operation_on_run_with_ctx;
 use crate::task::effective_unit_test_execute;
 use crate::utils::filter_missing_schemas;
@@ -58,6 +60,17 @@ use crate::visitor::visit_sequential;
 /// `TIMEOUT_AFTER_CTRL_C` after the cancel, which must also cover the visit's wait for running
 /// tasks and writing the run's artifacts, so this stays well under it.
 const CANCELLED_RUN_HOOK_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// dbt Core's `num_nodes`: every selected node with a run step, also when it is
+/// skipped, but not ephemeral models.
+fn run_node_count(graph: &Graph<Arc<dyn Task>, ()>) -> usize {
+    graph
+        .node_weights()
+        .filter(|task| task.task_phase() == Some(TP::Run))
+        .flat_map(|task| task.dbt_nodes())
+        .filter(|node| node.materialized() != DbtMaterialization::Ephemeral)
+        .count()
+}
 
 pub fn summarize_task_runner_stats(
     ctx: &TaskRunnerCtx,
@@ -166,6 +179,7 @@ impl TaskRunner {
             jinja_env: self.jinja_env,
             resolved_state: self.resolved_state,
             preview: None,
+            node_count: 0,
         })
     }
 
@@ -496,6 +510,7 @@ impl TaskRunner {
                 jinja_env: self.jinja_env,
                 resolved_state: self.resolved_state,
                 preview: None,
+                node_count: run_node_count(&graph),
             });
         }
 
@@ -681,6 +696,10 @@ impl TaskRunner {
             .did_collect_all_run_task_results(&run_task_args, &mut ctx, &token)
             .await;
 
+        if let Err(error) = write_collected_render_traces(&ctx) {
+            dbt_common::tracing::dbt_emit::emit_warn_log_from_fs_error(*error);
+        }
+
         Ok(RunTaskResults {
             stats,
             adapter_responses,
@@ -689,6 +708,7 @@ impl TaskRunner {
             jinja_env: self.jinja_env,
             resolved_state: self.resolved_state,
             preview,
+            node_count: run_node_count(&graph),
         })
     }
 }

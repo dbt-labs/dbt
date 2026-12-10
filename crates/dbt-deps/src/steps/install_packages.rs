@@ -4,7 +4,7 @@ use std::path::{Component, Path};
 use dbt_common::tracing::dbt_emit::emit_info_log_message;
 use dbt_common::tracing::span_info::find_and_update_span_attrs;
 use dbt_common::{ErrorCode, FsResult, constants::DBT_PACKAGES_LOCK_FILE, fs_err, stdfs};
-use dbt_schemas::schemas::packages::{DbtPackageLock, DbtPackagesLock};
+use dbt_schemas_core::packages::{DbtPackageLock, DbtPackagesLock};
 use dbt_telemetry::DepsAllPackagesInstalled;
 use dbt_yaml::Verbatim;
 

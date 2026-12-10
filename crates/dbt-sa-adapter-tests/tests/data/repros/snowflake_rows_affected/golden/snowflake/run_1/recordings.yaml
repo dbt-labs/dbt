@@ -1,0 +1,145 @@
+8f34b1bb:
+- sequence: 0
+  type: execute
+  sql: SHOW OBJECTS IN SCHEMA "DEVELOPMENT"."ADAPTERS_SNOWFLAKE_REPROS_ROWS_AFFECTED" LIMIT 10000
+dbbbff64:
+- sequence: 0
+  type: execute
+  sql: |-
+    show terse schemas in database development
+    limit 10000
+model.snowflake_rows_affected.my_ctas:
+- sequence: 0
+  type: execute
+  sql: |-
+    create or replace transient  table development.adapters_snowflake_repros_rows_affected.my_ctas
+    
+    
+    
+    
+    
+    
+    as (
+    
+    select random() as c
+    union all
+    select random() as c
+    union all
+    select random() as c
+    union all
+    select random() as c
+    )
+model.snowflake_rows_affected.my_ctas_empty:
+- sequence: 0
+  type: execute
+  sql: |-
+    create or replace transient  table development.adapters_snowflake_repros_rows_affected.my_ctas_empty
+    
+    
+    
+    
+    
+    
+    as (
+    
+    select 1 as c where false
+    )
+model.snowflake_rows_affected.my_inc:
+- sequence: 0
+  type: execute
+  sql: |-
+    create or replace  temporary view development.adapters_snowflake_repros_rows_affected.my_inc__dbt_tmp
+    
+    
+    
+    
+    as (
+    
+    
+    select random() as c
+    union all
+    select random() as c
+    union all
+    select random() as c
+    )
+- sequence: 1
+  type: execute
+  sql: describe table development.adapters_snowflake_repros_rows_affected.my_inc__dbt_tmp
+- sequence: 2
+  type: execute
+  sql: describe table development.adapters_snowflake_repros_rows_affected.my_inc
+- sequence: 3
+  type: execute
+  sql: describe table "DEVELOPMENT"."ADAPTERS_SNOWFLAKE_REPROS_ROWS_AFFECTED"."MY_INC"
+- sequence: 4
+  type: execute
+  sql: |-
+    -- back compat for old kwarg name
+    
+    begin
+- sequence: 5
+  type: execute
+  sql: |-
+    insert into development.adapters_snowflake_repros_rows_affected.my_inc ("C")
+    (
+    select "C"
+    from development.adapters_snowflake_repros_rows_affected.my_inc__dbt_tmp
+    )
+- sequence: 6
+  type: execute
+  sql: |-
+    commit
+- sequence: 7
+  type: execute
+  sql: drop view if exists development.adapters_snowflake_repros_rows_affected.my_inc__dbt_tmp cascade
+model.snowflake_rows_affected.my_merge:
+- sequence: 0
+  type: execute
+  sql: |-
+    create or replace  temporary view development.adapters_snowflake_repros_rows_affected.my_merge__dbt_tmp
+    
+    
+    
+    
+    as (
+    select seq4() as id
+    from table(generator(rowcount => 5))
+    )
+- sequence: 1
+  type: execute
+  sql: describe table development.adapters_snowflake_repros_rows_affected.my_merge__dbt_tmp
+- sequence: 2
+  type: execute
+  sql: describe table development.adapters_snowflake_repros_rows_affected.my_merge
+- sequence: 3
+  type: execute
+  sql: describe table "DEVELOPMENT"."ADAPTERS_SNOWFLAKE_REPROS_ROWS_AFFECTED"."MY_MERGE"
+- sequence: 4
+  type: execute
+  sql: |-
+    -- back compat for old kwarg name
+    
+    begin
+- sequence: 5
+  type: execute
+  sql: |-
+    merge into development.adapters_snowflake_repros_rows_affected.my_merge as DBT_INTERNAL_DEST
+    using development.adapters_snowflake_repros_rows_affected.my_merge__dbt_tmp as DBT_INTERNAL_SOURCE
+    on ((DBT_INTERNAL_SOURCE.id = DBT_INTERNAL_DEST.id))
+    
+    
+    when matched then update set
+    "ID" = DBT_INTERNAL_SOURCE."ID"
+    
+    
+    when not matched then insert
+    ("ID")
+    values
+    ("ID")
+- sequence: 6
+  type: execute
+  sql: |-
+    commit
+- sequence: 7
+  type: execute
+  sql: drop view if exists development.adapters_snowflake_repros_rows_affected.my_merge__dbt_tmp cascade

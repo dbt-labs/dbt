@@ -1,4 +1,4 @@
-export type { DagNodeData, DagNodeType } from './components/lineage';
+export type { DagHops, DagNodeData, DagNodeType } from './components/lineage';
 export {
   alwaysVisibleResourceTypes,
   BaseDag,

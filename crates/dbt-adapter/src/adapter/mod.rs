@@ -26,7 +26,7 @@ use dbt_agate::AgateTable;
 use dbt_auth::{AdapterConfig, Auth, auth_for_backend};
 use dbt_common::behavior_flags::Behavior;
 use dbt_common::cancellation::{CancellationToken, never_cancels};
-use dbt_common::{AdapterError, AdapterErrorKind, FsResult};
+use dbt_common::{AdapterError, AdapterErrorKind, ErrorCode, FsResult, fs_err};
 use dbt_schemas::schemas::InternalDbtNodeWrapper;
 use dbt_schemas::schemas::common::{ClusterConfig, DbtQuoting, PartitionConfig};
 use dbt_schemas::schemas::dbt_catalogs_deprecated::DbtCatalogs;
@@ -36,6 +36,7 @@ use dbt_schemas::schemas::project::ModelConfig;
 use dbt_schemas::schemas::properties::ModelConstraint;
 use dbt_schemas::schemas::relations::base::{BaseRelation, ComponentName};
 use dbt_schemas::schemas::serde::{minijinja_value_to_typed_struct, yml_value_to_minijinja};
+use dbt_schemas_core::dbt_types::RelationType;
 use indexmap::IndexMap;
 use minijinja::arg_utils::ArgsIter;
 use minijinja::constants::TARGET_UNIQUE_ID;
@@ -47,7 +48,7 @@ use serde::Deserialize;
 use tracing;
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -152,6 +153,16 @@ impl Adapter {
             time_machine,
             cancellation_token,
         }
+    }
+
+    /// This adapter, for an invocation that executes none of the SQL it renders. See
+    /// [`AdapterImpl::executing_no_sql`]. The parse-phase adapter is returned as it is.
+    pub fn executing_no_sql(&self) -> Adapter {
+        let mut adapter = self.clone();
+        if let Typed { adapter: typed } = &mut adapter.inner {
+            *typed = Arc::new(AdapterImpl::clone(typed).executing_no_sql());
+        }
+        adapter
     }
 
     pub fn new_parse_phase_adapter(
@@ -1163,13 +1174,55 @@ impl Adapter {
         }
     }
 
-    /// Typed variant of [`Adapter::list_schemas`] that returns the underlying
-    /// [`AdapterResult`] so callers can inspect the [`AdapterError`] kind
-    #[tracing::instrument(skip(self, state), level = "trace")]
-    pub fn list_schemas_typed(&self, state: &State, database: &str) -> AdapterResult<Vec<String>> {
-        match &self.inner {
-            Typed { adapter, .. } => adapter.list_schemas(state, database),
-            Parse(_) => Ok(Vec::new()),
+    /// Which of `wanted` are missing from `database`.
+    ///
+    /// A live BigQuery run asks the driver about each wanted dataset
+    /// ([`AdapterImpl::missing_schemas_via_dataset_get`]). Every other adapter,
+    /// and BigQuery whenever warehouse traffic is recorded, replayed or mocked,
+    /// lists the catalog instead ([`AdapterImpl::list_schemas`]).
+    #[tracing::instrument(skip(self, state, wanted), level = "trace")]
+    pub fn missing_schemas<'a>(
+        &self,
+        state: &State,
+        database: &str,
+        wanted: &[&'a str],
+    ) -> AdapterResult<Vec<&'a str>> {
+        let Typed { adapter, .. } = &self.inner else {
+            // Parsing has no warehouse, so every wanted schema is missing.
+            return Ok(wanted.to_vec());
+        };
+        // Every recording and replay mode keeps the old call, for two different
+        // reasons. A `--fs-record` or `--fs-replay` recording holds the
+        // `GetObjects` call itself. A Time Machine recording holds the schema
+        // writes that this result decides, so the missing set has to stay the
+        // same. `is_mock` covers mocked runs and the engines that Time Machine
+        // replay and Mantle replay build, where a missing record means "not
+        // recorded" rather than "absent". Time Machine record runs on a real
+        // engine, so only `time_machine` marks it; `--fs-record` and
+        // `--fs-replay` are the only modes that use `RecordReplayEngine`.
+        // The sidecar engine ignores statement options, which the lookup needs.
+        let can_ask_per_dataset = self.time_machine().is_none()
+            && !adapter.engine().is_mock()
+            && !adapter.engine().is_record_replay()
+            && !adapter.engine().is_sidecar();
+        if can_ask_per_dataset && adapter.adapter_type() == AdapterType::Bigquery {
+            adapter.missing_schemas_via_dataset_get(
+                state,
+                database,
+                wanted,
+                self.cancellation_token.clone(),
+            )
+        } else {
+            let listed = adapter
+                .list_schemas(state, database)?
+                .into_iter()
+                .map(|schema| schema.to_lowercase())
+                .collect::<HashSet<_>>();
+            Ok(wanted
+                .iter()
+                .copied()
+                .filter(|schema| !listed.contains(&schema.to_lowercase()))
+                .collect())
         }
     }
 
@@ -1427,14 +1480,32 @@ impl Adapter {
                 // Skip cache in replay mode
                 let is_replay = adapter.as_replay().is_some();
 
-                let temp_relation = crate::relation::do_create_relation(
-                    adapter.adapter_type(),
-                    database.to_string(),
-                    schema.to_string(),
-                    Some(identifier.to_string()),
-                    None,
-                    adapter.quoting(),
-                )?;
+                let relation_of_type = |relation_type: Option<RelationType>| {
+                    crate::relation::do_create_relation(
+                        adapter.adapter_type(),
+                        database.to_string(),
+                        schema.to_string(),
+                        Some(identifier.to_string()),
+                        relation_type,
+                        adapter.quoting(),
+                    )
+                };
+                let temp_relation = relation_of_type(None)?;
+
+                // A node with `schema_origin: local` that asks about its own
+                // relation is answered from its YAML, in an invocation that
+                // executes no SQL: the relation exists and is a table.
+                // `is_incremental()` asks this about `{{ this }}`, so the
+                // branch that reads `{{ this }}` is analyzed with no query.
+                // This comes before the cache: the cache is filled by a
+                // listing of the whole schema, which is a request to the
+                // warehouse.
+                if adapter_impl::matches_current_relation(state, temp_relation.as_ref())
+                    && adapter.renders_local_node_without_sql(state)
+                {
+                    let own_relation = relation_of_type(Some(RelationType::Table))?;
+                    return Ok(RelationObject::new(own_relation.into()).into_value());
+                }
 
                 let maybe_cache_result = if is_replay {
                     None
@@ -2723,19 +2794,34 @@ impl Adapter {
         Ok(Value::from(result?))
     }
 
-    #[tracing::instrument(skip(self), level = "trace")]
-    pub fn get_temp_relation_path(
-        &self,
-        database: &str,
-        identifier: &str,
-        batch_id: &str,
-    ) -> AdapterResult<BTreeMap<String, Value>> {
-        match &self.inner {
-            Typed { adapter, .. } => adapter.get_temp_relation_path(database, identifier, batch_id),
-            Parse(_) => Err(AdapterError::new(
+    #[tracing::instrument(skip_all, level = "trace")]
+    pub fn get_incremental_staging_path(&self, args: &[Value]) -> Result<Value, minijinja::Error> {
+        match self.adapter_type() {
+            AdapterType::DuckDB | AdapterType::MotherDuck => match &self.inner {
+                Typed { adapter, .. } => {
+                    let iter = ArgsIter::new("get_incremental_staging_path", &["relation"], args);
+                    let relation_val = iter.next_arg::<&Value>()?;
+                    let batch_id = iter.next_kwarg::<Option<&str>>("batch_id")?.unwrap_or("");
+                    let relation = downcast_value_to_dyn_base_relation(relation_val)?;
+                    iter.finish()?;
+
+                    Ok(Value::from_object(
+                        adapter.get_incremental_staging_path(&relation, batch_id)?,
+                    ))
+                }
+                Parse(_) => Err(AdapterError::new(
+                    AdapterErrorKind::NotSupported,
+                    "get_incremental_staging_path is not available during parsing",
+                )
+                .into()),
+            },
+            adapter_type => Err(AdapterError::new(
                 AdapterErrorKind::NotSupported,
-                "get_temp_relation_path is not available during parsing",
-            )),
+                format!(
+                    "get_incremental_staging_path is not available for the {adapter_type} adapter"
+                ),
+            )
+            .into()),
         }
     }
 
@@ -3678,29 +3764,6 @@ impl Adapter {
         }
     }
 
-    /// Used internally to attempt executing a Snowflake `use warehouse [name]` statement.
-    ///
-    /// To restore to the warehouse configured in profiles.yml
-    #[tracing::instrument(skip(self), level = "trace")]
-    pub fn restore_warehouse(&self, node_id: &str) -> FsResult<()> {
-        // TODO(jason): Record/replay non-jinja internal calls non-invasively
-        // https://github.com/dbt-labs/fs/issues/7736
-        if let Some(tm) = self.time_machine()
-            && tm.is_replaying()
-        {
-            return Ok(());
-        }
-
-        match &self.inner {
-            Typed { adapter, .. } => {
-                let mut conn = adapter.borrow_tlocal_connection(None, Some(node_id.to_string()))?;
-                adapter.restore_warehouse(&mut conn, node_id, self.cancellation_token.clone())?;
-                Ok(())
-            }
-            Parse(_) => Ok(()),
-        }
-    }
-
     /// Used internally to execute a Redshift `USE <database>` statement, switching the active
     /// database for a cross-database node. Returns the required reset state for the caller to
     /// restore after materialization if `USE` ran. Only valid during runtime for Redshift.
@@ -3753,9 +3816,20 @@ impl Adapter {
         }
     }
 
-    /// Used internally to execute a Redshift `RESET USE` statement.
+    /// Ends a node's work on this thread's connection. Rolls back the transaction the node left
+    /// open, if transactions are managed, then resets the node's `overrides`. Call it when a node or
+    /// one of its materializations finishes, so its locks are not held until the next node on this
+    /// thread.
+    ///
+    /// Then, for Bridge, marks a safe point so the driver may move the connection to a new
+    /// session. The driver clears the mark on the next call, so it must come after the resets.
+    ///
+    /// If a step fails, the session is in an unknown state or the wrong scope, so the thread's
+    /// connection is dropped instead of being left for the next node, and no safe point is
+    /// marked. The fingerprint check in `borrow_tlocal_connection` can't catch this: the
+    /// connection's configuration is unchanged, only its session is wrong.
     #[tracing::instrument(skip(self), level = "trace")]
-    pub fn reset_database(&self, node_id: &str) -> FsResult<()> {
+    pub fn end_node_transaction(&self, node_id: &str, overrides: &[NodeOverride]) -> FsResult<()> {
         // TODO(jason): Record/replay non-jinja internal calls non-invasively
         // https://github.com/dbt-labs/fs/issues/7736
         if let Some(tm) = self.time_machine()
@@ -3763,38 +3837,58 @@ impl Adapter {
         {
             return Ok(());
         }
+        let Typed { adapter, .. } = &self.inner else {
+            return Ok(());
+        };
 
-        match &self.inner {
-            Typed { adapter, .. } => {
-                let mut conn = adapter.borrow_tlocal_connection(None, Some(node_id.to_string()))?;
-                adapter.reset_database(&mut conn, node_id, self.cancellation_token.clone())?;
-                Ok(())
-            }
-            Parse(_) => Ok(()),
+        // The connection is parked again when `rollback_and_reset` returns, unless its guard
+        // discarded it, so the drop and the mark find it in the slot.
+        self.rollback_and_reset(adapter, node_id, overrides)
+            .inspect_err(|_| crate::connection::drop_thread_local_connection())?;
+        if adapter.engine().get_config().use_dbt_cloud_credentials() {
+            crate::connection::mark_parked_connection_safe_point(adapter.adapter_type());
         }
+        Ok(())
     }
 
-    /// Ends the transaction a node left open, if transactions are managed. Call it when the
-    /// node finishes, so its locks are not held until the next node on this thread.
-    #[tracing::instrument(skip(self), level = "trace")]
-    pub fn end_node_transaction(&self, node_id: &str) -> FsResult<()> {
-        if let Some(tm) = self.time_machine()
-            && tm.is_replaying()
-        {
+    fn rollback_and_reset(
+        &self,
+        adapter: &AdapterImpl,
+        node_id: &str,
+        overrides: &[NodeOverride],
+    ) -> FsResult<()> {
+        let has_open_transaction = adapter.has_open_transaction();
+        if !has_open_transaction && overrides.is_empty() {
             return Ok(());
         }
-
-        match &self.inner {
-            Typed { adapter, .. } if adapter.has_open_transaction() => {
-                let mut conn = adapter.borrow_tlocal_connection(None, Some(node_id.to_string()))?;
-                adapter.rollback_open_transaction(
-                    &mut conn,
-                    node_id,
-                    self.cancellation_token.clone(),
-                )
-            }
-            _ => Ok(()),
+        let mut conn = adapter.borrow_tlocal_connection(None, Some(node_id.to_string()))?;
+        let token = &self.cancellation_token;
+        if has_open_transaction {
+            adapter.rollback_open_transaction(&mut conn, node_id, token.clone())?;
         }
+        for target in overrides.iter().copied() {
+            let (result, failure) = match target {
+                NodeOverride::Database => (
+                    adapter.reset_database(&mut conn, node_id, token.clone()),
+                    "reset database context (RESET USE)",
+                ),
+                NodeOverride::Warehouse => (
+                    adapter.restore_warehouse(&mut conn, node_id, token.clone()),
+                    "restore warehouse",
+                ),
+            };
+            result.map_err(|e| {
+                // Keep the code so the task runner sees the run being cancelled.
+                if e.code.is_cancellation() && token.is_cancelled() {
+                    return e;
+                }
+                fs_err!(
+                    ErrorCode::ExecutionError,
+                    "Failed to {failure} for node '{node_id}': {e}"
+                )
+            })?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4216,51 +4310,8 @@ impl Adapter {
                 .map_err(minijinja::Error::from)?),
             // feature_name: str
             "has_feature" => self.has_feature(state, args),
-            "get_temp_relation_path" => {
-                // model: Any, batch_id: str = ""
-                let iter = ArgsIter::new(name, &["relation"], args);
-                let relation_val = iter.next_arg::<&Value>()?;
-                let batch_id = iter.next_kwarg::<Option<&str>>("batch_id")?.unwrap_or("");
-                iter.finish()?;
-                let database = relation_val
-                    .get_attr("database")
-                    .ok()
-                    .and_then(|v| {
-                        if v.is_undefined() || v.is_none() {
-                            None
-                        } else {
-                            v.as_str().map(|s| s.to_owned())
-                        }
-                    })
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        minijinja::Error::new(
-                            minijinja::ErrorKind::InvalidOperation,
-                            "get_temp_relation_path: relation.database is required",
-                        )
-                    })?;
-                let identifier = relation_val
-                    .get_attr("identifier")
-                    .ok()
-                    .and_then(|v| {
-                        if v.is_undefined() || v.is_none() {
-                            None
-                        } else {
-                            v.as_str().map(|s| s.to_owned())
-                        }
-                    })
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        minijinja::Error::new(
-                            minijinja::ErrorKind::InvalidOperation,
-                            "get_temp_relation_path: relation.identifier is required",
-                        )
-                    })?;
-                let path = self
-                    .get_temp_relation_path(&database, &identifier, batch_id)
-                    .map_err(minijinja::Error::from)?;
-                Ok(Value::from_object(path))
-            }
+            // relation: BaseRelation, batch_id: str = ""
+            "get_incremental_staging_path" => self.get_incremental_staging_path(args),
             // major: int, minor: int
             "compare_dbr_version" => self.compare_dbr_version(state, args),
             // config: dict, model: dict, is_incremental: Optional[bool] = False
@@ -4547,17 +4598,84 @@ impl Adapter {
     }
 
     pub fn get_csv_data(&self, table: Arc<AgateTable>) -> Result<Value, minijinja::Error> {
-        let batch = table.original_record_batch();
+        use minijinja_contrib::modules::py_datetime::datetime::{DateTimeState, PyDateTime};
+
+        let format_error = |error| {
+            minijinja::Error::new(
+                minijinja::ErrorKind::InvalidOperation,
+                format!("get_csv_data: failed to format CSV: {error}"),
+            )
+        };
+        let original = table.original_record_batch();
+        let mut fields = original.schema().fields().to_vec();
+        let mut columns = original.columns().to_vec();
+        let mut changed = false;
+        for (index, column) in columns.iter_mut().enumerate() {
+            let arrow_schema::DataType::FixedSizeList(field, 1) = column.data_type() else {
+                continue;
+            };
+            if !matches!(field.data_type(), arrow_schema::DataType::Struct(_))
+                || !(crate::sql_types::snowflake::is_timestamp_ntz(column.data_type()).is_yes()
+                    || crate::sql_types::snowflake::is_timestamp_ltz(column.data_type()).is_yes()
+                    || crate::sql_types::snowflake::is_timestamp_tz(column.data_type()).is_yes())
+            {
+                continue;
+            }
+            // Convert only the datetime column; other nested columns retain CSV's normal rejection.
+            let values = AgateTable::from_record_batch(Arc::new(
+                original.project(&[index]).map_err(format_error)?,
+            ));
+            if values
+                .to_record_batch()
+                .schema()
+                .field(0)
+                .metadata()
+                .get("AGATE:dtype")
+                .map(String::as_str)
+                != Some("DateTime")
+            {
+                continue;
+            }
+            *column = Arc::new(arrow_array::StringArray::from_iter(
+                (0..original.num_rows()).map(|row| {
+                    let value = values.cell(row as isize, 0)?;
+                    let datetime = value.downcast_object_ref::<PyDateTime>()?;
+                    Some(match &datetime.state {
+                        DateTimeState::Naive(datetime) => {
+                            datetime.format("%Y-%m-%dT%H:%M:%S%.f").to_string()
+                        }
+                        DateTimeState::Aware(datetime) => datetime.to_rfc3339(),
+                        DateTimeState::FixedOffset(datetime) => datetime.to_rfc3339(),
+                    })
+                }),
+            ));
+            fields[index] = Arc::new(
+                fields[index]
+                    .as_ref()
+                    .clone()
+                    .with_data_type(arrow_schema::DataType::Utf8),
+            );
+            changed = true;
+        }
+        let batch = if changed {
+            Arc::new(
+                arrow_array::RecordBatch::try_new(
+                    Arc::new(arrow_schema::Schema::new_with_metadata(
+                        fields,
+                        original.schema().metadata().clone(),
+                    )),
+                    columns,
+                )
+                .map_err(format_error)?,
+            )
+        } else {
+            original
+        };
         let mut buf: Vec<u8> = Vec::new();
         let mut writer = arrow::csv::WriterBuilder::new()
             .with_header(false)
             .build(&mut buf);
-        writer.write(&batch).map_err(|e| {
-            minijinja::Error::new(
-                minijinja::ErrorKind::InvalidOperation,
-                format!("get_csv_data: failed to format CSV: {e}"),
-            )
-        })?;
+        writer.write(&batch).map_err(format_error)?;
         drop(writer);
         Ok(Value::from(String::from_utf8_lossy(&buf).into_owned()))
     }

@@ -1,0 +1,29 @@
+# Scenario: Iceberg REST, Horizon, and Glue catalogs configuring table_resolution.
+# Exercises: TABLE_RESOLUTION emission for eager/lazy, plus case and whitespace
+# normalization to DuckDB's canonical lowercase spelling.
+catalogs:
+  - name: rest_eager
+    type: iceberg_rest
+    table_format: iceberg
+    config:
+      duckdb:
+        endpoint: "https://rest.example.com"
+        warehouse: "warehouse_name"
+        secret: "iceberg_secret"
+        table_resolution: "eager"
+  - name: horizon_lazy
+    type: horizon
+    table_format: iceberg
+    config:
+      duckdb:
+        endpoint: "https://horizon.example.com/catalog"
+        warehouse: "horizon_wh"
+        secret: "horizon_secret"
+        table_resolution: "LAZY"
+  - name: glue_trimmed
+    type: glue
+    table_format: iceberg
+    config:
+      duckdb:
+        endpoint_type: "GLUE"
+        table_resolution: " EAGER "

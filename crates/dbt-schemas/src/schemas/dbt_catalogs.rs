@@ -34,6 +34,7 @@ const STORAGE_SERIALIZATION_POLICIES: &[&str] = &["COMPATIBLE", "OPTIMIZED"];
 const DUCKDB_ENDPOINT_TYPES: &[&str] = &["GLUE", "S3_TABLES"];
 const DUCKDB_AUTHORIZATION_TYPES: &[&str] = &["OAUTH2", "SIGV4", "NONE"];
 const DUCKDB_ACCESS_DELEGATION_MODES: &[&str] = &["VENDED_CREDENTIALS", "NONE"];
+const DUCKDB_TABLE_RESOLUTIONS: &[&str] = &["lazy", "eager"];
 const LOCAL_FS_FILE_FORMATS: &[&str] = &["parquet", "csv", "json"];
 // unity only supports delta (with UniForm) or parquet; `hudi` is rejected for
 // unity by `validate_unity_semantics`, so it is excluded here and from the
@@ -253,6 +254,9 @@ const DUCKDB_ICEBERG_FIELDS: &[FieldSpec] = &[
     FieldSpec::string("max_table_staleness").non_empty(),
     FieldSpec::enumerated("authorization_type", DUCKDB_AUTHORIZATION_TYPES),
     FieldSpec::enumerated("access_delegation_mode", DUCKDB_ACCESS_DELEGATION_MODES),
+    FieldSpec::enumerated("table_resolution", DUCKDB_TABLE_RESOLUTIONS).doc(
+        "Controls when Iceberg table column schemas are resolved during catalog scans ('lazy' default, or 'eager'). Requires DuckDB 2.0+.",
+    ),
     FieldSpec::boolean("support_nested_namespaces"),
     FieldSpec::boolean("support_stage_create"),
     FieldSpec::boolean("purge_requested"),
@@ -2959,6 +2963,76 @@ catalogs:
         );
     }
 
+    #[test]
+    fn duckdb_table_resolution_valid() {
+        for mode in ["lazy", "eager", "LAZY", "EAGER"] {
+            let yaml = format!(
+                r#"
+catalogs:
+  - name: res_cat
+    type: iceberg_rest
+    table_format: iceberg
+    config:
+      duckdb:
+        endpoint: "https://example.com"
+        table_resolution: {mode}
+"#
+            );
+            parse_and_validate(&yaml)
+                .unwrap_or_else(|e| panic!("table_resolution={mode} should validate: {e}"));
+        }
+
+        // Accepted on all DuckDB Iceberg REST catalog types (horizon, glue, unity).
+        let multi = r#"
+catalogs:
+  - name: horizon_cat
+    type: horizon
+    table_format: iceberg
+    config:
+      duckdb:
+        endpoint: "https://horizon.example.com"
+        warehouse: "wh"
+        table_resolution: eager
+  - name: glue_cat
+    type: glue
+    table_format: iceberg
+    config:
+      duckdb:
+        endpoint_type: GLUE
+        table_resolution: eager
+  - name: unity_cat
+    type: unity
+    table_format: iceberg
+    config:
+      duckdb:
+        endpoint: "https://unity.example.com"
+        table_resolution: lazy
+"#;
+        parse_and_validate(multi)
+            .expect("table_resolution should validate across horizon, glue, and unity");
+    }
+
+    #[test]
+    fn duckdb_table_resolution_invalid() {
+        let yaml = r#"
+catalogs:
+  - name: res_cat
+    type: iceberg_rest
+    table_format: iceberg
+    config:
+      duckdb:
+        endpoint: "https://example.com"
+        table_resolution: sometimes
+"#;
+        let res = parse_and_validate(yaml);
+        assert!(res.is_err(), "expected error");
+        assert!(
+            format!("{res:?}").contains("table_resolution")
+                && format!("{res:?}").contains("invalid"),
+            "unexpected: {res:?}"
+        );
+    }
+
     // -----------------------------------------------------------------------
     // DuckDB config: full config with all optional keys
     // -----------------------------------------------------------------------
@@ -2981,6 +3055,7 @@ catalogs:
         max_table_staleness: "10 minutes"
         authorization_type: OAUTH2
         access_delegation_mode: VENDED_CREDENTIALS
+        table_resolution: eager
         support_nested_namespaces: true
         support_stage_create: false
         purge_requested: true

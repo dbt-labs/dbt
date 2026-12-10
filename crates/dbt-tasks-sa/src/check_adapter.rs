@@ -210,8 +210,8 @@ pub fn open_metadata_adapter(
 /// wrote, including the runtime tables, while a check runs before any of that exists and would
 /// read an empty table as a pass.
 ///
-/// `injected tables` are the tables that the build adds to the information schema: the ones whose
-/// flag is on get a view too.
+/// `tables` are the injected tables: the ones that are on get a view too. `dbt show --info`
+/// gives the ones that a feature has written rows for.
 pub fn open_epoch_adapter(
     metadata_dir: &Path,
     tables: &[ResolvedInjectedTable<'_>],

@@ -409,7 +409,7 @@ fn project_flags_warn_error(flags: &Value) -> Option<bool> {
     project_flags_get_value(flags, "warn_error").and_then(Value::as_bool)
 }
 
-fn project_flags_warn_error_options(flags: &Value) -> Option<WarnErrorOptions> {
+pub fn project_flags_warn_error_options(flags: &Value) -> Option<WarnErrorOptions> {
     project_flags_get_value(flags, "warn_error_options").map(WarnErrorOptions::from_yaml_value)
 }
 

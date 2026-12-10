@@ -141,6 +141,23 @@ impl AgateTable {
         self.repr.cell(row_idx, col_idx)
     }
 
+    /// A datetime cell as a UTC instant. Naive datetimes are treated as UTC.
+    pub fn timestamp(
+        &self,
+        row_idx: isize,
+        col_idx: isize,
+    ) -> Option<chrono::DateTime<chrono::Utc>> {
+        use minijinja_contrib::modules::py_datetime::datetime::{DateTimeState, PyDateTime};
+
+        let value = self.cell(row_idx, col_idx)?;
+        let datetime = value.downcast_object_ref::<PyDateTime>()?;
+        Some(match &datetime.state {
+            DateTimeState::Naive(datetime) => datetime.and_utc(),
+            DateTimeState::Aware(datetime) => datetime.with_timezone(&chrono::Utc),
+            DateTimeState::FixedOffset(datetime) => datetime.with_timezone(&chrono::Utc),
+        })
+    }
+
     // Columns ----------------------------------------------------------------
 
     /// Get the number of columns.

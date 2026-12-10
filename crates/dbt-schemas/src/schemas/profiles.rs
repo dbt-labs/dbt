@@ -328,6 +328,9 @@ impl DbConfig {
                 "method",
                 "organization",
                 "fivetran_auth_url",
+                "connect_retries",
+                "query_retries",
+                "retries",
             ],
             // Adapter types with no `DbConfig` variant, so nothing to display.
             AdapterType::Athena
@@ -975,7 +978,7 @@ pub struct PostgresDbConfig {
     pub method: Option<String>,
     pub host: Option<String>, // Setting as Option but required as of dbt 1.7.1
     pub user: Option<String>, // Setting as Option but required as of dbt 1.7.1
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", alias = "pass")]
     pub password: Option<String>,
 }
 
@@ -1292,6 +1295,17 @@ pub struct LakeComputeConfig {
     /// BigQuery connection, in `project.location.connection_id` form.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bigquery_connection: Option<String>,
+    /// How many times opening a connection that fails with a transient error is
+    /// retried. Default: `retries`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connect_retries: Option<i64>,
+    /// How many times a query that fails with a transient error is retried.
+    /// Default: `retries`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query_retries: Option<i64>,
+    /// Default of `connect_retries` and `query_retries`. Default: 5.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retries: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1792,7 +1806,7 @@ pub struct ClickHouseDbConfig {
 #[merge(strategy = merge_strategies_extend::overwrite_option)]
 #[serde(rename_all = "snake_case")]
 pub struct MotherDuckDbConfig {
-    /// Optional explicit endpoint. Without it the driver derives the hostname
+    /// Optional explicit server host. Without it the driver derives the hostname
     /// from `region`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
@@ -1811,6 +1825,8 @@ pub struct MotherDuckDbConfig {
     pub sslrootcert: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connect_timeout: Option<StringOrInteger>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings: Option<HashMap<String, YmlValue>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub threads: Option<StringOrInteger>,
     /// MotherDuck region. Required even with `host`: tokens are keyed by
@@ -2738,6 +2754,22 @@ validate_connection: false
             Some("oauth")
         );
         assert!(mapping.get("roles").is_some());
+    }
+
+    #[test]
+    fn postgres_profile_pass_alias_maps_to_password() {
+        let config: DbConfig =
+            dbt_yaml::from_str("type: postgres\nhost: h\nuser: u\npass: secret\n").unwrap();
+        let DbConfig::Postgres(ref p) = config else {
+            panic!("Expected Postgres config");
+        };
+        assert_eq!(p.password.as_deref(), Some("secret"));
+        let mapping = config.to_mapping().unwrap();
+        assert_eq!(
+            mapping.get("password").and_then(YmlValue::as_str),
+            Some("secret")
+        );
+        assert!(mapping.get("pass").is_none());
     }
 
     #[test]

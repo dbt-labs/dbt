@@ -613,6 +613,15 @@ impl serde::Serialize for NodeAdapterResponse {
         if !self.extra.is_empty() {
             len += 1;
         }
+        if self.bytes_processed.is_some() {
+            len += 1;
+        }
+        if self.bytes_billed.is_some() {
+            len += 1;
+        }
+        if self.slot_ms.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("v1.public.events.fusion.node.NodeAdapterResponse", len)?;
         if let Some(v) = self.query_id.as_ref() {
             struct_ser.serialize_field("query_id", v)?;
@@ -622,6 +631,21 @@ impl serde::Serialize for NodeAdapterResponse {
         }
         if !self.extra.is_empty() {
             struct_ser.serialize_field("extra", &self.extra)?;
+        }
+        if let Some(v) = self.bytes_processed.as_ref() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("bytes_processed", ToString::to_string(&v).as_str())?;
+        }
+        if let Some(v) = self.bytes_billed.as_ref() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("bytes_billed", ToString::to_string(&v).as_str())?;
+        }
+        if let Some(v) = self.slot_ms.as_ref() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("slot_ms", ToString::to_string(&v).as_str())?;
         }
         struct_ser.end()
     }
@@ -637,6 +661,12 @@ impl<'de> serde::Deserialize<'de> for NodeAdapterResponse {
             "queryId",
             "code",
             "extra",
+            "bytes_processed",
+            "bytesProcessed",
+            "bytes_billed",
+            "bytesBilled",
+            "slot_ms",
+            "slotMs",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -644,6 +674,9 @@ impl<'de> serde::Deserialize<'de> for NodeAdapterResponse {
             QueryId,
             Code,
             Extra,
+            BytesProcessed,
+            BytesBilled,
+            SlotMs,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -669,6 +702,9 @@ impl<'de> serde::Deserialize<'de> for NodeAdapterResponse {
                             "queryId" | "query_id" => Ok(GeneratedField::QueryId),
                             "code" => Ok(GeneratedField::Code),
                             "extra" => Ok(GeneratedField::Extra),
+                            "bytesProcessed" | "bytes_processed" => Ok(GeneratedField::BytesProcessed),
+                            "bytesBilled" | "bytes_billed" => Ok(GeneratedField::BytesBilled),
+                            "slotMs" | "slot_ms" => Ok(GeneratedField::SlotMs),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -691,6 +727,9 @@ impl<'de> serde::Deserialize<'de> for NodeAdapterResponse {
                 let mut query_id__ = None;
                 let mut code__ = None;
                 let mut extra__ = None;
+                let mut bytes_processed__ = None;
+                let mut bytes_billed__ = None;
+                let mut slot_ms__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::QueryId => {
@@ -713,6 +752,30 @@ impl<'de> serde::Deserialize<'de> for NodeAdapterResponse {
                                 map_.next_value::<std::collections::BTreeMap<_, _>>()?
                             );
                         }
+                        GeneratedField::BytesProcessed => {
+                            if bytes_processed__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("bytesProcessed"));
+                            }
+                            bytes_processed__ = 
+                                map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
+                            ;
+                        }
+                        GeneratedField::BytesBilled => {
+                            if bytes_billed__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("bytesBilled"));
+                            }
+                            bytes_billed__ = 
+                                map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
+                            ;
+                        }
+                        GeneratedField::SlotMs => {
+                            if slot_ms__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("slotMs"));
+                            }
+                            slot_ms__ = 
+                                map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
+                            ;
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -722,6 +785,9 @@ impl<'de> serde::Deserialize<'de> for NodeAdapterResponse {
                     query_id: query_id__,
                     code: code__,
                     extra: extra__.unwrap_or_default(),
+                    bytes_processed: bytes_processed__,
+                    bytes_billed: bytes_billed__,
+                    slot_ms: slot_ms__,
                 })
             }
         }
@@ -1252,6 +1318,39 @@ impl serde::Serialize for NodeEvaluated {
         if self.catalog_type.is_some() {
             len += 1;
         }
+        if self.group.is_some() {
+            len += 1;
+        }
+        if self.adapter.is_some() {
+            len += 1;
+        }
+        if self.incremental_strategy.is_some() {
+            len += 1;
+        }
+        if self.snapshot_strategy.is_some() {
+            len += 1;
+        }
+        if self.language.is_some() {
+            len += 1;
+        }
+        if self.contract_enforced.is_some() {
+            len += 1;
+        }
+        if self.access.is_some() {
+            len += 1;
+        }
+        if self.versioned.is_some() {
+            len += 1;
+        }
+        if self.table_format.is_some() {
+            len += 1;
+        }
+        if self.catalog_name.is_some() {
+            len += 1;
+        }
+        if self.static_analysis.is_some() {
+            len += 1;
+        }
         if self.node_outcome_detail.is_some() {
             len += 1;
         }
@@ -1351,6 +1450,45 @@ impl serde::Serialize for NodeEvaluated {
         if let Some(v) = self.catalog_type.as_ref() {
             struct_ser.serialize_field("catalog_type", v)?;
         }
+        if let Some(v) = self.group.as_ref() {
+            struct_ser.serialize_field("group", v)?;
+        }
+        if let Some(v) = self.adapter.as_ref() {
+            struct_ser.serialize_field("adapter", v)?;
+        }
+        if let Some(v) = self.incremental_strategy.as_ref() {
+            struct_ser.serialize_field("incremental_strategy", v)?;
+        }
+        if let Some(v) = self.snapshot_strategy.as_ref() {
+            struct_ser.serialize_field("snapshot_strategy", v)?;
+        }
+        if let Some(v) = self.language.as_ref() {
+            let v = NodeLanguage::try_from(*v)
+                .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", *v)))?;
+            struct_ser.serialize_field("language", &v)?;
+        }
+        if let Some(v) = self.contract_enforced.as_ref() {
+            struct_ser.serialize_field("contract_enforced", v)?;
+        }
+        if let Some(v) = self.access.as_ref() {
+            let v = NodeAccess::try_from(*v)
+                .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", *v)))?;
+            struct_ser.serialize_field("access", &v)?;
+        }
+        if let Some(v) = self.versioned.as_ref() {
+            struct_ser.serialize_field("versioned", v)?;
+        }
+        if let Some(v) = self.table_format.as_ref() {
+            struct_ser.serialize_field("table_format", v)?;
+        }
+        if let Some(v) = self.catalog_name.as_ref() {
+            struct_ser.serialize_field("catalog_name", v)?;
+        }
+        if let Some(v) = self.static_analysis.as_ref() {
+            let v = NodeStaticAnalysis::try_from(*v)
+                .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", *v)))?;
+            struct_ser.serialize_field("static_analysis", &v)?;
+        }
         if let Some(v) = self.node_outcome_detail.as_ref() {
             match v {
                 node_evaluated::NodeOutcomeDetail::NodeCacheDetail(v) => {
@@ -1424,6 +1562,23 @@ impl<'de> serde::Deserialize<'de> for NodeEvaluated {
             "computeMode",
             "catalog_type",
             "catalogType",
+            "group",
+            "adapter",
+            "incremental_strategy",
+            "incrementalStrategy",
+            "snapshot_strategy",
+            "snapshotStrategy",
+            "language",
+            "contract_enforced",
+            "contractEnforced",
+            "access",
+            "versioned",
+            "table_format",
+            "tableFormat",
+            "catalog_name",
+            "catalogName",
+            "static_analysis",
+            "staticAnalysis",
             "node_cache_detail",
             "nodeCacheDetail",
             "node_test_detail",
@@ -1463,6 +1618,17 @@ impl<'de> serde::Deserialize<'de> for NodeEvaluated {
             AdapterResponse,
             ComputeMode,
             CatalogType,
+            Group,
+            Adapter,
+            IncrementalStrategy,
+            SnapshotStrategy,
+            Language,
+            ContractEnforced,
+            Access,
+            Versioned,
+            TableFormat,
+            CatalogName,
+            StaticAnalysis,
             NodeCacheDetail,
             NodeTestDetail,
             NodeFreshnessOutcome,
@@ -1515,6 +1681,17 @@ impl<'de> serde::Deserialize<'de> for NodeEvaluated {
                             "adapterResponse" | "adapter_response" => Ok(GeneratedField::AdapterResponse),
                             "computeMode" | "compute_mode" => Ok(GeneratedField::ComputeMode),
                             "catalogType" | "catalog_type" => Ok(GeneratedField::CatalogType),
+                            "group" => Ok(GeneratedField::Group),
+                            "adapter" => Ok(GeneratedField::Adapter),
+                            "incrementalStrategy" | "incremental_strategy" => Ok(GeneratedField::IncrementalStrategy),
+                            "snapshotStrategy" | "snapshot_strategy" => Ok(GeneratedField::SnapshotStrategy),
+                            "language" => Ok(GeneratedField::Language),
+                            "contractEnforced" | "contract_enforced" => Ok(GeneratedField::ContractEnforced),
+                            "access" => Ok(GeneratedField::Access),
+                            "versioned" => Ok(GeneratedField::Versioned),
+                            "tableFormat" | "table_format" => Ok(GeneratedField::TableFormat),
+                            "catalogName" | "catalog_name" => Ok(GeneratedField::CatalogName),
+                            "staticAnalysis" | "static_analysis" => Ok(GeneratedField::StaticAnalysis),
                             "nodeCacheDetail" | "node_cache_detail" => Ok(GeneratedField::NodeCacheDetail),
                             "nodeTestDetail" | "node_test_detail" => Ok(GeneratedField::NodeTestDetail),
                             "nodeFreshnessOutcome" | "node_freshness_outcome" => Ok(GeneratedField::NodeFreshnessOutcome),
@@ -1564,6 +1741,17 @@ impl<'de> serde::Deserialize<'de> for NodeEvaluated {
                 let mut adapter_response__ = None;
                 let mut compute_mode__ = None;
                 let mut catalog_type__ = None;
+                let mut group__ = None;
+                let mut adapter__ = None;
+                let mut incremental_strategy__ = None;
+                let mut snapshot_strategy__ = None;
+                let mut language__ = None;
+                let mut contract_enforced__ = None;
+                let mut access__ = None;
+                let mut versioned__ = None;
+                let mut table_format__ = None;
+                let mut catalog_name__ = None;
+                let mut static_analysis__ = None;
                 let mut node_outcome_detail__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
@@ -1725,6 +1913,72 @@ impl<'de> serde::Deserialize<'de> for NodeEvaluated {
                             }
                             catalog_type__ = map_.next_value()?;
                         }
+                        GeneratedField::Group => {
+                            if group__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("group"));
+                            }
+                            group__ = map_.next_value()?;
+                        }
+                        GeneratedField::Adapter => {
+                            if adapter__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("adapter"));
+                            }
+                            adapter__ = map_.next_value()?;
+                        }
+                        GeneratedField::IncrementalStrategy => {
+                            if incremental_strategy__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("incrementalStrategy"));
+                            }
+                            incremental_strategy__ = map_.next_value()?;
+                        }
+                        GeneratedField::SnapshotStrategy => {
+                            if snapshot_strategy__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("snapshotStrategy"));
+                            }
+                            snapshot_strategy__ = map_.next_value()?;
+                        }
+                        GeneratedField::Language => {
+                            if language__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("language"));
+                            }
+                            language__ = map_.next_value::<::std::option::Option<NodeLanguage>>()?.map(|x| x as i32);
+                        }
+                        GeneratedField::ContractEnforced => {
+                            if contract_enforced__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("contractEnforced"));
+                            }
+                            contract_enforced__ = map_.next_value()?;
+                        }
+                        GeneratedField::Access => {
+                            if access__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("access"));
+                            }
+                            access__ = map_.next_value::<::std::option::Option<NodeAccess>>()?.map(|x| x as i32);
+                        }
+                        GeneratedField::Versioned => {
+                            if versioned__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("versioned"));
+                            }
+                            versioned__ = map_.next_value()?;
+                        }
+                        GeneratedField::TableFormat => {
+                            if table_format__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("tableFormat"));
+                            }
+                            table_format__ = map_.next_value()?;
+                        }
+                        GeneratedField::CatalogName => {
+                            if catalog_name__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("catalogName"));
+                            }
+                            catalog_name__ = map_.next_value()?;
+                        }
+                        GeneratedField::StaticAnalysis => {
+                            if static_analysis__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("staticAnalysis"));
+                            }
+                            static_analysis__ = map_.next_value::<::std::option::Option<NodeStaticAnalysis>>()?.map(|x| x as i32);
+                        }
                         GeneratedField::NodeCacheDetail => {
                             if node_outcome_detail__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("nodeCacheDetail"));
@@ -1791,6 +2045,17 @@ impl<'de> serde::Deserialize<'de> for NodeEvaluated {
                     adapter_response: adapter_response__,
                     compute_mode: compute_mode__,
                     catalog_type: catalog_type__,
+                    group: group__,
+                    adapter: adapter__,
+                    incremental_strategy: incremental_strategy__,
+                    snapshot_strategy: snapshot_strategy__,
+                    language: language__,
+                    contract_enforced: contract_enforced__,
+                    access: access__,
+                    versioned: versioned__,
+                    table_format: table_format__,
+                    catalog_name: catalog_name__,
+                    static_analysis: static_analysis__,
                     node_outcome_detail: node_outcome_detail__,
                 })
             }
@@ -2300,6 +2565,9 @@ impl serde::Serialize for NodeProcessed {
         if self.catalog_name.is_some() {
             len += 1;
         }
+        if self.on_default_adapter.is_some() {
+            len += 1;
+        }
         if self.node_outcome_detail.is_some() {
             len += 1;
         }
@@ -2450,6 +2718,9 @@ impl serde::Serialize for NodeProcessed {
         if let Some(v) = self.catalog_name.as_ref() {
             struct_ser.serialize_field("catalog_name", v)?;
         }
+        if let Some(v) = self.on_default_adapter.as_ref() {
+            struct_ser.serialize_field("on_default_adapter", v)?;
+        }
         if let Some(v) = self.node_outcome_detail.as_ref() {
             match v {
                 node_processed::NodeOutcomeDetail::NodeCacheDetail(v) => {
@@ -2549,6 +2820,8 @@ impl<'de> serde::Deserialize<'de> for NodeProcessed {
             "tableFormat",
             "catalog_name",
             "catalogName",
+            "on_default_adapter",
+            "onDefaultAdapter",
             "node_cache_detail",
             "nodeCacheDetail",
             "node_test_detail",
@@ -2603,6 +2876,7 @@ impl<'de> serde::Deserialize<'de> for NodeProcessed {
             Versioned,
             TableFormat,
             CatalogName,
+            OnDefaultAdapter,
             NodeCacheDetail,
             NodeTestDetail,
             NodeFreshnessOutcome,
@@ -2670,6 +2944,7 @@ impl<'de> serde::Deserialize<'de> for NodeProcessed {
                             "versioned" => Ok(GeneratedField::Versioned),
                             "tableFormat" | "table_format" => Ok(GeneratedField::TableFormat),
                             "catalogName" | "catalog_name" => Ok(GeneratedField::CatalogName),
+                            "onDefaultAdapter" | "on_default_adapter" => Ok(GeneratedField::OnDefaultAdapter),
                             "nodeCacheDetail" | "node_cache_detail" => Ok(GeneratedField::NodeCacheDetail),
                             "nodeTestDetail" | "node_test_detail" => Ok(GeneratedField::NodeTestDetail),
                             "nodeFreshnessOutcome" | "node_freshness_outcome" => Ok(GeneratedField::NodeFreshnessOutcome),
@@ -2734,6 +3009,7 @@ impl<'de> serde::Deserialize<'de> for NodeProcessed {
                 let mut versioned__ = None;
                 let mut table_format__ = None;
                 let mut catalog_name__ = None;
+                let mut on_default_adapter__ = None;
                 let mut node_outcome_detail__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
@@ -2991,6 +3267,12 @@ impl<'de> serde::Deserialize<'de> for NodeProcessed {
                             }
                             catalog_name__ = map_.next_value()?;
                         }
+                        GeneratedField::OnDefaultAdapter => {
+                            if on_default_adapter__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("onDefaultAdapter"));
+                            }
+                            on_default_adapter__ = map_.next_value()?;
+                        }
                         GeneratedField::NodeCacheDetail => {
                             if node_outcome_detail__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("nodeCacheDetail"));
@@ -3072,6 +3354,7 @@ impl<'de> serde::Deserialize<'de> for NodeProcessed {
                     versioned: versioned__,
                     table_format: table_format__,
                     catalog_name: catalog_name__,
+                    on_default_adapter: on_default_adapter__,
                     node_outcome_detail: node_outcome_detail__,
                 })
             }
@@ -3259,6 +3542,86 @@ impl<'de> serde::Deserialize<'de> for NodeSkipUpstreamDetail {
             }
         }
         deserializer.deserialize_struct("v1.public.events.fusion.node.NodeSkipUpstreamDetail", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for NodeStaticAnalysis {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let variant = match self {
+            Self::Unspecified => "NODE_STATIC_ANALYSIS_UNSPECIFIED",
+            Self::Off => "NODE_STATIC_ANALYSIS_OFF",
+            Self::Baseline => "NODE_STATIC_ANALYSIS_BASELINE",
+            Self::Strict => "NODE_STATIC_ANALYSIS_STRICT",
+            Self::Unsafe => "NODE_STATIC_ANALYSIS_UNSAFE",
+        };
+        serializer.serialize_str(variant)
+    }
+}
+impl<'de> serde::Deserialize<'de> for NodeStaticAnalysis {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "NODE_STATIC_ANALYSIS_UNSPECIFIED",
+            "NODE_STATIC_ANALYSIS_OFF",
+            "NODE_STATIC_ANALYSIS_BASELINE",
+            "NODE_STATIC_ANALYSIS_STRICT",
+            "NODE_STATIC_ANALYSIS_UNSAFE",
+        ];
+
+        struct GeneratedVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = NodeStaticAnalysis;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(formatter, "expected one of: {:?}", &FIELDS)
+            }
+
+            fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                i32::try_from(v)
+                    .ok()
+                    .and_then(|x| x.try_into().ok())
+                    .ok_or_else(|| {
+                        serde::de::Error::invalid_value(serde::de::Unexpected::Signed(v), &self)
+                    })
+            }
+
+            fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                i32::try_from(v)
+                    .ok()
+                    .and_then(|x| x.try_into().ok())
+                    .ok_or_else(|| {
+                        serde::de::Error::invalid_value(serde::de::Unexpected::Unsigned(v), &self)
+                    })
+            }
+
+            fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                match value {
+                    "NODE_STATIC_ANALYSIS_UNSPECIFIED" => Ok(NodeStaticAnalysis::Unspecified),
+                    "NODE_STATIC_ANALYSIS_OFF" => Ok(NodeStaticAnalysis::Off),
+                    "NODE_STATIC_ANALYSIS_BASELINE" => Ok(NodeStaticAnalysis::Baseline),
+                    "NODE_STATIC_ANALYSIS_STRICT" => Ok(NodeStaticAnalysis::Strict),
+                    "NODE_STATIC_ANALYSIS_UNSAFE" => Ok(NodeStaticAnalysis::Unsafe),
+                    _ => Err(serde::de::Error::unknown_variant(value, FIELDS)),
+                }
+            }
+        }
+        deserializer.deserialize_any(GeneratedVisitor)
     }
 }
 impl serde::Serialize for NodeType {

@@ -18,6 +18,8 @@ use minijinja::{
     value::{Enumerator, Object},
 };
 
+use crate::phases::utils::probe_static_analysis_config_read;
+
 /// A struct that represents a compile time config object to be used during compile time
 #[derive(Debug, Clone)]
 pub struct CompileConfig {
@@ -70,6 +72,7 @@ impl Object for CompileConfig {
             "get" => {
                 let mut args = ArgParser::new(args, None);
                 let name: String = args.get("name")?;
+                probe_static_analysis_config_read(&name);
                 let default = args
                     .get_optional::<Value>("default")
                     .unwrap_or_else(|| Value::from(None::<Option<String>>));
@@ -133,6 +136,7 @@ impl Object for CompileConfig {
             "require" => {
                 let mut args = ArgParser::new(args, None);
                 let name: String = args.get("name")?;
+                probe_static_analysis_config_read(&name);
 
                 // First, try to get the value from config.<key>
                 match self.config.read_sync(&name, |_, value| value.clone()) {
@@ -279,5 +283,78 @@ impl Object for CompileConfig {
                 format!("Unknown method on compile config: {name}"),
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dbt_common::tracing::dbt_metrics::{FusionMetricKey, NamedProbe};
+    use dbt_tracing::{
+        TelemetryOutputFlags,
+        emit::create_root_info_span,
+        init::create_tracing_subcriber_with_layer,
+        metrics::get_metric,
+        test_support::mocks::{MockDynSpanEvent, test_data_layer},
+    };
+    use minijinja::Environment;
+
+    fn config() -> CompileConfig {
+        let config = SccHashMap::default();
+        for (key, value) in [("static_analysis", "strict"), ("materialized", "view")] {
+            config.upsert_sync(key.to_string(), Value::from(value));
+        }
+        CompileConfig {
+            config: Arc::new(config),
+            valid_keys: HashSet::new(),
+        }
+    }
+
+    /// Renders the template under a root span and reads the probe counter.
+    fn static_analysis_reads(template: &str) -> u64 {
+        let subscriber = create_tracing_subcriber_with_layer(
+            tracing::level_filters::LevelFilter::TRACE,
+            test_data_layer(1, None, false, std::iter::empty(), std::iter::empty()),
+            &[],
+        )
+        .expect("test tracing subscriber should be valid");
+        // Metrics are stored on the root span, so run inside one.
+        tracing::subscriber::with_default(subscriber, || {
+            let _root = create_root_info_span(MockDynSpanEvent {
+                name: "root".to_string(),
+                flags: TelemetryOutputFlags::ALL,
+                ..Default::default()
+            })
+            .entered();
+            let context = BTreeMap::from([("config", Value::from_object(config()))]);
+            Environment::new()
+                .render_str(template, context, &[])
+                .expect("template should render");
+            get_metric(FusionMetricKey::CompatibilityProbe(
+                NamedProbe::StaticAnalysisConfigRead.into(),
+            ))
+        })
+    }
+
+    #[test]
+    fn probe_counts_each_get_and_require_of_static_analysis() {
+        assert_eq!(
+            static_analysis_reads(
+                "{{ config.get('static_analysis') }}\
+                 {{ config.get('static_analysis', 'off') }}\
+                 {{ config.require('static_analysis') }}"
+            ),
+            3
+        );
+    }
+
+    #[test]
+    fn probe_ignores_other_keys() {
+        assert_eq!(
+            static_analysis_reads(
+                "{{ config.get('materialized') }}{{ config.require('materialized') }}"
+            ),
+            0
+        );
     }
 }

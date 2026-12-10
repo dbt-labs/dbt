@@ -1,6 +1,4 @@
 use crate::schemas::dbt_catalogs::catalogs_json_schema;
-use crate::schemas::dbt_cloud::DbtCloudConfig;
-use crate::schemas::packages::DbtPackages;
 use crate::schemas::profiles::DbtProfiles;
 use crate::schemas::project::DbtProject;
 use crate::schemas::project::{
@@ -14,6 +12,8 @@ use dbt_common::err;
 use dbt_common::io_args::EvalArgs;
 use dbt_common::io_args::JsonSchemaTypes;
 use dbt_common::tracing::dbt_emit::println;
+use dbt_schemas_core::dbt_cloud::DbtCloudConfig;
+use dbt_schemas_core::packages::DbtPackages;
 use dbt_telemetry::NodeType;
 use dbt_tracing::TelemetryRecord;
 

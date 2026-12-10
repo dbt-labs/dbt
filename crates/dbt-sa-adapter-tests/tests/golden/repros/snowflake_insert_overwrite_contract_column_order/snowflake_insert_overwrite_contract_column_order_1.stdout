@@ -4,7 +4,7 @@
    Parsing models/orders.sql
  Rendering models/orders.sql
    Running models/orders.sql
- Succeeded model snowflake_insert_overwrite_contract_column_order.orders (incremental) [1 of 1 in duration]
+ Succeeded model snowflake_insert_overwrite_contract_column_order.orders (incremental) [1 of 1 in duration, 1 row]
 ==================== Execution Summary =====================
 Finished 'run' successfully for target 'snowflake' [duration]
 Processed: 1 model
