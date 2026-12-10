@@ -181,7 +181,7 @@ mod tests {
         });
     }
 
-    /// A `run-operation` binds `model` to its macro: its queries keep no node id, as before.
+    /// A `run-operation` binds `model` to its macro: its queries carry no node id.
     #[test]
     fn a_macro_bound_to_model_is_not_a_node() {
         let model = BTreeMap::from([
