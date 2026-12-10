@@ -487,6 +487,7 @@ impl ReplaceIfNone for crate::schemas::properties::model_properties::ModelFreshn
 // Config-internal types
 impl ReplaceIfNone for crate::schemas::project::configs::check_config::SelectionFilterOn {}
 impl ReplaceIfNone for crate::schemas::project::configs::function_config::FunctionSnowflakeConfig {}
+impl ReplaceIfNone for crate::schemas::project::configs::model_config::ModelSnowflakeConfig {}
 impl ReplaceIfNone for crate::schemas::project::configs::model_config::DataLakeObjectCategory {}
 impl ReplaceIfNone for crate::schemas::project::configs::model_config::LatestVersionPointer {}
 impl ReplaceIfNone for crate::schemas::project::configs::saved_query_config::ExportConfigExportAs {}

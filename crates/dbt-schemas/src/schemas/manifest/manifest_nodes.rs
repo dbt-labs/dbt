@@ -26,7 +26,7 @@ use crate::schemas::dbt_column::Granularity;
 use crate::schemas::project::configs::common::{
     LazyDefault, LazyWarehouseSpecificNodeConfig, SharedDefault, WarehouseSpecificNodeConfig,
 };
-use crate::schemas::project::configs::model_config::LatestVersionPointer;
+use crate::schemas::project::configs::model_config::{LatestVersionPointer, ModelSnowflakeConfig};
 use crate::schemas::properties::{ModelFreshness, ModelState};
 
 use crate::schemas::serde::{bool_or_string_bool, string_or_number_to_string};
@@ -989,6 +989,8 @@ pub struct ManifestModelConfig {
     pub merge_update_columns: Option<StringOrArrayOfStrings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub merge_exclude_columns: Option<StringOrArrayOfStrings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snowflake: Option<ModelSnowflakeConfig>,
     #[serde(
         default,
         serialize_with = "crate::schemas::serde::serialize_none_as_default"
@@ -1284,6 +1286,7 @@ impl From<ModelConfig> for ManifestModelConfig {
             concurrent_batches: config.concurrent_batches,
             merge_update_columns: config.merge_update_columns,
             merge_exclude_columns: config.merge_exclude_columns,
+            snowflake: config.snowflake,
             access: config.access,
             table_format: config.table_format,
             static_analysis: config.static_analysis,
@@ -1378,6 +1381,7 @@ impl From<ManifestModelConfig> for ModelConfig {
             concurrent_batches: config.concurrent_batches,
             merge_update_columns: config.merge_update_columns,
             merge_exclude_columns: config.merge_exclude_columns,
+            snowflake: config.snowflake,
             access: config.access,
             table_format: config.table_format,
             static_analysis: config.static_analysis,
