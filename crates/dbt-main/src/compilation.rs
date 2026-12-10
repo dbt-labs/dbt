@@ -82,7 +82,8 @@ use dbt_common::{
     io_utils::{checkpoint_error_count_maybe_exit, checkpoint_maybe_exit},
     path::DbtPath,
     tracing::dbt_emit::{
-        emit_info_progress_message, emit_warn_log_from_fs_error, emit_warn_log_message,
+        emit_error_log_from_fs_error, emit_info_progress_message, emit_warn_log_from_fs_error,
+        emit_warn_log_message,
     },
     tracing::emit::emit_info_event,
 };
@@ -2164,45 +2165,8 @@ impl DbtProjectCompilation {
                     adapter_store.run_adapter_type(),
                 )?;
 
-            // Macro path returns the macro author's `return` value (any `Value`,
-            // stringified for display); inline-SQL path returns the Phase 1 rendered
-            // SQL string.
-            let (display_text, show_label, stat_name) =
-                if let Some(inline_sql) = arg.macro_sql.as_deref() {
-                    let rendered = run_operation_inline_sql(
-                        inline_sql,
-                        &resolved_state,
-                        &jinja_env,
-                        &base_context,
-                        &arg.io,
-                    )
-                    .await?;
-                    let unique_id = format!(
-                        "sql_operation.{}.{INLINE_SQL_NAME}",
-                        resolved_state.root_project_name
-                    );
-                    (rendered, "Inline SQL rendered", unique_id)
-                } else {
-                    // Clap guarantees exactly one of <MACRO> or --sql is set.
-                    let macro_name = arg.macro_name.as_deref().expect(
-                        "run-operation requires <MACRO> when --sql is absent (enforced by clap)",
-                    );
-                    let result = run_operation(
-                        macro_name,
-                        &arg.macro_args,
-                        &resolved_state,
-                        &jinja_env,
-                        &base_context,
-                    )
-                    .await?;
-                    (result.to_string(), "Macro result", macro_name.to_string())
-                };
-
-            let stat = Stat::new(stat_name, start, None, NodeStatus::Succeeded, None, 1);
-
-            if arg.io.should_show(ShowOptions::Data) {
-                emit_info_event(ShowResult::new_text(display_text, "data", show_label), None);
-            }
+            let stat =
+                run_operation_stat(arg, &resolved_state, &jinja_env, &base_context, start).await;
 
             let run_stats = Stats {
                 stats: vec![stat],
@@ -2536,6 +2500,74 @@ impl CompiledProject for DbtProjectCompilation {
     fn into_any_arc(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
         self
     }
+}
+
+/// Runs the `run-operation` macro or inline SQL, shows its output, and returns its one result.
+///
+/// A failure is logged and recorded in the result instead of returned. Returning it would skip
+/// this result, and the caller would then mark every selected node as a compilation error. The
+/// result carries the error text, as a failed node's result does.
+async fn run_operation_stat(
+    arg: &EvalArgs,
+    resolved_state: &Arc<ResolverState>,
+    jinja_env: &Arc<JinjaEnv>,
+    base_context: &Arc<BTreeMap<String, minijinja::Value>>,
+    start: SystemTime,
+) -> Stat {
+    // Clap guarantees exactly one of <MACRO> or --sql is set.
+    let macro_name = arg.macro_name.as_deref();
+
+    // Chosen up front so a failure reports under the same id as a success.
+    let (unique_id, show_label) = if let Some(macro_name) = macro_name {
+        (macro_name.to_string(), "Macro result")
+    } else {
+        (
+            format!(
+                "sql_operation.{}.{INLINE_SQL_NAME}",
+                resolved_state.root_project_name
+            ),
+            "Inline SQL rendered",
+        )
+    };
+
+    // Macro path returns the macro author's `return` value (any `Value`, stringified for
+    // display); inline-SQL path returns the Phase 1 rendered SQL string.
+    let rendered = if let Some(macro_name) = macro_name {
+        run_operation(
+            macro_name,
+            &arg.macro_args,
+            resolved_state,
+            jinja_env,
+            base_context,
+        )
+        .await
+        .map(|result| result.to_string())
+    } else {
+        let inline_sql = arg
+            .macro_sql
+            .as_deref()
+            .expect("run-operation requires --sql when <MACRO> is absent (enforced by clap)");
+        run_operation_inline_sql(inline_sql, resolved_state, jinja_env, base_context, &arg.io).await
+    };
+
+    let (display_text, status, message) = match rendered {
+        Ok(display_text) => (Some(display_text), NodeStatus::Succeeded, None),
+        Err(err) => {
+            let message = err.to_string();
+            emit_error_log_from_fs_error(*err);
+            (None, NodeStatus::Errored, Some(message))
+        }
+    };
+
+    let stat = Stat::new(unique_id, start, None, status, message, 1);
+
+    if let Some(display_text) = display_text
+        && arg.io.should_show(ShowOptions::Data)
+    {
+        emit_info_event(ShowResult::new_text(display_text, "data", show_label), None);
+    }
+
+    stat
 }
 
 /// Updates/fills the column information for each node in the [ResolverState] and [DbtManifestV12].
