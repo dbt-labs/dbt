@@ -1,0 +1,10 @@
+unit_tests:
+  - name: uppercases_name
+    model: downstream
+    given:
+      - input: ref('upstream')
+        rows:
+          - {id: 1, name: a}
+    expect:
+      rows:
+        - {id: 1, name: A}
