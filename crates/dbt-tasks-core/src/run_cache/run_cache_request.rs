@@ -698,6 +698,7 @@ fn model_config_sql_semantic_extra_config(
     insert_json(&mut extras, "sql_header", config.sql_header.as_ref())?;
     insert_json(&mut extras, "lookback", config.lookback.as_ref())?;
     insert_json(&mut extras, "table_format", config.table_format.as_ref())?;
+    insert_json(&mut extras, "snowflake", config.snowflake.as_ref())?;
 
     extras.extend(warehouse_specific_semantic_extra_config(
         &config.__warehouse_specific_config__,
@@ -747,11 +748,6 @@ fn warehouse_specific_semantic_extra_config(
     insert_json(&mut extras, "target_lag", whc.target_lag.as_ref())?;
     insert_json(&mut extras, "refresh_mode", whc.refresh_mode.as_ref())?;
     insert_json(&mut extras, "immutable_where", whc.immutable_where.as_ref())?;
-    insert_json(
-        &mut extras,
-        "delete_condition",
-        whc.delete_condition.as_ref(),
-    )?;
     insert_json(&mut extras, "copy_grants", whc.copy_grants.as_ref())?;
     insert_json(
         &mut extras,

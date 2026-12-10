@@ -61,6 +61,31 @@ pub struct LatestVersionPointer {
     pub alias: Option<String>,
 }
 
+/// Snowflake-specific model configs, nested under the `snowflake` key inside `config:` (or
+/// `+snowflake:` under `models:` in `dbt_project.yml`). The most specific level's block replaces a
+/// parent's whole block.
+#[serde_with::skip_serializing_none]
+#[derive(Deserialize, Serialize, Debug, Clone, Default, PartialEq, Eq, DbtSchema)]
+pub struct ModelSnowflakeConfig {
+    /// Custom incremental dynamic tables (`refresh_mode='CUSTOM_INCREMENTAL'`): how each refresh
+    /// applies changes, the table's `REFRESH USING (...)` body.
+    pub refresh_using: Option<SnowflakeRefreshUsingConfig>,
+}
+
+/// `snowflake.refresh_using`. `unique_key` and the merge column lists fall back to the model's
+/// top-level configs of the same name.
+#[serde_with::skip_serializing_none]
+#[derive(Deserialize, Serialize, Debug, Clone, Default, PartialEq, Eq, DbtSchema)]
+pub struct SnowflakeRefreshUsingConfig {
+    pub strategy: Option<String>,
+    pub unique_key: Option<DbtUniqueKey>,
+    pub merge_update_columns: Option<StringOrArrayOfStrings>,
+    pub merge_exclude_columns: Option<StringOrArrayOfStrings>,
+    /// With `merge`: tested against the incoming row (`DBT_INTERNAL_SOURCE`). A matched target row
+    /// it holds for is deleted, and an unmatched incoming row is not inserted.
+    pub delete_condition: Option<String>,
+}
+
 // NOTE: No #[skip_serializing_none] - we handle None serialization in serialize_with_mode
 #[derive(Deserialize, Serialize, Debug, Clone, DbtSchema)]
 pub struct ProjectModelConfig {
@@ -390,6 +415,8 @@ pub struct ProjectModelConfig {
     pub merge_exclude_columns: Option<StringOrArrayOfStrings>,
     #[serde(rename = "+merge_update_columns")]
     pub merge_update_columns: Option<StringOrArrayOfStrings>,
+    #[serde(rename = "+snowflake")]
+    pub snowflake: Option<ModelSnowflakeConfig>,
     #[serde(
         default,
         rename = "+merge_with_schema_evolution",
@@ -544,8 +571,6 @@ pub struct ProjectModelConfig {
     pub refresh_warehouse: Option<String>,
     #[serde(rename = "+immutable_where")]
     pub immutable_where: Option<String>,
-    #[serde(rename = "+delete_condition")]
-    pub delete_condition: Option<String>,
     #[serde(rename = "+sql_header")]
     pub sql_header: Option<String>,
     #[serde(rename = "+static_analysis")]
@@ -805,6 +830,7 @@ impl TypedRecursiveConfig for ProjectModelConfig {
             || self.enable_change_history.is_some()
             || self.merge_exclude_columns.is_some()
             || self.merge_update_columns.is_some()
+            || self.snowflake.is_some()
             || self.merge_with_schema_evolution.is_some()
             || self.meta.is_some()
             || self.not_matched_by_source_action.is_some()
@@ -850,7 +876,6 @@ impl TypedRecursiveConfig for ProjectModelConfig {
             || self.snowflake_warehouse.is_some()
             || self.refresh_warehouse.is_some()
             || self.immutable_where.is_some()
-            || self.delete_condition.is_some()
             || self.sql_header.is_some()
             || self.static_analysis.is_some()
             || self.static_analysis_config.is_some()
@@ -967,6 +992,7 @@ pub struct ModelConfig {
     pub concurrent_batches: Option<bool>,
     pub merge_update_columns: Option<StringOrArrayOfStrings>,
     pub merge_exclude_columns: Option<StringOrArrayOfStrings>,
+    pub snowflake: Option<ModelSnowflakeConfig>,
     pub access: Option<Access>,
     pub table_format: Option<String>,
     #[resolved(promote, expect = "static_analysis set by apply_resolve_defaults")]
@@ -1065,6 +1091,7 @@ impl From<ProjectModelConfig> for ModelConfig {
             materialized: config.materialized,
             merge_exclude_columns: config.merge_exclude_columns,
             merge_update_columns: config.merge_update_columns,
+            snowflake: config.snowflake,
             meta: config.meta.0,
             on_configuration_change: config.on_configuration_change,
             on_error: config.on_error,
@@ -1106,7 +1133,6 @@ impl From<ProjectModelConfig> for ModelConfig {
                 snowflake_warehouse: config.snowflake_warehouse,
                 refresh_warehouse: config.refresh_warehouse,
                 immutable_where: config.immutable_where,
-                delete_condition: config.delete_condition,
                 refresh_mode: config.refresh_mode,
                 initialize: config.initialize,
                 scheduler: config.scheduler,
@@ -1278,6 +1304,7 @@ impl From<ModelConfig> for ProjectModelConfig {
             materialized: config.materialized,
             merge_exclude_columns: config.merge_exclude_columns,
             merge_update_columns: config.merge_update_columns,
+            snowflake: config.snowflake,
             meta: config.meta.into(),
             submission_method: config.submission_method.clone(),
             job_cluster_config: config.job_cluster_config.clone(),
@@ -1327,7 +1354,6 @@ impl From<ModelConfig> for ProjectModelConfig {
             snowflake_warehouse: warehouse_specific.snowflake_warehouse,
             refresh_warehouse: warehouse_specific.refresh_warehouse,
             immutable_where: warehouse_specific.immutable_where,
-            delete_condition: warehouse_specific.delete_condition,
             refresh_mode: warehouse_specific.refresh_mode,
             initialize: warehouse_specific.initialize,
             scheduler: warehouse_specific.scheduler,
@@ -1604,6 +1630,7 @@ impl ModelConfig {
         let concurrent_batches_eq = self.concurrent_batches == other.concurrent_batches;
         let merge_update_columns_eq = self.merge_update_columns == other.merge_update_columns;
         let merge_exclude_columns_eq = self.merge_exclude_columns == other.merge_exclude_columns;
+        let snowflake_eq = self.snowflake == other.snowflake;
         let access_eq_result = access_eq(&self.access, &other.access); // Custom comparison for access
         let table_format_eq = self.table_format == other.table_format;
         let freshness_eq = self.freshness == other.freshness;
@@ -1657,6 +1684,7 @@ impl ModelConfig {
             && concurrent_batches_eq
             && merge_update_columns_eq
             && merge_exclude_columns_eq
+            && snowflake_eq
             && access_eq_result
             && table_format_eq
             && freshness_eq
@@ -1871,6 +1899,14 @@ impl ModelConfig {
                         Some((
                             format!("{:?}", &self.merge_exclude_columns),
                             format!("{:?}", &other.merge_exclude_columns),
+                        )),
+                    ),
+                    (
+                        "snowflake",
+                        snowflake_eq,
+                        Some((
+                            format!("{:?}", &self.snowflake),
+                            format!("{:?}", &other.snowflake),
                         )),
                     ),
                     (
@@ -2122,7 +2158,8 @@ fn materialized_eq(a: &Option<DbtMaterialization>, b: &Option<DbtMaterialization
 
 #[cfg(test)]
 mod tests {
-    use super::ModelConfig;
+    use super::{ModelConfig, ModelSnowflakeConfig, SnowflakeRefreshUsingConfig};
+    use crate::schemas::common::DbtUniqueKey;
     use crate::schemas::common::{
         ConstraintType, FreshnessPeriod, OnConfigurationChange, UpdatesOn,
     };
@@ -2324,6 +2361,83 @@ __additional_properties__: {}
             resolved.__warehouse_specific_config__.query_tags.as_deref(),
             Some(r#"{"team":"model"}"#)
         );
+    }
+
+    #[test]
+    fn test_project_model_snowflake_refresh_using_parses() {
+        let config: ProjectModelConfig = dbt_yaml::from_str(
+            r#"
++snowflake:
+  refresh_using:
+    strategy: merge
+    unique_key: [warehouse_id, sku]
+    merge_exclude_columns: loaded_at
+    delete_condition: DBT_INTERNAL_SOURCE.is_deleted
+__additional_properties__: {}
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.snowflake,
+            Some(ModelSnowflakeConfig {
+                refresh_using: Some(SnowflakeRefreshUsingConfig {
+                    strategy: Some("merge".to_string()),
+                    unique_key: Some(DbtUniqueKey::Multiple(vec![
+                        "warehouse_id".to_string(),
+                        "sku".to_string(),
+                    ])),
+                    merge_update_columns: None,
+                    merge_exclude_columns: Some(StringOrArrayOfStrings::String(
+                        "loaded_at".to_string()
+                    )),
+                    delete_condition: Some("DBT_INTERNAL_SOURCE.is_deleted".to_string()),
+                }),
+            })
+        );
+    }
+
+    /// The most specific `snowflake` block replaces the parent's whole block.
+    #[test]
+    fn test_snowflake_block_replaces_the_parent_block() {
+        let block = |strategy: Option<&str>, unique_key: Option<&str>| {
+            Some(ModelSnowflakeConfig {
+                refresh_using: Some(SnowflakeRefreshUsingConfig {
+                    strategy: strategy.map(str::to_string),
+                    unique_key: unique_key.map(|k| DbtUniqueKey::Single(k.to_string())),
+                    ..Default::default()
+                }),
+            })
+        };
+        let parent = ModelConfig {
+            snowflake: block(Some("merge"), None),
+            ..Default::default()
+        };
+
+        let mut inherited = ModelConfig::default();
+        inherited.default_to(&parent);
+        assert_eq!(inherited.snowflake, block(Some("merge"), None));
+
+        let mut overridden = ModelConfig {
+            snowflake: block(None, Some("id")),
+            ..Default::default()
+        };
+        overridden.default_to(&parent);
+        assert_eq!(overridden.snowflake, block(None, Some("id")));
+    }
+
+    #[test]
+    fn test_snowflake_refresh_using_change_is_a_config_change() {
+        let config = |strategy: &str| ModelConfig {
+            snowflake: Some(ModelSnowflakeConfig {
+                refresh_using: Some(SnowflakeRefreshUsingConfig {
+                    strategy: Some(strategy.to_string()),
+                    ..Default::default()
+                }),
+            }),
+            ..Default::default()
+        };
+        assert!(config("merge").same_config(&config("merge")));
+        assert!(!config("merge").same_config(&config("append")));
     }
 
     #[test]

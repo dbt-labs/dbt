@@ -2710,7 +2710,9 @@ mod tests {
             Access, DbtBatchSize, DbtIncrementalStrategy, DbtMaterialization, DbtUniqueKey,
             DocsConfig, Hooks, OnError, OnSchemaChange, PersistDocsConfig,
         };
-        use crate::schemas::project::configs::model_config::LatestVersionPointer;
+        use crate::schemas::project::configs::model_config::{
+            LatestVersionPointer, ModelSnowflakeConfig, SnowflakeRefreshUsingConfig,
+        };
         use crate::schemas::properties::{ModelFreshness, ModelState};
         use crate::schemas::serde::{GrantConfig, OmissibleGrantConfig, StringOrArrayOfStrings};
         use dbt_common::serde_utils::Omissible;
@@ -2896,6 +2898,18 @@ mod tests {
                 Box::new(|n| {
                     n.deprecated_config.merge_exclude_columns =
                         Some(StringOrArrayOfStrings::String("col2".to_string()))
+                }),
+            ),
+            (
+                "snowflake",
+                ExcludeKind::Relevant,
+                Box::new(|n| {
+                    n.deprecated_config.snowflake = Some(ModelSnowflakeConfig {
+                        refresh_using: Some(SnowflakeRefreshUsingConfig {
+                            strategy: Some("merge".to_string()),
+                            ..Default::default()
+                        }),
+                    })
                 }),
             ),
             (
