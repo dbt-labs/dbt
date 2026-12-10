@@ -1,0 +1,7 @@
+kind: Fixes
+body: Fix invalid Python generated for Python models with `event_time` under `--sample` by rendering `this.__repr__` as a JSON string literal.
+time: 2026-12-09T02:32:33.352897463Z
+custom:
+    author: kukanggg89
+    issue: "17440"
+    project: dbt-core
