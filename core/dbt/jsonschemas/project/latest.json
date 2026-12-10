@@ -3027,6 +3027,17 @@
             "null"
           ]
         },
+        "+external_libraries": {
+          "description": "BigQuery JavaScript UDFs only: GCS URIs of JavaScript libraries to load, rendered as `OPTIONS (library=[...])` on `CREATE FUNCTION ... LANGUAGE js`.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StringOrArrayOfStrings"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "+grants": {
           "$ref": "#/definitions/GrantConfig"
         },
@@ -4784,6 +4795,16 @@
           "anyOf": [
             {
               "$ref": "#/definitions/StaticAnalysisKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "+static_analysis_config": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SqlStaticAnalysisConfig"
             },
             {
               "type": "null"
@@ -7174,6 +7195,16 @@
             }
           ]
         },
+        "+static_analysis_config": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SqlStaticAnalysisConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "+strategy": {
           "type": [
             "string",
@@ -7826,7 +7857,7 @@
           ]
         },
         "+schema_origin": {
-          "description": "Specifies where the schema metadata originates: 'remote' (default) or 'local'",
+          "description": "Deprecated: use `+static_analysis_config: {schema_origin: ...}`. Specifies where the schema metadata originates: 'remote' (default) or 'local'",
           "anyOf": [
             {
               "$ref": "#/definitions/SchemaOrigin"
@@ -7892,6 +7923,16 @@
           "anyOf": [
             {
               "$ref": "#/definitions/StaticAnalysisKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "+static_analysis_config": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StaticAnalysisConfig"
             },
             {
               "type": "null"
@@ -8932,17 +8973,17 @@
       "additionalProperties": false
     },
     "SchemaOrigin": {
-      "description": "Indicates where schema metadata originates from.\n\n- `Remote` (default): Schema is fetched from the remote warehouse - `Local`: Schema is derived from YAML column definitions",
+      "description": "Where the columns of a source come from, for every node that reads it.\n\n- `Remote` (default): the table in the warehouse. - `Local`: the typed columns of the YAML of the source.",
       "oneOf": [
         {
-          "description": "Schema metadata comes from the remote warehouse (default)",
+          "description": "The columns of the table in the warehouse (default)",
           "type": "string",
           "enum": [
             "remote"
           ]
         },
         {
-          "description": "Schema metadata is derived from YAML column definitions",
+          "description": "The typed columns of the YAML of the source.",
           "type": "string",
           "enum": [
             "local"
@@ -9032,13 +9073,69 @@
         }
       ]
     },
+    "SqlSchemaOrigin": {
+      "description": "Where the columns of a model or of a snapshot come from, for every node that reads it.\n\n- `Analysis` (default): what static analysis infers from the SQL of the node. For a snapshot and for an incremental model, the columns of the table in the warehouse are merged in when the table exists. - `Local`: the typed columns of the YAML of the node.",
+      "oneOf": [
+        {
+          "description": "The columns that static analysis infers from the SQL of the node (default)",
+          "type": "string",
+          "enum": [
+            "analysis"
+          ]
+        },
+        {
+          "description": "The typed columns of the YAML of the node.",
+          "type": "string",
+          "enum": [
+            "local"
+          ]
+        }
+      ]
+    },
+    "SqlStaticAnalysisConfig": {
+      "description": "Settings of static analysis other than the mode, which is the `static_analysis` config, for a model and a snapshot.\n\nEach field inherits on its own: a config that sets one field keeps the others from the less specific config.",
+      "type": "object",
+      "properties": {
+        "schema_origin": {
+          "description": "Where the columns of the node come from: `analysis` (default) or `local`.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SqlSchemaOrigin"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
     "StatePreClone": {
       "type": "string",
       "enum": [
         "never",
         "if_missing",
+        "if_changed",
         "always"
       ]
+    },
+    "StaticAnalysisConfig": {
+      "description": "Settings of static analysis other than the mode, which is the `static_analysis` config, for a source.\n\nEach field inherits on its own: a config that sets one field keeps the others from the less specific config.",
+      "type": "object",
+      "properties": {
+        "schema_origin": {
+          "description": "Where the columns of the source come from: `remote` (default) or `local`.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SchemaOrigin"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
     },
     "StaticAnalysisKind": {
       "type": "string",
