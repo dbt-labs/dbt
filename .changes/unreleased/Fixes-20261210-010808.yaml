@@ -1,0 +1,7 @@
+kind: Fixes
+body: Implement `modules.pytz.FixedOffset`
+time: 2026-12-10T01:08:08.300837-05:00
+custom:
+    author: geethasagarb
+    issue: "16971"
+    project: dbt-core
