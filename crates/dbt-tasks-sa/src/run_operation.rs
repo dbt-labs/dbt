@@ -544,7 +544,7 @@ pub async fn run_operation(
             }
         }
     };
-    let mut run_operation_context = base_context.clone();
+    let mut run_operation_context = with_macro_model(base_context, resolver_state, &template_name);
     run_operation_context.insert(
         TARGET_PACKAGE_NAME.to_string(),
         Value::from(
@@ -554,7 +554,6 @@ pub async fn run_operation(
                 .expect("target is required in operation"),
         ),
     );
-    run_operation_context.extend(macro_as_model(resolver_state, &template_name));
     // Build packages from runtime config dependencies
     let mut packages: BTreeSet<String> = resolver_state
         .runtime_config
@@ -590,12 +589,20 @@ pub async fn run_operation(
     .map_err(|e| fs_err!(ErrorCode::Generic, "spawn_blocking join error: {}", e))?
 }
 
-/// The `model` entry of a `run-operation` context: dbt-core binds it to the macro being run.
-fn macro_as_model(resolver_state: &ResolverState, template_name: &str) -> Option<(String, Value)> {
-    let m = resolver_state
+/// The base context with `model` bound to the macro being run, as dbt-core does in a `run-operation`.
+fn with_macro_model(
+    base_context: &BTreeMap<String, Value>,
+    resolver_state: &ResolverState,
+    template_name: &str,
+) -> BTreeMap<String, Value> {
+    let mut context = base_context.clone();
+    let Some(m) = resolver_state
         .macros
         .macros
-        .get(&format!("macro.{template_name}"))?;
+        .get(&format!("macro.{template_name}"))
+    else {
+        return context;
+    };
     let model = BTreeMap::from([
         ("resource_type".to_string(), Value::from("macro")),
         ("name".to_string(), Value::from(m.name.clone())),
@@ -605,7 +612,8 @@ fn macro_as_model(resolver_state: &ResolverState, template_name: &str) -> Option
         ),
         ("unique_id".to_string(), Value::from(m.unique_id.clone())),
     ]);
-    Some(("model".to_string(), Value::from_iter(model)))
+    context.insert("model".to_string(), Value::from_iter(model));
+    context
 }
 
 fn search_resolved_macro(

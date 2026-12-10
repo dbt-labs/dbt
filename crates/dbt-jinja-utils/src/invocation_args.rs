@@ -221,7 +221,7 @@ impl InvocationArgs {
 
     /// Convert the InvocationArgs to a dictionary.
     pub fn to_dict(&self) -> BTreeMap<String, Value> {
-        let mut dict = BTreeMap::new();
+        let mut dict = self.run_operation_keys();
         dict.insert(
             "WHICH".to_string(),
             Value::from(self.invocation_command.clone()),
@@ -233,7 +233,6 @@ impl InvocationArgs {
         );
 
         dict.insert("vars".to_string(), Value::from_serialize(&self.vars));
-        dict.extend(self.run_operation_keys());
         dict.insert("SELECT".to_string(), Value::from(self.select.clone()));
         dict.insert("EXCLUDE".to_string(), Value::from(self.exclude.clone()));
         dict.insert(
