@@ -24,6 +24,7 @@ fn main() -> ExitCode {
             .with_warn_error_options(cli.common_args().get_cli_warn_error_options())
             .with_skip_fusion_only_upgrades(cli.common_args().skip_fusion_only_upgrades())
             .with_quiet(cli.common_args().get_quiet())
+            .with_usage_stats_consumer(vortex_events::run_model_consumer)
             .build();
     let tracing_config_provider = trace_config.create_config_provider();
     let telemetry_handle = match trace_config.init(Arc::clone(&tracing_config_provider)) {
