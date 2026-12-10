@@ -1,3 +1,5 @@
+import shutil
+import subprocess
 from unittest import mock
 
 import pytest
@@ -206,3 +208,44 @@ class TestCredentialsNotInErrors:
             git.clone_and_checkout(self.REPO, "/cwd")
 
         assert "ghp_abc123" not in str(exc.value)
+
+
+class TestListTags:
+    @mock.patch("dbt.clients.git.run_cmd", return_value=(b"v1.0.0\nv1.1.0\n", b""))
+    def test_disables_column_output(self, run_cmd):
+        assert git.list_tags("/cwd") == ["v1.0.0", "v1.1.0"]
+        run_cmd.assert_called_once_with(
+            "/cwd", ["git", "tag", "--list", "--no-column"], env={"LC_ALL": "C"}
+        )
+
+    @pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+    def test_ignores_column_ui_always_config(self, tmp_path):
+        """A user's `column.ui = always` must not pack several tags onto one line (#10381)."""
+
+        def run_git(*args):
+            subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "user.name=dbt",
+                    "-c",
+                    "user.email=dbt@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "tag.gpgsign=false",
+                    *args,
+                ],
+                cwd=tmp_path,
+                check=True,
+                capture_output=True,
+            )
+
+        run_git("init", "-q")
+        run_git("commit", "-q", "--allow-empty", "-m", "init")
+        tags = ["0.1.0", "0.2.0", "1.0.0", "1.1.0"]
+        for tag in tags:
+            run_git("tag", tag)
+        run_git("config", "column.ui", "always")
+
+        assert git.list_tags(str(tmp_path)) == tags
