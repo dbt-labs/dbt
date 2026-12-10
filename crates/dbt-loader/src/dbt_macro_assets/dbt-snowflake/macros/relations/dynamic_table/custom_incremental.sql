@@ -49,7 +49,11 @@
     {%- set strategy = settings.strategy -%}
     {%- set strategies = snowflake__custom_incremental_strategies() -%}
 
-    {%- if snowflake__custom_incremental_refresh_using() is none -%}
+    {%- if not snowflake__dynamic_table_is_custom_incremental() -%}
+        {% do exceptions.raise_compiler_error(
+            "Dynamic table `" ~ this ~ "` sets `snowflake.refresh_using`, which only applies with refresh_mode='CUSTOM_INCREMENTAL'. Set refresh_mode='CUSTOM_INCREMENTAL', or set `snowflake: {}` on this model to drop a block inherited from a folder."
+        ) %}
+    {%- elif snowflake__custom_incremental_refresh_using() is none -%}
         {% do exceptions.raise_compiler_error(
             "Dynamic table `" ~ this ~ "` has refresh_mode='CUSTOM_INCREMENTAL' but no `snowflake.refresh_using` config, e.g. snowflake={'refresh_using': {'strategy': 'merge', 'unique_key': 'id'}}."
         ) %}
@@ -93,16 +97,6 @@
     {%- if delete_condition and 'dbt_internal_dest' in delete_condition | lower -%}
         {% do exceptions.raise_compiler_error(
             "Dynamic table `" ~ this ~ "`: with strategy 'merge', `snowflake.refresh_using.delete_condition` is tested against the incoming row, so it must reference DBT_INTERNAL_SOURCE, not DBT_INTERNAL_DEST."
-        ) %}
-    {%- endif -%}
-{%- endmacro %}
-
-
--- funcsign: () -> string
-{% macro snowflake__validate_refresh_using_requires_custom_incremental() -%}
-    {%- if snowflake__custom_incremental_refresh_using() is not none -%}
-        {% do exceptions.raise_compiler_error(
-            "Dynamic table `" ~ this ~ "` sets `snowflake.refresh_using`, which only applies with refresh_mode='CUSTOM_INCREMENTAL'. Set refresh_mode='CUSTOM_INCREMENTAL', or set `snowflake: {}` on this model to drop a block inherited from a folder."
         ) %}
     {%- endif -%}
 {%- endmacro %}
