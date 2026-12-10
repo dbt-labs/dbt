@@ -890,7 +890,10 @@ impl Object for SourceFunction {
 
         self.validate_dependency(&unique_id, &source_name, &table_name)?;
 
-        let relation = relation_for_node_type(relation, self.validation_config.node_type);
+        let relation = relation_for_node_type(
+            for_caller(relation, self.caller_adapter)?,
+            self.validation_config.node_type,
+        );
         Ok(self
             .microbatch_relation(&relation, &unique_id)
             .unwrap_or(relation))
