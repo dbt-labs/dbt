@@ -1,0 +1,7 @@
+kind: Features
+body: Support BigQuery column-level data_governance_tags
+time: 2026-12-04T13:38:30.91691+01:00
+custom:
+    author: bipinupd AxelThevenot
+    issue: "16693"
+    project: dbt-core

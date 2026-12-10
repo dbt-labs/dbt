@@ -21,6 +21,11 @@ use crate::macro_exec::{
     convert_macro_result_to_record_batch, execute_macro, execute_macro_with_package,
     execute_macro_wrapper, execute_macro_wrapper_with_package,
 };
+use crate::metadata::bigquery::data_governance_tags::{
+    merge_data_governance_tags_option, policy_tags_to_update,
+    reject_policy_tags_with_data_governance_tags, render_data_governance_tags_option,
+    struct_parent_paths,
+};
 use crate::metadata::bigquery::nested_projection::render_struct_projection;
 use crate::metadata::bigquery::{
     BIGQUERY_PSEUDOCOLUMNS, BigqueryMetadataAdapter, is_bigquery_not_found_error,
@@ -93,7 +98,7 @@ use dbt_schemas::schemas::profiles::{BigqueryPriority, DuckDBPathInfo};
 use dbt_schemas::schemas::project::ModelConfig;
 use dbt_schemas::schemas::properties::ModelConstraint;
 use dbt_schemas::schemas::relations::base::{BaseRelation, ComponentName, Policy};
-use dbt_schemas::schemas::serde::{StringOrMap, minijinja_value_to_typed_struct};
+use dbt_schemas::schemas::serde::minijinja_value_to_typed_struct;
 use dbt_schemas::schemas::{CommonAttributes, InternalDbtNodeAttributes, InternalDbtNodeWrapper};
 use dbt_schemas_core::dbt_types::RelationType;
 use dbt_yaml::Value as YmlValue;
@@ -2993,25 +2998,16 @@ impl AdapterImpl {
                     })
                     .collect::<BTreeMap<String, String>>();
 
-                // BigQuery policy tags are taxonomy resource-path strings, so mapping entries (e.g. Snowflake masking-policy config) are dropped here rather than sent to the REST API.
-                // If a column's tags are all mapping-valued, omit it entirely rather than
-                // sending an empty list, which BigQuery would interpret as clearing any
-                // existing policy tags on that column.
+                // Mapping entries (e.g. Snowflake masking-policy config) are not BigQuery
+                // policy tags and are dropped rather than sent to the REST API.
                 let column_to_policy_tags = columns
                     .iter()
-                    .filter_map(|(name, col)| {
-                        col.policy_tags.as_ref().and_then(|tags| {
-                            let string_tags = tags
-                                .iter()
-                                .filter_map(|tag| match tag {
-                                    StringOrMap::StringValue(s) => Some(s.clone()),
-                                    StringOrMap::MapValue(_) => None,
-                                })
-                                .collect::<Vec<String>>();
-                            (!string_tags.is_empty()).then(|| (name.to_string(), string_tags))
-                        })
-                    })
+                    .filter_map(|(name, col)| Some((name.to_string(), policy_tags_to_update(col)?)))
                     .collect::<BTreeMap<String, Vec<String>>>();
+
+                for (name, col) in &columns {
+                    reject_policy_tags_with_data_governance_tags(name, col)?;
+                }
 
                 // Skip the ADBC round-trip (and its ETag-race exposure) when
                 // there is nothing to update. Matches dbt-core Python's
@@ -3133,49 +3129,71 @@ impl AdapterImpl {
                 }
                 Ok(result)
             }
-            adapter_type @ Bigquery => {
-                let mut rendered_constraints: BTreeMap<String, String> = BTreeMap::new();
-                for (_, column) in columns_map.iter() {
-                    for constraint in &column.constraints {
-                        warn_constraint_support(
-                            adapter_type,
-                            constraint.type_,
-                            self.get_constraint_support(constraint.type_),
-                            constraint.warn_unsupported,
-                            constraint.warn_unenforced,
-                        );
-                        if let Some(rendered) =
-                            render_column_constraint(adapter_type, constraint.clone())
-                        {
-                            rendered_constraints
-                                .entry(column.name.clone())
-                                .and_modify(|s| {
-                                    s.push(' ');
-                                    s.push_str(&rendered);
-                                })
-                                .or_insert(rendered);
-                        }
-                    }
-                }
-                let nested_columns =
-                    self.do_nest_column_data_types(columns_map, Some(rendered_constraints))?;
-                let result = nested_columns
-                    .into_values()
-                    .map(|column| {
-                        format!(
-                            "{} {}",
-                            if column.quote.unwrap_or(false) {
-                                self.quote(&column.name)
-                            } else {
-                                column.name.clone()
-                            },
-                            column.data_type.unwrap_or_default()
-                        )
+            Bigquery => self.render_bigquery_raw_columns_constraints(columns_map),
+        }
+    }
+
+    /// Renders BigQuery column definitions. Constraints and `data_governance_tags` of dotted
+    /// columns render inside the STRUCT type of their top-level column.
+    fn render_bigquery_raw_columns_constraints(
+        &self,
+        columns_map: IndexMap<String, DbtColumn>,
+    ) -> AdapterResult<Vec<String>> {
+        let struct_parents = struct_parent_paths(&columns_map);
+        let mut rendered_constraints: BTreeMap<String, String> = BTreeMap::new();
+        for column in columns_map.values() {
+            if let Some(rendered) = self.render_bigquery_column_constraints(column) {
+                rendered_constraints
+                    .entry(column.name.clone())
+                    .and_modify(|constraints| {
+                        constraints.push(' ');
+                        constraints.push_str(&rendered);
                     })
-                    .collect();
-                Ok(result)
+                    .or_insert(rendered);
+            }
+            if let Some(dgt_entry) = render_data_governance_tags_option(column, &struct_parents)? {
+                let existing = rendered_constraints.remove(&column.name);
+                let merged = merge_data_governance_tags_option(&column.name, existing, &dgt_entry)?;
+                rendered_constraints.insert(column.name.clone(), merged);
             }
         }
+        let nested_columns =
+            self.do_nest_column_data_types(columns_map, Some(rendered_constraints))?;
+        let result = nested_columns
+            .into_values()
+            .map(|column| {
+                format!(
+                    "{} {}",
+                    if column.quote.unwrap_or(false) {
+                        self.quote(&column.name)
+                    } else {
+                        column.name.clone()
+                    },
+                    column.data_type.unwrap_or_default()
+                )
+            })
+            .collect();
+        Ok(result)
+    }
+
+    /// Renders the constraints of one BigQuery column, warning about each one that BigQuery
+    /// does not support or enforce.
+    fn render_bigquery_column_constraints(&self, column: &DbtColumn) -> Option<String> {
+        let rendered: Vec<String> = column
+            .constraints
+            .iter()
+            .filter_map(|constraint| {
+                warn_constraint_support(
+                    Bigquery,
+                    constraint.type_,
+                    self.get_constraint_support(constraint.type_),
+                    constraint.warn_unsupported,
+                    constraint.warn_unenforced,
+                );
+                render_column_constraint(Bigquery, constraint.clone())
+            })
+            .collect();
+        (!rendered.is_empty()).then(|| rendered.join(" "))
     }
 
     /// BaseAdapter https://github.com/dbt-labs/dbt-adapters/blob/0efd8d3d1081e1ab43e38797d5104f7b424a6284/dbt-adapters/src/dbt/adapters/base/impl.py#L1816
@@ -6561,6 +6579,7 @@ pub trait Replayer: fmt::Debug + Send + Sync {
 
 #[cfg(test)]
 mod tests {
+    mod data_governance_tags;
     mod update_columns;
 
     use super::*;

@@ -40,6 +40,7 @@ use std::sync::Arc;
 
 pub mod object_options;
 
+pub(crate) mod data_governance_tags;
 pub mod nested_projection;
 
 // See: https://docs.cloud.google.com/bigquery/docs/information-schema-intro#region_qualifier
@@ -314,23 +315,56 @@ struct NestedColumnDataTypes {
 #[derive(Debug, Default)]
 struct TrieNode {
     pub children: IndexMap<String, TrieNode>,
+    pub explicit_name: Option<String>,
     pub data_type: Option<String>,
     pub rendered_constraints: Option<String>,
+    pub quote: bool,
+}
+
+fn is_bigquery_array_struct_parent_type(data_type: &str) -> bool {
+    let norm: String = data_type.to_ascii_lowercase().split_whitespace().collect();
+    norm == "array"
+        || norm == "array<struct>"
+        || norm == "array<record>"
+        || norm.starts_with("array<struct<")
+        || norm.starts_with("array<record<")
 }
 
 impl NestedColumnDataTypes {
+    #[cfg(test)]
     pub fn insert(
         &mut self,
         column_name: &str,
         column_type: Option<&str>,
         rendered_constraints: Option<&str>,
     ) {
-        let names = column_name.split(".");
+        self.insert_with_quote(column_name, column_type, rendered_constraints, false);
+    }
+
+    pub fn insert_with_quote(
+        &mut self,
+        column_name: &str,
+        column_type: Option<&str>,
+        rendered_constraints: Option<&str>,
+        quote: bool,
+    ) {
         let mut node = &mut self.root;
-        for name in names {
-            node = node.children.entry(name.to_owned()).or_default();
+        let mut last_name = "";
+        for name in column_name.split('.') {
+            last_name = name;
+            let existing_key = node
+                .children
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case(name))
+                .cloned();
+            let key = existing_key.unwrap_or_else(|| name.to_owned());
+            node = node.children.entry(key).or_default();
+        }
+        if !last_name.is_empty() {
+            node.explicit_name = Some(last_name.to_owned());
         }
         node.data_type = column_type.map(str::to_owned);
+        node.quote = quote;
         node.rendered_constraints = match (column_type, rendered_constraints) {
             (Some(data_type), Some(constraints))
                 if !data_type.is_empty() && !constraints.is_empty() =>
@@ -344,38 +378,10 @@ impl NestedColumnDataTypes {
     pub fn format_top_level_columns_data_types(&self) -> IndexMap<String, String> {
         let mut result = IndexMap::new();
         for (column_name, node) in &self.root.children {
-            let data_type = match &node.data_type {
-                None => {
-                    let inner_data_type = node.format_data_type();
-                    format!("struct<{inner_data_type}>")
-                }
-                Some(data_type) => match data_type.as_str() {
-                    "struct" => {
-                        let inner_data_type = node.format_data_type();
-                        format!("struct<{inner_data_type}>")
-                    }
-                    "array" => {
-                        let inner_data_type = node.format_data_type();
-                        format!("array<struct<{inner_data_type}>>")
-                    }
-                    // assume any struct or array type is a primitive type
-                    _ => {
-                        // ensure no sub fields
-                        if node.children.is_empty() {
-                            data_type.to_owned()
-                        }
-                        // sub fields exist -> it's actually not a primitive type -> default to struct
-                        // this is to be consistent with dbt compile behavior
-                        else {
-                            let inner_data_type = node.format_data_type();
-                            format!("struct<{inner_data_type}>")
-                        }
-                    }
-                },
-            };
+            let display_name = node.explicit_name.as_deref().unwrap_or(column_name);
             result.insert(
-                column_name.to_owned(),
-                node.append_rendered_constraints(data_type),
+                display_name.to_owned(),
+                node.append_rendered_constraints(node.render_data_type()),
             );
         }
         result
@@ -383,41 +389,55 @@ impl NestedColumnDataTypes {
 }
 
 impl TrieNode {
-    // TODO: refactor since this method is very much overlapped with `format_top_level_columns_data_types`
-    fn format_data_type(&self) -> String {
-        let mut result = vec![];
-        for (column_name, node) in &self.children {
-            let data_type = match &node.data_type {
-                None => {
-                    let inner_data_type = node.format_data_type();
-                    if inner_data_type.is_empty() {
-                        column_name.to_owned()
-                    } else {
-                        format!("{column_name} struct<{inner_data_type}>")
-                    }
-                }
-                Some(data_type) => match data_type.as_str() {
-                    "struct" => {
-                        let inner_data_type = node.format_data_type();
-                        format!("{column_name} struct<{inner_data_type}>")
-                    }
-                    "array" => {
-                        let inner_data_type = node.format_data_type();
-                        format!("{column_name} array<struct<{inner_data_type}>>")
-                    }
-                    _ => {
-                        if node.children.is_empty() {
-                            format!("{column_name} {data_type}")
-                        } else {
-                            let inner_data_type = node.format_data_type();
-                            format!("{column_name} struct<{inner_data_type}>")
-                        }
-                    }
-                },
-            };
-            result.push(node.append_rendered_constraints(data_type));
+    /// Whether the declared type is an array whose nested fields form its element struct.
+    fn is_array_of_struct(&self, data_type: &str) -> bool {
+        if data_type.eq_ignore_ascii_case("array") {
+            return true;
         }
-        result.join(", ")
+        !self.children.is_empty() && is_bigquery_array_struct_parent_type(data_type)
+    }
+
+    /// The data type of this node, with its nested fields rendered inside it.
+    fn render_data_type(&self) -> String {
+        match self.data_type.as_deref() {
+            Some(data_type) if self.is_array_of_struct(data_type) => {
+                format!("array<struct<{}>>", self.format_data_type())
+            }
+            Some(data_type) if self.is_leaf_type(data_type) => data_type.to_owned(),
+            // No declared type, a declared `struct`, or a declared primitive that has sub
+            // fields: default to struct, to be consistent with dbt compile behavior.
+            _ => format!("struct<{}>", self.format_data_type()),
+        }
+    }
+
+    fn is_leaf_type(&self, data_type: &str) -> bool {
+        self.children.is_empty() && !data_type.eq_ignore_ascii_case("struct")
+    }
+
+    /// The nested fields of this node as `name type` pairs.
+    fn format_data_type(&self) -> String {
+        self.children
+            .iter()
+            .map(|(column_name, node)| node.format_field(column_name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn format_field(&self, column_name: &str) -> String {
+        let display_name = self.explicit_name.as_deref().unwrap_or(column_name);
+        let formatted_name = if self.quote && !display_name.starts_with('`') {
+            format!("`{display_name}`")
+        } else {
+            display_name.to_owned()
+        };
+        let data_type = self.render_data_type();
+        // A field that declares neither a type nor sub fields renders as its bare name.
+        let field = if self.data_type.is_none() && data_type == "struct<>" {
+            formatted_name
+        } else {
+            format!("{formatted_name} {data_type}")
+        };
+        self.append_rendered_constraints(field)
     }
 
     fn append_rendered_constraints(&self, data_type: String) -> String {
@@ -442,61 +462,38 @@ pub fn nest_column_data_types(
     let constraints = constraints.unwrap_or_default();
     let mut result = NestedColumnDataTypes::default();
     for (column_name, column) in &columns {
-        result.insert(
+        let rendered_constraint = constraints
+            .get(&column.name)
+            .or_else(|| constraints.get(column_name))
+            .map(String::as_str);
+        result.insert_with_quote(
             column_name,
             column.data_type.as_deref(),
-            constraints.get(column_name).map(String::as_str),
+            rendered_constraint,
+            column.quote.unwrap_or(false),
         )
     }
     let column_to_data_type = result.format_top_level_columns_data_types();
     let mut result = IndexMap::new();
     for (column_name, data_type) in &column_to_data_type {
-        match columns.get(column_name) {
-            Some(column) => result.insert(
-                column_name.clone(),
-                DbtColumn {
-                    name: column.name.clone(),
-                    data_type: Some(data_type.clone()),
-                    description: column.description.clone(),
-                    constraints: column.constraints.clone(),
-                    meta: column.meta.clone(),
-                    tags: column.tags.clone(),
-                    policy_tags: column.policy_tags.clone(),
-                    classifiers: column.classifiers.clone(),
-                    databricks_tags: column.databricks_tags.clone(),
-                    column_mask: column.column_mask.clone(),
-                    quote: column.quote,
-                    codec: column.codec.clone(),
-                    ttl: column.ttl.clone(),
-                    deprecated_config: column.deprecated_config.clone(),
-                    dimension: column.dimension.clone(),
-                    entity: column.entity.clone(),
-                    granularity: column.granularity.clone(),
-                },
-            ),
-            None => result.insert(
-                column_name.clone(),
-                DbtColumn {
-                    name: column_name.to_owned(),
-                    data_type: Some(data_type.clone()),
-                    description: None,
-                    constraints: vec![],
-                    meta: IndexMap::new(),
-                    tags: vec![],
-                    policy_tags: None,
-                    classifiers: None,
-                    databricks_tags: None,
-                    column_mask: None,
-                    quote: None,
-                    codec: None,
-                    ttl: None,
-                    deprecated_config: Default::default(),
-                    dimension: None,
-                    entity: None,
-                    granularity: None,
-                },
-            ),
+        let matched = columns.get(column_name).or_else(|| {
+            columns
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(column_name))
+                .map(|(_, v)| v)
+        });
+        let column = match matched {
+            Some(column) => DbtColumn {
+                data_type: Some(data_type.clone()),
+                ..column.clone()
+            },
+            None => DbtColumn {
+                name: column_name.to_owned(),
+                data_type: Some(data_type.clone()),
+                ..Default::default()
+            },
         };
+        result.insert(column_name.clone(), column);
     }
     Ok(result)
 }
@@ -2387,6 +2384,64 @@ mod tests {
 
             let result = nested.format_top_level_columns_data_types();
             assert_eq!(result.get("s").unwrap(), "struct<x FLOAT>");
+        }
+    }
+
+    #[test]
+    fn test_format_top_level_columns_array_struct_and_case_insensitive_merge() {
+        // ARRAY<STRUCT>, ARRAY<RECORD>, and nested ARRAY<STRUCT> collapse as array<struct<...>>
+        // while standalone inline ARRAY<STRUCT<x INT64>> without dotted children stays verbatim.
+        {
+            let mut nested = NestedColumnDataTypes::default();
+            nested.insert("events", Some("ARRAY<STRUCT>"), None);
+            nested.insert("events.email", Some("STRING"), Some("not null"));
+            nested.insert("events.phone", Some("STRING"), None);
+            nested.insert("records", Some("array<record>"), None);
+            nested.insert("records.id", Some("INT64"), None);
+            nested.insert("outer.items", Some("ARRAY< STRUCT >"), None);
+            nested.insert("outer.items.sku", Some("STRING"), None);
+            nested.insert("inline_arr", Some("ARRAY<STRUCT<x INT64>>"), None);
+
+            let result = nested.format_top_level_columns_data_types();
+            assert_eq!(
+                result.get("events").unwrap(),
+                "array<struct<email STRING not null, phone STRING>>"
+            );
+            assert_eq!(result.get("records").unwrap(), "array<struct<id INT64>>");
+            assert_eq!(
+                result.get("outer").unwrap(),
+                "struct<items array<struct<sku STRING>>>"
+            );
+            assert_eq!(result.get("inline_arr").unwrap(), "ARRAY<STRUCT<x INT64>>");
+        }
+
+        // Mixed-case parent and child paths merge into one column/struct (BigQuery is case-insensitive).
+        {
+            let mut nested = NestedColumnDataTypes::default();
+            nested.insert("Profile", Some("STRUCT"), Some("not null"));
+            nested.insert("profile.Contact.email", Some("STRING"), None);
+            nested.insert("PROFILE.contact.phone", Some("STRING"), None);
+
+            let result = nested.format_top_level_columns_data_types();
+            assert_eq!(result.len(), 1);
+            assert_eq!(
+                result.get("Profile").unwrap(),
+                "struct<Contact struct<email STRING, phone STRING>> not null"
+            );
+        }
+
+        // Child declared before explicit mixed-case parent preserves parent's explicit casing and constraints.
+        {
+            let mut nested = NestedColumnDataTypes::default();
+            nested.insert("profile.email", Some("STRING"), None);
+            nested.insert("Profile", Some("STRUCT"), Some("not null"));
+
+            let result = nested.format_top_level_columns_data_types();
+            assert_eq!(result.len(), 1);
+            assert_eq!(
+                result.get("Profile").unwrap(),
+                "struct<email STRING> not null"
+            );
         }
     }
 

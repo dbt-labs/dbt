@@ -994,6 +994,41 @@ pub(crate) fn same_persisted_description(
             );
             return false;
         }
+
+        let self_column_dgt: BTreeMap<
+            &str,
+            Option<&[crate::schemas::data_governance_tags::DataGovernanceTag]>,
+        > = self_base
+            .columns
+            .iter()
+            .filter(|column| column.data_governance_tags.is_some())
+            .map(|column| (column.name.as_str(), column.data_governance_tags.as_deref()))
+            .collect();
+        let other_column_dgt: BTreeMap<
+            &str,
+            Option<&[crate::schemas::data_governance_tags::DataGovernanceTag]>,
+        > = other_base
+            .columns
+            .iter()
+            .filter(|column| column.data_governance_tags.is_some())
+            .map(|column| (column.name.as_str(), column.data_governance_tags.as_deref()))
+            .collect();
+
+        if self_column_dgt != other_column_dgt {
+            log_state_mod_diff(
+                &self_common.unique_id,
+                "persisted_description - column data_governance_tags",
+                [(
+                    "data_governance_tags",
+                    false,
+                    Some((
+                        format!("{:?}", &self_column_dgt),
+                        format!("{:?}", &other_column_dgt),
+                    )),
+                )],
+            );
+            return false;
+        }
     }
 
     true
@@ -6509,6 +6544,7 @@ impl DbtModel {
             a.name == b.name
                 && a.data_type == b.data_type
                 && all_equal(&a.constraints, &b.constraints, constraint_equal)
+                && a.data_governance_tags == b.data_governance_tags
         });
         if !same_columns {
             return false;
@@ -10167,5 +10203,87 @@ mod iter_tests {
         assert_eq!(borrowed.len(), 28);
         assert_eq!(borrowed.len(), nodes.node_count());
         assert_eq!(owned, borrowed);
+    }
+}
+
+#[cfg(test)]
+mod data_governance_tags_state_tests {
+    use super::*;
+    use crate::schemas::data_governance_tags::DataGovernanceTag;
+    use crate::schemas::dbt_column::DbtColumn;
+
+    fn make_model_with_dgt(
+        persist_columns: bool,
+        contract_enforced: bool,
+        dgt: Option<Vec<DataGovernanceTag>>,
+    ) -> DbtModel {
+        let mut model = DbtModel::default();
+        model.__common_attr__.unique_id = "model.pkg.customers".to_string();
+        model.__base_attr__.materialized = DbtMaterialization::Table;
+        model.__base_attr__.persist_docs = Some(PersistDocsConfig {
+            relation: None,
+            columns: Some(persist_columns),
+        });
+        model.__model_attr__.contract = Some(DbtContract {
+            enforced: contract_enforced,
+            ..Default::default()
+        });
+        model.__base_attr__.columns = vec![Arc::new(DbtColumn {
+            name: "email".to_string(),
+            data_type: Some("string".to_string()),
+            description: Some("Email".to_string()),
+            data_governance_tags: dgt,
+            ..Default::default()
+        })];
+        model
+    }
+
+    fn tags(value: &str) -> Option<Vec<DataGovernanceTag>> {
+        Some(vec![DataGovernanceTag {
+            key: "proj/class".to_string(),
+            value: value.to_string(),
+        }])
+    }
+
+    fn same_description(current: &DbtModel, previous: &DbtModel) -> bool {
+        same_persisted_description(
+            &current.__common_attr__,
+            &current.__base_attr__,
+            &previous.__common_attr__,
+            &previous.__base_attr__,
+        )
+    }
+
+    #[test]
+    fn same_persisted_description_detects_data_governance_tags_changes() {
+        let untagged = make_model_with_dgt(true, false, None);
+        let tagged_v1 = make_model_with_dgt(true, false, tags("email"));
+        let tagged_v2 = make_model_with_dgt(true, false, tags("pii"));
+        let cleared = make_model_with_dgt(true, false, Some(vec![]));
+
+        assert!(same_description(&tagged_v1, &tagged_v1));
+        for (current, previous) in [
+            (&tagged_v1, &untagged),
+            (&tagged_v2, &tagged_v1),
+            (&cleared, &tagged_v1),
+        ] {
+            assert!(
+                !same_description(current, previous),
+                "expected a change from {:?} to {:?}",
+                previous.__base_attr__.columns[0].data_governance_tags,
+                current.__base_attr__.columns[0].data_governance_tags,
+            );
+        }
+    }
+
+    #[test]
+    fn same_contract_detects_data_governance_tags_changes() {
+        let untagged = make_model_with_dgt(false, true, None);
+        let tagged = make_model_with_dgt(false, true, tags("email"));
+        let cleared = make_model_with_dgt(false, true, Some(vec![]));
+
+        assert!(tagged.same_contract(&tagged, AdapterType::Bigquery));
+        assert!(!tagged.same_contract(&untagged, AdapterType::Bigquery));
+        assert!(!cleared.same_contract(&tagged, AdapterType::Bigquery));
     }
 }

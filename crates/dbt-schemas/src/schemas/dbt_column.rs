@@ -14,6 +14,9 @@ type YmlValue = dbt_yaml::Value;
 
 use crate::schemas::{
     common::DimensionValidityParams,
+    data_governance_tags::{
+        DataGovernanceTag, DataGovernanceTagOrList, deserialize_data_governance_tags,
+    },
     semantic_layer::semantic_manifest::SemanticLayerElementConfig,
     serde::{StringOrArrayOfStrings, StringOrMap, policy_tags_from_scalar_or_list},
 };
@@ -49,6 +52,8 @@ pub struct DbtColumn {
     #[serde(default)]
     pub tags: Vec<String>,
     pub policy_tags: Option<Vec<StringOrMap>>,
+    #[serde(default, deserialize_with = "deserialize_data_governance_tags")]
+    pub data_governance_tags: Option<Vec<DataGovernanceTag>>,
     pub classifiers: Option<Vec<String>>,
     pub databricks_tags: Option<IndexMap<String, YmlValue>>,
     pub column_mask: Option<ColumnMask>,
@@ -125,6 +130,9 @@ pub struct ColumnProperties {
     pub granularity: Option<Granularity>,
     #[serde(default, deserialize_with = "policy_tags_from_scalar_or_list")]
     pub policy_tags: Option<Vec<StringOrMap>>,
+    #[serde(default, deserialize_with = "deserialize_data_governance_tags")]
+    #[schemars(with = "Option<DataGovernanceTagOrList>")]
+    pub data_governance_tags: Option<Vec<DataGovernanceTag>>,
     pub classifiers: Option<Vec<String>>,
     pub databricks_tags: Option<IndexMap<String, YmlValue>>,
     pub column_mask: Option<ColumnMask>,
@@ -155,6 +163,9 @@ pub struct VersionColumnProperties {
     pub granularity: Option<Granularity>,
     #[serde(default, deserialize_with = "policy_tags_from_scalar_or_list")]
     pub policy_tags: Option<Vec<StringOrMap>>,
+    #[serde(default, deserialize_with = "deserialize_data_governance_tags")]
+    #[schemars(with = "Option<DataGovernanceTagOrList>")]
+    pub data_governance_tags: Option<Vec<DataGovernanceTag>>,
     pub classifiers: Option<Vec<String>>,
     pub databricks_tags: Option<IndexMap<String, YmlValue>>,
     pub column_mask: Option<ColumnMask>,
@@ -183,6 +194,7 @@ impl VersionColumnProperties {
             data_tests: self.data_tests.clone(),
             granularity: self.granularity.clone(),
             policy_tags: self.policy_tags.clone(),
+            data_governance_tags: self.data_governance_tags.clone(),
             classifiers: self.classifiers.clone(),
             databricks_tags: self.databricks_tags.clone(),
             column_mask: self.column_mask.clone(),
@@ -228,6 +240,9 @@ pub struct ColumnConfig {
     pub databricks_tags: Option<IndexMap<String, YmlValue>>,
     #[serde(default, deserialize_with = "policy_tags_from_scalar_or_list")]
     pub policy_tags: Option<Vec<StringOrMap>>,
+    #[serde(default, deserialize_with = "deserialize_data_governance_tags")]
+    #[schemars(with = "Option<DataGovernanceTagOrList>")]
+    pub data_governance_tags: Option<Vec<DataGovernanceTag>>,
 }
 
 /// Represents column inheritance rules for a model version
@@ -349,10 +364,18 @@ pub fn process_columns(
             // and a later definition silently overwrites an earlier one.
             let mut by_name: IndexMap<String, DbtColumnRef> = IndexMap::new();
             for cp in cols.iter() {
-                let (cp_meta, cp_tags, cp_databricks_tags, cp_policy_tags) = cp
+                let (cp_meta, cp_tags, cp_databricks_tags, cp_policy_tags, cp_dg_tags) = cp
                     .config
                     .clone()
-                    .map(|c| (c.meta, c.tags, c.databricks_tags, c.policy_tags))
+                    .map(|c| {
+                        (
+                            c.meta,
+                            c.tags,
+                            c.databricks_tags,
+                            c.policy_tags,
+                            c.data_governance_tags,
+                        )
+                    })
                     .unwrap_or_default();
                 let column_meta = cp_meta.unwrap_or_default();
 
@@ -368,6 +391,8 @@ pub fn process_columns(
                         .unwrap_or_default(),
                     // Top-level policy_tags takes precedence over config.policy_tags
                     policy_tags: cp.policy_tags.clone().or(cp_policy_tags),
+                    // Top-level data_governance_tags takes precedence over config.data_governance_tags
+                    data_governance_tags: cp.data_governance_tags.clone().or(cp_dg_tags),
                     classifiers: cp.classifiers.clone(),
                     databricks_tags: cp.databricks_tags.clone().or(cp_databricks_tags),
                     column_mask: cp.column_mask.clone(),
@@ -409,6 +434,7 @@ mod tests {
             data_tests: None,
             granularity: None,
             policy_tags: None,
+            data_governance_tags: None,
             classifiers: None,
             databricks_tags: None,
             column_mask: None,
@@ -591,6 +617,155 @@ policy_tags: governance.tags.PII
             StringOrMap::StringValue(s) => assert_eq!(s, "governance.tags.PII"),
             StringOrMap::MapValue(_) => panic!("expected StringValue"),
         }
+    }
+
+    #[test]
+    fn test_column_properties_data_governance_tags_parses_single_dict_and_list() {
+        let single_yaml = "\
+name: email
+description: Customer email
+data_governance_tags:
+  key: my-project/data_class
+  value: email
+";
+        let parsed_single: ColumnProperties = dbt_yaml::from_str(single_yaml).unwrap();
+        assert_eq!(
+            parsed_single.data_governance_tags,
+            Some(vec![DataGovernanceTag {
+                key: "my-project/data_class".to_string(),
+                value: "email".to_string(),
+            }])
+        );
+
+        let list_yaml = "\
+name: email
+data_governance_tags:
+  - key: my-project/data_class
+    value: email
+  - key: my-project/domain
+    value: marketing
+";
+        let parsed_list: ColumnProperties = dbt_yaml::from_str(list_yaml).unwrap();
+        assert_eq!(
+            parsed_list.data_governance_tags,
+            Some(vec![
+                DataGovernanceTag {
+                    key: "my-project/data_class".to_string(),
+                    value: "email".to_string(),
+                },
+                DataGovernanceTag {
+                    key: "my-project/domain".to_string(),
+                    value: "marketing".to_string(),
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn test_column_properties_data_governance_tags_empty_list_and_map_preserved() {
+        for yaml in [
+            "name: email\ndata_governance_tags: []\n",
+            "name: email\ndata_governance_tags: {}\n",
+        ] {
+            let parsed: ColumnProperties = dbt_yaml::from_str(yaml).unwrap();
+            let tags = parsed
+                .data_governance_tags
+                .as_ref()
+                .expect("explicit empty list/map must remain Some(empty)");
+            assert!(tags.is_empty());
+
+            let result = process_columns(Some(&vec![parsed]), None).unwrap();
+            assert_eq!(result[0].data_governance_tags, Some(Vec::new()));
+            let serialized = serde_json::to_value(&*result[0]).unwrap();
+            assert_eq!(serialized["data_governance_tags"], serde_json::json!([]));
+        }
+    }
+
+    #[test]
+    fn test_process_columns_data_governance_tags_top_level_overrides_config() {
+        let yaml_config_only = "\
+name: email
+config:
+  data_governance_tags:
+    key: my-project/data_class
+    value: pii
+";
+        let yaml_both = "\
+name: ssn
+data_governance_tags:
+  - key: my-project/data_class
+    value: ssn
+config:
+  data_governance_tags:
+    key: my-project/data_class
+    value: public
+";
+        let col_cfg: ColumnProperties = dbt_yaml::from_str(yaml_config_only).unwrap();
+        let col_both: ColumnProperties = dbt_yaml::from_str(yaml_both).unwrap();
+        let col_plain = make_col("id", "Primary key");
+
+        let result = process_columns(Some(&vec![col_cfg, col_both, col_plain]), None).unwrap();
+        assert_eq!(
+            result[0].data_governance_tags,
+            Some(vec![DataGovernanceTag {
+                key: "my-project/data_class".to_string(),
+                value: "pii".to_string(),
+            }])
+        );
+        assert_eq!(
+            result[1].data_governance_tags,
+            Some(vec![DataGovernanceTag {
+                key: "my-project/data_class".to_string(),
+                value: "ssn".to_string(),
+            }])
+        );
+        assert!(result[2].data_governance_tags.is_none());
+    }
+
+    #[test]
+    fn test_dbt_column_serialize_omits_none_and_normalizes_to_list() {
+        let col_plain = make_col("id", "Primary key");
+        let col_tagged: ColumnProperties = dbt_yaml::from_str(
+            "\
+name: email
+data_governance_tags:
+  key: my-project/data_class
+  value: email
+",
+        )
+        .unwrap();
+        let processed = process_columns(Some(&vec![col_plain, col_tagged]), None).unwrap();
+        let serialized_plain = serde_json::to_value(&*processed[0]).unwrap();
+        assert!(
+            serialized_plain.get("data_governance_tags").is_none(),
+            "None data_governance_tags should be omitted from serialized output"
+        );
+        let serialized_tagged = serde_json::to_value(&*processed[1]).unwrap();
+        assert_eq!(
+            serialized_tagged["data_governance_tags"],
+            serde_json::json!([{"key": "my-project/data_class", "value": "email"}])
+        );
+    }
+
+    #[test]
+    fn test_version_column_properties_preserves_data_governance_tags() {
+        let yaml = "\
+name: email
+data_governance_tags:
+  key: 123456789012/classification
+  value: email
+";
+        let version_col: VersionColumnProperties = dbt_yaml::from_str(yaml).unwrap();
+        let col = version_col
+            .to_column_properties()
+            .expect("named version column should convert");
+        assert_eq!(
+            col.data_governance_tags,
+            Some(vec![DataGovernanceTag {
+                key: "123456789012/classification".to_string(),
+                value: "email".to_string(),
+            }])
+        );
     }
 }
 

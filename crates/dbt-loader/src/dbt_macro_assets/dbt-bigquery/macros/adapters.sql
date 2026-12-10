@@ -23,10 +23,14 @@
     {{ sql_header if sql_header is not none }}
 
     create {% if replace %}or replace {% endif %}table {{ relation }}
-      {%- set contract_config = config.get('contract') -%}
-      {%- if contract_config.enforced -%}
+      {%- set contract_config = config.get('contract', none) -%}
+      {%- if contract_config is defined and contract_config is not none and contract_config.enforced -%}
         {{ get_assert_columns_equivalent(compiled_code) }}
-        {{ get_table_columns_and_constraints() }}
+        {%- if temporary and dbt_version is defined and dbt_version.startswith('2.') -%}
+          {{ bigquery__temporary_table_columns_and_constraints() }}
+        {%- else -%}
+          {{ get_table_columns_and_constraints() }}
+        {%- endif -%}
         {%- set compiled_code = get_select_subquery(compiled_code) %}
       {% else %}
         {#-- cannot do contracts at the same time as time ingestion partitioning -#}
@@ -77,6 +81,35 @@
 
 {%- endmacro -%}
 
+{# DIVERGENCE BEGIN: Omit data_governance_tags from ephemeral __dbt_tmp staging tables
+   so dropping temporary incremental tables never creates soft-delete Tag Holds or triggers
+   masking on staging reads. #}
+{% macro bigquery__temporary_table_columns_and_constraints() -%}
+  {%- set stripped_columns = {} -%}
+  {%- for col_name in model['columns'] -%}
+    {%- set col = model['columns'][col_name] -%}
+    {%- set col_copy = {} -%}
+    {%- for k in col -%}
+      {%- if k != 'data_governance_tags' -%}
+        {%- do col_copy.update({k: col[k]}) -%}
+      {%- endif -%}
+    {%- endfor -%}
+    {%- do stripped_columns.update({col_name: col_copy}) -%}
+  {%- endfor -%}
+  {%- set raw_column_constraints = adapter.render_raw_columns_constraints(raw_columns=stripped_columns) -%}
+  {%- set model_constraints = model['constraints'] if ('constraints' in model) else [] -%}
+  {%- set raw_model_constraints = adapter.render_raw_model_constraints(raw_constraints=model_constraints) -%}
+  (
+  {% for c in raw_column_constraints -%}
+    {{ c }}{{ "," if not loop.last or raw_model_constraints }}
+  {% endfor %}
+  {% for c in raw_model_constraints -%}
+      {{ c }}{{ "," if not loop.last }}
+  {% endfor -%}
+  )
+{%- endmacro %}
+{# DIVERGENCE END #}
+
 {% macro bq_create_table_as_with_replace(temporary, relation, compiled_code, language='sql', replace=true) %}
   {% if replace %}
     {{ return(create_table_as(temporary, relation, compiled_code, language)) }}
@@ -85,15 +118,44 @@
   {% endif %}
 {% endmacro %}
 
+{# DIVERGENCE BEGIN: Reject non-empty data_governance_tags on views, materialized views,
+   and external tables even when persist_docs.columns is disabled or MV hits a no-op path. #}
+{% macro bigquery__validate_no_data_governance_tags_on_non_table(relation, model) -%}
+  {%- if dbt_version is defined and dbt_version.startswith('2.') and relation.type != 'table' and model is defined and model is mapping and ('columns' in model) and model['columns'] -%}
+    {%- for col_name in model['columns'] -%}
+      {%- set col = model['columns'][col_name] -%}
+      {%- set raw_tags = col['data_governance_tags'] if ('data_governance_tags' in col) else none -%}
+      {%- if raw_tags is defined and raw_tags is not none -%}
+        {%- if raw_tags is mapping -%}
+          {%- set has_entries = (raw_tags | length) > 0 -%}
+        {%- elif raw_tags is sequence and raw_tags is not string -%}
+          {%- set has_entries = (raw_tags | length) > 0 -%}
+        {%- else -%}
+          {{ exceptions.raise_compiler_error(
+            "Invalid `data_governance_tags` for column '" ~ col_name ~ "': expected a {'key': '<parent_id>/<tag_key>', 'value': '<tag_value>'} mapping or a list of such mappings."
+          ) }}
+        {%- endif -%}
+        {%- if has_entries -%}
+          {{ exceptions.raise_compiler_error(
+            "Column '" ~ col_name ~ "' specifies `data_governance_tags`, which BigQuery only supports on table columns (not views or materialized views)."
+          ) }}
+        {%- endif -%}
+      {%- endif -%}
+    {%- endfor -%}
+  {%- endif -%}
+{%- endmacro %}
+{# DIVERGENCE END #}
+
 {% macro bigquery__create_view_as(relation, sql) -%}
+  {%- do bigquery__validate_no_data_governance_tags_on_non_table(relation, model) -%}
   {%- set sql_header = config.get('sql_header', none) -%}
 
   {{ sql_header if sql_header is not none }}
 
   create or replace view {{ relation }}
   {{ bigquery_view_options(config, model) }}
-  {%- set contract_config = config.get('contract') -%}
-  {%- if contract_config.enforced -%}
+  {%- set contract_config = config.get('contract', none) -%}
+  {%- if contract_config is defined and contract_config is not none and contract_config.enforced -%}
     {{ get_assert_columns_equivalent(sql) }}
   {%- endif %}
   as {{ sql }};
@@ -141,6 +203,7 @@
     {#-- BigQuery: build STRUCT-aware valid column names (leaves + intermediate paths) --#}
     {% set existing_columns = adapter.get_columns_in_relation(relation) %}
     {% set valid_names = [] %}
+    {% set record_names = [] %}
     {% for col in existing_columns %}
       {% for flat_col in col.flatten() %}
         {% set parts = flat_col.name.split(".") %}
@@ -149,11 +212,103 @@
           {% if prefix not in valid_names %}
             {% do valid_names.append(prefix) %}
           {% endif %}
+          {% if i < (parts | length) %}
+            {% set prefix_lower = prefix | lower %}
+            {% if prefix_lower not in record_names %}
+              {% do record_names.append(prefix_lower) %}
+            {% endif %}
+          {% endif %}
         {% endfor %}
       {% endfor %}
     {% endfor %}
     {% set filtered_columns = validate_doc_columns(relation, model.columns, valid_names) %}
-    {% do alter_column_comment(relation, filtered_columns) %}
+    {# DIVERGENCE BEGIN: On Fusion (2.x), persist BigQuery column-level data_governance_tags
+       via batched ALTER TABLE ... ALTER COLUMN DDL until the BigQuery ADBC driver adds
+       REST dataGovernanceTagsInfo support. Validate upfront before mutating any column. #}
+    {% if dbt_version.startswith('2.') and relation.type == 'table' %}
+      {% set dg_tags_sql = bigquery__get_alter_column_data_governance_tags_sql(relation, filtered_columns, record_names) %}
+      {% set rollback_clear_cols = {} %}
+      {% set remaining_dg_cols = {} %}
+      {% set comment_columns = {} %}
+      {% for col_name in filtered_columns %}
+        {% set col = filtered_columns[col_name] %}
+        {% set raw_tags = col['data_governance_tags'] if ('data_governance_tags' in col) else none %}
+        {% set is_explicit_clear = raw_tags is defined and raw_tags is not none and ((raw_tags is mapping and (raw_tags | length) == 0) or (raw_tags is sequence and raw_tags is not mapping and raw_tags is not string and (raw_tags | length) == 0)) %}
+        {% set has_non_empty_tags = raw_tags is defined and raw_tags is not none and not is_explicit_clear %}
+        {% if '.' in col_name and (has_non_empty_tags or is_explicit_clear) %}
+          {% set contract_cfg = config.get('contract', none) %}
+          {% set contract_enforced = contract_cfg is defined and contract_cfg is not none and contract_cfg.enforced %}
+          {% set is_sql_model = (model['language'] if (model is mapping and ('language' in model) and model['language'] is not none) else 'sql') == 'sql' %}
+          {#-- ALTER COLUMN cannot reach STRUCT leaves: only CREATE TABLE under an enforced contract
+               sets or clears them, so changes on incremental models apply on --full-refresh. --#}
+          {% if not (contract_enforced and is_sql_model) %}
+            {% do exceptions.warn("Column '" ~ col_name ~ "' in " ~ relation ~ ": `data_governance_tags` on a nested STRUCT field require an enforced contract on a SQL model (they are set by CREATE TABLE) and were not applied.") %}
+          {% endif %}
+        {% endif %}
+        {% set ns = namespace(has_pt=false, has_explicit_pt_clear=false) %}
+        {% if ('policy_tags' in col) and col['policy_tags'] is not none %}
+          {% set raw_pt = col['policy_tags'] %}
+          {% if raw_pt is string %}
+            {% if (raw_pt | trim | length) > 0 %}{% set ns.has_pt = true %}{% endif %}
+          {% elif raw_pt is not mapping %}
+            {% if (raw_pt | length) == 0 %}
+              {% set ns.has_explicit_pt_clear = true %}
+            {% else %}
+              {% for pt in raw_pt %}
+                {% if pt is string and (pt | trim | length) > 0 %}{% set ns.has_pt = true %}{% endif %}
+              {% endfor %}
+            {% endif %}
+          {% endif %}
+        {% endif %}
+        {% set has_desc = ('description' in col) and col['description'] is not none and (col['description'] | length) > 0 %}
+        {% if is_explicit_clear %}
+          {% if ns.has_pt and ('.' not in col_name) %}
+            {% do rollback_clear_cols.update({col_name: col}) %}
+            {% do comment_columns.update({col_name: col}) %}
+          {% else %}
+            {% do remaining_dg_cols.update({col_name: col}) %}
+            {#-- FR-5: explicit `[]` / `{}` clear without a description or policy_tags must not
+                 clobber an existing BigQuery column description with `""`. --#}
+            {% if has_desc or ns.has_pt or ns.has_explicit_pt_clear %}
+              {% do comment_columns.update({col_name: col}) %}
+            {% endif %}
+          {% endif %}
+        {% elif has_non_empty_tags %}
+          {% do remaining_dg_cols.update({col_name: col}) %}
+          {#-- DGT-only column without a description or explicit policy_tags clear must not
+               trigger an unnecessary ADBC Table.update or clobber an existing BQ description with `""`. --#}
+          {% if has_desc or ns.has_pt or ns.has_explicit_pt_clear %}
+            {% do comment_columns.update({col_name: col}) %}
+          {% endif %}
+        {% else %}
+          {% do remaining_dg_cols.update({col_name: col}) %}
+          {% do comment_columns.update({col_name: col}) %}
+        {% endif %}
+      {% endfor %}
+      {% if (rollback_clear_cols | length) > 0 %}
+        {% set pre_clear_sql = bigquery__get_alter_column_data_governance_tags_sql(relation, rollback_clear_cols, record_names) %}
+        {% if pre_clear_sql %}
+          {% do run_query(pre_clear_sql) %}
+        {% endif %}
+        {% if (comment_columns | length) > 0 %}
+          {% do alter_column_comment(relation, comment_columns) %}
+        {% endif %}
+        {% set post_sql = bigquery__get_alter_column_data_governance_tags_sql(relation, remaining_dg_cols, record_names) %}
+        {% if post_sql %}
+          {% do run_query(post_sql) %}
+        {% endif %}
+      {% else %}
+        {% if (comment_columns | length) > 0 %}
+          {% do alter_column_comment(relation, comment_columns) %}
+        {% endif %}
+        {% if dg_tags_sql %}
+          {% do run_query(dg_tags_sql) %}
+        {% endif %}
+      {% endif %}
+    {% else %}
+      {% do alter_column_comment(relation, filtered_columns) %}
+    {% endif %}
+    {# DIVERGENCE END #}
   {% endif %}
 {% endmacro %}
 
@@ -176,6 +331,88 @@
 {% macro bigquery__alter_column_comment(relation, column_dict) -%}
   {% do adapter.update_columns(relation, column_dict) %}
 {% endmacro %}
+
+{# DIVERGENCE BEGIN: Fusion-only helpers emitting batched ALTER COLUMN DDL for data_governance_tags. #}
+{% macro bigquery__alter_column_data_governance_tags(relation, column_dict, record_columns=none) -%}
+  {% set sql = bigquery__get_alter_column_data_governance_tags_sql(relation, column_dict, record_columns) %}
+  {% if sql %}
+    {% do run_query(sql) %}
+  {% endif %}
+{% endmacro %}
+
+{% macro bigquery__get_alter_column_data_governance_tags_sql(relation, column_dict, record_columns=none) -%}
+  {%- set record_lower = [] -%}
+  {%- if record_columns is not none -%}
+    {%- for rec_name in record_columns -%}
+      {%- do record_lower.append(rec_name | lower) -%}
+    {%- endfor -%}
+  {%- endif -%}
+  {%- set actions = [] -%}
+  {%- for col_name in column_dict -%}
+    {%- set col = column_dict[col_name] -%}
+    {%- set raw_tags = col['data_governance_tags'] if ('data_governance_tags' in col) else none -%}
+    {%- if raw_tags is defined and raw_tags is not none -%}
+      {%- if raw_tags is mapping -%}
+        {%- set tag_entries = [] if (raw_tags | length) == 0 else [raw_tags] -%}
+      {%- elif raw_tags is sequence and raw_tags is not string -%}
+        {%- set tag_entries = raw_tags -%}
+      {%- else -%}
+        {{ exceptions.raise_compiler_error(
+          "Invalid `data_governance_tags` for column '" ~ col_name ~ "': expected a {'key': '<parent_id>/<tag_key>', 'value': '<tag_value>'} mapping or a list of such mappings."
+        ) }}
+      {%- endif -%}
+      {%- set has_entries = (tag_entries | length) > 0 -%}
+      {%- set dtype_raw = (col['data_type'] if ('data_type' in col and col['data_type'] is not none) else '') | lower -%}
+      {%- set dtype_norm = dtype_raw.split() | join('') -%}
+      {%- set is_record_dtype = (dtype_norm in ['record', 'struct', 'array<struct>', 'array<record>']) or ('struct<' in dtype_norm) or ('record<' in dtype_norm) -%}
+      {%- set is_record = is_record_dtype or ((col_name | lower) in record_lower) -%}
+      {%- if is_record -%}
+        {%- if has_entries -%}
+          {{ exceptions.raise_compiler_error(
+            "Column '" ~ col_name ~ "' is a RECORD/STRUCT column and cannot have `data_governance_tags` attached directly. Attach `data_governance_tags` to leaf fields instead."
+          ) }}
+        {%- endif -%}
+      {%- else -%}
+        {%- if has_entries and ('policy_tags' in col) and col['policy_tags'] is not none -%}
+          {%- set raw_pt = col['policy_tags'] -%}
+          {%- if raw_pt is string -%}
+            {%- if (raw_pt | trim | length) > 0 -%}
+              {{ exceptions.raise_compiler_error(
+                "Column '" ~ col_name ~ "' cannot specify both `policy_tags` and `data_governance_tags`. BigQuery does not allow both on the same column."
+              ) }}
+            {%- endif -%}
+          {%- elif raw_pt is not mapping -%}
+            {%- for pt in raw_pt -%}
+              {%- if pt is string and (pt | trim | length) > 0 -%}
+                {{ exceptions.raise_compiler_error(
+                  "Column '" ~ col_name ~ "' cannot specify both `policy_tags` and `data_governance_tags`. BigQuery does not allow both on the same column."
+                ) }}
+              {%- endif -%}
+            {%- endfor -%}
+          {%- endif -%}
+        {%- endif -%}
+        {#-- Key and value formats are validated when the YAML is parsed. --#}
+        {%- set tuples = [] -%}
+        {%- for entry in tag_entries -%}
+          {%- set key_literal = '"' ~ (entry['key'] | replace('\\', '\\\\') | replace('"', '\\"') | replace('\n', '\\n') | replace('\r', '\\r')) ~ '"' -%}
+          {%- set value_literal = '"' ~ (entry['value'] | replace('\\', '\\\\') | replace('"', '\\"') | replace('\n', '\\n') | replace('\r', '\\r')) ~ '"' -%}
+          {%- do tuples.append('(' ~ key_literal ~ ', ' ~ value_literal ~ ')') -%}
+        {%- endfor -%}
+        {#-- ALTER COLUMN cannot reach STRUCT leaves; CREATE TABLE tags them under a contract. --#}
+        {%- if '.' not in col_name -%}
+          {%- set quoted_name = adapter.quote(col_name) -%}
+          {%- do actions.append('alter column ' ~ quoted_name ~ ' set options (data_governance_tags=[' ~ (tuples | join(', ')) ~ '])') -%}
+        {%- endif -%}
+      {%- endif -%}
+    {%- endif -%}
+  {%- endfor -%}
+  {%- if (actions | length) == 0 -%}
+    {{ return('') }}
+  {%- else -%}
+    {{ return('alter ' ~ relation.type ~ ' ' ~ relation ~ '\n' ~ (actions | join(',\n'))) }}
+  {%- endif -%}
+{%- endmacro %}
+{# DIVERGENCE END #}
 
 {% macro bigquery__alter_relation_add_columns(relation, add_columns) %}
 
