@@ -1,5 +1,6 @@
 flags:
   send_anonymous_usage_stats: false
+  snowflake_dynamic_table_create_or_alter: false
 name: test
 profile: fusion_tests
 
