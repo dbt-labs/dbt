@@ -688,6 +688,61 @@ class TestMicrobatchRetriesPartialSuccesses(BaseMicrobatchTest):
         self.assert_row_count(project, "microbatch_model", 3)
 
 
+class TestMicrobatchRetryAfterPartialFullRefresh(BaseMicrobatchTest):
+    """Retrying a `--full-refresh` run whose microbatch model partially
+    succeeded must not rebuild the relation from the first failed batch.
+
+    The successful batches are already in the relation, so the retried batches
+    have to run incrementally. Otherwise the first retried batch replaces the
+    relation and the previously successful batches are lost."""
+
+    @pytest.fixture(scope="class")
+    def models(self):
+        return {
+            "input_model.sql": input_model_sql,
+            "microbatch_model.sql": microbatch_model_sql,
+        }
+
+    def full_refresh_args(self, monkeypatch) -> list:
+        return ["--full-refresh"]
+
+    def test_retry_keeps_successful_batches(self, project, monkeypatch):
+        with patch_microbatch_end_time("2020-01-03 13:57:00"):
+            run_dbt(["run"])
+        self.assert_row_count(project, "microbatch_model", 3)
+
+        # full refresh where the 2020-01-02 batch fails: the relation is rebuilt
+        # by the 2020-01-01 batch, then 2020-01-03 is inserted
+        write_file(
+            microbatch_model_failing_incremental_partition_sql,
+            project.project_root,
+            "models",
+            "microbatch_model.sql",
+        )
+        with patch_microbatch_end_time("2020-01-03 13:57:00"):
+            run_dbt(["run", *self.full_refresh_args(monkeypatch)], expect_pass=False)
+        self.assert_row_count(project, "microbatch_model", 2)
+
+        run_results = get_artifact(project.project_root, "target", "run_results.json")
+        batch_results = run_results["results"][1]["batch_results"]
+        assert len(batch_results["successful"]) == 2
+        assert len(batch_results["failed"]) == 1
+
+        # retry only the failed batch; the two successful batches must survive
+        write_file(microbatch_model_sql, project.project_root, "models", "microbatch_model.sql")
+        with patch_microbatch_end_time("2020-01-03 13:57:00"):
+            run_dbt(["retry"])
+        self.assert_row_count(project, "microbatch_model", 3)
+
+
+class TestMicrobatchRetryAfterPartialFullRefreshEnvVar(TestMicrobatchRetryAfterPartialFullRefresh):
+    """Same as above, with full refresh set by DBT_FULL_REFRESH instead of the flag."""
+
+    def full_refresh_args(self, monkeypatch) -> list:
+        monkeypatch.setenv("DBT_FULL_REFRESH", "true")
+        return []
+
+
 class TestMicrobatchMultipleRetries(BaseMicrobatchTest):
     @pytest.fixture(scope="class")
     def models(self):
