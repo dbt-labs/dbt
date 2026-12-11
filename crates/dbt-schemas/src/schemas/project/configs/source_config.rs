@@ -362,6 +362,12 @@ pub struct SourceConfig {
     pub external_location: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub formatter: Option<String>,
+    /// Table-level schema override (dbt-core#16366), merged from
+    /// `TablesConfig` before resolving: when set, the source table resolves
+    /// to this schema instead of the parent source's schema. Serialized so
+    /// the manifest keeps `config.schema`, as in dbt-core v1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
     // Adapter specific configs
     #[schemars(with = "WarehouseSpecificNodeConfig")]
     pub __warehouse_specific_config__: LazyWarehouseSpecificNodeConfig,
@@ -384,6 +390,9 @@ impl From<ProjectSourceConfig> for SourceConfig {
             sync: config.sync,
             external_location: config.external_location,
             formatter: config.formatter,
+            // Project-level config cannot set a schema override: it is a
+            // per-table schema.yml key (dbt-core#16366).
+            schema: None,
             __warehouse_specific_config__: WarehouseSpecificNodeConfig {
                 description: None, // Only for Bigquery Models
                 adapter_properties: None,
@@ -658,10 +667,13 @@ impl ResolvableConfig<SourceConfig> for SourceConfig {
         self.default_to_fields(parent);
     }
 
-    // `SourceConfig` has no `database`/`schema` field of its own -- a source's database/schema
-    // are per-table, authored as top-level `SourceProperties`/`Tables` keys in schema.yml
-    // (`resolve_sources.rs`), not through this project-config pipeline. Canonicalized there
-    // instead of here.
+    // `SourceConfig` has no `database` field of its own -- a source's database
+    // is per-table, authored as a top-level `SourceProperties`/`Tables` key in
+    // schema.yml (`resolve_sources.rs`), not through this project-config
+    // pipeline. Canonicalized there instead of here. (`schema` is the
+    // exception: a table-level `config.schema` override is merged into this
+    // struct by `merge_table_into_schema_config` so the manifest keeps it,
+    // dbt-core#16366.)
     fn canonicalize_adapter_aliases(&mut self, _alias_adapter: AdapterType) {}
 }
 
@@ -941,6 +953,30 @@ __additional_properties__: {}
         // `ManifestSource.config` is this struct, and the manifest has no `config.adapter`.
         let json = serde_json::to_value(&config).unwrap();
         assert!(json.get("adapter").is_none(), "{json}");
+    }
+
+    /// dbt-core#16366: the merged `config.schema` override is retained and
+    /// serialized (the manifest keeps it, as in dbt-core v1), and omitted
+    /// when unset.
+    #[test]
+    fn source_config_schema_parses_and_serializes() {
+        let config: SourceConfig = dbt_yaml::from_str(
+            r#"
+schema: sa_das_sadb_ingest_mi
+__warehouse_specific_config__: {}
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.schema.as_deref(), Some("sa_das_sadb_ingest_mi"));
+        let json = serde_json::to_value(&config).unwrap();
+        assert_eq!(
+            json.get("schema").and_then(|v| v.as_str()),
+            Some("sa_das_sadb_ingest_mi")
+        );
+
+        let unset = SourceConfig::default();
+        let json = serde_json::to_value(&unset).unwrap();
+        assert!(json.get("schema").is_none(), "{json}");
     }
 
     #[test]
