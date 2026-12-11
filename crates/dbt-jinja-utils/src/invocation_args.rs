@@ -15,6 +15,10 @@ pub struct InvocationArgs {
     pub invocation_command: String,
     /// vars
     pub vars: BTreeMap<String, Value>,
+    /// Macro run by `run-operation`
+    pub macro_name: Option<String>,
+    /// Arguments passed to that macro with `--args`
+    pub macro_args: BTreeMap<String, Value>,
     /// select
     pub select: Option<String>,
     /// exclude
@@ -88,6 +92,8 @@ impl Default for InvocationArgs {
         Self {
             invocation_command: String::new(),
             vars: BTreeMap::new(),
+            macro_name: None,
+            macro_args: BTreeMap::new(),
             select: None,
             exclude: None,
             profiles_dir: None,
@@ -123,6 +129,13 @@ impl Default for InvocationArgs {
     }
 }
 
+fn to_jinja_values(values: &BTreeMap<String, dbt_yaml::Value>) -> BTreeMap<String, Value> {
+    values
+        .iter()
+        .map(|(k, v)| (k.clone(), Value::from_serialize(v)))
+        .collect()
+}
+
 impl InvocationArgs {
     /// Create an InvocationArgs from an EvalArgs.
     pub fn from_eval_args(arg: &EvalArgs) -> Self {
@@ -135,14 +148,9 @@ impl InvocationArgs {
 
         InvocationArgs {
             invocation_command: arg.command.as_str().to_string(),
-            vars: arg
-                .vars
-                .iter()
-                .map(|(k, v)| {
-                    let value = Value::from_serialize(v);
-                    (k.clone(), value)
-                })
-                .collect(),
+            vars: to_jinja_values(&arg.vars),
+            macro_name: arg.macro_name.clone(),
+            macro_args: to_jinja_values(&arg.macro_args),
             select: arg.select.clone().map(|select| select.to_string()),
             exclude: arg.exclude.clone().map(|exclude| exclude.to_string()),
             profiles_dir: arg
@@ -197,6 +205,18 @@ impl InvocationArgs {
             replay: arg.replay.clone(),
             use_v2_compatible_package_downloads: arg.io.use_v2_compatible_package_downloads,
         }
+    }
+
+    /// `macro`, and `args` when `--args` is given: dbt-core only has them in a `run-operation`.
+    pub(crate) fn run_operation_keys(&self) -> BTreeMap<String, Value> {
+        let mut keys = BTreeMap::new();
+        if let Some(macro_name) = &self.macro_name {
+            keys.insert("macro".to_string(), Value::from(macro_name.clone()));
+            if !self.macro_args.is_empty() {
+                keys.insert("args".to_string(), Value::from_serialize(&self.macro_args));
+            }
+        }
+        keys
     }
 
     /// Convert the InvocationArgs to a dictionary.
@@ -343,5 +363,28 @@ mod tests {
             !replay2.is_true(),
             "REPLAY should be present and falsy, got: {replay2:?}"
         );
+    }
+
+    #[test]
+    fn run_operation_keys_name_the_macro() {
+        let args = InvocationArgs {
+            macro_name: Some("my_macro".to_string()),
+            macro_args: BTreeMap::from([("key".to_string(), Value::from("value"))]),
+            ..InvocationArgs::default()
+        };
+        let d = args.run_operation_keys();
+        assert_eq!(d.get("macro").and_then(|v| v.as_str()), Some("my_macro"));
+        let key = d
+            .get("args")
+            .and_then(|v| v.get_item(&Value::from("key")).ok());
+        assert_eq!(key.as_ref().and_then(|v| v.as_str()), Some("value"));
+
+        let no_args = InvocationArgs {
+            macro_name: Some("my_macro".to_string()),
+            ..InvocationArgs::default()
+        };
+        assert!(!no_args.run_operation_keys().contains_key("args"));
+
+        assert!(InvocationArgs::default().run_operation_keys().is_empty());
     }
 }

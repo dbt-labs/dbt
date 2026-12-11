@@ -1,0 +1,7 @@
+kind: Fixes
+body: Bind `model` in `run-operation` and in the hooks of `source freshness`, and add `macro` and `args` to `invocation_args_dict`, as dbt v1 does.
+time: 2026-12-10T09:30:32.349711154+01:00
+custom:
+    author: pablofarey
+    issue: "17463"
+    project: dbt-core
