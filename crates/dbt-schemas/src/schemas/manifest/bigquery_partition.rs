@@ -300,16 +300,20 @@ impl BigqueryPartitionConfig {
     ) -> Result<MinijinjaValue, MinijinjaError> {
         let alias = self.get_alias(args)?;
 
-        // The partition key for RANGE [start, end) partitioned tables is always "start",
-        if self.data_type == "int64" {
-            if let Ok(range) = self.range() {
-                let column = self.render(alias)?;
-                let column = column.as_str().unwrap();
-                return Ok(MinijinjaValue::from(format!(
-                    "({column} - MOD({column} - {}, {}))",
-                    range.start, range.interval
-                )));
+        if self.data_type == "int64"
+            && let Ok(range) = self.range()
+        {
+            let column = self.render(alias)?;
+            // At interval 1 every value is a bucket start. BigQuery can prune on the bare column.
+            // https://cloud.google.com/bigquery/docs/querying-partitioned-tables#query_an_integer-range_partitioned_table
+            if range.interval == 1 {
+                return Ok(column);
             }
+            let column = column.as_str().unwrap();
+            return Ok(MinijinjaValue::from(format!(
+                "({column} - MOD({column} - {}, {}))",
+                range.start, range.interval
+            )));
         }
 
         if (self.data_type == "date"
@@ -777,6 +781,13 @@ mod tests {
             rendered_wrapped(&config, Some("t")),
             "(t.user_id - MOD(t.user_id - 5, 10))"
         );
+    }
+
+    #[test]
+    fn test_render_wrapped_range_int64_interval_one() {
+        let config = range_config("user_id", -5, 100, 1);
+        assert_eq!(rendered_wrapped(&config, None), "user_id");
+        assert_eq!(rendered_wrapped(&config, Some("t")), "t.user_id");
     }
 
     #[test]
