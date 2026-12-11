@@ -169,13 +169,16 @@ pub fn slice(value: Value, start: Value, stop: Value, step: Value) -> Result<Val
 
             // The manual matching here is important so that we don't mess up the size hint
             if let Some(iter) = obj.try_iter() {
-                let sliced_iter = iter.skip(start).take(len).step_by(step).collect::<Vec<_>>();
-                let mutable_vec = if is_reversed {
-                    mutable_vec::MutableVec::from(sliced_iter.into_iter().rev().collect::<Vec<_>>())
+                let mut sliced = iter.skip(start).take(len).step_by(step).collect::<Vec<_>>();
+                if is_reversed {
+                    sliced.reverse();
+                }
+                // Tuples are plain `Vec<Value>` objects; slicing a tuple gives a tuple.
+                if obj.is::<Vec<Value>>() {
+                    Ok(Value::from_object(sliced))
                 } else {
-                    mutable_vec::MutableVec::from(sliced_iter)
-                };
-                Ok(Value::from_object(mutable_vec))
+                    Ok(Value::from_object(mutable_vec::MutableVec::from(sliced)))
+                }
             } else {
                 Ok(Value::from(Vec::<Value>::new()))
             }
