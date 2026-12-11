@@ -59,7 +59,7 @@ use dbt_schema_store::{
 use dbt_schemas::schemas::selection_override::resolve_selection_override;
 use dbt_tasks_core::{
     CompiledSqlCache, RunTaskResults,
-    local_schema_builder::{init_data_store, init_schema_store},
+    local_schema_builder::{init_data_store, init_schema_store, refresh_local_schemas},
     metricflow::MetricflowClient,
     run_cache::run_cache_service::run_cache_service_after_run_failed,
     run_cache_lifecycle::RunCacheLifecycle,
@@ -1644,6 +1644,15 @@ impl DbtProjectCompilation {
                     evicted
                 ));
             }
+
+            // The store read the YAML columns of the local nodes when it was
+            // made. Give it the ones of the project as it is now.
+            refresh_local_schemas(
+                &store,
+                &self.resolved_state.nodes,
+                self.resolved_state.adapter_type,
+                feature_stack.adapter.type_ops_factory.as_ref(),
+            )?;
 
             store
         } else {

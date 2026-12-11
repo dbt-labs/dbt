@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use std::{any::Any, collections::BTreeMap, fmt::Display, path::PathBuf, sync::Arc};
 
 use chrono::Utc;
-use dbt_adapter_core::{AdapterType, CONCURRENT_MICROBATCH_ADAPTERS};
+use dbt_adapter_core::AdapterType;
 use dbt_common::constants::{DBT_COMPILED_DIR_NAME, DBT_RUN_DIR_NAME};
 use dbt_common::io_args::{ComputeArg, StaticAnalysisKind, StaticAnalysisOffReason};
 use dbt_common::path::{DbtPath, get_snapshot_write_path, get_target_write_path};
@@ -326,7 +326,7 @@ pub trait InternalDbtNode:
     }
 
     // Incremental strategy validation
-    fn warn_on_microbatch(&self, _adapter_type: AdapterType) -> usize {
+    fn warn_on_microbatch(&self) -> usize {
         0
     }
 
@@ -1520,16 +1520,12 @@ impl InternalDbtNode for DbtModel {
         self.__model_attr__.introspection
     }
 
-    fn warn_on_microbatch(&self, adapter_type: AdapterType) -> usize {
+    fn warn_on_microbatch(&self) -> usize {
         let uses_microbatch =
             self.__model_attr__.incremental_strategy == Some(DbtIncrementalStrategy::Microbatch);
         let forces_concurrent_batches = self.deprecated_config.concurrent_batches == Some(true);
 
-        usize::from(
-            uses_microbatch
-                && forces_concurrent_batches
-                && !CONCURRENT_MICROBATCH_ADAPTERS.contains(&adapter_type),
-        )
+        usize::from(uses_microbatch && forces_concurrent_batches)
     }
 
     fn get_group(&self) -> Option<String> {
@@ -5309,10 +5305,8 @@ impl Nodes {
     }
 
     pub fn warn_on_microbatch(&self, adapter_type: AdapterType) -> FsResult<()> {
-        let models_forcing_concurrent_batches: usize = self
-            .iter()
-            .map(|(_, node)| node.warn_on_microbatch(adapter_type))
-            .sum();
+        let models_forcing_concurrent_batches: usize =
+            self.iter().map(|(_, node)| node.warn_on_microbatch()).sum();
 
         if models_forcing_concurrent_batches > 0 {
             let maybe_plural_count_of_models = if models_forcing_concurrent_batches == 1 {
