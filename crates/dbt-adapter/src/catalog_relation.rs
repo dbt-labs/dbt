@@ -1178,7 +1178,7 @@ fn from_model_config_and_catalogs_default(
             }
         }
         // Lake compute behaves as DuckDB-backed for relation-building purposes.
-        AdapterType::DuckDB | AdapterType::LakeCompute | AdapterType::MotherDuck => {
+        AdapterType::DuckDB | AdapterType::LakeCompute => {
             match model_catalog_name(model, adapter_type) {
                 None => return Ok(CatalogRelation::default_catalog_relation_duckdb()),
                 Some(catalog_name) => catalog_name,
@@ -1186,6 +1186,16 @@ fn from_model_config_and_catalogs_default(
         }
         AdapterType::Spark => match model_catalog_name(model, AdapterType::Spark) {
             None => return Ok(CatalogRelation::default_catalog_relation_spark()),
+            Some(catalog_name) => catalog_name,
+        },
+        AdapterType::MotherDuck => match model_catalog_name(model, AdapterType::MotherDuck) {
+            None => {
+                return Ok(CatalogRelation {
+                    adapter_type: AdapterType::MotherDuck,
+                    catalog_type: CatalogType::MotherDuck,
+                    ..CatalogRelation::default_catalog_relation_duckdb()
+                });
+            }
             Some(catalog_name) => catalog_name,
         },
         _ => Err(AdapterError::new(
@@ -1240,6 +1250,9 @@ fn from_model_config_and_catalogs_default(
         }
         (AdapterType::Bigquery, CatalogType::BiglakeMetastore) => {
             CatalogRelation::build_bigquery_biglake_with_catalogs(model, catalog, &catalog_name)
+        }
+        (AdapterType::MotherDuck, CatalogType::MotherDuck) => {
+            CatalogRelation::build_motherduck_with_catalogs(catalog, &catalog_name)
         }
         // Horizon/Unity are Iceberg REST under the hood; with duckdb 1.5.4's
         // write-compat ATTACH options they are writable, so models may target
@@ -1318,6 +1331,13 @@ fn from_model_config_and_catalogs_default(
             AdapterErrorKind::Configuration,
             format!(
                 "Catalog '{catalog_name}' has type '{}'; Spark v2 mapping supports only 'glue' and 'iceberg_rest'",
+                other.as_str()
+            ),
+        )),
+        (AdapterType::MotherDuck, other) => Err(AdapterError::new(
+            AdapterErrorKind::Configuration,
+            format!(
+                "Catalog '{catalog_name}' has type '{}'; MotherDuck v2 mapping supports only 'motherduck'",
                 other.as_str()
             ),
         )),
@@ -1487,6 +1507,37 @@ impl CatalogRelation {
             catalog_type: catalog.catalog_type,
             table_format: catalog.table_format,
             file_format: Some("iceberg".to_string()),
+            external_volume: None,
+            catalog_database: Some(catalog_database),
+            lakehouse_catalog: None,
+            base_location: None,
+            adapter_properties: BTreeMap::new(),
+            is_transient: None,
+        })
+    }
+
+    fn build_motherduck_with_catalogs(
+        catalog: &CatalogSpecView<'_>,
+        catalog_name: &str,
+    ) -> AdapterResult<CatalogRelation> {
+        let motherduck = require_platform_block(catalog, catalog_name, "motherduck")?;
+        // The ATTACH alias models route to.
+        let catalog_database = get_yaml_str(motherduck, FIELD_CATALOG_DATABASE)
+            .map(|db| dbt_adapter_sql::ident::sanitize_identifier(db, AdapterType::MotherDuck))
+            .ok_or_else(|| {
+                AdapterError::new(
+                    AdapterErrorKind::Configuration,
+                    format!("Catalog '{catalog_name}' motherduck requires catalog_database"),
+                )
+            })?;
+
+        Ok(CatalogRelation {
+            adapter_type: AdapterType::MotherDuck,
+            catalog_name: Some(catalog_name.to_string()),
+            integration_name: None,
+            catalog_type: CatalogType::MotherDuck,
+            table_format: catalog.table_format,
+            file_format: None,
             external_volume: None,
             catalog_database: Some(catalog_database),
             lakehouse_catalog: None,
@@ -3639,6 +3690,121 @@ catalogs:
                 "Snowflake v2 unity does not support model field 'external_volume' yet."
             ));
         }
+    }
+
+    // ===== MotherDuck v2 tests =====
+
+    #[test]
+    fn motherduck_catalog_builds_relation_in_catalog_database() {
+        let catalogs = load_catalogs_yaml(
+            r#"
+catalogs:
+  - name: reporting
+    type: motherduck
+    table_format: default
+    config:
+      motherduck:
+        attach_database: actual_database_name
+        catalog_database: reporting_alias
+"#,
+        );
+        let m = model(
+            AdapterType::MotherDuck,
+            json!({ "catalog_name": "reporting" }),
+        );
+
+        let relation =
+            from_model_config_and_catalogs_default(AdapterType::MotherDuck, &m, Arc::new(catalogs))
+                .unwrap();
+
+        assert_eq!(relation.adapter_type, AdapterType::MotherDuck);
+        assert_eq!(relation.catalog_name.as_deref(), Some("reporting"));
+        assert_eq!(relation.catalog_type, CatalogType::MotherDuck);
+        assert_eq!(relation.table_format, TableFormat::Default);
+        assert_eq!(
+            relation.catalog_database.as_deref(),
+            Some("reporting_alias")
+        );
+    }
+
+    #[test]
+    fn motherduck_catalog_database_is_sanitized_like_duckdb() {
+        let catalogs = load_catalogs_yaml(
+            r#"
+catalogs:
+  - name: reporting
+    type: motherduck
+    table_format: default
+    config:
+      motherduck:
+        catalog_database: 'my-alias"; drop'
+"#,
+        );
+        let m = model(
+            AdapterType::MotherDuck,
+            json!({ "catalog_name": "reporting" }),
+        );
+
+        let relation =
+            from_model_config_and_catalogs_default(AdapterType::MotherDuck, &m, Arc::new(catalogs))
+                .unwrap();
+
+        assert_eq!(relation.catalog_database.as_deref(), Some("myaliasdrop"));
+    }
+
+    #[test]
+    fn motherduck_rejects_unsupported_catalog_type_as_configuration_error() {
+        let catalogs = load_catalogs_yaml(
+            r#"
+catalogs:
+  - name: local_files
+    type: local_filesystem
+    table_format: default
+    config:
+      duckdb:
+        root_path: data
+"#,
+        );
+        let m = model(
+            AdapterType::MotherDuck,
+            json!({ "catalog_name": "local_files" }),
+        );
+
+        let error =
+            from_model_config_and_catalogs_default(AdapterType::MotherDuck, &m, Arc::new(catalogs))
+                .unwrap_err();
+        assert_eq!(error.kind(), AdapterErrorKind::Configuration);
+        assert!(
+            error
+                .to_string()
+                .contains("MotherDuck v2 mapping supports only 'motherduck'"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn motherduck_without_catalog_name_is_not_duckdb_native() {
+        let catalogs = load_catalogs_yaml(
+            r#"
+catalogs:
+  - name: reporting
+    type: motherduck
+    table_format: default
+    config:
+      motherduck:
+        catalog_database: reporting
+"#,
+        );
+        let relation = from_model_config_and_catalogs_default(
+            AdapterType::MotherDuck,
+            &model(AdapterType::MotherDuck, json!({})),
+            Arc::new(catalogs),
+        )
+        .unwrap();
+
+        assert_eq!(relation.adapter_type, AdapterType::MotherDuck);
+        assert_eq!(relation.catalog_type, CatalogType::MotherDuck);
+        assert!(relation.catalog_name.is_none());
     }
 
     // ===== DuckDB v2 tests =====

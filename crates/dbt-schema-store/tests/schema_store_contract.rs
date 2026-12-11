@@ -651,6 +651,93 @@ fn local_schema_not_persisted() {
     );
 }
 
+/// A local schema is the YAML columns of its node. There is nothing to read
+/// again from the warehouse when it is old, so a refresh interval on the node
+/// does not evict it. A store that lives longer than the interval still
+/// answers with the YAML columns, and a schema that is read from the
+/// warehouse does not take their place.
+#[test]
+fn a_local_schema_is_not_evicted() {
+    let dir = TempDir::new().unwrap();
+    let c = cfqn("db", "s", "local_src");
+    let uid = "source.pkg.local_src";
+
+    let local_entry = LocalSchemaEntry {
+        cfqn: c.clone(),
+        unique_id: uid.to_string(),
+        schema: make_schema("yaml"),
+    };
+    let store = SchemaStore::new(
+        dir.path().to_path_buf(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::from([(c.clone(), uid.to_string())]),
+        vec![local_entry],
+        HashMap::new(),
+    );
+
+    // The entry is now older than the interval of the node.
+    std::thread::sleep(Duration::from_millis(5));
+    let short_ttl: HashMap<String, Option<Duration>> =
+        [(uid.to_string(), Some(Duration::from_millis(1)))].into();
+    assert_eq!(store.evict_stale_entries(&short_ttl), 0);
+    assert!(store.exists(&c), "a local schema must stay in the store");
+
+    store
+        .register_schema(&c, None, make_schema("warehouse"), true)
+        .unwrap();
+    assert_eq!(
+        store.get_schema(&c).unwrap().inner().field(0).name(),
+        "yaml"
+    );
+}
+
+fn local_entry(c: &CanonicalFqn, uid: &str, column: &str) -> LocalSchemaEntry {
+    LocalSchemaEntry {
+        cfqn: c.clone(),
+        unique_id: uid.to_string(),
+        schema: make_schema(column),
+    }
+}
+
+fn first_column(store: &SchemaStore, c: &CanonicalFqn) -> Option<String> {
+    store
+        .get_schema(c)
+        .map(|entry| entry.inner().field(0).name().clone())
+}
+
+/// A store that is kept between compiles is given the YAML columns of its
+/// local nodes again. It then answers with them as they are now. Which nodes
+/// are local is fixed when the store is made: a schema for a node that is not
+/// local in the store is left out.
+#[test]
+fn refresh_local_schemas_replaces_the_yaml_columns() {
+    let dir = TempDir::new().unwrap();
+    let local = cfqn("db", "s", "orders");
+    let local_uid = "model.pkg.orders";
+    let selected = cfqn("db", "s", "customers");
+    let selected_uid = "model.pkg.customers";
+    let store = SchemaStore::new(
+        dir.path().to_path_buf(),
+        HashMap::from([(selected.clone(), selected_uid.to_string())]),
+        HashMap::new(),
+        HashMap::from([(local.clone(), local_uid.to_string())]),
+        vec![local_entry(&local, local_uid, "v1")],
+        HashMap::new(),
+    );
+    let generation = store.changes_since(0).generation;
+
+    store.refresh_local_schemas(vec![
+        local_entry(&local, local_uid, "v2"),
+        local_entry(&selected, selected_uid, "v2"),
+    ]);
+
+    assert_eq!(first_column(&store, &local).as_deref(), Some("v2"));
+    assert_eq!(first_column(&store, &selected), None);
+    // The change is in the log, so a copy of the store is brought up to date.
+    assert_eq!(store.changes_since(generation).registered, vec![local]);
+}
+
 // ── delta writes: only dirty entries saved ────────────────────────────────────
 
 /// Clean (loaded-from-disk) entries must not generate a new epoch file on save.

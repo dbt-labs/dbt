@@ -496,14 +496,42 @@ impl SchemaStore {
 
         // Register local schemas during construction
         for ls in local_schemas {
-            let entry = LookupEntry::Local(ls.cfqn.clone());
-            let schema_with_origin = add_schema_origin_metadata(ls.schema.clone(), "local");
-            let _ = store
-                .state
-                .register_schema(&entry, None, schema_with_origin, true);
+            store.register_local_schema(&ls);
         }
 
         store
+    }
+
+    fn register_local_schema(&self, local_schema: &crate::LocalSchemaEntry) {
+        let entry = LookupEntry::Local(local_schema.cfqn.clone());
+        let schema_with_origin = add_schema_origin_metadata(local_schema.schema.clone(), "local");
+        let _ = self
+            .state
+            .register_schema(&entry, None, schema_with_origin, true);
+    }
+
+    /// The nodes with `schema_origin: local` in this store, as their relation
+    /// and their `unique_id`.
+    pub fn local_nodes(&self) -> impl Iterator<Item = (&CanonicalFqn, &UniqueId)> {
+        self.local.iter()
+    }
+
+    /// Replaces the schemas of local nodes with the ones in `local_schemas`.
+    ///
+    /// The store reads the YAML columns of its local nodes when it is made, so
+    /// a store that is kept between compiles is given them again: the YAML can
+    /// have other columns now. Which nodes are local is fixed when the store
+    /// is made, as the selection and the frontier are, so an entry for a
+    /// relation that is not local here is left out.
+    pub fn refresh_local_schemas(&self, local_schemas: Vec<crate::LocalSchemaEntry>) {
+        for local_schema in local_schemas {
+            if !self.local.contains_left(&local_schema.cfqn) {
+                continue;
+            }
+            self.register_local_schema(&local_schema);
+            // Last, so a reader of the log can resolve the entry.
+            self.log(Change::Registered(local_schema.cfqn));
+        }
     }
 
     /// Retains a metadata lookup failure for this invocation only.
@@ -666,14 +694,11 @@ impl SchemaStore {
                     .iter()
                     .map(|(cfqn, uid)| (LookupEntry::Frontier(cfqn.clone()), uid)),
             )
-            .chain(
-                self.local
-                    .iter()
-                    .map(|(cfqn, uid)| (LookupEntry::Local(cfqn.clone()), uid)),
-            )
             .map(|(entry, uid)| (entry, get_interval(uid)))
             .collect();
 
+        // A local entry is not in the list. It is the YAML columns of its
+        // node, so it does not get old, and nothing would read it again.
         self.state.evict_stale_entries(&entries_with_intervals)
     }
 
