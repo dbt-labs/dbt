@@ -22,8 +22,81 @@ use crate::task_cache::{
 
 const EXPIRATION_TIME: i64 = 30 * 24 * 60 * 60; // 30 days in seconds
 
+/// Opens a fresh connection with the login the cache was created with.
+enum FreshConnection {
+    Single(Client),
+    Cluster(ClusterClient),
+    #[cfg(test)]
+    Fake {
+        opened: Arc<std::sync::atomic::AtomicUsize>,
+        error: Option<String>,
+    },
+}
+
+impl FreshConnection {
+    /// The error from opening a fresh connection, or `None` if it opens or
+    /// gives no answer in time.
+    async fn error(&self) -> Option<String> {
+        #[cfg(test)]
+        if let Self::Fake { opened, error } = self {
+            opened.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(TokioDuration::from_millis(20)).await;
+            return error.clone();
+        }
+        let attempt = async {
+            match self {
+                Self::Single(client) => client.get_multiplexed_tokio_connection().await.err(),
+                Self::Cluster(client) => client.get_async_connection().await.err(),
+                #[cfg(test)]
+                Self::Fake { .. } => None,
+            }
+        };
+        tokio::time::timeout(LOGIN_CHECK_TIMEOUT, attempt)
+            .await
+            .ok()
+            .flatten()
+            .map(|e| e.to_string())
+    }
+}
+
+/// The login check behind every heartbeat of one cache. Heartbeats that fail
+/// together share one fresh connection and its answer, so an outage is not
+/// met with a connection per held lock.
+struct SharedLoginCheck {
+    fresh_connection: FreshConnection,
+    reuse_for: TokioDuration,
+    last: Mutex<Option<(tokio::time::Instant, Option<String>)>>,
+}
+
+impl SharedLoginCheck {
+    fn new(fresh_connection: FreshConnection, reuse_for: TokioDuration) -> Self {
+        Self {
+            fresh_connection,
+            reuse_for,
+            last: Mutex::new(None),
+        }
+    }
+
+    /// The error from a fresh connection: the last answer while its check
+    /// started less than `reuse_for` ago, otherwise a new one. Callers that arrive while a
+    /// connection is being opened wait for its answer.
+    async fn error(&self) -> Option<String> {
+        let mut last = self.last.lock().await;
+        if let Some((started_at, answer)) = last.as_ref()
+            && started_at.elapsed() < self.reuse_for
+        {
+            return answer.clone();
+        }
+        let started_at = tokio::time::Instant::now();
+        let answer = self.fresh_connection.error().await;
+        *last = Some((started_at, answer.clone()));
+        answer
+    }
+}
+
 pub struct TaskCacheRedis<T: ConnectionLike> {
     connection: Mutex<T>,
+    login_check: SharedLoginCheck,
     project_id: String,
     environment_id: String,
     account_id: String,
@@ -62,6 +135,10 @@ impl TaskCacheRedis<MultiplexedConnection> {
 
         Ok(Self {
             connection: Mutex::new(connection),
+            login_check: SharedLoginCheck::new(
+                FreshConnection::Single(client),
+                LOGIN_CHECK_INTERVAL,
+            ),
             project_id,
             environment_id,
             account_id,
@@ -113,6 +190,10 @@ impl TaskCacheRedis<ClusterConnection> {
 
         Ok(Self {
             connection: Mutex::new(connection),
+            login_check: SharedLoginCheck::new(
+                FreshConnection::Cluster(client),
+                LOGIN_CHECK_INTERVAL,
+            ),
             project_id,
             environment_id,
             account_id,
@@ -308,6 +389,119 @@ fn should_emit_heartbeat_warning(was_failing: bool, write_succeeded: bool) -> bo
     write_succeeded == was_failing
 }
 
+const LOGIN_CHECK_TIMEOUT: TokioDuration = TokioDuration::from_secs(5);
+
+/// Shortest gap between two login checks in one failure streak.
+const LOGIN_CHECK_INTERVAL: TokioDuration = TokioDuration::from_secs(30);
+
+/// Whether a failed heartbeat write should be followed by a login check on a
+/// fresh connection. A cluster connection drops a node whose reconnect is
+/// refused and reports only that no connection is left, so the write error
+/// alone cannot tell a refused login from an outage.
+fn login_check_due(
+    warned: Option<ErrorCode>,
+    err: &str,
+    since_last_check: Option<TokioDuration>,
+) -> bool {
+    warned != Some(ErrorCode::StateHeartbeatRedisAuthFailed)
+        && redis_warning_code(ErrorCode::StateHeartbeatFailed, err)
+            == ErrorCode::StateHeartbeatFailed
+        && since_last_check.is_none_or(|gap| gap >= LOGIN_CHECK_INTERVAL)
+}
+
+/// The code to warn with for a failed heartbeat write, if any. `warned` is
+/// the code this failure streak has already warned with, and `login_check`
+/// is the error from a fresh connection, when one was tried and failed. A
+/// streak warns on its first failure, and once more if a later failure turns
+/// out to be a refused login.
+fn heartbeat_failure_warning(
+    warned: Option<ErrorCode>,
+    err: &str,
+    login_check: Option<&str>,
+) -> Option<ErrorCode> {
+    let code = redis_warning_code(ErrorCode::StateHeartbeatFailed, err);
+    let code = match login_check {
+        Some(check) if code == ErrorCode::StateHeartbeatFailed => redis_warning_code(code, check),
+        _ => code,
+    };
+    match warned {
+        None => Some(code),
+        Some(ErrorCode::StateHeartbeatFailed)
+            if code == ErrorCode::StateHeartbeatRedisAuthFailed =>
+        {
+            Some(code)
+        }
+        Some(_) => None,
+    }
+}
+
+/// A login check running beside the heartbeat, and the failed write it is for.
+/// The write is warned about once the check answers, so the retries never
+/// wait on it.
+struct LoginCheck {
+    failure: String,
+    answer: tokio::task::JoinHandle<Option<String>>,
+}
+
+/// Waits out the delay before the next heartbeat write. Returns the login
+/// check's answer if it arrives during the wait; the wait is `delay` either way.
+async fn wait_for_retry(
+    delay: TokioDuration,
+    login_check: Option<&mut tokio::task::JoinHandle<Option<String>>>,
+) -> Option<Option<String>> {
+    let sleep = tokio::time::sleep(delay);
+    tokio::pin!(sleep);
+    let Some(login_check) = login_check else {
+        sleep.await;
+        return None;
+    };
+    tokio::select! {
+        _ = &mut sleep => None,
+        answer = login_check => {
+            sleep.await;
+            Some(answer.ok().flatten())
+        }
+    }
+}
+
+/// Warns about a failed heartbeat write, unless this failure streak has
+/// already warned with the same code.
+fn warn_heartbeat_failure(warned: &mut Option<ErrorCode>, err: &str, login_check: Option<&str>) {
+    let Some(code) = heartbeat_failure_warning(*warned, err, login_check) else {
+        return;
+    };
+    let detail = match login_check {
+        Some(check) if code == ErrorCode::StateHeartbeatRedisAuthFailed => {
+            format!("{err} (a fresh connection failed: {check})")
+        }
+        _ => err.to_string(),
+    };
+    emit_warn_log_message(
+        code,
+        format!("Heartbeat write failed, retrying silently until it recovers: {detail}"),
+    );
+    *warned = Some(code);
+}
+
+/// The code to warn with for a Redis failure: `default`, unless the error
+/// text says Redis refused the login. A refused heartbeat write has its own
+/// code, so each refusal follows only the rules written for its `default`.
+pub fn redis_warning_code(default: ErrorCode, err: &str) -> ErrorCode {
+    // Full phrases only: the text can carry a key built from a node name.
+    const LOGIN_REFUSED: [&str; 3] = [
+        "Password authentication failed",
+        "WRONGPASS: invalid username-password pair",
+        "NOAUTH: Authentication required",
+    ];
+    if !LOGIN_REFUSED.iter().any(|phrase| err.contains(phrase)) {
+        return default;
+    }
+    match default {
+        ErrorCode::StateHeartbeatFailed => ErrorCode::StateHeartbeatRedisAuthFailed,
+        _ => ErrorCode::StateRedisAuthFailed,
+    }
+}
+
 #[async_trait]
 impl<T: ConnectionLike + Sync + Send + 'static> TaskCache for TaskCacheRedis<T> {
     async fn check_connection(&self) -> Result<(), String> {
@@ -496,7 +690,9 @@ impl<T: ConnectionLike + Sync + Send + 'static> TaskCache for TaskCacheRedis<T> 
 
         tokio::spawn(async move {
             let mut delay = INITIAL_DELAY;
-            let mut was_failing = false;
+            let mut warned: Option<ErrorCode> = None;
+            let mut last_login_check: Option<tokio::time::Instant> = None;
+            let mut login_check: Option<LoginCheck> = None;
 
             loop {
                 if stop_signal.load(Ordering::Relaxed) {
@@ -510,7 +706,11 @@ impl<T: ConnectionLike + Sync + Send + 'static> TaskCache for TaskCacheRedis<T> 
 
                 match &write_result {
                     Ok(true) => {
-                        if should_emit_heartbeat_warning(was_failing, true) {
+                        if let Some(check) = login_check.take() {
+                            check.answer.abort();
+                            warn_heartbeat_failure(&mut warned, &check.failure, None);
+                        }
+                        if should_emit_heartbeat_warning(warned.is_some(), true) {
                             emit_info_log_message("Heartbeat writes recovered");
                         }
                     }
@@ -522,30 +722,52 @@ impl<T: ConnectionLike + Sync + Send + 'static> TaskCache for TaskCacheRedis<T> 
                             "Heartbeat stopped: this worker's lock was reclaimed by another owner",
                         );
                     }
+                    Err(_) if login_check.is_some() => {}
                     Err(err) => {
-                        if should_emit_heartbeat_warning(was_failing, false) {
-                            emit_warn_log_message(
-                                ErrorCode::StateHeartbeatFailed,
-                                format!(
-                                    "Heartbeat write failed, retrying silently until it recovers: {err}"
-                                ),
-                            );
+                        let since_last_check = last_login_check.map(|at| at.elapsed());
+                        if login_check_due(warned, err, since_last_check) {
+                            last_login_check = Some(tokio::time::Instant::now());
+                            let task_cache = task_cache.clone();
+                            login_check = Some(LoginCheck {
+                                failure: err.clone(),
+                                answer: tokio::spawn(async move {
+                                    task_cache.login_check.error().await
+                                }),
+                            });
+                        } else {
+                            warn_heartbeat_failure(&mut warned, err, None);
                         }
                     }
                 }
-                was_failing = !write_succeeded;
+                if write_succeeded {
+                    warned = None;
+                    last_login_check = None;
+                }
 
                 if matches!(&write_result, Ok(false)) {
                     break;
                 }
 
-                tokio::time::sleep(TokioDuration::from_micros(
+                let retry_wait = TokioDuration::from_micros(
                     heartbeat_sleep_duration(delay, write_succeeded)
                         .num_microseconds()
                         .unwrap() as u64,
-                ))
+                );
+                let answer = wait_for_retry(
+                    retry_wait,
+                    login_check.as_mut().map(|check| &mut check.answer),
+                )
                 .await;
+                let answered = answer.and_then(|answer| Some((answer, login_check.take()?)));
+                if let Some((answer, check)) = answered {
+                    warn_heartbeat_failure(&mut warned, &check.failure, answer.as_deref());
+                }
                 delay = next_heartbeat_delay(delay, write_succeeded);
+            }
+
+            if let Some(check) = login_check {
+                check.answer.abort();
+                warn_heartbeat_failure(&mut warned, &check.failure, None);
             }
         });
 
@@ -755,5 +977,231 @@ mod tests {
     #[test]
     fn repeated_successes_do_not_warn() {
         assert!(!should_emit_heartbeat_warning(false, true));
+    }
+
+    const DEFAULT_CODES: [ErrorCode; 2] = [
+        ErrorCode::StateLockUnavailable,
+        ErrorCode::StateHeartbeatFailed,
+    ];
+
+    #[test]
+    fn refused_login_warns_with_the_auth_code_for_where_it_happened() {
+        for err in [
+            "Failed to get Redis connection: Password authentication failed- AuthenticationFailed",
+            "WRONGPASS: invalid username-password pair or user is disabled",
+            "NOAUTH: Authentication required.",
+        ] {
+            assert_eq!(
+                redis_warning_code(ErrorCode::StateLockUnavailable, err),
+                ErrorCode::StateRedisAuthFailed,
+                "{err}"
+            );
+            assert_eq!(
+                redis_warning_code(ErrorCode::StateHeartbeatFailed, err),
+                ErrorCode::StateHeartbeatRedisAuthFailed,
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn refused_login_is_recognized_from_the_redis_client_errors() {
+        let errors = [
+            redis::RedisError::from((
+                redis::ErrorKind::AuthenticationFailed,
+                "Password authentication failed",
+            )),
+            redis::make_extension_error(
+                "WRONGPASS".to_string(),
+                Some("invalid username-password pair or user is disabled.".to_string()),
+            ),
+            redis::make_extension_error(
+                "NOAUTH".to_string(),
+                Some("Authentication required.".to_string()),
+            ),
+        ];
+        for err in errors {
+            assert_eq!(
+                redis_warning_code(ErrorCode::StateLockUnavailable, &err.to_string()),
+                ErrorCode::StateRedisAuthFailed,
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_heartbeat_streak_warns_again_when_a_later_failure_is_a_refused_login() {
+        let refused = "Password authentication failed- AuthenticationFailed";
+
+        let first = heartbeat_failure_warning(None, "broken pipe", None);
+        assert_eq!(first, Some(ErrorCode::StateHeartbeatFailed));
+        assert_eq!(heartbeat_failure_warning(first, "broken pipe", None), None);
+
+        let second = heartbeat_failure_warning(first, refused, None);
+        assert_eq!(second, Some(ErrorCode::StateHeartbeatRedisAuthFailed));
+        assert_eq!(heartbeat_failure_warning(second, refused, None), None);
+        assert_eq!(heartbeat_failure_warning(second, "broken pipe", None), None);
+    }
+
+    #[test]
+    fn a_dropped_cluster_connection_warns_by_what_a_fresh_login_says() {
+        let dropped = "No connections found for multi-node operation- ClusterConnectionNotFound";
+        let refused = "Failed to create initial connections - IoError: Password authentication failed- AuthenticationFailed";
+        let unreachable =
+            "Failed to create initial connections - IoError: Connection refused (os error 61)";
+
+        assert_eq!(
+            heartbeat_failure_warning(None, dropped, Some(refused)),
+            Some(ErrorCode::StateHeartbeatRedisAuthFailed)
+        );
+        let outage = heartbeat_failure_warning(None, dropped, Some(unreachable));
+        assert_eq!(outage, Some(ErrorCode::StateHeartbeatFailed));
+        assert_eq!(heartbeat_failure_warning(outage, dropped, None), None);
+        assert_eq!(
+            heartbeat_failure_warning(outage, dropped, Some(refused)),
+            Some(ErrorCode::StateHeartbeatRedisAuthFailed)
+        );
+    }
+
+    #[test]
+    fn login_is_checked_on_the_first_failure_then_at_most_every_interval() {
+        let dropped = "No connections found for multi-node operation- ClusterConnectionNotFound";
+        let failed = Some(ErrorCode::StateHeartbeatFailed);
+
+        assert!(login_check_due(None, dropped, None));
+        assert!(!login_check_due(
+            failed,
+            dropped,
+            Some(TokioDuration::from_secs(1))
+        ));
+        assert!(login_check_due(failed, dropped, Some(LOGIN_CHECK_INTERVAL)));
+    }
+
+    #[tokio::test]
+    async fn a_slow_login_check_does_not_delay_the_next_heartbeat_write() {
+        let retry = TokioDuration::from_millis(50);
+        let mut slow = tokio::spawn(async {
+            tokio::time::sleep(TokioDuration::from_secs(5)).await;
+            Some("refused".to_string())
+        });
+
+        let started = tokio::time::Instant::now();
+        let answer = wait_for_retry(retry, Some(&mut slow)).await;
+
+        assert_eq!(answer, None);
+        assert!(started.elapsed() < TokioDuration::from_secs(1));
+        slow.abort();
+    }
+
+    #[tokio::test]
+    async fn a_login_check_that_answers_during_the_wait_is_reported() {
+        let retry = TokioDuration::from_millis(50);
+        let mut quick = tokio::spawn(async { Some("refused".to_string()) });
+
+        let started = tokio::time::Instant::now();
+        let answer = wait_for_retry(retry, Some(&mut quick)).await;
+
+        assert_eq!(answer, Some(Some("refused".to_string())));
+        assert!(started.elapsed() >= retry);
+    }
+
+    fn fake_login_check(
+        reuse_for: TokioDuration,
+    ) -> (Arc<SharedLoginCheck>, Arc<std::sync::atomic::AtomicUsize>) {
+        let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fresh_connection = FreshConnection::Fake {
+            opened: opened.clone(),
+            error: Some("Password authentication failed".to_string()),
+        };
+        (
+            Arc::new(SharedLoginCheck::new(fresh_connection, reuse_for)),
+            opened,
+        )
+    }
+
+    #[tokio::test]
+    async fn heartbeats_failing_together_share_one_login_check() {
+        let (login_check, opened) = fake_login_check(LOGIN_CHECK_INTERVAL);
+
+        let heartbeats: Vec<_> = (0..64)
+            .map(|_| {
+                let login_check = login_check.clone();
+                tokio::spawn(async move { login_check.error().await })
+            })
+            .collect();
+        for heartbeat in heartbeats {
+            assert_eq!(
+                heartbeat.await.unwrap().as_deref(),
+                Some("Password authentication failed")
+            );
+        }
+
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_heartbeat_failing_soon_after_reuses_the_last_login_check() {
+        let (login_check, opened) = fake_login_check(LOGIN_CHECK_INTERVAL);
+
+        let first = login_check.error().await;
+        let second = login_check.error().await;
+
+        assert_eq!(first, second);
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn the_login_is_checked_again_once_the_last_answer_is_old() {
+        let (login_check, opened) = fake_login_check(TokioDuration::from_millis(20));
+
+        login_check.error().await;
+        tokio::time::sleep(TokioDuration::from_millis(60)).await;
+        login_check.error().await;
+
+        assert_eq!(opened.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_login_answer_ages_from_when_its_check_started() {
+        // The fake connection takes 20 ms, so the second check comes 45 ms
+        // after the first one started and 25 ms after it answered.
+        let (login_check, opened) = fake_login_check(TokioDuration::from_millis(40));
+
+        login_check.error().await;
+        tokio::time::sleep(TokioDuration::from_millis(25)).await;
+        login_check.error().await;
+
+        assert_eq!(opened.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn login_is_not_checked_once_the_refusal_is_known() {
+        let dropped = "No connections found for multi-node operation- ClusterConnectionNotFound";
+        let refused = "WRONGPASS: invalid username-password pair or user is disabled";
+
+        assert!(!login_check_due(None, refused, None));
+        assert!(!login_check_due(
+            Some(ErrorCode::StateHeartbeatRedisAuthFailed),
+            dropped,
+            Some(LOGIN_CHECK_INTERVAL)
+        ));
+    }
+
+    #[test]
+    fn other_redis_failures_keep_their_code() {
+        for err in [
+            "Failed to get Redis connection: Connection refused (os error 111)",
+            "timed out",
+            "broken pipe",
+            "Failed to invalidate task model.shop.stg_noauth_events: broken pipe",
+            "Failed to invalidate task model.shop.STG_NOAUTH_EVENTS: broken pipe",
+            "Failed to invalidate task model.shop.wrongpass_audit: timed out",
+            "Failed to invalidate task model.shop.NOAUTH: broken pipe",
+            "Failed to invalidate task model.shop.WRONGPASS: timed out",
+        ] {
+            for default in DEFAULT_CODES {
+                assert_eq!(redis_warning_code(default, err), default, "{err}");
+            }
+        }
     }
 }

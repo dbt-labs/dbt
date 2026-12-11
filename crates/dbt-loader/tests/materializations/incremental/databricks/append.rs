@@ -47,7 +47,10 @@ fn insert_context(harness: &MacroTestHarness) -> BTreeMap<String, Value> {
 }
 
 fn existing_table_harness(materialization_v2: bool) -> MacroTestHarness {
-    let harness = build_harness_with_materialization_v2(materialization_v2);
+    mock_existing_table(build_harness_with_materialization_v2(materialization_v2))
+}
+
+pub(super) fn mock_existing_table(harness: MacroTestHarness) -> MacroTestHarness {
     let existing = harness.relation(
         "TEST_DB",
         "TEST_SCHEMA",
@@ -60,7 +63,7 @@ fn existing_table_harness(materialization_v2: bool) -> MacroTestHarness {
     harness
 }
 
-fn mock_incremental_strategy(harness: &MacroTestHarness) {
+pub(super) fn mock_incremental_strategy(harness: &MacroTestHarness) {
     harness
         .mock()
         .on("get_relation_config", |_| Ok(Value::UNDEFINED));
