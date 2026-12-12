@@ -390,6 +390,20 @@ pub struct WarehouseSpecificNodeConfig {
     pub distribute_by_config: Option<StringOrArrayOfStrings>,
     #[warehouse(valid(Model, Snapshot))]
     pub primary_key_config: Option<StringOrArrayOfStrings>,
+
+    // DuckDB incremental merge strategy
+    #[warehouse(valid(Model))]
+    pub merge_clauses: Option<BTreeMap<String, YmlValue>>,
+    #[warehouse(valid(Model))]
+    pub merge_update_condition: Option<String>,
+    #[warehouse(valid(Model))]
+    pub merge_insert_condition: Option<String>,
+    #[warehouse(valid(Model))]
+    pub merge_on_using_columns: Option<StringOrArrayOfStrings>,
+    #[warehouse(valid(Model))]
+    pub merge_update_set_expressions: Option<BTreeMap<String, YmlValue>>,
+    #[warehouse(valid(Model))]
+    pub merge_returning_columns: Option<StringOrArrayOfStrings>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, DbtSchema)]
