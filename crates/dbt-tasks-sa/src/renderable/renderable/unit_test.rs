@@ -697,7 +697,7 @@ pub(crate) async fn run_unit_test_render(
         // another one. End its transaction here, not when the run phase finishes.
         let res = match ctx.adapter_for(node.as_ref()) {
             Ok(adapter) => {
-                crate::materialize::end_node_transaction(&adapter, node.unique_id(), res)
+                crate::materialize::end_node_transaction(&adapter, node.unique_id(), &[], res)
             }
             Err(_) => res,
         };

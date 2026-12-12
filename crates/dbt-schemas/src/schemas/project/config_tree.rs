@@ -670,24 +670,33 @@ impl<T: ResolvableConfig<T>> ProjectConfigResolver<T> {
             .config
     }
 
-    /// Like `resolve_with_overrides` but `override_fn` may fail. Use this when the override
-    /// logic itself can produce an error that must propagate to the caller.
+    /// Like `resolve_with_overrides` but `override_fn` may fail, and the node's picked adapter is
+    /// returned with its config. Use this when the override logic itself can produce an error
+    /// the caller must see.
     pub fn try_resolve_with_overrides<E>(
         &self,
         original_fqn: &[String],
         fqn: &[String],
         configs: &[Option<&T>],
         override_fn: impl FnOnce(&mut T) -> Result<(), E>,
-    ) -> Result<T::Resolved, E> {
+    ) -> Result<ResolvedNode<T::Resolved>, E> {
         let layers = NodeLayers {
             original_fqn,
             fqn,
             configs,
             inherited_adapter: None,
         };
-        let mut config = self.merge_node(&layers).config;
+        let ResolvedNode {
+            mut config,
+            adapter,
+            alias_adapter,
+        } = self.merge_node(&layers);
         override_fn(&mut config)?;
-        Ok(config.finalize())
+        Ok(ResolvedNode {
+            config: config.finalize(),
+            adapter,
+            alias_adapter,
+        })
     }
 
     /// Convenience wrapper: equivalent to `resolve_with_configs(fqn, fqn, &[properties_config])`.

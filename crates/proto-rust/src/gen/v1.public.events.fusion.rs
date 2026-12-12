@@ -174,6 +174,10 @@ pub struct Invocation {
     /// the end event. 0 when the command does not run nodes.
     #[prost(int32, tag = "13")]
     pub node_count: i32,
+    /// The TERM_PROGRAM environment variable of the terminal that ran this
+    /// command, e.g. vscode, iTerm.app, Apple_Terminal. Empty if unset.
+    #[prost(string, tag = "14")]
+    pub terminal_program: ::prost::alloc::string::String,
 }
 impl ::prost::Name for Invocation {
     const NAME: &'static str = "Invocation";

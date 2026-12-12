@@ -1139,11 +1139,19 @@ impl UnrenderedKeyRelevance {
             // whose set of non-modification keys is exactly the `CompareBehavior.Exclude` fields of
             // `NodeAndTestConfig` — the five below (core/dbt/artifacts/resources/v1/config.py @
             // v1.10.0).
-            NodeType::Model
-            | NodeType::Seed
-            | NodeType::Snapshot
-            | NodeType::Function
-            | NodeType::Test => {
+            // A model and a snapshot also have `static_analysis_config`.
+            NodeType::Model | NodeType::Snapshot => {
+                &[
+                    "tags",
+                    "group",                  // parity-excludes
+                    "static_analysis", // parity-exclude: Fusion-only, invocation-driven, no dbt-core equivalent
+                    "static_analysis_config", // parity-exclude: Fusion-only, no dbt-core equivalent
+                    "schema",
+                    "database",
+                    "alias", // ownership-excludes, counted in `check_relation_modified`
+                ]
+            }
+            NodeType::Seed | NodeType::Function | NodeType::Test => {
                 &[
                     "tags",
                     "group",           // parity-excludes
@@ -1160,8 +1168,9 @@ impl UnrenderedKeyRelevance {
             // via `same_database_representation`.
             NodeType::Source => {
                 &[
-                    "tags",            // parity-exclude
+                    "tags",                   // parity-exclude
                     "static_analysis", // parity-exclude: Fusion-only, invocation-driven, no dbt-core equivalent
+                    "static_analysis_config", // parity-exclude: Fusion-only, no dbt-core equivalent
                     "schema",
                     "database",
                     "alias", // ownership-excludes, counted in `check_relation_modified`
@@ -2098,6 +2107,18 @@ mod tests {
                         Some(Spanned::new(StaticAnalysisKind::Off))
                 }),
             ),
+            (
+                "static_analysis_config",
+                ExcludeKind::Parity,
+                Box::new(|n| {
+                    n.deprecated_config.static_analysis_config =
+                        Some(crate::schemas::common::StaticAnalysisConfig {
+                            schema_origin: Some(Spanned::new(
+                                crate::schemas::common::SchemaOrigin::Local,
+                            )),
+                        })
+                }),
+            ),
             // --- ownership-excludes: owned by `check_relation_modified`, not this comparator ---
             (
                 "schema",
@@ -2638,6 +2659,18 @@ mod tests {
                 }),
             ),
             (
+                "static_analysis_config",
+                ExcludeKind::Parity,
+                Box::new(|n| {
+                    n.deprecated_config.static_analysis_config =
+                        Some(crate::schemas::common::SqlStaticAnalysisConfig {
+                            schema_origin: Some(Spanned::new(
+                                crate::schemas::common::SqlSchemaOrigin::Local,
+                            )),
+                        })
+                }),
+            ),
+            (
                 "group",
                 ExcludeKind::Parity,
                 Box::new(|n| n.deprecated_config.group = Some("a_group".to_string())),
@@ -2942,6 +2975,18 @@ mod tests {
                 Box::new(|n| {
                     n.deprecated_config.static_analysis =
                         Some(Spanned::new(dbt_common::io_args::StaticAnalysisKind::Off))
+                }),
+            ),
+            (
+                "static_analysis_config",
+                ExcludeKind::Parity,
+                Box::new(|n| {
+                    n.deprecated_config.static_analysis_config =
+                        Some(crate::schemas::common::SqlStaticAnalysisConfig {
+                            schema_origin: Some(Spanned::new(
+                                crate::schemas::common::SqlSchemaOrigin::Local,
+                            )),
+                        })
                 }),
             ),
             // --- ownership-excludes: owned by `check_relation_modified`, not this comparator ---

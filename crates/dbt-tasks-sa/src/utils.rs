@@ -195,7 +195,10 @@ fn update_resolved_states_manifest_with_schemas_and_compiled_sql_core(
     for (unique_id, source) in resolved_state.nodes.sources.iter_mut() {
         if let Some(entry) = schema_cache.get_schema_by_unique_id(unique_id) {
             let columns = update_node_columns(
-                resolved_state.adapter_type,
+                adapter_type_outside_compute_platform(
+                    source.node_adapter(),
+                    resolved_state.adapter_type,
+                ),
                 type_ops_factory,
                 &source.__common_attr__,
                 &source.__base_attr__.columns,

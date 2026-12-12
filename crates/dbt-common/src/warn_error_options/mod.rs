@@ -409,7 +409,7 @@ fn project_flags_warn_error(flags: &Value) -> Option<bool> {
     project_flags_get_value(flags, "warn_error").and_then(Value::as_bool)
 }
 
-fn project_flags_warn_error_options(flags: &Value) -> Option<WarnErrorOptions> {
+pub fn project_flags_warn_error_options(flags: &Value) -> Option<WarnErrorOptions> {
     project_flags_get_value(flags, "warn_error_options").map(WarnErrorOptions::from_yaml_value)
 }
 
@@ -522,6 +522,8 @@ impl WarnErrorOptions {
             NotMatched,
             All, // least specific match, matches all error codes
             Group,
+            // A rule that names the code this one used to be reported as
+            Fallback,
             NamedEvent,
         }
 
@@ -544,6 +546,11 @@ impl WarnErrorOptions {
             }
             WarnErrorOptionValue::FusionCode(code) if *code == error_code as u16 => {
                 MatchType::NamedEvent
+            }
+            WarnErrorOptionValue::FusionCode(code)
+                if fallback_code(error_code).is_some_and(|fallback| fallback as u16 == *code) =>
+            {
+                MatchType::Fallback
             }
             WarnErrorOptionValue::SupportedLegacy(legacy)
                 if matches_legacy_error_code(*legacy, error_code) =>
@@ -642,6 +649,17 @@ impl WarnErrorOptions {
             Some((s, v)) if s > 0 => v,
             _ => WarnErrorDecision::Retain,
         }
+    }
+}
+
+/// The code `error_code` was reported as before it got its own code. A rule
+/// for that code still applies to it unless a rule names it directly, so a
+/// project's existing rules keep their effect.
+fn fallback_code(error_code: ErrorCode) -> Option<ErrorCode> {
+    match error_code {
+        ErrorCode::StateRedisAuthFailed => Some(ErrorCode::StateLockUnavailable),
+        ErrorCode::StateHeartbeatRedisAuthFailed => Some(ErrorCode::StateHeartbeatFailed),
+        _ => None,
     }
 }
 
@@ -846,6 +864,112 @@ mod tests {
         assert_eq!(
             escalated_by_name.decision_for_error_code(ErrorCode::DeprecatedConfigKey),
             WarnErrorDecision::UpgradeToError,
+        );
+    }
+
+    #[test]
+    fn a_split_out_code_follows_the_rule_for_the_code_it_used_to_be() {
+        let decision = |options: &str, code: ErrorCode| {
+            parse_warn_error_options(options)
+                .unwrap()
+                .decision_for_error_code(code)
+        };
+        let lock_login = ErrorCode::StateRedisAuthFailed;
+        let heartbeat_login = ErrorCode::StateHeartbeatRedisAuthFailed;
+
+        let options = "{error: all, warn: [StateHeartbeatFailed]}";
+        assert_eq!(
+            decision(options, heartbeat_login),
+            WarnErrorDecision::Retain
+        );
+        assert_eq!(
+            decision(options, lock_login),
+            WarnErrorDecision::UpgradeToError
+        );
+
+        let options = "{error: all, silence: [StateLockUnavailable]}";
+        assert_eq!(decision(options, lock_login), WarnErrorDecision::Silence);
+        assert_eq!(
+            decision(options, heartbeat_login),
+            WarnErrorDecision::UpgradeToError
+        );
+    }
+
+    #[test]
+    fn a_split_out_code_ignores_the_rule_for_the_other_older_code() {
+        let decision = |options: &str, code: ErrorCode| {
+            parse_warn_error_options(options)
+                .unwrap()
+                .decision_for_error_code(code)
+        };
+
+        for (options, lock, heartbeat) in [
+            (
+                "{error: [StateLockUnavailable]}",
+                WarnErrorDecision::UpgradeToError,
+                WarnErrorDecision::Retain,
+            ),
+            (
+                "{error: [StateLockUnavailable], silence: [StateHeartbeatFailed]}",
+                WarnErrorDecision::UpgradeToError,
+                WarnErrorDecision::Silence,
+            ),
+            (
+                "{error: [StateHeartbeatFailed]}",
+                WarnErrorDecision::Retain,
+                WarnErrorDecision::UpgradeToError,
+            ),
+        ] {
+            for (older, split_out, expected) in [
+                (
+                    ErrorCode::StateLockUnavailable,
+                    ErrorCode::StateRedisAuthFailed,
+                    lock,
+                ),
+                (
+                    ErrorCode::StateHeartbeatFailed,
+                    ErrorCode::StateHeartbeatRedisAuthFailed,
+                    heartbeat,
+                ),
+            ] {
+                assert_eq!(decision(options, older), expected, "{options}");
+                assert_eq!(decision(options, split_out), expected, "{options}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_rule_naming_the_split_out_code_beats_the_older_codes_rule() {
+        let decision = |options: &str, code: ErrorCode| {
+            parse_warn_error_options(options)
+                .unwrap()
+                .decision_for_error_code(code)
+        };
+
+        assert_eq!(
+            decision(
+                "{error: [StateRedisAuthFailed], warn: [StateLockUnavailable]}",
+                ErrorCode::StateRedisAuthFailed
+            ),
+            WarnErrorDecision::UpgradeToError
+        );
+        assert_eq!(
+            decision(
+                "{error: [StateHeartbeatFailed], silence: [StateHeartbeatRedisAuthFailed]}",
+                ErrorCode::StateHeartbeatRedisAuthFailed
+            ),
+            WarnErrorDecision::Silence
+        );
+    }
+
+    #[test]
+    fn a_rule_for_an_older_code_does_not_reach_unrelated_codes() {
+        let options =
+            parse_warn_error_options("{error: all, warn: [StateHeartbeatFailed]}").unwrap();
+
+        assert_eq!(
+            options.decision_for_error_code(ErrorCode::StateHeartbeatReclaimed),
+            WarnErrorDecision::UpgradeToError
         );
     }
 

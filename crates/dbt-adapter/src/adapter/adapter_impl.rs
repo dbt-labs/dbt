@@ -5,6 +5,10 @@ use crate::connection::{
     ConnectionGuard, borrow_tlocal_connection, clear_open_transaction, open_transaction,
     set_open_transaction,
 };
+use crate::engine::stmt::{
+    TransactionBoundary, is_server_error, transaction_boundary, warn_duplicate_columns,
+    with_create_or_alter_hint,
+};
 use crate::engine::{
     AdapterEngine, AdbcEngine, Options as ExecuteOptions, execute_query_with_retry,
 };
@@ -53,7 +57,7 @@ use crate::sql_types::TypeOps;
 use crate::stmt_splitter::StmtSplitter;
 use crate::value::*;
 use crate::{AdapterResult, load_catalogs, python};
-use dbt_adapter_engine::record_batch::{RecordBatchExt, RenamedColumn};
+use dbt_adapter_engine::record_batch::RecordBatchExt;
 
 use adbc_core::options::OptionValue;
 use arrow::array::{BooleanArray, RecordBatch, StringArray};
@@ -225,32 +229,6 @@ fn try_to_int_col(col: &arrow_array::Float64Array) -> bool {
     })
 }
 
-fn warn_duplicate_columns(node_id: Option<String>) -> impl FnOnce(&[RenamedColumn<'_>]) {
-    use std::fmt::Write;
-
-    move |renamed: &[RenamedColumn<'_>]| {
-        let mut msg = match &node_id {
-            Some(id) => format!(
-                "Query for node '{}' returned duplicate column names. \
-                 Columns were renamed to ensure uniqueness: ",
-                id
-            ),
-            None => "Query returned duplicate column names. \
-                     Columns were renamed to ensure uniqueness: "
-                .to_string(),
-        };
-
-        for (i, r) in renamed.iter().enumerate() {
-            if i > 0 {
-                msg.push_str(", ");
-            }
-            write!(msg, "'{}' -> '{}'", r.original, r.renamed).unwrap();
-        }
-
-        emit_warn_log_message(ErrorCode::DuplicateColumns, msg);
-    }
-}
-
 #[cfg(debug_assertions)]
 fn debug_compare_column_types(
     state: &State,
@@ -347,22 +325,30 @@ pub fn alias_types_from_state(state: &State) -> bool {
 
 /// Checks if the given [BaseRelation] matches the node currently being rendered
 pub(crate) fn matches_current_relation(state: &State, relation: &dyn BaseRelation) -> bool {
-    if let Some((database, schema, alias)) = database_schema_alias_from_state(state) {
-        // Lowercase name comparison because relation names from the local project
-        // are user specified, whereas the input relation may have been a normalized name
-        // from the warehouse
-        relation
-            .database_as_str()
-            .is_ok_and(|s| s.eq_ignore_ascii_case(&database))
-            && relation
-                .schema_as_str()
-                .is_ok_and(|s| s.eq_ignore_ascii_case(&schema))
-            && relation
-                .identifier_as_str()
-                .is_ok_and(|s| s.eq_ignore_ascii_case(&alias))
-    } else {
-        false
-    }
+    database_schema_alias_from_state(state).is_some_and(|(database, schema, alias)| {
+        relation_has_name(relation, &database, &schema, &alias)
+    })
+}
+
+/// Checks if the given [BaseRelation] has this database, this schema and this identifier
+pub fn relation_has_name(
+    relation: &dyn BaseRelation,
+    database: &str,
+    schema: &str,
+    identifier: &str,
+) -> bool {
+    // Lowercase name comparison because relation names from the local project
+    // are user specified, whereas the input relation may have been a normalized name
+    // from the warehouse
+    relation
+        .database_as_str()
+        .is_ok_and(|s| s.eq_ignore_ascii_case(database))
+        && relation
+            .schema_as_str()
+            .is_ok_and(|s| s.eq_ignore_ascii_case(schema))
+        && relation
+            .identifier_as_str()
+            .is_ok_and(|s| s.eq_ignore_ascii_case(identifier))
 }
 
 /// Discriminator for the adapter implementation path.
@@ -2531,7 +2517,14 @@ impl AdapterImpl {
         // being rendered and skip local compilation results for the current relation since the
         // compiled sql may represent a schema that the model will have when the run is done,
         // not the current state
-        if matches_current_relation(state, relation) {
+        //
+        // A node with `schema_origin: local` is the exception, in an invocation that executes
+        // no SQL. Its entry in the schema store is its YAML columns, which say what its table
+        // has, so the warehouse is not asked. An invocation that executes SQL asks the
+        // warehouse for every node: a materialization that compares the query with the table
+        // (`on_schema_change`) needs the columns that the table has now.
+        if matches_current_relation(state, relation) && !self.renders_local_node_without_sql(state)
+        {
             return Ok(None);
         };
 
@@ -5860,6 +5853,8 @@ fn builtin_incremental_strategies() -> Vec<DbtIncrementalStrategy> {
 pub struct AdapterImpl {
     inner: AdapterImplInner,
     schema_store: Option<Arc<dyn SchemaStoreTrait>>,
+    /// Whether the invocation executes the SQL it renders. Set when the adapter is built.
+    executes_sql: bool,
 }
 
 #[derive(Clone)]
@@ -5874,103 +5869,6 @@ enum AdapterImplInner {
     Impl(Arc<dyn AdapterEngine>),
     Replay(Arc<dyn Replayer>),
     Mock(MockState),
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum TransactionBoundary {
-    Begin,
-    Commit,
-    Rollback,
-}
-
-/// Whether the warehouse itself rejected the statement, so the session is idle and usable.
-/// The driver reports that as a `Driver` error with a SQLSTATE. A cancelled request (SQLSTATE
-/// 57014) or an error without a SQLSTATE, such as a dropped connection, leaves the session in an
-/// unknown state.
-fn is_server_error(err: &AdapterError) -> bool {
-    err.kind() == AdapterErrorKind::Driver && err.sqlstate() != "00000"
-}
-
-fn strip_leading_comments(mut sql: &str) -> &str {
-    loop {
-        sql = sql.trim_start();
-        if let Some(rest) = sql.strip_prefix("--") {
-            sql = match rest.find('\n') {
-                Some(i) => &rest[i + 1..],
-                None => return "",
-            };
-        } else if let Some(rest) = sql.strip_prefix("/*") {
-            sql = match rest.find("*/") {
-                Some(i) => &rest[i + 2..],
-                None => return "",
-            };
-        } else {
-            return sql;
-        }
-    }
-}
-
-fn transaction_boundary(sql: &str) -> Option<TransactionBoundary> {
-    let sql = strip_leading_comments(sql)
-        .trim_end()
-        .trim_end_matches(';')
-        .trim_end()
-        .to_ascii_lowercase();
-    let mut words = sql.split_whitespace();
-    match (words.next()?, words.next()) {
-        ("begin", None | Some("transaction" | "work" | "name"))
-        | ("start", Some("transaction")) => Some(TransactionBoundary::Begin),
-        ("commit", _) => Some(TransactionBoundary::Commit),
-        ("rollback", _) => Some(TransactionBoundary::Rollback),
-        _ => None,
-    }
-}
-
-/// Appended to a failed Snowflake `CREATE OR ALTER`: it declares the whole desired end state in
-/// place, and Snowflake rejects the ones it cannot apply (column reorders, type narrowing, a
-/// changed `transient` setting, ...). `CREATE OR REPLACE` always can.
-const CREATE_OR_ALTER_FAILURE_HINT: &str = "Hint: this statement was a CREATE OR ALTER, which cannot apply every change in place. \
-     If the error above is a change CREATE OR ALTER does not support, re-run with `--full-refresh` \
-     to rebuild the object with CREATE OR REPLACE.";
-
-/// Whether `sql` is a (Snowflake) `CREATE OR ALTER` statement, ignoring leading comments.
-fn is_create_or_alter(sql: &str) -> bool {
-    static CREATE_OR_ALTER: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?is)^\s*(?:(?:/\*.*?\*/|--[^\n]*)\s*)*create\s+or\s+alter\b")
-            .expect("valid regex")
-    });
-    CREATE_OR_ALTER.is_match(sql)
-}
-
-/// Adds [`CREATE_OR_ALTER_FAILURE_HINT`] to a database error raised by a Snowflake `CREATE OR ALTER`.
-///
-/// Only errors whose own text names `CREATE OR ALTER` get the hint, so a failure that has nothing
-/// to do with the statement form (permissions, a suspended warehouse, a dropped connection)
-/// is passed through unchanged.
-fn with_create_or_alter_hint(
-    adapter_type: AdapterType,
-    sql: &str,
-    err: AdapterError,
-) -> AdapterError {
-    if adapter_type != Snowflake || err.kind() != AdapterErrorKind::Driver {
-        return err;
-    }
-    if !is_create_or_alter(sql) {
-        return err;
-    }
-    if !err
-        .message()
-        .to_ascii_lowercase()
-        .contains("create or alter")
-    {
-        return err;
-    }
-    AdapterError::new_with_sqlstate_and_vendor_code(
-        err.kind(),
-        format!("{}\n{CREATE_OR_ALTER_FAILURE_HINT}", err.message()),
-        err.sqlstate().as_bytes().try_into().unwrap_or([b'0'; 5]),
-        err.vendor_code(),
-    )
 }
 
 impl AdapterImpl {
@@ -6021,6 +5919,7 @@ impl AdapterImpl {
         Self {
             inner: AdapterImplInner::Impl(engine),
             schema_store,
+            executes_sql: true,
         }
     }
 
@@ -6031,6 +5930,7 @@ impl AdapterImpl {
         Self {
             inner: AdapterImplInner::Replay(replay),
             schema_store,
+            executes_sql: true,
         }
     }
 
@@ -6081,7 +5981,32 @@ impl AdapterImpl {
                 behavior,
             }),
             schema_store: None,
+            executes_sql: true,
         }
+    }
+
+    /// This adapter, for an invocation that executes none of the SQL it renders.
+    ///
+    /// It answers a node with `schema_origin: local` about its own relation from the YAML of
+    /// the node. An adapter answers from the warehouse unless it is built this way.
+    pub fn executing_no_sql(mut self) -> Self {
+        self.executes_sql = false;
+        self
+    }
+
+    /// Whether the node that is being rendered has `schema_origin: local` and
+    /// the invocation executes no SQL.
+    ///
+    /// The YAML of a local node says which columns its table has. It cannot
+    /// say whether the table exists, and it is not the table. An invocation
+    /// that executes SQL acts on the relation as the warehouse has it.
+    pub(crate) fn renders_local_node_without_sql(&self, state: &State) -> bool {
+        !self.executes_sql
+            && node_id_from_state(state).is_some_and(|unique_id| {
+                self.schema_store
+                    .as_ref()
+                    .is_some_and(|store| store.local_relation_of(&unique_id).is_some())
+            })
     }
 
     pub fn get_schema_from_cache(
@@ -6768,6 +6693,60 @@ mod tests {
         }
     }
 
+    /// Hands `f` a Jinja state in which the node `unique_id` is being rendered.
+    fn with_rendered_node(unique_id: &str, f: impl FnOnce(&State)) {
+        use dbt_schemas::jinja_node::LazyNodeContext;
+        use dbt_schemas::schemas::DbtModel;
+        use dbt_schemas::schemas::serialization_utils::SerializationMode;
+
+        let mut model = DbtModel::default();
+        model.__common_attr__.unique_id = unique_id.to_string();
+        let model = Value::from_object(LazyNodeContext::from_node(
+            Arc::new(model),
+            SerializationMode::OmitNone,
+        ));
+        let env = Environment::new();
+        let template = env.template_from_str("").unwrap();
+        let state = template
+            .eval_to_state(BTreeMap::from([("model".to_string(), model)]), &[])
+            .unwrap();
+        f(&state);
+    }
+
+    #[test]
+    fn only_an_adapter_built_for_no_sql_answers_a_local_node_from_its_yaml() {
+        use crate::relation::do_create_relation;
+        use dbt_schema_store::mock_store::MockSchemaStore;
+
+        let local_node = "model.pkg.local";
+        let relation = do_create_relation(
+            DuckDB,
+            "db".to_string(),
+            "sch".to_string(),
+            Some("local".to_string()),
+            None,
+            DEFAULT_RESOLVED_QUOTING,
+        )
+        .unwrap();
+        let store = MockSchemaStore::new();
+        store.set_local_relation(
+            local_node.to_string(),
+            relation.get_canonical_fqn().unwrap(),
+        );
+        let store: Arc<dyn SchemaStoreTrait> = Arc::new(store);
+
+        let adapter = AdapterImpl::new(engine(DuckDB), Some(store));
+        let no_sql_adapter = adapter.clone().executing_no_sql();
+
+        with_rendered_node(local_node, |state| {
+            assert!(!adapter.renders_local_node_without_sql(state));
+            assert!(no_sql_adapter.renders_local_node_without_sql(state));
+        });
+        with_rendered_node("model.pkg.not_local", |state| {
+            assert!(!no_sql_adapter.renders_local_node_without_sql(state));
+        });
+    }
+
     fn engine(adapter_type: AdapterType) -> Arc<dyn AdapterEngine> {
         let config = match adapter_type {
             Snowflake => Mapping::from_iter([
@@ -6829,121 +6808,6 @@ mod tests {
             None,
             None,
         ))
-    }
-
-    fn driver_error(message: &str) -> AdapterError {
-        AdapterError::new_with_sqlstate_and_vendor_code(
-            AdapterErrorKind::Driver,
-            message.to_string(),
-            *b"22000",
-            Some(2108),
-        )
-    }
-
-    #[test]
-    fn is_create_or_alter_matches_the_statement_header_only() {
-        let cases = [
-            ("create or alter dynamic table t as (select 1)", true),
-            ("  CREATE   OR\n ALTER TABLE t (id int)", true),
-            (
-                "/* {\"app\": \"dbt\"} */ -- note\ncreate or alter table t (id int)",
-                true,
-            ),
-            ("create or replace dynamic table t as (select 1)", false),
-            ("create dynamic table t as (select 1)", false),
-            ("select 'create or alter' from t -- create or alter", false),
-        ];
-        for (sql, expected) in cases {
-            assert_eq!(is_create_or_alter(sql), expected, "for {sql:?}");
-        }
-    }
-
-    const CREATE_OR_ALTER_SQL: &str = "create or alter dynamic table t as (select 1)";
-
-    /// Whether the hint was added to `err` for a `sql` statement run on `adapter_type`.
-    fn gets_hint(adapter_type: AdapterType, sql: &str, err: AdapterError) -> bool {
-        with_create_or_alter_hint(adapter_type, sql, err)
-            .message()
-            .contains("--full-refresh")
-    }
-
-    #[test]
-    fn create_or_alter_failure_gets_a_full_refresh_hint() {
-        let msg = "[Snowflake] 002108 (22000): CREATE OR ALTER execution failed.";
-        let hinted = with_create_or_alter_hint(Snowflake, CREATE_OR_ALTER_SQL, driver_error(msg));
-        assert!(hinted.message().starts_with(msg) && hinted.message().contains("--full-refresh"));
-        let code = (hinted.kind(), hinted.sqlstate(), hinted.vendor_code());
-        assert_eq!(code, (AdapterErrorKind::Driver, "22000", Some(2108)));
-    }
-
-    #[test]
-    fn unrelated_failures_are_not_given_the_hint() {
-        let named = "[Snowflake] CREATE OR ALTER execution failed";
-        // The error says nothing about CREATE OR ALTER: permissions, warehouse, network, ...
-        let permission = driver_error("[Snowflake] 003001 (42501): Insufficient privileges");
-        assert!(!gets_hint(Snowflake, CREATE_OR_ALTER_SQL, permission));
-        // Not a CREATE OR ALTER statement, even if the error text mentions it.
-        let replace = "create or replace dynamic table t as (select 1)";
-        assert!(!gets_hint(Snowflake, replace, driver_error(named)));
-        // Not Snowflake.
-        assert!(!gets_hint(
-            Postgres,
-            CREATE_OR_ALTER_SQL,
-            driver_error(named)
-        ));
-        // Not a driver (database) error.
-        let config = AdapterError::new(AdapterErrorKind::Configuration, "CREATE OR ALTER");
-        assert!(!gets_hint(Snowflake, CREATE_OR_ALTER_SQL, config));
-    }
-
-    #[test]
-    fn is_server_error_needs_a_sqlstate_that_is_not_a_connection_failure() {
-        let err = |kind, sqlstate: &[u8; 5]| {
-            AdapterError::new_with_sqlstate_and_vendor_code(
-                kind,
-                "boom".to_string(),
-                *sqlstate,
-                None,
-            )
-        };
-        // The warehouse rejected the statement: the session is idle and can be rolled back.
-        assert!(is_server_error(&err(AdapterErrorKind::Driver, b"22012")));
-        // A cancelled request, or an error without a SQLSTATE, leaves the session in an unknown
-        // state.
-        assert!(!is_server_error(&err(
-            AdapterErrorKind::Cancelled,
-            b"57014"
-        )));
-        assert!(!is_server_error(&err(AdapterErrorKind::Driver, b"00000")));
-    }
-
-    #[test]
-    fn transaction_boundary_recognises_explicit_transaction_statements() {
-        use TransactionBoundary::{Begin, Commit, Rollback};
-        let cases = [
-            ("begin", Some(Begin)),
-            (" BEGIN;", Some(Begin)),
-            ("begin transaction", Some(Begin)),
-            ("begin work", Some(Begin)),
-            ("begin name t1", Some(Begin)),
-            ("start transaction", Some(Begin)),
-            ("commit", Some(Commit)),
-            ("COMMIT;", Some(Commit)),
-            ("/* Foo Bar */ COMMIT;", Some(Commit)),
-            ("-- comment\n/* block */ BEGIN;", Some(Begin)),
-            ("-- comment\nrollback work", Some(Rollback)),
-            ("rollback work", Some(Rollback)),
-            ("begin\n  select 1;\nend", None),
-            ("select 'begin'", None),
-            ("insert into t select 1", None),
-        ];
-        for (sql, expected) in cases {
-            assert_eq!(
-                transaction_boundary(sql),
-                expected,
-                "unexpected classification for {sql:?}"
-            );
-        }
     }
 
     #[test]
@@ -9220,5 +9084,54 @@ mod sidecar_relation_name_tests {
     #[test]
     fn sidecar_relation_name_leaves_plain_identifiers_unchanged() {
         assert_eq!(sidecar_relation_name("DB", "Sch_1", "t_x"), "DB.Sch_1.t_x");
+    }
+}
+
+#[cfg(test)]
+mod relation_has_name_tests {
+    use super::relation_has_name;
+    use crate::relation::do_create_relation;
+    use dbt_adapter_core::AdapterType;
+    use dbt_schemas::schemas::relations::DEFAULT_RESOLVED_QUOTING;
+    use dbt_schemas::schemas::relations::base::BaseRelation;
+
+    fn relation(database: &str, schema: &str, identifier: &str) -> Box<dyn BaseRelation> {
+        do_create_relation(
+            AdapterType::Snowflake,
+            database.to_string(),
+            schema.to_string(),
+            Some(identifier.to_string()),
+            None,
+            DEFAULT_RESOLVED_QUOTING,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn the_case_of_a_name_is_ignored() {
+        let relation = relation("ANALYTICS", "PUBLIC", "FCT_EVENTS");
+        assert!(relation_has_name(
+            relation.as_ref(),
+            "analytics",
+            "public",
+            "fct_events"
+        ));
+    }
+
+    #[test]
+    fn every_part_of_the_name_is_compared() {
+        let relation = relation("analytics", "public", "fct_events");
+        for (database, schema, identifier) in [
+            ("another_db", "public", "fct_events"),
+            ("analytics", "another_schema", "fct_events"),
+            ("analytics", "public", "another_table"),
+        ] {
+            assert!(!relation_has_name(
+                relation.as_ref(),
+                database,
+                schema,
+                identifier
+            ));
+        }
     }
 }

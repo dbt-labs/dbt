@@ -17,7 +17,10 @@ use dbt_common::{
     stats::NodeStatus,
     tracing::{
         dbt_metrics::{FusionMetricKey, return_exit_code_from_error_counter},
-        invocation::{InjectedNodeCounts, record_injected_node_counts, record_resolved_flags},
+        invocation::{
+            InjectedNodeCounts, record_cli_flag_from_project, record_injected_node_counts,
+            record_resolved_flags,
+        },
         metrics::increment_metric,
     },
 };
@@ -56,7 +59,7 @@ use dbt_schema_store::{
 use dbt_schemas::schemas::selection_override::resolve_selection_override;
 use dbt_tasks_core::{
     CompiledSqlCache, RunTaskResults,
-    local_schema_builder::{init_data_store, init_schema_store},
+    local_schema_builder::{init_data_store, init_schema_store, refresh_local_schemas},
     metricflow::MetricflowClient,
     run_cache::run_cache_service::run_cache_service_after_run_failed,
     run_cache_lifecycle::RunCacheLifecycle,
@@ -72,9 +75,9 @@ use dbt_common::{
     fail_fast::FailFast,
     fs_err,
     io_args::{
-        EvalArgs, EvalArgsBuilder, ListOutputFormat, Phases, ShowOptions,
-        optimize_test_defaults_from_project_flags, project_flag_lookup,
-        resolve_effective_optimize_tests,
+        BATCH_TESTS_ENV, EvalArgs, EvalArgsBuilder, ListOutputFormat, OptimizeTestsOptions, Phases,
+        SKIP_REDUNDANT_TESTS_ENV, ShowOptions, optimize_test_defaults_from_project_flags,
+        project_flag_lookup, resolve_effective_optimize_tests,
     },
     io_utils::{checkpoint_error_count_maybe_exit, checkpoint_maybe_exit},
     path::DbtPath,
@@ -149,6 +152,7 @@ use std::{sync::Arc, time::SystemTime};
 use crate::utils::update_manifest_with_macro_depends_on;
 use dbt_common::io_args::LocalExecutionBackendKind;
 use dbt_common::telemetry_command::TelemetryCommand;
+use dbt_common::warn_error_options::project_flags_get_value;
 use dbt_schemas::state::NodeResolverTracker;
 use serde_json::to_string_pretty;
 
@@ -753,7 +757,6 @@ impl<'a> CompilationPhasesExecutor<'a> {
                     self.arg.command == FsCommand::Compile || self.arg.command == FsCommand::Test;
                 let node_resolver = NodeResolver::from_dbt_nodes(
                     &resolved_state.nodes,
-                    resolved_state.adapter_type,
                     root_project_name,
                     None,
                     RunFilter {
@@ -1228,6 +1231,14 @@ impl DbtProjectCompilation {
             &loaded_project.dbt_state(),
             loaded_project.adapter_type(),
         );
+        record_cli_flag_from_project(
+            "manage_state",
+            executor.arg.run_cache_service,
+            loaded_project
+                .dbt_state()
+                .flags_with_user_settings()
+                .user_set("manage_state"),
+        );
         token.check_cancellation()?;
 
         let metricflow_server_client =
@@ -1429,49 +1440,14 @@ impl DbtProjectCompilation {
         Ok(schedule)
     }
 
-    /// Run tasks based on the arguments.
-    /// This can be called multiple times on the same compilation.
-    /// A run that Ctrl+C or `--fail-fast` stopped fails with [`RunTasksError::Cancelled`], which
-    /// carries its results.
-    #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::cognitive_complexity)]
-    pub async fn run_tasks(
+    /// Warns about a selection that matches no node, and about unit tests of the selection
+    /// that override a macro or need Lake Compute.
+    fn warn_about_selection(
         &self,
         arg: &EvalArgs,
-        cli: &Cli,
-        start: SystemTime,
-        mut jinja_env: JinjaEnv,
-        feature_stack: Arc<FeatureStack>,
-        schedule: Schedule<String>,
-        incremental_changes: Option<&IncrementalChanges>,
-        previous_cache_state: Option<Arc<DbtProjectCompilationCacheState>>,
-        jinja_type_checking_event_listener_factory: Arc<dyn JinjaTypeCheckingEventListenerFactory>,
-        task_runner_hooks_factory: &dyn TaskRunnerHooksFactory,
-        token: &CancellationToken,
-        previous_batch_results: HashMap<String, dbt_schemas::schemas::BatchResults>,
-        artifacts_sink: &mut DbtCommandExecutionArtifacts,
-    ) -> Result<DbtRunTasksResult, RunTasksError> {
-        token.check_cancellation()?;
-
-        let dbt_cloud_config = self.dbt_cloud_config().cloned();
-        let metricflow_server_client = self.metricflow_server_client.clone();
-        let maybe_previous_state = self.previous_state.clone();
-        let run_cache_state_selector_args = self.run_cache_state_selector_args.as_ref();
-        let root_project_quoting = self.resolved_state.root_project_quoting;
-        let project_optimize_tests =
-            optimize_test_defaults_from_project_flags(self.root_project().flags.as_ref());
-        let optimize_tests = resolve_effective_optimize_tests(
-            arg.command,
-            &arg.optimize_tests,
-            &project_optimize_tests,
-        );
-
-        // ========================================================================
-        // PHASE 3: Use Pipeline for Schedule
-        // ========================================================================
-
-        token.check_cancellation()?;
-
+        schedule: &Schedule<String>,
+        jinja_env: &JinjaEnv,
+    ) -> Result<(), RunTasksError> {
         // FEATURES: schedule cmd_show
         // Warn if no nodes were selected after applying selection criteria.
         if schedule.selected_nodes.is_empty() {
@@ -1540,7 +1516,7 @@ impl DbtProjectCompilation {
             &self.resolved_state.nodes,
             &schedule.selected_nodes,
             &self.resolved_state.macros,
-            &jinja_env,
+            jinja_env,
             dbt_dispatch_search_order,
         ) {
             emit_warn_log_from_fs_error(warning);
@@ -1553,34 +1529,11 @@ impl DbtProjectCompilation {
             emit_warn_log_from_fs_error(warning);
         }
 
-        // We may have elevated errors from selection
-        checkpoint_error_count_maybe_exit(arg)?;
+        Ok(())
+    }
 
-        feature_stack
-            .cli
-            .hooks
-            .will_run_tasks(cli, arg, &self.resolved_state, token)?;
-
-        // Give extensions access to the built schedule (and its resolved
-        // selection) before any tasks run. May terminate execution.
-        feature_stack.cli.hooks.did_build_schedule(
-            cli,
-            arg,
-            &self.resolved_state,
-            &schedule,
-            &jinja_env,
-            token,
-        )?;
-
-        // FEATURES: schedule
-        if arg.io.should_show(ShowOptions::Schedule) {
-            emit_info_event(
-                ShowResult::new_text(schedule.to_string(), "schedule", "Compile Time Schedule"),
-                None,
-            );
-        }
-        checkpoint_maybe_exit(arg, Phases::Schedule)?;
-
+    /// Prints the selected nodes, as `dbt list` does.
+    fn show_selected_nodes(&self, cli: &Cli, arg: &EvalArgs, schedule: &Schedule<String>) {
         // FEATURES: cmd_list
         if arg.io.should_show(ShowOptions::Nodes) {
             // Convert DisplayFormat to ListOutputFormat, warning if unsupported.
@@ -1612,30 +1565,10 @@ impl DbtProjectCompilation {
                 emit_info_event(event, None);
             }
         }
-        checkpoint_maybe_exit(arg, Phases::List)?;
+    }
 
-        token.check_cancellation()?;
-
-        // ========================================================================
-        // PHASE 4: Initialize Schema + Data Store. Initialize Adapter. Handle Defer
-        // ========================================================================
-
-        let operation_dep_ids: BTreeSet<String> = self
-            .resolved_state
-            .operations
-            .on_run_start
-            .iter()
-            .chain(&self.resolved_state.operations.on_run_end)
-            .flat_map(|op| op.__base_attr__.depends_on.nodes.iter().cloned())
-            .collect();
-        let extra_frontier_unique_ids: Option<&BTreeSet<String>> = if operation_dep_ids.is_empty() {
-            None
-        } else {
-            Some(&operation_dep_ids)
-        };
-
-        let execute_mode = Execute::from_compute_flag(arg.local_execution_backend);
-
+    /// Removes the schema caches on disk that a run must not read from an earlier one.
+    fn clear_stale_schema_caches(&self, arg: &EvalArgs, execute_mode: Execute) {
         let clear_schema_cache_dir = |cache_dir: PathBuf| {
             if cache_dir.exists() {
                 if let Err(e) = std::fs::remove_dir_all(&cache_dir) {
@@ -1670,6 +1603,21 @@ impl DbtProjectCompilation {
                     .join("internal"),
             );
         }
+    }
+
+    /// The schema store of a run: the one of the previous run without its stale entries, or
+    /// a new one.
+    async fn schema_store_of_run(
+        &self,
+        arg: &EvalArgs,
+        feature_stack: &FeatureStack,
+        schedule: &Schedule<String>,
+        previous_cache_state: Option<&Arc<DbtProjectCompilationCacheState>>,
+        extra_frontier_unique_ids: Option<&BTreeSet<String>>,
+        token: &CancellationToken,
+    ) -> FsResult<Arc<SchemaStore>> {
+        let maybe_previous_state = self.previous_state.clone();
+        let run_cache_state_selector_args = self.run_cache_state_selector_args.as_ref();
 
         // FEATURES: schema_hydration build_cache
         let schema_store = if let Some(previous_cache_state) = &previous_cache_state {
@@ -1697,6 +1645,15 @@ impl DbtProjectCompilation {
                 ));
             }
 
+            // The store read the YAML columns of the local nodes when it was
+            // made. Give it the ones of the project as it is now.
+            refresh_local_schemas(
+                &store,
+                &self.resolved_state.nodes,
+                self.resolved_state.adapter_type,
+                feature_stack.adapter.type_ops_factory.as_ref(),
+            )?;
+
             store
         } else {
             let schedule = if self.loaded_project.config().use_full_schema_store {
@@ -1712,7 +1669,7 @@ impl DbtProjectCompilation {
                     .await?,
                 )
             } else {
-                Cow::Borrowed(&schedule)
+                Cow::Borrowed(schedule)
             };
             Arc::new(init_schema_store(
                 schedule.as_ref(),
@@ -1720,8 +1677,185 @@ impl DbtProjectCompilation {
                 &arg.io.out_dir,
                 self.resolved_state.adapter_type,
                 extra_frontier_unique_ids,
+                feature_stack.adapter.type_ops_factory.as_ref(),
             )?)
         };
+
+        Ok(schema_store)
+    }
+
+    /// Counts the selected nodes that the task graph will process, by node type.
+    fn count_selected_nodes(
+        &self,
+        arg: &EvalArgs,
+        schedule: &Schedule<String>,
+        injected_runs: &InjectedRuns,
+    ) {
+        // Increment counters used in final run reporting.
+        // Checks are not graph work. Counting every selected check here reports them as
+        // "Processed" even when the parse-time gate never ran — because the user asked to skip
+        // it, or because the metadata it reads is not there. Asked the same way the gate asks,
+        // and it is the same answer: both run after parse, so the epochs either exist for both
+        // or for neither.
+        let count_checks = !arg.skip_checks
+            && dbt_tasks_sa::check::metadata_unavailable_reason(&arg.metadata_dir()).is_none();
+        let only_injected_nodes_have_tasks = injected_runs.own_command().is_some();
+        schedule.selected_nodes.iter().for_each(|unique_id| {
+            let node = self
+                .resolved_state
+                .nodes
+                .get_node(unique_id)
+                .expect("Node must exist");
+            let node_type = node.resource_type();
+            if node_type == NodeType::Check && !count_checks {
+                return;
+            }
+            // An injected node is counted once the graph is built: when it has a task.
+            if node.injected_kind().is_some() {
+                return;
+            }
+            // The graph of a command that a feature adds has tasks only for that feature's
+            // nodes. It selects the nodes they depend on, and does not process them.
+            if only_injected_nodes_have_tasks {
+                return;
+            }
+            increment_metric(FusionMetricKey::NodeCounts(node_type), 1);
+        });
+    }
+
+    /// Run tasks based on the arguments.
+    /// This can be called multiple times on the same compilation.
+    /// A run that Ctrl+C or `--fail-fast` stopped fails with [`RunTasksError::Cancelled`], which
+    /// carries its results.
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::cognitive_complexity)]
+    pub async fn run_tasks(
+        &self,
+        arg: &EvalArgs,
+        cli: &Cli,
+        start: SystemTime,
+        mut jinja_env: JinjaEnv,
+        feature_stack: Arc<FeatureStack>,
+        schedule: Schedule<String>,
+        incremental_changes: Option<&IncrementalChanges>,
+        previous_cache_state: Option<Arc<DbtProjectCompilationCacheState>>,
+        jinja_type_checking_event_listener_factory: Arc<dyn JinjaTypeCheckingEventListenerFactory>,
+        task_runner_hooks_factory: &dyn TaskRunnerHooksFactory,
+        token: &CancellationToken,
+        previous_batch_results: HashMap<String, dbt_schemas::schemas::BatchResults>,
+        artifacts_sink: &mut DbtCommandExecutionArtifacts,
+    ) -> Result<DbtRunTasksResult, RunTasksError> {
+        token.check_cancellation()?;
+
+        let dbt_cloud_config = self.dbt_cloud_config().cloned();
+        let metricflow_server_client = self.metricflow_server_client.clone();
+        let maybe_previous_state = self.previous_state.clone();
+        let run_cache_state_selector_args = self.run_cache_state_selector_args.as_ref();
+        let root_project_quoting = self.resolved_state.root_project_quoting;
+        let project_flags = self.root_project().flags.as_ref();
+        let project_optimize_tests = optimize_test_defaults_from_project_flags(project_flags);
+        let optimize_tests = resolve_effective_optimize_tests(
+            arg.command,
+            &arg.optimize_tests,
+            &project_optimize_tests,
+        );
+        for (name, option, project_key, env_var) in [
+            (
+                "skip_redundant_tests",
+                OptimizeTestsOptions::TestStaticAnalysis,
+                "skip_redundant_tests",
+                SKIP_REDUNDANT_TESTS_ENV,
+            ),
+            (
+                "aggregate_tests",
+                OptimizeTestsOptions::TestAggregation,
+                "batch_tests",
+                BATCH_TESTS_ENV,
+            ),
+        ] {
+            record_cli_flag_from_project(
+                name,
+                optimize_tests.contains(&option),
+                project_flags
+                    .and_then(|flags| project_flags_get_value(flags, project_key))
+                    .is_some()
+                    || std::env::var_os(env_var).is_some_and(|value| !value.is_empty()),
+            );
+        }
+
+        // ========================================================================
+        // PHASE 3: Use Pipeline for Schedule
+        // ========================================================================
+
+        token.check_cancellation()?;
+
+        self.warn_about_selection(arg, &schedule, &jinja_env)?;
+
+        // We may have elevated errors from selection
+        checkpoint_error_count_maybe_exit(arg)?;
+
+        feature_stack
+            .cli
+            .hooks
+            .will_run_tasks(cli, arg, &self.resolved_state, token)?;
+
+        // Give extensions access to the built schedule (and its resolved
+        // selection) before any tasks run. May terminate execution.
+        feature_stack.cli.hooks.did_build_schedule(
+            cli,
+            arg,
+            &self.resolved_state,
+            &schedule,
+            &jinja_env,
+            token,
+        )?;
+
+        // FEATURES: schedule
+        if arg.io.should_show(ShowOptions::Schedule) {
+            emit_info_event(
+                ShowResult::new_text(schedule.to_string(), "schedule", "Compile Time Schedule"),
+                None,
+            );
+        }
+        checkpoint_maybe_exit(arg, Phases::Schedule)?;
+
+        self.show_selected_nodes(cli, arg, &schedule);
+        checkpoint_maybe_exit(arg, Phases::List)?;
+
+        token.check_cancellation()?;
+
+        // ========================================================================
+        // PHASE 4: Initialize Schema + Data Store. Initialize Adapter. Handle Defer
+        // ========================================================================
+
+        let operation_dep_ids: BTreeSet<String> = self
+            .resolved_state
+            .operations
+            .on_run_start
+            .iter()
+            .chain(&self.resolved_state.operations.on_run_end)
+            .flat_map(|op| op.__base_attr__.depends_on.nodes.iter().cloned())
+            .collect();
+        let extra_frontier_unique_ids: Option<&BTreeSet<String>> = if operation_dep_ids.is_empty() {
+            None
+        } else {
+            Some(&operation_dep_ids)
+        };
+
+        let execute_mode = Execute::from_compute_flag(arg.local_execution_backend);
+
+        self.clear_stale_schema_caches(arg, execute_mode);
+
+        let schema_store = self
+            .schema_store_of_run(
+                arg,
+                &feature_stack,
+                &schedule,
+                previous_cache_state.as_ref(),
+                extra_frontier_unique_ids,
+                token,
+            )
+            .await?;
 
         // FEATURES: data_store
         let data_store = if let Some(previous_cache_state) = &previous_cache_state {
@@ -1770,6 +1904,7 @@ impl DbtProjectCompilation {
             } else {
                 AdapterConnectionMode::AllowRemote
             },
+            arg.command.executes_node_sql(),
         )?;
         let run_adapter_override = arg
             .adapter_override
@@ -2138,36 +2273,7 @@ impl DbtProjectCompilation {
             injected_runs.clone(),
         );
 
-        // Increment counters used in final run reporting.
-        // Checks are not graph work. Counting every selected check here reports them as
-        // "Processed" even when the parse-time gate never ran — because the user asked to skip
-        // it, or because the metadata it reads is not there. Asked the same way the gate asks,
-        // and it is the same answer: both run after parse, so the epochs either exist for both
-        // or for neither.
-        let count_checks = !arg.skip_checks
-            && dbt_tasks_sa::check::metadata_unavailable_reason(&arg.metadata_dir()).is_none();
-        let only_injected_nodes_have_tasks = injected_runs.own_command().is_some();
-        schedule.selected_nodes.iter().for_each(|unique_id| {
-            let node = self
-                .resolved_state
-                .nodes
-                .get_node(unique_id)
-                .expect("Node must exist");
-            let node_type = node.resource_type();
-            if node_type == NodeType::Check && !count_checks {
-                return;
-            }
-            // An injected node is counted once the graph is built: when it has a task.
-            if node.injected_kind().is_some() {
-                return;
-            }
-            // The graph of a command that a feature adds has tasks only for that feature's
-            // nodes. It selects the nodes they depend on, and does not process them.
-            if only_injected_nodes_have_tasks {
-                return;
-            }
-            increment_metric(FusionMetricKey::NodeCounts(node_type), 1);
-        });
+        self.count_selected_nodes(arg, &schedule, &injected_runs);
 
         let hooks = task_runner_hooks_factory.create(
             dbt_cloud_config,
@@ -2687,6 +2793,8 @@ async fn write_catalog(
         } else {
             AdapterConnectionMode::AllowRemote
         },
+        // No node is rendered with this adapter.
+        true,
     )?;
     let mut jinja_env = Arc::unwrap_or_clone(jinja_env.clone());
     configure_compile_and_run_jinja_environment(&mut jinja_env, adapter.clone());

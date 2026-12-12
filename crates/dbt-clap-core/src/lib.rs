@@ -33,8 +33,8 @@ use dbt_common::constants::{
 use dbt_common::io_args::FsCommand;
 use dbt_common::io_args::{
     ClapResourceType, ClapSchemaTypes, ComputeArg, EvalArgs, InternalPackageMode, IoArgs,
-    LocalExecutionBackendKind, LogFormat, LogLevel, OptimizeTestsOptions, Phases, RunCacheMode,
-    ShowOptions, SystemArgs, TimeMachineModeKind, TimeMachineReplayOrdering,
+    LocalExecutionBackendKind, LogFormat, LogLevel, MANAGE_STATE_ENV, OptimizeTestsOptions, Phases,
+    RunCacheMode, ShowOptions, SystemArgs, TimeMachineModeKind, TimeMachineReplayOrdering,
     check_key_value_cli_arg, check_key_value_cli_arg_with_recovery, check_selector, check_target,
     validate_project_name,
 };
@@ -97,7 +97,6 @@ pub mod help_headings {
     pub const ADVANCED: &str = "Advanced";
     pub const UNSTABLE: &str = "Unstable";
 }
-const MANAGE_STATE_ENV: &str = "DBT_ENGINE_MANAGE_STATE";
 const USER_SETTINGS_YML: &str = ".dbt/user_settings.yml";
 
 // defined in pretty string, but copied here to avoid cycle...

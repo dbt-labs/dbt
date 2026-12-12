@@ -140,8 +140,7 @@ impl ConnectionFactory for MetadataWarehouseConnectionFactory {
         // next node to run there picks them up. A failed restore leaves the
         // connection stuck on the metadata warehouse, so drop it instead —
         // otherwise an unrelated node could silently inherit the metadata
-        // warehouse. Mirrors `reset_node_overrides` in
-        // dbt-tasks-sa/src/materialize.rs.
+        // warehouse. Mirrors `Adapter::end_node_transaction`.
         if self.active_warehouse().is_some() {
             if let Err(e) = (self.restore_warehouse)(&mut conn) {
                 tracing::warn!(
@@ -1537,7 +1536,7 @@ impl MetadataAdapter for SnowflakeMetadataAdapter {
             };
             let batch = table.original_record_batch();
             let schema = build_schema_from_desc_table(batch, adapter.engine().type_ops().as_ref())?;
-            Ok(schema)
+            Ok(with_source_relation(schema, rendered))
         };
         let reduce_f = |acc: &mut Acc,
                         key: (String, String),
@@ -2199,6 +2198,21 @@ fn parse_identifier_case_sensitivity(config: &str) -> Option<IdentifierCaseSensi
     }
 }
 
+fn with_source_relation(schema: Arc<Schema>, source_fqn: &str) -> Arc<Schema> {
+    let Ok(source) = FullyQualifiedName::parse(source_fqn, Dialect::Snowflake) else {
+        return schema;
+    };
+    if [source.catalog(), source.schema(), source.table()]
+        .iter()
+        .any(|part| part.as_str().is_empty())
+    {
+        return schema;
+    }
+    let mut metadata = schema.metadata().clone();
+    metadata.insert("DBT:source_relation".into(), source_fqn.into());
+    Arc::new(Schema::new_with_metadata(schema.fields().clone(), metadata))
+}
+
 fn apply_identifier_case_sensitivity(
     schemas: HashMap<String, AdapterResult<Arc<Schema>>>,
     relation_databases: &HashMap<String, String>,
@@ -2373,6 +2387,30 @@ mod tests {
     use crate::engine::NoopConnection;
     use crate::stmt_splitter::{DefaultStmtSplitter, StmtSplitter};
     use arrow_schema::{DataType, Field};
+
+    #[test]
+    fn described_relation_retains_exact_source_identity_and_schema_metadata() {
+        let schema = Arc::new(Schema::new_with_metadata(
+            vec![Field::new("ROLE_NAME", DataType::Utf8, true)],
+            HashMap::from([("existing".into(), "retained".into())]),
+        ));
+        let fqn = r#""Db.with.dot"."Schema space"."Role""Names""#;
+        let described = with_source_relation(schema.clone(), fqn);
+        assert_eq!(described.fields(), schema.fields());
+        assert_eq!(described.metadata()["existing"], "retained");
+        assert_eq!(described.metadata()["DBT:source_relation"], fqn);
+        for invalid in [
+            "RELATION",
+            "SCHEMA.RELATION",
+            "DB.SCHEMA.RELATION.EXTRA",
+            r#""".SCHEMA.RELATION"#,
+            r#"DB."".RELATION"#,
+            r#"DB.SCHEMA."""#,
+        ] {
+            let unproved = with_source_relation(schema.clone(), invalid);
+            assert!(!unproved.metadata().contains_key("DBT:source_relation"));
+        }
+    }
 
     #[test]
     fn parses_catalog_linked_database_identifier_case_sensitivity() {

@@ -311,6 +311,15 @@ impl FsCommand {
             FsCommand::Compile | FsCommand::Check | FsCommand::Build | FsCommand::Run
         )
     }
+
+    /// Whether this command executes the SQL of the nodes that it renders. False only for the
+    /// commands whose task graph stops after render and analyze; true for every other command.
+    pub fn executes_node_sql(&self) -> bool {
+        !matches!(
+            self,
+            FsCommand::Compile | FsCommand::Check | FsCommand::Extension("lineage")
+        )
+    }
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -1536,6 +1545,7 @@ pub enum OptimizeTestsOptions {
 
 pub const SKIP_REDUNDANT_TESTS_ENV: &str = "DBT_ENGINE_SKIP_REDUNDANT_TESTS";
 pub const BATCH_TESTS_ENV: &str = "DBT_ENGINE_BATCH_TESTS";
+pub const MANAGE_STATE_ENV: &str = "DBT_ENGINE_MANAGE_STATE";
 
 pub fn optimize_test_defaults_from_project_flags(
     project_flags: Option<&Value>,
@@ -2013,6 +2023,13 @@ pub fn validate_project_name(name: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_with_no_task_graph_executes_node_sql() {
+        for command in [FsCommand::Clone, FsCommand::Extension("compare")] {
+            assert!(command.executes_node_sql(), "{}", command.as_str());
+        }
+    }
 
     #[test]
     fn clap_resource_type_exposure_maps_to_node_type() {

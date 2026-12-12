@@ -1,5 +1,6 @@
 use dbt_adapter_core::{AdapterType, STATIC_ANALYSIS_SUPPORTED_ADAPTERS};
 use dbt_error::ErrorCode;
+use dbt_telemetry::NodeStaticAnalysis;
 
 use crate::{
     io_args::StaticAnalysisKind,
@@ -17,6 +18,17 @@ pub fn normalize_static_analysis_kind(kind: StaticAnalysisKind) -> StaticAnalysi
     match kind {
         StaticAnalysisKind::On => StaticAnalysisKind::Strict,
         other => other,
+    }
+}
+
+impl From<StaticAnalysisKind> for NodeStaticAnalysis {
+    fn from(kind: StaticAnalysisKind) -> Self {
+        match kind {
+            StaticAnalysisKind::Strict | StaticAnalysisKind::On => Self::Strict,
+            StaticAnalysisKind::Unsafe => Self::Unsafe,
+            StaticAnalysisKind::Baseline => Self::Baseline,
+            StaticAnalysisKind::Off => Self::Off,
+        }
     }
 }
 

@@ -14,7 +14,10 @@ use indexmap::IndexMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::schemas::common::{DbtQuoting, DocsConfig, Hooks, merge_meta, merge_tags, merge_vec};
+use crate::schemas::common::{
+    DbtQuoting, DocsConfig, Hooks, SqlStaticAnalysisConfig, StaticAnalysisConfig, merge_meta,
+    merge_tags, merge_vec,
+};
 use crate::schemas::properties::model_properties::{DataTestState, ModelState};
 use crate::schemas::serde::{
     IndexesConfig, OmissibleGrantConfig, PrimaryKeyConfig, StringOrArrayOfStrings,
@@ -109,6 +112,47 @@ impl DefaultTo for Option<DocsConfig> {
             if let Some(parent_docs) = parent {
                 if docs.node_color.is_none() {
                     docs.node_color = parent_docs.node_color.clone();
+                }
+            }
+        } else {
+            *self = parent.clone();
+        }
+    }
+}
+
+/// Field-level merge: each field falls back to the parent when the child leaves it unset.
+///
+/// A null is an unset key, for the mapping and for a field. It is not a third state as in
+/// `Omissible<Option<T>>`: the value that stops the inheritance of a field has a name (the
+/// default of the node, `schema_origin: remote` for a source), and an empty block, which YAML
+/// reads as null, stays equal to `{}`.
+impl DefaultTo for Option<StaticAnalysisConfig> {
+    fn inherit_from(&mut self, parent: &Self) {
+        if let Some(config) = self {
+            if let Some(parent_config) = parent {
+                // Destructured, so that a field added to the type does not
+                // compile until it inherits here as well.
+                let StaticAnalysisConfig { schema_origin } = config;
+                if schema_origin.is_none() {
+                    *schema_origin = parent_config.schema_origin.clone();
+                }
+            }
+        } else {
+            *self = parent.clone();
+        }
+    }
+}
+
+/// As for `Option<StaticAnalysisConfig>`.
+impl DefaultTo for Option<SqlStaticAnalysisConfig> {
+    fn inherit_from(&mut self, parent: &Self) {
+        if let Some(config) = self {
+            if let Some(parent_config) = parent {
+                // Destructured, so that a field added to the type does not
+                // compile until it inherits here as well.
+                let SqlStaticAnalysisConfig { schema_origin } = config;
+                if schema_origin.is_none() {
+                    *schema_origin = parent_config.schema_origin.clone();
                 }
             }
         } else {

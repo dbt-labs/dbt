@@ -1,4 +1,5 @@
 //! Module containing the entrypoint for the resolve phase.
+use dbt_adapter::behavior::{make_behavior, overrides_from_flags, supports_concurrent_microbatch};
 use dbt_adapter::load_catalogs;
 use dbt_adapter_core::AdapterType;
 #[allow(unused_imports)]
@@ -228,7 +229,6 @@ pub async fn resolve(
 
     let mut node_resolver = NodeResolver::from_dbt_nodes(
         &nodes,
-        adapter_type,
         root_project_name.to_string(),
         None,
         arg.sample_config.clone(),
@@ -372,10 +372,16 @@ pub async fn resolve(
     // Ensure that there are no duplicate relations
     check_relation_uniqueness(&nodes)?;
 
-    match nodes.warn_on_microbatch(adapter_type) {
-        Ok(_) => {}
-        Err(e) => {
-            emit_warn_log_from_fs_error(*e);
+    let behavior = make_behavior(
+        adapter_type,
+        &overrides_from_flags(&dbt_state.flags_with_user_settings()),
+    );
+    if !supports_concurrent_microbatch(adapter_type, &behavior) {
+        match nodes.warn_on_microbatch(adapter_type) {
+            Ok(_) => {}
+            Err(e) => {
+                emit_warn_log_from_fs_error(*e);
+            }
         }
     }
 

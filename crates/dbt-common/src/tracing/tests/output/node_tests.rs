@@ -170,7 +170,8 @@ fn node_results(cases: &mut Vec<Case>) {
                     ),
                 );
 
-                // The adapter is only named when nodes of one invocation can run on different ones.
+                // The adapter is only named for a node that runs on an adapter other than the
+                // profile's default.
                 let mut warned = model("live_orders", NodeMaterialization::StreamingTable);
                 warned.adapter = Some("bigquery".to_string());
                 warned.duration_ms = Some(3_725_000);
@@ -195,6 +196,42 @@ fn node_results(cases: &mut Vec<Case>) {
                         TERMINAL,
                         "<yellow+bold>    Warned</> model <cyan+bold>analytics.</><blue+bold>live_orders</> (streaming) [3 of 12 in 1h 2m]\n",
                     ),
+                );
+
+                let mut secondary = model("orders", NodeMaterialization::Table);
+                secondary.adapter = Some("duckdb".to_string());
+                secondary.on_default_adapter = Some(false);
+                cases.push(
+                    node_case("table on a secondary adapter", secondary)
+                        .expect(
+                            DBT_LOG,
+                            indoc! {"
+                                03:04:05.678901 [info ]: Started model analytics.orders
+                                03:04:05.928901 [info ]:  Succeeded model duckdb::analytics.orders (table) [3 of 12 in 0.25s]
+                            "},
+                        )
+                        .expect(
+                            TERMINAL,
+                            "<green+bold> Succeeded</> model <yellow+bold>duckdb</>::<cyan+bold>analytics.</><blue+bold>orders</> (table) [3 of 12 in 0.25s]\n",
+                        ),
+                );
+
+                let mut default = model("orders", NodeMaterialization::Table);
+                default.adapter = Some("snowflake".to_string());
+                default.on_default_adapter = Some(true);
+                cases.push(
+                    node_case("table on the default adapter, adapter not named", default)
+                        .expect(
+                            DBT_LOG,
+                            indoc! {"
+                                03:04:05.678901 [info ]: Started model analytics.orders
+                                03:04:05.928901 [info ]:  Succeeded model analytics.orders (table) [3 of 12 in 0.25s]
+                            "},
+                        )
+                        .expect(
+                            TERMINAL,
+                            "<green+bold> Succeeded</> model <cyan+bold>analytics.</><blue+bold>orders</> (table) [3 of 12 in 0.25s]\n",
+                        ),
                 );
             }
             NodeType::Seed => {
@@ -1214,6 +1251,32 @@ fn aggregated_tests(cases: &mut Vec<Case>) {
                     <green+bold>    Passed</> test  <cyan+bold></><blue+bold>unique on customers.v2</> (2 batched) [0.06s]
                         ├─ <green+bold>Passed</> test  <cyan+bold></><blue+bold>unique_customers_id</>
                         └─ <green+bold>Passed</> test  <cyan+bold></><blue+bold>unique_customers_email</>
+                "},
+            ),
+    );
+
+    cases.push(
+        Case::new("batched tests on a secondary adapter")
+            .run(|clock| {
+                node_group(|| {
+                    aggregated_test_group("unique", "model.jaffle_shop.customers", || {
+                        for (name, duration_ms) in
+                            [("unique_customers_id", 40), ("unique_customers_email", 60)]
+                        {
+                            let mut test = member(name, TestOutcome::Passed, duration_ms);
+                            test.adapter = Some("duckdb".to_string());
+                            test.on_default_adapter = Some(false);
+                            processed(clock, test);
+                        }
+                    })
+                })
+            })
+            .expect(
+                TERMINAL,
+                indoc! {"
+                    <green+bold>    Passed</> test  <yellow+bold>duckdb</>::<cyan+bold></><blue+bold>unique on customers</> (2 batched) [0.06s]
+                        ├─ <green+bold>Passed</> test  <yellow+bold>duckdb</>::<cyan+bold></><blue+bold>unique_customers_id</>
+                        └─ <green+bold>Passed</> test  <yellow+bold>duckdb</>::<cyan+bold></><blue+bold>unique_customers_email</>
                 "},
             ),
     );

@@ -146,7 +146,6 @@ impl NodeResolver {
     /// Create a new NodeResolver from a DbtManifest
     pub fn from_dbt_nodes(
         nodes: &Nodes,
-        adapter_type: AdapterType,
         root_package_name: String,
         mantle_quoting: Option<DbtQuoting>,
         run_filter: RunFilter,
@@ -170,12 +169,11 @@ impl NodeResolver {
             // database component for `main`/`memory` while others do not.
             // Each relation stays cached one-per-node.
             if let Some(source) = node.as_any().downcast_ref::<DbtSource>() {
-                // Sources have no `+adapter`: they are external data, so they take
-                // the target's default.
+                // A source's relation is built with its own adapter.
                 node_resolver.insert_source(
                     &node.common().package_name,
                     source,
-                    adapter_type,
+                    source.node_adapter(),
                     ModelStatus::Enabled,
                 )?;
             } else if let Some(function) = node.as_any().downcast_ref::<DbtFunction>() {
@@ -1430,7 +1428,8 @@ mod tests {
         DbtManifest, DbtNode, ManifestMetadata, ManifestModel, nodes_from_dbt_manifest,
     };
     use dbt_schemas::schemas::nodes::{
-        CommonAttributes, DbtExposure, DbtModel, DbtModelAttr, DbtTest, NodeBaseAttributes,
+        CommonAttributes, DbtExposure, DbtModel, DbtModelAttr, DbtSourceAttr, DbtTest,
+        NodeBaseAttributes,
     };
     use dbt_schemas::state::Operations;
     use std::sync::Arc;
@@ -1647,6 +1646,58 @@ mod tests {
                 .expect("source should resolve");
             assert_eq!(unique_id, expected, "order: {package_search_order:?}");
         }
+    }
+
+    #[test]
+    fn from_dbt_nodes_builds_a_source_with_its_own_adapter() {
+        // `NodeBaseAttributes` defaults to Snowflake; the source is stamped BigQuery.
+        let source = DbtSource {
+            __common_attr__: CommonAttributes {
+                unique_id: ROOT_SOURCE_ID.to_string(),
+                name: "source_feed".to_string(),
+                package_name: "root_project".to_string(),
+                ..Default::default()
+            },
+            __base_attr__: NodeBaseAttributes {
+                adapter: AdapterType::Bigquery,
+                database: "bq-proj".to_string(),
+                schema: "landing".to_string(),
+                alias: "source_feed".to_string(),
+                ..Default::default()
+            },
+            __source_attr__: DbtSourceAttr {
+                source_name: "landing".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut nodes = Nodes::default();
+        nodes
+            .sources
+            .insert(ROOT_SOURCE_ID.to_string(), Arc::new(source));
+        let node_resolver = NodeResolver::from_dbt_nodes(
+            &nodes,
+            "root_project".to_string(),
+            None,
+            RunFilter::default(),
+            BTreeMap::new(),
+            false,
+            PackageSearchOrder::default(),
+        )
+        .expect("build resolver");
+
+        let (_, relation, _) = node_resolver
+            .lookup_source("root_project", "landing", "source_feed")
+            .expect("source should resolve");
+        assert_eq!(
+            relation
+                .downcast_object_ref::<RelationObject>()
+                .expect("source should be a relation object")
+                .inner()
+                .adapter_type(),
+            AdapterType::Bigquery
+        );
+        assert_eq!(relation.to_string(), "`bq-proj`.`landing`.`source_feed`");
     }
 
     #[test]

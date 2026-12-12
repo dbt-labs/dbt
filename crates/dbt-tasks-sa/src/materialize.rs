@@ -34,7 +34,6 @@ use chrono::DateTime;
 use dbt_adapter::Adapter;
 use dbt_adapter::LATEST_VERSION_POINTER_SUFFIX;
 use dbt_adapter::adapter::NodeOverride;
-use dbt_adapter::connection::drop_thread_local_connection;
 use dbt_adapter::relation::{RelationObject, do_create_relation};
 use dbt_adapter::response::AdapterResponse;
 use dbt_adapter::stmt_splitter::StmtSplitter;
@@ -140,6 +139,33 @@ fn execute_materialization_macro(
     })
 }
 
+/// Cleans up after a failed incremental run. Only MotherDuck has anything to clean up: it drops
+/// the run's staging relation. Does nothing for other adapters.
+///
+/// A failed run can leave its staging relation behind. Either the database removes it
+/// (temporary tables) or it stays. MotherDuck has no temporary tables, so we drop it explicitly
+/// instead of leaving clutter in the user's schema. The drop is the macro
+/// `motherduck__drop_incremental_staging`.
+fn on_run_failure(
+    adapter_type: AdapterType,
+    materialization: &DbtMaterialization,
+    jinja_env: &JinjaEnv,
+    context: &mut OverlayMap,
+) -> FsResult<()> {
+    if adapter_type != AdapterType::MotherDuck
+        || *materialization != DbtMaterialization::Incremental
+    {
+        return Ok(());
+    }
+    let expr = jinja_env.compile_expression("motherduck__drop_incremental_staging()")?;
+    let rendered = expr.eval(&*context, &[])?;
+    debug_assert!(
+        rendered.to_string().is_empty(),
+        "motherduck__drop_incremental_staging rendered {rendered:?}"
+    );
+    Ok(())
+}
+
 fn apply_node_overrides(
     adapter: &Adapter,
     custom_warehouse: Option<String>,
@@ -162,86 +188,31 @@ fn apply_node_overrides(
     Ok(node_overrides)
 }
 
+/// Whether the run failed with an error of its own, not because it was cancelled.
+fn did_fail<T>(result: &FsResult<T>, adapter: &Adapter) -> bool {
+    matches!(result, Err(e) if !is_run_cancellation(e, adapter))
+}
+
 /// Whether `e` is the run being cancelled (Ctrl+C or `--fail-fast`). The code alone does not say
 /// so: a statement the warehouse cancelled carries one too, and that is an error of the node.
 fn is_run_cancellation(e: &dbt_common::FsError, adapter: &Adapter) -> bool {
     e.code.is_cancellation() && adapter.cancellation_token().is_cancelled()
 }
 
-/// Reset the per-node connection overrides (`USE` database / `use warehouse`) after a
-/// materialization. If a reset fails the connection is stuck in the wrong scope, so drop it
-/// (do NOT leave it in the thread-local slot) so no other node inherits it, then fail this
-/// node loudly with a clear
-/// error; the run continues on other nodes.
+/// Ends a node's work on this thread's connection with `Adapter::end_node_transaction`, then
+/// returns the node's `result`. The node's own error wins over a failed end, since it is the more
+/// actionable one.
 ///
-/// The fingerprint check in `borrow_tlocal_connection_impl` does not help here:
-/// the connection's *configuration* is unchanged, only its session scope is
-/// wrong.
-fn reset_node_overrides(
-    adapter: &Adapter,
-    unique_id: &str,
-    targets: &[NodeOverride],
-) -> FsResult<()> {
-    // dbt-adapters rolls back an open transaction when it releases the node's connection.
-    if let Err(err) = adapter.end_node_transaction(unique_id) {
-        // The rollback failed, so the session's state is unknown: drop the connection.
-        drop_thread_local_connection();
-        return Err(err);
-    }
-    for target in targets.iter().copied() {
-        let result = match target {
-            NodeOverride::Database => adapter.reset_database(unique_id).map_err(|e| {
-                // Keep the code so the task runner sees the cancel.
-                if is_run_cancellation(&e, adapter) {
-                    return e;
-                }
-                fs_err!(
-                    ErrorCode::ExecutionError,
-                    "Failed to reset database context (RESET USE) for node '{unique_id}': {e}"
-                )
-            }),
-            NodeOverride::Warehouse => adapter.restore_warehouse(unique_id).map_err(|e| {
-                // Keep the code so the task runner sees the cancel.
-                if is_run_cancellation(&e, adapter) {
-                    return e;
-                }
-                fs_err!(
-                    ErrorCode::ExecutionError,
-                    "Failed to restore warehouse for node '{unique_id}': {e}"
-                )
-            }),
-        };
-
-        if let Err(err) = result {
-            // A failed reset leaves the connection in the wrong scope: drop it
-            // so no other node inherits it.
-            drop_thread_local_connection();
-            return Err(err);
-        }
-    }
-    Ok(())
-}
-
-/// Ends the transaction a node left open on this thread's connection, then returns the node's
-/// result. Does nothing unless the adapter manages transactions (`redshift_use_transactions`).
-///
-/// dbt-adapters rolls a transaction back when a node releases its connection. Here only the
-/// materializations that call `reset_node_overrides` did, so a unit test or a function kept its
-/// transaction open until another node reached the thread. Call it on the thread that ran the
-/// node's statements: a unit test's render phase and run phase are separate blocking tasks.
-/// The node's own error wins over a failed rollback, and a failed rollback drops the connection.
+/// dbt-adapters does the same when a node releases its connection. Call it on the thread that ran
+/// the node's statements: a unit test's render phase and run phase are separate blocking tasks.
 pub(crate) fn end_node_transaction<T>(
     adapter: &Adapter,
     unique_id: &str,
+    overrides: &[NodeOverride],
     result: FsResult<T>,
 ) -> FsResult<T> {
-    match adapter.end_node_transaction(unique_id) {
-        Ok(()) => result,
-        Err(err) => {
-            drop_thread_local_connection();
-            result.and(Err(err))
-        }
-    }
+    let ended = adapter.end_node_transaction(unique_id, overrides);
+    result.and_then(|value| ended.map(|()| value))
 }
 
 fn with_jinja_trace<F, T>(compiled_path: &Path, unique_id: &str, f: F) -> FsResult<T>
@@ -830,8 +801,7 @@ pub fn materialize_clone<S: serde::Serialize>(
         run_path,
     );
 
-    reset_node_overrides(adapter, &unique_id, &node_overrides)?;
-    res
+    end_node_transaction(adapter, &unique_id, &node_overrides, res)
 }
 #[allow(clippy::too_many_arguments)]
 pub fn materialize_seed(
@@ -887,13 +857,7 @@ pub fn materialize_seed(
         run_path,
     );
 
-    // Surface a failed reset only when the seed itself succeeded: `reset_node_overrides`
-    // already drops the poisoned connection, and a seed error is far more actionable than the
-    // restore error it would otherwise mask. It also keeps the CSV-column hint that
-    // `chain_materialize_seed_error_with_pending_hint` appends attached to a real seed error.
-    let reset = reset_node_overrides(adapter, &unique_id, &node_overrides);
-    let value = result?;
-    reset?;
+    let value = end_node_transaction(adapter, &unique_id, &node_overrides, result)?;
     Ok((value, result_store.main_adapter_response()))
 }
 
@@ -981,7 +945,7 @@ pub fn materialize_model(
     )?;
 
     let result = execute_materialization_macro(
-        jinja_env,
+        jinja_env.clone(),
         &macro_name,
         &mut context,
         "model",
@@ -990,8 +954,12 @@ pub fn materialize_model(
         run_path,
     );
 
-    reset_node_overrides(adapter, &unique_id, &node_overrides)?;
-    result.map(|value| (value, result_store.main_adapter_response()))
+    if did_fail(&result, adapter) {
+        // The run already failed and its error is the one to report, so a failed drop is ignored.
+        let _ = on_run_failure(adapter_type, &materialization, &jinja_env, &mut context);
+    }
+    end_node_transaction(adapter, &unique_id, &node_overrides, result)
+        .map(|value| (value, result_store.main_adapter_response()))
 }
 
 /// Checks whether the latest version pointer should be created for this model.
@@ -1363,7 +1331,7 @@ pub fn materialize_microbatch_model(
     )?;
 
     let result = execute_materialization_macro(
-        jinja_env,
+        jinja_env.clone(),
         &macro_name,
         &mut run_node_context,
         "model",
@@ -1372,8 +1340,16 @@ pub fn materialize_microbatch_model(
         run_path,
     );
 
-    reset_node_overrides(adapter, &unique_id, &node_overrides)?;
-    result
+    if did_fail(&result, adapter) {
+        // The run already failed and its error is the one to report, so a failed drop is ignored.
+        let _ = on_run_failure(
+            adapter_type,
+            &model.__base_attr__.materialized,
+            &jinja_env,
+            &mut run_node_context,
+        );
+    }
+    end_node_transaction(adapter, &unique_id, &node_overrides, result)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1441,8 +1417,8 @@ pub fn materialize_snapshot(
         run_path,
     );
 
-    reset_node_overrides(adapter, &unique_id, &node_overrides)?;
-    result.map(|value| (value, result_store.main_adapter_response()))
+    end_node_transaction(adapter, &unique_id, &node_overrides, result)
+        .map(|value| (value, result_store.main_adapter_response()))
 }
 
 pub fn materialize_unit_test(
@@ -1867,12 +1843,10 @@ pub fn materialize_test(
             })
     });
 
-    reset_node_overrides(adapter, &unique_id, &node_overrides)?;
-
     // Any render/execution error (including database errors) is a hard error,
     // independent of severity. Severity only governs successfully-returned test
     // results, so it must not downgrade an execution failure to a warning.
-    let _ = render_result?;
+    let _ = end_node_transaction(adapter, &unique_id, &node_overrides, render_result)?;
 
     let expr = jinja_env.compile_expression("load_result('main').table")?;
     let table = expr
