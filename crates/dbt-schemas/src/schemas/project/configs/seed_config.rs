@@ -573,6 +573,12 @@ impl From<ProjectSeedConfig> for SeedConfig {
                 partition_by: config.partition_by,
 
                 partition_by_config: None,
+                merge_clauses: None,
+                merge_update_condition: None,
+                merge_insert_condition: None,
+                merge_on_using_columns: None,
+                merge_update_set_expressions: None,
+                merge_returning_columns: None,
 
                 distribute_by_config: None,
 
