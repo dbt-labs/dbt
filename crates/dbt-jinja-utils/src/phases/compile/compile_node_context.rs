@@ -145,6 +145,21 @@ where
     )
 }
 
+/// The version of the model a unit test targets, if the node is a unit test on a versioned model.
+///
+/// A unit test's `ref` is unversioned, so looking `this` up with it alone resolves to the latest
+/// version rather than the tested one.
+fn tested_model_version<T>(model: &T) -> Option<String>
+where
+    T: InternalDbtNodeAttributes + ?Sized,
+{
+    model
+        .as_any()
+        .downcast_ref::<DbtUnitTest>()
+        .and_then(|unit_test| unit_test.__unit_test_attr__.version.as_ref())
+        .map(ToString::to_string)
+}
+
 /// Build a compile model context
 /// Returns a context and the current relation
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
@@ -181,16 +196,10 @@ where
                 .cloned()
                 .map(|r| r.name)
                 .expect("Unit test must have a dependency");
-            // The unit test's ref is unversioned, which resolves to the latest version.
-            let version = model
-                .as_any()
-                .downcast_ref::<DbtUnitTest>()
-                .and_then(|unit_test| unit_test.__unit_test_attr__.version.as_ref())
-                .map(ToString::to_string);
             let (_, this_relation, _, _) = node_resolver.lookup_ref(
                 &Some(model.common().package_name.clone()),
                 &ref_name,
-                &version,
+                &tested_model_version(&*model),
                 &None,
             )?;
             this_relation
