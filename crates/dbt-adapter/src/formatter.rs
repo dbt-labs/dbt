@@ -20,7 +20,7 @@ impl SqlLiteralFormatter {
 
     pub fn format_bool(&self, b: bool) -> String {
         match self.adapter_type {
-            AdapterType::Fabric => {
+            AdapterType::Fabric | AdapterType::SqlServer => {
                 if b {
                     "1".to_string()
                 } else {
@@ -197,11 +197,15 @@ fn split_outside_quotes(sql: &str, placeholder: char) -> Vec<&str> {
     parts
 }
 
-/// The placeholder the dialect uses for bound parameters: `?` for Fabric and
-/// DuckDB, `%s` otherwise. Backs the `get_binding_char` adapter method.
+/// The placeholder the dialect uses for bound parameters: `?` for SQL Server,
+/// Fabric and the DuckDB family, `%s` otherwise. Backs the `get_binding_char`
+/// adapter method.
 pub fn binding_char(adapter_type: AdapterType) -> &'static str {
     match adapter_type {
-        AdapterType::Fabric | AdapterType::DuckDB | AdapterType::MotherDuck => "?",
+        AdapterType::Fabric
+        | AdapterType::DuckDB
+        | AdapterType::SqlServer
+        | AdapterType::MotherDuck => "?",
         _ => "%s",
     }
 }
