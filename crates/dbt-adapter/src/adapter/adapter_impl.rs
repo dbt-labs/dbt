@@ -2447,53 +2447,8 @@ impl AdapterImpl {
                 };
                 match self.adapter_type() {
                     Databricks => {
-                        // Databricks inherits the implementation from the Spark adapter.
-                        //
-                        // The DESCRIBE TABLE output includes metadata sections (e.g. "# Partition Information",
-                        // "# Clustering Information") that must be filtered out. This matches the Python
-                        // Spark adapter behavior which filters rows where col_name starts with '#'.
-                        //
-                        // https://github.com/dbt-labs/dbt-adapters/blob/main/dbt-spark/src/dbt/adapters/spark/impl.py#L317-L336
-                        // https://github.com/dbt-labs/dbt-fusion/issues/1230
-                        let record_batch = convert_macro_result_to_record_batch(&macro_columns)?;
-                        let name_string_array =
-                            record_batch.column_values::<StringArray>("col_name")?;
-                        let dtype_string_array =
-                            record_batch.column_values::<StringArray>("data_type")?;
-                        let comment_string_array =
-                            record_batch.column_values::<StringArray>("comment").ok();
-
-                        // Filter out metadata rows (like "# Partition Information", "# Clustering Information")
-                        // These are section headers in DESCRIBE TABLE output, not actual columns.
-                        let columns = (0..name_string_array.len())
-                            .filter(|&i| !name_string_array.value(i).starts_with('#'))
-                            .map(|i| {
-                                let comment = comment_string_array.as_ref().and_then(|arr| {
-                                    if arr.is_null(i) {
-                                        None
-                                    } else {
-                                        let s = arr.value(i);
-                                        if s.is_empty() {
-                                            None
-                                        } else {
-                                            Some(s.to_string())
-                                        }
-                                    }
-                                });
-
-                                let column = Column::new(
-                                    Databricks,
-                                    name_string_array.value(i).to_string(),
-                                    dtype_string_array.value(i).to_string(),
-                                    None, // char_size
-                                    None, // numeric_precision
-                                    None, // numeric_scale
-                                )
-                                .with_comment(comment);
-                                Arc::new(column)
-                            })
-                            .collect::<Vec<_>>();
-                        Ok(columns)
+                        let batch = convert_macro_result_to_record_batch(&macro_columns)?;
+                        metadata::databricks::columns_from_describe_table(&batch)
                     }
                     Spark => Ok(metadata::spark::truncate_at_describe_extended_separator(
                         Column::vec_from_jinja_value(Spark, &macro_columns)
