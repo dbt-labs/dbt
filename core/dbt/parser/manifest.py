@@ -1492,7 +1492,7 @@ class ManifestLoader:
                 continue
             if unit_test.created_at < self.started_at:
                 continue
-            if not models_to_versions:
+            if models_to_versions is None:
                 models_to_versions = _build_model_names_to_versions(self.manifest)
             process_models_for_unit_test(self.manifest, unit_test, models_to_versions)
 
