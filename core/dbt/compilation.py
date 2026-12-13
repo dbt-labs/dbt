@@ -166,6 +166,8 @@ class Linker:
         return self.graph.nodes()
 
     def find_cycles(self):
+        if nx.is_directed_acyclic_graph(self.graph):
+            return None
         try:
             cycle = nx.find_cycle(self.graph)
         except nx.NetworkXNoCycle:
