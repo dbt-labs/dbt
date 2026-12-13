@@ -6,10 +6,8 @@ use dbt_adapter_core::AdapterType;
 use dbt_common::io_args::StaticAnalysisKind;
 use dbt_common::serde_utils::convert_yml_to_value_map;
 use dbt_jinja_utils::{mock_object::MockJinjaObject, phases::run::RunConfig};
-use dbt_schemas::{
-    dbt_types::RelationType,
-    schemas::project::{ModelConfig, ProjectModelConfig, ResolvableConfig},
-};
+use dbt_schemas::schemas::project::{ModelConfig, ProjectModelConfig, ResolvableConfig};
+use dbt_schemas_core::dbt_types::RelationType;
 use minijinja::Value;
 
 use crate::macro_test_harness::MacroTestHarness;

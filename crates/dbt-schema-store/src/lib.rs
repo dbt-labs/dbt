@@ -193,6 +193,12 @@ pub trait SchemaStoreTrait: std::fmt::Debug + Send + Sync {
     /// FQN.  Use this from async contexts to avoid blocking on locks.
     async fn exists_async(&self, cfqn: &CanonicalFqn) -> bool;
 
+    /// The relation of the node `unique_id`, when the schema of the node is
+    /// its YAML columns (`schema_origin: local`). `None` for every other node.
+    fn local_relation_of(&self, _unique_id: &str) -> Option<CanonicalFqn> {
+        None
+    }
+
     /// Resolves the owner of the slot used by `register_schema`, even before hydration.
     ///
     /// External relations and stores without project-node mappings have no proven owner.
@@ -236,6 +242,10 @@ pub trait SchemaStoreTrait: std::fmt::Debug + Send + Sync {
     /// * `original_schema` captures the warehouse schema before canonicalization.
     /// * `sdf_schema` is the canonical schema used within Fusion.
     /// * `overwrite` controls whether existing entries should be replaced.
+    ///
+    /// The relation of a node with `schema_origin: local` keeps its YAML
+    /// columns, also with `overwrite`: the call returns them and registers
+    /// nothing.
     fn register_schema(
         &self,
         cfqn: &CanonicalFqn,

@@ -244,7 +244,7 @@ pub fn cdn_host() -> &'static str {
         const STAGING_DBT_CDN: &str = "public.staging.cdn.getdbt.com";
         static HOST: OnceLock<&str> = OnceLock::new();
         HOST.get_or_init(|| {
-            if env_var::env_var_bool_or_warn("DBT_ADBC_USE_STAGING_CDN") {
+            if env_var::env_var_bool_or_warn("DBT_ADBC_USE_STAGING_CDN", false) {
                 STAGING_DBT_CDN
             } else {
                 PUBLIC_DBT_CDN

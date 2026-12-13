@@ -139,7 +139,7 @@ impl SemanticCategory {
             | "external_root"
             | "external_write_options"
             | "external_read_location"
-            | "get_temp_relation_path"
+            | "get_incremental_staging_path"
             | "get_clickhouse_cluster_name"
             | "get_clickhouse_local_suffix"
             | "get_clickhouse_local_db_prefix"

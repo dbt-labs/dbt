@@ -19,7 +19,7 @@ path = "src/mod.rs"
 
 [dependencies]
 dbt-adapter = { workspace = true }
-dbt-cloud-config = { workspace = true }
+dbt-adapter-sql = { workspace = true }
 dbt-common = { workspace = true }
 dbt-frontend-common = { workspace = true }
 dbt-fusion-workspace-hack = { version = "0.1" }
@@ -29,6 +29,7 @@ dbt-path = { workspace = true }
 dbt-platform-auth = { workspace = true }
 dbt-profile = { workspace = true }
 dbt-schemas = { workspace = true }
+dbt-schemas-core = { workspace = true }
 dbt-telemetry = { workspace = true }
 dbt-yaml = { workspace = true }
 

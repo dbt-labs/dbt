@@ -4,7 +4,7 @@ use std::sync::Arc;
 use dbt_common::io_utils::YML_EXT;
 use dbt_common::node_selector::IndirectSelection;
 use dbt_common::path::DbtPath;
-use dbt_schemas::state::CacheState;
+use dbt_schemas::state::IncrementalResolve;
 
 #[derive(Debug)]
 pub struct DbtCustomScheduleDescription {
@@ -22,7 +22,6 @@ pub struct DbtCustomScheduleDescription {
 pub enum DbtScheduleDescription<'a> {
     Default,
     Custom(&'a DbtCustomScheduleDescription),
-    CacheChanges(&'a DbtProjectCompilationCacheChanges),
 }
 
 /// Contains information about which nodes and files
@@ -31,46 +30,40 @@ pub enum DbtScheduleDescription<'a> {
 /// This is used to determine what to invalidate in a compilation cache
 /// when running tasks.
 #[derive(Default)]
-pub struct DbtProjectCompilationCacheChanges {
-    pub(crate) build_cache_changes: CacheState,
+pub struct IncrementalChanges {
+    pub(crate) incremental: IncrementalResolve,
 }
 
-impl DbtProjectCompilationCacheChanges {
-    pub fn new(build_cache_changes: CacheState) -> Self {
-        Self {
-            build_cache_changes,
-        }
+impl IncrementalChanges {
+    pub fn new(incremental: IncrementalResolve) -> Self {
+        Self { incremental }
     }
 
     pub fn new_files(&self) -> &HashSet<DbtPath> {
-        &self.build_cache_changes.file_changes.new_files
+        &self.incremental.file_changes.new_files
     }
 
     pub fn deleted_files(&self) -> &HashSet<DbtPath> {
-        &self.build_cache_changes.file_changes.deleted_files
+        &self.incremental.file_changes.deleted_files
     }
 
     pub fn changed_files(&self) -> &HashSet<DbtPath> {
-        &self.build_cache_changes.file_changes.changed_files
+        &self.incremental.file_changes.changed_files
     }
 
     pub fn did_any_yml_files_change(&self) -> bool {
-        self.build_cache_changes
+        self.incremental
             .file_changes
             .changed_files
             .iter()
             .any(|x| x.has_extension(YML_EXT))
     }
 
-    pub fn as_cache_state(&self) -> &CacheState {
-        &self.build_cache_changes
-    }
-
     pub fn changed_nodes(&self) -> &Arc<HashSet<String>> {
-        &self.build_cache_changes.changed_nodes
+        &self.incremental.changed_nodes
     }
 
     pub fn impacted_nodes(&self) -> &Arc<HashSet<String>> {
-        &self.build_cache_changes.impacted_nodes
+        &self.incremental.impacted_nodes
     }
 }

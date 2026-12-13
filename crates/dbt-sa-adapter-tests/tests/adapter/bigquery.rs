@@ -6,9 +6,6 @@ use dbt_adapter_core::AdapterType;
 use dbt_common::{FsResult, current_function_name};
 use dbt_test_utils::adapter_record_replay::run_fs_record_replay_task_seq;
 
-/// Every BigQuery test runs on the Foundry driver unless it says otherwise.
-const BIGQUERY_DRIVER: &[(&str, &str)] = &[("DBT_ADBC_BIGQUERY_USE_FOUNDRY", "1")];
-
 async fn run_fs_record_replay_bigquery(test_name: &str, project_path: &str) -> FsResult<()> {
     run_fs_record_replay_bigquery_with_flags(test_name, project_path, None).await
 }
@@ -27,7 +24,7 @@ async fn run_fs_record_replay_bigquery_with_flags(
         None,
         &["compile"],
         flags.map(str::to_string),
-        BIGQUERY_DRIVER,
+        &[],
     )
     .await
 }
@@ -173,7 +170,7 @@ async fn adapters_bigquery_render_raw_constraint() -> FsResult<()> {
         None,
         &["compile", "compile --empty"],
         None,
-        BIGQUERY_DRIVER,
+        &[],
     )
     .await
 }
@@ -271,7 +268,7 @@ async fn adapters_bigquery_seed_datatypes() -> FsResult<()> {
         None,
         &["seed"],
         None,
-        BIGQUERY_DRIVER,
+        &[],
     )
     .await
 }
@@ -287,7 +284,7 @@ async fn adapters_bigquery_seed_empty() -> FsResult<()> {
         None,
         &["seed"],
         Some("--empty".to_string()),
-        BIGQUERY_DRIVER,
+        &[],
     )
     .await
 }
@@ -312,7 +309,7 @@ async fn adapters_bigquery_information_schema() -> FsResult<()> {
         None,
         &["run"],
         None,
-        BIGQUERY_DRIVER,
+        &[],
     )
     .await
 }
@@ -329,7 +326,7 @@ async fn adapters_bigquery_column_datatypes() -> FsResult<()> {
         // run_0 creates the relations the test reads.
         &["run-operation seed_bigquery", "compile"],
         None,
-        BIGQUERY_DRIVER,
+        &[],
     )
     .await
 }
@@ -345,7 +342,7 @@ async fn adapters_bigquery_sql_with_trailing_comments() -> FsResult<()> {
         None,
         &["run"],
         None,
-        BIGQUERY_DRIVER,
+        &[],
     )
     .await
 }
@@ -361,7 +358,7 @@ async fn adapters_bigquery_query_comment() -> FsResult<()> {
         None,
         &["run"],
         None,
-        BIGQUERY_DRIVER,
+        &[],
     )
     .await
 }
@@ -377,7 +374,7 @@ async fn adapters_bigquery_query_comment_with_split() -> FsResult<()> {
         None,
         &["run"],
         None,
-        BIGQUERY_DRIVER,
+        &[],
     )
     .await
 }
@@ -400,7 +397,7 @@ async fn adapters_bigquery_materialized_views() -> FsResult<()> {
             "run-operation pull_materialized_view_options --args {\"view_name\": \"mat_view\"}",
         ],
         None,
-        BIGQUERY_DRIVER,
+        &[],
     )
     .await
 }
@@ -423,7 +420,7 @@ async fn adapters_bigquery_store_failures() -> FsResult<()> {
             "test --select +unique_one_id",
         ],
         None,
-        BIGQUERY_DRIVER,
+        &[],
     )
     .await
 }
@@ -440,7 +437,7 @@ async fn adapters_bigquery_unit_test() -> FsResult<()> {
         // build executes tests
         &["build"],
         None,
-        BIGQUERY_DRIVER,
+        &[],
     )
     .await
 }
@@ -459,7 +456,7 @@ async fn adapters_bigquery_unit_test_issue_15561() -> FsResult<()> {
         // build executes tests
         &["build"],
         None,
-        BIGQUERY_DRIVER,
+        &[],
     )
     .await
 }
@@ -487,7 +484,7 @@ async fn adapters_bigquery_unit_test_issue_15708() -> FsResult<()> {
         // build executes tests
         &["build"],
         None,
-        BIGQUERY_DRIVER,
+        &[],
     )
     .await
 }
@@ -504,7 +501,7 @@ async fn adapters_bigquery_unit_test_ephemeral() -> FsResult<()> {
         // build executes tests
         &["build"],
         Some("--static-analysis off".to_string()),
-        BIGQUERY_DRIVER,
+        &[],
     )
     .await
 }
@@ -520,7 +517,7 @@ async fn adapters_bigquery_catalogs() -> FsResult<()> {
         None,
         &["run"],
         None,
-        BIGQUERY_DRIVER,
+        &[],
     )
     .await
 }
@@ -536,7 +533,7 @@ async fn adapters_bigquery_iceberg_v2() -> FsResult<()> {
         None,
         &["run"],
         None,
-        BIGQUERY_DRIVER,
+        &[],
     )
     .await
 }
@@ -553,7 +550,7 @@ async fn adapters_bigquery_metadata_source_freshness() -> FsResult<()> {
         // run_0 creates the relations the test reads.
         &["run-operation seed_bigquery", "source freshness"],
         None,
-        BIGQUERY_DRIVER,
+        &[],
     )
     .await
 }
@@ -572,7 +569,7 @@ async fn bigquery_python_models() -> FsResult<()> {
         None,
         &["run"],
         None,
-        BIGQUERY_DRIVER,
+        &[],
     )
     .await
 }
@@ -593,7 +590,7 @@ async fn adapters_bigquery_snapshot_new_record() -> FsResult<()> {
             "snapshot",
         ],
         None,
-        BIGQUERY_DRIVER,
+        &[],
     )
     .await
 }
@@ -613,7 +610,7 @@ async fn adapters_bigquery_hidden_dataset() -> FsResult<()> {
             "run-operation check_relations",
         ],
         None,
-        BIGQUERY_DRIVER,
+        &[],
     )
     .await
 }

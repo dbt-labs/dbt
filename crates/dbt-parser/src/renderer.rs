@@ -13,6 +13,7 @@ use dbt_common::cancellation::CancellationToken;
 use dbt_common::constants::{DBT_SNAPSHOTS_DIR_NAME, DBT_TARGET_DIR_NAME, PARSING};
 use dbt_common::io_args::{FsCommand, IoArgs, StaticAnalysisKind, multi_adapter_enabled};
 use dbt_common::path::node_name_from_path;
+use dbt_common::static_analysis::adapter_disables_static_analysis;
 use dbt_common::tokiofs::read_to_string;
 use dbt_common::tracing::dbt_emit::{
     emit_debug_log_message, emit_error_log_from_fs_error, emit_warn_log_from_fs_error,
@@ -790,6 +791,8 @@ where
                     .get_static_analysis()
                     .map(|s| s.into_inner())
                     != Some(StaticAnalysisKind::Off)
+                    // A node on an adapter without static analysis does not warn.
+                    && !adapter_disables_static_analysis(resolved.adapter.unwrap_or(*adapter_type))
                 {
                     for listener in &other_listeners {
                         listener

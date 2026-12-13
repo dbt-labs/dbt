@@ -4,7 +4,7 @@ use std::sync::Arc;
 use dbt_adapter::catalog_relation::CatalogRelation;
 use dbt_adapter::relation::RelationObject;
 use dbt_adapter_core::AdapterType;
-use dbt_schemas::dbt_types::RelationType;
+use dbt_schemas_core::dbt_types::RelationType;
 use minijinja::Value;
 
 use crate::macro_test_harness::{MacroTestHarness, assert_executed_contains};

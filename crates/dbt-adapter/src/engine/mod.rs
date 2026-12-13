@@ -22,6 +22,8 @@ pub use adapter_engine::AdapterEngine;
 
 mod adbc;
 pub use adbc::AdbcEngine;
+#[cfg(test)]
+pub(crate) use adbc::config_fingerprint;
 pub(crate) use adbc::resolve_connection_config;
 
 mod record_replay;
@@ -29,6 +31,8 @@ pub use record_replay::RecordReplayEngine;
 
 mod sidecar;
 pub use sidecar::SidecarEngine;
+
+pub(crate) mod stmt;
 
 /// Execute query and retry in case of an error. Retry is done (up to
 /// the given limit) regardless of the error encountered.

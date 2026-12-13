@@ -19,11 +19,11 @@ use dbt_adapter_sql::ident::clickhouse::QualifiedRelationName;
 use dbt_adbc::{Connection, QueryCtx};
 use dbt_common::cancellation::Cancellable;
 use dbt_common::cancellation::CancellationToken;
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::{
     legacy_catalog::{CatalogNodeStats, CatalogTable, ColumnMetadata, TableMetadata},
     relations::base::{BaseRelation, RelationPattern},
 };
+use dbt_schemas_core::dbt_types::RelationType;
 use indexmap::IndexMap;
 use minijinja::State;
 use minijinja::Value;

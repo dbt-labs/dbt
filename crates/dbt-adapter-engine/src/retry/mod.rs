@@ -10,6 +10,7 @@ use dbt_common::Cancellable;
 use dbt_common::tracing::dbt_emit::emit_info_log_message;
 
 mod databricks;
+mod lake_compute;
 mod redshift;
 mod snowflake;
 
@@ -69,7 +70,8 @@ impl ConnectionRetryPolicy {
     ///
     /// Profile fields (all optional):
     /// - `connect_retries: int` — retries on top of the initial attempt
-    ///   (default per [`default_connect_retries`])
+    ///   (default per [`default_connect_retries`]). LakeCompute falls back to
+    ///   `retries` before the default.
     /// - `connect_timeout: int (seconds) | duration string` — per-iteration
     ///   sleep between attempts. When unset, [`BackoffStrategy::Quadratic`]
     ///   provides the delay sequence (1s, 4s, 9s, …). Matches Python's
@@ -78,13 +80,15 @@ impl ConnectionRetryPolicy {
     /// - `retry_on_database_errors: bool = false` — broaden the retryable set
     ///   to include database-level / unknown errors
     pub fn new(adapter_type: AdapterType, config: &AdapterConfig) -> ConnectionRetryPolicy {
-        let retries_key = match adapter_type {
+        let retries_keys: &[&str] = match adapter_type {
             // https://github.com/dbt-labs/dbt-adapters/blob/802d40f0f0eb663c17e5be08d1e3fb2e55b9ee34/dbt-redshift/src/dbt/adapters/redshift/connections.py#L149-L150
-            AdapterType::Redshift => "retries",
-            _ => "connect_retries",
+            AdapterType::Redshift => &["retries"],
+            AdapterType::LakeCompute => &["connect_retries", "retries"],
+            _ => &["connect_retries"],
         };
-        let max_retries = config
-            .get_string(retries_key)
+        let max_retries = retries_keys
+            .iter()
+            .find_map(|key| config.get_string(key))
             .and_then(|v| v.parse::<u32>().ok())
             .unwrap_or_else(|| Self::default_connect_retries(adapter_type));
 
@@ -158,6 +162,7 @@ impl ConnectionRetryPolicy {
         use AdapterType::*;
         match adapter_type {
             Snowflake => 0,
+            LakeCompute => lake_compute::LAKE_COMPUTE_DEFAULT_RETRIES,
             // XXX: expand if customization is required
             _ => 1,
         }
@@ -175,6 +180,7 @@ impl ConnectionRetryPolicy {
             Snowflake => snowflake::is_retryable_snowflake_login_error(config, err),
             Databricks => databricks::is_retryable_databricks_error(config, err),
             Redshift => redshift::is_retryable_redshift_login_error(config, err),
+            LakeCompute => lake_compute::is_retryable_lake_compute_error(err),
             // Other adapters don't have a retryable-error criteria implemented here yet.
             _ => false,
         }
@@ -236,6 +242,11 @@ pub(crate) fn matches_go_net_transient(msg_lowercase: &str) -> bool {
 /// Retries a transient query-*execution* failure (as opposed to
 /// [`ConnectionRetryPolicy`], which retries connection-open).
 ///
+/// The failed statement is re-run on the same connection, with
+/// [`BackoffStrategy::Exponential`] delays between attempts.
+///
+/// ## Redshift
+///
 /// Retries on the same connection: Fusion runs Redshift autocommit-only, so
 /// there's no aborted transaction to clear, and the driver re-`Prepare`s
 /// fresh on every call -- enough to recover from a stale-OID or
@@ -249,23 +260,45 @@ pub struct QueryRetryPolicy {
 }
 
 impl QueryRetryPolicy {
-    /// Reads Redshift's actual profile field names (`retries`, not `connect_retries`).
+    /// Default for the profile field holding the retry count, when the adapter has one.
+    const DEFAULT_RETRIES: u32 = 1;
+
+    /// Build a query-execution retry policy from a profile ([AdapterConfig]).
     pub fn new(adapter_type: AdapterType, config: &AdapterConfig) -> QueryRetryPolicy {
-        let retries = match adapter_type {
-            AdapterType::Bigquery => config
-                .get_string("job_retries")
-                .or_else(|| config.get_string("retries")),
-            _ => config.get_string("retries"),
+        let retries_or = |keys: &[&str], default: u32| {
+            keys.iter()
+                .find_map(|key| config.get_string(key))
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(default)
         };
-        let max_retries = retries.and_then(|v| v.parse::<u32>().ok()).unwrap_or(1);
-        let retry_all = config.get_bool("retry_all").unwrap_or(false);
-        let retry_deadline = match adapter_type {
-            AdapterType::Bigquery => config
-                .get_string("job_retry_deadline_seconds")
-                .and_then(|v| v.parse::<u64>().ok())
-                .filter(|&secs| secs > 0)
-                .map(Duration::from_secs),
-            _ => None,
+        let retries = |keys: &[&str]| retries_or(keys, Self::DEFAULT_RETRIES);
+        let (max_retries, retry_all, retry_deadline) = match adapter_type {
+            // Same field as the connection retries (`retries`, not `connect_retries`).
+            // https://github.com/dbt-labs/dbt-adapters/blob/802d40f0f0eb663c17e5be08d1e3fb2e55b9ee34/dbt-redshift/src/dbt/adapters/redshift/connections.py#L149-L150
+            AdapterType::Redshift => (
+                retries(&["retries"]),
+                config.get_bool("retry_all").unwrap_or(false),
+                None,
+            ),
+            AdapterType::Bigquery => (
+                retries(&["job_retries", "retries"]),
+                false,
+                config
+                    .get_string("job_retry_deadline_seconds")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .filter(|&secs| secs > 0)
+                    .map(Duration::from_secs),
+            ),
+            AdapterType::LakeCompute => (
+                retries_or(
+                    &["query_retries", "retries"],
+                    lake_compute::LAKE_COMPUTE_DEFAULT_RETRIES,
+                ),
+                false,
+                None,
+            ),
+            // 0 means no retries
+            _ => (0, false, None),
         };
         QueryRetryPolicy {
             adapter_type,
@@ -275,15 +308,29 @@ impl QueryRetryPolicy {
         }
     }
 
+    /// Whether a retry must call `execute()` again on the statement that failed, not
+    /// on a new one.
+    ///
+    /// A new statement submits the query again. A driver whose statement keeps the id
+    /// of the query that it submitted waits on that query instead, so a failure after
+    /// the submission (a dropped poll, a failed result download) is retried without
+    /// running the query twice.
+    ///
+    /// When this is `true`, the `query_fn` given to [`execute`](Self::execute) must
+    /// only execute an existing statement and read its result.
+    pub fn retries_on_same_statement(&self) -> bool {
+        matches!(self.adapter_type, AdapterType::LakeCompute)
+    }
+
+    /// Run `query_fn`, and run it again while it fails with an error that
+    /// [`is_retryable`](Self::is_retryable), up to `max_retries` times and within
+    /// `retry_deadline`. The error returned is the one from the last attempt.
+    ///
     /// Cancellation is never retried.
     pub fn execute<T>(
         &self,
-        mut query_fn: impl FnMut() -> Result<T, Cancellable<adbc_core::error::Error>>,
+        query_fn: impl FnMut() -> Result<T, Cancellable<adbc_core::error::Error>>,
     ) -> Result<T, Cancellable<adbc_core::error::Error>> {
-        match self.adapter_type {
-            AdapterType::Redshift | AdapterType::Bigquery => {}
-            _ => return query_fn(),
-        }
         retry_loop(
             self.max_retries,
             self.retry_deadline,
@@ -304,6 +351,9 @@ impl QueryRetryPolicy {
             return false;
         }
         match self.adapter_type {
+            // Fusion runs Redshift autocommit-only, so there's no aborted transaction
+            // to clear, and the driver re-`Prepare`s fresh on every call -- enough to
+            // recover from a stale-OID or missing-relation catalog race.
             AdapterType::Redshift => {
                 if self.retry_all {
                     return true;
@@ -331,6 +381,7 @@ impl QueryRetryPolicy {
                         )
                 })
             }),
+            AdapterType::LakeCompute => lake_compute::is_retryable_lake_compute_error(err),
             _ => false,
         }
     }
@@ -1015,6 +1066,7 @@ mod tests {
         let mapping = dbt_yaml::Mapping::from_iter([("retries".into(), 3.into())]);
         let cfg = AdapterConfig::new(mapping);
         let policy = QueryRetryPolicy::new(AdapterType::Snowflake, &cfg);
+        assert_eq!(policy.max_retries, 0);
         let mut calls = 0;
         let result: Result<i32, Cancellable<AdbcError>> = policy.execute(|| {
             calls += 1;
@@ -1025,6 +1077,95 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(calls, 1);
+    }
+
+    fn lake_compute_err(vendor_code: i32) -> AdbcError {
+        let mut err = adbc_err(Status::IO, "x");
+        err.vendor_code = vendor_code;
+        err
+    }
+
+    #[test]
+    fn query_retry_policy_lake_compute_retries_on_the_same_statement() {
+        let policy = QueryRetryPolicy::new(AdapterType::LakeCompute, &cfg_default());
+        assert!(policy.retries_on_same_statement());
+        assert_eq!(policy.max_retries, 5);
+        let mut calls = 0;
+        let result = policy.execute(|| {
+            calls += 1;
+            if calls == 1 {
+                // The API was unreachable while waiting on the query.
+                Err(Cancellable::Error(lake_compute_err(5000)))
+            } else {
+                Ok(42)
+            }
+        });
+        assert_eq!(result.unwrap(), 42);
+        assert_eq!(calls, 2);
+
+        // The submission's outcome is unknown: `execute()` could run the query twice.
+        assert!(!policy.is_retryable(&lake_compute_err(5006)));
+
+        for adapter_type in [AdapterType::Redshift, AdapterType::Bigquery] {
+            let policy = QueryRetryPolicy::new(adapter_type, &cfg_default());
+            assert!(!policy.retries_on_same_statement(), "{adapter_type:?}");
+        }
+    }
+
+    #[test]
+    fn lake_compute_reads_the_retry_counts_of_the_profile() {
+        let policy = |retries: i64| {
+            let mapping = dbt_yaml::Mapping::from_iter([("query_retries".into(), retries.into())]);
+            QueryRetryPolicy::new(AdapterType::LakeCompute, &AdapterConfig::new(mapping))
+        };
+        assert_eq!(policy(2).max_retries, 2);
+
+        let mapping = |pairs: &[(&str, i64)]| {
+            let pairs = pairs.iter().map(|&(k, v)| (k.into(), v.into()));
+            AdapterConfig::new(dbt_yaml::Mapping::from_iter(pairs))
+        };
+        let max_retries = |cfg: &AdapterConfig| {
+            (
+                ConnectionRetryPolicy::new(AdapterType::LakeCompute, cfg).max_retries,
+                QueryRetryPolicy::new(AdapterType::LakeCompute, cfg).max_retries,
+            )
+        };
+        assert_eq!(max_retries(&cfg_default()), (5, 5));
+        // `retries` is the default of both.
+        assert_eq!(max_retries(&mapping(&[("retries", 3)])), (3, 3));
+        assert_eq!(
+            max_retries(&mapping(&[("retries", 3), ("connect_retries", 0)])),
+            (0, 3)
+        );
+        assert_eq!(
+            max_retries(&mapping(&[("retries", 3), ("query_retries", 7)])),
+            (3, 7)
+        );
+
+        let mut calls = 0;
+        let result: Result<i32, Cancellable<AdbcError>> = policy(0).execute(|| {
+            calls += 1;
+            Err(Cancellable::Error(lake_compute_err(5000)))
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn query_retry_policy_lake_compute_retries_a_driver_timeout() {
+        let policy = QueryRetryPolicy::new(AdapterType::LakeCompute, &cfg_default());
+        let mut calls = 0;
+        let result = policy.execute(|| {
+            calls += 1;
+            if calls == 1 {
+                // The driver stopped waiting. The query keeps running.
+                Err(Cancellable::Error(adbc_err(Status::Timeout, "x")))
+            } else {
+                Ok(42)
+            }
+        });
+        assert_eq!(result.unwrap(), 42);
+        assert_eq!(calls, 2);
     }
 
     /// How a Bridge failure in a result stream reaches the retry policy.

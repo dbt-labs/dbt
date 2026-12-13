@@ -3,19 +3,32 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex as SyncMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use aws_config::BehaviorVersion;
 use aws_sdk_s3::Client;
-use aws_sdk_s3::config::{Region, retry::RetryConfig, timeout::TimeoutConfig};
+use aws_sdk_s3::config::http::HttpResponse;
+use aws_sdk_s3::config::interceptors::{
+    BeforeDeserializationInterceptorContextRef, BeforeTransmitInterceptorContextRef,
+    FinalizerInterceptorContextRef,
+};
+use aws_sdk_s3::config::{ConfigBag, Intercept, Region, RuntimeComponents};
+use aws_sdk_s3::config::{retry::RetryConfig, timeout::TimeoutConfig};
+use aws_sdk_s3::error::{BoxError, ConnectorError, ProvideErrorMetadata, SdkError};
+use aws_sdk_s3::operation::get_object::GetObjectError;
+use aws_sdk_s3::operation::{RequestId, RequestIdExt};
+use dbt_common::tracing::dbt_emit::emit_info_log_message;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use tracing::Instrument;
 
 pub const SOURCE_FAILURE: &str = "DBT_ARTIFACT_SOURCE_FAILED";
+const S3_ATTEMPT_FAILURE_PREFIX: &str = "artifact_download_attempt_failed ";
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(45);
+const MAX_DOWNLOAD_ATTEMPTS: u32 = 3;
+const SDK_MAX_ATTEMPTS: u32 = 2;
 const CONFIG_LIMIT: u64 = 64 * 1024;
 const PRODUCTION_CDN_HOST: &str = "public.cdn.getdbt.com";
 const STAGING_CDN_HOST: &str = "public.staging.cdn.getdbt.com";
@@ -255,15 +268,8 @@ pub fn record_download(
     record_download_result(&key, source, None, duration, bytes, reason);
 }
 
-fn record_download_result(
-    key: &str,
-    source: &str,
-    s3: Option<&Source>,
-    duration: Duration,
-    bytes: usize,
-    reason: Option<&str>,
-) {
-    let artifact_type = if key.ends_with("/versions.json") {
+fn artifact_type(key: &str) -> &'static str {
+    if key.ends_with("/versions.json") {
         "manifest"
     } else if key.ends_with(".sha256") {
         "checksum"
@@ -271,29 +277,35 @@ fn record_download_result(
         "runner"
     } else {
         "main"
-    };
-    let bucket = s3.map_or("", |source| source.bucket.as_str());
-    let region = s3.map_or("", |source| source.region.as_str());
-    let duration_ms = duration.as_millis() as u64;
+    }
+}
+
+fn record_download_result(
+    key: &str,
+    source: &str,
+    s3: Option<(&Source, u32)>,
+    duration: Duration,
+    bytes: usize,
+    reason: Option<&str>,
+) {
+    let artifact_type = artifact_type(key);
+    let (bucket, region, attempts) = s3.map_or(("", "", String::new()), |(source, attempts)| {
+        (
+            source.bucket.as_str(),
+            source.region.as_str(),
+            format!(" attempts={attempts}"),
+        )
+    });
+    let duration_ms = duration.as_millis();
     let result = if reason.is_none() {
         "success"
     } else {
         "failure"
     };
     let reason = reason.unwrap_or("");
-    // Message-only logging consumers must retain the transport provenance too.
-    tracing::info!(
-        source,
-        artifact_type,
-        bucket,
-        region,
-        key,
-        duration_ms,
-        bytes = bytes as u64,
-        result,
-        reason,
-        "artifact_download source={source} artifact_type={artifact_type} result={result} bucket={bucket:?} region={region:?} key={key:?} bytes={bytes} duration_ms={duration_ms} reason={reason:?}"
-    );
+    emit_info_log_message(format!(
+        "artifact_download source={source} artifact_type={artifact_type} result={result} bucket={bucket:?} region={region:?} key={key:?} bytes={bytes} duration_ms={duration_ms} reason={reason:?}{attempts}"
+    ));
 }
 
 struct Transport {
@@ -320,80 +332,448 @@ fn transport() -> Result<&'static Transport, DownloadError> {
         .map_err(|e| *e)
 }
 
-fn s3_error(code: Option<&str>) -> DownloadError {
-    match code {
-        // Without ListBucket, S3 also returns AccessDenied for a missing key.
-        Some("AccessDenied") => DownloadError("access_denied_or_missing"),
-        Some("InvalidAccessKeyId" | "ExpiredToken" | "InvalidToken") => DownloadError("auth"),
-        Some("NoSuchKey" | "NoSuchBucket") => DownloadError("missing_object"),
-        _ => DownloadError("request"),
+struct S3Failure<'a> {
+    reason: &'static str,
+    retryable: Option<bool>,
+    stage: &'static str,
+    sdk_variant: &'static str,
+    connector_kind: &'static str,
+    http_status: Option<u16>,
+    s3_code: Option<&'a str>,
+    request_id: Option<&'a str>,
+    extended_request_id: Option<&'a str>,
+}
+
+type RequestFailureKind = (&'static str, &'static str, &'static str);
+
+impl<'a> S3Failure<'a> {
+    fn request(
+        raw: Option<&'a HttpResponse>,
+        s3_code: Option<&'a str>,
+        (sdk_variant, connector_kind, reason): RequestFailureKind,
+    ) -> Self {
+        let http_status = raw.map(|response| response.status().as_u16());
+        Self {
+            reason: classify_s3_response(s3_code, http_status).unwrap_or(reason),
+            retryable: None,
+            stage: "request",
+            sdk_variant,
+            connector_kind,
+            http_status,
+            s3_code,
+            request_id: raw.and_then(|response| response.headers().get("x-amz-request-id")),
+            extended_request_id: raw.and_then(|response| response.headers().get("x-amz-id-2")),
+        }
     }
 }
 
-async fn get_object(
-    clients: Arc<Mutex<HashMap<Source, Client>>>,
+fn classify_s3_response(code: Option<&str>, status: Option<u16>) -> Option<&'static str> {
+    Some(match (code, status) {
+        // Without ListBucket, S3 also returns AccessDenied for a missing key.
+        (Some("AccessDenied"), _) => "access_denied_or_missing",
+        (
+            Some("InvalidAccessKeyId" | "ExpiredToken" | "InvalidToken" | "SignatureDoesNotMatch"),
+            _,
+        ) => "auth",
+        (Some("NoSuchKey" | "NoSuchBucket"), _) => "missing_object",
+        (Some("ServiceUnavailable" | "InternalError"), _) => "server_error",
+        (Some("SlowDown" | "Throttling" | "ThrottlingException"), _) => "throttled",
+        (Some("RequestTimeout" | "RequestTimeoutException"), _) => "sdk_timeout",
+        (_, Some(429)) => "throttled",
+        (_, Some(408)) => "sdk_timeout",
+        (_, Some(500..=599)) => "server_error",
+        _ => return None,
+    })
+}
+
+fn s3_download_error(reason: &'static str) -> DownloadError {
+    // Keep the failure reasons that callers can read from the CLI error.
+    DownloadError(match reason {
+        "access_denied_or_missing" | "auth" | "missing_object" | "body" | "checksum_mismatch" => {
+            reason
+        }
+        "sdk_timeout" | "dispatch_timeout" => "timeout",
+        _ => "request",
+    })
+}
+
+fn get_object_download_error(error: &SdkError<GetObjectError>) -> DownloadError {
+    let code = error
+        .as_service_error()
+        .and_then(ProvideErrorMetadata::code);
+    let status = error
+        .raw_response()
+        .map(|response| response.status().as_u16());
+    let reason = classify_s3_response(code, status).unwrap_or_else(|| match error {
+        SdkError::TimeoutError(_) => "sdk_timeout",
+        SdkError::DispatchFailure(error) if error.is_timeout() => "dispatch_timeout",
+        _ => "request",
+    });
+    s3_download_error(reason)
+}
+
+fn classify_get_object_error(error: &SdkError<GetObjectError>) -> S3Failure<'_> {
+    let raw = error.raw_response();
+    let s3_code = error.as_service_error().and_then(|error| error.code());
+    let kind = match error {
+        SdkError::ConstructionFailure(_) => ("construction", "", "request"),
+        SdkError::TimeoutError(_) => SDK_TIMEOUT,
+        SdkError::DispatchFailure(error) => connector_failure(error.as_connector_error()),
+        SdkError::ResponseError(_) => ("response", "", "response"),
+        SdkError::ServiceError(_) => ("service", "", "request"),
+        _ => ("unknown", "", "request"),
+    };
+    S3Failure::request(raw, s3_code, kind)
+}
+
+const SDK_TIMEOUT: RequestFailureKind = ("timeout", "", "sdk_timeout");
+
+fn connector_failure(error: Option<&ConnectorError>) -> RequestFailureKind {
+    match error {
+        Some(error) if error.is_timeout() => ("dispatch", "timeout", "dispatch_timeout"),
+        Some(error) if error.is_io() => ("dispatch", "io", "dispatch_io"),
+        Some(error) if error.is_user() => ("dispatch", "user", "request_setup"),
+        Some(error) if error.as_other().is_some() => ("dispatch", "other", "dispatch_transient"),
+        Some(_) => ("dispatch", "other", "dispatch_other"),
+        None => ("other", "", "request_setup"),
+    }
+}
+
+fn is_body_checksum_error(error: &dyn std::error::Error) -> bool {
+    let mut source = error.source();
+    while let Some(error) = source {
+        if error.is::<aws_smithy_checksums::body::validate::Error>() {
+            return true;
+        }
+        source = error.source();
+    }
+    false
+}
+
+fn safe_s3_field(value: Option<&str>) -> &str {
+    value
+        .filter(|value| {
+            value.len() <= 256
+                && value.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+' | b'/' | b'=')
+                })
+        })
+        .unwrap_or("")
+}
+
+fn record_attempt_failure(
     source: &Source,
     key: &str,
-) -> Result<aws_sdk_s3::primitives::ByteStream, DownloadError> {
-    let client = {
-        let mut clients = clients.lock().await;
-        if let Some(client) = clients.get(source) {
-            client.clone()
-        } else {
-            // The SDK's shared identity cache refreshes temporary credentials.
-            let config = aws_config::defaults(BehaviorVersion::latest())
-                .region(Region::new(source.region.clone()))
-                .retry_config(RetryConfig::standard().with_max_attempts(2))
-                .timeout_config(
-                    TimeoutConfig::builder()
-                        .operation_timeout(Duration::from_secs(30))
-                        .operation_attempt_timeout(Duration::from_secs(15))
-                        .build(),
-                )
-                .load()
-                .await;
-            let client = Client::new(&config);
-            // Bound the cache when a source configuration changes repeatedly.
-            if clients.len() >= 8 {
-                clients.clear();
-            }
-            clients.insert(source.clone(), client.clone());
-            client
+    attempt: u32,
+    duration: Duration,
+    failure: &S3Failure<'_>,
+) {
+    let mut details = serde_json::json!({
+        "source": "s3",
+        "artifact_type": artifact_type(key),
+        "bucket": source.bucket,
+        "region": source.region,
+        "key": key,
+        "attempt": attempt,
+        "max_attempts": MAX_DOWNLOAD_ATTEMPTS,
+        "duration_ms": duration.as_millis(),
+        "reason": failure.reason,
+        "stage": failure.stage,
+        "sdk_variant": failure.sdk_variant,
+        "connector_kind": failure.connector_kind,
+        "http_status": failure.http_status,
+        "s3_code": safe_s3_field(failure.s3_code),
+        "request_id": safe_s3_field(failure.request_id),
+        "extended_request_id": safe_s3_field(failure.extended_request_id),
+    });
+    if let Some(retryable) = failure.retryable {
+        details["retryable"] = retryable.into();
+    }
+    emit_info_log_message(format!("{S3_ATTEMPT_FAILURE_PREFIX}{details}"));
+}
+
+#[derive(Debug)]
+struct ActiveAttempt {
+    started: Instant,
+    response: Option<ResponseMetadata>,
+    reading_body: bool,
+}
+
+#[derive(Debug)]
+struct ResponseMetadata {
+    http_status: u16,
+    request_id: String,
+    extended_request_id: String,
+}
+
+impl ActiveAttempt {
+    fn timeout_failure(&self, kind: RequestFailureKind) -> S3Failure<'_> {
+        let mut failure = S3Failure::request(None, None, kind);
+        if let Some(response) = &self.response {
+            failure.http_status = Some(response.http_status);
+            failure.request_id = Some(&response.request_id);
+            failure.extended_request_id = Some(&response.extended_request_id);
         }
-    };
-    let response = client
-        .get_object()
-        .bucket(&source.bucket)
-        .key(key)
-        .send()
-        .await
-        .map_err(|error| {
-            use aws_sdk_s3::error::ProvideErrorMetadata;
-            s3_error(error.as_service_error().and_then(|error| error.code()))
-        })?;
-    Ok(response.body)
+        if self.reading_body {
+            failure.stage = "body";
+            failure.retryable = Some(false);
+        }
+        failure
+    }
+}
+
+#[derive(Debug, Default)]
+struct AttemptState {
+    count: u32,
+    active: Option<ActiveAttempt>,
+}
+
+#[derive(Debug)]
+struct DownloadAttempts {
+    source: Source,
+    key: String,
+    state: SyncMutex<AttemptState>,
+}
+
+impl DownloadAttempts {
+    fn count(&self) -> u32 {
+        self.state.lock().unwrap().count
+    }
+
+    fn start(&self, started: Instant) {
+        let mut state = self.state.lock().unwrap();
+        state.count += 1;
+        state.active = Some(ActiveAttempt {
+            started,
+            response: None,
+            reading_body: false,
+        });
+    }
+
+    fn record_response(&self, response: &HttpResponse) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(attempt) = &mut state.active {
+            attempt.response = Some(ResponseMetadata {
+                http_status: response.status().as_u16(),
+                request_id: safe_s3_field(response.request_id()).to_owned(),
+                extended_request_id: safe_s3_field(response.extended_request_id()).to_owned(),
+            });
+        }
+    }
+
+    fn start_body(&self) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(attempt) = &mut state.active {
+            attempt.reading_body = true;
+        }
+    }
+
+    fn take_active(&self) -> Option<(u32, ActiveAttempt)> {
+        let mut state = self.state.lock().unwrap();
+        let attempt = state.active.take()?;
+        Some((state.count, attempt))
+    }
+
+    fn record_failure(&self, failure: &S3Failure<'_>) {
+        if let Some((count, attempt)) = self.take_active() {
+            self.log_failure(count, attempt.started.elapsed(), failure);
+        }
+    }
+
+    fn record_deadline(&self) {
+        if let Some((count, attempt)) = self.take_active() {
+            let failure = attempt.timeout_failure(("deadline", "", "timeout"));
+            self.log_failure(count, attempt.started.elapsed(), &failure);
+        }
+    }
+
+    fn log_failure(&self, count: u32, duration: Duration, failure: &S3Failure<'_>) {
+        record_attempt_failure(&self.source, &self.key, count, duration, failure);
+    }
+}
+
+#[derive(Debug)]
+struct GetObjectAttemptInterceptor(Arc<DownloadAttempts>);
+
+impl Intercept for GetObjectAttemptInterceptor {
+    fn name(&self) -> &'static str {
+        "GetObjectAttemptInterceptor"
+    }
+
+    fn read_before_attempt(
+        &self,
+        _: &BeforeTransmitInterceptorContextRef<'_>,
+        _: &RuntimeComponents,
+        config: &mut ConfigBag,
+    ) -> Result<(), BoxError> {
+        // The SDK can skip the completion hook when an attempt times out.
+        if let Some((count, attempt)) = self.0.take_active() {
+            let duration = config
+                .load::<TimeoutConfig>()
+                .and_then(TimeoutConfig::operation_attempt_timeout)
+                .unwrap_or_else(|| attempt.started.elapsed());
+            let failure = attempt.timeout_failure(SDK_TIMEOUT);
+            self.0.log_failure(count, duration, &failure);
+        }
+        self.0.start(Instant::now());
+        Ok(())
+    }
+
+    fn read_after_transmit(
+        &self,
+        context: &BeforeDeserializationInterceptorContextRef<'_>,
+        _: &RuntimeComponents,
+        _: &mut ConfigBag,
+    ) -> Result<(), BoxError> {
+        // Save the headers before the SDK reads a possible error body.
+        self.0.record_response(context.response());
+        Ok(())
+    }
+
+    fn read_after_attempt(
+        &self,
+        context: &FinalizerInterceptorContextRef<'_>,
+        _: &RuntimeComponents,
+        _: &mut ConfigBag,
+    ) -> Result<(), BoxError> {
+        if let Some(Err(error)) = context.output_or_error() {
+            let raw = context.response();
+            let s3_code = error
+                .as_operation_error()
+                .and_then(|error| error.downcast_ref::<GetObjectError>())
+                .and_then(ProvideErrorMetadata::code);
+            let kind = if error.is_operation_error() {
+                ("service", "", "request")
+            } else if error.is_timeout_error() {
+                SDK_TIMEOUT
+            } else if error.is_response_error() || raw.is_some() {
+                ("response", "", "response")
+            } else {
+                connector_failure(error.as_connector_error())
+            };
+            self.0
+                .record_failure(&S3Failure::request(raw, s3_code, kind));
+        }
+        Ok(())
+    }
+}
+
+async fn s3_client(clients: &Mutex<HashMap<Source, Client>>, source: &Source) -> Client {
+    let mut clients = clients.lock().await;
+    if let Some(client) = clients.get(source) {
+        client.clone()
+    } else {
+        // The SDK's shared identity cache refreshes temporary credentials.
+        let config = aws_config::defaults(BehaviorVersion::latest())
+            .region(Region::new(source.region.clone()))
+            .retry_config(RetryConfig::standard().with_max_attempts(SDK_MAX_ATTEMPTS))
+            .timeout_config(
+                TimeoutConfig::builder()
+                    .operation_timeout(Duration::from_secs(30))
+                    .operation_attempt_timeout(Duration::from_secs(15))
+                    .build(),
+            )
+            .load()
+            .await;
+        let client = Client::new(&config);
+        // Bound the cache when a source configuration changes repeatedly.
+        if clients.len() >= 8 {
+            clients.clear();
+        }
+        clients.insert(source.clone(), client.clone());
+        client
+    }
 }
 
 async fn download(
     clients: Arc<Mutex<HashMap<Source, Client>>>,
     source: Source,
     key: String,
+    timeout: Duration,
 ) -> Result<Vec<u8>, DownloadError> {
     let started = Instant::now();
-    let result = tokio::time::timeout(DOWNLOAD_TIMEOUT, async {
-        let body = get_object(clients, &source, &key)
-            .await?
-            .collect()
-            .await
-            .map_err(|_| DownloadError("body"))?;
-        Ok(body.into_bytes().to_vec())
+    let attempts = Arc::new(DownloadAttempts {
+        source,
+        key,
+        state: SyncMutex::default(),
+    });
+    let result = tokio::time::timeout(timeout, async {
+        let client = s3_client(&clients, &attempts.source).await;
+        let mut body_retry = false;
+        loop {
+            let previous_attempts = attempts.count();
+            let request_started = Instant::now();
+            let mut request = client
+                .get_object()
+                .bucket(&attempts.source.bucket)
+                .key(&attempts.key)
+                .customize()
+                .interceptor(GetObjectAttemptInterceptor(attempts.clone()));
+            // A body retry shares the original download's request budget.
+            let remaining = MAX_DOWNLOAD_ATTEMPTS - previous_attempts;
+            if remaining < SDK_MAX_ATTEMPTS {
+                request = request.config_override(
+                    aws_sdk_s3::config::Builder::new()
+                        .retry_config(RetryConfig::standard().with_max_attempts(remaining)),
+                );
+            }
+            let mut response = match request.send().await {
+                Ok(response) => response,
+                Err(error) => {
+                    if attempts.count() == previous_attempts {
+                        attempts.start(request_started);
+                    }
+                    if let Some((count, attempt)) = attempts.take_active() {
+                        let failure = if matches!(error, SdkError::TimeoutError(_)) {
+                            attempt.timeout_failure(SDK_TIMEOUT)
+                        } else {
+                            classify_get_object_error(&error)
+                        };
+                        attempts.log_failure(count, attempt.started.elapsed(), &failure);
+                        return Err(s3_download_error(failure.reason));
+                    }
+                    return Err(get_object_download_error(&error));
+                }
+            };
+            attempts.start_body();
+            let error = match std::mem::take(&mut response.body).collect().await {
+                Ok(body) => return Ok(body.into_bytes().to_vec()),
+                Err(error) => error,
+            };
+            let checksum_error = is_body_checksum_error(&error);
+            let failure = S3Failure {
+                reason: if checksum_error {
+                    "checksum_mismatch"
+                } else {
+                    "body"
+                },
+                retryable: Some(!checksum_error),
+                stage: "body",
+                sdk_variant: "body",
+                connector_kind: "",
+                http_status: None,
+                s3_code: None,
+                request_id: response.request_id(),
+                extended_request_id: response.extended_request_id(),
+            };
+            attempts.record_failure(&failure);
+            if checksum_error || body_retry || attempts.count() >= MAX_DOWNLOAD_ATTEMPTS {
+                return Err(s3_download_error(failure.reason));
+            }
+            body_retry = true;
+            let delay = 50 + rand::random_range(0..=25);
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
     })
     .await
-    .unwrap_or(Err(DownloadError("timeout")));
+    .unwrap_or_else(|_| {
+        attempts.record_deadline();
+        Err(DownloadError("timeout"))
+    });
     record_download_result(
-        &key,
+        &attempts.key,
         "s3",
-        Some(&source),
+        Some((&attempts.source, attempts.count())),
         started.elapsed(),
         result.as_ref().map_or(0, |bytes| bytes.len()),
         result.as_ref().err().map(|error| error.0),
@@ -407,7 +787,10 @@ pub async fn fetch(url: &str) -> Option<Result<Vec<u8>, DownloadError>> {
     Some(match transport() {
         Ok(transport) => transport
             .runtime
-            .spawn(download(transport.clients.clone(), source, key).in_current_span())
+            .spawn(
+                download(transport.clients.clone(), source, key, DOWNLOAD_TIMEOUT)
+                    .in_current_span(),
+            )
             .await
             .unwrap_or(Err(DownloadError("runtime"))),
         Err(error) => Err(error),
@@ -421,22 +804,109 @@ mod tests {
     use tracing_subscriber::prelude::*;
 
     #[test]
-    fn s3_access_denied_does_not_claim_auth_or_missing_object() {
-        assert_eq!(
-            s3_error(Some("AccessDenied")),
-            DownloadError("access_denied_or_missing")
-        );
-        for code in ["InvalidAccessKeyId", "ExpiredToken", "InvalidToken"] {
-            assert_eq!(s3_error(Some(code)), DownloadError("auth"));
+    fn classifies_s3_request_failures() {
+        use aws_sdk_s3::error::ErrorMetadata;
+        use aws_sdk_s3::primitives::SdkBody;
+
+        for (code, status, reason) in [
+            (Some("AccessDenied"), 403, "access_denied_or_missing"),
+            (Some("ExpiredToken"), 400, "auth"),
+            (Some("InvalidAccessKeyId"), 403, "auth"),
+            (Some("InvalidToken"), 403, "auth"),
+            (Some("NoSuchKey"), 404, "missing_object"),
+            (Some("NoSuchBucket"), 404, "missing_object"),
+            (Some("SlowDown"), 503, "throttled"),
+            (Some("ServiceUnavailable"), 503, "server_error"),
+            (Some("InternalError"), 503, "server_error"),
+            (Some("RequestTimeout"), 503, "sdk_timeout"),
+            (None, 429, "throttled"),
+            (None, 503, "server_error"),
+            (None, 500, "server_error"),
+            (None, 408, "sdk_timeout"),
+            (None, 400, "request"),
+        ] {
+            let mut metadata = ErrorMetadata::builder();
+            if let Some(code) = code {
+                metadata = metadata.code(code);
+            }
+            let error = SdkError::service_error(
+                GetObjectError::generic(metadata.build()),
+                HttpResponse::new(status.try_into().unwrap(), SdkBody::empty()),
+            );
+            let failure = classify_get_object_error(&error);
+            assert_eq!((failure.sdk_variant, failure.reason), ("service", reason));
+            assert_eq!(failure.http_status, Some(status));
+            assert_eq!(failure.s3_code, code);
+            assert_eq!(get_object_download_error(&error), s3_download_error(reason));
         }
-        assert_eq!(s3_error(Some("NoSuchKey")), DownloadError("missing_object"));
-        assert_eq!(s3_error(None), DownloadError("request"));
+
+        let test_error = || std::io::Error::other("test");
+        for (error, variant, connector_kind, reason) in [
+            (
+                SdkError::construction_failure(test_error()),
+                "construction",
+                "",
+                "request",
+            ),
+            (
+                SdkError::timeout_error(test_error()),
+                "timeout",
+                "",
+                "sdk_timeout",
+            ),
+            (
+                SdkError::dispatch_failure(ConnectorError::io(test_error().into())),
+                "dispatch",
+                "io",
+                "dispatch_io",
+            ),
+            (
+                SdkError::dispatch_failure(ConnectorError::timeout(test_error().into())),
+                "dispatch",
+                "timeout",
+                "dispatch_timeout",
+            ),
+            (
+                SdkError::dispatch_failure(ConnectorError::user(test_error().into())),
+                "dispatch",
+                "user",
+                "request_setup",
+            ),
+            (
+                SdkError::dispatch_failure(ConnectorError::other(test_error().into(), None)),
+                "dispatch",
+                "other",
+                "dispatch_other",
+            ),
+            (
+                SdkError::response_error(
+                    test_error(),
+                    HttpResponse::new(200u16.try_into().unwrap(), SdkBody::empty()),
+                ),
+                "response",
+                "",
+                "response",
+            ),
+        ] {
+            let failure = classify_get_object_error(&error);
+            assert_eq!(
+                (failure.sdk_variant, failure.connector_kind, failure.reason),
+                (variant, connector_kind, reason)
+            );
+            assert_eq!(get_object_download_error(&error), s3_download_error(reason));
+        }
     }
 
     #[derive(Clone, Default)]
     struct Messages(Arc<std::sync::Mutex<Vec<String>>>);
 
     impl tracing::field::Visit for Messages {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "message" {
+                self.0.lock().unwrap().push(value.to_owned());
+            }
+        }
+
         fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
             if field.name() == "message" {
                 self.0.lock().unwrap().push(format!("{value:?}"));
@@ -473,7 +943,7 @@ mod tests {
                 record_download_result(
                     key,
                     "s3",
-                    Some(&source),
+                    Some((&source, 1)),
                     Duration::from_millis(42),
                     123,
                     None,
@@ -496,7 +966,7 @@ mod tests {
             record_download_result(
                 "fs/versions.json",
                 "s3",
-                Some(&source),
+                Some((&source, 1)),
                 Duration::ZERO,
                 0,
                 Some("auth"),
@@ -837,35 +1307,43 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn sdk_signs_temporary_credentials_and_preserves_object_keys() {
-        use std::io::{Read, Write};
-        use tracing::instrument::WithSubscriber;
-        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    async fn download_from_test_s3(
+        responses: Vec<String>,
+        download_timeout: Option<Duration>,
+        attempt_timeout: Option<Duration>,
+    ) -> (Result<Vec<u8>, DownloadError>, Messages, Vec<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", server.local_addr().unwrap());
-        let requests = std::thread::spawn(move || {
+        let (download_done, mut wait_for_download) = tokio::sync::oneshot::channel();
+        let response_count = responses.len();
+        let requests = tokio::spawn(async move {
             let mut requests = Vec::new();
-            for _ in 0..1 {
-                let (mut stream, _) = server.accept().unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(10)))
-                    .unwrap();
+            let mut stalled_streams = Vec::new();
+            for response in responses {
+                let (mut stream, _) = server.accept().await.unwrap();
                 let mut request = Vec::new();
                 let mut buffer = [0; 1024];
                 while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                    let size = stream.read(&mut buffer).unwrap();
+                    let size = stream.read(&mut buffer).await.unwrap();
                     assert!(size > 0);
                     request.extend_from_slice(&buffer[..size]);
                 }
-                stream
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\ntrusted",
-                    )
-                    .unwrap();
+                stream.write_all(response.as_bytes()).await.unwrap();
                 requests.push(String::from_utf8(request).unwrap().to_ascii_lowercase());
+                if attempt_timeout.is_some()
+                    || (download_timeout.is_some() && requests.len() == response_count)
+                {
+                    stalled_streams.push(stream);
+                }
+            }
+            if !stalled_streams.is_empty() {
+                let _ = (&mut wait_for_download).await;
             }
             requests
         });
+        let mut timeout_config = TimeoutConfig::builder();
+        timeout_config.set_operation_attempt_timeout(attempt_timeout);
         let config = aws_sdk_s3::config::Builder::new()
             .behavior_version(BehaviorVersion::latest())
             .region(Region::new("us-east-1"))
@@ -878,8 +1356,28 @@ mod tests {
             ))
             .endpoint_url(endpoint)
             .force_path_style(true)
-            .retry_config(RetryConfig::standard().with_max_attempts(1))
+            .retry_config(
+                RetryConfig::standard()
+                    .with_max_attempts(SDK_MAX_ATTEMPTS)
+                    .with_initial_backoff(Duration::from_millis(1)),
+            )
+            .timeout_config(timeout_config.build())
             .build();
+        let (result, messages) =
+            download_from_test_client(config, download_timeout.unwrap_or(DOWNLOAD_TIMEOUT)).await;
+        let _ = download_done.send(());
+        let requests = tokio::time::timeout(Duration::from_secs(2), requests)
+            .await
+            .expect("downloader did not make all expected requests")
+            .unwrap();
+        (result, messages, requests)
+    }
+
+    async fn download_from_test_client(
+        config: aws_sdk_s3::Config,
+        timeout: Duration,
+    ) -> (Result<Vec<u8>, DownloadError>, Messages) {
+        use tracing::instrument::WithSubscriber;
         let source = Source {
             bucket: "private-test".into(),
             region: "us-east-1".into(),
@@ -894,12 +1392,69 @@ mod tests {
             clients,
             source,
             "fs/cli/fs-v2.0.2+build-linux.tar.gz".into(),
+            timeout,
         )
         .with_subscriber(tracing_subscriber::registry().with(messages.clone()))
-        .await
-        .unwrap();
-        assert_eq!(result, b"trusted");
-        let requests = requests.join().unwrap();
+        .await;
+        (result, messages)
+    }
+
+    const TEST_DOWNLOAD_OK: &str =
+        "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\ntrusted";
+
+    fn stalled_s3_error(request_id: &str) -> String {
+        format!(
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 100\r\nx-amz-request-id: {request_id}\r\nx-amz-id-2: test-extended+id/==\r\n\r\n<Error>"
+        )
+    }
+
+    #[tokio::test]
+    async fn logs_missing_credential_token_as_request_setup_failure() {
+        use aws_config::provider_config::ProviderConfig;
+        use aws_config::web_identity_token::{
+            StaticConfiguration, WebIdentityTokenCredentialsProvider,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let region = Region::new("us-east-1");
+        let provider_config = ProviderConfig::without_region().with_region(Some(region.clone()));
+        let credentials = WebIdentityTokenCredentialsProvider::builder()
+            .configure(&provider_config)
+            .static_configuration(StaticConfiguration {
+                web_identity_token_file: dir.path().join("missing-token"),
+                role_arn: "arn:aws:iam::000000000000:role/test".into(),
+                session_name: "test".into(),
+            })
+            .build();
+        let config = aws_sdk_s3::config::Builder::new()
+            .behavior_version(BehaviorVersion::latest())
+            .region(region)
+            .endpoint_url("http://127.0.0.1:1")
+            .credentials_provider(credentials)
+            .retry_config(RetryConfig::standard().with_max_attempts(SDK_MAX_ATTEMPTS))
+            .build();
+        let (result, messages) = download_from_test_client(config, Duration::from_secs(2)).await;
+        assert_eq!(result, Err(DownloadError("request")));
+
+        let captured = messages.0.lock().unwrap();
+        let mut failures = captured
+            .iter()
+            .filter_map(|message| message.strip_prefix(S3_ATTEMPT_FAILURE_PREFIX));
+        let failure: serde_json::Value = serde_json::from_str(failures.next().unwrap()).unwrap();
+        assert_eq!(failure["reason"], "request_setup");
+        assert_eq!(failure["sdk_variant"], "other");
+        assert_eq!(failure["connector_kind"], "");
+        assert_eq!(failure["stage"], "request");
+        assert_eq!(failure["attempt"], 1);
+        assert!(failure["http_status"].is_null());
+        assert!(failures.next().is_none());
+    }
+
+    #[tokio::test]
+    async fn sdk_signs_temporary_credentials_and_preserves_object_keys() {
+        let (result, messages, requests) =
+            download_from_test_s3(vec![TEST_DOWNLOAD_OK.into()], None, None).await;
+        assert_eq!(result.unwrap(), b"trusted");
         assert!(requests[0].contains("/private-test/fs/cli/fs-v2.0.2%2bbuild-linux.tar.gz"));
         for request in requests {
             assert!(request.contains("authorization: aws4-hmac-sha256"));
@@ -919,11 +1474,271 @@ mod tests {
                 "region=\"us-east-1\"",
                 "key=\"fs/cli/fs-v2.0.2+build-linux.tar.gz\"",
                 "bytes=7",
+                "attempts=1",
             ] {
                 assert!(message.contains(expected), "{message}");
             }
             assert!(!message.contains("test-secret"));
             assert!(!message.contains("test-session"));
+        }
+    }
+
+    fn test_s3_error(status: &str, code: &str) -> String {
+        let body = format!(
+            "<Error><Code>{code}</Code><Message>https://example.com/?token=secret</Message></Error>"
+        );
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\nx-amz-request-id: test-request\r\nx-amz-id-2: test-extended+id/==\r\n\r\n{body}",
+            body.len(),
+        )
+    }
+
+    #[tokio::test]
+    async fn retries_s3_download_up_to_three_attempts() {
+        let server_error = test_s3_error("500 Internal Server Error", "InternalError");
+        let throttled = test_s3_error("503 Service Unavailable", "SlowDown");
+        let incomplete_headers = "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n";
+        let truncated_body = "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\nx-amz-request-id: test-body\r\n\r\nshort";
+        let access_denied = test_s3_error("403 Forbidden", "AccessDenied");
+        let bad_checksum = "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\nx-amz-checksum-crc32: AAAAAA==\r\n\r\ntrusted";
+        for (responses, expected, failures) in [
+            (
+                vec![incomplete_headers.into(), TEST_DOWNLOAD_OK.into()],
+                Ok(b"trusted".to_vec()),
+                vec!["dispatch_transient"],
+            ),
+            (
+                vec![
+                    server_error.clone(),
+                    truncated_body.into(),
+                    TEST_DOWNLOAD_OK.into(),
+                ],
+                Ok(b"trusted".to_vec()),
+                vec!["server_error", "body"],
+            ),
+            (
+                vec![server_error.clone(), throttled.clone()],
+                Err(DownloadError("request")),
+                vec!["server_error", "throttled"],
+            ),
+            (
+                vec![server_error.clone(), truncated_body.into(), throttled],
+                Err(DownloadError("request")),
+                vec!["server_error", "body", "throttled"],
+            ),
+            (
+                vec![truncated_body.into(), server_error, TEST_DOWNLOAD_OK.into()],
+                Ok(b"trusted".to_vec()),
+                vec!["body", "server_error"],
+            ),
+            (
+                vec![truncated_body.into(), truncated_body.into()],
+                Err(DownloadError("body")),
+                vec!["body", "body"],
+            ),
+            (
+                vec![access_denied],
+                Err(DownloadError("access_denied_or_missing")),
+                vec!["access_denied_or_missing"],
+            ),
+            (
+                vec![bad_checksum.into()],
+                Err(DownloadError("checksum_mismatch")),
+                vec!["checksum_mismatch"],
+            ),
+        ] {
+            let attempts = responses.len();
+            let (result, messages, requests) = download_from_test_s3(responses, None, None).await;
+            assert_eq!(result, expected);
+            assert_eq!(requests.len(), attempts);
+            let captured = messages.0.lock().unwrap();
+            let failures_logged: Vec<_> = captured
+                .iter()
+                .filter_map(|message| message.strip_prefix(S3_ATTEMPT_FAILURE_PREFIX))
+                .collect();
+            assert_eq!(failures_logged.len(), failures.len());
+            for (index, (payload, reason)) in failures_logged.iter().zip(failures).enumerate() {
+                let details: serde_json::Value = serde_json::from_str(payload).unwrap();
+                assert_eq!(details["source"], "s3");
+                assert_eq!(details["artifact_type"], "main");
+                assert_eq!(details["attempt"], json!(index + 1));
+                assert_eq!(details["max_attempts"], 3);
+                assert_eq!(details["reason"], reason);
+                match reason {
+                    "body" => assert_eq!(details["retryable"], true),
+                    "checksum_mismatch" => assert_eq!(details["retryable"], false),
+                    _ => assert!(details.get("retryable").is_none()),
+                }
+                if reason == "server_error" {
+                    assert_eq!(details["sdk_variant"], "service");
+                    assert_eq!(details["http_status"], 500);
+                    assert_eq!(details["s3_code"], "InternalError");
+                    assert_eq!(details["request_id"], "test-request");
+                    assert_eq!(details["extended_request_id"], "test-extended+id/==");
+                }
+                for secret in [
+                    "http://",
+                    "https://",
+                    "token=secret",
+                    "test-access",
+                    "test-secret",
+                    "test-session",
+                ] {
+                    assert!(!payload.contains(secret), "{payload}");
+                }
+            }
+            let summary = captured
+                .iter()
+                .find(|message| message.starts_with("artifact_download "))
+                .unwrap();
+            assert!(
+                summary.contains(&format!("attempts={attempts}")),
+                "{summary}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn logs_bare_s3_server_errors_without_guessing_retryability() {
+        for (status, label) in [(501, "Not Implemented"), (503, "Service Unavailable")] {
+            let mut responses = vec![format!(
+                "HTTP/1.1 {status} {label}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )];
+            let expected = if status == 503 {
+                responses.push(TEST_DOWNLOAD_OK.into());
+                Ok(b"trusted".to_vec())
+            } else {
+                Err(DownloadError("request"))
+            };
+            let expected_attempts = responses.len();
+            let (result, messages, requests) = download_from_test_s3(responses, None, None).await;
+            assert_eq!(result, expected);
+            assert_eq!(requests.len(), expected_attempts);
+            let captured = messages.0.lock().unwrap();
+            let mut failures = captured
+                .iter()
+                .filter_map(|message| message.strip_prefix(S3_ATTEMPT_FAILURE_PREFIX));
+            let failure: serde_json::Value =
+                serde_json::from_str(failures.next().unwrap()).unwrap();
+            assert_eq!(failure["reason"], "server_error");
+            assert_eq!(failure["http_status"], status);
+            assert_eq!(failure["s3_code"], "");
+            assert!(failure.get("retryable").is_none());
+            assert!(failures.next().is_none());
+            let summary = captured
+                .iter()
+                .find(|message| message.starts_with("artifact_download "))
+                .unwrap();
+            assert!(summary.contains(&format!("attempts={expected_attempts}")));
+        }
+    }
+
+    #[tokio::test]
+    async fn logs_sdk_attempt_timeouts_before_retry_and_on_final_failure() {
+        let (result, messages, requests) = download_from_test_s3(
+            vec![String::new(), String::new()],
+            None,
+            Some(Duration::from_millis(250)),
+        )
+        .await;
+        assert_eq!(result, Err(DownloadError("timeout")));
+        assert_eq!(requests.len(), 2);
+        let captured = messages.0.lock().unwrap();
+        let failures: Vec<serde_json::Value> = captured
+            .iter()
+            .filter_map(|message| message.strip_prefix(S3_ATTEMPT_FAILURE_PREFIX))
+            .map(|payload| serde_json::from_str(payload).unwrap())
+            .collect();
+        assert_eq!(failures.len(), 2);
+        assert_eq!(failures[0]["duration_ms"], 250);
+        for (index, failure) in failures.iter().enumerate() {
+            assert_eq!(failure["attempt"], json!(index + 1));
+            assert_eq!(failure["stage"], "request");
+            assert_eq!(failure["sdk_variant"], "timeout");
+            assert_eq!(failure["reason"], "sdk_timeout");
+            assert!(failure["http_status"].is_null());
+            assert_eq!(failure["request_id"], "");
+            assert!(failure.get("retryable").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn logs_response_headers_when_sdk_times_out_reading_an_error() {
+        let (result, messages, requests) = download_from_test_s3(
+            vec![
+                stalled_s3_error("first-request"),
+                stalled_s3_error("second-request"),
+            ],
+            None,
+            Some(Duration::from_millis(250)),
+        )
+        .await;
+        assert_eq!(result, Err(DownloadError("timeout")));
+        assert_eq!(requests.len(), 2);
+        let captured = messages.0.lock().unwrap();
+        let failures: Vec<serde_json::Value> = captured
+            .iter()
+            .filter_map(|message| message.strip_prefix(S3_ATTEMPT_FAILURE_PREFIX))
+            .map(|payload| serde_json::from_str(payload).unwrap())
+            .collect();
+        assert_eq!(failures.len(), 2);
+        for (index, (failure, request_id)) in failures
+            .iter()
+            .zip(["first-request", "second-request"])
+            .enumerate()
+        {
+            assert_eq!(failure["attempt"], json!(index + 1));
+            assert_eq!(failure["stage"], "request");
+            assert_eq!(failure["reason"], "sdk_timeout");
+            assert_eq!(failure["http_status"], 503);
+            assert_eq!(failure["request_id"], request_id);
+            assert_eq!(failure["extended_request_id"], "test-extended+id/==");
+        }
+    }
+
+    #[tokio::test]
+    async fn logs_stage_and_request_ids_when_download_deadline_stops_an_attempt() {
+        for (response, stage, status, request_id, extended_request_id) in [
+            (String::new(), "request", None, "", ""),
+            (
+                stalled_s3_error("test-error-request"),
+                "request",
+                Some(503),
+                "test-error-request",
+                "test-extended+id/==",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nx-amzn-requestid: test-request\r\nx-amz-id-2: test-extended+id/==\r\n\r\nshort".into(),
+                "body",
+                Some(200),
+                "test-request",
+                "test-extended+id/==",
+            ),
+        ] {
+            let (result, messages, requests) =
+                download_from_test_s3(vec![response], Some(Duration::from_secs(1)), None)
+                    .await;
+            assert_eq!(result, Err(DownloadError("timeout")));
+            assert_eq!(requests.len(), 1);
+            let captured = messages.0.lock().unwrap();
+            let payload = captured
+                .iter()
+                .find_map(|message| message.strip_prefix(S3_ATTEMPT_FAILURE_PREFIX))
+                .unwrap();
+            let failure: serde_json::Value = serde_json::from_str(payload).unwrap();
+            assert_eq!(failure["attempt"], 1);
+            assert_eq!(failure["max_attempts"], 3);
+            assert_eq!(failure["reason"], "timeout");
+            assert_eq!(failure["sdk_variant"], "deadline");
+            assert_eq!(failure["stage"], stage);
+            assert_eq!(failure["http_status"], json!(status));
+            assert_eq!(failure["request_id"], request_id);
+            assert_eq!(failure["extended_request_id"], extended_request_id);
+            if stage == "body" {
+                assert_eq!(failure["retryable"], false);
+            } else {
+                assert!(failure.get("retryable").is_none());
+            }
         }
     }
 }

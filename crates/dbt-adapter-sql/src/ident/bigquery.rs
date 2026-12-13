@@ -1,6 +1,6 @@
 use dbt_adapter_core::AdapterType;
 
-use crate::is_keyword_ignore_ascii_case;
+use crate::{IdentContext, is_keyword_ignore_ascii_case};
 
 super::define_adapter_ident!(AdapterType::Bigquery);
 
@@ -12,7 +12,7 @@ super::define_adapter_ident!(AdapterType::Bigquery);
 pub fn is_sys_identifier(id: &str) -> bool {
     !id.is_empty()
         && id.chars().all(|c| c == '_' || c.is_ascii_uppercase())
-        && is_keyword_ignore_ascii_case(id, AdapterType::Bigquery).is_none()
+        && is_keyword_ignore_ascii_case(id, AdapterType::Bigquery, IdentContext::Unknown).is_none()
 }
 
 #[cfg(test)]

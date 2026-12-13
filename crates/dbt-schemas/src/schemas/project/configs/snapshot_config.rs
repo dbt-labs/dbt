@@ -1,4 +1,5 @@
 use crate::schemas::common::ClusterConfig;
+use crate::schemas::common::SqlStaticAnalysisConfig;
 use crate::schemas::serde::AdapterTypeOrArray;
 use crate::schemas::serde::OmissibleGrantConfig;
 use crate::schemas::serde::QueryTag;
@@ -110,6 +111,8 @@ pub struct ProjectSnapshotConfig {
     pub quoting: Option<DbtQuoting>,
     #[serde(rename = "+static_analysis")]
     pub static_analysis: Option<Spanned<StaticAnalysisKind>>,
+    #[serde(rename = "+static_analysis_config")]
+    pub static_analysis_config: Option<SqlStaticAnalysisConfig>,
     #[serde(rename = "+meta")]
     pub meta: Option<IndexMap<String, YmlValue>>,
     #[serde(rename = "+group")]
@@ -460,6 +463,7 @@ impl TypedRecursiveConfig for ProjectSnapshotConfig {
             || self.event_time.is_some()
             || self.quoting.is_some()
             || self.static_analysis.is_some()
+            || self.static_analysis_config.is_some()
             || self.meta.is_some()
             || self.group.is_some()
             || self.quote_columns.is_some()
@@ -604,6 +608,8 @@ pub struct SnapshotConfig {
     pub quoting: Option<DbtQuoting>,
     #[resolved(promote, expect = "static_analysis set by apply_resolve_defaults")]
     pub static_analysis: Option<Spanned<StaticAnalysisKind>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub static_analysis_config: Option<SqlStaticAnalysisConfig>,
     pub meta: Option<IndexMap<String, YmlValue>>,
     pub group: Option<String>,
     #[serde(default, deserialize_with = "bool_or_string_bool")]
@@ -766,6 +772,7 @@ impl From<ProjectSnapshotConfig> for SnapshotConfig {
             event_time: config.event_time,
             quoting: config.quoting,
             static_analysis: config.static_analysis,
+            static_analysis_config: config.static_analysis_config,
             meta: config.meta,
             group: config.group,
             quote_columns: config.quote_columns,
@@ -952,6 +959,7 @@ impl From<SnapshotConfig> for ProjectSnapshotConfig {
             event_time: config.event_time,
             quoting: config.quoting,
             static_analysis: config.static_analysis,
+            static_analysis_config: config.static_analysis_config,
             meta: config.meta,
             group: config.group,
             quote_columns: config.quote_columns,

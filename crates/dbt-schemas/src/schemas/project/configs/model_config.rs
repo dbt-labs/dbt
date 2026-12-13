@@ -1,4 +1,5 @@
 use crate::schemas::common::ClusterConfig;
+use crate::schemas::common::SqlStaticAnalysisConfig;
 use crate::schemas::serde::AdapterTypeOrArray;
 use crate::schemas::serde::OmissibleGrantConfig;
 use crate::schemas::serde::PartitionsConfig;
@@ -547,6 +548,8 @@ pub struct ProjectModelConfig {
     pub sql_header: Option<String>,
     #[serde(rename = "+static_analysis")]
     pub static_analysis: Option<Spanned<StaticAnalysisKind>>,
+    #[serde(rename = "+static_analysis_config")]
+    pub static_analysis_config: Option<SqlStaticAnalysisConfig>,
     #[serde(rename = "+table_format")]
     pub table_format: Option<String>,
     #[serde(rename = "+tags")]
@@ -847,6 +850,7 @@ impl TypedRecursiveConfig for ProjectModelConfig {
             || self.immutable_where.is_some()
             || self.sql_header.is_some()
             || self.static_analysis.is_some()
+            || self.static_analysis_config.is_some()
             || self.table_format.is_some()
             || self.tags.is_present()
             || self.classifiers.is_present()
@@ -964,6 +968,8 @@ pub struct ModelConfig {
     pub table_format: Option<String>,
     #[resolved(promote, expect = "static_analysis set by apply_resolve_defaults")]
     pub static_analysis: Option<Spanned<StaticAnalysisKind>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub static_analysis_config: Option<SqlStaticAnalysisConfig>,
     pub freshness: Option<ModelFreshness>,
     pub loaded_at_field: Option<String>,
     pub loaded_at_query: Verbatim<Option<String>>,
@@ -1075,6 +1081,7 @@ impl From<ProjectModelConfig> for ModelConfig {
             schema: config.schema,
             sql_header: config.sql_header,
             static_analysis: config.static_analysis,
+            static_analysis_config: config.static_analysis_config,
             sync: config.sync,
             table_format: config.table_format,
             tags: Tags(config.tags.into_inner()),
@@ -1297,6 +1304,7 @@ impl From<ModelConfig> for ProjectModelConfig {
             schema: config.schema,
             sql_header: config.sql_header,
             static_analysis: config.static_analysis,
+            static_analysis_config: config.static_analysis_config,
             table_format: config.table_format,
             tags: config.tags.into_inner().into(),
             classifiers: config.classifiers.into_inner().into(),
@@ -2360,8 +2368,10 @@ __additional_properties__: {}
             Some(OnConfigurationChange::Apply)
         );
 
-        let manifest: ManifestModelConfig =
-            dbt_yaml::from_str("__warehouse_specific_config__: {}\n").unwrap();
+        let manifest: ManifestModelConfig = dbt_yaml::from_str(
+            "__rare_freshness__: {}\n__rare_python__: {}\n__warehouse_specific_config__: {}\n",
+        )
+        .unwrap();
         let mut manifest_runtime: ModelConfig = manifest.into();
         assert_eq!(manifest_runtime.on_configuration_change, None);
         manifest_runtime.apply_resolve_defaults((StaticAnalysisKind::default(), None, None));
@@ -2460,6 +2470,21 @@ __warehouse_specific_config__: {}
         assert_eq!(state.pre_clone, Some(StatePreClone::IfMissing));
         assert_eq!(state.execute_hooks_on_any_reuse, Some(true));
         assert_eq!(state.ignore_external_modifications, Some(true));
+    }
+
+    #[test]
+    fn test_model_config_state_parses_pre_clone_if_changed() {
+        let config: ModelConfig = dbt_yaml::from_str(
+            r#"
+state:
+  pre_clone: if_changed
+__warehouse_specific_config__: {}
+"#,
+        )
+        .unwrap();
+
+        let state = config.state.expect("state config should parse");
+        assert_eq!(state.pre_clone, Some(StatePreClone::IfChanged));
     }
 
     /// Regression for #16135: `state:` keys merge key by key, so a model that sets
@@ -2634,6 +2659,8 @@ __warehouse_specific_config__: {}
         let config: ManifestModelConfig = dbt_yaml::from_str(
             r#"
 python_version: 3.10
+__rare_freshness__: {}
+__rare_python__: {}
 __warehouse_specific_config__: {}
 "#,
         )

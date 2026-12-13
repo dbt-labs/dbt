@@ -13,7 +13,7 @@ use std::{
     path::Path,
 };
 
-use dbt_schemas::schemas::packages::{DbtPackageEntry, DbtPackages};
+use dbt_schemas_core::packages::{DbtPackageEntry, DbtPackages};
 use fs_deps::utils::get_local_package_full_path;
 use serde::de::DeserializeOwned;
 use std::{fs::metadata, io, time::SystemTime};

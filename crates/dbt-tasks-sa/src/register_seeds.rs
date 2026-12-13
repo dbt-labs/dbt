@@ -14,7 +14,7 @@ use dbt_adapter::column::ColumnStatic;
 use dbt_adapter::relation::create_relation_from_node;
 use dbt_adapter::sql_types::TypeOps;
 use dbt_adapter_core::AdapterType;
-use dbt_common::tracing::{dbt_emit::emit_warn_log_message, spawn_traced};
+use dbt_common::tracing::{dbt_emit::emit_warn_log_from_fs_error, spawn_traced};
 use dbt_common::{ErrorCode, FsResult, fs_err};
 use dbt_csv::{CustomCsvOptions, read_to_arrow_records};
 
@@ -77,13 +77,19 @@ fn register_seed_csv(
         .with_text_columns(text_columns);
     let result = read_to_arrow_records(&seed_path, &options)?;
     if !result.unmatched_text_columns.is_empty() {
-        emit_warn_log_message(
-            ErrorCode::SeedColumnTypeMismatch,
-            format!(
-                "Columns specified in column_types were not found in seed CSV header: {:?}",
-                result.unmatched_text_columns
-            ),
-        );
+        let location = seed
+            .__seed_attr__
+            .column_types
+            .as_ref()
+            .and_then(|ct| ct.keys().next())
+            .map(|k| k.span().clone())
+            .unwrap_or_default();
+        emit_warn_log_from_fs_error(*fs_err!(
+            code => ErrorCode::SeedColumnTypeMismatch,
+            loc => location,
+            "Columns specified in column_types were not found in seed CSV header: {:?}",
+            result.unmatched_text_columns
+        ));
     }
 
     let logical_fields = if let Some(provided_types) = &seed.__seed_attr__.column_types {

@@ -68,9 +68,11 @@ impl TestEnvGuard {
         // debugging / comparing runs (see CompareThreadConcurrencySummary).
         "DBT_TEST_OTEL_CAPTURE_DIR",
         "DBT_TEST_OTEL_LABEL",
-        // The flag that runs the tests through the frontend protocol, and the library it loads.
+        // The flag that runs the tests through the frontend protocol, the library it loads,
+        // and the flag that fails a direct frontend call meanwhile.
         "DBT_ENGINE_EXPERIMENTAL_FRONTEND_PROTOCOL",
         "DBT_FRONTEND_LIBRARY_PATH",
+        "DBT_ENGINE_EXPERIMENTAL_FRONTEND_DIRECT_TRIPWIRE",
     ];
 
     /// Windows-specific environment variables required for system operations and DNS resolution

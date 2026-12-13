@@ -197,6 +197,17 @@ pub enum ErrorCode {
     /// the body), and analysis could not bind its body to infer one, so calls
     /// to it cannot be typed.
     FunctionReturnTypeNotInferred = 1167,
+    /// Selected nodes on an adapter without static analysis, and their downstream nodes, are off.
+    StaticAnalysisUnsupportedAdapter = 1171,
+    /// A BigQuery non-JavaScript function sets `external_libraries`, which dbt only applies to
+    /// BigQuery JavaScript functions, so the setting is ignored.
+    FunctionExternalLibrariesIgnored = 1172,
+    /// A column declares a `data_type` that the type parser does not know. The column is
+    /// analyzed as text.
+    UnknownDeclaredDataType = 1173,
+    /// A model or a snapshot has `schema_origin: local` and its YAML does not declare every
+    /// column with a `data_type`.
+    LocalSchemaNotDeclared = 1174,
 
     // Network/HTTP [1200–1249]
     NetworkError = 1200,
@@ -263,10 +274,12 @@ pub enum ErrorCode {
     /// errors that don't abort the command but indicate degraded behavior.
     StateServiceWarn = 1410,
     /// The per-node Redis lock behind `lock_with_state` could not be created,
-    /// taken, or released; the run continues without it.
+    /// taken, or released; the run continues without it. A refused Redis
+    /// login is reported as `StateRedisAuthFailed`.
     StateLockUnavailable = 1411,
     /// A heartbeat write for a held `lock_with_state` lock failed; the holder
     /// retries, but another worker may see the lock as stale in the meantime.
+    /// A refused Redis login is reported as `StateHeartbeatRedisAuthFailed`.
     StateHeartbeatFailed = 1412,
     /// A held `lock_with_state` lock was reclaimed by another owner; this
     /// worker's heartbeat has stopped, but its build may still be running.
@@ -275,6 +288,22 @@ pub enum ErrorCode {
     /// no longer matched the owner that ran it; a reclaim already overwrote
     /// it, so the write would have clobbered the new owner's own result.
     StateStopRejected = 1414,
+    /// A NO-OP's post-hook modified the target table, but the stored
+    /// last-modified was not refreshed because the node has a lag tolerance;
+    /// the node will be rebuilt on the next run.
+    StatePostHookSkippedMetadataUpdate = 1415,
+    /// dbt State stopped being called for the rest of the run after several
+    /// consecutive failed requests (timeouts or an unreachable service).
+    StateServiceUnavailable = 1416,
+    /// Redis refused the login used by the `lock_with_state` lock while the
+    /// lock was created, taken, or released; the run continues.
+    StateRedisAuthFailed = 1417,
+    /// Redis refused the login used by the `lock_with_state` lock while a
+    /// held lock was kept alive; the run continues.
+    StateHeartbeatRedisAuthFailed = 1419,
+    /// dbt State could not list the files of a Snowflake stage that a model
+    /// reads, so the stage is treated as modified.
+    StateStageListFailed = 1421,
     /// A unit test running under local compute calls a project function that
     /// local compute cannot execute (a non-SQL language, a non-scalar kind,
     /// overloads, or dependencies on other functions or relations).
@@ -488,12 +517,18 @@ pub enum ErrorCode {
     /// A column whose relation `--infer-schemas` inferred matches more than one
     /// candidate relation, so column lineage through it is incomplete.
     AmbiguousInferredColumn = 3501,
+    /// Column lineage has no rule for a plan node or expression in a node's plan, so that
+    /// node gets no lineage.
+    UnsupportedLineagePlan = 3502,
 
     // --------------------------------------------------------------------------------------------
     // SQL frontend library
     /// The SQL frontend library could not be loaded, or does not speak a
     /// protocol this dbt does.
     FrontendLibraryUnavailable = 3600,
+    /// The settings ask to call the SQL frontend directly, and this dbt is
+    /// built without it: it reaches the frontend only through the library.
+    FrontendNotLinked = 3601,
 
     InvalidDialect = 8998,
     RuntimeError = 8999,
@@ -805,6 +840,14 @@ mod tests {
     }
 
     #[test]
+    fn state_service_unavailable_renders_name_and_code() {
+        assert_eq!(
+            ErrorCode::StateServiceUnavailable.name_and_code(),
+            "StateServiceUnavailable (dbt1416)"
+        );
+    }
+
+    #[test]
     fn state_stop_rejected_renders_name_and_code() {
         assert_eq!(
             ErrorCode::StateStopRejected.name_and_code(),
@@ -813,10 +856,46 @@ mod tests {
     }
 
     #[test]
+    fn state_post_hook_skipped_metadata_update_renders_name_and_code() {
+        assert_eq!(
+            ErrorCode::StatePostHookSkippedMetadataUpdate.name_and_code(),
+            "StatePostHookSkippedMetadataUpdate (dbt1415)"
+        );
+    }
+
+    #[test]
+    fn state_redis_auth_failed_codes_render_name_and_code() {
+        assert_eq!(
+            ErrorCode::StateRedisAuthFailed.name_and_code(),
+            "StateRedisAuthFailed (dbt1417)"
+        );
+        assert_eq!(
+            ErrorCode::StateHeartbeatRedisAuthFailed.name_and_code(),
+            "StateHeartbeatRedisAuthFailed (dbt1419)"
+        );
+    }
+
+    #[test]
+    fn state_stage_list_failed_renders_name_and_code() {
+        assert_eq!(
+            ErrorCode::StateStageListFailed.name_and_code(),
+            "StateStageListFailed (dbt1421)"
+        );
+    }
+
+    #[test]
     fn function_return_type_not_inferred_renders_name_and_code() {
         assert_eq!(
             ErrorCode::FunctionReturnTypeNotInferred.name_and_code(),
             "FunctionReturnTypeNotInferred (dbt1167)"
+        );
+    }
+
+    #[test]
+    fn function_external_libraries_ignored_renders_name_and_code() {
+        assert_eq!(
+            ErrorCode::FunctionExternalLibrariesIgnored.name_and_code(),
+            "FunctionExternalLibrariesIgnored (dbt1172)"
         );
     }
 

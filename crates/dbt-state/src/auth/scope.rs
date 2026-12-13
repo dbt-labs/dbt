@@ -1,4 +1,3 @@
-use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
 use serde::Deserialize;
 
 use crate::service_client::RunCacheServiceError;
@@ -144,13 +143,7 @@ pub struct JwtClaims {
 }
 
 pub fn jwt_claims(id_token: &str) -> Result<JwtClaims, RunCacheServiceError> {
-    let mut validation = Validation::new(Algorithm::HS256);
-    validation.insecure_disable_signature_validation();
-    validation.validate_exp = false;
-    validation.validate_aud = false;
-    validation.required_spec_claims.clear();
-
-    decode::<JwtClaims>(id_token, &DecodingKey::from_secret(&[]), &validation)
+    jsonwebtoken::dangerous::insecure_decode::<JwtClaims>(id_token)
         .map(|token| token.claims)
         .map_err(|err| RunCacheServiceError::Auth(format!("invalid OAuth JWT claims: {err}")))
 }

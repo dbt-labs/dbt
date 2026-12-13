@@ -86,7 +86,7 @@ impl InvocationContext {
         let selector = common_args.select.as_ref().map(|v| v.join(" "));
         let git = std::env::current_dir()
             .ok()
-            .and_then(|cwd| dbt_metadata::partial_parse::read_git_info_cached(&cwd));
+            .and_then(|cwd| dbt_metadata::parse_metadata::read_git_info_cached(&cwd));
         Self {
             invocations_dir: metadata_dir.join("run").join("invocations"),
             invocation_id: io.invocation_id.to_string(),
@@ -140,7 +140,7 @@ impl InvocationContext {
             defer_env_id: None,
             user_id: None,
             user_name: None,
-            dbt_version: env!("CARGO_PKG_VERSION").to_string(),
+            dbt_version: dbt_common::version::dbt_version().to_string(),
             git_sha: self.git_sha,
             git_branch: self.git_branch,
             git_is_dirty: self.git_is_dirty,

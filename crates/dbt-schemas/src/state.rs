@@ -1,5 +1,6 @@
 use chrono_tz::Tz;
 use dbt_adapter_core::AdapterType;
+use dbt_common::io_args::MANAGE_STATE_ENV;
 use dbt_yaml::Spanned;
 use indexmap::IndexMap;
 use std::{
@@ -10,12 +11,15 @@ use std::{
     time::SystemTime,
 };
 
+use dbt_schemas_core::dbt_cloud::ResolvedCloudConfig;
+use dbt_schemas_core::manifest::selector::DbtSelector;
+
 use crate::schemas::{
-    DbtSource, InternalDbtNode, InternalDbtNodeAttributes, Nodes, ResolvedCloudConfig,
+    DbtSource, InternalDbtNode, InternalDbtNodeAttributes, Nodes,
     common::{DbtQuoting, ResolvedQuoting},
     dbt_catalogs_deprecated::DbtCatalogs,
     macros::{DbtDocsMacro, DbtMacro},
-    manifest::{DbtOperation, DbtSelector},
+    manifest::DbtOperation,
     profiles::DbConfig,
     project::{
         DbtProject, ProjectDataTestConfig, ProjectModelConfig, ProjectSeedConfig,
@@ -29,7 +33,9 @@ use blake3::Hasher;
 use chrono::{DateTime, Local, Utc};
 use dbt_common::{
     ErrorCode, FsResult, fs_err,
-    io_args::{FsCommand, resolve_latest_version_pointer_enabled_by_default},
+    io_args::{
+        FsCommand, multi_adapter_enabled, resolve_latest_version_pointer_enabled_by_default,
+    },
     path::DbtPath,
     warn_error_options::WarnErrorOptions,
 };
@@ -307,6 +313,12 @@ impl DbtProfile {
     /// This is the set whose internal macro packages a run needs.
     pub fn adapter_types(&self) -> Vec<AdapterType> {
         self.adapters.keys().copied().collect()
+    }
+
+    /// Whether the run is multi-adapter: several declared adapters and the multi-adapter flag on.
+    /// Reads the flag only when it can matter: it warns on a malformed value at every read.
+    pub fn is_multi_adapter(&self) -> bool {
+        self.adapters.len() > 1 && multi_adapter_enabled()
     }
 
     /// The adapter a node's `+adapter` config selects, if the target declares it.
@@ -596,6 +608,45 @@ impl DbtState {
         } else {
             BTreeMap::new()
         }
+    }
+
+    /// The flags of `user_settings.yml` with the root project's `flags:` over them.
+    pub fn flags_with_user_settings(&self) -> UserFlags {
+        let mut values = dbt_schemas_core::user_settings::UserSettings::load()
+            .flags
+            .map(crate::schemas::serde::yml_value_to_minijinja_map)
+            .unwrap_or_default();
+        values.extend(self.root_project_flags());
+        UserFlags {
+            values,
+            manage_state_env: std::env::var_os(MANAGE_STATE_ENV)
+                .is_some_and(|value| !value.to_string_lossy().trim().is_empty()),
+        }
+    }
+}
+
+/// The flags of `user_settings.yml` and the project, and whether `DBT_ENGINE_MANAGE_STATE`
+/// is set. The env var is not one of the values, so Jinja's `flags` does not see it.
+pub struct UserFlags {
+    values: BTreeMap<String, minijinja::Value>,
+    manage_state_env: bool,
+}
+
+impl UserFlags {
+    pub fn user_set(&self, name: &str) -> bool {
+        self.values.contains_key(name) || (name == "manage_state" && self.manage_state_env)
+    }
+
+    pub fn into_values(self) -> BTreeMap<String, minijinja::Value> {
+        self.values
+    }
+}
+
+impl std::ops::Deref for UserFlags {
+    type Target = BTreeMap<String, minijinja::Value>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.values
     }
 }
 
@@ -1136,24 +1187,20 @@ pub struct NodeStatus {
     pub latest_message: Option<String>,
 }
 
+/// What a resolve can reuse from the compilation before it: the files that changed since,
+/// and what was resolved from the files that did not.
 #[derive(Debug, Clone, Default)]
-pub struct CacheState {
+pub struct IncrementalResolve {
     pub file_changes: FileChanges,
     /// Only the unimpacted resolved nodes from file changes.
     pub unimpacted_resolved_nodes: ResolvedNodes,
     /// Only the unimpacted node statuses from file changes.
     pub unimpacted_node_statuses: HashMap<String, NodeStatus>,
     /// Only the unimpacted relation calls from file changes.
-    /// Only needed for incremental compile.
-    /// This can be empty for the build cache.
     pub unimpacted_get_relation_calls: GetRelationCalls,
     /// Only the unimpacted columns in relation calls from file changes.
-    /// Only needed for incremental compile.
-    /// This can be empty for the build cache.
     pub unimpacted_get_columns_in_relation_calls: GetColumnsInRelationCalls,
     /// Only the unimpacted dangling sources from file changes.
-    /// Only needed for incremental compile.
-    /// This can be empty for the build cache.
     pub unimpacted_patterned_dangling_sources: PatternedDanglingSources,
     /// The changed nodes, by unique id, based on file changes.
     /// Does not include any deleted or added nodes.
@@ -1161,7 +1208,7 @@ pub struct CacheState {
     /// The impacted nodes, by unique id, from files changes.
     pub impacted_nodes: Arc<HashSet<String>>,
 }
-impl CacheState {
+impl IncrementalResolve {
     pub fn has_changes(&self) -> bool {
         self.file_changes.has_changes()
     }

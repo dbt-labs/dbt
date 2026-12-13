@@ -19,9 +19,10 @@ use dbt_jinja_utils::{
     },
     utils::{inject_and_persist_ephemeral_models, render_sql},
 };
+use dbt_schemas::jinja_node::LazyNodeContext;
 use dbt_schemas::schemas::{
     ContextRunResult, InternalDbtNode, InternalDbtNodeAttributes, NodePathKind, TimingInfo,
-    common::DbtMaterialization, manifest::DbtOperation,
+    common::DbtMaterialization, manifest::DbtOperation, serialization_utils::SerializationMode,
 };
 use dbt_schemas::state::ResolverState;
 use dbt_tasks_core::context::TaskRunnerCtx;
@@ -285,8 +286,7 @@ pub async fn run_operation_on_run(
     // First, wrap the raw_code with reset_span and render it.
     // `name_span` is a plain field on `CommonAttributes` (unlike the outer
     // `Spanned<DbtOperation>`'s own span, which is lost when the operation is
-    // round-tripped through the `--partial-parse` JSON cache), so it stays
-    // valid across cold and warm runs alike. Skip reset_span only when it was
+    // serialized), so it stays valid. Skip reset_span only when it was
     // never populated (e.g. an empty hook body).
     let raw_code = operation
         .__common_attr__
@@ -378,26 +378,21 @@ fn context_run_results_to_value(results: &[ContextRunResult]) -> Value {
         results
             .iter()
             .map(|result| {
-                let base = Value::from_serialize(result);
+                // Serialized structs are immutable, so timing and node are layered over it.
+                let mut map = OverlayMap::new(Value::from_serialize(result));
                 let timing = result.timing.iter().map(timing_info_to_value);
-
-                // Serialized maps are immutable, so copy the fields to replace timing.
-                let mut map = BTreeMap::new();
-                if let Ok(fields) = base.try_iter() {
-                    for key in fields {
-                        if let Some(key_str) = key.as_str() {
-                            if key_str != "timing" {
-                                if let Some(value) =
-                                    base.get_item(&key).ok().filter(|v| !v.is_undefined())
-                                {
-                                    map.insert(key_str.to_string(), value);
-                                }
-                            }
-                        }
-                    }
-                }
-                map.insert("timing".to_string(), Value::from_iter(timing));
-                Value::from_iter(map)
+                map.insert("timing", Value::from_iter(timing));
+                // A view per call, so each hook gets its own node object, separate from
+                // `graph.nodes`. Fields serialize with null fields kept, only when a hook reads
+                // them.
+                let node = result.node.as_ref().map(|node| {
+                    Value::from_object(LazyNodeContext::from_node(
+                        Arc::clone(node),
+                        SerializationMode::KeepNone,
+                    ))
+                });
+                map.insert("node", Value::from(node));
+                Value::from(map)
             })
             .collect::<Vec<_>>(),
     )

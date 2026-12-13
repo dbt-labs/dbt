@@ -26,6 +26,7 @@ serde = { workspace = true }
 tokio = { workspace = true }
 # LevelFilter, for the process-wide tracing verbosity ceiling.
 tracing = { workspace = true }
+vortex-events = { workspace = true }
 
 [features]
 embed-ui = ["dbt-main/embed-ui"]

@@ -17,9 +17,9 @@ use dbt_adapter_engine::record_batch::RecordBatchExt;
 use dbt_adapter_sql::ident::spark::Namespace;
 use dbt_adbc::QueryCtx;
 use dbt_common::cancellation::CancellationToken;
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::common::ResolvedQuoting;
 use dbt_schemas::schemas::relations::base::BaseRelation;
+use dbt_schemas_core::dbt_types::RelationType;
 
 use crate::AdapterEngine;
 use crate::column::Column;

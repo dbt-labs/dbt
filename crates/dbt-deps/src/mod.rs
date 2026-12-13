@@ -30,8 +30,8 @@ use dbt_common::tracing::span_info::{
 use dbt_common::{ErrorCode, FsResult, err, stdfs};
 use dbt_common::{create_info_span, fs_err, lease};
 use dbt_jinja_utils::jinja_environment::JinjaEnv;
-use dbt_schemas::schemas::ResolvedCloudConfig;
-use dbt_schemas::schemas::packages::{DbtPackagesLock, UpstreamProject};
+use dbt_schemas_core::dbt_cloud::ResolvedCloudConfig;
+use dbt_schemas_core::packages::{DbtPackagesLock, UpstreamProject};
 use dbt_telemetry::{DepsAllPackagesInstalled, GenericOpExecuted};
 use std::sync::Arc;
 use std::{collections::BTreeMap, path::Path};

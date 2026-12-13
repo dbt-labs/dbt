@@ -4,10 +4,12 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock};
 
-use dbt_adapter_core::AdapterType;
+use dbt_adapter_core::{AdapterType, CONCURRENT_MICROBATCH_ADAPTERS};
 use dbt_common::behavior_flags::{Behavior, BehaviorFlag};
 
 use AdapterType::*;
+
+const USE_CONCURRENT_MICROBATCH: &str = "use_concurrent_microbatch";
 
 // https://github.com/dbt-labs/dbt-adapters/blob/3ed165d452a0045887a5032c621e605fd5c57447/dbt-adapters/src/dbt/adapters/base/impl.py#L117
 pub(crate) static DEFAULT_BASE_BEHAVIOR_FLAGS: LazyLock<[BehaviorFlag; 4]> = LazyLock::new(|| {
@@ -129,6 +131,16 @@ fn databricks_behavior_flags() -> Vec<BehaviorFlag> {
             None,
             None,
         ),
+        // https://github.com/databricks/dbt-databricks/pull/1326
+        BehaviorFlag::new(
+            USE_CONCURRENT_MICROBATCH,
+            false,
+            Some(
+                "Run the batches of a microbatch model with `concurrent_batches: true` at the same time. When disabled, the batches run one at a time. Concurrent writes to one Delta table can conflict, so this is opt-in.",
+            ),
+            None,
+            None,
+        ),
     ]
 }
 
@@ -243,6 +255,32 @@ const REMOVED_IN_FUSION: &[&str] = &[
     "bigquery_use_batch_source_freshness",
 ];
 
+/// What each entry of the project's flags sets a behavior flag to.
+pub fn overrides_from_flags(flags: &BTreeMap<String, minijinja::Value>) -> BTreeMap<String, bool> {
+    flags
+        .iter()
+        .map(|(key, value)| {
+            let bool_val = if value.is_true() {
+                true
+            } else if let Some(s) = value.as_str() {
+                s == "true" || s.parse::<bool>().unwrap_or(false)
+            } else {
+                false
+            };
+            (key.clone(), bool_val)
+        })
+        .collect()
+}
+
+/// The removed flags that `behavior_flag_overrides` still sets, each with the value it gives.
+pub fn removed_behavior_flags(
+    behavior_flag_overrides: &BTreeMap<String, bool>,
+) -> impl Iterator<Item = (&'static str, bool)> + '_ {
+    REMOVED_IN_FUSION
+        .iter()
+        .filter_map(|name| Some((*name, *behavior_flag_overrides.get(*name)?)))
+}
+
 pub fn make_behavior(
     adapter_type: AdapterType,
     behavior_flag_overrides: &BTreeMap<String, bool>,
@@ -269,4 +307,36 @@ pub fn make_behavior(
         }
     }
     Arc::new(Behavior::new(behavior_flags, behavior_flag_overrides))
+}
+
+/// dbt-core's `Capability.MicrobatchConcurrency`: whether the adapter runs the batches of a microbatch model at the same time.
+pub fn supports_concurrent_microbatch(adapter_type: AdapterType, behavior: &Behavior) -> bool {
+    match adapter_type {
+        Databricks => behavior
+            .flags()
+            .iter()
+            .any(|flag| flag.name == USE_CONCURRENT_MICROBATCH && flag.value()),
+        _ => CONCURRENT_MICROBATCH_ADAPTERS.contains(&adapter_type),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn databricks_needs_the_flag_and_the_listed_adapters_do_not() {
+        let supports = |adapter_type, overrides: &BTreeMap<String, bool>| {
+            supports_concurrent_microbatch(adapter_type, &make_behavior(adapter_type, overrides))
+        };
+        let none = BTreeMap::new();
+        let on = BTreeMap::from([(USE_CONCURRENT_MICROBATCH.to_string(), true)]);
+
+        assert!(!supports(Databricks, &none));
+        assert!(supports(Databricks, &on));
+        for adapter_type in [Snowflake, DuckDB, MotherDuck] {
+            assert!(supports(adapter_type, &none));
+        }
+        assert!(!supports(Redshift, &none));
+    }
 }

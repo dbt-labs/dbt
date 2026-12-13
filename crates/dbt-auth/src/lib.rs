@@ -28,7 +28,9 @@ mod sqlserver;
 mod test_options;
 
 pub use config::AdapterConfig;
-pub use duckdb::init::{DuckDbTarget, generate_duckdb_init_sql, motherduck_saas_mode_query};
+pub use duckdb::init::{
+    DuckDbTarget, Settings as DuckDbSettings, generate_duckdb_init_sql, motherduck_saas_mode_query,
+};
 
 pub trait AuthWarningPrinter: Send + Sync {
     fn warn(&self, message: &str);
@@ -47,6 +49,11 @@ pub trait Auth: Send + Sync {
 
     /// Configure the XDBC database builder.
     fn configure(&self, config: &AdapterConfig) -> Result<database::Builder, AuthError>;
+
+    /// Whether connecting with `config` waits on the user at the terminal. Defaults to `false`.
+    fn is_interactive_auth(&self, _config: &AdapterConfig) -> bool {
+        false
+    }
 }
 
 /// Macro used to structure the AdapterConfig -> database::Builder pipeline

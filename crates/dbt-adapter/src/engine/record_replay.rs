@@ -94,6 +94,10 @@ impl AdapterEngine for RecordReplayEngine {
         self.inner.adapter_type()
     }
 
+    fn is_record_replay(&self) -> bool {
+        true
+    }
+
     fn backend(&self) -> Backend {
         self.inner.backend()
     }
@@ -150,6 +154,12 @@ impl AdapterEngine for RecordReplayEngine {
 
     fn fingerprint(&self) -> u64 {
         self.generation
+    }
+
+    fn refresh_platform_credential(&self) {
+        if matches!(self.mode, Mode::Record) {
+            self.inner.refresh_platform_credential();
+        }
     }
 
     fn new_connection(

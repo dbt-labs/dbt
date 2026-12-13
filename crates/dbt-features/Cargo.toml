@@ -16,7 +16,6 @@ workspace = true
 dbt-adapter = { workspace = true }
 dbt-adbc = { workspace = true }
 dbt-clap-core = { workspace = true }
-dbt-cloud-config = { workspace = true }
 dbt-common = { workspace = true }
 dbt-compilation = { workspace = true }
 dbt-dag = { workspace = true }
@@ -35,6 +34,7 @@ dbt-metadata-parquet = { workspace = true }
 dbt-parser = { workspace = true }
 dbt-schema-store = { workspace = true }
 dbt-schemas = { workspace = true }
+dbt-schemas-core = { workspace = true }
 dbt-tasks-core = { workspace = true }
 dbt-tasks-sa = { workspace = true }
 
