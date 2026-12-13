@@ -1,0 +1,6 @@
+kind: Fixes
+body: Graph cycle detection and unit test processing no longer take quadratic time on large projects with no versioned models
+time: 2026-12-13T07:00:00.000000+05:00
+custom:
+    Author: Shahzeb-DataEngineer
+    Issue: "17499"
