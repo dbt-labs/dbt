@@ -395,11 +395,17 @@ class TestWhitespaceOnlyEdits:
     # whitespace-only edit classifies as unchanged. The file must still be
     # re-parsed, or the partial-parse manifest disagrees with a full parse
     # and state:modified selects it forever.
-    def _source_file(self, searched_path, relative_path, parse_file_type, contents, **kwargs):
+    _searched_paths = {
+        ParseFileType.Model: "models",
+        ParseFileType.Macro: "macros",
+        ParseFileType.Snapshot: "snapshots",
+    }
+
+    def _source_file(self, relative_path, parse_file_type, contents, **kwargs):
         return SourceFile(
             path=FilePath(
                 project_root="/users/root",
-                searched_path=searched_path,
+                searched_path=self._searched_paths[parse_file_type],
                 relative_path=relative_path,
                 modification_time=time.time(),
             ),
@@ -410,47 +416,42 @@ class TestWhitespaceOnlyEdits:
             **kwargs,
         )
 
-    def test_model_whitespace_edit_reparses_file(self):
-        old_code = "select 1 as id"
-        new_code = "select  1\n    as id"
-        model = make_model(PROJECT_NAME, "my_model", old_code, path="my_model.sql")
-        saved_file = self._source_file(
-            "models", "my_model.sql", ParseFileType.Model, old_code, nodes=[model.unique_id]
-        )
+    def _partial_parsing(self, saved_file, new_file, **manifest_kwargs):
         saved_file.contents = None  # contents are not serialized in the saved manifest
-        manifest = make_manifest(files={saved_file.file_id: saved_file}, nodes=[model])
-        new_file = self._source_file(
-            "models", "my_model.sql", ParseFileType.Model, new_code, nodes=[model.unique_id]
-        )
-
+        manifest = make_manifest(files={saved_file.file_id: saved_file}, **manifest_kwargs)
         safe_set_invocation_context()
-        partial_parsing = PartialParsing(manifest, {new_file.file_id: new_file})
+        return PartialParsing(manifest, {new_file.file_id: new_file})
 
-        assert partial_parsing.skip_parsing() is False
-        assert new_file.file_id in partial_parsing.file_diff["changed"]
-        pp_files = partial_parsing.get_parsing_files()
-        assert pp_files[PROJECT_NAME]["ModelParser"] == [new_file.file_id]
-
-    def test_disabled_model_whitespace_edit_reparses_file(self):
+    @pytest.mark.parametrize(
+        "new_code,disabled,expect_changed",
+        [
+            ("select  1\n    as id", False, True),
+            ("select   1 as id", True, True),
+            ("select 1 as id", False, False),
+            ("select 1 as id", True, False),
+        ],
+    )
+    def test_model_whitespace_edit(self, new_code, disabled, expect_changed):
         old_code = "select 1 as id"
-        new_code = "select   1 as id"
         model = make_model(PROJECT_NAME, "my_model", old_code, path="my_model.sql")
         saved_file = self._source_file(
-            "models", "my_model.sql", ParseFileType.Model, old_code, nodes=[model.unique_id]
-        )
-        saved_file.contents = None
-        manifest = make_manifest(
-            files={saved_file.file_id: saved_file}, disabled={model.unique_id: [model]}
+            "my_model.sql", ParseFileType.Model, old_code, nodes=[model.unique_id]
         )
         new_file = self._source_file(
-            "models", "my_model.sql", ParseFileType.Model, new_code, nodes=[model.unique_id]
+            "my_model.sql", ParseFileType.Model, new_code, nodes=[model.unique_id]
+        )
+        manifest_kwargs = (
+            {"disabled": {model.unique_id: [model]}} if disabled else {"nodes": [model]}
         )
 
-        safe_set_invocation_context()
-        partial_parsing = PartialParsing(manifest, {new_file.file_id: new_file})
+        partial_parsing = self._partial_parsing(saved_file, new_file, **manifest_kwargs)
 
-        assert partial_parsing.skip_parsing() is False
-        assert new_file.file_id in partial_parsing.file_diff["changed"]
+        assert partial_parsing.skip_parsing() is not expect_changed
+        diff_key = "changed" if expect_changed else "unchanged"
+        assert partial_parsing.file_diff[diff_key] == [new_file.file_id]
+        if expect_changed and not disabled:
+            pp_files = partial_parsing.get_parsing_files()
+            assert pp_files[PROJECT_NAME]["ModelParser"] == [new_file.file_id]
 
     def test_macro_whitespace_edit_reparses_file(self):
         from dbt.contracts.graph.nodes import Macro
@@ -467,19 +468,16 @@ class TestWhitespaceOnlyEdits:
             unique_id=f"macro.{PROJECT_NAME}.my_macro",
         )
         saved_file = self._source_file(
-            "macros", "my_macro.sql", ParseFileType.Macro, old_code, macros=[macro.unique_id]
+            "my_macro.sql", ParseFileType.Macro, old_code, macros=[macro.unique_id]
         )
-        saved_file.contents = None
-        manifest = make_manifest(files={saved_file.file_id: saved_file}, macros=[macro])
         new_file = self._source_file(
-            "macros", "my_macro.sql", ParseFileType.Macro, new_code, macros=[macro.unique_id]
+            "my_macro.sql", ParseFileType.Macro, new_code, macros=[macro.unique_id]
         )
 
-        safe_set_invocation_context()
-        partial_parsing = PartialParsing(manifest, {new_file.file_id: new_file})
+        partial_parsing = self._partial_parsing(saved_file, new_file, macros=[macro])
 
         assert partial_parsing.skip_parsing() is False
-        assert new_file.file_id in partial_parsing.file_diff["changed"]
+        assert partial_parsing.file_diff["changed"] == [new_file.file_id]
         pp_files = partial_parsing.get_parsing_files()
         assert pp_files[PROJECT_NAME]["MacroParser"] == [new_file.file_id]
 
@@ -490,42 +488,13 @@ class TestWhitespaceOnlyEdits:
         snapshot = make_source_snapshot(PROJECT_NAME, "my_snapshot", source)
         snapshot.raw_code = old_block
         saved_file = self._source_file(
-            "snapshots",
-            "my_snapshot.sql",
-            ParseFileType.Snapshot,
-            old_code,
-            nodes=[snapshot.unique_id],
+            "my_snapshot.sql", ParseFileType.Snapshot, old_code, nodes=[snapshot.unique_id]
         )
-        saved_file.contents = None
-        manifest = make_manifest(files={saved_file.file_id: saved_file}, nodes=[snapshot])
         new_file = self._source_file(
-            "snapshots",
-            "my_snapshot.sql",
-            ParseFileType.Snapshot,
-            new_code,
-            nodes=[snapshot.unique_id],
+            "my_snapshot.sql", ParseFileType.Snapshot, new_code, nodes=[snapshot.unique_id]
         )
 
-        safe_set_invocation_context()
-        partial_parsing = PartialParsing(manifest, {new_file.file_id: new_file})
+        partial_parsing = self._partial_parsing(saved_file, new_file, nodes=[snapshot])
 
         assert partial_parsing.skip_parsing() is False
-        assert new_file.file_id in partial_parsing.file_diff["changed"]
-
-    def test_unchanged_file_stays_unchanged(self):
-        code = "select 1 as id"
-        model = make_model(PROJECT_NAME, "my_model", code, path="my_model.sql")
-        saved_file = self._source_file(
-            "models", "my_model.sql", ParseFileType.Model, code, nodes=[model.unique_id]
-        )
-        saved_file.contents = None
-        manifest = make_manifest(files={saved_file.file_id: saved_file}, nodes=[model])
-        new_file = self._source_file(
-            "models", "my_model.sql", ParseFileType.Model, code, nodes=[model.unique_id]
-        )
-
-        safe_set_invocation_context()
-        partial_parsing = PartialParsing(manifest, {new_file.file_id: new_file})
-
-        assert partial_parsing.skip_parsing() is True
-        assert partial_parsing.file_diff["unchanged"] == [new_file.file_id]
+        assert partial_parsing.file_diff["changed"] == [new_file.file_id]
