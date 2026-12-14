@@ -22,7 +22,10 @@ use dbt_jinja_utils::{
 use dbt_schemas::jinja_node::LazyNodeContext;
 use dbt_schemas::schemas::{
     ContextRunResult, InternalDbtNode, InternalDbtNodeAttributes, NodePathKind, TimingInfo,
-    common::DbtMaterialization, manifest::DbtOperation, serialization_utils::SerializationMode,
+    common::DbtMaterialization,
+    macros::DbtMacro,
+    manifest::{DbtOperation, ManifestMacro},
+    serialization_utils::SerializationMode,
 };
 use dbt_schemas::state::ResolverState;
 use dbt_tasks_core::context::TaskRunnerCtx;
@@ -540,7 +543,7 @@ pub async fn run_operation(
             }
         }
     };
-    let mut run_operation_context = base_context.clone();
+    let mut run_operation_context = with_macro_model(base_context, resolver_state, &template_name);
     run_operation_context.insert(
         TARGET_PACKAGE_NAME.to_string(),
         Value::from(
@@ -585,6 +588,26 @@ pub async fn run_operation(
     .map_err(|e| fs_err!(ErrorCode::Generic, "spawn_blocking join error: {}", e))?
 }
 
+/// The base context with `model` bound to the macro being run, as dbt-core does in a `run-operation`.
+fn with_macro_model(
+    base_context: &BTreeMap<String, Value>,
+    resolver_state: &ResolverState,
+    template_name: &str,
+) -> BTreeMap<String, Value> {
+    let mut context = base_context.clone();
+    let macros = &resolver_state.macros.macros;
+    if let Some(m) = macros.get(&format!("macro.{template_name}")) {
+        context.insert("model".to_string(), macro_as_model(m));
+    }
+    context
+}
+
+/// A macro in the shape of its entry in the manifest.
+fn macro_as_model(m: &DbtMacro) -> Value {
+    let manifest_macro = ManifestMacro::from(m.clone());
+    Value::from_serialize(dbt_yaml::AsValue(&manifest_macro).with_entry("resource_type", "macro"))
+}
+
 fn search_resolved_macro(
     resolver_state: &ResolverState,
     package: &str,
@@ -599,5 +622,30 @@ fn search_resolved_macro(
         Some((template_name, macro_name.to_string()))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_macro_is_bound_to_model_as_its_manifest_entry() {
+        let m = DbtMacro {
+            name: "my_macro".to_string(),
+            package_name: "pkg".to_string(),
+            unique_id: "macro.pkg.my_macro".to_string(),
+            __other__: BTreeMap::from([("extra".to_string(), dbt_yaml::Value::from("kept"))]),
+            ..DbtMacro::default()
+        };
+        let model = macro_as_model(&m);
+        let read = |key: &str| model.get_attr(key).ok();
+        let text = |key: &str| read(key).and_then(|v| v.as_str().map(str::to_owned));
+
+        assert_eq!(text("resource_type").as_deref(), Some("macro"));
+        assert_eq!(text("name").as_deref(), Some("my_macro"));
+        assert_eq!(text("unique_id").as_deref(), Some("macro.pkg.my_macro"));
+        assert_eq!(text("extra").as_deref(), Some("kept"));
+        assert!(read("__other__").is_none_or(|v| v.is_undefined()));
     }
 }

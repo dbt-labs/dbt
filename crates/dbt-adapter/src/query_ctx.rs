@@ -48,6 +48,10 @@ struct NodeIdentity {
 fn common_attrs_from_state(state: &State) -> Option<NodeIdentity> {
     let node = state.lookup("model", &[])?;
     let read = |key: &str| node.get_attr(key).ok()?.as_str().map(str::to_owned);
+    // A `run-operation` binds `model` to its macro, which is not a node.
+    if read("resource_type").as_deref() == Some("macro") {
+        return None;
+    }
     Some(NodeIdentity {
         unique_id: read("unique_id")?,
         package_name: read("package_name")?,
@@ -174,6 +178,25 @@ mod tests {
                 query_ctx.target_or_node_id().map(String::as_str),
                 Some(node_id)
             );
+        });
+    }
+
+    /// A `run-operation` binds `model` to its macro: its queries carry no node id.
+    #[test]
+    fn a_macro_bound_to_model_is_not_a_node() {
+        let model = BTreeMap::from([
+            ("resource_type", "macro"),
+            ("unique_id", "macro.pkg.my_macro"),
+            ("package_name", "pkg"),
+            ("name", "my_macro"),
+        ]);
+
+        let mut ctx: BTreeMap<String, Value> = BTreeMap::new();
+        ctx.insert("model".to_string(), Value::from_serialize(model));
+        with_state(ctx, |state| {
+            let query_ctx = query_ctx_from_state(state).expect("query ctx");
+            assert_eq!(query_ctx.node_id(), None);
+            assert_eq!(node_id_from_state(state), None);
         });
     }
 
