@@ -1,0 +1,111 @@
+# **what?**
+# Finds community PRs whose "Community PR Label Prep" run is waiting for a
+# maintainer's approval, and starts community-pr-apply-labels-and-notify.yml
+# for each one to label it and post it to Slack.
+
+# **why?**
+# GitHub holds workflow runs on fork PRs from first-time contributors until a
+# maintainer approves them, so the prep workflow doesn't run for those PRs and
+# the apply workflow never hears about them. This workflow doesn't approve the
+# run or run any code from the PR: it runs from main and only reads GitHub's API.
+
+# **when?**
+# Every 10 minutes, for prep runs created in the last hour. Run it manually
+# with a longer look-back to catch up on older PRs.
+
+name: Label Community PRs Awaiting Approval
+on:
+  schedule:
+    # Every 10 minutes, offset from the top of the hour, when GitHub's
+    # scheduler is busiest
+    - cron: "3-59/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      lookback_hours:
+        description: "Check prep runs created in this many past hours"
+        required: true
+        default: 1
+        type: number
+
+permissions:
+  actions: write      # Required to list workflow runs and start the apply workflow
+  pull-requests: read # Required to find the PR for each run
+
+# Sweeps run one at a time. A sweep that is still waiting when the next one
+# starts is replaced by it, which is fine because every sweep does the same work.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Start the apply workflow for PRs awaiting approval
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # actions/github-script@v9.0.0
+        env:
+          LOOKBACK_HOURS: ${{ inputs.lookback_hours || 1 }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+
+            // Only check recent runs. The apply workflow doesn't label some PRs,
+            // such as ones from org members, and without a limit every sweep
+            // would start it again for them.
+            const lookbackHours = Number(process.env.LOOKBACK_HOURS);
+            if (!(lookbackHours > 0)) {
+              core.setFailed('lookback_hours must be a positive number');
+              return;
+            }
+            const since = new Date(Date.now() - lookbackHours * 60 * 60 * 1000).toISOString();
+
+            const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
+              owner,
+              repo,
+              workflow_id: 'community-pr-label-prep.yml',
+              event: 'pull_request',
+              status: 'action_required',
+              created: `>=${since}`,
+              per_page: 100,
+            });
+            core.info(`Found ${runs.length} prep runs created since ${since} waiting for approval`);
+
+            const seen = new Set();
+            for (const run of runs) {
+              const headOwner = run.head_repository?.owner?.login;
+              if (!headOwner) {
+                core.info(`Run ${run.id}: the PR's head repository no longer exists`);
+                continue;
+              }
+
+              // Fork PR runs don't list their PR, so find it by the fork's
+              // owner and branch
+              const { data: prs } = await github.rest.pulls.list({
+                owner,
+                repo,
+                state: 'open',
+                head: `${headOwner}:${run.head_branch}`,
+              });
+
+              for (const pr of prs) {
+                if (seen.has(pr.number)) {
+                  continue;
+                }
+                seen.add(pr.number);
+
+                if (pr.draft || pr.user.type === 'Bot' || pr.labels.some(label => label.name === 'community')) {
+                  core.info(`PR #${pr.number}: skipped (draft, bot, or already labeled)`);
+                  continue;
+                }
+
+                await github.rest.actions.createWorkflowDispatch({
+                  owner,
+                  repo,
+                  workflow_id: 'community-pr-apply-labels-and-notify.yml',
+                  ref: context.ref,
+                  inputs: { pr_number: String(pr.number) },
+                });
+                core.info(`PR #${pr.number}: started the apply workflow`);
+              }
+            }

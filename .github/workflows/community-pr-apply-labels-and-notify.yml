@@ -1,5 +1,7 @@
 # Apply labels and sends Slack notifications for new community PRs.
-# Triggered after community-pr-label-prep.yml runs.
+# Triggered after community-pr-label-prep.yml runs, or manually with a PR number.
+# community-pr-label-awaiting-approval.yml starts it manually for PRs whose prep
+# run is waiting for a maintainer's approval.
 # The "workflow_run" event type guarantees that this workflow will ONLY run from the
 # main branch, so it can safely access repo secrets and read/write issues.
 
@@ -8,6 +10,12 @@ on:
   workflow_run:
     workflows: ["Community PR Label Prep"]
     types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Number of the PR to label"
+        required: true
+        type: number
 
 permissions:
   actions: read        # Required to download/read workflow artifacts
@@ -19,17 +27,21 @@ env:
   COMMUNITY_PR_LABELS: '["community"]'
 
 jobs:
-  # Reads the PR number from the prep workflow's artifact. The number is
-  # output only if it belongs to a community PR.
+  # Gets the PR number from the prep workflow's artifact, or from a manual
+  # run's input. The number is output only if it belongs to a community PR.
   extract:
-    # Only accept runs from pull_request events. A fork can add a workflow with
-    # the same name that runs on another PR event, such as pull_request_review.
-    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'pull_request'
+    # Accept manual runs. Otherwise only accept runs from pull_request events:
+    # a fork can add a workflow with the same name that runs on another PR
+    # event, such as pull_request_review.
+    if: |
+      github.event_name == 'workflow_dispatch'
+      || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'pull_request')
     runs-on: ubuntu-latest
     outputs:
       issue_number: ${{ steps.extract.outputs.issue_number }}
     steps:
       - name: Download label artifact
+        if: github.event_name == 'workflow_run'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # actions/download-artifact@v8.0.2
         with:
           name: issue-labels
@@ -44,39 +56,51 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # actions/github-script@v9.0.0
         env:
           ARTIFACT_DIR: ${{ runner.temp }}/label-data
+          DISPATCH_PR_NUMBER: ${{ inputs.pr_number }}
         with:
           script: |
             const fs = require('fs');
             const path = require('path');
-            
+
+            // Manual runs take the PR number from their input. Other runs read
+            // it from the prep workflow's artifact.
+            const isDispatch = context.eventName === 'workflow_dispatch';
+            const artifactFile = path.join(process.env.ARTIFACT_DIR, 'issue_number.txt');
+
             // Exit if file is empty - indicates a non-community PR
-            const stats = fs.statSync(path.join(process.env.ARTIFACT_DIR, 'issue_number.txt'));
-            if (stats.size < 2) {
+            if (!isDispatch && fs.statSync(artifactFile).size < 2) {
               return;
             }
-            
-            const prRaw = fs.readFileSync(path.join(process.env.ARTIFACT_DIR, 'issue_number.txt'), 'utf8').trim();
+
+            const prRaw = isDispatch
+              ? process.env.DISPATCH_PR_NUMBER
+              : fs.readFileSync(artifactFile, 'utf8').trim();
 
             // Strictly validate untrusted inputs before use
             const prNumber = Number(prRaw);
             if (!Number.isInteger(prNumber) || prNumber <= 0) {
-              core.setFailed('Invalid PR number in artifact');
+              core.setFailed('Invalid PR number');
               return;
             }
 
-            // Pull request runs use the PR's own copy of the prep workflow, so a
-            // fork can write any number to the artifact. Only use the number if it
-            // is the PR whose branch the prep workflow ran on.
-            const run = context.payload.workflow_run;
             const { data: pr } = await github.rest.pulls.get({
               owner: context.repo.owner,
               repo: context.repo.repo,
               pull_number: prNumber,
             });
-            const headRepo = pr.head.repo?.full_name;
-            if (!headRepo || headRepo !== run.head_repository?.full_name || pr.head.ref !== run.head_branch) {
-              core.setFailed(`PR #${prNumber} is not the PR that triggered the prep run`);
-              return;
+
+            // Pull request runs use the PR's own copy of the prep workflow, so a
+            // fork can write any number to the artifact. Only use the number if it
+            // is the PR whose branch the prep workflow ran on. Only people with
+            // write access, or this repo's workflows, can start a manual run, so
+            // its number needs no such check.
+            if (!isDispatch) {
+              const run = context.payload.workflow_run;
+              const headRepo = pr.head.repo?.full_name;
+              if (!headRepo || headRepo !== run.head_repository?.full_name || pr.head.ref !== run.head_branch) {
+                core.setFailed(`PR #${prNumber} is not the PR that triggered the prep run`);
+                return;
+              }
             }
 
             // Re-check the author here instead of trusting the prep workflow's filter
