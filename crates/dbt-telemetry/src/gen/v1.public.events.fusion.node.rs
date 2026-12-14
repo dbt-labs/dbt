@@ -173,6 +173,15 @@ pub struct NodeAdapterResponse {
         ::prost::alloc::string::String,
         AdapterResponseValue,
     >,
+    /// BigQuery: bytes the job processed. Unset for other adapters.
+    #[prost(int64, optional, tag = "4")]
+    pub bytes_processed: ::core::option::Option<i64>,
+    /// BigQuery: bytes the job was billed for. Unset for other adapters.
+    #[prost(int64, optional, tag = "5")]
+    pub bytes_billed: ::core::option::Option<i64>,
+    /// BigQuery: slot milliseconds the job used. Unset for other adapters.
+    #[prost(int64, optional, tag = "6")]
+    pub slot_ms: ::core::option::Option<i64>,
 }
 impl ::dbt_tracing::StaticName for NodeAdapterResponse {
     const FULL_NAME: &'static str = "v1.public.events.fusion.node.NodeAdapterResponse";

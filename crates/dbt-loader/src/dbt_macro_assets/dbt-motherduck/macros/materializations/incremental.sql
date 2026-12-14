@@ -21,12 +21,7 @@
 
   {{ drop_relation_if_exists(load_cached_relation(intermediate_relation)) }}
   {{ drop_relation_if_exists(load_cached_relation(backup_relation)) }}
-  {% set batch_id = '' %}
-  {% set batch_ctx = model.get('batch') %}
-  {% if batch_ctx and batch_ctx.get('event_time_start') %}
-    {% set batch_id = batch_ctx.get('event_time_start') | string | replace('-', '') | replace(':', '') | replace(' ', '_') | replace('+', '_') %}
-  {% endif %}
-  {% set staged = motherduck__dispatch_temporary_relation(target_relation, batch_id) %}
+  {% set staged = motherduck__dispatch_temporary_relation(target_relation, motherduck__incremental_batch_id()) %}
   {% set temp_relation = staged.relation %}
   {% do adapter.commit() %}
   {{ run_hooks(pre_hooks, inside_transaction=False) }}

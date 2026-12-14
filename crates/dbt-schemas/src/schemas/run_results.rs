@@ -53,26 +53,14 @@ pub struct BatchResults {
     pub failed: Vec<(String, String)>,
 }
 
-fn serialize_internal_dbt_node<S>(
-    node: &Option<Arc<dyn InternalDbtNodeAttributes>>,
-    serializer: S,
-) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    match node {
-        Some(node) => node.serialize_keep_none().serialize(serializer),
-        None => serializer.serialize_none(),
-    }
-}
-
 /// Result object for a single node execution.
 ///
 /// Note: this struct intentionally does *not* use `#[skip_serializing_none]`. dbt Core always
 /// emits every per-node result key (with a `null` value when empty), and the `dbt-artifacts`
 /// package (among other consumers) relies on keys such as `failures` always being present. The
-/// only exception is `static_analysis_off_reason`, a Fusion-only field with no Core counterpart,
-/// which we keep omitted when `None`.
+/// exceptions are `static_analysis_off_reason`, a Fusion-only field with no Core counterpart,
+/// which we keep omitted when `None`, and `node`, which `on-run-end` hooks get as a lazy node
+/// view instead.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub struct ContextRunResult {
@@ -91,7 +79,7 @@ pub struct ContextRunResult {
     /// Information about failures (often used for tests).
     pub failures: Option<i64>,
     /// The Node that was executed
-    #[serde(serialize_with = "serialize_internal_dbt_node")]
+    #[serde(skip_serializing)]
     pub node: Option<Arc<dyn InternalDbtNodeAttributes>>,
     /// Unique identifier for the dbt node.
     pub unique_id: String,

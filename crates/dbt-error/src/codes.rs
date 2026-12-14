@@ -274,10 +274,12 @@ pub enum ErrorCode {
     /// errors that don't abort the command but indicate degraded behavior.
     StateServiceWarn = 1410,
     /// The per-node Redis lock behind `lock_with_state` could not be created,
-    /// taken, or released; the run continues without it.
+    /// taken, or released; the run continues without it. A refused Redis
+    /// login is reported as `StateRedisAuthFailed`.
     StateLockUnavailable = 1411,
     /// A heartbeat write for a held `lock_with_state` lock failed; the holder
     /// retries, but another worker may see the lock as stale in the meantime.
+    /// A refused Redis login is reported as `StateHeartbeatRedisAuthFailed`.
     StateHeartbeatFailed = 1412,
     /// A held `lock_with_state` lock was reclaimed by another owner; this
     /// worker's heartbeat has stopped, but its build may still be running.
@@ -293,6 +295,12 @@ pub enum ErrorCode {
     /// dbt State stopped being called for the rest of the run after several
     /// consecutive failed requests (timeouts or an unreachable service).
     StateServiceUnavailable = 1416,
+    /// Redis refused the login used by the `lock_with_state` lock while the
+    /// lock was created, taken, or released; the run continues.
+    StateRedisAuthFailed = 1417,
+    /// Redis refused the login used by the `lock_with_state` lock while a
+    /// held lock was kept alive; the run continues.
+    StateHeartbeatRedisAuthFailed = 1419,
     /// dbt State could not list the files of a Snowflake stage that a model
     /// reads, so the stage is treated as modified.
     StateStageListFailed = 1421,
@@ -852,6 +860,18 @@ mod tests {
         assert_eq!(
             ErrorCode::StatePostHookSkippedMetadataUpdate.name_and_code(),
             "StatePostHookSkippedMetadataUpdate (dbt1415)"
+        );
+    }
+
+    #[test]
+    fn state_redis_auth_failed_codes_render_name_and_code() {
+        assert_eq!(
+            ErrorCode::StateRedisAuthFailed.name_and_code(),
+            "StateRedisAuthFailed (dbt1417)"
+        );
+        assert_eq!(
+            ErrorCode::StateHeartbeatRedisAuthFailed.name_and_code(),
+            "StateHeartbeatRedisAuthFailed (dbt1419)"
         );
     }
 

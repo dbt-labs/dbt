@@ -190,6 +190,17 @@ pub fn assert_executed_contains(mock: &MockJinjaObject, substring: &str) {
     );
 }
 
+/// Assert that no SQL sent to `adapter.execute()` contains the given substring
+/// (case insensitive).
+pub fn assert_not_executed_contains(mock: &MockJinjaObject, substring: &str) {
+    let sqls = executed_sql(mock);
+    assert!(
+        sqls.iter()
+            .all(|s| !s.to_lowercase().contains(&substring.to_lowercase())),
+        "Expected no SQL containing '{substring}', got: {sqls:?}",
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------

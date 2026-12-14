@@ -613,6 +613,15 @@ impl serde::Serialize for NodeAdapterResponse {
         if !self.extra.is_empty() {
             len += 1;
         }
+        if self.bytes_processed.is_some() {
+            len += 1;
+        }
+        if self.bytes_billed.is_some() {
+            len += 1;
+        }
+        if self.slot_ms.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("v1.public.events.fusion.node.NodeAdapterResponse", len)?;
         if let Some(v) = self.query_id.as_ref() {
             struct_ser.serialize_field("query_id", v)?;
@@ -622,6 +631,21 @@ impl serde::Serialize for NodeAdapterResponse {
         }
         if !self.extra.is_empty() {
             struct_ser.serialize_field("extra", &self.extra)?;
+        }
+        if let Some(v) = self.bytes_processed.as_ref() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("bytes_processed", ToString::to_string(&v).as_str())?;
+        }
+        if let Some(v) = self.bytes_billed.as_ref() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("bytes_billed", ToString::to_string(&v).as_str())?;
+        }
+        if let Some(v) = self.slot_ms.as_ref() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("slot_ms", ToString::to_string(&v).as_str())?;
         }
         struct_ser.end()
     }
@@ -637,6 +661,12 @@ impl<'de> serde::Deserialize<'de> for NodeAdapterResponse {
             "queryId",
             "code",
             "extra",
+            "bytes_processed",
+            "bytesProcessed",
+            "bytes_billed",
+            "bytesBilled",
+            "slot_ms",
+            "slotMs",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -644,6 +674,9 @@ impl<'de> serde::Deserialize<'de> for NodeAdapterResponse {
             QueryId,
             Code,
             Extra,
+            BytesProcessed,
+            BytesBilled,
+            SlotMs,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -669,6 +702,9 @@ impl<'de> serde::Deserialize<'de> for NodeAdapterResponse {
                             "queryId" | "query_id" => Ok(GeneratedField::QueryId),
                             "code" => Ok(GeneratedField::Code),
                             "extra" => Ok(GeneratedField::Extra),
+                            "bytesProcessed" | "bytes_processed" => Ok(GeneratedField::BytesProcessed),
+                            "bytesBilled" | "bytes_billed" => Ok(GeneratedField::BytesBilled),
+                            "slotMs" | "slot_ms" => Ok(GeneratedField::SlotMs),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -691,6 +727,9 @@ impl<'de> serde::Deserialize<'de> for NodeAdapterResponse {
                 let mut query_id__ = None;
                 let mut code__ = None;
                 let mut extra__ = None;
+                let mut bytes_processed__ = None;
+                let mut bytes_billed__ = None;
+                let mut slot_ms__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::QueryId => {
@@ -713,6 +752,30 @@ impl<'de> serde::Deserialize<'de> for NodeAdapterResponse {
                                 map_.next_value::<std::collections::BTreeMap<_, _>>()?
                             );
                         }
+                        GeneratedField::BytesProcessed => {
+                            if bytes_processed__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("bytesProcessed"));
+                            }
+                            bytes_processed__ = 
+                                map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
+                            ;
+                        }
+                        GeneratedField::BytesBilled => {
+                            if bytes_billed__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("bytesBilled"));
+                            }
+                            bytes_billed__ = 
+                                map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
+                            ;
+                        }
+                        GeneratedField::SlotMs => {
+                            if slot_ms__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("slotMs"));
+                            }
+                            slot_ms__ = 
+                                map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
+                            ;
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -722,6 +785,9 @@ impl<'de> serde::Deserialize<'de> for NodeAdapterResponse {
                     query_id: query_id__,
                     code: code__,
                     extra: extra__.unwrap_or_default(),
+                    bytes_processed: bytes_processed__,
+                    bytes_billed: bytes_billed__,
+                    slot_ms: slot_ms__,
                 })
             }
         }

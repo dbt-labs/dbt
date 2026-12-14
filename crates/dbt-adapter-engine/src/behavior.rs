@@ -4,10 +4,12 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock};
 
-use dbt_adapter_core::AdapterType;
+use dbt_adapter_core::{AdapterType, CONCURRENT_MICROBATCH_ADAPTERS};
 use dbt_common::behavior_flags::{Behavior, BehaviorFlag};
 
 use AdapterType::*;
+
+const USE_CONCURRENT_MICROBATCH: &str = "use_concurrent_microbatch";
 
 // https://github.com/dbt-labs/dbt-adapters/blob/3ed165d452a0045887a5032c621e605fd5c57447/dbt-adapters/src/dbt/adapters/base/impl.py#L117
 pub(crate) static DEFAULT_BASE_BEHAVIOR_FLAGS: LazyLock<[BehaviorFlag; 4]> = LazyLock::new(|| {
@@ -125,6 +127,16 @@ fn databricks_behavior_flags() -> Vec<BehaviorFlag> {
             false,
             Some(
                 "Use DESCRIBE TABLE EXTENDED AS JSON when supported to fetch relation metadata like constraints, column masks, row filters, view definition, etc. When disabled, falls back to information_schema queries.",
+            ),
+            None,
+            None,
+        ),
+        // https://github.com/databricks/dbt-databricks/pull/1326
+        BehaviorFlag::new(
+            USE_CONCURRENT_MICROBATCH,
+            false,
+            Some(
+                "Run the batches of a microbatch model with `concurrent_batches: true` at the same time. When disabled, the batches run one at a time. Concurrent writes to one Delta table can conflict, so this is opt-in.",
             ),
             None,
             None,
@@ -295,4 +307,36 @@ pub fn make_behavior(
         }
     }
     Arc::new(Behavior::new(behavior_flags, behavior_flag_overrides))
+}
+
+/// dbt-core's `Capability.MicrobatchConcurrency`: whether the adapter runs the batches of a microbatch model at the same time.
+pub fn supports_concurrent_microbatch(adapter_type: AdapterType, behavior: &Behavior) -> bool {
+    match adapter_type {
+        Databricks => behavior
+            .flags()
+            .iter()
+            .any(|flag| flag.name == USE_CONCURRENT_MICROBATCH && flag.value()),
+        _ => CONCURRENT_MICROBATCH_ADAPTERS.contains(&adapter_type),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn databricks_needs_the_flag_and_the_listed_adapters_do_not() {
+        let supports = |adapter_type, overrides: &BTreeMap<String, bool>| {
+            supports_concurrent_microbatch(adapter_type, &make_behavior(adapter_type, overrides))
+        };
+        let none = BTreeMap::new();
+        let on = BTreeMap::from([(USE_CONCURRENT_MICROBATCH.to_string(), true)]);
+
+        assert!(!supports(Databricks, &none));
+        assert!(supports(Databricks, &on));
+        for adapter_type in [Snowflake, DuckDB, MotherDuck] {
+            assert!(supports(adapter_type, &none));
+        }
+        assert!(!supports(Redshift, &none));
+    }
 }

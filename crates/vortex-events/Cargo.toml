@@ -22,6 +22,8 @@ dbt-fusion-workspace-hack = { version = "0.1" }
 dbt-jinja-utils = { workspace = true }
 dbt-schemas = { workspace = true }
 dbt-schemas-core = { workspace = true }
+dbt-telemetry = { workspace = true }
+dbt-tracing = { workspace = true }
 dbt-vortex = { workspace = true }
 dbt-yaml = { workspace = true }
 

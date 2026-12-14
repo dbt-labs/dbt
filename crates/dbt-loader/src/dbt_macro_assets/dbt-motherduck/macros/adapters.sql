@@ -263,6 +263,24 @@
   {{ return({'relation': relation, 'temporary': false}) }}
 {% endmacro %}
 
+{% macro motherduck__incremental_batch_id() %}
+  {# The suffix that keeps a microbatch batch's staging table apart from the others #}
+  {%- set batch_ctx = model.get('batch') -%}
+  {%- if batch_ctx and batch_ctx.get('id') -%}
+    {{ return(batch_ctx.get('id')) }}
+  {%- endif -%}
+  {{ return('') }}
+{% endmacro %}
+
+{%- macro motherduck__drop_incremental_staging() -%}
+  {# Run by the engine after an incremental model fails (see on_run_failure in
+     dbt-tasks-sa). The staging relation is <identifier>__dbt_tmp[_<batch_id>], a regular table
+     in the target's own schema, rebuilt here from `this` with the same path the incremental
+     materialization used. #}
+  {%- set staging = motherduck__dispatch_temporary_relation(this, motherduck__incremental_batch_id()).relation -%}
+  {% do adapter.drop_relation(staging.incorporate(type='table')) %}
+{%- endmacro %}
+
 {% macro motherduck__current_timestamp() -%}
   now()
 {%- endmacro %}

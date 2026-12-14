@@ -387,20 +387,18 @@ pub async fn resolve_seeds(
                         sql = format!("\"{}\"", key.replace('"', "\"\""));
                         sql.as_str()
                     };
-                    Ok((
-                        Dialect::Snowflake
-                            .parse_identifier(sql_str)
-                            .map_err(|e| {
-                                fs_err!(
-                                    code => ErrorCode::InvalidColumnReference,
-                                    loc => k.span().clone(),
-                                    "Invalid identifier: {e}",
-                                )
-                            })?
-                            .to_value()
-                            .into(),
-                        v.to_owned(),
-                    ))
+                    let normalized = Dialect::Snowflake
+                        .parse_identifier(sql_str)
+                        .map_err(|e| {
+                            fs_err!(
+                                code => ErrorCode::InvalidColumnReference,
+                                loc => k.span().clone(),
+                                "Invalid identifier: {e}",
+                            )
+                        })?
+                        .to_value();
+                    // Keep the key's YAML span so later diagnostics can point at it.
+                    Ok((k.clone().map(|_| normalized), v.to_owned()))
                 })
                 .collect::<FsResult<_>>()?;
 

@@ -52,7 +52,7 @@ fn incremental_model(alias: &str, sql: &str) -> Value {
 }
 
 fn incremental_config_with(strategy: Option<&str>, full_refresh: bool) -> Arc<MockJinjaObject> {
-    incremental_config_with_options(strategy, full_refresh, false, true, None)
+    incremental_config_with_options(strategy, full_refresh, false, true, None, BTreeMap::new())
 }
 
 fn incremental_config_with_contract(
@@ -60,7 +60,14 @@ fn incremental_config_with_contract(
     full_refresh: bool,
     contract_enforced: bool,
 ) -> Arc<MockJinjaObject> {
-    incremental_config_with_options(strategy, full_refresh, contract_enforced, true, None)
+    incremental_config_with_options(
+        strategy,
+        full_refresh,
+        contract_enforced,
+        true,
+        None,
+        BTreeMap::new(),
+    )
 }
 
 fn incremental_config_with_options(
@@ -69,6 +76,7 @@ fn incremental_config_with_options(
     contract_enforced: bool,
     apply_config_changes: bool,
     use_materialization_v2: Option<bool>,
+    values: BTreeMap<&'static str, Value>,
 ) -> Arc<MockJinjaObject> {
     let mock = default_mock_config();
     mock.set_attr("materialized", Value::from("incremental"));
@@ -76,6 +84,9 @@ fn incremental_config_with_options(
     mock.on("get", move |args| {
         let key = args.first().and_then(|v| v.as_str());
         let default = args.get(1).cloned().unwrap_or(Value::UNDEFINED);
+        if let Some(value) = key.and_then(|key| values.get(key)) {
+            return Ok(value.clone());
+        }
         match key {
             Some("contract") => Ok(Value::from_serialize(BTreeMap::from([(
                 "enforced".to_string(),
@@ -156,7 +167,13 @@ mod databricks {
     }
 
     fn build_harness_with_materialization_v2(enabled: bool) -> MacroTestHarness {
-        let mut harness = MacroTestHarness::for_adapter(ADAPTER)
+        build_harness_with_behavior_flags([("use_materialization_v2", enabled)])
+    }
+
+    fn build_harness_with_behavior_flags(
+        flags: impl IntoIterator<Item = (&'static str, bool)>,
+    ) -> MacroTestHarness {
+        let builder = MacroTestHarness::for_adapter(ADAPTER)
             .load_all_macros()
             .with_stub_functions()
             .with_macro(
@@ -164,9 +181,13 @@ mod databricks {
                 "apply_constraints",
                 "{% macro apply_constraints(relation, constraints) %}{% do adapter.execute('APPLY_CONSTRAINTS_SENTINEL') %}{% endmacro %}",
             )
-            .with_behavior_flag("use_materialization_v2", enabled)
             .with_behavior_flag("use_catalogs_v2", false)
-            .with_behavior_flag("use_managed_iceberg", false)
+            .with_behavior_flag("use_managed_iceberg", false);
+        let mut harness = flags
+            .into_iter()
+            .fold(builder, |builder, (name, value)| {
+                builder.with_behavior_flag(name, value)
+            })
             .build()
             .expect("harness should build");
 
@@ -274,7 +295,14 @@ mod databricks {
             ]))
         });
 
-        let config = incremental_config_with_options(None, false, false, true, Some(model_setting));
+        let config = incremental_config_with_options(
+            None,
+            false,
+            false,
+            true,
+            Some(model_setting),
+            BTreeMap::new(),
+        );
         let ctx = incremental_ctx_with_config(&harness, config);
         render_incremental(&harness, ADAPTER, ctx)
             .unwrap_or_else(|e| panic!("incremental materialization failed: {e:?}"));
@@ -399,7 +427,8 @@ mod databricks {
             ))
         });
 
-        let config = incremental_config_with_options(None, false, false, false, None);
+        let config =
+            incremental_config_with_options(None, false, false, false, None, BTreeMap::new());
         let ctx = incremental_ctx_with_config(&harness, config);
         render_incremental(&harness, ADAPTER, ctx)
             .unwrap_or_else(|e| panic!("incremental merge failed: {e:?}"));
@@ -538,6 +567,7 @@ mod databricks {
     }
 
     mod append;
+    mod microbatch_concurrency;
 }
 
 mod bigquery {

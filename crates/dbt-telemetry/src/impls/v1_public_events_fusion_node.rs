@@ -85,6 +85,43 @@ impl NodeComputeMode {
     }
 }
 
+impl NodeAccess {
+    /// Lowercase name of the access level. Empty when unspecified.
+    pub const fn as_static_ref(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "",
+            Self::Private => "private",
+            Self::Protected => "protected",
+            Self::Public => "public",
+        }
+    }
+}
+
+impl NodeLanguage {
+    /// Lowercase name of the language. Empty when unspecified.
+    pub const fn as_static_ref(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "",
+            Self::Sql => "sql",
+            Self::Python => "python",
+            Self::Javascript => "javascript",
+        }
+    }
+}
+
+impl NodeStaticAnalysis {
+    /// Lowercase name of the static analysis level. Empty when unspecified.
+    pub const fn as_static_ref(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "",
+            Self::Off => "off",
+            Self::Baseline => "baseline",
+            Self::Strict => "strict",
+            Self::Unsafe => "unsafe",
+        }
+    }
+}
+
 impl NodeMaterialization {
     pub const fn as_static_ref(&self) -> &'static str {
         match self {

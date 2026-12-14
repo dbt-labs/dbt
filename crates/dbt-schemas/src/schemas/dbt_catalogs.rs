@@ -27,6 +27,7 @@ const ALL_PLATFORMS: &[&str] = &[
     "duckdb",
     "lakecompute",
     "spark",
+    "motherduck",
 ];
 
 const TARGET_FILE_SIZES: &[&str] = &["AUTO", "16MB", "32MB", "64MB", "128MB"];
@@ -345,6 +346,16 @@ const LOCAL_FILESYSTEM_DUCKDB_FIELDS: &[FieldSpec] = &[
         .doc("Local file extension / DuckDB COPY format. Defaults to parquet."),
 ];
 
+const MOTHERDUCK_FIELDS: &[FieldSpec] = &[
+    FieldSpec::string("attach_database")
+        .non_empty()
+        .doc("MotherDuck database to attach. Defaults to the catalog name."),
+    FieldSpec::string("catalog_database")
+        .required()
+        .non_empty()
+        .doc("ATTACH alias that models in this catalog are built under."),
+];
+
 #[derive(Debug, Clone, Copy)]
 struct PlatformBlock {
     key: &'static str,
@@ -454,6 +465,13 @@ const CATALOG_SCHEMAS: &[CatalogTypeSchema] = &[
         description: "Local filesystem catalog. DuckDB platform only.",
         presence: ConfigPresence::AllRequired,
         platforms: &[PlatformBlock::new("duckdb", LOCAL_FILESYSTEM_DUCKDB_FIELDS)],
+    },
+    CatalogTypeSchema {
+        catalog_type: CatalogType::MotherDuck,
+        table_format: "default",
+        description: "Native MotherDuck database catalog. MotherDuck platform only.",
+        presence: ConfigPresence::AllRequired,
+        platforms: &[PlatformBlock::new("motherduck", MOTHERDUCK_FIELDS)],
     },
 ];
 
@@ -768,6 +786,7 @@ pub enum CatalogType {
     BiglakeMetastore,
     DuckLake,
     LocalFilesystem,
+    MotherDuck,
 
     // Has no explicit v2 catalog.
     SnowflakeBuiltIn, // superceded by Horizon above
@@ -796,11 +815,13 @@ impl CatalogType {
             Ok(Self::DuckLake)
         } else if raw.eq_ignore_ascii_case("local_filesystem") {
             Ok(Self::LocalFilesystem)
+        } else if raw.eq_ignore_ascii_case("motherduck") {
+            Ok(Self::MotherDuck)
         } else {
             err!(
                 code => ErrorCode::InvalidConfig,
                 hacky_yml_loc => Some(span.clone()),
-                "type '{}' invalid. choose one of (horizon|glue|iceberg_rest|unity|hive_metastore|biglake_metastore|ducklake|local_filesystem)",
+                "type '{}' invalid. choose one of (horizon|glue|iceberg_rest|unity|hive_metastore|biglake_metastore|ducklake|local_filesystem|motherduck)",
                 raw
             )
         }
@@ -816,6 +837,7 @@ impl CatalogType {
             Self::BiglakeMetastore => "biglake_metastore",
             Self::DuckLake => "ducklake",
             Self::LocalFilesystem => "local_filesystem",
+            Self::MotherDuck => "motherduck",
             Self::SnowflakeBuiltIn => "BUILT_IN",
             Self::SnowflakeNative => "INFO_SCHEMA",
             Self::BigqueryNative => "INFO_SCHEMA",
@@ -850,7 +872,8 @@ impl CatalogType {
             | Self::LocalFilesystem
             | Self::BiglakeMetastore
             | Self::HiveMetastore
-            | Self::SparkNative => false,
+            | Self::SparkNative
+            | Self::MotherDuck => false,
             // Native platform storage is not readable by an external engine at all --
             // this is the warehouse-native case the check exists to catch.
             Self::SnowflakeNative | Self::BigqueryNative | Self::DuckdbNative => false,
@@ -879,7 +902,8 @@ impl CatalogType {
             | Self::SnowflakeNative
             | Self::BigqueryNative
             | Self::DuckdbNative
-            | Self::SparkNative => false,
+            | Self::SparkNative
+            | Self::MotherDuck => false,
         }
     }
 
@@ -895,6 +919,7 @@ impl CatalogType {
             "biglake_metastore" => Self::BiglakeMetastore,
             "ducklake" => Self::DuckLake,
             "local_filesystem" => Self::LocalFilesystem,
+            "motherduck" => Self::MotherDuck,
             "BUILT_IN" => Self::SnowflakeBuiltIn,
             "duckdb" => Self::DuckdbNative,
             "spark" => Self::SparkNative,
@@ -1001,7 +1026,8 @@ pub trait PhysicalFormatResolver {
                 | CatalogType::SnowflakeNative
                 | CatalogType::BigqueryNative
                 | CatalogType::DuckdbNative
-                | CatalogType::SparkNative => PhysicalTableFormat::Default,
+                | CatalogType::SparkNative
+                | CatalogType::MotherDuck => PhysicalTableFormat::Default,
                 CatalogType::DuckLake => PhysicalTableFormat::DuckLake,
             },
             TableFormat::Iceberg => match self.catalog_type() {
@@ -1016,7 +1042,8 @@ pub trait PhysicalFormatResolver {
                 | CatalogType::SnowflakeNative
                 | CatalogType::BigqueryNative
                 | CatalogType::DuckdbNative
-                | CatalogType::SparkNative => PhysicalTableFormat::Iceberg,
+                | CatalogType::SparkNative
+                | CatalogType::MotherDuck => PhysicalTableFormat::Iceberg,
                 CatalogType::DuckLake => PhysicalTableFormat::DuckLake,
             },
         }
@@ -1575,7 +1602,8 @@ impl CatalogRegistry {
                     catalog.validate_duckdb_semantics(duckdb, "ducklake")?;
                 }
             }
-            CatalogType::HiveMetastore | CatalogType::LocalFilesystem => {}
+            CatalogType::HiveMetastore | CatalogType::LocalFilesystem | CatalogType::MotherDuck => {
+            }
             // These are not supported as explicit catalog types in catalogs.yml's `type` field.
             CatalogType::SnowflakeBuiltIn
             | CatalogType::SnowflakeNative
@@ -3292,6 +3320,74 @@ catalogs:
         assert!(
             msg.contains("requires table_format='default'"),
             "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
+    fn motherduck_catalog_validates() {
+        let yaml = r#"
+catalogs:
+  - name: reporting
+    type: motherduck
+    table_format: default
+    config:
+      motherduck:
+        attach_database: actual_database_name
+        catalog_database: reporting_alias
+"#;
+        parse_and_validate(yaml).expect("native MotherDuck catalog should validate");
+    }
+
+    #[test]
+    fn motherduck_catalog_requires_catalog_database() {
+        let yaml = r#"
+catalogs:
+  - name: reporting
+    type: motherduck
+    table_format: default
+    config:
+      motherduck:
+        attach_database: actual_database_name
+"#;
+        let error = parse_and_validate(yaml).unwrap_err().to_string();
+        assert!(
+            error.contains("requires 'catalog_database'"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn motherduck_catalog_fields_must_be_non_empty() {
+        for (field, other) in [
+            ("attach_database", "catalog_database: reporting"),
+            ("catalog_database", "attach_database: actual_database_name"),
+        ] {
+            let yaml = format!(
+                "catalogs:\n  - name: reporting\n    type: motherduck\n    table_format: default\n    config:\n      motherduck:\n        {field}: '  '\n        {other}\n"
+            );
+            let error = parse_and_validate(&yaml).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("'{field}' must be non-empty")),
+                "unexpected error: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn motherduck_catalog_rejects_iceberg_table_format() {
+        let yaml = r#"
+catalogs:
+  - name: reporting
+    type: motherduck
+    table_format: iceberg
+    config:
+      motherduck:
+        catalog_database: reporting
+"#;
+        let error = parse_and_validate(yaml).unwrap_err().to_string();
+        assert!(
+            error.contains("requires table_format='default'"),
+            "unexpected error: {error}"
         );
     }
 

@@ -269,6 +269,12 @@ message NodeAdapterResponse {
   // Adapter-defined statement metrics.
   // INTERNAL METRICS ONLY. DO NOT DEPEND ON THESE KEYS. THEY MAY CHANGE OR BE REMOVED WITHOUT NOTICE.
   map<string, AdapterResponseValue> extra = 3;
+  // BigQuery: bytes the job processed. Unset for other adapters.
+  optional int64 bytes_processed = 4;
+  // BigQuery: bytes the job was billed for. Unset for other adapters.
+  optional int64 bytes_billed = 5;
+  // BigQuery: slot milliseconds the job used. Unset for other adapters.
+  optional int64 slot_ms = 6;
 }
 
 // Value of an adapter-defined key in `NodeAdapterResponse.extra`.
