@@ -53,6 +53,7 @@ pub fn compose_catalog_attach_stmts(
             DuckDbAttachKind::IcebergRest => {
                 build_duckdb_iceberg_rest_attach_stmt(catalog, duckdb)?
             }
+            DuckDbAttachKind::HuggingFace => build_duckdb_huggingface_attach_stmt(catalog, duckdb)?,
         };
         if let Some(prior) = seen_aliases.get(&alias) {
             return Err(AdapterError::new(
@@ -158,6 +159,91 @@ fn build_duckdb_ducklake_attach_stmt(
     }
 
     Ok((alias, stmt))
+}
+
+/// The Space URL faceberg deploys its REST API to: `org/name` →
+/// `https://org-name.hf.space`. HF Space subdomains are lowercase with `_` and
+/// `.` folded to `-`.
+pub fn faceberg_space_endpoint(repo: &str) -> String {
+    let host: String = repo
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if matches!(c, '/' | '_' | '.') { '-' } else { c })
+        .collect();
+    format!("https://{host}.hf.space")
+}
+
+/// A faceberg catalog: an Iceberg REST endpoint (derived from `repo`, or given
+/// as `endpoint`) over parquet files on the Hub. Always read-only.
+///
+/// Auth has two halves, both from profiles.yml `secrets:` and never from
+/// catalogs.yml:
+/// - REST calls: `secret` names a `type: iceberg` secret whose TOKEN is an HF
+///   token, sent as a bearer token to the (private) Space. Without one the
+///   attach uses `AUTHORIZATION_TYPE 'none'`, which suits a public catalog.
+/// - Data reads: DuckDB resolves `hf://datasets/...` paths with whatever
+///   `type: huggingface` secret is in scope, so nothing is referenced here.
+fn build_duckdb_huggingface_attach_stmt(
+    catalog: &CatalogSpecView<'_>,
+    duckdb: &dbt_yaml::Mapping,
+) -> AdapterResult<(String, String)> {
+    let alias = resolve_required_attach_alias(catalog)?;
+    let endpoint = match (
+        duckdb_get_str(duckdb, "endpoint"),
+        duckdb_get_str(duckdb, "repo"),
+    ) {
+        (Some(ep), _) => ep.to_string(),
+        (None, Some(repo)) => faceberg_space_endpoint(repo),
+        (None, None) => {
+            return Err(AdapterError::new(
+                AdapterErrorKind::Configuration,
+                format!(
+                    "Catalog '{}' huggingface/duckdb config requires 'repo' or 'endpoint'",
+                    catalog.name
+                ),
+            ));
+        }
+    };
+
+    let mut opts = vec!["TYPE ICEBERG".to_string()];
+    let secret = duckdb_get_str(duckdb, "secret")
+        .map(|s| dbt_adapter_sql::ident::sanitize_identifier(s, AdapterType::DuckDB))
+        .filter(|s| !s.is_empty());
+    match &secret {
+        Some(secret) => opts.push(format!("SECRET {secret}")),
+        None => opts.push("AUTHORIZATION_TYPE 'none'".to_string()),
+    }
+    opts.push(format!(
+        "ENDPOINT '{}'",
+        escape_string_literal(&endpoint, AdapterType::DuckDB)
+    ));
+    for (key, sql_key) in [
+        ("default_schema", "DEFAULT_SCHEMA"),
+        ("max_table_staleness", "MAX_TABLE_STALENESS"),
+    ] {
+        if let Some(val) = duckdb_get_str(duckdb, key) {
+            opts.push(format!(
+                "{sql_key} '{}'",
+                escape_string_literal(val, AdapterType::DuckDB)
+            ));
+        }
+    }
+    // faceberg maps datasets to tables; it has no write path.
+    opts.push("READ_ONLY true".to_string());
+
+    // faceberg serves a single warehouse; the source string is just a label.
+    let source = format!(
+        "'{}'",
+        escape_string_literal(catalog.name, AdapterType::DuckDB)
+    );
+    Ok((
+        alias.clone(),
+        format!(
+            "ATTACH IF NOT EXISTS {source} AS {alias} ({})",
+            opts.join(", ")
+        ),
+    ))
 }
 
 fn build_duckdb_iceberg_rest_attach_stmt(

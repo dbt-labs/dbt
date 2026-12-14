@@ -325,6 +325,27 @@ const BIGLAKE_BIGQUERY_FIELDS: &[FieldSpec] = &[
     FieldSpec::string("connection_id").non_empty(),
 ];
 
+// Hugging Face datasets exposed as Iceberg tables by a faceberg catalog
+// (https://github.com/huggingface/faceberg). faceberg serves an Iceberg REST
+// API from a Space; the table data files stay in the dataset repo as
+// `hf://datasets/...` parquet. Credentials never go here: a private catalog
+// Space takes a bearer token from a profiles.yml secret named by `secret`, and
+// the parquet reads use the profile's `type: huggingface` secret.
+const HUGGINGFACE_DUCKDB_FIELDS: &[FieldSpec] = &[
+    FieldSpec::string("repo")
+        .non_empty()
+        .doc("faceberg catalog repo, 'org/name'. dbt derives the Space REST endpoint (https://org-name.hf.space) from it. Mutually exclusive with endpoint."),
+    FieldSpec::string("endpoint")
+        .non_empty()
+        .doc("Explicit faceberg REST endpoint, e.g. http://localhost:8181 for `faceberg serve`. Mutually exclusive with repo."),
+    FieldSpec::string("secret")
+        .non_empty()
+        .doc("Name of a DuckDB `type: iceberg` secret from profiles.yml whose TOKEN is an HF token. Required for a private catalog Space; omit for a public one."),
+    FieldSpec::string("catalog_database").non_empty(),
+    FieldSpec::string("default_schema").non_empty(),
+    FieldSpec::string("max_table_staleness").non_empty(),
+];
+
 const DUCKLAKE_DUCKDB_FIELDS: &[FieldSpec] = &[
     FieldSpec::string("metadata_path").required().non_empty(),
     FieldSpec::string("data_path").non_empty(),
@@ -458,6 +479,13 @@ const CATALOG_SCHEMAS: &[CatalogTypeSchema] = &[
             PlatformBlock::new("duckdb", DUCKLAKE_DUCKDB_FIELDS),
             PlatformBlock::new("lakecompute", DUCKLAKE_DUCKDB_FIELDS),
         ],
+    },
+    CatalogTypeSchema {
+        catalog_type: CatalogType::HuggingFace,
+        table_format: "iceberg",
+        description: "Hugging Face datasets served as Iceberg tables by a faceberg catalog. Read-only. Supports a duckdb connection block.",
+        presence: ConfigPresence::AtLeastOne,
+        platforms: &[PlatformBlock::new("duckdb", HUGGINGFACE_DUCKDB_FIELDS)],
     },
     CatalogTypeSchema {
         catalog_type: CatalogType::LocalFilesystem,
@@ -787,6 +815,7 @@ pub enum CatalogType {
     DuckLake,
     LocalFilesystem,
     MotherDuck,
+    HuggingFace,
 
     // Has no explicit v2 catalog.
     SnowflakeBuiltIn, // superceded by Horizon above
@@ -817,11 +846,13 @@ impl CatalogType {
             Ok(Self::LocalFilesystem)
         } else if raw.eq_ignore_ascii_case("motherduck") {
             Ok(Self::MotherDuck)
+        } else if raw.eq_ignore_ascii_case("huggingface") {
+            Ok(Self::HuggingFace)
         } else {
             err!(
                 code => ErrorCode::InvalidConfig,
                 hacky_yml_loc => Some(span.clone()),
-                "type '{}' invalid. choose one of (horizon|glue|iceberg_rest|unity|hive_metastore|biglake_metastore|ducklake|local_filesystem|motherduck)",
+                "type '{}' invalid. choose one of (horizon|glue|iceberg_rest|unity|hive_metastore|biglake_metastore|ducklake|local_filesystem|motherduck|huggingface)",
                 raw
             )
         }
@@ -838,6 +869,7 @@ impl CatalogType {
             Self::DuckLake => "ducklake",
             Self::LocalFilesystem => "local_filesystem",
             Self::MotherDuck => "motherduck",
+            Self::HuggingFace => "huggingface",
             Self::SnowflakeBuiltIn => "BUILT_IN",
             Self::SnowflakeNative => "INFO_SCHEMA",
             Self::BigqueryNative => "INFO_SCHEMA",
@@ -873,7 +905,9 @@ impl CatalogType {
             | Self::BiglakeMetastore
             | Self::HiveMetastore
             | Self::SparkNative
-            | Self::MotherDuck => false,
+            | Self::MotherDuck
+            // Spike: lakecompute HF support is out of scope.
+            | Self::HuggingFace => false,
             // Native platform storage is not readable by an external engine at all --
             // this is the warehouse-native case the check exists to catch.
             Self::SnowflakeNative | Self::BigqueryNative | Self::DuckdbNative => false,
@@ -893,7 +927,8 @@ impl CatalogType {
             | Self::Unity
             | Self::BiglakeMetastore
             | Self::DuckLake
-            | Self::LocalFilesystem => true,
+            | Self::LocalFilesystem
+            | Self::HuggingFace => true,
             // Snowflake-managed Iceberg, current (Horizon) and superseded
             // (SnowflakeBuiltIn) spellings -- see lake_compute_can_read's comment on
             // the same pairing -- plus non-Iceberg native storage.
@@ -920,6 +955,7 @@ impl CatalogType {
             "ducklake" => Self::DuckLake,
             "local_filesystem" => Self::LocalFilesystem,
             "motherduck" => Self::MotherDuck,
+            "huggingface" => Self::HuggingFace,
             "BUILT_IN" => Self::SnowflakeBuiltIn,
             "duckdb" => Self::DuckdbNative,
             "spark" => Self::SparkNative,
@@ -1027,7 +1063,8 @@ pub trait PhysicalFormatResolver {
                 | CatalogType::BigqueryNative
                 | CatalogType::DuckdbNative
                 | CatalogType::SparkNative
-                | CatalogType::MotherDuck => PhysicalTableFormat::Default,
+                | CatalogType::MotherDuck
+                | CatalogType::HuggingFace => PhysicalTableFormat::Default,
                 CatalogType::DuckLake => PhysicalTableFormat::DuckLake,
             },
             TableFormat::Iceberg => match self.catalog_type() {
@@ -1043,7 +1080,8 @@ pub trait PhysicalFormatResolver {
                 | CatalogType::BigqueryNative
                 | CatalogType::DuckdbNative
                 | CatalogType::SparkNative
-                | CatalogType::MotherDuck => PhysicalTableFormat::Iceberg,
+                | CatalogType::MotherDuck
+                | CatalogType::HuggingFace => PhysicalTableFormat::Iceberg,
                 CatalogType::DuckLake => PhysicalTableFormat::DuckLake,
             },
         }
@@ -1187,6 +1225,43 @@ impl<'a> CatalogSpecView<'a> {
 
     // ===== Post-hoc semantic validators =====
     // Called from CatalogRegistry::validate_semantic after structural validation passes.
+
+    /// Exactly one of `repo` (a faceberg catalog on the Hub) or `endpoint`
+    /// (any faceberg REST server, e.g. a local `faceberg serve`).
+    fn validate_huggingface_duckdb_semantics(&self, duckdb: &yml::Mapping) -> FsResult<()> {
+        match (get_str(duckdb, "repo")?, get_str(duckdb, "endpoint")?) {
+            (Some(_), Some(_)) => err!(
+                code => ErrorCode::InvalidConfig,
+                hacky_yml_loc => field_span(duckdb, "endpoint").cloned(),
+                "Catalog '{}' huggingface/duckdb 'repo' and 'endpoint' are mutually exclusive",
+                self.name
+            ),
+            (None, None) => err!(
+                code => ErrorCode::InvalidConfig,
+                hacky_yml_loc => self.field_span("type").cloned(),
+                "Catalog '{}' huggingface/duckdb config requires 'repo' or 'endpoint'",
+                self.name
+            ),
+            (Some(repo), None) => {
+                let mut parts = repo.split('/');
+                let ok = matches!(
+                    (parts.next(), parts.next(), parts.next()),
+                    (Some(org), Some(name), None) if !org.is_empty() && !name.is_empty()
+                );
+                if ok {
+                    Ok(())
+                } else {
+                    err!(
+                        code => ErrorCode::InvalidConfig,
+                        hacky_yml_loc => field_span(duckdb, "repo").cloned(),
+                        "Catalog '{}' huggingface/duckdb 'repo' must look like 'org/name', got '{}'",
+                        self.name, repo
+                    )
+                }
+            }
+            (None, Some(_)) => Ok(()),
+        }
+    }
 
     fn validate_duckdb_semantics(&self, duckdb: &yml::Mapping, type_name: &str) -> FsResult<()> {
         match self.catalog_type {
@@ -1600,6 +1675,11 @@ impl CatalogRegistry {
             CatalogType::DuckLake => {
                 if let Some(duckdb) = catalog.config_block("duckdb") {
                     catalog.validate_duckdb_semantics(duckdb, "ducklake")?;
+                }
+            }
+            CatalogType::HuggingFace => {
+                if let Some(duckdb) = catalog.config_block("duckdb") {
+                    catalog.validate_huggingface_duckdb_semantics(duckdb)?;
                 }
             }
             CatalogType::HiveMetastore | CatalogType::LocalFilesystem | CatalogType::MotherDuck => {
@@ -3090,6 +3170,92 @@ catalogs:
         encode_entire_prefix: true
 "#;
         parse_and_validate(yaml).expect("full config should validate");
+    }
+
+    #[test]
+    fn huggingface_duckdb_repo_validates() {
+        let yaml = r#"
+catalogs:
+  - name: hf
+    type: huggingface
+    table_format: iceberg
+    config:
+      duckdb:
+        repo: "acme/internal-evals"
+        secret: hf_catalog
+"#;
+        parse_and_validate(yaml).expect("repo + secret reference should validate");
+    }
+
+    #[test]
+    fn huggingface_token_belongs_in_profile_secrets() {
+        let yaml = r#"
+catalogs:
+  - name: hf
+    type: huggingface
+    table_format: iceberg
+    config:
+      duckdb:
+        repo: "acme/internal-evals"
+        token: "hf_actual_token_value"
+"#;
+        let res = parse_and_validate(yaml);
+        assert!(format!("{res:?}").contains("token"), "unexpected: {res:?}");
+    }
+
+    #[test]
+    fn huggingface_repo_and_endpoint_are_exclusive() {
+        let yaml = r#"
+catalogs:
+  - name: hf
+    type: huggingface
+    table_format: iceberg
+    config:
+      duckdb:
+        repo: "acme/evals"
+        endpoint: "http://localhost:8181"
+"#;
+        let res = parse_and_validate(yaml);
+        assert!(
+            format!("{res:?}").contains("mutually exclusive"),
+            "unexpected: {res:?}"
+        );
+    }
+
+    #[test]
+    fn huggingface_requires_repo_or_endpoint() {
+        let yaml = r#"
+catalogs:
+  - name: hf
+    type: huggingface
+    table_format: iceberg
+    config:
+      duckdb:
+        secret: hf_catalog
+"#;
+        let res = parse_and_validate(yaml);
+        assert!(
+            format!("{res:?}").contains("requires 'repo' or 'endpoint'"),
+            "unexpected: {res:?}"
+        );
+    }
+
+    #[test]
+    fn huggingface_repo_must_be_org_slash_name() {
+        let yaml = r#"
+catalogs:
+  - name: hf
+    type: huggingface
+    table_format: iceberg
+    config:
+      duckdb:
+        repo: "just-a-name"
+"#;
+        let res = parse_and_validate(yaml);
+        assert!(
+            format!("{res:?}").contains("'org/name'"),
+            "unexpected: {res:?}"
+        );
     }
 
     #[test]

@@ -1,0 +1,4 @@
+---
+source: fs/sa/crates/dbt-adapter/tests/duckdb_attach.rs
+---
+ATTACH IF NOT EXISTS 'hf_local' AS hf_local (TYPE ICEBERG, AUTHORIZATION_TYPE 'none', ENDPOINT 'http://localhost:8181', MAX_TABLE_STALENESS '10 minutes', READ_ONLY true)

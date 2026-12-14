@@ -16,6 +16,9 @@ pub enum DuckDbAttachKind {
     /// Horizon, Unity, and Glue are Iceberg REST services under the hood.
     IcebergRest,
     DuckLake,
+    /// A faceberg catalog: Iceberg REST, but read-only with HF-specific endpoint
+    /// derivation and auth defaults.
+    HuggingFace,
 }
 
 pub fn duckdb_attaches_via(catalog_type: CatalogType) -> Option<DuckDbAttachKind> {
@@ -25,6 +28,7 @@ pub fn duckdb_attaches_via(catalog_type: CatalogType) -> Option<DuckDbAttachKind
         | CatalogType::Unity
         | CatalogType::Glue => Some(DuckDbAttachKind::IcebergRest),
         CatalogType::DuckLake => Some(DuckDbAttachKind::DuckLake),
+        CatalogType::HuggingFace => Some(DuckDbAttachKind::HuggingFace),
         CatalogType::LocalFilesystem
         | CatalogType::HiveMetastore
         | CatalogType::BiglakeMetastore
@@ -40,7 +44,7 @@ pub fn duckdb_attaches_via(catalog_type: CatalogType) -> Option<DuckDbAttachKind
 /// DuckDB-specific classification of a single catalog spec.
 pub trait CatalogSpecDuckDbExt {
     /// `Some(..)` iff this catalog is an external Iceberg REST-attached catalog
-    /// (IcebergRest/Horizon/Unity/Glue with `table_format: iceberg` and a `duckdb`
+    /// (IcebergRest/Horizon/Unity/Glue/HuggingFace with `table_format: iceberg` and a `duckdb`
     /// config block), carrying its sanitized `ATTACH` alias.
     fn external_iceberg_attach(&self) -> Option<ExternalIcebergAttach>;
 
@@ -52,9 +56,10 @@ impl CatalogSpecDuckDbExt for CatalogSpecView<'_> {
         // DuckDB exposes these catalogs through Iceberg REST-style attachments.
         // Their information_schema coverage is incomplete, so schema-wide listing
         // is avoided while targeted DESCRIBE-based get_relation remains available.
-        let is_external_iceberg = duckdb_attaches_via(self.catalog_type)
-            == Some(DuckDbAttachKind::IcebergRest)
-            && self.table_format.is_iceberg();
+        let is_external_iceberg = matches!(
+            duckdb_attaches_via(self.catalog_type),
+            Some(DuckDbAttachKind::IcebergRest | DuckDbAttachKind::HuggingFace)
+        ) && self.table_format.is_iceberg();
         if !is_external_iceberg {
             return None;
         }

@@ -1,0 +1,5 @@
+---
+source: fs/sa/crates/dbt-adapter/tests/duckdb_attach.rs
+---
+ATTACH IF NOT EXISTS 'hf_sources' AS hf_sources (TYPE ICEBERG, AUTHORIZATION_TYPE 'none', ENDPOINT 'https://stanfordnlp-imdb-catalog.hf.space', READ_ONLY true)
+ATTACH IF NOT EXISTS 'analytics' AS lakehouse (TYPE ICEBERG, SECRET polaris_oauth, ENDPOINT 'https://polaris.example.com/api/catalog', READ_ONLY false)
