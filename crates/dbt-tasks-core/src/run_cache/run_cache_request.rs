@@ -698,6 +698,7 @@ fn model_config_sql_semantic_extra_config(
     insert_json(&mut extras, "sql_header", config.sql_header.as_ref())?;
     insert_json(&mut extras, "lookback", config.lookback.as_ref())?;
     insert_json(&mut extras, "table_format", config.table_format.as_ref())?;
+    insert_json(&mut extras, "snowflake", config.snowflake.as_ref())?;
 
     extras.extend(warehouse_specific_semantic_extra_config(
         &config.__warehouse_specific_config__,
