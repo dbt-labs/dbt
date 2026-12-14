@@ -187,13 +187,17 @@ pub fn pretty_data_table(
                     for index in indices_to_include.iter() {
                         let column = batch.column(*index);
                         let value = array_value_to_string(column, row).map_err(Error::Arrow)?;
-                        // if the column's data_type is decimal, remove the trailing zeros after the decimal point
+                        // if the column's data_type is decimal, remove the trailing zeros after the decimal point,
+                        // and the point itself when no digit is left after it
                         let content = if value.contains('.')
                             && matches!(
                                 column.data_type(),
                                 DataType::Decimal128(_, _) | DataType::Decimal256(_, _)
                             ) {
-                            value.trim_end_matches('0').to_string()
+                            value
+                                .trim_end_matches('0')
+                                .trim_end_matches('.')
+                                .to_string()
                         } else {
                             value
                         };
@@ -631,6 +635,47 @@ mod tests {
         assert_eq!(
             render(DisplayFormat::NdJson),
             "{\"a\":\"10000.500000000000000000\",\"b\":\"1.25\"}\n{\"a\":null,\"b\":\"-0.05\"}\n"
+        );
+    }
+
+    #[test]
+    fn test_table_drops_point_of_whole_number_decimal() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Decimal128(18, 4), true),
+            Field::new("b", DataType::Decimal128(10, 0), true),
+        ]));
+        // 10.0000, 0.0000, -2.0000, 10.0500
+        let a = Decimal128Array::from(vec![100_000_i128, 0, -20_000, 100_500])
+            .with_precision_and_scale(18, 4)
+            .unwrap();
+        let b = Decimal128Array::from(vec![100_i128, 0, -20, 7])
+            .with_precision_and_scale(10, 0)
+            .unwrap();
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(a), Arc::new(b)]).unwrap();
+        let columns = ["a".to_string(), "b".to_string()];
+        let rendered = pretty_data_table(
+            "",
+            "",
+            &columns,
+            &[batch],
+            DisplayFormat::Table,
+            None,
+            false,
+            None,
+        );
+        let Ok(out) = rendered else {
+            panic!("pretty_data_table failed")
+        };
+        // Each row of the table is a line of cells between vertical borders. The first one is the header.
+        let rows: Vec<Vec<&str>> = out
+            .lines()
+            .filter(|line| line.starts_with('│'))
+            .skip(1)
+            .map(|line| line.trim_matches('│').split('┆').map(str::trim).collect())
+            .collect();
+        assert_eq!(
+            rows,
+            [["10", "100"], ["0", "0"], ["-2", "-20"], ["10.05", "7"]]
         );
     }
 
