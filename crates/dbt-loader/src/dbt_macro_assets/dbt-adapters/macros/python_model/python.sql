@@ -115,7 +115,7 @@ class this:
     identifier = "{{ this.identifier }}"
     {% set this_relation_name = resolve_model_name(this) %}
     def __repr__(self):
-        return '{{ this_relation_name  }}'
+        return {{ this_relation_name | tojson }}
 
 
 class dbtObj:
