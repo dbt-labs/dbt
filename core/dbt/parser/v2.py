@@ -342,6 +342,10 @@ def _v2_subprocess_env() -> dict:
     parsing-relevant flags are forwarded via argv by _build_argv. The
     DBT_ENGINE_STATE_* / recorder / deps vars in _ADDITIONAL_ENGINE_ENV_VARS
     are not click-bound and pass through unchanged — fs uses them natively.
+
+    Sets DBT_ENGINE_NO_DOTENV so fs doesn't load .env itself. dbt-core already
+    loaded it into os.environ, and a second load would restore the vars
+    stripped above.
     """
     from dbt.cli import params
 
@@ -349,6 +353,7 @@ def _v2_subprocess_env() -> dict:
     for engine_env_var in params.KNOWN_ENV_VARS:
         env.pop(engine_env_var.name, None)
     env["DBT_INVOCATION_ENV"] = "dbt-core-v2-parser"
+    env["DBT_ENGINE_NO_DOTENV"] = "1"
     return env
 
 

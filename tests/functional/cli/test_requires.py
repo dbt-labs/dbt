@@ -145,6 +145,7 @@ class TestKnownEngineEnvVarsExplicit:
             "DBT_ENGINE_STATE_AUTH_URL",
             "DBT_ENGINE_STATE_TOKEN_URL",
             "DBT_ENGINE_STATE_API_URL",
+            "DBT_ENGINE_NO_DOTENV",
             "DBT_ENGINE_MANAGE_STATE",
             "DBT_ENGINE_SKIP_BROWSER_AUTH",
             "DBT_ENGINE_HINTS_ENABLED",
