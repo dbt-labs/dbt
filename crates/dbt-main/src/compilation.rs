@@ -1645,8 +1645,8 @@ impl DbtProjectCompilation {
                 ));
             }
 
-            // The store read the YAML columns of the local nodes when it was
-            // made. Give it the ones of the project as it is now.
+            // The store read which nodes are local, and their YAML columns,
+            // when it was made. Give it the ones of the project as it is now.
             refresh_local_schemas(
                 &store,
                 &self.resolved_state.nodes,
