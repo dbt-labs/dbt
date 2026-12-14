@@ -5,6 +5,7 @@ use std::fmt::Debug;
 use indexmap::IndexMap;
 
 use dbt_adapter_core::AdapterType;
+use dbt_common::serde_utils::Omissible;
 use dbt_yaml::DbtSchema;
 
 // Type aliases for clarity
@@ -205,8 +206,10 @@ pub struct DbtProject {
     pub on_run_end: Verbatim<Option<SpannedStringOrArrayOfStrings>>,
     #[serde(rename = "on-run-start")]
     pub on_run_start: Verbatim<Option<SpannedStringOrArrayOfStrings>>,
+    // Omitted when the key is absent, `Present(None)` for an explicit null.
+    // Read it through `get_query_comment`.
     #[serde(rename = "query-comment")]
-    pub query_comment: Verbatim<Option<QueryComment>>,
+    pub query_comment: Verbatim<Omissible<Option<QueryComment>>>,
     pub quoting: Spanned<Option<DbtQuoting>>,
     pub sync: Option<SyncConfig>,
     #[serde(rename = "require-dbt-version")]
@@ -260,7 +263,7 @@ impl Default for DbtProject {
             flags: None,
             on_run_end: Verbatim::from(None),
             on_run_start: Verbatim::from(None),
-            query_comment: Verbatim::from(None),
+            query_comment: Verbatim::from(Omissible::Omitted),
             quoting: Spanned::new(None),
             sync: None,
             require_dbt_version: None,
@@ -330,6 +333,19 @@ impl DbtProject {
         self.skill_paths
             .clone()
             .unwrap_or_else(|| vec![DEFAULT_SKILL_PATH.to_string()])
+    }
+
+    /// The query comment this project asks for.
+    ///
+    /// `None` means the `query-comment` key is absent, so the default comment
+    /// applies. An explicit `query-comment: null` turns query comments off, as
+    /// in dbt Core, and is returned as the empty comment.
+    pub fn get_query_comment(&self) -> Option<QueryComment> {
+        match &*self.query_comment {
+            Omissible::Omitted => None,
+            Omissible::Present(None) => Some(QueryComment::String(String::new())),
+            Omissible::Present(Some(query_comment)) => Some(query_comment.clone()),
+        }
     }
 
     /// The project's `tests:` or `data_tests:` block.
@@ -570,7 +586,7 @@ mod tests {
             flags: None,
             on_run_end: Verbatim::from(None),
             on_run_start: Verbatim::from(None),
-            query_comment: Verbatim::from(None),
+            query_comment: Verbatim::from(Omissible::Omitted),
             quoting: Spanned::new(None),
             sync: None,
             require_dbt_version: None,
@@ -710,6 +726,57 @@ __ignored__: {}
         .unwrap();
 
         assert!(project.source_paths.is_none());
+    }
+
+    /// Regression for dbt-labs/dbt#17166: `query-comment: null` turns query
+    /// comments off, as in dbt Core. Only an absent key selects the default
+    /// comment.
+    #[test]
+    fn explicit_null_query_comment_is_not_an_absent_key() {
+        // Each project is read with both deserializers: from text, and from a
+        // loaded YAML value, which is how the loader reads `dbt_project.yml`.
+        fn read(yaml: &str) -> [DbtProject; 2] {
+            [
+                dbt_yaml::from_str(yaml).unwrap(),
+                DbtProject::from_yml_value(dbt_yaml::from_str::<YmlValue>(yaml).unwrap()).unwrap(),
+            ]
+        }
+
+        for project in read("name: test\n") {
+            assert!(project.query_comment.is_omitted());
+            assert!(project.get_query_comment().is_none());
+        }
+
+        for yaml in [
+            "name: test\nquery-comment: null\n",
+            "name: test\nquery-comment:\n",
+            "name: test\nquery-comment: ''\n",
+        ] {
+            for project in read(yaml) {
+                assert!(
+                    matches!(
+                        project.get_query_comment(),
+                        Some(QueryComment::String(comment)) if comment.is_empty()
+                    ),
+                    "expected the empty comment for {yaml:?}, got {:?}",
+                    project.get_query_comment()
+                );
+            }
+        }
+
+        for project in read("name: test\nquery-comment: run by dbt\n") {
+            assert!(matches!(
+                project.get_query_comment(),
+                Some(QueryComment::String(comment)) if comment == "run by dbt"
+            ));
+        }
+
+        for project in read("name: test\nquery-comment:\n  comment: run by dbt\n  append: true\n") {
+            assert!(matches!(
+                project.get_query_comment(),
+                Some(QueryComment::Object(_))
+            ));
+        }
     }
 
     #[test]
