@@ -967,7 +967,7 @@ fn test_check_schema_exists_tolerates_none_database() {
 
 /// A statement that fails after `BEGIN` leaves the session's transaction state unknown, so the
 /// connection must be discarded instead of being parked in the thread-local for the next node.
-mod execute_inner_txn {
+mod stmt_txn {
     use std::cell::RefCell;
     use std::collections::{BTreeMap, VecDeque};
     use std::sync::{Arc, Mutex};
@@ -1300,14 +1300,14 @@ mod execute_inner_txn {
         ))
     }
 
-    /// Runs `sql` through `execute_inner` on a fresh [`ScriptedConnection`] and returns the result
+    /// Runs `sql` through a [`Stmt`](crate::engine::stmt::Stmt) on a fresh [`ScriptedConnection`] and returns the result
     /// together with the connection's final state.
     fn run(sql: &str) -> (AdapterResult<()>, Session) {
         let (result, session) = run_for_response(sql);
         (result.map(|_| ()), session)
     }
 
-    /// Like [`run`], but keeps the response and table `execute_inner` built.
+    /// Like [`run`], but keeps the response and table the [`Stmt`](crate::engine::stmt::Stmt) built.
     fn run_for_response(sql: &str) -> (AdapterResult<(AdapterResponse, AgateTable)>, Session) {
         run_on(snowflake_engine(), sql)
     }
@@ -1335,18 +1335,11 @@ mod execute_inner_txn {
             AdapterType::Snowflake,
             Box::new(ScriptedConnection(Arc::clone(&session))),
         );
-        let result = adapter.execute_inner(
-            engine,
-            None,
-            &mut conn,
-            &QueryCtx::new("test"),
-            sql,
-            true,
-            false,
-            None,
-            None,
-            CancellationToken::never_cancels(),
-        );
+        let ctx = QueryCtx::new("test");
+        let result = adapter
+            .stmt(Arc::clone(&engine), None, &mut conn, &ctx, sql)
+            .auto_begin(true)
+            .run(CancellationToken::never_cancels());
         drop(conn);
         let mut session = std::mem::take(&mut *session.lock().unwrap());
         session.discarded = !tlocal_slot_occupied();
@@ -1643,19 +1636,11 @@ mod execute_inner_txn {
             Box::new(ScriptedConnection(Arc::clone(&session))),
         );
         for (sql, auto_begin) in calls {
+            let ctx = QueryCtx::new("test");
             result = adapter
-                .execute_inner(
-                    Arc::clone(&engine),
-                    None,
-                    &mut conn,
-                    &QueryCtx::new("test"),
-                    sql,
-                    *auto_begin,
-                    false,
-                    None,
-                    None,
-                    CancellationToken::never_cancels(),
-                )
+                .stmt(Arc::clone(&engine), None, &mut conn, &ctx, sql)
+                .auto_begin(*auto_begin)
+                .run(CancellationToken::never_cancels())
                 .map(|_| ());
             if result.is_err() {
                 break;
@@ -1810,19 +1795,12 @@ mod execute_inner_txn {
             );
         }
         let state = State::new_for_env(&env);
+        let ctx = QueryCtx::new("test");
         adapter
-            .execute_inner(
-                Arc::clone(engine),
-                Some(&state),
-                conn,
-                &QueryCtx::new("test"),
-                sql,
-                true,
-                true,
-                None,
-                None,
-                CancellationToken::never_cancels(),
-            )
+            .stmt(Arc::clone(engine), Some(&state), conn, &ctx, sql)
+            .auto_begin(true)
+            .fetch(true)
+            .run(CancellationToken::never_cancels())
             .map(|_| ())
     }
 
@@ -2199,7 +2177,7 @@ mod bigquery_missing_schemas_tests {
     use dbt_schemas::schemas::relations::DEFAULT_RESOLVED_QUOTING;
     use minijinja::State;
 
-    use super::execute_inner_txn::engine_with;
+    use super::stmt_txn::engine_with;
     use crate::adapter::Adapter;
     use crate::adapter::adapter_factory::backend_of;
     use crate::adapter::adapter_impl::AdapterImpl;
