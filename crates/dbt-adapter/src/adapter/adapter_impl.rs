@@ -28,7 +28,6 @@ use crate::metadata::duckdb::DuckDBMetadataAdapter;
 use crate::metadata::duckdb::{
     classify_attach_entry, duckdb_table_format_for_database, is_lake_compute_missing_relation_error,
 };
-use crate::metadata::exasol::ExasolMetadataAdapter;
 use crate::metadata::fabric::FabricMetadataAdapter;
 use crate::metadata::postgres::PostgresMetadataAdapter;
 use crate::metadata::redshift::RedshiftMetadataAdapter;
@@ -393,10 +392,7 @@ impl AdapterImpl {
                         }
                         ClickHouse => Box::new(ClickHouseMetadataAdapter::new(engine))
                             as Box<dyn MetadataAdapter>,
-                        Exasol => {
-                            Box::new(ExasolMetadataAdapter::new(engine)) as Box<dyn MetadataAdapter>
-                        }
-                        RedisAdbc => {
+                        Exasol | RedisAdbc => {
                             Box::new(SqlMetadataAdapter::new(engine)) as Box<dyn MetadataAdapter>
                         }
                         Starburst => todo!("Starburst"),

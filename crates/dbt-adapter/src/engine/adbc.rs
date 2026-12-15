@@ -374,7 +374,7 @@ impl AdbcEngine {
         for key in metadata_options {
             let _ = conn.set_option(
                 adbc_core::options::OptionConnection::Other((*key).to_owned()),
-                adbc_core::options::OptionValue::String("true".to_owned()),
+                OptionValue::String("true".to_owned()),
             );
         }
         Ok(())
