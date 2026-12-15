@@ -203,8 +203,8 @@ pub struct AdbcEngine {
     /// Config fingerprint identifying this engine's connections. Used by the
     /// pool to reuse a connection only among engines with an identical
     /// connection configuration (not merely the same engine instance). Lazily
-    /// set: `0` until the first real connection is created, then the config
-    /// fingerprint of that connection.
+    /// set: `0` until a real connection is created with the profile's own config
+    /// (no per-node override), then the config fingerprint of that connection.
     connection_fingerprint: std::sync::atomic::AtomicU64,
     /// `ResolvedCloudConfig::project_id`, forwarded as the `dbt_cloud.project_id`
     /// bridge-adbc driver option alongside whichever credential is resolved.
@@ -745,7 +745,16 @@ impl AdapterEngine for AdbcEngine {
             }
             EngineMode::Live => {
                 let config = resolve_connection_config(self.adapter_type, &self.config, state);
-                self.new_connection_with_config(config.as_ref())
+                let conn = self.new_connection_with_config(config.as_ref())?;
+                // Only the profile's own config sets the engine fingerprint, so a node
+                // without a per-node compute override never reuses a connection opened
+                // for one. v1 falls back to the profile's http_path the same way:
+                // https://github.com/databricks/dbt-databricks/blob/f1dd323ffacaa1d58c8b2e553e52a5307a29c248/dbt/adapters/databricks/connections.py#L587
+                if let Cow::Borrowed(_) = config {
+                    self.connection_fingerprint
+                        .store(conn.fingerprint(), std::sync::atomic::Ordering::Relaxed);
+                }
+                Ok(conn)
             }
         }
     }
@@ -851,13 +860,10 @@ impl AdapterEngine for AdbcEngine {
             }
             _ => {}
         }
-        // Tag the connection with its config fingerprint and cache it on the
-        // engine, so the pool reuses a connection only among engines with an
-        // identical connection configuration.
+        // Tag the connection with its config fingerprint, so the pool reuses a
+        // connection only among identical connection configurations.
         let fp = session_fingerprint(self.adapter_type, fingerprint.as_u64(), config)?;
         conn.set_fingerprint(fp);
-        self.connection_fingerprint
-            .store(fp, std::sync::atomic::Ordering::Relaxed);
         emit_trace_event(|| {
             (
                 AdapterConnectionOpen {
