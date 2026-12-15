@@ -485,50 +485,6 @@ pub(crate) fn adbc_execute_with_options(
             return Ok((schema, Vec::new(), rows_affected));
         }
 
-        // Surface non-fatal backend warnings (e.g. an export-limit truncation
-        // notice) the same way the `!fetch` lake compute branch above does: via schema
-        // metadata, since this closure's return type has no other slot for
-        // statement-level side channels. `stmt.execute()` (quack's
-        // `ComputeStatement::do_execute`) already stashed them internally, so
-        // this is a local option read, not a second round trip -- but it must
-        // happen after `reader` (which holds `stmt` borrowed) is dropped.
-        let attach_statement_metadata = |stmt: &TrackedStatement, schema: Arc<Schema>| {
-            // (statement option, schema metadata key)
-            let options: &[(&str, &str)] = match adapter_type {
-                AdapterType::LakeCompute => &[
-                    (
-                        dbt_adbc::lake_compute::LAST_WARNINGS,
-                        dbt_adbc::lake_compute::schema_metadata::WARNINGS,
-                    ),
-                    (
-                        dbt_adbc::lake_compute::LAST_QUERY_ID,
-                        dbt_adbc::lake_compute::schema_metadata::QUERY_ID,
-                    ),
-                ],
-                AdapterType::ClickHouse => &[(
-                    dbt_adbc::clickhouse::QUERY_ID,
-                    dbt_adbc::clickhouse::schema_metadata::QUERY_ID,
-                )],
-                _ => return schema,
-            };
-            // Replayed statements report an empty value for options that were not recorded.
-            let values: Vec<(String, String)> = options
-                .iter()
-                .filter_map(|(option, key)| {
-                    let value = stmt
-                        .get_option_string(OptionStatement::Other(option.to_string()))
-                        .unwrap_or_default();
-                    (!value.is_empty()).then(|| (key.to_string(), value))
-                })
-                .collect();
-            if values.is_empty() {
-                return schema;
-            }
-            let mut metadata = schema.metadata().clone();
-            metadata.extend(values);
-            Arc::new(Schema::new_with_metadata(schema.fields().clone(), metadata))
-        };
-
         // Other adapters need execute()'s schema metadata (query_id, BigQuery
         // row counts) that this path drops. DuckDB reports the rows a
         // statement wrote only as the driver's rows_affected, and its result
@@ -550,7 +506,7 @@ pub(crate) fn adbc_execute_with_options(
                 rows_affected
             };
             token.check_cancellation()?;
-            let schema = attach_statement_metadata(stmt, Arc::new(Schema::empty()));
+            let schema = attach_execution_metadata(adapter_type, stmt, Arc::new(Schema::empty()));
             return Ok((schema, Vec::new(), rows_affected));
         }
 
@@ -563,29 +519,23 @@ pub(crate) fn adbc_execute_with_options(
         let t_schema = std::time::Instant::now();
         let schema = reader.schema();
         log_step_duration("reader.schema()", t_schema.elapsed());
-        let mut batches = Vec::with_capacity(1);
 
         // Snowflake DML (MERGE/INSERT/UPDATE/DELETE) returns a one-row metadata batch
         // with columns like "number of rows inserted". AdapterResponse needs that batch
         // to compute rows_affected correctly, so we must drain even when fetch=false.
-        if !fetch && !schema.has_dml_columns(engine.adapter_type()) {
+        let policy = ResultCollection::new(engine, fetch);
+        if !policy.drain(&schema) {
             drop(reader);
-            let schema = attach_statement_metadata(stmt, schema);
-            return Ok((schema, batches, None));
+            let schema = attach_execution_metadata(adapter_type, stmt, schema);
+            return Ok((schema, Vec::new(), None));
         }
 
         // This loop has been discovered to inexplicably hang in some circumstances
         // See PR https://github.com/dbt-labs/fs/pull/7755
         let t_loop = std::time::Instant::now();
-        for res in reader {
-            let batch = res.map_err(adbc_core::error::Error::from)?;
-            batches.push(batch);
-            // Check for cancellation before processing the next batch
-            // or concatenating the batches produced so far.
-            token.check_cancellation()?;
-        }
+        let batches = policy.collect_batches(reader, &token)?;
         log_step_duration("batch-consume loop (for res in reader)", t_loop.elapsed());
-        let schema = attach_statement_metadata(stmt, schema);
+        let schema = attach_execution_metadata(adapter_type, stmt, schema);
         Ok((schema, batches, None))
     };
     let _span = span!("SqlEngine::execute");
@@ -708,12 +658,166 @@ pub(crate) fn adbc_execute_with_options(
     Ok(total_batch)
 }
 
+fn attach_execution_metadata(
+    adapter_type: AdapterType,
+    stmt: &TrackedStatement,
+    schema: Arc<Schema>,
+) -> Arc<Schema> {
+    // Execution stashes warnings and query IDs in local statement options.
+    // Attach them only after dropping the reader that borrows the statement;
+    // reading these options does not make another RPC.
+    // (statement option, schema metadata key)
+    let options: &[(&str, &str)] = match adapter_type {
+        AdapterType::LakeCompute => &[
+            (
+                dbt_adbc::lake_compute::LAST_WARNINGS,
+                dbt_adbc::lake_compute::schema_metadata::WARNINGS,
+            ),
+            (
+                dbt_adbc::lake_compute::LAST_QUERY_ID,
+                dbt_adbc::lake_compute::schema_metadata::QUERY_ID,
+            ),
+        ],
+        AdapterType::ClickHouse => &[(
+            dbt_adbc::clickhouse::QUERY_ID,
+            dbt_adbc::clickhouse::schema_metadata::QUERY_ID,
+        )],
+        _ => return schema,
+    };
+    // Replayed statements report an empty value for options that were not recorded.
+    let values: Vec<(String, String)> = options
+        .iter()
+        .filter_map(|(option, key)| {
+            let value = stmt
+                .get_option_string(OptionStatement::Other(option.to_string()))
+                .unwrap_or_default();
+            (!value.is_empty()).then(|| (key.to_string(), value))
+        })
+        .collect();
+    if values.is_empty() {
+        return schema;
+    }
+    let mut metadata = schema.metadata().clone();
+    metadata.extend(values);
+    Arc::new(Schema::new_with_metadata(schema.fields().clone(), metadata))
+}
+
+struct ResultCollection {
+    fetch: bool,
+    preserve_session: bool,
+    adapter_type: AdapterType,
+}
+
+impl ResultCollection {
+    fn new(engine: &(impl AdapterEngine + ?Sized), fetch: bool) -> Self {
+        let adapter_type = engine.adapter_type();
+        let preserve_session = match adapter_type {
+            AdapterType::RedisAdbc => engine.get_config().get_str("transport") == Some("flightsql"),
+            _ => false,
+        };
+        Self {
+            fetch,
+            preserve_session,
+            adapter_type,
+        }
+    }
+
+    fn drain(&self, schema: &Schema) -> bool {
+        // Dropping a Flight reader cancels its RPC and can discard the server's
+        // connection-local state. Finish hooks even when their rows are unused.
+        if self.preserve_session {
+            return true;
+        }
+        self.fetch || schema.has_dml_columns(self.adapter_type)
+    }
+
+    fn collect_batches(
+        &self,
+        reader: impl Iterator<Item = Result<RecordBatch, arrow_schema::ArrowError>>,
+        token: &CancellationToken,
+    ) -> Result<Vec<RecordBatch>, Cancellable<adbc_core::error::Error>> {
+        let mut batches = Vec::with_capacity(1);
+        for res in reader {
+            let batch = res.map_err(adbc_core::error::Error::from)?;
+            if self.retain_batches() {
+                batches.push(batch);
+            }
+            // Check for cancellation before processing the next batch
+            // or concatenating the batches produced so far.
+            token.check_cancellation()?;
+        }
+        Ok(batches)
+    }
+
+    fn retain_batches(&self) -> bool {
+        self.fetch || !self.preserve_session
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use arrow_array::{ArrayRef, StringArray};
     use arrow_schema::{DataType, Field};
     use minijinja::{Environment, Value};
+
+    #[test]
+    fn result_collection_consumes_flight_results_with_optional_retention() {
+        for fetch in [false, true] {
+            let policy = ResultCollection {
+                fetch,
+                preserve_session: true,
+                adapter_type: AdapterType::RedisAdbc,
+            };
+            let mut consumed = 0;
+            let reader = (0..3).map(|_| {
+                consumed += 1;
+                Ok(single_column_batch("id"))
+            });
+            let batches = policy
+                .collect_batches(reader, &CancellationToken::never_cancels())
+                .unwrap();
+            assert_eq!(consumed, 3);
+            assert_eq!(batches.len(), if fetch { 3 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn result_collection_propagates_errors_even_when_discarding_batches() {
+        let policy = ResultCollection {
+            fetch: false,
+            preserve_session: true,
+            adapter_type: AdapterType::RedisAdbc,
+        };
+        let reader = [
+            Ok(single_column_batch("id")),
+            Err(arrow_schema::ArrowError::ComputeError(
+                "stream failed".into(),
+            )),
+        ];
+        let result =
+            policy.collect_batches(reader.into_iter(), &CancellationToken::never_cancels());
+        assert!(matches!(result, Err(Cancellable::Error(_))));
+    }
+
+    #[test]
+    fn result_collection_stops_reading_after_cancellation() {
+        let source = dbt_common::cancellation::CancellationTokenSource::new();
+        let policy = ResultCollection {
+            fetch: false,
+            preserve_session: true,
+            adapter_type: AdapterType::RedisAdbc,
+        };
+        let mut consumed = 0;
+        let reader = (0..3).map(|_| {
+            consumed += 1;
+            source.cancel();
+            Ok(single_column_batch("id"))
+        });
+        let result = policy.collect_batches(reader, &source.token());
+        assert!(matches!(result, Err(Cancellable::Cancelled)));
+        assert_eq!(consumed, 1);
+    }
 
     #[test]
     fn redshift_zero_rows_affected_is_unknown() {
@@ -748,6 +852,22 @@ mod tests {
             vec![Arc::new(StringArray::from(vec!["value"])) as ArrayRef],
         )
         .unwrap()
+    }
+
+    #[test]
+    fn result_collection_preserves_sessions_without_retaining_hook_rows() {
+        let schema = Schema::empty();
+        for fetch in [false, true] {
+            for preserve_session in [false, true] {
+                let policy = ResultCollection {
+                    fetch,
+                    preserve_session,
+                    adapter_type: AdapterType::RedisAdbc,
+                };
+                assert_eq!(policy.drain(&schema), fetch || preserve_session);
+                assert_eq!(policy.retain_batches(), fetch || !preserve_session);
+            }
+        }
     }
 
     #[test]

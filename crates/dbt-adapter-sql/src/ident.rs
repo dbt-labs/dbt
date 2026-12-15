@@ -392,7 +392,7 @@ pub fn max_identifier_length(adapter_type: AdapterType) -> Option<NonZero<usize>
         }
         Snowflake | Bigquery | Databricks | Spark | DuckDB | Salesforce | Fabric | ClickHouse
         | Exasol | Athena | Starburst | Trino | Datafusion | Dremio | Oracle | LakeCompute
-        | MotherDuck => None,
+        | MotherDuck | RedisAdbc => None,
     }
 }
 
@@ -452,7 +452,8 @@ pub fn is_valid_ident_char(c: char, backend: AdapterType) -> bool {
             | Oracle
             | LakeCompute
             | MotherDuck
-            | Exasol => c.is_alphanumeric() || c == '_',
+            | Exasol
+            | RedisAdbc => c.is_alphanumeric() || c == '_',
     }
 }
 
@@ -893,6 +894,7 @@ mod quote_ident_tests {
         AdapterType::Datafusion,
         AdapterType::LakeCompute,
         AdapterType::MotherDuck,
+        AdapterType::RedisAdbc,
     ];
 
     #[test]

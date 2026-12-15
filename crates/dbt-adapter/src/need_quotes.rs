@@ -9,8 +9,23 @@ pub fn need_quotes(adapter_type: AdapterType, id: &str) -> bool {
         // therefore if the identifier contains any lowercase characters, it
         // needs to be quoted to preserve the original casing.
         || (matches!(adapter_type, AdapterType::Snowflake) && id.chars().any(|c| c.is_ascii_lowercase()))
-        // In Redshift, unquoted identifiers are normalized to lowercase,
-        // therefore if the identifier contains any uppercase characters, it
-        // needs to be quoted to preserve the original casing.
-        || (matches!(adapter_type, AdapterType::Redshift) && id.chars().any(|c| c.is_ascii_uppercase()))
+        // In Redshift and Redis (which follows PostgreSQL), unquoted
+        // identifiers are normalized to lowercase, therefore if the identifier
+        // contains any uppercase characters, it needs to be quoted to preserve
+        // the original casing.
+        || (matches!(adapter_type, AdapterType::Redshift | AdapterType::RedisAdbc)
+            && id.chars().any(|c| c.is_ascii_uppercase()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redis_quotes_identifiers_with_uppercase_letters() {
+        assert!(need_quotes(AdapterType::RedisAdbc, "LocationID"));
+        assert!(need_quotes(AdapterType::RedisAdbc, "VendorID"));
+        assert!(!need_quotes(AdapterType::RedisAdbc, "service_zone"));
+        assert!(!need_quotes(AdapterType::RedisAdbc, "trip_id2"));
+    }
 }
