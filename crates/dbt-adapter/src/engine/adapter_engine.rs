@@ -519,7 +519,6 @@ pub(crate) fn adbc_execute_with_options(
         let t_schema = std::time::Instant::now();
         let schema = reader.schema();
         log_step_duration("reader.schema()", t_schema.elapsed());
-        let mut batches = Vec::with_capacity(1);
 
         // Snowflake DML (MERGE/INSERT/UPDATE/DELETE) returns a one-row metadata batch
         // with columns like "number of rows inserted". AdapterResponse needs that batch
@@ -528,21 +527,13 @@ pub(crate) fn adbc_execute_with_options(
         if !policy.drain(&schema) {
             drop(reader);
             let schema = attach_execution_metadata(adapter_type, stmt, schema);
-            return Ok((schema, batches, None));
+            return Ok((schema, Vec::new(), None));
         }
 
         // This loop has been discovered to inexplicably hang in some circumstances
         // See PR https://github.com/dbt-labs/fs/pull/7755
         let t_loop = std::time::Instant::now();
-        for res in reader {
-            let batch = res.map_err(adbc_core::error::Error::from)?;
-            if policy.retain_batches() {
-                batches.push(batch);
-            }
-            // Check for cancellation before processing the next batch
-            // or concatenating the batches produced so far.
-            token.check_cancellation()?;
-        }
+        let batches = policy.collect_batches(reader, &token)?;
         log_step_duration("batch-consume loop (for res in reader)", t_loop.elapsed());
         let schema = attach_execution_metadata(adapter_type, stmt, schema);
         Ok((schema, batches, None))
@@ -740,6 +731,24 @@ impl ResultCollection {
         self.fetch || schema.has_dml_columns(self.adapter_type)
     }
 
+    fn collect_batches(
+        &self,
+        reader: impl Iterator<Item = Result<RecordBatch, arrow_schema::ArrowError>>,
+        token: &CancellationToken,
+    ) -> Result<Vec<RecordBatch>, Cancellable<adbc_core::error::Error>> {
+        let mut batches = Vec::with_capacity(1);
+        for res in reader {
+            let batch = res.map_err(adbc_core::error::Error::from)?;
+            if self.retain_batches() {
+                batches.push(batch);
+            }
+            // Check for cancellation before processing the next batch
+            // or concatenating the batches produced so far.
+            token.check_cancellation()?;
+        }
+        Ok(batches)
+    }
+
     fn retain_batches(&self) -> bool {
         self.fetch || !self.preserve_session
     }
@@ -751,6 +760,64 @@ mod tests {
     use arrow_array::{ArrayRef, StringArray};
     use arrow_schema::{DataType, Field};
     use minijinja::{Environment, Value};
+
+    #[test]
+    fn result_collection_consumes_flight_results_with_optional_retention() {
+        for fetch in [false, true] {
+            let policy = ResultCollection {
+                fetch,
+                preserve_session: true,
+                adapter_type: AdapterType::RedisAdbc,
+            };
+            let mut consumed = 0;
+            let reader = (0..3).map(|_| {
+                consumed += 1;
+                Ok(single_column_batch("id"))
+            });
+            let batches = policy
+                .collect_batches(reader, &CancellationToken::never_cancels())
+                .unwrap();
+            assert_eq!(consumed, 3);
+            assert_eq!(batches.len(), if fetch { 3 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn result_collection_propagates_errors_even_when_discarding_batches() {
+        let policy = ResultCollection {
+            fetch: false,
+            preserve_session: true,
+            adapter_type: AdapterType::RedisAdbc,
+        };
+        let reader = [
+            Ok(single_column_batch("id")),
+            Err(arrow_schema::ArrowError::ComputeError(
+                "stream failed".into(),
+            )),
+        ];
+        let result =
+            policy.collect_batches(reader.into_iter(), &CancellationToken::never_cancels());
+        assert!(matches!(result, Err(Cancellable::Error(_))));
+    }
+
+    #[test]
+    fn result_collection_stops_reading_after_cancellation() {
+        let source = dbt_common::cancellation::CancellationTokenSource::new();
+        let policy = ResultCollection {
+            fetch: false,
+            preserve_session: true,
+            adapter_type: AdapterType::RedisAdbc,
+        };
+        let mut consumed = 0;
+        let reader = (0..3).map(|_| {
+            consumed += 1;
+            source.cancel();
+            Ok(single_column_batch("id"))
+        });
+        let result = policy.collect_batches(reader, &source.token());
+        assert!(matches!(result, Err(Cancellable::Cancelled)));
+        assert_eq!(consumed, 1);
+    }
 
     #[test]
     fn redshift_zero_rows_affected_is_unknown() {
