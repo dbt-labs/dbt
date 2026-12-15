@@ -6,6 +6,7 @@ workspace `.cargo/config.toml` alias.
 ## Subcommands
 
 - `cargo ci packages --target TRIPLE --version VERSION --staging-dir DIR [--wheel-data-dir DIR] [--out-dir DIR] [--cdn-url URL]` — fetches checksum-pinned optional packages declared in `dbt-dist/optional-packages.toml`, stages CLI (`lib/dbt/`) and wheel (`<dir>/data/lib/dbt/`) libraries, and emits resource archives and per-target JSON manifests.
+- `cargo ci fetch-package --name NAME --target TRIPLE --cache-dir DIR [--cdn-url URL] [--manifest FILE]` — fetches one checksum-pinned optional package into `DIR/NAME/VERSION/TRIPLE/` and prints the path of the library. A library that is in the cache for the pinned checksum is not downloaded again. `--manifest` reads a manifest file in place of `dbt-dist/optional-packages.toml`.
 - `cargo ci homebrew render --sidecar-manifest FILE [--sidecar-manifest FILE] --sidecar-base-url URL ...` — adds platform-scoped optional resources and installs them under `lib/dbt`.
 
 - `cargo ci bump-cargo-version <version> [--dry-run] [--no-lockfile]` — writes `version` into `[workspace.package].version` and refreshes `Cargo.lock`.
