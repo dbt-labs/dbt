@@ -26,19 +26,21 @@ _URL_SCHEME = re.compile(r"[A-Za-z0-9][A-Za-z0-9+.-]*")
 # remote helper, which may read the URL differently.
 _GIT_URL_SCHEMES = frozenset({"http", "https", "ssh", "git", "git+ssh", "ssh+git"})
 
-# The fields of a package entry that go into the requests dbt deps sends for it. git sends the
-# revision to the host when it fetches it.
-_REQUEST_FIELDS: Dict[type, Tuple[str, ...]] = {
-    GitPackage: ("git", "revision"),
-    PrivatePackage: ("private", "revision"),
-    TarballPackage: ("tarball",),
-    RegistryPackage: ("package",),
+# The fields of a package entry that go into the requests dbt deps sends for it, with how
+# messages name them. git sends the revision to the host when it fetches it.
+_REQUEST_FIELDS: Dict[type, Tuple[Tuple[str, str], ...]] = {
+    GitPackage: (("git", "URL"), ("revision", "revision")),
+    PrivatePackage: (("private", "name"), ("revision", "revision")),
+    TarballPackage: (("tarball", "URL"),),
+    RegistryPackage: (("package", "name"),),
 }
 
 
 class PackageEnvVarCheck:
     """Checks package entries against package_hosts, and collects every entry that uses an env
-    var package_hosts doesn't map to the entry's host, so they can be reported together."""
+    var package_hosts doesn't map to the entry's host, so they can be reported together.
+
+    Hosts are matched by name only: the scheme, user and port of a URL don't matter."""
 
     def __init__(self, package_hosts: Optional[Dict[str, Any]], cli_vars: Dict[str, Any]) -> None:
         self._env_vars_by_host = _env_vars_by_host(package_hosts)
@@ -60,27 +62,46 @@ class PackageEnvVarCheck:
         """Raise for every entry recorded so far, if there are any."""
         if self._violations:
             violations, self._violations = self._violations, []
-            raise PackageEnvVarsNotAllowedError(violations) from cause
+            raise PackageEnvVarsNotAllowedError(violations, cause) from cause
 
     def _violation(self, package: PackageSpec) -> Optional[str]:
-        fields = _REQUEST_FIELDS.get(type(package), ())
-        # A package built in code, not read from a file, has no unrendered values.
-        unrendered = package.unrendered or {field: getattr(package, field) for field in fields}
-        env_vars: Set[str] = set()
-        for field in fields:
-            env_vars |= _env_vars_read(unrendered.get(field), self._cli_vars)
-        if not env_vars:
+        fields = _REQUEST_FIELDS.get(type(package))
+        if fields is None:
+            return None
+        kind, name_field = _describe(package)
+        if not package.unrendered:
+            # Entries read from packages.yml, a package's packages.yml or package-lock.yml keep
+            # their values as written. Without those, the env vars an entry used can't be known.
+            remote, host = _request_host(package)
+            if not remote:
+                return None
+            return (
+                f"a {kind} for {_target(host)} isn't available as written, so dbt can't tell "
+                "which env vars it uses"
+            )
+        used = {
+            label: _env_vars_read(package.unrendered.get(field), self._cli_vars)
+            for field, label in fields
+        }
+        if not any(used.values()):
             return None
         remote, host = _request_host(package)
         if not remote:
             return None
         allowed = self._env_vars_by_host.get(host, frozenset()) if host else frozenset()
-        not_allowed = sorted(env_vars - allowed)
-        if not not_allowed:
+        uses = [
+            f"{', '.join(sorted(names - allowed))} in its {label}"
+            for label, names in used.items()
+            if names - allowed
+        ]
+        if not uses:
             return None
-        kind, field = _describe(package)
-        target = f"host '{host}'" if host else "a host dbt couldn't determine"
-        return f"{kind} '{unrendered.get(field)}' uses {', '.join(not_allowed)} for {target}"
+        name = package.unrendered.get(name_field)
+        return f"{kind} '{name}' uses {' and '.join(uses)} for {_target(host)}"
+
+
+def _target(host: Optional[str]) -> str:
+    return f"host '{host}'" if host else "a host dbt couldn't determine"
 
 
 def _env_vars_by_host(package_hosts: Optional[Dict[str, Any]]) -> Dict[str, FrozenSet[str]]:
@@ -93,7 +114,11 @@ def _env_vars_by_host(package_hosts: Optional[Dict[str, Any]]) -> Dict[str, Froz
                 f"package_hosts keys must be host names, like 'github.com'. Got: {host!r}"
             )
         names = [env_vars] if isinstance(env_vars, str) else env_vars
-        if not isinstance(names, list) or not all(isinstance(n, str) and n for n in names):
+        if (
+            not isinstance(names, list)
+            or not names
+            or not all(isinstance(n, str) and n for n in names)
+        ):
             raise DependencyError(
                 f"package_hosts must map '{host}' to an env var name or a list of env var "
                 f"names. Got: {env_vars!r}"

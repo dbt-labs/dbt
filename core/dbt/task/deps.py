@@ -1,4 +1,5 @@
 import json
+from copy import deepcopy
 from hashlib import sha1
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -235,7 +236,10 @@ class DepsTask(BaseTask):
             packages_yml = self.check_for_duplicate_packages(packages_yml)
             packages_yml["packages"].append(new_package_entry)
 
-        self.project.packages.packages = package_config_from_data(packages_yml).packages
+        # Keep the entries as written too, as for packages.yml read at project load
+        self.project.packages.packages = package_config_from_data(
+            deepcopy(packages_yml), packages_yml
+        ).packages
 
         if packages_yml:
             with open(packages_yml_filepath, "w") as pkg_obj:
@@ -343,7 +347,8 @@ class DepsTask(BaseTask):
 
         if env_var_check is not None:
             # package-lock.yml lists every package, so all of them are checked before the
-            # installed packages are removed.
+            # installed packages are removed. This also catches a lock file that is current
+            # by its hash, which doesn't cover package_hosts, after package_hosts changed.
             env_var_check.allowed(packages_lock_config, PACKAGE_LOCK_FILE_NAME)
             env_var_check.raise_violations()
 

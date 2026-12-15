@@ -87,8 +87,10 @@ class DependencyError(DbtRuntimeError):
 
 
 class PackageEnvVarsNotAllowedError(DependencyError):
-    def __init__(self, violations: List[str]) -> None:
+    def __init__(self, violations: List[str], failure: Optional[BaseException] = None) -> None:
         self.violations = violations
+        # An allowed package that couldn't be resolved while looking for these
+        self.failure = failure
         super().__init__(self.get_message())
 
     def get_message(self) -> str:
@@ -103,6 +105,11 @@ class PackageEnvVarsNotAllowedError(DependencyError):
             "  package_hosts:\n"
             "    github.com: DBT_ENV_SECRET_GIT_CREDENTIAL\n"
             f"See {docs}"
+            + (
+                f"\ndbt deps also couldn't resolve an allowed package: {self.failure}"
+                if self.failure is not None
+                else ""
+            )
         )
 
 
