@@ -27,7 +27,7 @@ use crate::schemas::project::configs::common::{
     LazyDefault, LazyWarehouseSpecificNodeConfig, SharedDefault, WarehouseSpecificNodeConfig,
 };
 use crate::schemas::project::configs::model_config::LatestVersionPointer;
-use crate::schemas::properties::{ModelFreshness, ModelState};
+use crate::schemas::properties::{ModelFreshness, ModelState, SeedState};
 
 use crate::schemas::serde::{bool_or_string_bool, string_or_number_to_string};
 
@@ -1148,6 +1148,8 @@ pub struct ManifestSeedConfig {
     )]
     pub quoting: Option<DbtQuoting>,
     pub materialized: Option<DbtMaterialization>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<SeedState>,
     // Adapter specific configs
     #[schemars(with = "WarehouseSpecificNodeConfig")]
     pub __warehouse_specific_config__: LazyWarehouseSpecificNodeConfig,
@@ -1187,6 +1189,7 @@ impl From<SeedConfig> for ManifestSeedConfig {
             tags: config.tags.into_inner(),
             quoting: config.quoting,
             materialized: config.materialized,
+            state: config.state,
             __warehouse_specific_config__: config.__warehouse_specific_config__,
         }
     }
@@ -1228,6 +1231,7 @@ impl From<ManifestSeedConfig> for SeedConfig {
             tags: crate::schemas::project::configs::config_merge::Tags(config.tags),
             quoting: config.quoting,
             materialized: config.materialized,
+            state: config.state,
             __warehouse_specific_config__: config.__warehouse_specific_config__,
         }
     }

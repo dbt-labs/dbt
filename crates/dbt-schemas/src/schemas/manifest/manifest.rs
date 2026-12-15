@@ -1493,6 +1493,7 @@ pub fn nodes_from_dbt_manifest(mut manifest: DbtManifest, dbt_quoting: DbtQuotin
                             delimiter: seed.config.delimiter.clone().map(|d| d.into_inner()),
                             root_path: seed.root_path,
                             catalog_name: seed.config.catalog_name.clone(),
+                            state: seed.config.state.clone(),
                         },
                         deprecated_config: seed.config.into(),
                         __other__: seed.__other__,

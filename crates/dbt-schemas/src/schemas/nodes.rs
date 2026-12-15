@@ -5623,6 +5623,7 @@ pub struct DbtSeedAttr {
     pub delimiter: Option<String>,
     pub root_path: Option<PathBuf>,
     pub catalog_name: Option<String>,
+    pub state: Option<crate::schemas::properties::SeedState>,
 }
 
 fn is_false(b: &bool) -> bool {

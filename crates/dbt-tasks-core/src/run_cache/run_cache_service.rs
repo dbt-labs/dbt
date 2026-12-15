@@ -52,7 +52,7 @@ use dbt_schemas::materialization_resolver::MaterializationResolver;
 use dbt_schemas::schemas::common::{DbtMaterialization, ModelFreshnessRules, ResolvedQuoting};
 use dbt_schemas::schemas::macros::DbtMacro;
 use dbt_schemas::schemas::profiles::DbConfig;
-use dbt_schemas::schemas::properties::ModelState;
+use dbt_schemas::schemas::properties::{ModelState, SeedState};
 use dbt_schemas::schemas::relations::base::BaseRelation;
 use dbt_schemas::schemas::serde::OmissibleGrantConfig;
 use dbt_schemas::schemas::{
@@ -3723,13 +3723,21 @@ fn evaluate_volatile_sql_for_node(node: &dyn InternalDbtNodeAttributes) -> Optio
         .and_then(|state| state.evaluate_volatile_sql)
 }
 
-/// Per-model override for ignoring external / out of band changes.
+/// The `SeedState` (2 keys) for seeds.
+fn seed_state_for_node(node: &dyn InternalDbtNodeAttributes) -> Option<&SeedState> {
+    node.as_any()
+        .downcast_ref::<DbtSeed>()
+        .and_then(|seed| seed.__seed_attr__.state.as_ref())
+}
+
+/// Per-node override for ignoring external / out of band changes.
 pub(crate) fn resolve_ignore_external_modifications(
     node: &dyn InternalDbtNodeAttributes,
     service_default: bool,
 ) -> bool {
     model_state_for_node(node)
         .and_then(|state| state.ignore_external_modifications)
+        .or_else(|| seed_state_for_node(node).and_then(|state| state.ignore_external_modifications))
         .unwrap_or(service_default)
 }
 
@@ -3739,6 +3747,7 @@ pub fn should_execute_hooks_for_skip_reuse(
 ) -> bool {
     model_state_for_node(node)
         .and_then(|state| state.execute_hooks_on_any_reuse)
+        .or_else(|| seed_state_for_node(node).and_then(|state| state.execute_hooks_on_any_reuse))
         .unwrap_or(service_default)
 }
 
@@ -8694,6 +8703,28 @@ pub(crate) mod tests {
             stale_upstream_policy_for_node(&snapshot),
             dbt_state::proto::query_cache::StaleUpstreamPolicy::All
         );
+    }
+
+    #[test]
+    fn seed_state_overrides_service_default() {
+        let mut seed = DbtSeed::default();
+        seed.__common_attr__.unique_id = "seed.test.countries".to_string();
+        assert!(resolve_ignore_external_modifications(&seed, true));
+        assert!(should_execute_hooks_for_skip_reuse(&seed, true));
+
+        seed.__seed_attr__.state = Some(SeedState {
+            execute_hooks_on_any_reuse: Some(false),
+            ignore_external_modifications: Some(false),
+        });
+        assert!(!resolve_ignore_external_modifications(&seed, true));
+        assert!(!should_execute_hooks_for_skip_reuse(&seed, true));
+
+        seed.__seed_attr__.state = Some(SeedState {
+            execute_hooks_on_any_reuse: Some(true),
+            ignore_external_modifications: Some(true),
+        });
+        assert!(resolve_ignore_external_modifications(&seed, false));
+        assert!(should_execute_hooks_for_skip_reuse(&seed, false));
     }
 
     fn data_test_with_state(state: DataTestState) -> DbtTest {
