@@ -1068,6 +1068,7 @@ mod tests {
     use super::*;
     use dbt_schemas::schemas::common::DbtMaterialization;
     use dbt_schemas::schemas::relations::DEFAULT_RESOLVED_QUOTING;
+    use dbt_schemas::schemas::relations::base::TableFormat;
     use minijinja_contrib::testing::jinja_assert;
 
     fn source_with_meta_location(location: &str) -> DbtSource {
@@ -1334,6 +1335,25 @@ mod tests {
             create primary_key | CONSTRAINT pk_id PRIMARY KEY (id)
             alter check | CONSTRAINT check_id_positive CHECK (id > 0)
             "#,
+        );
+    }
+
+    #[test]
+    fn databricks_relation_exposes_iceberg_format_to_jinja() {
+        let relation = Relation::new(
+            AdapterType::Databricks,
+            "main".to_string(),
+            "default".to_string(),
+            "ice".to_string(),
+        )
+        .with_relation_type(RelationType::Table)
+        .with_table_format(TableFormat::Iceberg)
+        .with_quoting(DEFAULT_RESOLVED_QUOTING);
+
+        jinja_assert(
+            RelationObject::new(Arc::new(relation)),
+            "{{ obj.is_iceberg_format }} | {{ obj.is_delta }}",
+            "True | False",
         );
     }
 
