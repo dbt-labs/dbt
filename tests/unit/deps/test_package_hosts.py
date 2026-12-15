@@ -262,8 +262,8 @@ def write_project(path, name, packages_yml):
     (path / "packages.yml").write_text(yaml.safe_dump(packages_yml))
 
 
-@mock.patch("dbt.clients.git.run_cmd")
-def test_nested_entries_are_refused_together_before_any_request(run_cmd, tmp_path):
+@mock.patch("dbt.clients.git.run_cmd", side_effect=RuntimeError("offline"))
+def test_nested_entries_are_refused_and_never_fetched(run_cmd, tmp_path):
     # The nested package's own package_hosts is ignored: only the root project's counts.
     write_project(
         tmp_path / "nested",
@@ -290,7 +290,10 @@ def test_nested_entries_are_refused_together_before_any_request(run_cmd, tmp_pat
     assert [v.split(": ")[0] for v in exc.value.violations] == [
         "packages.yml of package 'nested'"
     ] * 2
-    run_cmd.assert_not_called()
+    # Only the entry without env vars was fetched.
+    fetched = [str(call) for call in run_cmd.call_args_list]
+    assert any("three.example.com" in call for call in fetched)
+    assert not any("one.example.com" in c or "two.example.com" in c for c in fetched)
 
 
 def deps_task(tmp_path, root_entries, hosts):
@@ -314,18 +317,66 @@ def run_deps(task, flag_on=True):
         task.run()
 
 
-def test_root_entries_are_refused_before_resolving(tmp_path):
+@mock.patch("dbt.clients.git.run_cmd")
+def test_every_violation_in_the_tree_is_reported_together(run_cmd, tmp_path):
+    # root -> nested -> deeper, with a refused entry on each level
+    write_project(
+        tmp_path / "nested",
+        "nested",
+        {"packages": [{"git": git_url("two.example.com")}, {"local": "../deeper"}]},
+    )
+    write_project(
+        tmp_path / "deeper", "deeper", {"packages": [{"git": git_url("three.example.com")}]}
+    )
     task = deps_task(
-        tmp_path,
-        [{"git": git_url("one.example.com")}, {"git": git_url("two.example.com")}],
+        tmp_path / "root",
+        [{"git": git_url("one.example.com")}, {"local": "../nested"}],
         {"github.com": TOKEN},
     )
-    with mock.patch.object(task, "lock") as lock:
-        with pytest.raises(PackageEnvVarsNotAllowedError) as exc:
-            run_deps(task)
+
+    with pytest.raises(PackageEnvVarsNotAllowedError) as exc:
+        run_deps(task)
+
+    assert [v.split(": ")[0] for v in exc.value.violations] == [
+        "packages.yml",
+        "packages.yml of package 'nested'",
+        "packages.yml of package 'deeper'",
+    ]
+    run_cmd.assert_not_called()
+    assert not (tmp_path / "root" / "package-lock.yml").exists()
+
+
+@mock.patch("dbt.clients.git.run_cmd", side_effect=RuntimeError("could not clone"))
+def test_violations_are_reported_when_an_allowed_package_fails(run_cmd, tmp_path):
+    write_project(
+        tmp_path / "nested", "nested", {"packages": [{"git": git_url("two.example.com")}]}
+    )
+    task = deps_task(
+        tmp_path / "root",
+        [
+            {"git": git_url("one.example.com")},
+            {"git": "https://allowed.example.com/repo.git"},
+            {"local": "../nested"},
+        ],
+        {"github.com": TOKEN},
+    )
+
+    with pytest.raises(PackageEnvVarsNotAllowedError) as exc:
+        run_deps(task)
+
+    # The failed package doesn't stop the search: the nested entry is reported too.
     assert len(exc.value.violations) == 2
-    assert exc.value.violations[0].startswith("packages.yml: git package")
-    lock.assert_not_called()
+    assert isinstance(exc.value.__cause__, RuntimeError)
+    fetched = [str(call) for call in run_cmd.call_args_list]
+    assert any("allowed.example.com" in call for call in fetched)
+    assert not any("one.example.com" in c or "two.example.com" in c for c in fetched)
+
+
+@mock.patch("dbt.clients.git.run_cmd", side_effect=RuntimeError("could not clone"))
+def test_failure_without_violations_is_raised_as_is(run_cmd, tmp_path):
+    task = deps_task(tmp_path, [{"git": "https://allowed.example.com/repo.git"}], None)
+    with pytest.raises(RuntimeError, match="could not clone"):
+        run_deps(task)
 
 
 def test_lock_entries_are_refused_before_installed_packages_are_removed(tmp_path):

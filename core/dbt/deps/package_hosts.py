@@ -56,11 +56,11 @@ class PackageEnvVarCheck:
                 self._violations.append(f"{source}: {violation}")
         return allowed
 
-    def raise_violations(self) -> None:
+    def raise_violations(self, cause: Optional[BaseException] = None) -> None:
         """Raise for every entry recorded so far, if there are any."""
         if self._violations:
             violations, self._violations = self._violations, []
-            raise PackageEnvVarsNotAllowedError(violations)
+            raise PackageEnvVarsNotAllowedError(violations) from cause
 
     def _violation(self, package: PackageSpec) -> Optional[str]:
         fields = _REQUEST_FIELDS.get(type(package), ())
