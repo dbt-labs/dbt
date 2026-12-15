@@ -1,7 +1,7 @@
 import threading
 import time
 from dataclasses import replace
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
 from dbt.adapters.exceptions import MissingMaterializationError
 from dbt.artifacts.schemas.overload_results import OverloadResults
@@ -91,10 +91,12 @@ class FunctionRunner(CompileRunner[FunctionNode]):
     def _execute_root_function(
         self, materialization_macro: MacroProtocol, context: Dict[str, Any]
     ) -> None:
-        result: Optional[Dict[str, Any]] = MacroGenerator(materialization_macro, context=context)()
+        result = MacroGenerator(materialization_macro, context=context)()
         # Cache the function so that later nodes in this invocation find it in the
-        # target and don't defer to the state version.
-        for relation in (result or {}).get("relations", []):
+        # target and don't defer to the state version. A custom materialization
+        # without a return() gives its rendered text, so there is nothing to cache.
+        relations = result.get("relations", []) if isinstance(result, dict) else []
+        for relation in relations:
             self.adapter.cache_added(relation.incorporate(dbt_created=True))
 
     def execute(self, compiled_node: FunctionNode, manifest: Manifest) -> RunResult:
