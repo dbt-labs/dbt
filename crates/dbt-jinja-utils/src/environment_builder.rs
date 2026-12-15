@@ -516,6 +516,8 @@ mod tests {
     };
 
     use super::*;
+    use crate::{flags::Flags, invocation_args::InvocationArgs};
+    use dbt_common::io_args::EvalArgs;
     use dbt_test_primitives::assert_contains;
     use insta::assert_snapshot;
 
@@ -558,6 +560,68 @@ mod tests {
             (Value::from("REPLAY".to_string()), Value::from(replay)),
             (Value::from("replay".to_string()), Value::from(replay)),
         ]))
+    }
+
+    #[test]
+    fn renders_event_time_flags_in_the_jinja_context() {
+        let invocation_args = InvocationArgs {
+            event_time_start: Some("2026-09-01T00:00:00Z".parse().unwrap()),
+            event_time_end: Some("2026-09-03T00:00:00Z".parse().unwrap()),
+            ..InvocationArgs::default()
+        };
+        let invocation_args_dict = invocation_args.to_dict();
+        let flags = Flags::from_invocation_args(invocation_args.to_dict());
+
+        let env = JinjaEnvBuilder::new()
+            .with_globals(BTreeMap::from([
+                (
+                    "invocation_args_dict".to_string(),
+                    Value::from_object(invocation_args_dict),
+                ),
+                ("flags".to_string(), Value::from_object(flags)),
+            ]))
+            .build();
+
+        let rendered = env
+            .render_str(
+                "{{ invocation_args_dict.event_time_start.strftime('%Y-%m-%d') }}|{{ invocation_args_dict.event_time_end.strftime('%Y-%m-%d') }}|{{ flags.EVENT_TIME_START.strftime('%Y-%m-%d') }}|{{ flags.EVENT_TIME_END.strftime('%Y-%m-%d') }}",
+                context! {},
+                &[],
+            )
+            .unwrap();
+
+        assert_eq!(rendered, "2026-09-01|2026-09-03|2026-09-01|2026-09-03");
+    }
+
+    fn render_with_event_time_start(template: &str) -> String {
+        let eval_args = EvalArgs {
+            event_time_start: Some("2026-09-01".to_string()),
+            ..EvalArgs::default()
+        };
+        let invocation_args = InvocationArgs::from_eval_args(&eval_args);
+        let env = JinjaEnvBuilder::new()
+            .with_globals(BTreeMap::from([(
+                "invocation_args_dict".to_string(),
+                Value::from_object(invocation_args.to_dict()),
+            )]))
+            .build();
+        env.render_str(template, context! {}, &[]).unwrap()
+    }
+
+    #[test]
+    fn renders_event_time_start_as_naive_datetime() {
+        let rendered = render_with_event_time_start(
+            "{{ invocation_args_dict.event_time_start }}|{{ invocation_args_dict.event_time_start.isoformat() }}|{{ invocation_args_dict.event_time_start < modules.datetime.datetime(2027, 1, 1) }}",
+        );
+        assert_eq!(rendered, "2026-09-01 00:00:00|2026-09-01T00:00:00|True");
+    }
+
+    #[test]
+    fn event_time_start_equals_naive_python_datetime() {
+        let rendered = render_with_event_time_start(
+            "{{ invocation_args_dict.event_time_start == modules.datetime.datetime(2026, 9, 1) }}",
+        );
+        assert_eq!(rendered, "True");
     }
 
     #[test]
