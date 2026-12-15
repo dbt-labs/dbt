@@ -125,6 +125,9 @@ PackageSpec = Union[LocalPackage, TarballPackage, GitPackage, RegistryPackage, P
 @dataclass
 class PackageConfig(dbtClassMixin):
     packages: List[PackageSpec]
+    # Maps each host to the env vars that package entries for it may use, when the
+    # require_listed_package_hosts flag is on. Read from the root project only.
+    package_hosts: Optional[Dict[str, Union[str, List[str]]]] = None
 
     @classmethod
     def validate(cls, data):
@@ -396,6 +399,7 @@ class ProjectFlags(ExtensibleDbtClassMixin):
     use_catalogs_v2: bool = False
     latest_version_pointer_enabled_by_default: bool = False
     builtin_macros_prefer_overrides: bool = False
+    require_listed_package_hosts: bool = False
 
     @property
     def project_only_flags(self) -> Dict[str, Any]:
@@ -424,6 +428,7 @@ class ProjectFlags(ExtensibleDbtClassMixin):
             "use_catalogs_v2": self.use_catalogs_v2,
             "latest_version_pointer_enabled_by_default": self.latest_version_pointer_enabled_by_default,
             "builtin_macros_prefer_overrides": self.builtin_macros_prefer_overrides,
+            "require_listed_package_hosts": self.require_listed_package_hosts,
         }
 
 

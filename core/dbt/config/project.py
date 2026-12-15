@@ -148,12 +148,18 @@ def package_and_project_data_from_root(project_root):
     if "projects" in packages_yml_dict:
         msg = "The 'projects' key cannot be specified in packages.yml"
         raise DbtProjectError(msg)
+    if "package_hosts" in dependencies_yml_dict:
+        msg = "The 'package_hosts' key can only be specified in packages.yml"
+        raise DbtProjectError(msg)
 
     packages_specified_path = PACKAGES_FILE_NAME
     packages_dict = {}
     if "packages" in dependencies_yml_dict:
         packages_dict["packages"] = dependencies_yml_dict["packages"]
         packages_specified_path = DEPENDENCIES_FILE_NAME
+        # package_hosts stays in packages.yml even when the packages are listed elsewhere
+        if "package_hosts" in packages_yml_dict:
+            packages_dict["package_hosts"] = packages_yml_dict["package_hosts"]
     else:  # don't check for "packages" here so we capture invalid keys in packages.yml
         packages_dict = packages_yml_dict
 
