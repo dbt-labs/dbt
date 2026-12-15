@@ -1,7 +1,7 @@
-use dbt_antlr4::{Arena, int_stream::EOF, token::Token, token_stream::UnbufferedTokenStream};
+use dbt_antlr_runtime::{
+    Arena, InputStream, int_stream::EOF, token::Token, token_stream::UnbufferedTokenStream,
+};
 use dbt_frontend_common::Dialect;
-
-use crate::input_streams::CaseInsensitiveInputStream;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SqlToken {
@@ -13,7 +13,7 @@ pub struct SqlToken {
 /// Lex SQL into default-channel tokens with byte spans in the original input.
 /// Returns `None` when the dialect lexer encounters an unpaired token.
 pub fn sql_lex_tokens(input: &str, dialect: Dialect) -> Option<Vec<SqlToken>> {
-    let input_stream = CaseInsensitiveInputStream::new(input);
+    let input_stream = InputStream::new(input);
 
     Arena::with(|arena| {
         macro_rules! dialect_dispatch {
