@@ -4,10 +4,9 @@ use dbt_adapter_core::AdapterType;
 use dbt_common::{ErrorCode, FsResult, err};
 use dbt_yaml::Spanned;
 
-use crate::{
-    constants::DBT_BASE_SCHEMAS_URL, schemas::common::DbtQuoting,
-    schemas::relations::default_dbt_quoting_for,
-};
+use dbt_schemas_core::constants::DBT_BASE_SCHEMAS_URL;
+
+use crate::{schemas::common::DbtQuoting, schemas::relations::default_dbt_quoting_for};
 
 pub fn get_prefix(x: &Path, y: &Path) -> PathBuf {
     let x_components: Vec<_> = x.components().collect();

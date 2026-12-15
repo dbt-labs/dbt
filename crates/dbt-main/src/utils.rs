@@ -86,7 +86,7 @@ impl InvocationContext {
         let selector = common_args.select.as_ref().map(|v| v.join(" "));
         let git = std::env::current_dir()
             .ok()
-            .and_then(|cwd| dbt_metadata::partial_parse::read_git_info_cached(&cwd));
+            .and_then(|cwd| dbt_metadata::parse_metadata::read_git_info_cached(&cwd));
         Self {
             invocations_dir: metadata_dir.join("run").join("invocations"),
             invocation_id: io.invocation_id.to_string(),

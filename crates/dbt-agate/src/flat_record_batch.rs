@@ -16,7 +16,7 @@ use std::collections::HashSet;
 use std::ops::Deref;
 use std::sync::Arc;
 
-use crate::converters::{ArrayConverter, make_array_converter};
+use crate::converters::{ArrayConverter, is_timestamp_bound_type, make_array_converter};
 
 /// Metadata key used to store the Agate data type associated with an Arrow array.
 ///
@@ -140,6 +140,9 @@ impl FlattenRecordBatchState {
     pub fn iterate(&mut self) {
         let (field, column) = self.stack.pop().unwrap();
         match column.data_type() {
+            data_type if is_timestamp_bound_type(data_type) => {
+                self.emit_flat_col(field, Some("DateTime"), column.clone())
+            }
             // XXX: agate doesn't have the type Null, so we default to "Text" (i.e. an all-NULL text column)
             DataType::Null => self.emit_flat_col(field, Some("Text"), column.clone()),
             DataType::Boolean => self.emit_flat_col(field, Some("Boolean"), column.clone()),

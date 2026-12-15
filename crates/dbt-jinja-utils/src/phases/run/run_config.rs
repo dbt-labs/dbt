@@ -19,6 +19,8 @@ use minijinja::{
     value::{Enumerator, Object},
 };
 
+use crate::phases::utils::probe_static_analysis_config_read;
+
 /// A struct that represents a runtime config object to be used during runtime
 // TODO(anna): I would like this to be an IndexMap<String, Value>, which requires a change to dbt-jinja
 #[derive(Debug, Clone)]
@@ -73,6 +75,7 @@ impl Object for RunConfig {
             "get" => {
                 let mut args = ArgParser::new(args, None);
                 let name: String = args.get("name")?;
+                probe_static_analysis_config_read(&name);
                 let default = args
                     .get_optional::<Value>("default")
                     .unwrap_or_else(|| Value::from(None::<Option<String>>));
@@ -123,6 +126,7 @@ impl Object for RunConfig {
             "require" => {
                 let mut args = ArgParser::new(args, None);
                 let name: String = args.get("name")?;
+                probe_static_analysis_config_read(&name);
 
                 // First, try to get the value from model_config.<key>
                 match self.model_config.get(&name) {
@@ -258,5 +262,82 @@ impl Object for RunConfig {
             .map(|k| Value::from(k.to_string()))
             .collect::<Vec<_>>();
         Enumerator::Iter(Box::new(keys.into_iter()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dbt_common::tracing::dbt_metrics::{FusionMetricKey, NamedProbe};
+    use dbt_tracing::{
+        TelemetryOutputFlags,
+        emit::create_root_info_span,
+        init::create_tracing_subcriber_with_layer,
+        metrics::get_metric,
+        test_support::mocks::{MockDynSpanEvent, test_data_layer},
+    };
+    use minijinja::Environment;
+
+    fn config() -> RunConfig {
+        let model = dbt_schemas::schemas::DbtModel::default();
+        RunConfig {
+            model_config: IndexMap::from([
+                ("static_analysis".to_string(), Value::from("strict")),
+                ("materialized".to_string(), Value::from("view")),
+            ]),
+            model: Arc::new(LazyNodeContext::from_node(
+                Arc::new(model),
+                dbt_schemas::schemas::serialization_utils::SerializationMode::OmitNone,
+            )),
+            valid_keys: HashSet::new(),
+        }
+    }
+
+    /// Renders the template under a root span and reads the probe counter.
+    fn static_analysis_reads(template: &str) -> u64 {
+        let subscriber = create_tracing_subcriber_with_layer(
+            tracing::level_filters::LevelFilter::TRACE,
+            test_data_layer(1, None, false, std::iter::empty(), std::iter::empty()),
+            &[],
+        )
+        .expect("test tracing subscriber should be valid");
+        // Metrics are stored on the root span, so run inside one.
+        tracing::subscriber::with_default(subscriber, || {
+            let _root = create_root_info_span(MockDynSpanEvent {
+                name: "root".to_string(),
+                flags: TelemetryOutputFlags::ALL,
+                ..Default::default()
+            })
+            .entered();
+            let context = BTreeMap::from([("config", Value::from_object(config()))]);
+            Environment::new()
+                .render_str(template, context, &[])
+                .expect("template should render");
+            get_metric(FusionMetricKey::CompatibilityProbe(
+                NamedProbe::StaticAnalysisConfigRead.into(),
+            ))
+        })
+    }
+
+    #[test]
+    fn probe_counts_each_get_and_require_of_static_analysis() {
+        assert_eq!(
+            static_analysis_reads(
+                "{{ config.get('static_analysis') }}\
+                 {{ config.get('static_analysis', 'off') }}\
+                 {{ config.require('static_analysis') }}"
+            ),
+            3
+        );
+    }
+
+    #[test]
+    fn probe_ignores_other_keys() {
+        assert_eq!(
+            static_analysis_reads(
+                "{{ config.get('materialized') }}{{ config.require('materialized') }}"
+            ),
+            0
+        );
     }
 }

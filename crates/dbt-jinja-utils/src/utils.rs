@@ -1,9 +1,6 @@
-use dbt_adapter::Adapter;
-use dbt_adapter::relation::render_effective_relation;
 use dbt_common::{ErrorCode, FsError, fs_err};
 use dbt_common::{FsResult, constants::DBT_CTE_PREFIX, error::MacroSpan, stdfs};
 use dbt_frontend_common::{error::CodeLocation, span::Span};
-use dbt_schemas::schemas::common::ResolvedQuoting;
 use dbt_schemas::schemas::project::ResolvableConfig;
 use dbt_schemas::schemas::telemetry::NodeType;
 use dbt_schemas::schemas::{CommonAttributes, InternalDbtNode};
@@ -31,6 +28,7 @@ use std::{
 };
 
 use crate::listener::RenderingEventListenerFactory;
+use crate::render_trace::{RenderTrace, RenderTraceListener};
 use minijinja::listener::RenderingEventListener;
 
 use crate::{jinja_environment::JinjaEnv, phases::parse::sql_resource::SqlResource};
@@ -464,8 +462,42 @@ pub fn render_sql(
     listener_factory: &dyn RenderingEventListenerFactory,
     filename: &Path,
 ) -> FsResult<String> {
-    let listeners =
+    render_sql_inner(sql, env, ctx, listener_factory, filename, None)
+}
+
+/// Renders SQL and records provenance without changing its context or output.
+pub fn render_sql_with_trace(
+    sql: &str,
+    env: &JinjaEnv,
+    ctx: &impl Serialize,
+    listener_factory: &dyn RenderingEventListenerFactory,
+    filename: &Path,
+) -> FsResult<RenderTrace> {
+    let trace = Rc::new(RenderTraceListener::new(filename));
+    let rendered = render_sql_inner(
+        sql,
+        env,
+        ctx,
+        listener_factory,
+        filename,
+        Some(trace.clone()),
+    )?;
+    Ok(trace.finish(sql, rendered))
+}
+
+fn render_sql_inner(
+    sql: &str,
+    env: &JinjaEnv,
+    ctx: &impl Serialize,
+    listener_factory: &dyn RenderingEventListenerFactory,
+    filename: &Path,
+    trace: Option<Rc<RenderTraceListener>>,
+) -> FsResult<String> {
+    let mut listeners =
         listener_factory.create_listener_bundle(filename, &CodeLocation::start_of_file(), sql);
+    if let Some(trace) = trace {
+        listeners.push(trace);
+    }
     let result = env
         .env
         .render_named_str_with_tokenizer_listeners(
@@ -774,24 +806,6 @@ pub fn clear_template_cache() {
     if let Ok(mut cache) = TEMPLATE_CACHE.lock() {
         cache.clear();
     }
-}
-
-/// Generate a relation name from database, schema, alias
-pub fn generate_relation_name(
-    parse_adapter: Arc<Adapter>,
-    database: &str,
-    schema: &str,
-    identifier: &str,
-    quote_config: ResolvedQuoting,
-) -> FsResult<String> {
-    render_effective_relation(
-        parse_adapter.adapter_type(),
-        database,
-        schema,
-        identifier,
-        quote_config,
-        None,
-    )
 }
 
 type NodeId = String;

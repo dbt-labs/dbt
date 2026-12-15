@@ -1,9 +1,7 @@
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use dbt_adapter::load_catalogs;
-use dbt_cloud_config::{
-    DbtCloudConfig, ResolvedCloudConfig, detect_unlinked_project, resolve_cloud_config,
-};
+use dbt_cloud_config::{detect_unlinked_project, resolve_cloud_config};
 use dbt_common::cancellation::CancellationToken;
 use dbt_common::constants::{
     DBT_CATALOGS_YML, DBT_DEPENDENCIES_YML, DBT_PACKAGES_LOCK_FILE, DBT_PACKAGES_YML,
@@ -18,10 +16,13 @@ use dbt_common::tracing::dbt_emit::{
     emit_warn_log_message,
 };
 use dbt_common::tracing::dbt_metrics::NamedProbe;
-use dbt_common::tracing::invocation::record_resolved_warn_error_options;
+use dbt_common::tracing::invocation::{
+    record_cli_flag_from_project, record_resolved_flags, record_resolved_warn_error_options,
+};
 use dbt_common::tracing::span_info::SpanStatusRecorder;
 use dbt_common::warn_error_options::{
-    WarnErrorOptions, project_flags_get_value, resolve_warn_error_options,
+    WarnErrorOptions, project_flags_get_value, project_flags_warn_error_options,
+    resolve_warn_error_options,
 };
 use dbt_jinja_utils::invocation_args::InvocationArgs;
 use dbt_jinja_utils::jinja_environment::JinjaEnv;
@@ -30,7 +31,8 @@ use dbt_jinja_utils::phases::load::init::initialize_load_profile_jinja_environme
 use dbt_schemas::schemas::serde::{StringOrInteger, yaml_to_fs_error};
 use dbt_schemas::schemas::telemetry::{ExecutionPhase, PhaseExecuted};
 use dbt_schemas::state::DbtProfile;
-use dbt_telemetry::GenericOpItemProcessed;
+use dbt_schemas_core::dbt_cloud::{DbtCloudConfig, ResolvedCloudConfig};
+use dbt_telemetry::{GenericOpItemProcessed, InvocationFlag};
 use dbt_yaml;
 use fs_deps::get_or_install_packages;
 use fs_deps::private_package::PrivatePackageResolver;
@@ -182,6 +184,21 @@ pub(crate) fn resolve_and_reload_weo_from_project(
         tracing_handle.set_warn_error_options(warn_error_options.clone());
     }
     record_resolved_warn_error_options(warn_error, &warn_error_options);
+    let project_flags = simplified_dbt_project.flags.as_ref();
+    record_cli_flag_from_project(
+        "warn_error",
+        warn_error,
+        project_flags
+            .and_then(|flags| project_flags_get_value(flags, "warn_error"))
+            .is_some(),
+    );
+    if let Some(options) = project_flags.and_then(project_flags_warn_error_options) {
+        record_resolved_flags(vec![InvocationFlag {
+            name: "warn_error_options".to_string(),
+            value: (options.error.len() + options.warn.len() + options.silence.len()).to_string(),
+            user_set: true,
+        }]);
+    }
 
     Ok(ResolvedWarnErrorOptions {
         warn_error,
@@ -189,17 +206,20 @@ pub(crate) fn resolve_and_reload_weo_from_project(
     })
 }
 
-/// Enabled by the CLI/env, or by `flags: { <name>: true }` in dbt_project.yml.
+/// Enabled by the CLI/env, or by `flags: { <name>: true }` in dbt_project.yml. Records the
+/// value on the Invocation span when `name` is a CLI flag.
 pub fn resolve_bool_project_flag(
     from_cli: bool,
     project_flags: Option<&dbt_yaml::Value>,
     name: &str,
 ) -> bool {
-    from_cli
-        || project_flags
-            .and_then(|flags| project_flags_get_value(flags, name))
+    let from_project = project_flags.and_then(|flags| project_flags_get_value(flags, name));
+    let value = from_cli
+        || from_project
             .and_then(dbt_yaml::Value::as_bool)
-            .unwrap_or_default()
+            .unwrap_or_default();
+    record_cli_flag_from_project(name, value, from_project.is_some());
+    value
 }
 
 #[tracing::instrument(
@@ -309,8 +329,8 @@ pub async fn load(
     if iarg.num_threads != final_threads {
         iarg.to_mut().num_threads = final_threads;
     }
-    // Preserve the original CLI vars for `dbt_state.cli_vars` (used for the
-    // partial-parse vars hash); arg.vars itself is replaced with the merged set
+    // Preserve the original CLI vars for `dbt_state.cli_vars` (read when the Jinja
+    // environment is built); arg.vars itself is replaced with the merged set
     // (vars.yml + CLI, CLI wins) so all downstream Jinja rendering of YAML files
     // (dbt_project.yml in any package, packages.yml, catalogs.yml, …) sees the
     // vars declared in vars.yml.
@@ -763,7 +783,7 @@ pub fn vars_data_from_root(project_root: &Path) -> FsResult<BTreeMap<String, dbt
 }
 
 /// Error if vars are defined in both `vars.yml` and `dbt_project.yml`.
-fn validate_vars_not_in_both(
+pub(crate) fn validate_vars_not_in_both(
     raw_dbt_project: &dbt_yaml::Value,
     has_vars_file: bool,
 ) -> FsResult<()> {

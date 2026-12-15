@@ -7,8 +7,10 @@ use std::{
     },
 };
 
+use dbt_adapter_core::AdapterType;
 use dbt_common::{
     FsResult,
+    io_args::multi_adapter_enabled,
     stats::NodeStatus,
     tracing::{
         layers::tui_layer::{TuiAggregatedTestGroup, TuiAllProcessingNodesGroup},
@@ -652,6 +654,7 @@ fn create_node_processed_builder_fn(
     in_selection: bool,
     index_allocator: Arc<NodeIndexAllocator>,
     takes_index: bool,
+    on_default_adapter: Option<bool>,
 ) -> impl FnOnce() -> ParentSpanBuilder<FsResult<NodeStatus>, SkipReason> {
     let node_processed_finished_counter = Arc::new(AtomicU8::new(0));
     let node_processed_finished_counter_clone = node_processed_finished_counter.clone();
@@ -663,6 +666,7 @@ fn create_node_processed_builder_fn(
             out_dir.as_path(),
             in_selection,
         );
+        event.on_default_adapter = on_default_adapter;
 
         // Claimed here, rather than at registration, so the number reflects the order nodes
         // start processing instead of the order they happen to sit in the schedule.
@@ -783,6 +787,7 @@ pub fn populate_span_manager(
     in_dir: &Path,
     out_dir: &Path,
     selected_nodes: &BTreeSet<String>,
+    default_adapter: AdapterType,
 ) -> FsResult<()> {
     let node_counts = calculate_node_counts(schedule);
 
@@ -850,6 +855,9 @@ pub fn populate_span_manager(
                     index_allocator.add_node();
                 }
 
+                let on_default_adapter =
+                    multi_adapter_enabled().then(|| node.node_adapter() == default_adapter);
+
                 // Members of an aggregated group hang off their group span; every other
                 // node hangs off TuiAllProcessingNodesGroup directly.
                 let parent_span_key = match node_id_to_group.get(&unique_id) {
@@ -872,6 +880,7 @@ pub fn populate_span_manager(
                         in_selection,
                         index_allocator.clone(),
                         takes_index,
+                        on_default_adapter,
                     )),
                 )?;
             }
@@ -932,6 +941,7 @@ mod tests {
             Some(37),
             Some(13),
             "checksum".to_string(),
+            Default::default(),
         )
     }
 

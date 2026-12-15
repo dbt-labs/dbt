@@ -1,19 +1,14 @@
-use dbt_common::collections::SccHashMap;
 use dbt_common::io_args::StaticAnalysisKind;
 use dbt_common::telemetry_command::TelemetryCommand;
-use dbt_common::{
-    DiscreteEventEmitter, FsResult,
-    stats::{ExecutionMetrics, NodeStatus, Stat},
-};
+use dbt_common::tracing::invocation::with_invocation;
+use dbt_common::{DiscreteEventEmitter, FsResult};
 use dbt_env::env::InternalEnv;
 use dbt_jinja_utils::invocation_args::InvocationArgs;
-use dbt_schemas::{
-    schemas::{InternalDbtNodeAttributes, ResolvedCloudConfig},
-    state::ResolverState,
-};
+use dbt_schemas::state::ResolverState;
+use dbt_schemas_core::dbt_cloud::ResolvedCloudConfig;
 use proto_rust::v1::public::events::fusion::{
-    AdapterInfo, AdapterInfoV2, Invocation, InvocationEnv, Login, PackageInstall, ResourceCounts,
-    RunCheck, RunModel, StaticAnalysisInvocation,
+    AdapterInfo, AdapterInfoV2, FlagUsage, Invocation, InvocationEnv, InvocationUsage, Login,
+    PackageInstall, ResourceCounts, RunCheck, StaticAnalysisInvocation,
 };
 pub use proto_rust::v1::public::events::fusion::{LoginErrorCode, LoginType};
 use proto_rust::v1::public::fields::core_types::ObservabilityMetric;
@@ -137,6 +132,10 @@ impl DiscreteEventEmitter for DefaultEventEmitter {
             //  enrichment - toggle enrichment of message by vortex
             enrichment: None,
             common_context: None,
+            //  node_count - only provided on invocation_end
+            node_count: 0,
+            //  terminal_program - TERM_PROGRAM of the terminal running dbt
+            terminal_program: std::env::var("TERM_PROGRAM").unwrap_or_default(),
         };
 
         let _ = log_proto(message);
@@ -175,6 +174,7 @@ pub fn build_result_string(result: &FsResult<()>) -> String {
 pub fn invocation_end_event(
     invocation_id: String,
     result_string: String,
+    node_count: i32,
     dbt_distribution: &str,
     shutdown: bool,
 ) {
@@ -205,6 +205,10 @@ pub fn invocation_end_event(
         //  enrichment - toggle enrichment of message by vortex
         enrichment: None,
         common_context: None,
+        //  node_count - selected nodes the run executes, not counting ephemeral models
+        node_count,
+        //  terminal_program - only provided on invocation_start
+        terminal_program: "".to_string(),
     };
 
     if shutdown {
@@ -223,147 +227,6 @@ pub fn invocation_end_event(
     } else {
         let _ = log_proto(message);
     }
-}
-
-/// In dbt-core, this is in core/dbt/task/run.py::track_model_run
-#[allow(clippy::too_many_arguments)]
-pub fn run_model_event(
-    invocation_id: String,
-    run_stats: &SccHashMap<String, Stat>,
-    node: &dyn InternalDbtNodeAttributes,
-    maybe_incremental_strategy: Option<String>,
-    snapshot_strategy: Option<String>,
-    is_contract_enforced: bool,
-    has_group: bool,
-    table_format: Option<String>,
-    catalog_name: Option<String>,
-    catalog_type: Option<String>,
-    compute_mode: String,
-    execution_metrics: Option<ExecutionMetrics>,
-) {
-    let unique_id = node.unique_id();
-    let Some(stat) = run_stats.read_sync(unique_id, |_, stat| stat.clone()) else {
-        // Seeds are expected to not have stats. Any other node type missing
-        // stats indicates a bug (see PR #9146 regression).
-        debug_assert!(
-            node.resource_type().as_static_ref() == "seed",
-            "run_stats missing for non-seed node {unique_id} — telemetry will be skipped"
-        );
-        return;
-    };
-    let access = node
-        .get_access()
-        .as_ref()
-        .map_or_else(|| "".to_string(), |a| a.to_string());
-
-    let hashed_contents = node
-        .common()
-        .raw_code
-        .as_ref()
-        .map_or_else(|| "".to_string(), |a| format!("{:x}", md5::compute(a)));
-
-    let mut skipped = false;
-    let mut skipped_reason = "".to_string();
-    match stat.status {
-        NodeStatus::Succeeded
-        | NodeStatus::SucceededWithWarning
-        | NodeStatus::TestWarned
-        | NodeStatus::TestPassed
-        | NodeStatus::Errored => {}
-        NodeStatus::SkippedUpstreamFailed => {
-            skipped = true;
-            skipped_reason = "upstream_failed".to_string();
-        }
-        NodeStatus::ReusedNoChanges(_) => {
-            skipped = true;
-            skipped_reason = "reused_no_changes".to_string();
-        }
-        NodeStatus::ReusedStillFresh(_, _, _) => {
-            skipped = true;
-            skipped_reason = "reused_still_fresh".to_string();
-        }
-        NodeStatus::ReusedStillFreshNoChanges(_) => {
-            skipped = true;
-            skipped_reason = "reused_still_fresh".to_string();
-        }
-        NodeStatus::ReusedCloned(None) => {
-            skipped = true;
-            skipped_reason = "reused_cloned_from_cache".to_string();
-        }
-        NodeStatus::ReusedCloned(Some(_)) => {
-            skipped = true;
-            skipped_reason = "reused_cloned_from_cache_still_fresh".to_string();
-        }
-        NodeStatus::StaticallyCheckedDataTest => {
-            skipped = true;
-            skipped_reason = "statically_checked_data_test".to_string();
-        }
-        NodeStatus::NoOp => {
-            skipped = true;
-            skipped_reason = "no-op".to_string();
-        }
-    }
-
-    let resource_type = node.resource_type().as_static_ref().to_string();
-
-    let message = RunModel {
-        // REQUIRED invocation_id - globally unique identifier
-        invocation_id,
-        // REQUIRED  event_id - unique identifier for this event (uuid)
-        event_id: Uuid::new_v4().to_string(),
-        // Numerical index of the model being run in this invocation
-        index: 0,
-        // Total number of models being run in this invocation
-        total: 0,
-        // the time it took for a model to execute in seconds
-        execution_time: stat.get_duration().as_secs_f64(),
-        // success or failure status of that model's run
-        run_status: stat.result_status_string(),
-        // whether or not the model was skipped
-        run_skipped: skipped,
-        // the materialization strategy used for that model
-        model_materialization: node.materialized().to_string(),
-        // the incremental strategy used for that model (ex. append, merge, etc.)
-        model_incremental_strategy: maybe_incremental_strategy.unwrap_or_default(),
-        // unique identifier for the model
-        model_id: format!("{:x}", md5::compute(unique_id)),
-        // MD5 hash of the model's contents
-        hashed_contents,
-        // the language used to write the model (ex. sql, python)
-        language: node
-            .common()
-            .language
-            .clone()
-            .unwrap_or_else(|| "sql".to_string()),
-        // whether or not the model is in a group
-        has_group,
-        // whether or not the model is contract enforced
-        contract_enforced: is_contract_enforced,
-        // the access level of the model (ex. public, private, etc.)
-        access,
-        // whether or not the model is versioned
-        versioned: node.is_versioned(),
-        // A reason for why the model was skipped. cost_avoidance/upstream_failed
-        run_skipped_reason: skipped_reason,
-        // A globally unique ID that is emitted at each instance of an individual
-        run_model_id: Uuid::new_v4().to_string(),
-        //  enrichment - toggle enrichment of message by vortex
-        enrichment: None,
-        // The resource type of the node (model, test, etc.)
-        resource_type,
-        table_format: table_format.unwrap_or_default(),
-        catalog_name: catalog_name.unwrap_or_default(),
-        catalog_type: catalog_type.unwrap_or_default(),
-        common_context: None,
-        compute_mode,
-        rows_affected: execution_metrics.and_then(|m| m.rows_affected),
-        snapshot_strategy: snapshot_strategy.unwrap_or_default(),
-        bytes_processed: execution_metrics.and_then(|m| m.bytes_processed),
-        bytes_billed: execution_metrics.and_then(|m| m.bytes_billed),
-        slot_ms: execution_metrics.and_then(|m| m.slot_ms),
-    };
-
-    let _ = log_proto(message);
 }
 
 /// Emit ObservabilityMetric for private package resolution visibility (Datadog/Vortex).
@@ -436,6 +299,34 @@ pub fn package_install_event(invocation_id: String, name: String, version: Strin
         version,
         // This field is a toggle to enable enrichment of the message by the Vortex service.
         enrichment: None,
+        common_context: None,
+    };
+
+    let _ = log_proto(message);
+}
+
+/// Sends the flags that the Invocation span carries. Nothing is sent for an invocation that
+/// did not parse a command line, since its span has no flags.
+pub fn invocation_usage_event(invocation_id: String) {
+    let Some(flags) = with_invocation(|invocation| {
+        invocation
+            .flags
+            .iter()
+            .map(|flag| FlagUsage {
+                name: flag.name.clone(),
+                value: flag.value.clone(),
+                user_set: flag.user_set,
+            })
+            .collect::<Vec<_>>()
+    })
+    .filter(|flags| !flags.is_empty()) else {
+        return;
+    };
+
+    let message = InvocationUsage {
+        event_id: Uuid::new_v4().to_string(),
+        invocation_id,
+        flags,
         common_context: None,
     };
 

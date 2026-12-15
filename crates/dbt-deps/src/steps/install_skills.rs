@@ -7,8 +7,8 @@
 use std::path::Path;
 
 use dbt_common::{FsResult, stdfs};
-use dbt_schemas::schemas::packages::DbtPackagesLock;
 use dbt_schemas::schemas::project::DbtProject;
+use dbt_schemas_core::packages::DbtPackagesLock;
 use dbt_skills::{InstalledPackage, install_package_skills};
 
 /// What the skill install pass needs from the surrounding deps run.
@@ -75,7 +75,7 @@ fn installed_packages(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dbt_schemas::schemas::packages::{DbtPackageLock, HubPackageLock, PackageVersion};
+    use dbt_schemas_core::packages::{DbtPackageLock, HubPackageLock, PackageVersion};
 
     fn hub_lock(package: &str, name: &str) -> DbtPackageLock {
         DbtPackageLock::Hub(HubPackageLock {

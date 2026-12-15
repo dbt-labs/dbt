@@ -1,8 +1,8 @@
 //! Reference: dbt-adapters/src/dbt/adapters/contracts/relation.py
-use crate::dbt_types::RelationType;
-use crate::filter::{EMPTY_TABLE_MARKER, RunFilter};
 use crate::schemas::common::ResolvedQuoting;
 pub use crate::schemas::dbt_catalogs::TableFormat;
+use dbt_schemas_core::dbt_types::RelationType;
+use dbt_schemas_core::filter::{EMPTY_TABLE_MARKER, RunFilter};
 
 use chrono::format::SecondsFormat;
 use dbt_adapter_core::{AdapterType, quote_char};

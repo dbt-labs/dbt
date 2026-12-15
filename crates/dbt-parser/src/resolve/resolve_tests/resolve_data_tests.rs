@@ -11,6 +11,7 @@ use crate::resolve::primary_key_inference::infer_and_apply_primary_keys;
 use crate::resolve::properties_index::PropertiesEntry;
 use crate::resolve::properties_index::{IndexCtx, IndexedName, validate_resource_name};
 use crate::resolve::resolvable_node::{ResolvableNode, ResolveCtx};
+use crate::resolve::resolve_sources::source_unique_id;
 use crate::resolve::resolve_tests::persist_generic_data_tests::format_node_unique_id;
 use crate::resolve::resolve_utils::{
     RawProjectConfigsByAdapter, err_resource_name_has_spaces, resolve_node_quoting,
@@ -59,6 +60,7 @@ use dbt_schemas::schemas::common::normalize_sql;
 use dbt_schemas::schemas::nodes::DbtModel;
 use dbt_schemas::schemas::nodes::DbtSeed;
 use dbt_schemas::schemas::nodes::DbtSnapshot;
+use dbt_schemas::schemas::nodes::DbtSource;
 use dbt_schemas::schemas::nodes::TestMetadata;
 use dbt_schemas::schemas::project::DataTestConfig;
 use dbt_schemas::schemas::project::ResolvableConfig;
@@ -429,6 +431,7 @@ impl ResolvableNode for DataTests {
                 &ctx.disabled_nodes.models,
                 &ctx.nodes.seeds,
                 &ctx.nodes.snapshots,
+                &ctx.nodes.sources,
             )
             .instrument(span.clone())
             .await
@@ -468,6 +471,7 @@ pub async fn resolve_data_tests(
     disabled_models: &BTreeMap<String, Arc<DbtModel>>,
     seeds: &BTreeMap<String, Arc<DbtSeed>>,
     snapshots: &BTreeMap<String, Arc<DbtSnapshot>>,
+    sources: &BTreeMap<String, Arc<DbtSource>>,
 ) -> FsResult<(HashMap<String, Arc<DbtTest>>, HashMap<String, Arc<DbtTest>>)> {
     let mut nodes: HashMap<String, Arc<DbtTest>> = HashMap::new();
     let mut nodes_with_execute: HashMap<String, DbtTest> = HashMap::new();
@@ -516,7 +520,8 @@ pub async fn resolve_data_tests(
     )?;
 
     // A test runs where its subject runs, so an unset `+adapter` is inherited from the
-    // attached node. The renderer's pick is the test's adapter, so this is built on every target.
+    // attached node, or from the source it tests. The renderer's pick is the test's adapter, so
+    // this is built on every target.
     let inherited_adapter_of = |attached_node: &str| {
         models
             .get(attached_node)
@@ -529,7 +534,16 @@ pub async fn resolve_data_tests(
             .iter()
             .filter_map(|test_asset| {
                 let (_, attached_node) = test_subject_and_attached_node(test_asset);
-                let adapter = inherited_adapter_of(&attached_node?)?;
+                let adapter = match attached_node {
+                    Some(attached_node) => inherited_adapter_of(&attached_node)?,
+                    None => sources
+                        .get(&source_unique_id(
+                            &test_asset.dbt_asset.package_name,
+                            test_asset.source_name.as_deref()?,
+                            &test_asset.resource_name,
+                        ))?
+                        .node_adapter(),
+                };
                 Some((test_asset.dbt_asset.path.clone(), adapter))
             })
             .collect(),
@@ -715,7 +729,8 @@ pub async fn resolve_data_tests(
             .unzip();
         let attached_node = attached_node.flatten();
 
-        // An unset `+adapter` was inherited from `attached_node` through `adapter_hint`.
+        // An unset `+adapter` was inherited from `attached_node`, or the tested source, through
+        // `adapter_hint`.
         // `lake_compute` inherits like any other adapter: a test has no
         // materialization to bypass Jinja for, so it executes as a plain read
         // through the LakeCompute adapter (see `execute_test_on_compute_platform`

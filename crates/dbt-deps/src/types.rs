@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::{collections::HashMap, str::FromStr};
 
 use dbt_common::{ErrorCode, FsError, FsResult, err, fs_err};
-use dbt_schemas::schemas::packages::{
+use dbt_schemas_core::packages::{
     GitPackage, HubPackage, PackageVersion, PrivatePackage, PrivatePackageProvider, TarballPackage,
 };
 use dbt_yaml::Value as YmlValue;

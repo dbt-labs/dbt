@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use dbt_adapter::relation::RelationObject;
 use dbt_adapter_core::AdapterType;
-use dbt_schemas::dbt_types::RelationType;
+use dbt_schemas_core::dbt_types::RelationType;
 use minijinja::Value;
 
 use crate::macro_test_harness::{MacroTestHarness, resolved_quoting_for};
@@ -142,9 +142,9 @@ mod snowflake {
 
     use dbt_adapter::catalog_relation::CatalogRelation;
     use dbt_adapter::relation::{Relation, RelationObject};
-    use dbt_schemas::dbt_types::RelationType;
     use dbt_schemas::schemas::dbt_catalogs::CatalogType;
     use dbt_schemas::schemas::relations::base::{BaseRelation, TableFormat};
+    use dbt_schemas_core::dbt_types::RelationType;
 
     use crate::macro_test_harness::default_mock_config;
 

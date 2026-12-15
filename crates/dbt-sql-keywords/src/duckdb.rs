@@ -84,3 +84,83 @@ pub static RESERVED_KEYWORDS: &[&str] = &[
     "WINDOW",
     "WITH",
 ];
+
+/// DuckDB keywords that can be a bare function name, but not a bare column name.
+///
+/// Examples: `AUTHORIZATION`, `LIKE`, `MAP`, `STRUCT`, `JOIN`. DuckDB rejects
+/// `SELECT authorization AS y FROM t`, but accepts `map(...)` as a function call.
+///
+/// Source: https://github.com/duckdb/duckdb/blob/0929f580c838801485ac58864a232a58c63981a6/src/parser/peg/grammar/keywords/func_name_keyword.list
+pub static FUNC_NAME_KEYWORDS: &[&str] = &[
+    "ASOF",
+    "AT",
+    "AUTHORIZATION",
+    "BINARY",
+    "COLLATION",
+    "CONCURRENTLY",
+    "CROSS",
+    "FREEZE",
+    "FULL",
+    "GENERATED",
+    "GLOB",
+    "ILIKE",
+    "INNER",
+    "IS",
+    "ISNULL",
+    "JOIN",
+    "LEFT",
+    "LIKE",
+    "MAP",
+    "NATURAL",
+    "NOTNULL",
+    "OUTER",
+    "OVERLAPS",
+    "POSITIONAL",
+    "RIGHT",
+    "SIMILAR",
+    "STRUCT",
+    "TABLESAMPLE",
+    "VERBOSE",
+];
+
+/// DuckDB keywords that can be a bare type name, but not a bare column name.
+///
+/// Examples: `AUTHORIZATION`, `BINARY`, `TRY_CAST`, `ANTI`, `SEMI`. Most of them
+/// are also in [`FUNC_NAME_KEYWORDS`]. DuckDB calls the union of the two lists
+/// the `type_function` keyword category.
+///
+/// Source: https://github.com/duckdb/duckdb/blob/0929f580c838801485ac58864a232a58c63981a6/src/parser/peg/grammar/keywords/type_name_keyword.list
+pub static TYPE_NAME_KEYWORDS: &[&str] = &[
+    "ANTI",
+    "ASOF",
+    "AT",
+    "AUTHORIZATION",
+    "BINARY",
+    "BY",
+    "COLLATION",
+    "COLUMNS",
+    "CONCURRENTLY",
+    "CROSS",
+    "FREEZE",
+    "FULL",
+    "GLOB",
+    "ILIKE",
+    "INNER",
+    "IS",
+    "ISNULL",
+    "JOIN",
+    "LEFT",
+    "LIKE",
+    "NATURAL",
+    "NOTNULL",
+    "OUTER",
+    "OVERLAPS",
+    "POSITIONAL",
+    "RIGHT",
+    "SEMI",
+    "SIMILAR",
+    "TABLESAMPLE",
+    "TRY_CAST",
+    "UNPACK",
+    "VERBOSE",
+];

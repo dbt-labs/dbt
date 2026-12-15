@@ -242,6 +242,12 @@ pub enum NamedProbe {
     /// `<test-path>/fixtures` (e.g. `tests/dbt/fixtures/my_fixture.sql` with
     /// `test-paths: ["tests", "tests/dbt"]`). Counted once per file.
     NonSingularTestCollected = 3,
+    /// A source sets the `schema_origin` config key, in `dbt_project.yml`, on the source or
+    /// on the table. Counted once per source table whose merged config has the key.
+    SourceSchemaOriginConfig = 4,
+    /// A template reads `static_analysis` with `config.get` or `config.require` in the compile
+    /// or run phase. Counted once per call.
+    StaticAnalysisConfigRead = 5,
     /// Test-only probe for exercising emission and aggregation.
     #[cfg(test)]
     TestOnly = 65_534,
@@ -262,6 +268,8 @@ impl NamedProbe {
             Self::InternalMacroOverride => None,
             Self::LegacyGenericDirSkip => None,
             Self::NonSingularTestCollected => None,
+            Self::SourceSchemaOriginConfig => None,
+            Self::StaticAnalysisConfigRead => None,
             #[cfg(test)]
             Self::TestOnly => Some(const { TrackingIssue::new(1) }),
             #[cfg(test)]
@@ -631,6 +639,8 @@ mod tests {
                 ("internal_macro_override", 1),
                 ("legacy_generic_dir_skip", 2),
                 ("non_singular_test_collected", 3),
+                ("source_schema_origin_config", 4),
+                ("static_analysis_config_read", 5),
                 ("test_only", u16::MAX - 1),
                 ("test_only_other", u16::MAX)
             ]

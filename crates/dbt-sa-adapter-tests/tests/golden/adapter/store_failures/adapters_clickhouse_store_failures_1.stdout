@@ -1,6 +1,5 @@
    dbt-oss 
    Loading profiles.yml
-debug:warning=static analysis for adapter: ClickHouse is disabled
    Parsing models/one.yml
    Parsing models/one.sql
    Running ../scratch/target/run/store_failures/generic_tests/not_null_one_id.sql

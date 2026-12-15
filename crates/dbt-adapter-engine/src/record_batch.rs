@@ -94,14 +94,37 @@ impl RecordBatchExt for RecordBatch {
         // types). Normalize down to `Utf8` first so callers expecting
         // `StringArray` keep working regardless of which string
         // representation produced the result.
-        let normalized: ArrayRef = if std::any::TypeId::of::<T>()
-            == std::any::TypeId::of::<StringArray>()
+        //
+        // Likewise, the same catalog query can return a narrower integer from
+        // one driver than another (e.g. DuckDB INTEGER vs BIGINT over the
+        // MotherDuck endpoint), so widen to `Int64` for callers expecting
+        // `Int64Array`.
+        let wants = std::any::TypeId::of::<T>();
+        let target = if wants == std::any::TypeId::of::<StringArray>()
             && matches!(column.data_type(), DataType::Utf8View | DataType::LargeUtf8)
         {
-            cast_with_options(column.as_ref(), &DataType::Utf8, &CastOptions::default())
-                .map_err(|e| AdapterError::new(AdapterErrorKind::Internal, e.to_string()))?
+            Some(DataType::Utf8)
+        } else if wants == std::any::TypeId::of::<Int64Array>()
+            && matches!(
+                column.data_type(),
+                DataType::Int8
+                    | DataType::Int16
+                    | DataType::Int32
+                    | DataType::UInt8
+                    | DataType::UInt16
+                    | DataType::UInt32
+            )
+        {
+            Some(DataType::Int64)
         } else {
-            column.clone()
+            None
+        };
+        let normalized: ArrayRef = match target {
+            Some(data_type) => {
+                cast_with_options(column.as_ref(), &data_type, &CastOptions::default())
+                    .map_err(|e| AdapterError::new(AdapterErrorKind::Internal, e.to_string()))?
+            }
+            None => column.clone(),
         };
 
         Ok(normalized
@@ -325,6 +348,18 @@ mod tests {
         )
         .unwrap()
     });
+
+    #[test]
+    fn column_values_widens_narrow_integers_to_int64() {
+        let schema = Schema::new(vec![Field::new("index", DataType::Int32, false)]);
+        let batch = RecordBatch::try_new(
+            Arc::new(schema),
+            vec![Arc::new(Int32Array::from(vec![0, 1]))],
+        )
+        .unwrap();
+        let values: Int64Array = batch.column_values("index").unwrap();
+        assert_eq!(values.values(), &[0_i64, 1]);
+    }
 
     #[test]
     fn column_values_success() {

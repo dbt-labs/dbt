@@ -46,7 +46,6 @@ use dbt_schemas::schemas::common::Formats;
 use dbt_schemas::schemas::common::Given;
 use dbt_schemas::schemas::common::NodeDependsOn;
 use dbt_schemas::schemas::common::Rows;
-use dbt_schemas::schemas::packages::DeprecatedDbtPackageLock;
 use dbt_schemas::schemas::project::DbtProject;
 use dbt_schemas::schemas::project::InlineConfigAliasing;
 use dbt_schemas::schemas::project::ResolvableConfig;
@@ -62,6 +61,7 @@ use dbt_schemas::state::DbtPackage;
 use dbt_schemas::state::DbtRuntimeConfig;
 use dbt_schemas::state::NodeResolverTracker;
 use dbt_schemas::state::ResourcePathKind;
+use dbt_schemas_core::packages::DeprecatedDbtPackageLock;
 use dbt_yaml::Spanned;
 use dbt_yaml::Value as YmlValue;
 use serde_json::Value;
@@ -319,7 +319,8 @@ pub async fn resolve_unit_tests(
                     continue;
                 } else {
                     return err!(
-                        ErrorCode::InvalidConfig,
+                        code => ErrorCode::InvalidConfig,
+                        loc => input.span().clone(),
                         "Invalid given input: {}",
                         input.as_str()
                     );
@@ -364,6 +365,7 @@ pub async fn resolve_unit_tests(
                     &given_entry.fixture,
                     &given_entry.format,
                     &full_path,
+                    given_entry.input.span().clone(),
                 )?;
 
                 let rows = if given_entry.format == Formats::Dict
@@ -422,6 +424,8 @@ pub async fn resolve_unit_tests(
                 &unit_test.expect.fixture,
                 &unit_test.expect.format,
                 &full_path,
+                // `expect` has no spanned field; point at the unit test's `model:` key.
+                location.clone(),
             )?;
             let rows = read_fixture_rows(
                 arg,
@@ -611,13 +615,15 @@ fn check_fixture_resolved(
     fixture: &Option<String>,
     format: &Formats,
     full_path: &Option<String>,
+    location: impl Into<CodeLocationWithFile>,
 ) -> FsResult<()> {
     if let Some(fixture) = fixture
         && matches!(format, Formats::Csv | Formats::Sql)
         && full_path.is_none()
     {
         return err!(
-            ErrorCode::InvalidConfig,
+            code => ErrorCode::InvalidConfig,
+            loc => location,
             "Unit test '{}' {} references fixture '{}', but no matching {} fixture file was found",
             unit_test_name,
             context_label,

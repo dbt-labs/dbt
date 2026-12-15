@@ -2,7 +2,6 @@ use crate::cloud_http_client::{
     CloudAuthScheme, build_cloud_api_client as build_shared_cloud_api_client,
     build_private_api_url, build_retry_client,
 };
-use dbt_cloud_config::ResolvedCloudConfig;
 use dbt_common::constants::{
     DBT_CATALOG_JSON, DBT_DEFAULT_LOG_FILE_NAME, DBT_LOG_DIR_NAME, DBT_MANIFEST_JSON,
     DBT_SEMANTIC_MANIFEST_JSON, DBT_SOURCES_JSON,
@@ -12,6 +11,7 @@ use dbt_common::tracing::dbt_emit::{
     emit_debug_log_message, emit_info_progress_message, emit_warn_log_message,
 };
 use dbt_common::{ErrorCode, FsResult, fs_err, tokiofs};
+use dbt_schemas_core::dbt_cloud::ResolvedCloudConfig;
 use dbt_telemetry::ProgressMessage;
 use reqwest_middleware::ClientWithMiddleware;
 use std::io::{Cursor, Write};
@@ -607,7 +607,7 @@ fn emit_upload_failure_warning(error_code: ErrorCode, message: impl Into<String>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dbt_cloud_config::CloudCredentials;
+    use dbt_schemas_core::dbt_cloud::CloudCredentials;
     use tempfile::tempdir;
     use zip::ZipArchive;
 

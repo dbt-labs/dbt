@@ -3,7 +3,7 @@ use dbt_common::{
     constants::{DBT_DEPENDENCIES_YML, DBT_PACKAGES_YML},
     err, tokiofs,
 };
-use dbt_schemas::schemas::packages::DbtPackages;
+use dbt_schemas_core::packages::DbtPackages;
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug)]

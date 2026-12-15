@@ -18,9 +18,18 @@ import { DagBottomBar } from './DagBottomBar';
 import { DagGroupsView } from './DagGroupsView';
 import { DagHopBar } from './DagHopBar';
 import { DagMinimapPanel } from './DagMinimapPanel';
-import { DAG_NODE_TYPES } from './DagNode';
+import { DAG_NODE_TYPES, type DagNodeData } from './DagNode';
 
-interface BaseDagProps {
+export type DagHops = { upstream: number; downstream: number };
+
+/** The hop depths, for a caller that keeps them itself (for example across root
+ *  changes): both or neither. Without them, BaseDag owns the hops and resets them for
+ *  each new root. */
+type ControlledHops =
+  | { hops: DagHops; onHopsChange: (hops: DagHops) => void }
+  | { hops?: undefined; onHopsChange?: undefined };
+
+type BaseDagProps = ControlledHops & {
   rootUniqueId: string;
   /** Shown in the hop bar's path box for the whole-project view, which has no root
    *  node to print. */
@@ -38,7 +47,13 @@ interface BaseDagProps {
    *  (e.g. the small embedded preview); clicking a node still selects it
    *  (React Flow's own behavior, unchanged), it just doesn't open anything. */
   onNodeClick?: (uniqueId: string) => void;
-}
+  /** Double-clicking a canvas node bubbles here instead of zooming in. */
+  onNodeDoubleClick?: (uniqueId: string, data: DagNodeData) => void;
+  /** The canvas theme, for a host that themes the page itself. Without it, the
+   *  canvas follows the app theme (`useTheme`), which also sets the document's theme
+   *  class. */
+  colorMode?: 'light' | 'dark';
+};
 
 // const LINEAGE_DEPTH = 3;
 
@@ -88,7 +103,23 @@ interface BaseDagCanvasProps {
   topBarLeft?: ReactNode;
   onRecenter?: (uniqueId: string) => void;
   onNodeClick?: (uniqueId: string) => void;
+  onNodeDoubleClick?: (uniqueId: string, data: DagNodeData) => void;
   projectName?: string | null;
+  colorMode: 'light' | 'dark';
+}
+
+/** The canvas themed by the app theme. A separate component so a host-themed canvas
+ *  never calls `useTheme`, whose effect rewrites the document's theme class. */
+function AppThemedBaseDagCanvas(props: Omit<BaseDagCanvasProps, 'colorMode'>) {
+  // React Flow stamps `light` or `dark` on the canvas root for its own theming, and
+  // biga's tokens are scoped by those exact class names (`:root .light` / `:root .dark`
+  // in styles/tokens.css). So the canvas is a theme scope whether we want one or not,
+  // and leaving it on the default (`light`) re-themes every token inside it — a dark
+  // app would render a light node on a dark page. `colorMode="system"` is not an escape
+  // hatch either: it resolves to a class from the media query. Feed it the app's
+  // resolved theme instead.
+  const { resolved } = useTheme();
+  return <BaseDagCanvas {...props} colorMode={resolved} />;
 }
 
 function BaseDagCanvas({
@@ -99,7 +130,9 @@ function BaseDagCanvas({
   topBarLeft,
   onRecenter,
   onNodeClick,
+  onNodeDoubleClick,
   projectName,
+  colorMode,
 }: BaseDagCanvasProps) {
   const { nodes, edges, onNodesChange, onEdgesChange, onConnect } = useLineageFlow();
   const { status, error, rootUniqueId } = useLineageStatus();
@@ -127,14 +160,6 @@ function BaseDagCanvas({
     [onRecenter],
   );
   const fullscreenTarget = useRef<HTMLDivElement>(null);
-  // React Flow stamps `light` or `dark` on the canvas root for its own theming, and
-  // biga's tokens are scoped by those exact class names (`:root .light` / `:root .dark`
-  // in styles/tokens.css). So the canvas is a theme scope whether we want one or not,
-  // and leaving it on the default (`light`) re-themes every token inside it — a dark
-  // app would render a light node on a dark page. `colorMode="system"` is not an escape
-  // hatch either: it resolves to a class from the media query. Feed it the app's
-  // resolved theme instead.
-  const { resolved } = useTheme();
 
   // xyflow's own flat 0.1 until the graph-relative floor below computes its
   // first real value.
@@ -185,6 +210,12 @@ function BaseDagCanvas({
           onEdgesChange={onEdgesChange}
           onConnect={onConnect}
           onNodeClick={(_, node) => onNodeClick?.(node.id)}
+          onNodeDoubleClick={
+            onNodeDoubleClick &&
+            ((_, node) => onNodeDoubleClick(node.id, node.data as DagNodeData))
+          }
+          // A caller's double-click replaces React Flow's zoom-in.
+          zoomOnDoubleClick={!onNodeDoubleClick}
           // Single subscription point for the LOD compact state -- fires on every
           // pan/zoom frame, but setCompact no-ops unless the threshold is actually
           // crossed, so this doesn't re-render anything on most frames.
@@ -198,7 +229,7 @@ function BaseDagCanvas({
           maxZoom={2}
           defaultEdgeOptions={DEFAULT_EDGE_OPTIONS}
           nodeTypes={DAG_NODE_TYPES}
-          colorMode={resolved}
+          colorMode={colorMode}
           nodesConnectable={false}
           // Drag to untangle a busy graph. Positions live in view state only, so a
           // re-layout (new root, depth or selector change) puts nodes back.
@@ -271,6 +302,10 @@ export function BaseDag({
   topBarLeft,
   onRecenter,
   onNodeClick,
+  onNodeDoubleClick,
+  hops,
+  onHopsChange,
+  colorMode,
 }: BaseDagProps) {
   const [upstreamHops, setUpstreamHops] = useState(defaultHops(rootUniqueId).upstream);
   const [downstreamHops, setDownstreamHops] = useState(
@@ -295,17 +330,25 @@ export function BaseDag({
     setUpstreamHops(defaultHops(rootUniqueId).upstream);
     setDownstreamHops(defaultHops(rootUniqueId).downstream);
   }
-  useHydrateLineageStore(rootUniqueId, upstreamHops, downstreamHops);
-  return (
-    <BaseDagCanvas
-      upstreamHops={upstreamHops}
-      downstreamHops={downstreamHops}
-      onUpstreamChange={setUpstreamHops}
-      onDownstreamChange={setDownstreamHops}
-      topBarLeft={topBarLeft}
-      onRecenter={onRecenter}
-      onNodeClick={onNodeClick}
-      projectName={projectName}
-    />
+  const upstream = hops?.upstream ?? upstreamHops;
+  const downstream = hops?.downstream ?? downstreamHops;
+  useHydrateLineageStore(rootUniqueId, upstream, downstream);
+  const canvas = {
+    upstreamHops: upstream,
+    downstreamHops: downstream,
+    onUpstreamChange: (next: number) =>
+      hops ? onHopsChange({ ...hops, upstream: next }) : setUpstreamHops(next),
+    onDownstreamChange: (next: number) =>
+      hops ? onHopsChange({ ...hops, downstream: next }) : setDownstreamHops(next),
+    topBarLeft,
+    onRecenter,
+    onNodeClick,
+    onNodeDoubleClick,
+    projectName,
+  };
+  return colorMode ? (
+    <BaseDagCanvas {...canvas} colorMode={colorMode} />
+  ) : (
+    <AppThemedBaseDagCanvas {...canvas} />
   );
 }

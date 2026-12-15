@@ -164,17 +164,29 @@ fn read_epoch(path: &Path) -> Result<(SchemaRef, Vec<RecordBatch>), IndexError> 
     Ok((schema, batches))
 }
 
-/// Writes `batches` to a file of its own in `dir`, named for this process and moment so that
-/// writers at once never share one, and returns its path.
+/// A path in `dir` for a file that is not an epoch yet. No two calls in a process give the
+/// same one, and no two processes do: it is named for the process, the moment, and the
+/// number of the call. The moment alone does not tell two calls apart: a clock that ticks in
+/// microseconds gives two appends of one task the same one.
+fn tmp_path(dir: &Path, moment: std::time::SystemTime) -> PathBuf {
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = moment
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    dir.join(format!(
+        ".{}.{nanos}.{call}.parquet.tmp",
+        std::process::id()
+    ))
+}
+
+/// Writes `batches` to a file of its own in `dir` ([`tmp_path`]), and returns its path.
 fn write_tmp(
     dir: &Path,
     schema: &SchemaRef,
     batches: impl Iterator<Item = RecordBatch>,
 ) -> Result<PathBuf, IndexError> {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_nanos());
-    let tmp = dir.join(format!(".{}.{nanos}.parquet.tmp", std::process::id()));
+    let tmp = tmp_path(dir, std::time::SystemTime::now());
     let error =
         |e: &dyn std::fmt::Display| IndexError::Other(format!("epoch {}: {e}", tmp.display()));
     let props = WriterProperties::builder()
@@ -182,12 +194,14 @@ fn write_tmp(
             ZstdLevel::try_new(1).map_err(|e| error(&e))?,
         ))
         .build();
-    let mut writer = ArrowWriter::try_new(
-        std::fs::File::create(&tmp)?,
-        Arc::clone(schema),
-        Some(props),
-    )
-    .map_err(|e| error(&e))?;
+    // A file that is there is another writer's, or one that a process of the same id left:
+    // never written into.
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    let mut writer =
+        ArrowWriter::try_new(file, Arc::clone(schema), Some(props)).map_err(|e| error(&e))?;
     for batch in batches {
         writer.write(&batch).map_err(|e| error(&e))?;
     }
@@ -198,6 +212,15 @@ fn write_tmp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two files written at one moment, as a clock that ticks in microseconds gives them, do
+    /// not share a path.
+    #[test]
+    fn two_files_of_one_moment_have_their_own_paths() {
+        let dir = PathBuf::from("epochs");
+        let moment = std::time::UNIX_EPOCH + std::time::Duration::from_micros(1_700_000_000);
+        assert_ne!(tmp_path(&dir, moment), tmp_path(&dir, moment));
+    }
 
     #[test]
     fn existing_epochs_empty_on_missing_dir() {

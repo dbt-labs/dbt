@@ -20,11 +20,11 @@ use dbt_common::cancellation::Cancellable;
 use dbt_common::cancellation::CancellationToken;
 use dbt_common::tracing::dbt_emit::emit_warn_log_message;
 use dbt_frontend_common::{Dialect, FullyQualifiedName};
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::legacy_catalog::{
     CatalogNodeStats, CatalogTable, ColumnMetadata, TableMetadata,
 };
 use dbt_schemas::schemas::relations::base::{BaseRelation, RelationPattern};
+use dbt_schemas_core::dbt_types::RelationType;
 use indexmap::IndexMap;
 use minijinja::value::Object;
 use minijinja::{State, Value};
@@ -2269,9 +2269,9 @@ mod tests {
     }
     use crate::relation::Relation;
     use crate::stmt_splitter::{DefaultStmtSplitter, StmtSplitter};
-    use dbt_schemas::dbt_types::RelationType;
     use dbt_schemas::schemas::common::ResolvedQuoting;
     use dbt_schemas::schemas::relations::base::{BaseRelation, Policy};
+    use dbt_schemas_core::dbt_types::RelationType;
     use std::sync::Arc;
 
     // Helper function to create a test relation with specific quoting policies

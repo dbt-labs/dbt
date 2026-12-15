@@ -69,13 +69,26 @@ pub fn generate(metadata_dir: &Path) -> Result<Generated, IndexError> {
 
 /// [`generate`], with each latest-row lookup computed where `lookup` says.
 pub fn generate_with(metadata_dir: &Path, lookup: LatestLookup) -> Result<Generated, IndexError> {
-    generate_columns(metadata_dir, lookup, |_| None)
+    generate_with_render_traces(
+        metadata_dir,
+        lookup,
+        dbt_flags::WRITE_RENDER_TRACE.enabled(),
+    )
+}
+
+pub(super) fn generate_with_render_traces(
+    metadata_dir: &Path,
+    lookup: LatestLookup,
+    include_render_traces: bool,
+) -> Result<Generated, IndexError> {
+    generate_columns(metadata_dir, lookup, include_render_traces, |_| None)
 }
 
 /// [`generate_with`], with a table's view narrowed to the columns `only` returns for it.
 fn generate_columns(
     metadata_dir: &Path,
     lookup: LatestLookup,
+    include_render_traces: bool,
     only: impl Fn(&TableSpec) -> Option<&'static [&'static str]>,
 ) -> Result<Generated, IndexError> {
     let metadata_dir = &std::path::absolute(metadata_dir)
@@ -100,7 +113,9 @@ fn generate_columns(
     // Epoch relations first: the public views select from them by name.
     let mut present: Vec<&'static str> = Vec::new();
     for rel in EPOCH_RELATIONS {
-        if !rel.has_files(metadata_dir) {
+        if (rel.view == "epoch_render_traces" && !include_render_traces)
+            || !rel.has_files(metadata_dir)
+        {
             continue;
         }
         for stmt in rel.create_sql(metadata_dir, lookup) {
@@ -162,7 +177,7 @@ fn generate_columns(
 /// latter being the one `dbt show --info` executes: the empty stand-ins it adds are right for
 /// a query, whose answer is "no rows", and wrong for a check, whose zero rows *are* the pass.
 pub fn parse_safe_statements(metadata_dir: &Path) -> Result<Vec<String>, IndexError> {
-    let generated = generate_columns(metadata_dir, LatestLookup::Inline, |spec| {
+    let generated = generate_columns(metadata_dir, LatestLookup::Inline, false, |spec| {
         super::parse_safe::VIEWS
             .iter()
             .find(|v| spec.qualified_name() == format!("dbt.{}", v.name))
@@ -315,13 +330,20 @@ pub(crate) fn duckdb_type(ty: &DataType) -> Result<String, IndexError> {
         DataType::Timestamp(TimeUnit::Microsecond, Some(_)) => "TIMESTAMP WITH TIME ZONE".into(),
         DataType::Timestamp(TimeUnit::Microsecond, None) => "TIMESTAMP".into(),
         DataType::List(f) | DataType::LargeList(f) => format!("{}[]", duckdb_type(f.data_type())?),
-        DataType::Struct(fields) => {
-            let fields = fields
+        DataType::Struct(fields) => format!(
+            "STRUCT({})",
+            fields
                 .iter()
-                .map(|f| Ok(format!("\"{}\" {}", f.name(), duckdb_type(f.data_type())?)))
-                .collect::<Result<Vec<_>, IndexError>>()?;
-            format!("STRUCT({})", fields.join(", "))
-        }
+                .map(|field| {
+                    Ok(format!(
+                        "\"{}\" {}",
+                        field.name().replace('"', "\"\""),
+                        duckdb_type(field.data_type())?
+                    ))
+                })
+                .collect::<Result<Vec<_>, IndexError>>()?
+                .join(", ")
+        ),
         other => {
             return Err(IndexError::Other(format!(
                 "epoch views: no DuckDB type for Arrow type {other:?}"

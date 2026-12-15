@@ -1,3 +1,4 @@
+use crate::schemas::common::StaticAnalysisConfig;
 use dbt_adapter_core::AdapterType;
 use dbt_common::io_args::StaticAnalysisKind;
 use dbt_common::serde_utils::Omissible;
@@ -31,6 +32,9 @@ use dbt_proc_macros::DefaultTo;
 // NOTE: No #[skip_serializing_none] - we handle None serialization in serialize_with_mode
 #[derive(Deserialize, Serialize, Debug, Clone, DbtSchema)]
 pub struct ProjectSourceConfig {
+    #[serde(rename = "+adapter")]
+    #[schemars(with = "Option<String>")]
+    pub adapter: Option<AdapterType>,
     #[serde(default, rename = "+enabled", deserialize_with = "bool_or_string_bool")]
     pub enabled: Option<bool>,
     #[serde(
@@ -51,6 +55,8 @@ pub struct ProjectSourceConfig {
     pub loaded_at_field: Option<String>,
     #[serde(rename = "+static_analysis")]
     pub static_analysis: Option<Spanned<StaticAnalysisKind>>,
+    #[serde(rename = "+static_analysis_config")]
+    pub static_analysis_config: Option<StaticAnalysisConfig>,
 
     // BigQuery specific fields
     #[serde(rename = "+partition_by")]
@@ -227,7 +233,8 @@ pub struct ProjectSourceConfig {
     #[serde(rename = "+schedule")]
     pub schedule: Option<Schedule>,
 
-    /// Specifies where the schema metadata originates: 'remote' (default) or 'local'
+    /// Deprecated: use `+static_analysis_config: {schema_origin: ...}`. Specifies where the
+    /// schema metadata originates: 'remote' (default) or 'local'
     #[serde(rename = "+schema_origin")]
     pub schema_origin: Option<SchemaOrigin>,
     /// Schema synchronization configuration
@@ -248,7 +255,8 @@ impl TypedRecursiveConfig for ProjectSourceConfig {
     }
 
     fn has_set_fields(&self) -> bool {
-        self.enabled.is_some()
+        self.adapter.is_some()
+            || self.enabled.is_some()
             || self.event_time.is_some()
             || self.meta.is_some()
             || self.freshness.is_present()
@@ -256,6 +264,7 @@ impl TypedRecursiveConfig for ProjectSourceConfig {
             || self.loaded_at_query.is_some()
             || self.loaded_at_field.is_some()
             || self.static_analysis.is_some()
+            || self.static_analysis_config.is_some()
             || self.partition_by.is_some()
             || self.cluster_by.is_some()
             || self.hours_to_expiration.is_present()
@@ -317,6 +326,10 @@ impl TypedRecursiveConfig for ProjectSourceConfig {
     Resolvable, DefaultTo, Deserialize, Serialize, Debug, Clone, Default, PartialEq, DbtSchema,
 )]
 pub struct SourceConfig {
+    // Never serialized: `ManifestSource.config` is this struct, and the manifest has no `adapter`.
+    #[serde(skip_serializing, default)]
+    #[schemars(with = "Option<String>")]
+    pub adapter: Option<AdapterType>,
     #[resolved(promote, method = get_enabled_with_default)]
     #[serde(default, deserialize_with = "bool_or_string_bool")]
     pub enabled: Option<bool>,
@@ -332,8 +345,14 @@ pub struct SourceConfig {
     pub loaded_at_query: Verbatim<Option<String>>,
     #[resolved(promote, expect = "static_analysis set by apply_resolve_defaults")]
     pub static_analysis: Option<Spanned<StaticAnalysisKind>>,
-    /// Specifies where the schema metadata originates: 'remote' (default) or 'local'
-    #[resolved(promote)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub static_analysis_config: Option<StaticAnalysisConfig>,
+    /// Deprecated: use `static_analysis_config: {schema_origin: ...}`. Specifies where the
+    /// schema metadata originates: 'remote' (default) or 'local'
+    // Before `finalize`, set only when a config layer writes this key. The
+    // resolved config always has it, as the origin the source resolved to
+    // from either key.
+    #[resolved(promote, method = resolved_schema_origin)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schema_origin: Option<SchemaOrigin>,
     /// Schema synchronization configuration
@@ -351,6 +370,7 @@ pub struct SourceConfig {
 impl From<ProjectSourceConfig> for SourceConfig {
     fn from(config: ProjectSourceConfig) -> Self {
         Self {
+            adapter: config.adapter,
             enabled: config.enabled,
             event_time: config.event_time,
             meta: config.meta,
@@ -359,6 +379,7 @@ impl From<ProjectSourceConfig> for SourceConfig {
             loaded_at_field: config.loaded_at_field,
             loaded_at_query: config.loaded_at_query,
             static_analysis: config.static_analysis,
+            static_analysis_config: config.static_analysis_config,
             schema_origin: config.schema_origin,
             sync: config.sync,
             external_location: config.external_location,
@@ -515,6 +536,7 @@ impl From<SourceConfig> for ProjectSourceConfig {
     fn from(config: SourceConfig) -> Self {
         let warehouse_specific = config.__warehouse_specific_config__.into_inner();
         Self {
+            adapter: config.adapter,
             enabled: config.enabled,
             event_time: config.event_time,
             meta: config.meta,
@@ -523,6 +545,7 @@ impl From<SourceConfig> for ProjectSourceConfig {
             loaded_at_field: config.loaded_at_field,
             loaded_at_query: config.loaded_at_query,
             static_analysis: config.static_analysis,
+            static_analysis_config: config.static_analysis_config,
             schema_origin: config.schema_origin,
             sync: config.sync,
             external_location: config.external_location,
@@ -597,6 +620,10 @@ impl ResolvableConfig<SourceConfig> for SourceConfig {
         self.enabled.unwrap_or(true)
     }
 
+    fn get_adapter(&self) -> Option<AdapterType> {
+        self.adapter
+    }
+
     fn disable(&mut self) {
         self.enabled = Some(false);
     }
@@ -607,6 +634,9 @@ impl ResolvableConfig<SourceConfig> for SourceConfig {
         &mut self,
         (static_analysis, sync): (StaticAnalysisKind, Option<SyncConfig>),
     ) {
+        // The config is fully merged here, so this covers the least specific
+        // layer, which `default_to` never sees as `self`.
+        self.adopt_deprecated_schema_origin();
         if self.static_analysis.is_none() {
             self.static_analysis = Some(Spanned::new(static_analysis));
         }
@@ -620,6 +650,11 @@ impl ResolvableConfig<SourceConfig> for SourceConfig {
     }
 
     fn default_to(&mut self, parent: &SourceConfig) {
+        // Before this config takes anything from a less specific one, the
+        // origin it sets with the deprecated key becomes its
+        // `static_analysis_config.schema_origin`. So the most specific layer
+        // that sets an origin wins, whichever key it and the others use.
+        self.adopt_deprecated_schema_origin();
         self.default_to_fields(parent);
     }
 
@@ -635,6 +670,40 @@ impl ConfigKeys for SourceConfig {
     // extracting field names via serialization automatically
 }
 
+impl SourceConfig {
+    /// Copies the deprecated `schema_origin` key into
+    /// `static_analysis_config.schema_origin` when that key sets no origin.
+    ///
+    /// A source has two keys for its origin. Every reader uses
+    /// `static_analysis_config`, as for the other node types.
+    ///
+    /// One config block must not set both keys: resolving the sources of a
+    /// project rejects such a block before it is merged. A config that gets
+    /// here with both keeps `static_analysis_config`.
+    fn adopt_deprecated_schema_origin(&mut self) {
+        let Some(origin) = self.schema_origin else {
+            return;
+        };
+        let config = self.static_analysis_config.get_or_insert_default();
+        if config.schema_origin.is_none() {
+            config.schema_origin = Some(Spanned::new(origin));
+        }
+    }
+
+    /// The origin of the source: the one in `static_analysis_config`, else
+    /// the deprecated `schema_origin` key, else `remote`.
+    ///
+    /// The deprecated key is read here for a config that did not go through
+    /// the merge, for example one from a manifest that an older version wrote.
+    pub fn resolved_schema_origin(&self) -> SchemaOrigin {
+        self.static_analysis_config
+            .as_ref()
+            .and_then(StaticAnalysisConfig::schema_origin)
+            .or(self.schema_origin)
+            .unwrap_or_default()
+    }
+}
+
 impl crate::schemas::project::configs::warehouse_scope::WarehouseConfigResource for SourceConfig {
     const NODE_TYPE: dbt_telemetry::NodeType = dbt_telemetry::NodeType::Source;
 }
@@ -642,10 +711,156 @@ impl crate::schemas::project::configs::warehouse_scope::WarehouseConfigResource 
 #[cfg(test)]
 mod tests {
     use super::SourceConfig;
+    use crate::schemas::common::{SchemaOrigin, StaticAnalysisConfig};
+    use crate::schemas::project::ResolvableConfig;
     use crate::schemas::project::configs::warehouse_config_test_support::{
         assert_warehouse_config_allocates_only_when_set, typed_from_yaml,
     };
+    use dbt_common::io_args::StaticAnalysisKind;
     use dbt_common::serde_utils::Omissible;
+    use dbt_yaml::Spanned;
+
+    /// A layer that sets the origin with the deprecated `schema_origin` key.
+    fn with_deprecated_key(origin: SchemaOrigin) -> SourceConfig {
+        SourceConfig {
+            schema_origin: Some(origin),
+            ..Default::default()
+        }
+    }
+
+    /// A layer that sets the origin in `static_analysis_config`.
+    fn with_static_analysis_config(origin: SchemaOrigin) -> SourceConfig {
+        SourceConfig {
+            static_analysis_config: Some(StaticAnalysisConfig {
+                schema_origin: Some(Spanned::new(origin)),
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// `layers` from the most specific to the least, merged and resolved as
+    /// the config resolver does it.
+    fn merged(layers: Vec<SourceConfig>) -> SourceConfig {
+        let mut layers = layers.into_iter();
+        let mut config = layers.next().expect("at least one layer");
+        for parent in layers {
+            config.default_to(&parent);
+        }
+        config.apply_resolve_defaults((StaticAnalysisKind::Baseline, None));
+        config
+    }
+
+    /// The origin that every reader uses: the one in `static_analysis_config`.
+    fn origin_of(config: &SourceConfig) -> Option<SchemaOrigin> {
+        config
+            .static_analysis_config
+            .as_ref()
+            .and_then(StaticAnalysisConfig::schema_origin)
+    }
+
+    #[test]
+    fn a_source_that_sets_no_origin_gains_neither_key() {
+        let config = merged(vec![SourceConfig::default(), SourceConfig::default()]);
+        assert_eq!(config.schema_origin, None);
+        assert_eq!(config.static_analysis_config, None);
+        assert_eq!(config.resolved_schema_origin(), SchemaOrigin::Remote);
+        assert_eq!(config.finalize().schema_origin, SchemaOrigin::Remote);
+    }
+
+    #[test]
+    fn either_key_sets_the_schema_origin() {
+        use SchemaOrigin::Local;
+        for layer in [with_deprecated_key, with_static_analysis_config] {
+            // As the only layer, and as the least specific of two.
+            for layers in [
+                vec![layer(Local)],
+                vec![SourceConfig::default(), layer(Local)],
+            ] {
+                let config = merged(layers);
+                assert_eq!(origin_of(&config), Some(Local));
+                assert_eq!(config.finalize().schema_origin, Local);
+            }
+        }
+    }
+
+    /// The most specific layer that sets an origin wins, whichever key it and
+    /// the less specific layers use.
+    #[test]
+    fn the_most_specific_layer_wins_with_either_key() {
+        use SchemaOrigin::{Local, Remote};
+        type Layer = fn(SchemaOrigin) -> SourceConfig;
+        let keys: [Layer; 2] = [with_deprecated_key, with_static_analysis_config];
+        for table in keys {
+            for source in keys {
+                assert_eq!(
+                    origin_of(&merged(vec![table(Remote), source(Local)])),
+                    Some(Remote)
+                );
+                assert_eq!(
+                    origin_of(&merged(vec![table(Local), source(Remote)])),
+                    Some(Local)
+                );
+                for project in keys {
+                    // A layer that sets neither key lets the next one through.
+                    assert_eq!(
+                        origin_of(&merged(vec![
+                            SourceConfig::default(),
+                            source(Local),
+                            project(Remote),
+                        ])),
+                        Some(Local)
+                    );
+                    assert_eq!(
+                        origin_of(&merged(vec![
+                            table(Remote),
+                            SourceConfig::default(),
+                            project(Local),
+                        ])),
+                        Some(Remote)
+                    );
+                }
+            }
+        }
+    }
+
+    /// The merge keeps `static_analysis_config` for a layer with both keys.
+    /// A project cannot have such a layer: resolving its sources rejects it.
+    #[test]
+    fn static_analysis_config_wins_over_the_deprecated_key_in_one_layer() {
+        use SchemaOrigin::{Local, Remote};
+        let both = SourceConfig {
+            schema_origin: Some(Local),
+            ..with_static_analysis_config(Remote)
+        };
+        let config = merged(vec![both]);
+        assert_eq!(origin_of(&config), Some(Remote));
+        assert_eq!(config.finalize().schema_origin, Remote);
+    }
+
+    /// Before `finalize`, the deprecated key is set only where a layer wrote
+    /// it. The warning and the usage probe both read that.
+    #[test]
+    fn the_deprecated_key_is_set_only_where_a_layer_wrote_it() {
+        use SchemaOrigin::Local;
+        let new_key_only = merged(vec![
+            SourceConfig::default(),
+            with_static_analysis_config(Local),
+        ]);
+        assert_eq!(new_key_only.schema_origin, None);
+        // The resolved config says the origin all the same.
+        assert_eq!(new_key_only.finalize().schema_origin, Local);
+
+        let old_key = merged(vec![SourceConfig::default(), with_deprecated_key(Local)]);
+        assert_eq!(old_key.schema_origin, Some(Local));
+    }
+
+    /// A config that did not go through the merge, as in a manifest that an
+    /// older version wrote, has only the deprecated key.
+    #[test]
+    fn a_config_with_only_the_deprecated_key_resolves_to_it() {
+        let config = with_deprecated_key(SchemaOrigin::Local);
+        assert_eq!(config.resolved_schema_origin(), SchemaOrigin::Local);
+    }
 
     #[test]
     fn test_source_config_freshness_loaded_at_field_parses() {
@@ -687,6 +902,45 @@ __warehouse_specific_config__: {}
             freshness.loaded_at_query.as_deref(),
             Some("select max(loaded_at) from {{ source('raw', 'events') }}")
         );
+    }
+
+    #[test]
+    fn source_config_adapter_parses_and_is_not_serialized() {
+        use super::ProjectSourceConfig;
+        use dbt_adapter_core::AdapterType;
+
+        let project_config: ProjectSourceConfig = dbt_yaml::from_str(
+            r#"
++adapter: bigquery
+__additional_properties__: {}
+"#,
+        )
+        .unwrap();
+        assert_eq!(project_config.adapter, Some(AdapterType::Bigquery));
+        let from_project: SourceConfig = project_config.into();
+        assert_eq!(from_project.adapter, Some(AdapterType::Bigquery));
+
+        let config: SourceConfig = dbt_yaml::from_str(
+            r#"
+adapter: databricks
+__warehouse_specific_config__: {}
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.adapter, Some(AdapterType::Databricks));
+
+        let err = dbt_yaml::from_str::<ProjectSourceConfig>(
+            r#"
++adapter: compute
+__additional_properties__: {}
+"#,
+        )
+        .expect_err("`compute` is not an adapter type");
+        assert!(format!("{err}").contains("compute"), "{err}");
+
+        // `ManifestSource.config` is this struct, and the manifest has no `config.adapter`.
+        let json = serde_json::to_value(&config).unwrap();
+        assert!(json.get("adapter").is_none(), "{json}");
     }
 
     #[test]

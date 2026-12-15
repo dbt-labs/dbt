@@ -8,6 +8,7 @@ use crate::microbatch::{BatchContext, MicrobatchBuilder};
 use crate::runnable::cache::cache_materialization_return_value;
 use crate::runnable::microbatch::{build_event_time_mapping, is_incremental};
 use chrono::{DateTime, Utc};
+use dbt_adapter::behavior::supports_concurrent_microbatch;
 use dbt_adapter_core::AdapterType;
 use dbt_common::FsResult;
 use dbt_common::stats::NodeStatus;
@@ -16,10 +17,10 @@ use dbt_common::tracing::span_info::{
 };
 use dbt_common::{ErrorCode, create_info_span, fs_err};
 use dbt_jinja_utils::phases::run::{build_run_node_context_from_arc, reset_result_store};
-use dbt_schemas::filter::RunFilter;
 use dbt_schemas::schemas::DbtModel;
 use dbt_schemas::schemas::common::{DbtBatchSize, DbtIncrementalStrategy, DbtMaterialization};
 use dbt_schemas::schemas::{InternalDbtNode, InternalDbtNodeAttributes};
+use dbt_schemas_core::filter::RunFilter;
 use dbt_tasks_core::context::{TaskRunnerCtx, record_microbatch_metrics};
 use dbt_telemetry::{
     ExecutionPhase, MicrobatchBatchSize, MicrobatchEvaluated, NodeEvaluated, NodeEvent,
@@ -143,7 +144,9 @@ pub async fn prepare_microbatch_batches(
     );
 
     // Group batches: [[first], [mid1, mid2, ...], [last]]
-    let concurrent = model.deprecated_config.concurrent_batches.unwrap_or(false);
+    let adapter = ctx.adapter_for(model)?;
+    let concurrent = model.deprecated_config.concurrent_batches.unwrap_or(false)
+        && supports_concurrent_microbatch(model.node_adapter(), adapter.engine().behavior());
     let groups: Vec<Vec<MicrobatchExecUnit>> = batches
         .chunk_by(|l, r| !l.is_first() && !r.is_last() && concurrent)
         .map(|group| {
@@ -466,8 +469,8 @@ pub fn execute_model_remote(
 mod tests {
     use super::*;
     use chrono::NaiveDate;
-    use dbt_schemas::filter::Sample;
     use dbt_schemas::schemas::common::DbtBatchSize;
+    use dbt_schemas_core::filter::Sample;
 
     fn dt(year: i32, month: u32, day: u32) -> DateTime<Utc> {
         DateTime::<Utc>::from_naive_utc_and_offset(

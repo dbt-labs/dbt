@@ -8,7 +8,7 @@ mod tests {
 
     use crossbeam_queue::SegQueue;
     use dbt_common::collections::SccHashMap;
-    use dbt_schemas::schemas::{CloudCredentials, ResolvedCloudConfig};
+    use dbt_schemas_core::dbt_cloud::{CloudCredentials, ResolvedCloudConfig};
     use dbt_state::node_session::{Acquired, Contention, NodeCacheSession};
     use dbt_state::task_cache::{TaskCache, TaskState, TaskValue};
     use dbt_state::task_cache_noop::TaskCacheNoop;

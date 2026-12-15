@@ -42,6 +42,8 @@ pub(crate) mod resolve_sources;
 pub(crate) mod resolve_tests;
 /// Shared utilities for resolve passes
 pub(crate) mod resolve_utils;
+/// Checks on the schema origin of a model or a snapshot
+pub(crate) mod schema_origin;
 /// Functions for validating metrics
 pub(crate) mod validate_metrics;
 /// Functions for validating models

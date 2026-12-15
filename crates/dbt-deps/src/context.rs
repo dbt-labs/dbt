@@ -4,8 +4,8 @@ use std::sync::Arc;
 use dbt_common::cancellation::{CancellationToken, CancelledError};
 use dbt_common::io_args::IoArgs;
 use dbt_jinja_utils::jinja_environment::JinjaEnv;
-use dbt_schemas::schemas::ResolvedCloudConfig;
-use dbt_schemas::schemas::packages::DbtPackagesLock;
+use dbt_schemas_core::dbt_cloud::ResolvedCloudConfig;
+use dbt_schemas_core::packages::DbtPackagesLock;
 
 use crate::git_client::GitClientContext;
 use crate::hub_client::{DBT_HUB_URL, HubClient};

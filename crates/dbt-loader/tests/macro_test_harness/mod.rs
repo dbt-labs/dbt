@@ -56,7 +56,6 @@ use dbt_jinja_utils::mock_object::MockJinjaObject;
 use dbt_jinja_utils::{JinjaEnvBuilder, MacroUnitsWrapper};
 use dbt_loader::construct_internal_packages;
 use dbt_parser::resolve::resolve_macros::resolve_macros;
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::common::ResolvedQuoting;
 use dbt_schemas::schemas::macros::build_macro_units;
 use dbt_schemas::schemas::relations::base::BaseRelation;
@@ -64,6 +63,7 @@ use dbt_schemas::schemas::relations::{
     DEFAULT_RESOLVED_QUOTING, SNOWFLAKE_RESOLVED_QUOTING, default_dbt_quoting_for,
 };
 use dbt_schemas::state::DbtAsset;
+use dbt_schemas_core::dbt_types::RelationType;
 use minijinja::Value;
 use minijinja::dispatch_object::{DispatchObject, THREAD_LOCAL_DEPENDENCIES};
 use minijinja::machinery::Span;
@@ -187,6 +187,17 @@ pub fn assert_executed_contains(mock: &MockJinjaObject, substring: &str) {
         sqls.iter()
             .any(|s| s.to_lowercase().contains(&substring.to_lowercase())),
         "Expected at least one SQL containing '{substring}', got: {sqls:?}",
+    );
+}
+
+/// Assert that no SQL sent to `adapter.execute()` contains the given substring
+/// (case insensitive).
+pub fn assert_not_executed_contains(mock: &MockJinjaObject, substring: &str) {
+    let sqls = executed_sql(mock);
+    assert!(
+        sqls.iter()
+            .all(|s| !s.to_lowercase().contains(&substring.to_lowercase())),
+        "Expected no SQL containing '{substring}', got: {sqls:?}",
     );
 }
 

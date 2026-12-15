@@ -23,6 +23,7 @@ dbt-jinja-utils = { workspace = true }
 dbt-loader = { workspace = true }
 dbt-profile-schemas = { workspace = true }
 dbt-schemas = { workspace = true }
+dbt-schemas-core = { workspace = true }
 
 dialoguer = { workspace = true }
 dirs = { workspace = true }

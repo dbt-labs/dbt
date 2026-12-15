@@ -12,4 +12,7 @@ message ValidateClientVersionRequest {
 
 message ValidateClientVersionResponse {
   bool is_supported = 1;
+
+  /* Messages for the client to show the user, eg that it should be upgraded */
+  repeated string warnings = 2;
 }

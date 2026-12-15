@@ -17,7 +17,8 @@ use crate::schemas::{
     },
 };
 
-use super::{DbtSelector, ManifestGroup};
+use super::ManifestGroup;
+use dbt_schemas_core::manifest::selector::DbtSelector;
 
 struct StreamingYamlMap<'a, T> {
     map: &'a BTreeMap<String, T>,

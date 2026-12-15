@@ -6,7 +6,6 @@ use dbt_common::{
     cancellation::CancellationToken,
     fs_err,
     io_args::LocalExecutionBackendKind,
-    io_utils::{CSV_EXT, SQL_EXT},
     node_selector::{IndirectSelection, MethodName, SelectExpression, SelectionCriteria},
     tracing::emit::create_info_span,
     tracing::span_info::SpanStatusRecorder as _,
@@ -29,7 +28,7 @@ use dbt_schemas::{
         profiles::Execute,
         selectors::{ResolvedSelector, SelectorEntry},
     },
-    state::{CacheState, ResolverState},
+    state::ResolverState,
 };
 use dbt_state::selector::{RunCacheStateSelectorArgs, evaluate_state_selector};
 use dbt_telemetry::{ExecutionPhase, PhaseExecuted};
@@ -177,30 +176,6 @@ impl CompilationPipeline {
              or narrow your selection so those nodes are excluded.",
             target
         ))
-    }
-
-    fn build_atoms_from_cache_state(cache_state: &CacheState) -> Vec<SelectExpression> {
-        let mut atoms = Vec::new();
-        for path in cache_state
-            .file_changes
-            .new_files
-            .iter()
-            .chain(cache_state.file_changes.impacted_files.iter())
-            .filter(|p| p.has_extension(SQL_EXT) || p.has_extension(CSV_EXT))
-        {
-            let criteria = SelectionCriteria {
-                method: MethodName::Path,
-                method_args: vec![],
-                value: path.to_str().unwrap_or_default().into(),
-                childrens_parents: false,
-                parents_depth: Some(u32::MAX),
-                children_depth: Some(u32::MAX),
-                indirect: Some(IndirectSelection::Eager),
-                exclude: None,
-            };
-            atoms.push(SelectExpression::Atom(criteria));
-        }
-        atoms
     }
 
     /// Helper: Build selector atoms from unique ids
@@ -484,28 +459,6 @@ pub async fn schedule_with_unique_ids(
         include_children,
         indirect_selection,
     );
-    CompilationPipeline::schedule_phase(
-        schedule_args,
-        resolved_state,
-        previous_state,
-        run_cache_state_selector_args,
-        Some(atoms),
-        local_execution_backend,
-        token,
-    )
-    .await
-}
-
-pub async fn schedule_with_cache_state(
-    resolved_state: &ResolverState,
-    schedule_args: SchedulerArgs,
-    previous_state: Option<&StateArtifacts>,
-    run_cache_state_selector_args: Option<&RunCacheStateSelectorArgs>,
-    cache_state: &CacheState,
-    local_execution_backend: LocalExecutionBackendKind,
-    token: &CancellationToken,
-) -> FsResult<Schedule<String>> {
-    let atoms = CompilationPipeline::build_atoms_from_cache_state(cache_state);
     CompilationPipeline::schedule_phase(
         schedule_args,
         resolved_state,

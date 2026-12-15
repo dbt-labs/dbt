@@ -43,6 +43,7 @@
 #[cfg(any(test, feature = "bench"))]
 pub mod bench;
 mod copy;
+pub mod docs;
 pub mod epoch;
 pub mod epoch_views;
 pub mod injected;
@@ -159,7 +160,7 @@ pub fn write_info_schema(
 }
 
 /// [`write_info_schema`], then the tables that the build adds to the information schema
-/// ([`injected::publish`]): the ones whose flag is on are written beside the catalog's, and
+/// ([`injected::publish`]): the ones that are on are written beside the catalog's, and
 /// get a view in `views.sql`.
 ///
 /// Returns the number of tables written.
@@ -182,14 +183,69 @@ pub fn write_info_schema_with(
     info_schema_dir: &Path,
     staging_dir: &Path,
 ) -> Result<usize, IndexError> {
+    write_info_schema_with_render_traces(
+        how,
+        metadata_dir,
+        info_schema_dir,
+        staging_dir,
+        dbt_flags::WRITE_RENDER_TRACE.enabled(),
+    )
+}
+
+fn write_info_schema_with_render_traces(
+    how: Materializer,
+    metadata_dir: &Path,
+    info_schema_dir: &Path,
+    staging_dir: &Path,
+    include_render_traces: bool,
+) -> Result<usize, IndexError> {
     match how {
-        Materializer::Arrow => write_via_arrow(metadata_dir, info_schema_dir, staging_dir),
-        Materializer::Copy => copy::write_via_copy(metadata_dir, info_schema_dir),
-        Materializer::Auto => match copy::write_via_copy(metadata_dir, info_schema_dir) {
-            Ok(n) => Ok(n),
-            Err(_) => write_via_arrow(metadata_dir, info_schema_dir, staging_dir),
-        },
+        Materializer::Arrow => write_via_arrow(
+            metadata_dir,
+            info_schema_dir,
+            staging_dir,
+            include_render_traces,
+        ),
+        Materializer::Copy => {
+            copy::write_via_copy(metadata_dir, info_schema_dir, include_render_traces)
+        }
+        Materializer::Auto => {
+            match copy::write_via_copy(metadata_dir, info_schema_dir, include_render_traces) {
+                Ok(n) => Ok(n),
+                Err(_) => write_via_arrow(
+                    metadata_dir,
+                    info_schema_dir,
+                    staging_dir,
+                    include_render_traces,
+                ),
+            }
+        }
     }
+}
+
+fn render_trace_batches(metadata_dir: &Path) -> Result<Vec<RecordBatch>, IndexError> {
+    let rows = dbt_metadata_parquet::render_traces::read_render_traces_latest(
+        &metadata_dir.join("compile/render_traces"),
+    );
+    let alive = dbt_metadata_parquet::parse_alive::read_alive_ids(
+        &metadata_dir.join("parse/alive.parquet"),
+    )
+    .map_err(|e| IndexError::Other(format!("info schema render-trace liveness: {e}")))?;
+    let rows: Vec<_> = rows
+        .into_iter()
+        .filter(|row| {
+            alive
+                .as_ref()
+                .is_none_or(|ids| ids.contains(&row.unique_id))
+        })
+        .collect();
+    let schema = crate::parquet::schema_for("render_traces");
+    rows.chunks(256)
+        .map(|chunk| {
+            serde_arrow::to_record_batch(schema.fields(), &chunk)
+                .map_err(|e| IndexError::Other(format!("info schema render traces: {e}")))
+        })
+        .collect()
 }
 
 /// Refresh `dbt_rt.invocations` on its own, after the current invocation's row
@@ -251,12 +307,13 @@ fn write_via_arrow(
     metadata_dir: &Path,
     info_schema_dir: &Path,
     staging_dir: &Path,
+    include_render_traces: bool,
 ) -> Result<usize, IndexError> {
     let mut state = IngestState::default();
     ingest_from_metadata_direct(metadata_dir, staging_dir, &mut state)?;
     let out_dir = versioned_dir(info_schema_dir);
     let written = timings::time(timings::Stage::Projection, || {
-        project_all(staging_dir, &out_dir)
+        project_all(metadata_dir, staging_dir, &out_dir, include_render_traces)
     })?;
     timings::time(timings::Stage::ViewsSql, || {
         views::write_views_sql(&out_dir)
@@ -342,13 +399,26 @@ pub(super) fn write_parquet(
 }
 
 /// Project every table in the schema.
-fn project_all(staging_dir: &Path, out_dir: &Path) -> Result<usize, IndexError> {
+fn project_all(
+    metadata_dir: &Path,
+    staging_dir: &Path,
+    out_dir: &Path,
+    include_render_traces: bool,
+) -> Result<usize, IndexError> {
     let mut count = 0;
     for spec in INFO_SCHEMA {
         let out = project::out_schema(spec)?;
         let batches = match spec.src {
             Src::Table(table) => {
-                let src = read_source(staging_dir, table);
+                let src = if table == "render_traces" {
+                    if include_render_traces {
+                        render_trace_batches(metadata_dir)?
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    read_source(staging_dir, table)
+                };
                 let mut projected = project::project_table(spec, &src, &out)?;
                 if spec.name == "project" {
                     fill_last_full_parse_at(staging_dir, &out, &mut projected)?;
@@ -760,6 +830,8 @@ fn fill_singular_test_config(
 mod tests;
 #[cfg(test)]
 mod tests_copy;
+#[cfg(test)]
+mod tests_docs;
 #[cfg(test)]
 mod tests_epoch;
 #[cfg(test)]

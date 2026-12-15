@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 // Type aliases for clarity
 type YmlValue = dbt_yaml::Value;
 
-use super::{DbtSelector, ManifestGroup};
+use super::ManifestGroup;
 use crate::schemas::{
     common::{Dimension, SemanticModelDependsOn},
     macros::{DbtDocsMacro, DbtMacro},
@@ -12,6 +12,7 @@ use crate::schemas::{
     project::SemanticModelConfig,
     ref_and_source::DbtRef,
 };
+use dbt_schemas_core::manifest::selector::DbtSelector;
 use serde_with::skip_serializing_none;
 use std::path::PathBuf;
 

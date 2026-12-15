@@ -1,10 +1,11 @@
 use crate::schemas::common::DocsConfig;
-use crate::schemas::manifest::postgres::PostgresIndex;
 use crate::schemas::properties::model_properties::ModelConstraint;
 use dbt_adapter_core::AdapterType;
 use dbt_common::serde_utils::Omissible;
 use dbt_common::{CodeLocationWithFile, ErrorCode, FsError, FsResult, stdfs};
 use dbt_proc_macros::StringOrArrayNewtype;
+use dbt_schemas_core::manifest::postgres::PostgresIndex;
+use dbt_yaml::value::{FieldTransformer, UnusedKeyCallback};
 use dbt_yaml::{DbtSchema, Spanned, UntaggedEnumDeserialize};
 use indexmap::IndexMap;
 use minijinja::value::ValueKind;
@@ -70,6 +71,24 @@ where
     })?;
 
     T::deserialize(yml_val).map_err(|e| yaml_to_fs_error(e, source))
+}
+
+/// `Value::into_typed` with the callbacks taken as `dyn`, for callers that
+/// must not be generic over them.
+pub fn into_typed_dyn<T>(
+    value: YmlValue,
+    unused_key_callback: UnusedKeyCallback<'_>,
+    field_transformer: FieldTransformer<'_>,
+) -> Result<T, dbt_yaml::Error>
+where
+    T: DeserializeOwned,
+{
+    // The closure is needed: `into_typed` wants a callback that takes a key and
+    // a value with unrelated lifetimes, and `UnusedKeyCallback` ties them to one.
+    value.into_typed(
+        |path, key, value| unused_key_callback(path, key, value),
+        field_transformer,
+    )
 }
 
 /// Converts a `dbt_yaml::Error` into a `FsError`, attaching the error location

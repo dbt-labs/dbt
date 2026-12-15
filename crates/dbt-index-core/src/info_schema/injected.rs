@@ -1,9 +1,14 @@
 //! Injected tables: tables that a feature injects into the information schema while its flag
 //! is on.
 //!
-//! [`INFO_SCHEMA`] is the catalog of every build. A build can declare more tables. dbt
-//! publishes a declared table while its flag is on. It never publishes a table because files
-//! for it exist.
+//! [`INFO_SCHEMA`] is the catalog of every build. A build can declare more tables. A command
+//! that loads the project publishes a declared table while its flag is on, and removes it
+//! while its flag is off ([`resolve`]).
+//!
+//! A command that loads no project resolves no flag. It reads what an earlier command wrote:
+//! `dbt show --info` knows the tables that a feature has written rows for ([`written`]), and
+//! `dbt docs`, which writes the information schema anew from the metadata, keeps the tables
+//! that are published in it ([`published`]).
 //!
 //! The feature defines the table ([`InjectedTable`]): its flag, its name, its columns, and
 //! the query that gives its rows from the metadata directory. How those rows get there is the
@@ -24,8 +29,8 @@ use super::{copy, epoch_views, views, write_parquet};
 
 /// A table that a feature injects into the information schema while its flag is on.
 pub trait InjectedTable: Send + Sync {
-    /// The flag that turns the table on. While it is off the table is not published and
-    /// `dbt show --info` does not know it.
+    /// The flag that turns the table on. While it is off, a command that loads the project
+    /// does not publish the table, and removes the one that is published.
     fn flag(&self) -> &'static FlagDef;
 
     /// The namespace of the table.
@@ -41,6 +46,10 @@ pub trait InjectedTable: Send + Sync {
     /// The query that gives the rows of the table from the metadata directory: a `SELECT`
     /// over the files that the feature wrote there, or over metadata that dbt has. `None`
     /// while there is nothing to read.
+    ///
+    /// `dbt show --info` knows the table once this is `Some` ([`written`]). A feature writes
+    /// only while its flag is on, so its files say that the project turned it on. A table
+    /// that reads only metadata that dbt has is always `Some`, and always known there.
     ///
     /// A column of [`Self::schema`] takes the query's column of the same name, cast to its
     /// type, and is null where the query has none. A column the schema does not have is not
@@ -133,7 +142,9 @@ fn view_statement(table: &dyn InjectedTable, metadata_dir: &Path) -> Result<Stri
     ))
 }
 
-/// One declared injected table, with whether its flag is on for this invocation.
+/// One declared injected table, with whether it is on for this invocation: its flag is, for
+/// a command that loads the project ([`resolve`]), or an earlier command wrote it, for one
+/// that does not ([`written`], [`published`]).
 pub struct ResolvedInjectedTable<'a> {
     pub table: &'a dyn InjectedTable,
     pub on: bool,
@@ -162,6 +173,49 @@ pub fn resolve<'a>(
         .collect()
 }
 
+/// The tables of `declared` that a feature has written rows for under `metadata_dir`: the ones
+/// that have something to read ([`InjectedTable::select`]). Each is on.
+///
+/// For a command that reads the metadata and loads no project, `dbt show --info`. It
+/// resolves no flag: the project's `flags:` are not loaded, and a feature writes only while
+/// its flag is on.
+pub fn written<'a>(
+    declared: &'a [&'a dyn InjectedTable],
+    metadata_dir: &Path,
+) -> Result<Vec<ResolvedInjectedTable<'a>>, IndexError> {
+    let mut tables = Vec::new();
+    for table in declared {
+        if table.select(metadata_dir)?.is_some() {
+            tables.push(ResolvedInjectedTable {
+                table: *table,
+                on: true,
+            });
+        }
+    }
+    Ok(tables)
+}
+
+/// The tables of `declared` that the information schema in `dir`, the version's directory,
+/// has a file for. Each is on.
+///
+/// For a command that writes the information schema anew from the metadata and loads no
+/// project, `dbt docs`. It resolves no flag: the command that published a table did. Given
+/// to [`publish`], a published table is written anew with its view, and no table is added or
+/// removed.
+pub fn published<'a>(
+    declared: &'a [&'a dyn InjectedTable],
+    dir: &Path,
+) -> Vec<ResolvedInjectedTable<'a>> {
+    declared
+        .iter()
+        .filter(|table| dir.join(table.file_name()).exists())
+        .map(|table| ResolvedInjectedTable {
+            table: *table,
+            on: true,
+        })
+        .collect()
+}
+
 /// A view for each injected table that is on, over the metadata directory. A table that is
 /// off gets none, so its name does not bind.
 pub fn views(
@@ -176,8 +230,9 @@ pub fn views(
 }
 
 /// Publishes the injected tables in `dir`, the version's directory of an information schema
-/// that was just written: each table that is on is its view, copied to its file, with a view
-/// of that file in `views.sql`. The file of a table that is off is removed.
+/// that was written: each table that is on is its view, copied to its file, with a view of
+/// that file in `views.sql`. A table that is off loses its file and its view in `views.sql`:
+/// a view over a file that is not there fails whoever runs `views.sql`.
 ///
 /// A directory without `views.sql` is not a complete information schema, and gets nothing.
 /// Without a DuckDB driver the views can't be read: a file that is there stays as it is, and
@@ -190,15 +245,23 @@ pub fn publish(
     dir: &Path,
 ) -> Result<usize, IndexError> {
     let views_sql = dir.join(views::VIEWS_SQL_FILE_NAME);
-    let Ok(mut sql) = std::fs::read_to_string(&views_sql) else {
+    let Ok(written) = std::fs::read_to_string(&views_sql) else {
         return Ok(0);
     };
-    let before = sql.len();
+    let mut sql = written.clone();
     for resolved in tables.iter().filter(|resolved| !resolved.on) {
-        match std::fs::remove_file(dir.join(resolved.table.file_name())) {
+        let file = resolved.table.file_name();
+        match std::fs::remove_file(dir.join(&file)) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
+        }
+        if let Some(statement) = views::statement_for_file(&file) {
+            let line = format!("{statement};");
+            sql = sql
+                .split_inclusive('\n')
+                .filter(|written| written.trim_end() != line)
+                .collect();
         }
     }
     let on: Vec<&dyn InjectedTable> = tables
@@ -206,11 +269,12 @@ pub fn publish(
         .filter(|resolved| resolved.on)
         .map(|resolved| resolved.table)
         .collect();
-    if on.is_empty() {
-        return Ok(0);
-    }
 
-    let mut db = copy::open_copy_db().ok();
+    let mut db = if on.is_empty() {
+        None
+    } else {
+        copy::open_copy_db().ok()
+    };
     if let Some(db) = &mut db {
         for ns in Ns::ALL {
             db.execute_update(&format!("CREATE SCHEMA IF NOT EXISTS {}", ns.prefix()))?;
@@ -232,7 +296,7 @@ pub fn publish(
             sql.push_str(&format!("{statement};\n"));
         }
     }
-    if sql.len() != before {
+    if sql != written {
         std::fs::write(&views_sql, sql)?;
     }
     Ok(on.len())
@@ -488,11 +552,87 @@ mod tests {
 
         publish(&resolved(&table, true), metadata.path(), dir.path()).unwrap();
         assert!(file.exists());
-        // The next write of the information schema writes `views.sql` anew.
-        views::write_views_sql(dir.path()).unwrap();
+        assert!(views_sql(dir.path()).contains("widget_runs"));
+        // A command that does not write the information schema anew publishes in the one
+        // that is there: the table's view goes with its file, and the other views stay.
+        let before = views_sql(dir.path());
         assert_eq!(publish(&off, metadata.path(), dir.path()).unwrap(), 0);
         assert!(!file.exists());
+        let after = views_sql(dir.path());
+        assert!(!after.contains("widget_runs"));
+        let view = views::statement_for_file(&table.file_name()).unwrap();
+        assert_eq!(after, before.replace(&format!("{view};\n"), ""));
+        // Off again changes nothing.
+        assert_eq!(publish(&off, metadata.path(), dir.path()).unwrap(), 0);
+        assert_eq!(views_sql(dir.path()), after);
+    }
+
+    /// A command that loads no project knows a table once its feature has written rows, and
+    /// not before. A table that reads no file of its own is always known.
+    #[test]
+    fn a_table_is_written_once_its_feature_has_rows() {
+        let metadata = tempfile::tempdir().unwrap();
+        let table = widget_runs();
+        let declared: [&dyn InjectedTable; 1] = [&table];
+        assert!(written(&declared, metadata.path()).unwrap().is_empty());
+
+        append_epoch(&runs_dir(metadata.path()), &[run("a", 3, Some(true))]).unwrap();
+        let tables = written(&declared, metadata.path()).unwrap();
+        assert_eq!(tables.len(), 1);
+        assert!(tables[0].on);
+        let mut db = live(&tables, metadata.path());
+        assert_eq!(
+            db.query_count("SELECT count(*) FROM dbt_rt.widget_runs"),
+            "1"
+        );
+
+        let derived = WidgetRuns {
+            derived: Some("SELECT 'a' AS widget, 3 AS rows"),
+            ..WidgetRuns::named(Ns::DbtRt, "widget_sizes")
+        };
+        let declared: [&dyn InjectedTable; 1] = [&derived];
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(written(&declared, empty.path()).unwrap().len(), 1);
+    }
+
+    /// A command that writes the information schema anew, and loads no project, keeps the
+    /// tables that are published in it: their rows are written anew, and their views come
+    /// back after `views.sql` is written anew. It adds no table that is not published.
+    #[test]
+    fn a_published_table_is_kept_when_the_information_schema_is_written_anew() {
+        let metadata = tempfile::tempdir().unwrap();
+        append_epoch(&runs_dir(metadata.path()), &[run("a", 3, Some(true))]).unwrap();
+        let dir = written_info_schema();
+        let table = widget_runs();
+        let declared: [&dyn InjectedTable; 1] = [&table];
+        let file = dir.path().join("dbt_rt.widget_runs.parquet");
+
+        // Not published: the feature has rows, and still nothing is added.
+        let kept = published(&declared, dir.path());
+        assert!(kept.is_empty());
+        assert_eq!(publish(&kept, metadata.path(), dir.path()).unwrap(), 0);
+        assert!(!file.exists());
         assert!(!views_sql(dir.path()).contains("widget_runs"));
+
+        // A command that loaded the project, with the flag on, published it.
+        publish(&resolved(&table, true), metadata.path(), dir.path()).unwrap();
+        append_epoch(&runs_dir(metadata.path()), &[run("b", 1, Some(false))]).unwrap();
+
+        // The information schema is written anew: `views.sql` first, then what is kept.
+        views::write_views_sql(dir.path()).unwrap();
+        assert!(!views_sql(dir.path()).contains("widget_runs"));
+        let kept = published(&declared, dir.path());
+        assert_eq!(kept.len(), 1);
+        assert_eq!(publish(&kept, metadata.path(), dir.path()).unwrap(), 1);
+        assert!(views_sql(dir.path()).contains("widget_runs"));
+        let mut db = Db::open_memory().unwrap();
+        assert_eq!(
+            db.query_count(&format!(
+                "SELECT count(*) FROM read_parquet('{}')",
+                file.display()
+            )),
+            "2"
+        );
     }
 
     /// A directory that is not a written information schema gets nothing.

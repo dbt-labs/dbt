@@ -207,6 +207,18 @@ fn build_duckdb_iceberg_rest_attach_stmt(
             ));
         }
     }
+    // DuckDB 2.0+ (https://github.com/duckdb/duckdb-iceberg/pull/1368):
+    // dbt_catalogs validates enum strings trimmed & case-insensitively, while
+    // duckdb-iceberg checks exact trimmed values ('lazy' | 'eager').
+    if let Some(table_resolution) = duckdb_get_str(duckdb, "table_resolution") {
+        let normalized = table_resolution.trim().to_ascii_lowercase();
+        if !normalized.is_empty() {
+            opts.push(format!(
+                "TABLE_RESOLUTION '{}'",
+                escape_string_literal(&normalized, AdapterType::DuckDB)
+            ));
+        }
+    }
     // The write-compat options (STAGE_CREATE_TABLES, DISABLE_MULTI_TABLE_COMMIT,
     // SKIP_CREATE_TABLE_METADATA_UPDATES, REMOVE_FILES_ON_DELETE) require
     // duckdb 1.5.4 / duckdb-iceberg#1017.

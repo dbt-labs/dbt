@@ -572,24 +572,39 @@ ORDER BY value`;
 
 export const SEARCH_FACET_TAGS = `
 SELECT t.value, COUNT(*) AS cnt FROM (
-  SELECT unnest(tags) AS value FROM dbt_internal.resources WHERE tags IS NOT NULL
+  SELECT unnest(tags) AS value FROM dbt_internal.resources
+  WHERE tags IS NOT NULL AND resource_type IN (${NODE_TYPES.map(sqlStr).join(', ')})
   UNION ALL
   SELECT unnest(tags) AS value FROM dbt.exposures WHERE tags IS NOT NULL
   UNION ALL
   SELECT unnest(tags) AS value FROM dbt.metrics WHERE tags IS NOT NULL
   UNION ALL
   SELECT unnest(tags) AS value FROM dbt.saved_queries WHERE tags IS NOT NULL
+  UNION ALL
+  SELECT unnest(CAST(json_extract(config, '$.tags') AS VARCHAR[])) AS value
+  FROM dbt.semantic_models WHERE json_extract(config, '$.tags') IS NOT NULL
 ) t
 GROUP BY t.value
 ORDER BY t.value`;
 
 export const SEARCH_FACET_PACKAGES = `
 SELECT pkg AS value, COUNT(*) AS cnt FROM (
-  SELECT package_name AS pkg FROM dbt_internal.resources WHERE package_name IS NOT NULL
+  SELECT package_name AS pkg FROM dbt_internal.resources
+  WHERE package_name IS NOT NULL AND resource_type IN (${NODE_TYPES.map(sqlStr).join(', ')})
   UNION ALL
   SELECT package_name AS pkg FROM dbt.macros WHERE package_name IS NOT NULL
   UNION ALL
   SELECT package_name AS pkg FROM dbt.exposures WHERE package_name IS NOT NULL
+  UNION ALL
+  SELECT package_name AS pkg FROM dbt.metrics WHERE package_name IS NOT NULL
+  UNION ALL
+  SELECT package_name AS pkg FROM dbt.saved_queries WHERE package_name IS NOT NULL
+  UNION ALL
+  SELECT package_name AS pkg FROM dbt.semantic_models WHERE package_name IS NOT NULL
+  UNION ALL
+  SELECT package_name AS pkg FROM dbt.groups WHERE package_name IS NOT NULL
+  UNION ALL
+  SELECT package_name AS pkg FROM dbt.unit_tests WHERE package_name IS NOT NULL
 ) p
 GROUP BY pkg
 ORDER BY value`;

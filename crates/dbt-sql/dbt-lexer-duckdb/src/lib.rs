@@ -1,9 +1,15 @@
-#[rustfmt::skip]
 pub mod generated {
-    #![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
-    #![allow(unused_parens)]
     pub mod duckdb {
-        pub mod duckdblexer;
+        #[allow(
+            clippy::all,
+            clippy::pedantic,
+            clippy::nursery,
+            clippy::restriction,
+            warnings
+        )]
+        pub mod duckdblexer {
+            include!(concat!(env!("OUT_DIR"), "/duckdblexer.rs"));
+        }
 
         pub use duckdblexer::DuckdbLexer as Lexer;
     }

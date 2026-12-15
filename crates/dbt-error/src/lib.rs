@@ -6,6 +6,7 @@ mod code_location;
 mod codes;
 mod compiled_spans;
 mod preprocessor_location;
+pub mod stdfs;
 mod tracing;
 mod types;
 mod utils;

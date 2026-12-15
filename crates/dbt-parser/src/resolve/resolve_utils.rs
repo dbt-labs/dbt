@@ -270,7 +270,7 @@ impl<'a> RawProjectConfigsByAdapter<'a> {
         Ok(configs)
     }
 
-    fn trees(
+    pub(crate) fn trees(
         &mut self,
         adapter: AdapterType,
     ) -> FsResult<&(RawProjectConfig, Option<RawProjectConfig>)> {

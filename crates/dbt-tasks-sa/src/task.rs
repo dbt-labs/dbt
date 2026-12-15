@@ -58,12 +58,11 @@ fn selects_lake_compute(nodes: &Nodes, unique_id: &str) -> bool {
 /// base adapter is a replay adapter.
 pub fn is_replay_active(ctx: &TaskRunnerCtx) -> bool {
     ctx.inner.arg.replay.as_ref().is_some_and(|mode| {
-        matches!(mode, ReplayMode::MantleReplay(_) | ReplayMode::FsReplay(_))
-            || mode.is_time_machine_replay()
+        matches!(mode, ReplayMode::MantleReplay(_)) || mode.is_time_machine_replay()
     }) || ctx
         .env
         .get_base_adapter()
-        .is_some_and(|adapter| adapter.as_replay().is_some())
+        .is_some_and(|adapter| adapter.as_replay().is_some() || adapter.engine().is_replay())
 }
 
 pub fn effective_unit_test_execute(unit_test: &DbtUnitTest, execute: Execute) -> Execute {

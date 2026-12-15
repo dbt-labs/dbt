@@ -393,6 +393,391 @@ my_project:
         );
     }
 
+    #[test]
+    fn static_analysis_config_inherits_each_field_and_leaves_the_mode() {
+        use dbt_common::io_args::StaticAnalysisKind;
+        use dbt_schemas::schemas::common::SqlSchemaOrigin;
+
+        let yml = r#"
++static_analysis: strict
++static_analysis_config:
+  schema_origin: local
+my_project:
+  inherited:
+    +enabled: true
+  empty:
+    +static_analysis_config: {}
+  analysis:
+    +static_analysis: baseline
+    +static_analysis_config:
+      schema_origin: analysis
+"#;
+
+        let (result, errors, warnings) =
+            init_project_config_from_yaml::<ModelConfig, ProjectModelConfig>(yml, false);
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+
+        let config = result.unwrap();
+        let resolved = |folder: &str| {
+            let config = config.get_config_for_fqn(&[
+                "my_project".to_string(),
+                folder.to_string(),
+                "model".to_string(),
+            ]);
+            (
+                config.static_analysis.as_ref().map(|mode| **mode),
+                config
+                    .static_analysis_config
+                    .as_ref()
+                    .and_then(|config| config.schema_origin()),
+            )
+        };
+
+        assert_eq!(
+            resolved("inherited"),
+            (
+                Some(StaticAnalysisKind::Strict),
+                Some(SqlSchemaOrigin::Local)
+            )
+        );
+        // An empty mapping sets no field, so every field is inherited.
+        assert_eq!(
+            resolved("empty"),
+            (
+                Some(StaticAnalysisKind::Strict),
+                Some(SqlSchemaOrigin::Local)
+            )
+        );
+        assert_eq!(
+            resolved("analysis"),
+            (
+                Some(StaticAnalysisKind::Baseline),
+                Some(SqlSchemaOrigin::Analysis)
+            )
+        );
+    }
+
+    /// A null is the same as a key that is not written, for the mapping and for a field in it.
+    /// It does not clear the value of a less specific config; `schema_origin: analysis` does.
+    #[test]
+    fn static_analysis_config_null_inherits_like_an_unset_key() {
+        use dbt_schemas::schemas::common::SqlSchemaOrigin;
+
+        let yml = r#"
++static_analysis_config:
+  schema_origin: local
+my_project:
+  null_mapping:
+    +static_analysis_config: null
+  empty_block:
+    +static_analysis_config:
+  null_field:
+    +static_analysis_config:
+      schema_origin: null
+  analysis:
+    +static_analysis_config:
+      schema_origin: analysis
+"#;
+
+        let (result, errors, warnings) =
+            init_project_config_from_yaml::<ModelConfig, ProjectModelConfig>(yml, false);
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+
+        let config = result.unwrap();
+        let schema_origin = |folder: &str| {
+            config
+                .get_config_for_fqn(&[
+                    "my_project".to_string(),
+                    folder.to_string(),
+                    "model".to_string(),
+                ])
+                .static_analysis_config
+                .as_ref()
+                .and_then(|config| config.schema_origin())
+        };
+
+        for folder in ["null_mapping", "empty_block", "null_field"] {
+            assert_eq!(
+                schema_origin(folder),
+                Some(SqlSchemaOrigin::Local),
+                "{folder}"
+            );
+        }
+        assert_eq!(schema_origin("analysis"), Some(SqlSchemaOrigin::Analysis));
+
+        // The same holds for a config that is not written in `dbt_project.yml`, such as a
+        // properties `config:` block or `{{ config(...) }}`.
+        let mut authored: ModelConfig = dbt_jinja_utils::serde::from_yaml_raw(
+            "static_analysis_config: null\n",
+            None,
+            false,
+            None,
+        )
+        .expect("ModelConfig takes a null static_analysis_config");
+        assert_eq!(authored.static_analysis_config, None);
+        authored.default_to(config.get_config_for_fqn(&[
+            "my_project".to_string(),
+            "inherited".to_string(),
+            "model".to_string(),
+        ]));
+        assert_eq!(
+            authored
+                .static_analysis_config
+                .and_then(|config| config.schema_origin()),
+            Some(SqlSchemaOrigin::Local)
+        );
+    }
+
+    /// The config of a model, a snapshot and a source takes `static_analysis_config`, with and
+    /// without the `+` prefix. These are the nodes that have a schema origin.
+    #[test]
+    fn static_analysis_config_is_valid_on_a_model_a_snapshot_and_a_source() {
+        use dbt_schemas::schemas::common::{SchemaOrigin, SqlSchemaOrigin};
+        use dbt_schemas::schemas::project::{ProjectSourceConfig, SourceConfig};
+
+        macro_rules! assert_takes_static_analysis_config {
+            ($(($project:ty, $config:ty, $local:expr)),+ $(,)?) => {$(
+                let project: $project = dbt_jinja_utils::serde::from_yaml_raw(
+                    "+static_analysis_config:\n  schema_origin: local\n",
+                    None,
+                    false,
+                    None,
+                )
+                .expect(concat!(stringify!($project), " takes +static_analysis_config"));
+                let from_project: $config = project.into();
+                let authored: $config = dbt_jinja_utils::serde::from_yaml_raw(
+                    "static_analysis_config:\n  schema_origin: local\n",
+                    None,
+                    false,
+                    None,
+                )
+                .expect(concat!(stringify!($config), " takes static_analysis_config"));
+                for config in [from_project, authored] {
+                    assert_eq!(
+                        config.static_analysis_config.and_then(|config| config.schema_origin()),
+                        Some($local),
+                        stringify!($config)
+                    );
+                }
+            )+};
+        }
+
+        assert_takes_static_analysis_config!(
+            (ProjectModelConfig, ModelConfig, SqlSchemaOrigin::Local),
+            (
+                ProjectSnapshotConfig,
+                SnapshotConfig,
+                SqlSchemaOrigin::Local
+            ),
+            (ProjectSourceConfig, SourceConfig, SchemaOrigin::Local),
+        );
+    }
+
+    /// A model and a snapshot have SQL that is the origin of a schema, and a source does not.
+    /// So `analysis` is a value of a model and a snapshot only, and `remote` of a source only.
+    /// The other value does not read.
+    #[test]
+    fn each_config_reads_only_the_origins_of_its_node() {
+        use dbt_schemas::schemas::common::{SchemaOrigin, SqlSchemaOrigin};
+        use dbt_schemas::schemas::project::SourceConfig;
+
+        fn yml(origin: &str) -> String {
+            format!("static_analysis_config:\n  schema_origin: {origin}\n")
+        }
+        fn read<T: serde::de::DeserializeOwned>(origin: &str) -> Result<T, String> {
+            dbt_jinja_utils::serde::from_yaml_raw::<T>(&yml(origin), None, false, None)
+                .map_err(|err| err.to_string())
+        }
+
+        let model: ModelConfig = read("analysis").expect("ModelConfig takes analysis");
+        assert_eq!(
+            model
+                .static_analysis_config
+                .and_then(|config| config.schema_origin()),
+            Some(SqlSchemaOrigin::Analysis)
+        );
+        let snapshot: SnapshotConfig = read("analysis").expect("SnapshotConfig takes analysis");
+        assert_eq!(
+            snapshot
+                .static_analysis_config
+                .and_then(|config| config.schema_origin()),
+            Some(SqlSchemaOrigin::Analysis)
+        );
+        let source: SourceConfig = read("remote").expect("SourceConfig takes remote");
+        assert_eq!(
+            source
+                .static_analysis_config
+                .and_then(|config| config.schema_origin()),
+            Some(SchemaOrigin::Remote)
+        );
+
+        for message in [
+            read::<ModelConfig>("remote").map(|_| ()).unwrap_err(),
+            read::<SnapshotConfig>("remote").map(|_| ()).unwrap_err(),
+        ] {
+            assert!(message.contains("unknown variant `remote`"), "{message}");
+            assert!(message.contains("`analysis`"), "{message}");
+            assert!(message.contains("`local`"), "{message}");
+        }
+        let message = read::<SourceConfig>("analysis").map(|_| ()).unwrap_err();
+        assert!(message.contains("unknown variant `analysis`"), "{message}");
+        assert!(message.contains("`remote`"), "{message}");
+        assert!(message.contains("`local`"), "{message}");
+    }
+
+    /// A seed, a test, a unit test, a function and an analysis have no schema origin, so their
+    /// configs do not take `static_analysis_config`. It is reported like any other unexpected
+    /// config key.
+    #[test]
+    fn static_analysis_config_is_not_a_key_of_a_node_with_no_schema_origin() {
+        use dbt_schemas::schemas::project::{
+            AnalysesConfig, DataTestConfig, FunctionConfig, SeedConfig, UnitTestConfig,
+        };
+
+        fn errors<T: serde::de::DeserializeOwned>() -> Vec<(ErrorCode, String)> {
+            let (result, errors, _warnings) = capture_diagnostics(|| {
+                dbt_jinja_utils::serde::from_yaml_raw::<T>(
+                    "static_analysis_config:\n  schema_origin: local\n",
+                    None,
+                    true,
+                    None,
+                )
+            });
+            assert!(result.is_ok(), "{}", std::any::type_name::<T>());
+            errors
+        }
+
+        for (config, errors) in [
+            ("SeedConfig", errors::<SeedConfig>()),
+            ("DataTestConfig", errors::<DataTestConfig>()),
+            ("UnitTestConfig", errors::<UnitTestConfig>()),
+            ("FunctionConfig", errors::<FunctionConfig>()),
+            ("AnalysesConfig", errors::<AnalysesConfig>()),
+        ] {
+            assert_eq!(errors.len(), 1, "{config}: {errors:?}");
+            let (code, message) = &errors[0];
+            assert_eq!(*code, ErrorCode::UnusedConfigKey, "{config}");
+            assert!(
+                message.contains("static_analysis_config"),
+                "{config}: {message}"
+            );
+        }
+    }
+
+    /// A key the mapping does not have is reported like any other unexpected config key, so a
+    /// misspelled key is not silently ignored.
+    #[test]
+    fn static_analysis_config_reports_an_unknown_key() {
+        let (result, errors, warnings) = capture_diagnostics(|| {
+            dbt_jinja_utils::serde::from_yaml_raw::<ProjectModelConfig>(
+                "+static_analysis_config:\n  schema_orign: local\n",
+                None,
+                true,
+                None,
+            )
+        });
+        assert!(result.is_ok());
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let (code, message) = &errors[0];
+        assert_eq!(*code, ErrorCode::UnusedConfigKey);
+        assert!(
+            message.contains("+static_analysis_config.schema_orign"),
+            "{message}"
+        );
+    }
+
+    /// The diagnostics from reading `schema_origin: local` as a config of type `T`.
+    fn schema_origin_key_errors<T: serde::de::DeserializeOwned>() -> Vec<(ErrorCode, String)> {
+        let (result, errors, _warnings) = capture_diagnostics(|| {
+            dbt_jinja_utils::serde::from_yaml_raw::<T>("schema_origin: local\n", None, true, None)
+        });
+        assert!(result.is_ok(), "{}", std::any::type_name::<T>());
+        errors
+    }
+
+    /// `schema_origin` is a config key of its own only on a source and on a source table, where
+    /// it is deprecated. On every other node type it is reported like any other unexpected key:
+    /// the origin is set in `static_analysis_config`.
+    #[test]
+    fn schema_origin_is_a_config_key_of_its_own_only_on_a_source() {
+        use dbt_schemas::schemas::project::{
+            AnalysesConfig, DataTestConfig, FunctionConfig, SeedConfig, SourceConfig,
+            UnitTestConfig,
+        };
+        use dbt_schemas::schemas::properties::TablesConfig;
+
+        assert_eq!(schema_origin_key_errors::<SourceConfig>(), vec![]);
+        assert_eq!(schema_origin_key_errors::<TablesConfig>(), vec![]);
+
+        for (config, errors) in [
+            ("ModelConfig", schema_origin_key_errors::<ModelConfig>()),
+            ("SeedConfig", schema_origin_key_errors::<SeedConfig>()),
+            (
+                "SnapshotConfig",
+                schema_origin_key_errors::<SnapshotConfig>(),
+            ),
+            (
+                "DataTestConfig",
+                schema_origin_key_errors::<DataTestConfig>(),
+            ),
+            (
+                "UnitTestConfig",
+                schema_origin_key_errors::<UnitTestConfig>(),
+            ),
+            (
+                "FunctionConfig",
+                schema_origin_key_errors::<FunctionConfig>(),
+            ),
+            (
+                "AnalysesConfig",
+                schema_origin_key_errors::<AnalysesConfig>(),
+            ),
+        ] {
+            assert_eq!(errors.len(), 1, "{config}: {errors:?}");
+            let (code, message) = &errors[0];
+            assert_eq!(*code, ErrorCode::UnusedConfigKey, "{config}");
+            assert!(message.contains("schema_origin"), "{config}: {message}");
+        }
+    }
+
+    /// `schema_origin` keeps the place where it was written, so a message about the value can
+    /// point at that line. An inherited value keeps the place of the config that wrote it.
+    #[test]
+    fn static_analysis_config_keeps_the_location_of_schema_origin() {
+        let parent: ModelConfig = dbt_jinja_utils::serde::from_yaml_raw(
+            "static_analysis: strict\nstatic_analysis_config:\n  schema_origin: local\n",
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        let origin = |config: &ModelConfig| {
+            config
+                .static_analysis_config
+                .as_ref()
+                .and_then(|config| config.schema_origin.clone())
+                .expect("schema_origin is set")
+        };
+        let written = origin(&parent);
+        assert!(written.span().is_valid(), "the span is lost");
+        assert_eq!(written.span().start.line, 3);
+
+        let mut child: ModelConfig = dbt_jinja_utils::serde::from_yaml_raw(
+            "static_analysis_config: {}\n",
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        child.default_to(&parent);
+        let inherited = origin(&child);
+        assert_eq!(inherited.span().start.line, 3);
+        assert_eq!(*inherited, *written);
+    }
+
     /// dbt#16699: Databricks snapshots run `optimize()`, which reads `zorder` and
     /// `skip_optimize`, so both must be accepted and inherited under `snapshots:`.
     #[test]

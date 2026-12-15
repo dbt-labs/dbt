@@ -7,6 +7,13 @@ the libraries, creates Homebrew resource archives, and emits per-target
 generated output tree and is replaced on each run. Libraries are included in the
 CLI archives and the `dbt` Python wheel; the runner archive is independent.
 
+A package's `cdn_path_template` names its file on the CDN:
+
+- `{version}` is `upstream_version`, with a `+` percent-encoded. The CDN reads a
+  `+` in a path as a space.
+- `{target}` is the Rust target. For Linux it is `<arch>-manylinux_2_17-linux-gnu`.
+- `{extension}` is `so`, `dylib` or `dll`.
+
 ## Layout
 
 Every channel performs a prefixed install, and nothing is ever written outside the prefix: `dbt` at `<prefix>/bin/dbt` and the

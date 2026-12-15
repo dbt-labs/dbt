@@ -114,6 +114,9 @@ pub(super) const LAKE_COMPUTE: &[&str] = &[
     "method",
     "organization",
     "fivetran_auth_url",
+    "connect_retries",
+    "query_retries",
+    "retries",
 ];
 
 pub(super) const SPARK: &[&str] = &[

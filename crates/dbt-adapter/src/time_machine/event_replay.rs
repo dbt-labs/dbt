@@ -7,23 +7,23 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{self, BufRead, BufReader};
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::LazyLock;
 
 use dbt_adapter_engine::cow::uppercase;
-use dbt_adapter_sql::tokenizer::{Token, Tokenizer};
+use dbt_adapter_sql::statements::is_readonly_statement;
 use flate2::read::GzDecoder;
 use parking_lot::RwLock;
 use regex::Regex;
-use serde::{Deserialize, Serialize};
 use similar::{ChangeTag, TextDiff};
 
 use super::event::{
     AdapterCallEvent, CacheInvalidationEvent, MetadataCallArgs, MetadataCallEvent, RecordedEvent,
     RecordingHeader, RunCacheCloneEvent, RunRemoteAdhocEvent, SaoEvent,
 };
+use super::replay_types::{ReplayError, read_recording_header};
 use super::semantic::SemanticCategory;
 use super::serde::values_match;
 use super::validation::{SqlSanitizer, TmpSuffixSanitizer, UuidSanitizer};
@@ -54,121 +54,23 @@ fn is_sql_method(method: &str) -> bool {
     method == "execute" || method == "run_query"
 }
 
-/// Return true when a CTE's main statement is a SELECT with no data-modifying CTE.
-fn is_read_only_cte_sql(sql: &str) -> bool {
-    let mut tokenizer = Tokenizer::new_skipping_comments(sql);
-    let Some(Token::Word(first)) = tokenizer.next() else {
-        return false;
-    };
-    if !first.eq_ignore_ascii_case("WITH") {
-        return false;
-    }
-    let mut token = tokenizer.next();
-    if matches!(&token, Some(Token::Word(word)) if word.eq_ignore_ascii_case("RECURSIVE")) {
-        token = tokenizer.next();
-    }
-    loop {
-        // Each CTE is `name [(column, ...)] AS (body)`.
-        if !matches!(token, Some(Token::Word(_))) {
-            return false;
-        }
-        token = tokenizer.next();
-        if matches!(token, Some(Token::LParen)) {
-            loop {
-                match tokenizer.next() {
-                    Some(Token::RParen) => break,
-                    Some(Token::Word(_) | Token::Comma) => {}
-                    _ => return false,
-                }
-            }
-            token = tokenizer.next();
-        }
-        if !matches!(&token, Some(Token::Word(word)) if word.eq_ignore_ascii_case("AS"))
-            || !matches!(tokenizer.next(), Some(Token::LParen))
-        {
-            return false;
-        }
-        token = tokenizer.next();
-        // A body that starts with a nested WITH can end in DML (Postgres), so
-        // it stays a write too.
-        if matches!(&token, Some(Token::Word(word)) if ["INSERT", "UPDATE", "DELETE", "MERGE", "WITH"].iter().any(|keyword| word.eq_ignore_ascii_case(keyword)))
-        {
-            return false;
-        }
-
-        // The first body token is already read. Count it too, for example the
-        // `(` in `as ((select 1) union all (select 2))`.
-        let mut depth = 1usize;
-        loop {
-            let Some(current) = token else {
-                return false;
-            };
-            token = tokenizer.next();
-            match current {
-                Token::LParen => depth += 1,
-                Token::RParen => {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        match token {
-            Some(Token::Comma) => token = tokenizer.next(),
-            Some(Token::Word(word)) => return word.eq_ignore_ascii_case("SELECT"),
-            _ => return false,
-        }
-    }
-}
-
-/// Returns true if the SQL string is read-only and cannot mutate DB state.
-///
-/// These are calls that use execute/run_query but are semantically reads —
-/// for example compile-time probe queries from dbt macros like dbt_utils.date_spine
-/// (`SELECT datediff(...)`) or Snowflake parameter reads (`SHOW PARAMETERS ...`).
-/// A WITH query is read-only only when its main statement and every CTE body are read-only.
-/// SQL that starts with a comment is not read-only.
-///
-/// Public so the Mantle replay engine (`sdf-adapter`) classifies read-only statements
-/// identically; both engines must agree on what counts as an ordering barrier.
-pub fn is_read_only_sql(sql: &str) -> bool {
-    // Only check the first 8 chars to keep this O(1) for non-CTE SQL.
-    let prefix: String = sql
-        .trim()
-        .chars()
-        .take(8)
-        .map(|c| c.to_ascii_uppercase())
-        .collect();
-    if prefix.starts_with("WITH") {
-        // The tokenizer does not know backslash escapes, dollar-quoted strings,
-        // `//` comments or triple-quoted strings, so a `)` or keyword inside one
-        // can change the result. Keep such SQL a write.
-        return !["\\", "$", "//", "'''", "\"\"\""]
-            .iter()
-            .any(|syntax| sql.contains(syntax))
-            && is_read_only_cte_sql(sql);
-    }
-    prefix.starts_with("SELECT")
-        || prefix.starts_with("SHOW")
-        || prefix.starts_with("EXPLAIN")
-        || prefix.starts_with("DESCRIBE")
-}
-
 /// Returns true if this recorded event is a read-only execute/run_query call.
-fn is_read_only_execute_event(event: &AdapterCallEvent) -> bool {
+fn is_read_only_execute_event(event: &AdapterCallEvent, adapter_type: AdapterType) -> bool {
     is_sql_method(&event.method)
         && extract_sql_from_args(&event.args)
-            .map(is_read_only_sql)
+            .map(|sql| is_readonly_statement(sql, adapter_type))
             .unwrap_or(false)
 }
 
 /// Returns true if this incoming replay call is a read-only execute/run_query.
-pub(crate) fn is_read_only_execute_call(method: &str, args: &serde_json::Value) -> bool {
+pub(crate) fn is_read_only_execute_call(
+    method: &str,
+    args: &serde_json::Value,
+    adapter_type: AdapterType,
+) -> bool {
     is_sql_method(method)
         && extract_sql_from_args(args)
-            .map(is_read_only_sql)
+            .map(|sql| is_readonly_statement(sql, adapter_type))
             .unwrap_or(false)
 }
 
@@ -605,128 +507,6 @@ impl GetRelationArgs {
     }
 }
 
-/// Replay ordering mode.
-///
-/// Controls how events are matched during replay.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReplayMode {
-    /// Events must match in exact recorded sequence order.
-    ///
-    /// This is the most restrictive mode and enforces deterministic replay.
-    /// Used if calls must all strictly be in the same order.
-    #[default]
-    Strict,
-
-    /// Events are matched based on semantic constraints.
-    ///
-    /// Write operations act as barriers and must match in strict order.
-    /// Read operations can match flexibly within a "segment" (between writes).
-    ///
-    /// This mode is useful when:
-    /// - The code version being tested may have minor reordering of reads
-    /// - You want to test semantic equivalence rather than exact call sequence
-    Semantic,
-}
-
-impl ReplayMode {
-    pub fn allows_flexible_reads(&self) -> bool {
-        matches!(self, Self::Semantic)
-    }
-}
-
-impl std::fmt::Display for ReplayMode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Strict => write!(f, "strict"),
-            Self::Semantic => write!(f, "semantic"),
-        }
-    }
-}
-
-/// Read `header.json` from a recording directory.
-pub(crate) fn read_recording_header(recording_dir: &Path) -> Result<RecordingHeader, ReplayError> {
-    let header_path = recording_dir.join("header.json");
-    let header_content = std::fs::read_to_string(&header_path)
-        .map_err(|e| ReplayError::InvalidFormat(format!("Failed to read header.json: {}", e)))?;
-    Ok(serde_json::from_str(&header_content)?)
-}
-
-/// Errors that can occur during replay.
-#[derive(Debug)]
-pub enum ReplayError {
-    /// IO error
-    Io(io::Error),
-    /// JSON parse error
-    Json(serde_json::Error),
-    /// Recording not found
-    NotFound(String),
-    /// Invalid recording format
-    InvalidFormat(String),
-    /// Method mismatch
-    MethodMismatch { expected: String, actual: String },
-    /// No recorded event found
-    NoRecordedEvent {
-        node_id: String,
-        method: String,
-        seq: u32,
-    },
-    /// Recorded call failed
-    RecordedFailure(String),
-}
-
-impl std::fmt::Display for ReplayError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Io(e) => write!(f, "IO error: {}", e),
-            Self::Json(e) => write!(f, "JSON parse error: {}", e),
-            Self::NotFound(path) => write!(f, "Recording not found at: {}", path),
-            Self::InvalidFormat(msg) => write!(f, "Invalid recording format: {}", msg),
-            Self::MethodMismatch { expected, actual } => {
-                write!(
-                    f,
-                    "Method mismatch: expected '{}', got '{}'",
-                    expected, actual
-                )
-            }
-            Self::NoRecordedEvent {
-                node_id,
-                method,
-                seq,
-            } => {
-                write!(
-                    f,
-                    "No recorded event for node '{}' method '{}' (seq {})",
-                    node_id, method, seq
-                )
-            }
-            Self::RecordedFailure(msg) => write!(f, "Recorded call failed: {}", msg),
-        }
-    }
-}
-
-impl std::error::Error for ReplayError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io(e) => Some(e),
-            Self::Json(e) => Some(e),
-            _ => None,
-        }
-    }
-}
-
-impl From<io::Error> for ReplayError {
-    fn from(e: io::Error) -> Self {
-        Self::Io(e)
-    }
-}
-
-impl From<serde_json::Error> for ReplayError {
-    fn from(e: serde_json::Error) -> Self {
-        Self::Json(e)
-    }
-}
-
 /// A loaded recording ready for replay.
 #[derive(Debug)]
 pub struct Recording {
@@ -768,13 +548,14 @@ pub struct Recording {
 
 fn read_only_execute_seqs_by_node(
     events_by_node: &BTreeMap<String, Vec<AdapterCallEvent>>,
+    adapter_type: AdapterType,
 ) -> BTreeMap<String, HashSet<u32>> {
     events_by_node
         .iter()
         .filter_map(|(node_id, events)| {
             let seqs = events
                 .iter()
-                .filter(|event| is_read_only_execute_event(event))
+                .filter(|event| is_read_only_execute_event(event, adapter_type))
                 .map(|event| event.seq)
                 .collect::<HashSet<_>>();
             (!seqs.is_empty()).then(|| (node_id.clone(), seqs))
@@ -795,6 +576,16 @@ struct SemanticReplayState {
     segment_start: usize,
     /// Index of the last write barrier we've passed (for debugging/stats)
     last_write_barrier: Option<usize>,
+}
+
+fn metadata_segment_bounds(events: &[MetadataCallEvent], segment_start: usize) -> (usize, usize) {
+    let segment_start = segment_start.min(events.len());
+    let segment_end = events[segment_start..]
+        .iter()
+        .position(|event| event.semantic_category.is_mutating())
+        .map(|pos| segment_start + pos)
+        .unwrap_or(events.len());
+    (segment_start, segment_end)
 }
 
 impl Recording {
@@ -885,8 +676,10 @@ impl Recording {
 
         // Sort run_remote_adhoc events by seq
         run_remote_adhoc_events.sort_by_key(|e| e.seq);
-        let read_only_execute_seqs_by_node =
-            read_only_execute_seqs_by_node(&adapter_events_by_node);
+        let read_only_execute_seqs_by_node = read_only_execute_seqs_by_node(
+            &adapter_events_by_node,
+            AdapterType::from_str(&header.adapter_type).unwrap_or(AdapterType::Snowflake),
+        );
 
         Ok(Self {
             header,
@@ -1084,7 +877,7 @@ impl Recording {
                 // SELECT during Jinja compilation. These are semantically reads even
                 // though the method is classified as Write. Treat them as untracked
                 // reads so ordering differences don't cause false-positive mismatches.
-                if is_read_only_execute_call(method, args) {
+                if is_read_only_execute_call(method, args, self.adapter_type()) {
                     return self.find_read_in_segment_untracked(events, node_state, method, args);
                 }
                 // Real writes are barriers - must match the next write in sequence.
@@ -1429,13 +1222,7 @@ impl Recording {
         method: &str,
         args: &MetadataCallArgs,
     ) -> Option<&'a MetadataCallEvent> {
-        let search_start = state.segment_start;
-
-        let segment_end = events[search_start..]
-            .iter()
-            .position(|e| e.semantic_category.is_mutating())
-            .map(|pos| search_start + pos)
-            .unwrap_or(events.len());
+        let (search_start, segment_end) = metadata_segment_bounds(events, state.segment_start);
 
         // Search for matching read (method + args) - no consumption tracking
         events[search_start..segment_end]
@@ -1463,15 +1250,8 @@ impl Recording {
         let state = self.semantic_metadata_state.read();
 
         for (caller_id, events) in &self.metadata_events_by_caller {
-            // Get segment start for this caller (0 if not yet visited)
             let segment_start = state.get(caller_id).map(|s| s.segment_start).unwrap_or(0);
-
-            // Find segment end (next write or end of events)
-            let segment_end = events[segment_start..]
-                .iter()
-                .position(|e| e.semantic_category.is_mutating())
-                .map(|pos| segment_start + pos)
-                .unwrap_or(events.len());
+            let (segment_start, segment_end) = metadata_segment_bounds(events, segment_start);
 
             // Search within this caller's current segment
             if let Some(event) = events[segment_start..segment_end]
@@ -1482,6 +1262,63 @@ impl Recording {
             }
         }
         None
+    }
+
+    /// Merge a schema lookup from successful events in the callers' current segments.
+    ///
+    /// Fails closed: every requested relation needs an `ok` entry, all entries for a relation
+    /// must be equal, and an `error` entry for a requested relation fails the lookup. Otherwise
+    /// the recording does not tell which read the requester saw (for example, a relation
+    /// rebuilt twice, or created after one caller read it), so the lookup misses.
+    /// Model rebuilds are not metadata write barriers, so a stale read that no other read
+    /// contradicts is still used.
+    pub fn merge_list_relations_schemas_across_callers(
+        &self,
+        args: &MetadataCallArgs,
+    ) -> Option<serde_json::Value> {
+        let MetadataCallArgs::ListRelationsSchemas { relations, .. } = args else {
+            return None;
+        };
+        if relations.is_empty() {
+            return None;
+        }
+        let mut merged: HashMap<String, Option<&serde_json::Value>> = relations
+            .iter()
+            .map(|relation| (uppercase(Cow::Borrowed(relation)).into_owned(), None))
+            .collect();
+
+        let state = self.semantic_metadata_state.read();
+        for (id, events) in &self.metadata_events_by_caller {
+            let segment_start = state.get(id).map_or(0, |s| s.segment_start);
+            let (segment_start, segment_end) = metadata_segment_bounds(events, segment_start);
+            for event in &events[segment_start..segment_end] {
+                if event.method != "list_relations_schemas" || !event.success {
+                    continue;
+                }
+                let Some(result) = event.result.as_object() else {
+                    continue;
+                };
+                for (key, value) in result {
+                    let Some(entry) = merged.get_mut(uppercase(Cow::Borrowed(key)).as_ref()) else {
+                        continue;
+                    };
+                    if value.get("ok").is_none() || entry.is_some_and(|seen| seen != value) {
+                        return None;
+                    }
+                    *entry = Some(value);
+                }
+            }
+        }
+
+        // Key the result by the requested spellings, which callers look up exactly.
+        let merged = relations
+            .iter()
+            .map(|relation| {
+                let value = merged[uppercase(Cow::Borrowed(relation)).as_ref()]?;
+                Some((relation.clone(), value.clone()))
+            })
+            .collect::<Option<_>>()?;
+        Some(serde_json::Value::Object(merged))
     }
 
     /// Get the next recorded metadata event for a caller without advancing the position.
@@ -1778,51 +1615,275 @@ pub fn validate_replay(
 mod tests {
     use super::*;
     use crate::sql::diff::compare_sql;
+    use crate::time_machine::replay_types::ReplayMode;
+
+    fn list_schemas_args(relations: &[&str]) -> MetadataCallArgs {
+        MetadataCallArgs::ListRelationsSchemas {
+            unique_id: None,
+            phase: None,
+            relations: relations
+                .iter()
+                .map(|relation| (*relation).to_string())
+                .collect(),
+        }
+    }
+
+    fn metadata_event(
+        caller: &str,
+        method: &str,
+        args: MetadataCallArgs,
+        result: serde_json::Value,
+    ) -> MetadataCallEvent {
+        MetadataCallEvent {
+            caller_id: caller.to_string(),
+            seq: 0,
+            method: method.to_string(),
+            semantic_category: if method == "write" {
+                SemanticCategory::Write
+            } else {
+                SemanticCategory::MetadataRead
+            },
+            args,
+            result,
+            success: true,
+            error: None,
+            duration_ms: 0,
+            timestamp_ns: 0,
+        }
+    }
+
+    /// A successful `list_relations_schemas` read whose args are the result's keys.
+    fn schema_read(caller: &str, result: serde_json::Value) -> MetadataCallEvent {
+        let relations: Vec<&str> = result
+            .as_object()
+            .map(|entries| entries.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        let args = list_schemas_args(&relations);
+        metadata_event(caller, "list_relations_schemas", args, result)
+    }
+
+    fn recording_with_metadata_events(events: Vec<MetadataCallEvent>) -> Recording {
+        let mut recording = make_recording(Vec::new());
+        for event in events {
+            recording
+                .metadata_events_by_caller
+                .entry(event.caller_id.clone())
+                .or_default()
+                .push(event);
+        }
+        recording
+    }
+
+    fn merge_schemas(recording: &Recording, relations: &[&str]) -> Option<serde_json::Value> {
+        recording.merge_list_relations_schemas_across_callers(&list_schemas_args(relations))
+    }
 
     #[test]
-    fn test_read_only_sql_classifies_ctes_and_plain_select() {
-        for sql in [
-            "select * from tables",
-            "select 'C:\\' as p",
-            "with tables as (select * from information_schema.tables) select * from tables",
-            " WITH tables as (select 1) select * from tables",
-            "with a as ((select 1) union all (select 2)) select * from a",
-            "with a as (/* ) */ select 1 -- )\n), b as (select 2) select * from a, b",
-            "with tables as (select * from information_schema.tables where (table_schema = 'x) as')), columns as (select column_name from information_schema.columns where table_schema = 'x' and column_name = 'as)') select * from tables join columns using (table_schema)",
-            "with recursive numbers (n) as (select 1 union all select n + 1 from numbers where n < 2) select * from numbers",
-            "with cte(\"as\") as (select 'as)' as \"as\") select \"as\" from cte",
-        ] {
-            assert!(is_read_only_sql(sql), "{sql}");
-        }
+    fn test_merge_list_relations_schemas_across_callers() {
+        let ok = |label: &str| serde_json::json!({"ok": label});
+        let error = || serde_json::json!({"error": "does not exist"});
+        let failed = |caller: &str, result: serde_json::Value| MetadataCallEvent {
+            success: false,
+            ..schema_read(caller, result)
+        };
+        // (case, recorded reads, requested relations, expected merge)
+        let cases = [
+            (
+                "split relations with equal entries merge",
+                vec![
+                    schema_read("caller_a", serde_json::json!({"X": ok("x"), "Y": ok("y")})),
+                    schema_read("caller_b", serde_json::json!({"Z": ok("z")})),
+                    schema_read("caller_c", serde_json::json!({"X": ok("x")})),
+                ],
+                &["X", "Z"][..],
+                Some(serde_json::json!({"X": ok("x"), "Z": ok("z")})),
+            ),
+            (
+                "keys match case-insensitively and use the requested spelling",
+                vec![schema_read(
+                    "caller",
+                    serde_json::json!({"DB.SCHEMA.T": ok("t")}),
+                )],
+                &["db.schema.t"],
+                Some(serde_json::json!({"db.schema.t": ok("t")})),
+            ),
+            (
+                "an error entry for a relation that is not requested is ignored",
+                vec![schema_read(
+                    "caller",
+                    serde_json::json!({"X": ok("x"), "Y": error()}),
+                )],
+                &["X"],
+                Some(serde_json::json!({"X": ok("x")})),
+            ),
+            (
+                "an ok entry and an error entry for one relation disagree",
+                vec![
+                    schema_read("caller_a", serde_json::json!({"X": error()})),
+                    schema_read("caller_b", serde_json::json!({"X": ok("x")})),
+                ],
+                &["X"],
+                None,
+            ),
+            (
+                "two callers disagree",
+                vec![
+                    schema_read("caller_a", serde_json::json!({"X": ok("v1")})),
+                    schema_read("caller_b", serde_json::json!({"X": ok("v2")})),
+                ],
+                &["X"],
+                None,
+            ),
+            (
+                "the requester's own entry does not win a disagreement",
+                vec![
+                    schema_read("requester", serde_json::json!({"X": ok("own")})),
+                    schema_read("other", serde_json::json!({"X": ok("other")})),
+                ],
+                &["X"],
+                None,
+            ),
+            (
+                "a relation rebuilt twice in one segment",
+                vec![
+                    schema_read("caller", serde_json::json!({"X": ok("first build")})),
+                    schema_read("caller", serde_json::json!({"X": ok("second build")})),
+                ],
+                &["X"],
+                None,
+            ),
+            (
+                "a disagreement on one relation fails the whole request",
+                vec![
+                    schema_read("caller_a", serde_json::json!({"X": ok("x"), "Y": ok("v1")})),
+                    schema_read("caller_b", serde_json::json!({"Y": ok("v2")})),
+                ],
+                &["X", "Y"],
+                None,
+            ),
+            (
+                "an error-only relation is missing",
+                vec![
+                    schema_read("caller_a", serde_json::json!({"X": ok("x")})),
+                    schema_read("caller_b", serde_json::json!({"Y": error()})),
+                ],
+                &["X", "Y"],
+                None,
+            ),
+            (
+                "a missing relation",
+                vec![schema_read("caller", serde_json::json!({"X": ok("x")}))],
+                &["X", "MISSING"],
+                None,
+            ),
+            (
+                "a failed event is not used",
+                vec![
+                    schema_read("caller", serde_json::json!({"X": ok("x")})),
+                    failed("requester", serde_json::json!({"X": ok("other")})),
+                ],
+                &["X"],
+                Some(serde_json::json!({"X": ok("x")})),
+            ),
+            (
+                "an empty request",
+                vec![schema_read("caller", serde_json::json!({"X": ok("x")}))],
+                &[],
+                None,
+            ),
+        ];
 
-        for sql in [
-            "with rows_to_delete as (select id from t) delete from t where id in (select id from rows_to_delete)",
-            "with rows_to_insert as (select 1 as id) insert into t select id from rows_to_insert",
-            "with rows_to_update as (select id from t) update t set x = 1",
-            "with rows_to_merge as (select id from s) merge into t using rows_to_merge on t.id = rows_to_merge.id when matched then update set x = 1",
-            "with deleted as (delete from t returning *) select count(*) from deleted",
-            "create table t as with rows as (select 1) select * from rows",
-            "with a as ((select 1) union all (select 2)) delete from t",
-            // A nested WITH body can end in DML, so any nested WITH body is a write.
-            "with d as (with x as (select 1) delete from t where id in (select * from x) returning *) select * from d",
-            "with d as (with x as (select 1) insert into t select * from x returning *) select * from d",
-            "with d as (with x as (select 1) select * from x) select * from d",
-            // A CTE needs AS after its name and optional column list.
-            "with t (select 1) insert into x with u as (select 2) select * from u",
-            "with t as materialized (select 1) select * from t",
-            // The tokenizer does not know these strings or comments, so it would see a SELECT.
-            "with a as (select 'x\\' ) select 1 --') delete from t",
-            "with a as (select $$ ) select 1 $$) delete from t",
-            "with a as (select $q$ ) select 1 $q$) delete from t",
-            "with a as (select 1 // ) select 1\n) delete from t",
-            "with a as (select '''it's ) select 1 --''') delete from t",
-            // Leading comments are not trimmed.
-            "/* c */ select 1",
-            "-- c\nshow parameters",
-            "/* catalog probe */ with tables as (select 1) select * from tables",
-        ] {
-            assert!(!is_read_only_sql(sql), "{sql}");
+        for (case, reads, relations, expected) in cases {
+            let recording = recording_with_metadata_events(reads);
+            assert_eq!(merge_schemas(&recording, relations), expected, "{case}");
         }
+    }
+
+    #[test]
+    fn test_split_schema_lookup_merge_is_semantic_list_relations_schemas_only() {
+        // X and Y are each recorded by a different caller, for two methods.
+        let split_recording = || {
+            let freshness = |caller: &str, relation: &str| {
+                metadata_event(
+                    caller,
+                    "freshness",
+                    MetadataCallArgs::Freshness {
+                        relations: vec![relation.to_string()],
+                        warehouse: None,
+                    },
+                    serde_json::json!({ relation: {"fresh": true} }),
+                )
+            };
+            recording_with_metadata_events(vec![
+                schema_read("caller_a", serde_json::json!({"X": {"ok": "x"}})),
+                schema_read("caller_b", serde_json::json!({"Y": {"ok": "y"}})),
+                freshness("caller_a", "X"),
+                freshness("caller_b", "Y"),
+            ])
+        };
+        let schemas_args = list_schemas_args(&["X", "Y"]);
+        let freshness_args = MetadataCallArgs::Freshness {
+            relations: vec!["X".to_string(), "Y".to_string()],
+            warehouse: None,
+        };
+
+        let semantic = crate::time_machine::EventReplayer::new(split_recording())
+            .with_replay_mode(ReplayMode::Semantic);
+        assert_eq!(
+            semantic
+                .get_metadata_result("requester", "list_relations_schemas", &schemas_args)
+                .unwrap()
+                .unwrap(),
+            serde_json::json!({"X": {"ok": "x"}, "Y": {"ok": "y"}})
+        );
+        assert!(
+            semantic
+                .get_metadata_result("requester", "freshness", &freshness_args)
+                .is_none()
+        );
+
+        let strict = crate::time_machine::EventReplayer::new(split_recording());
+        assert!(
+            strict
+                .get_metadata_result("requester", "list_relations_schemas", &schemas_args)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_merge_list_relations_schemas_respects_write_barriers() {
+        // A metadata write (for example create_schemas_if_not_exists) separates two reads of X.
+        // Only the read in the caller's current segment counts, so the read past the barrier is
+        // not a disagreement.
+        let recording = recording_with_metadata_events(vec![
+            schema_read("caller", serde_json::json!({"X": {"ok": "before"}})),
+            metadata_event(
+                "caller",
+                "write",
+                list_schemas_args(&[]),
+                serde_json::Value::Null,
+            ),
+            schema_read("caller", serde_json::json!({"X": {"ok": "after"}})),
+        ]);
+
+        assert_eq!(
+            merge_schemas(&recording, &["X"]),
+            Some(serde_json::json!({"X": {"ok": "before"}}))
+        );
+        assert!(
+            recording
+                .take_semantic_metadata_match(
+                    "caller",
+                    "write",
+                    &list_schemas_args(&[]),
+                    SemanticCategory::Write,
+                )
+                .is_some()
+        );
+        assert_eq!(
+            merge_schemas(&recording, &["X"]),
+            Some(serde_json::json!({"X": {"ok": "after"}}))
+        );
     }
 
     #[test]
@@ -1931,7 +1992,7 @@ mod tests {
             events.sort_by_key(|e| e.seq);
         }
         let read_only_execute_seqs_by_node =
-            read_only_execute_seqs_by_node(&adapter_events_by_node);
+            read_only_execute_seqs_by_node(&adapter_events_by_node, AdapterType::Snowflake);
 
         Recording {
             header: RecordingHeader {
@@ -2667,7 +2728,7 @@ mod tests {
                 .push(event);
         }
         let read_only_execute_seqs_by_node =
-            read_only_execute_seqs_by_node(&adapter_events_by_node);
+            read_only_execute_seqs_by_node(&adapter_events_by_node, AdapterType::Snowflake);
 
         let recording = Recording {
             header: RecordingHeader {
@@ -4009,7 +4070,7 @@ mod tests {
             sao_events_map.insert(event.node_id.clone(), event);
         }
         let read_only_execute_seqs_by_node =
-            read_only_execute_seqs_by_node(&adapter_events_by_node);
+            read_only_execute_seqs_by_node(&adapter_events_by_node, AdapterType::Snowflake);
 
         Recording {
             header: RecordingHeader {
