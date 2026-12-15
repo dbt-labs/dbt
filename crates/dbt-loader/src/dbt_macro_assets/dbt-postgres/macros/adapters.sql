@@ -68,12 +68,88 @@
           character_maximum_length,
           numeric_precision,
           numeric_scale
+      from (
+          select
+              column_name,
+              data_type,
+              character_maximum_length,
+              numeric_precision,
+              numeric_scale,
+              ordinal_position
 
-      from {{ relation.information_schema('columns') }}
-      where table_name = '{{ relation.identifier }}'
-        {% if relation.schema %}
-        and table_schema = '{{ relation.schema }}'
-        {% endif %}
+          from {{ relation.information_schema('columns') }}
+          where table_name = '{{ relation.identifier }}'
+            {% if relation.schema %}
+            and table_schema = '{{ relation.schema }}'
+            {% endif %}
+
+          union all
+
+          {# Postgres excludes materialized views from information_schema.columns,
+             so read them from pg_catalog, mirroring that view's own definition
+             so data_type and sizes match what tables and views return. The
+             information_schema._pg_* helpers are internal, kept on purpose for
+             parity with the view, which calls them itself. #}
+          select
+              a.attname as column_name,
+              case
+                  when t.typtype = 'd' then
+                      case
+                          when bt.typelem <> 0 and bt.typlen = -1 then 'ARRAY'
+                          when nbt.nspname = 'pg_catalog'
+                              then pg_catalog.format_type(t.typbasetype, null)
+                          else 'USER-DEFINED'
+                      end
+                  else
+                      case
+                          when t.typelem <> 0 and t.typlen = -1 then 'ARRAY'
+                          when nt.nspname = 'pg_catalog'
+                              then pg_catalog.format_type(a.atttypid, null)
+                          else 'USER-DEFINED'
+                      end
+              end as data_type,
+              information_schema._pg_char_max_length(
+                  information_schema._pg_truetypid(a, t),
+                  information_schema._pg_truetypmod(a, t)
+              ) as character_maximum_length,
+              information_schema._pg_numeric_precision(
+                  information_schema._pg_truetypid(a, t),
+                  information_schema._pg_truetypmod(a, t)
+              ) as numeric_precision,
+              information_schema._pg_numeric_scale(
+                  information_schema._pg_truetypid(a, t),
+                  information_schema._pg_truetypmod(a, t)
+              ) as numeric_scale,
+              a.attnum as ordinal_position
+
+          from pg_catalog.pg_attribute a
+          join pg_catalog.pg_class c
+              on c.oid = a.attrelid
+          join pg_catalog.pg_namespace n
+              on n.oid = c.relnamespace
+          join pg_catalog.pg_type t
+              on t.oid = a.atttypid
+          join pg_catalog.pg_namespace nt
+              on nt.oid = t.typnamespace
+          left join pg_catalog.pg_type bt
+              on t.typtype = 'd'
+              and t.typbasetype = bt.oid
+          left join pg_catalog.pg_namespace nbt
+              on nbt.oid = bt.typnamespace
+          where c.relkind = 'm'
+            and c.relname = '{{ relation.identifier }}'
+            {% if relation.schema %}
+            and n.nspname = '{{ relation.schema }}'
+            {% endif %}
+            and a.attnum > 0
+            and not a.attisdropped
+            and (
+                pg_catalog.pg_has_role(c.relowner, 'USAGE')
+                or pg_catalog.has_column_privilege(
+                    c.oid, a.attnum, 'SELECT, INSERT, UPDATE, REFERENCES'
+                )
+            )
+      ) as columns
       order by ordinal_position
 
   {% endcall %}

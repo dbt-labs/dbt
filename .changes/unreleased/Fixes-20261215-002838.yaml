@@ -1,0 +1,7 @@
+kind: Fixes
+body: Postgres get_columns_in_relation now returns columns for materialized views
+time: 2026-12-15T00:28:38.442583271Z
+custom:
+    author: ksaiharshavinay
+    issue: "17528"
+    project: dbt-core
