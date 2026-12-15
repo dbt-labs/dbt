@@ -25,7 +25,7 @@ pub(super) fn connection_fingerprint(
                 )
             })
             .collect::<Vec<_>>(),
-        _ => return super::config_fingerprint(options),
+        _ => return super::adbc::config_fingerprint(options),
     };
     database::Builder::fingerprint(options.iter().chain(extra.iter()))
 }
