@@ -12,7 +12,6 @@ use dbt_adapter::relation::{RelationObject, create_relation};
 use dbt_adapter_core::AdapterType;
 use dbt_agate::AgateTable;
 use dbt_jinja_utils::mock_object::MockJinjaObject;
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::common::DbtMaterialization;
 use dbt_schemas::schemas::dbt_catalogs::TableFormat;
 use dbt_schemas::schemas::project::{
@@ -22,6 +21,7 @@ use dbt_schemas::schemas::relations::SNOWFLAKE_RESOLVED_QUOTING;
 use dbt_schemas::schemas::{
     AdapterAttr, CommonAttributes, DbtModel, DbtModelAttr, NodeBaseAttributes,
 };
+use dbt_schemas_core::dbt_types::RelationType;
 use dbt_yaml::Spanned;
 use minijinja::Value;
 use minijinja::value::{Kwargs, ValueMap};

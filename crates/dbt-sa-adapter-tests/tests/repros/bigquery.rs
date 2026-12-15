@@ -13,9 +13,6 @@ use dbt_test_utils::adapter_record_replay::{
 };
 use dbt_test_utils::task::CaptureRunResults;
 
-/// Every BigQuery test runs on the Foundry driver unless it says otherwise.
-const BIGQUERY_DRIVER: &[(&str, &str)] = &[("DBT_ADBC_BIGQUERY_USE_FOUNDRY", "1")];
-
 /// Runs `commands` on the repro project at `project_path`, in record or replay mode.
 async fn run_fs_record_replay_bigquery(
     test_name: &str,
@@ -31,7 +28,7 @@ async fn run_fs_record_replay_bigquery(
         None,
         commands,
         None,
-        BIGQUERY_DRIVER,
+        &[],
     )
     .await
 }
@@ -80,13 +77,7 @@ async fn bigquery_unit_test_existing_parent_timestamp_fixtures() -> FsResult<()>
     task_seq.task(Box::new(Arc::clone(&captured)));
     // Keep cleanup from replacing the test artifact in recording mode.
     task_seq
-        .execute_in_with_env(
-            &env,
-            &[
-                ("DBT_ADBC_BIGQUERY_USE_FOUNDRY", "1"),
-                ("DBT_WRITE_JSON", "false"),
-            ],
-        )
+        .execute_in_with_env(&env, &[("DBT_WRITE_JSON", "false")])
         .await?;
 
     let artifact = captured
@@ -127,7 +118,7 @@ async fn adapters_bigquery_repros_sharded_tables() -> FsResult<()> {
         // run_0 creates the relations the test reads.
         &["run-operation seed_bigquery", "compile", "run"],
         None,
-        BIGQUERY_DRIVER,
+        &[],
     )
     .await
 }
@@ -150,7 +141,7 @@ async fn adapters_bigquery_metadata_source_freshness_overrides() -> FsResult<()>
         // run_0 creates the relations the test reads.
         &["run-operation seed_bigquery", "source freshness"],
         None,
-        BIGQUERY_DRIVER,
+        &[],
     )
     .await
 }

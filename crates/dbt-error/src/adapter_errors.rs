@@ -351,7 +351,11 @@ impl fmt::Display for AdapterError {
         // except Bridge ones: its driver leaves them out of the message.
         if !matches!(self.kind, AdapterErrorKind::Driver) || self.is_bridge() {
             let sqlstate: &str = self.sqlstate();
-            if sqlstate != "00000" || self.vendor_code.is_some() {
+            // A driver error mapped to another kind (a missing table is `NotFound`) can
+            // already name its SQLSTATE, as Databricks messages do.
+            let in_message =
+                self.vendor_code.is_none() && message.contains(&format!("SQLSTATE: {sqlstate}"));
+            if (sqlstate != "00000" || self.vendor_code.is_some()) && !in_message {
                 write!(f, " (SQLSTATE: {sqlstate}")?;
                 if let Some(vendor_code) = self.vendor_code {
                     write!(f, ", Vendor code: {vendor_code}")?;
@@ -703,6 +707,29 @@ Check that your dbt platform token is valid and can access this project."
         assert_eq!(
             code_for(AdapterErrorKind::Driver, "99999"),
             ErrorCode::DbDriverFailed
+        );
+    }
+
+    #[test]
+    fn sqlstate_suffix_is_not_repeated() {
+        let display = |msg: &str, vendor_code| {
+            AdapterError::new_with_sqlstate_and_vendor_code(
+                AdapterErrorKind::NotFound,
+                msg.to_string(),
+                *b"42P01",
+                vendor_code,
+            )
+            .to_string()
+        };
+        let named = "[TABLE_OR_VIEW_NOT_FOUND] The table cannot be found. SQLSTATE: 42P01";
+        assert_eq!(display(named, None), named);
+        assert_eq!(
+            display("table not found", None),
+            "table not found (SQLSTATE: 42P01)"
+        );
+        assert_eq!(
+            display(named, Some(2003)),
+            format!("{named} (SQLSTATE: 42P01, Vendor code: 2003)")
         );
     }
 }

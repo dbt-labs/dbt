@@ -707,6 +707,9 @@ fn normalize_volatile_keys(content: String, deterministic_sort: bool) -> String 
             for key in &keys {
                 find_key_and_normalize(&mut json, key);
             }
+            // The Invocation span has one entry per CLI arg. Listed in full, every golden
+            // would change each time an arg is added.
+            apply_by_path(&mut json, "attributes.flags", normalize_value);
 
             for (key_path, pattern, replacement) in REGEX_KEYS {
                 let re = regex::Regex::new(pattern)

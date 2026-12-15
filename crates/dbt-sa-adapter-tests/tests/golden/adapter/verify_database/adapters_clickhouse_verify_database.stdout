@@ -1,6 +1,5 @@
    dbt-oss 
    Loading profiles.yml
-debug:warning=static analysis for adapter: ClickHouse is disabled
    Parsing models/b.sql
 verify_db using target.database: False
 verify_db using a non target.database: False

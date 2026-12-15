@@ -6,9 +6,9 @@ use crate::relation::Relation;
 use crate::{AdapterEngine, AdapterResult};
 use arrow_array::{Array, ListArray, RecordBatch, StringArray, StructArray};
 use dbt_adapter_core::AdapterType;
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::common::{ResolvedQuoting, normalize_quote};
 use dbt_schemas::schemas::relations::base::BaseRelation;
+use dbt_schemas_core::dbt_types::RelationType;
 use std::sync::Arc;
 
 pub(crate) fn list_relations_via_adbc(

@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
-use dbt_schemas::schemas::ResolvedCloudConfig;
+use dbt_schemas_core::dbt_cloud::ResolvedCloudConfig;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, atomic::AtomicBool};
 

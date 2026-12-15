@@ -1,7 +1,7 @@
 use std::env;
 use std::sync::OnceLock;
 
-use dbt_schemas::schemas::ResolvedCloudConfig;
+use dbt_schemas_core::dbt_cloud::ResolvedCloudConfig;
 
 #[derive(Debug)]
 pub struct InvocationConfig {

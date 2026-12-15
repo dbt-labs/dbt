@@ -50,6 +50,7 @@ dbt-runtime = { workspace = true }
 dbt-scheduler = { workspace = true }
 dbt-schema-store = { workspace = true }
 dbt-schemas = { workspace = true }
+dbt-schemas-core = { workspace = true }
 dbt-state = { workspace = true }
 dbt-tasks-core = { workspace = true }
 dbt-tasks-sa = { workspace = true }
@@ -62,7 +63,6 @@ astral-tokio-tar = { workspace = true }
 async-compression = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }
-chrono-tz = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 console = { workspace = true }
 dotenvy = { workspace = true }

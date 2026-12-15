@@ -2605,6 +2605,7 @@ fn is_elementary_tmp_timestamp(digits: &str) -> bool {
         && matches!(digits[..4].parse::<u16>(), Ok(2000..=2100))
 }
 
+#[cfg(feature = "time-machine-replay")]
 pub(crate) fn has_elementary_tmp_suffix(value: &str) -> bool {
     ELEMENTARY_TMP_DIGITS_RE
         .captures_iter(value)

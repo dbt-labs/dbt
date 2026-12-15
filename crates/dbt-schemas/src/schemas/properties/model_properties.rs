@@ -267,6 +267,17 @@ impl PartialEq for DataTestState {
 
 impl Eq for DataTestState {}
 
+/// The dbt State configs supported on seeds: `execute_hooks_on_any_reuse` and
+/// `ignore_external_modifications`.
+#[skip_serializing_none]
+#[derive(Deserialize, Serialize, Debug, Clone, DbtSchema, PartialEq, Eq)]
+pub struct SeedState {
+    #[serde(alias = "execute_hooks_on_reuse")]
+    pub execute_hooks_on_any_reuse: Option<bool>,
+    #[serde(default, deserialize_with = "bool_or_string_bool")]
+    pub ignore_external_modifications: Option<bool>,
+}
+
 fn updates_on_eq(a: &Option<UpdatesOn>, b: &Option<UpdatesOn>) -> bool {
     match (a.as_ref(), b.as_ref()) {
         (None, None) => true,

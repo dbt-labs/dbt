@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, TimeUnit};
-use dbt_common::{FsResult, stdfs};
+use dbt_error::{FsResult, stdfs};
 use serde::{Deserialize, Serialize};
 
 use crate::epoch_io;

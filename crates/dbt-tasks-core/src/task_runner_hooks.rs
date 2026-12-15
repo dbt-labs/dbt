@@ -9,9 +9,9 @@ use dbt_dag::schedule::Schedule;
 use dbt_jinja_utils::jinja_environment::JinjaEnv;
 use dbt_schema_store::DataStoreTrait;
 use dbt_schema_store::store::SchemaStore;
-use dbt_schemas::schemas::ResolvedCloudConfig;
 use dbt_schemas::schemas::StateArtifacts;
 use dbt_schemas::state::ResolverState;
+use dbt_schemas_core::dbt_cloud::ResolvedCloudConfig;
 use petgraph::Graph;
 
 use crate::RunTasksArgs;

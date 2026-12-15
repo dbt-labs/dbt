@@ -1,6 +1,6 @@
 use crate::{AuthError, Credential};
-use dbt_schemas::schemas::DbtCloudConfig;
 use dbt_schemas::schemas::project::ProjectDbtCloudConfig;
+use dbt_schemas_core::dbt_cloud::DbtCloudConfig;
 use serde::Deserialize;
 use std::io::ErrorKind;
 use std::path::PathBuf;

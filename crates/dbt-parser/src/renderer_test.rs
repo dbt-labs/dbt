@@ -8,11 +8,11 @@ mod tests {
     use dbt_common::serde_utils::Omissible;
     use dbt_jinja_utils::jinja_environment::JinjaEnv;
     use dbt_jinja_utils::listener::DefaultJinjaTypeCheckEventListenerFactory;
-    use dbt_schemas::filter::RunFilter;
     use dbt_schemas::schemas::common::DbtQuoting;
     use dbt_schemas::schemas::project::ModelConfig;
     use dbt_schemas::schemas::properties::ModelProperties;
     use dbt_schemas::state::{DbtAsset, DbtRuntimeConfig};
+    use dbt_schemas_core::filter::RunFilter;
     use indexmap::IndexMap;
     use minijinja::Environment;
     use std::collections::BTreeMap;

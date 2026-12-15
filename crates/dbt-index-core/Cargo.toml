@@ -32,6 +32,7 @@ chrono = { workspace = true }
 dbt-adbc = { workspace = true }
 dbt-flags = { workspace = true }
 dbt-fusion-workspace-hack = { version = "0.1" }
+dbt-metadata-parquet = { workspace = true }
 parquet = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_arrow = { workspace = true }

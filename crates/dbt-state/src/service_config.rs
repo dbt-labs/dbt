@@ -3,18 +3,23 @@ use std::env;
 use std::fmt;
 use std::time::Duration;
 
-use dbt_cloud_config::ResolvedCloudConfig;
 use dbt_schemas::state::DbtProfile;
+use dbt_schemas_core::dbt_cloud::ResolvedCloudConfig;
 
 use crate::proto::query_cache::{Struct, Value, value};
 
 pub const DEFAULT_API_URL: &str = "api.state.dbt.com:443";
 pub const DEFAULT_OAUTH_TOKEN_URL: &str = "https://auth.state.dbt.com/token";
 pub const DEFAULT_OAUTH_AUTH_URL: &str = "https://auth.state.dbt.com";
-pub const DEFAULT_API_CLIENT_TIMEOUT_SECONDS: u64 = 60;
+pub const DEFAULT_API_CLIENT_TIMEOUT_SECONDS: u64 = 30;
 /// Total attempts per State API request when a transient (UNAVAILABLE / dropped
 /// connection) transport error occurs.
 pub const DEFAULT_API_CLIENT_MAX_ATTEMPTS: u32 = 3;
+/// Consecutive failed requests after which the State service is skipped for the
+/// rest of the run. `0` turns the breaker off.
+pub const DEFAULT_API_CLIENT_MAX_CONSECUTIVE_FAILURES: u32 = 3;
+/// Minimum time the counted failures must span before the breaker trips.
+pub const DEFAULT_API_CLIENT_MIN_FAILURE_SPAN_SECONDS: u64 = 30;
 pub const DEFAULT_FRESHNESS_TOLERANCE_SECONDS: i64 = 2700;
 pub const DEFAULT_OAUTH_CLIENT_ID: &str = "2fd87cd5-69a6-4c5f-9097-747a58f0edf6";
 pub const DEFAULT_DEFER_TO: &str = "prod";
@@ -66,6 +71,10 @@ pub struct RunCacheServiceConfig {
     /// Total attempts per request on transient (dropped-connection) transport
     /// errors. `1` disables retries; clamped to gRPC's cap of 5 by the client.
     pub max_attempts: u32,
+    /// Consecutive failed requests that disable the service for the rest of the
+    /// run (once they also span `min_failure_span`). `0` disables the breaker.
+    pub max_consecutive_failures: u32,
+    pub min_failure_span: Duration,
     pub defer_to: String,
     pub defer_log_level: String,
     pub enable_response_logging: bool,
@@ -163,6 +172,17 @@ impl RunCacheServiceConfig {
             Some(value) => parse_u32("API_CLIENT_MAX_ATTEMPTS", &value)?,
             None => DEFAULT_API_CLIENT_MAX_ATTEMPTS,
         };
+        let max_consecutive_failures =
+            match config_value(&mut get_env, "API_CLIENT_MAX_CONSECUTIVE_FAILURES") {
+                Some(value) => parse_u32("API_CLIENT_MAX_CONSECUTIVE_FAILURES", &value)?,
+                None => DEFAULT_API_CLIENT_MAX_CONSECUTIVE_FAILURES,
+            };
+        let min_failure_span = match config_value(&mut get_env, "API_CLIENT_MIN_FAILURE_SPAN") {
+            Some(value) => {
+                Duration::from_secs(parse_u64_seconds("API_CLIENT_MIN_FAILURE_SPAN", &value)?)
+            }
+            None => Duration::from_secs(DEFAULT_API_CLIENT_MIN_FAILURE_SPAN_SECONDS),
+        };
         let defer_to =
             config_value(&mut get_env, "DEFER_TO").unwrap_or_else(|| DEFAULT_DEFER_TO.to_string());
         let defer_log_level = config_value(&mut get_env, "DEFER_LOG_LEVEL")
@@ -234,6 +254,8 @@ impl RunCacheServiceConfig {
             secure,
             org_id: config_value(&mut get_env, "ORG_ID"),
             platform_account_id: None,
+            max_consecutive_failures,
+            min_failure_span,
             oauth_client_id: state_config_value(
                 &mut get_env,
                 STATE_OAUTH_CLIENT_ID_ENV,
@@ -302,6 +324,8 @@ impl RunCacheServiceConfig {
             oauth_auth_url: DEFAULT_OAUTH_AUTH_URL.to_string(),
             timeout: Duration::from_secs(DEFAULT_API_CLIENT_TIMEOUT_SECONDS),
             max_attempts: DEFAULT_API_CLIENT_MAX_ATTEMPTS,
+            max_consecutive_failures: DEFAULT_API_CLIENT_MAX_CONSECUTIVE_FAILURES,
+            min_failure_span: Duration::from_secs(DEFAULT_API_CLIENT_MIN_FAILURE_SPAN_SECONDS),
             defer_to: DEFAULT_DEFER_TO.to_string(),
             defer_log_level: DEFAULT_DEFER_LOG_LEVEL.to_string(),
             enable_response_logging: true,
@@ -382,6 +406,16 @@ impl RunCacheServiceConfig {
             &mut fields,
             "api_client_max_attempts",
             i64::from(self.max_attempts),
+        );
+        insert_i64(
+            &mut fields,
+            "api_client_max_consecutive_failures",
+            i64::from(self.max_consecutive_failures),
+        );
+        insert_i64(
+            &mut fields,
+            "api_client_min_failure_span",
+            i64::try_from(self.min_failure_span.as_secs()).unwrap_or(i64::MAX),
         );
         insert_string(
             &mut fields,
@@ -716,8 +750,10 @@ mod tests {
         assert_eq!(config.oauth_token_url, DEFAULT_OAUTH_TOKEN_URL);
         assert!(config.enabled);
         assert!(config.secure);
-        assert_eq!(config.timeout, Duration::from_secs(60));
+        assert_eq!(config.timeout, Duration::from_secs(30));
         assert_eq!(config.max_attempts, DEFAULT_API_CLIENT_MAX_ATTEMPTS);
+        assert_eq!(config.max_consecutive_failures, 3);
+        assert_eq!(config.min_failure_span, Duration::from_secs(30));
         assert_eq!(config.defer_to, "prod");
         assert_eq!(config.defer_log_level, "off");
         assert!(config.enable_response_logging);
@@ -962,6 +998,8 @@ mod tests {
             ("RUN_CACHE_API_SECURE", "0"),
             ("RUN_CACHE_API_CLIENT_TIMEOUT", "2m"),
             ("RUN_CACHE_API_CLIENT_MAX_ATTEMPTS", "5"),
+            ("RUN_CACHE_API_CLIENT_MAX_CONSECUTIVE_FAILURES", "7"),
+            ("RUN_CACHE_API_CLIENT_MIN_FAILURE_SPAN", "2m"),
             ("RUN_CACHE_FRESHNESS_TOLERANCE", "45min"),
             ("RUN_CACHE_TOLERATE_NONDETERMINISM", "yes"),
             ("RUN_CACHE_ENABLE_LENIENT_DEPENDENCIES", "off"),
@@ -977,6 +1015,8 @@ mod tests {
         assert!(!config.secure);
         assert_eq!(config.timeout, Duration::from_secs(120));
         assert_eq!(config.max_attempts, 5);
+        assert_eq!(config.max_consecutive_failures, 7);
+        assert_eq!(config.min_failure_span, Duration::from_secs(120));
         assert_eq!(config.freshness_tolerance_seconds, 2700);
         assert!(config.tolerate_nondeterminism);
         assert!(!config.enable_lenient_dependencies);
@@ -1003,6 +1043,17 @@ mod tests {
         let err = config_from_pairs(&[("RUN_CACHE_API_CLIENT_MAX_ATTEMPTS", "lots")]).unwrap_err();
 
         assert!(err.to_string().contains("API_CLIENT_MAX_ATTEMPTS"));
+    }
+
+    #[test]
+    fn max_consecutive_failures_rejects_non_integer_values() {
+        let err = config_from_pairs(&[("RUN_CACHE_API_CLIENT_MAX_CONSECUTIVE_FAILURES", "-1")])
+            .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("API_CLIENT_MAX_CONSECUTIVE_FAILURES")
+        );
     }
 
     #[test]

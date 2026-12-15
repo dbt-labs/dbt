@@ -9,7 +9,7 @@
  Succeeded model adapters_snowflake_repros_snowflake_incremental_transient.model_a (table) [1 of 2 in duration]
  Rendering models/incremental.sql
    Running models/incremental.sql
- Succeeded model adapters_snowflake_repros_snowflake_incremental_transient.incremental (incremental) [2 of 2 in duration]
+ Succeeded model adapters_snowflake_repros_snowflake_incremental_transient.incremental (incremental) [2 of 2 in duration, 1 row]
 ==================== Execution Summary =====================
 Finished 'run' successfully for target 'snowflake' [duration]
 Processed: 2 models

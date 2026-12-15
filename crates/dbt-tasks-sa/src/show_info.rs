@@ -164,7 +164,7 @@ pub fn run_show_info_schema(
     Ok(())
 }
 
-/// The public injected tables whose flag is on, each with its qualified name: views by their
+/// The public injected tables that are on, each with its qualified name: views by their
 /// name, as the catalog's tables are.
 fn injected_tables(tables: &[ResolvedInjectedTable<'static>]) -> Vec<InjectedView> {
     tables

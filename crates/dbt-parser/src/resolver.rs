@@ -1,11 +1,12 @@
 //! Module containing the entrypoint for the resolve phase.
+use dbt_adapter::behavior::{make_behavior, overrides_from_flags, supports_concurrent_microbatch};
 use dbt_adapter::load_catalogs;
 use dbt_adapter_core::AdapterType;
 #[allow(unused_imports)]
 use dbt_common::FsError;
 use dbt_common::cancellation::CancellationToken;
 use dbt_common::constants::DBT_GENERIC_TESTS_DIR_NAME;
-use dbt_common::io_args::{FsCommand, multi_adapter_enabled, project_flag_lookup};
+use dbt_common::io_args::{FsCommand, project_flag_lookup};
 use dbt_common::once_cell_vars::DISPATCH_CONFIG;
 use dbt_common::path::DbtPath;
 use dbt_common::stdfs;
@@ -221,15 +222,13 @@ pub async fn resolve(
         dbt_state.root_project(),
         &dbt_state.dbt_profile.adapters,
         dbt_state.dbt_profile.default_adapter,
-        // Read the flag only when it can matter: it warns on a malformed value at every read.
-        dbt_state.dbt_profile.adapters.len() > 1 && multi_adapter_enabled(),
+        dbt_state.dbt_profile.is_multi_adapter(),
     )?;
     let root_project_configs = Arc::new(root_project_configs);
     // Process packages in topological order
 
     let mut node_resolver = NodeResolver::from_dbt_nodes(
         &nodes,
-        adapter_type,
         root_project_name.to_string(),
         None,
         arg.sample_config.clone(),
@@ -373,10 +372,16 @@ pub async fn resolve(
     // Ensure that there are no duplicate relations
     check_relation_uniqueness(&nodes)?;
 
-    match nodes.warn_on_microbatch(adapter_type) {
-        Ok(_) => {}
-        Err(e) => {
-            emit_warn_log_from_fs_error(*e);
+    let behavior = make_behavior(
+        adapter_type,
+        &overrides_from_flags(&dbt_state.flags_with_user_settings()),
+    );
+    if !supports_concurrent_microbatch(adapter_type, &behavior) {
+        match nodes.warn_on_microbatch(adapter_type) {
+            Ok(_) => {}
+            Err(e) => {
+                emit_warn_log_from_fs_error(*e);
+            }
         }
     }
 
@@ -1422,6 +1427,8 @@ fn check_upstreams_reachable(
             upstream_is_catalog_reachable(up, catalogs, default_adapter)
         } else if let Some(seed) = nodes.seeds.get(upstream_id) {
             seed_upstream_is_catalog_reachable(seed, catalogs)
+        } else if let Some(snapshot) = nodes.snapshots.get(upstream_id) {
+            Ok(snapshot.node_adapter() == AdapterType::LakeCompute)
         } else {
             Ok(false)
         }?;
@@ -2580,6 +2587,34 @@ catalogs:
             assert!(
                 check_compute_platform_upstreams(&nodes, available, AdapterType::Bigquery).is_err()
             );
+        }
+    }
+
+    #[test]
+    fn check_compute_platform_upstreams_accepts_a_lakecompute_snapshot() {
+        use super::check_compute_platform_upstreams;
+        use dbt_adapter_core::AdapterType;
+        use dbt_schemas::schemas::{DbtModel, DbtSnapshot, Nodes};
+        use std::sync::Arc;
+
+        for (snapshot_adapter, accepted) in [
+            (AdapterType::LakeCompute, true),
+            (AdapterType::Snowflake, false),
+        ] {
+            let mut parent = DbtSnapshot::default();
+            parent.__base_attr__.adapter = snapshot_adapter;
+            let mut child = DbtModel::default();
+            child.__base_attr__.adapter = AdapterType::LakeCompute;
+            child.__base_attr__.depends_on.nodes = vec!["snapshot.test.parent".into()];
+            let mut nodes = Nodes::default();
+            nodes
+                .snapshots
+                .insert("snapshot.test.parent".into(), Arc::new(parent));
+            nodes
+                .models
+                .insert("model.test.child".into(), Arc::new(child));
+            let result = check_compute_platform_upstreams(&nodes, None, AdapterType::LakeCompute);
+            assert_eq!(result.is_ok(), accepted, "{snapshot_adapter:?}");
         }
     }
 

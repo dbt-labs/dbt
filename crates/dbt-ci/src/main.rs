@@ -25,6 +25,10 @@ enum Cmd {
     /// Fetch and stage optional runtime packages for a release target.
     Packages(dbt_ci::packages::PackagesArgs),
 
+    /// Fetch one pinned optional package into a cache directory and print its path.
+    #[command(name = "fetch-package")]
+    FetchPackage(dbt_ci::packages::FetchPackageArgs),
+
     /// Homebrew formula commands.
     #[command(subcommand)]
     Homebrew(HomebrewCmd),
@@ -55,6 +59,7 @@ enum HomebrewCmd {
 fn main() -> ExitCode {
     match Cli::parse().cmd {
         Cmd::Packages(args) => dbt_ci::packages::execute(args),
+        Cmd::FetchPackage(args) => dbt_ci::packages::execute_fetch(args),
         Cmd::BumpCargoVersion(args) => dbt_ci::bump_cargo_version::execute(args),
         Cmd::Homebrew(HomebrewCmd::Render(args)) => dbt_ci::homebrew::render::execute(args),
         Cmd::Homebrew(HomebrewCmd::Publish(args)) => dbt_ci::homebrew::publish::execute(args),

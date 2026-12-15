@@ -1,0 +1,17 @@
+name: 'snowflake_rows_affected'
+
+config-version: 2
+version: '0.1'
+
+profile: 'fusion_tests'
+
+model-paths: ["models"]
+macro-paths: ["macros"]
+
+target-path: "target"
+clean-targets:
+    - "target"
+    - "logs"
+
+on-run-end:
+    - "{{ log_row_counts(results) }}"

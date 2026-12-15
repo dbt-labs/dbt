@@ -29,5 +29,6 @@ pub mod record_batch;
 pub mod retry;
 pub mod sidecar_client;
 pub mod statement;
+pub mod stmt_splitter;
 
 pub type Options = Vec<(String, OptionValue)>;

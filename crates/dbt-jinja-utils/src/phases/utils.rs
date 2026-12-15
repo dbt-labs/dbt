@@ -1,7 +1,16 @@
 use std::collections::BTreeMap;
 
+use dbt_common::tracing::{dbt_emit::emit_compatibility_probe, dbt_metrics::NamedProbe};
 use dbt_schemas::schemas::profiles::{DbConfig, TargetContext};
 use minijinja::value::Value as MinijinjaValue;
+
+/// Emit [`NamedProbe::StaticAnalysisConfigRead`] when a template reads the config key `name`
+/// with `config.get` or `config.require`, and `name` is `static_analysis`.
+pub(crate) fn probe_static_analysis_config_read(name: &str) {
+    if name == "static_analysis" {
+        emit_compatibility_probe(NamedProbe::StaticAnalysisConfigRead);
+    }
+}
 
 /// The parse env globals a connection sets: `target` (also `env`), `database`, `schema`.
 pub struct TargetGlobals {

@@ -1,3 +1,4 @@
+use crate::schemas::common::SqlStaticAnalysisConfig;
 use dbt_adapter_core::AdapterType;
 
 use crate::schemas::serde::AdapterTypeOrArray;
@@ -26,7 +27,7 @@ use crate::schemas::project::configs::common::{
     LazyDefault, LazyWarehouseSpecificNodeConfig, SharedDefault, WarehouseSpecificNodeConfig,
 };
 use crate::schemas::project::configs::model_config::LatestVersionPointer;
-use crate::schemas::properties::{ModelFreshness, ModelState};
+use crate::schemas::properties::{ModelFreshness, ModelState, SeedState};
 
 use crate::schemas::serde::{bool_or_string_bool, string_or_number_to_string};
 
@@ -499,6 +500,8 @@ pub struct ManifestSnapshotConfig {
     )]
     pub quoting: Option<DbtQuoting>,
     pub static_analysis: Option<Spanned<StaticAnalysisKind>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub static_analysis_config: Option<SqlStaticAnalysisConfig>,
     #[serde(
         default,
         deserialize_with = "crate::schemas::serde::default_type",
@@ -558,6 +561,7 @@ impl From<SnapshotConfig> for ManifestSnapshotConfig {
             event_time: config.event_time,
             quoting: config.quoting,
             static_analysis: config.static_analysis,
+            static_analysis_config: config.static_analysis_config,
             meta: config.meta,
             group: config.group,
             quote_columns: config.quote_columns,
@@ -608,6 +612,7 @@ impl From<ManifestSnapshotConfig> for SnapshotConfig {
             event_time: config.event_time,
             quoting: config.quoting,
             static_analysis: config.static_analysis,
+            static_analysis_config: config.static_analysis_config,
             meta: config.meta,
             group: config.group,
             quote_columns: config.quote_columns,
@@ -992,6 +997,8 @@ pub struct ManifestModelConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub table_format: Option<String>,
     pub static_analysis: Option<Spanned<StaticAnalysisKind>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub static_analysis_config: Option<SqlStaticAnalysisConfig>,
     #[schemars(with = "ManifestModelRareFreshnessConfig")]
     pub __rare_freshness__: LazyDefault<ManifestModelRareFreshnessConfig>,
     #[serde(
@@ -1141,6 +1148,8 @@ pub struct ManifestSeedConfig {
     )]
     pub quoting: Option<DbtQuoting>,
     pub materialized: Option<DbtMaterialization>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<SeedState>,
     // Adapter specific configs
     #[schemars(with = "WarehouseSpecificNodeConfig")]
     pub __warehouse_specific_config__: LazyWarehouseSpecificNodeConfig,
@@ -1180,6 +1189,7 @@ impl From<SeedConfig> for ManifestSeedConfig {
             tags: config.tags.into_inner(),
             quoting: config.quoting,
             materialized: config.materialized,
+            state: config.state,
             __warehouse_specific_config__: config.__warehouse_specific_config__,
         }
     }
@@ -1221,6 +1231,7 @@ impl From<ManifestSeedConfig> for SeedConfig {
             tags: crate::schemas::project::configs::config_merge::Tags(config.tags),
             quoting: config.quoting,
             materialized: config.materialized,
+            state: config.state,
             __warehouse_specific_config__: config.__warehouse_specific_config__,
         }
     }
@@ -1280,6 +1291,7 @@ impl From<ModelConfig> for ManifestModelConfig {
             access: config.access,
             table_format: config.table_format,
             static_analysis: config.static_analysis,
+            static_analysis_config: config.static_analysis_config,
             __rare_freshness__: ManifestModelRareFreshnessConfig {
                 freshness: config.freshness,
                 loaded_at_field: config.loaded_at_field,
@@ -1373,6 +1385,7 @@ impl From<ManifestModelConfig> for ModelConfig {
             access: config.access,
             table_format: config.table_format,
             static_analysis: config.static_analysis,
+            static_analysis_config: config.static_analysis_config,
             freshness: rare_freshness.freshness,
             loaded_at_field: rare_freshness.loaded_at_field,
             loaded_at_query: Verbatim::from(rare_freshness.loaded_at_query),

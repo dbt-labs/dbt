@@ -19,9 +19,15 @@ on:
   pull_request:
     branches:
       - main
+    paths-ignore:
+      - '.github/**'
+      - '**.md'
   push:
     branches:
       - main
+    paths-ignore:
+      - '.github/**'
+      - '**.md'
   workflow_dispatch:
 
 # Superseded pull request runs tell us nothing, so cancel them. Each push to

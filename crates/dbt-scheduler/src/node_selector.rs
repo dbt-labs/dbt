@@ -1361,6 +1361,7 @@ mod tests {
                 event_time: None,
                 catalog_name: None,
                 table_format: None,
+                schema_origin: dbt_schemas::schemas::common::SqlSchemaOrigin::Analysis,
                 sync: None,
                 compiled_code: None,
             },

@@ -10,7 +10,8 @@ use minijinja::State;
 use dbt_adapter_sql::ident::duckdb::Ident;
 use dbt_adapter_sql::join_dotted;
 use dbt_adbc::{Connection, QueryCtx};
-use dbt_schemas::{dbt_types::RelationType, schemas::common::ResolvedQuoting};
+use dbt_schemas::schemas::common::ResolvedQuoting;
+use dbt_schemas_core::dbt_types::RelationType;
 
 use crate::errors::AdapterResult;
 

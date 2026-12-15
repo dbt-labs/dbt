@@ -5,7 +5,7 @@ use dbt_common::ErrorCode;
 use dbt_common::tracing::dbt_emit::{
     emit_future_change, emit_info_log_message, emit_warn_log_message,
 };
-use dbt_schemas::schemas::packages::{DbtPackageEntry, DbtPackages, DbtPackagesLock};
+use dbt_schemas_core::packages::{DbtPackageEntry, DbtPackages, DbtPackagesLock};
 
 use crate::types::HubPinnedPackage;
 use crate::utils::scrub_secret_env_vars;
@@ -306,7 +306,7 @@ pub(crate) fn prepare_for_emit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dbt_schemas::schemas::packages::{DbtPackageLock, HubPackageLock, PackageVersion};
+    use dbt_schemas_core::packages::{DbtPackageLock, HubPackageLock, PackageVersion};
 
     fn hub_entry(name: &str) -> DbtPackageLock {
         DbtPackageLock::Hub(HubPackageLock {

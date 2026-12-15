@@ -10,7 +10,7 @@ use dbt_telemetry::{
     is_statically_checked_test,
 };
 
-use crate::io_args::{FsCommand, multi_adapter_enabled};
+use crate::io_args::FsCommand;
 
 use super::{
     color::{BLUE, CYAN, GREEN, MaybeColored, PLAIN, RED, YELLOW},
@@ -147,10 +147,37 @@ impl fmt::Display for NodeTypeFixedWidth<'_> {
     }
 }
 
-/// Displays materialization and adapter without fixed width (for end of line)
+/// The adapter a node's result line names: set only for a node that runs on an adapter
+/// other than the profile's default.
+pub fn secondary_adapter(node: &NodeProcessed) -> Option<&str> {
+    node.adapter
+        .as_deref()
+        .filter(|_| node.on_default_adapter == Some(false))
+}
+
+/// Displays the adapter a node runs on as `{adapter}::`, before the node's name.
+/// Writes nothing when there is no adapter to show.
+pub struct AdapterPrefix<'a> {
+    pub adapter: Option<&'a str>,
+    pub colorize: bool,
+}
+
+impl fmt::Display for AdapterPrefix<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.adapter {
+            Some(adapter) => write!(
+                f,
+                "{}::",
+                MaybeColored::new(&YELLOW, adapter, self.colorize)
+            ),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Displays materialization without fixed width (for end of line)
 pub struct MaterializationSuffix<'a, D = &'a str> {
     pub materialization: Option<&'a str>,
-    pub adapter: Option<&'a str>,
     pub desc: Option<D>,
 }
 
@@ -163,25 +190,12 @@ impl<D: fmt::Display> fmt::Display for MaterializationSuffix<'_, D> {
             Some("test") | Some("unit_test") | Some("unit") | None => None,
             Some(other) => Some(other),
         };
-        let has_label = truncated_mat.is_some() || self.adapter.is_some();
-        if !has_label && self.desc.is_none() {
-            return Ok(());
+        match (truncated_mat, &self.desc) {
+            (Some(mat), Some(desc)) => write!(f, " ({mat} - {desc})"),
+            (Some(mat), None) => write!(f, " ({mat})"),
+            (None, Some(desc)) => write!(f, " ({desc})"),
+            (None, None) => Ok(()),
         }
-
-        f.write_str(" (")?;
-        match (truncated_mat, self.adapter) {
-            (Some(mat), Some(adapter)) => write!(f, "{mat}, {adapter}")?,
-            (Some(mat), None) => f.write_str(mat)?,
-            (None, Some(adapter)) => f.write_str(adapter)?,
-            (None, None) => {}
-        }
-        if let Some(desc) = &self.desc {
-            if has_label {
-                f.write_str(" - ")?;
-            }
-            write!(f, "{desc}")?;
-        }
-        f.write_str(")")
     }
 }
 
@@ -588,7 +602,7 @@ fn node_type_label(node: &NodeProcessed, pretty: bool) -> &str {
 /// Displays a complete NodeProcessed event as a single output line
 ///
 /// Writes the pattern:
-/// `{action} {node_type} {schema}.{alias}{materialization_suffix} [{progress}]`
+/// `{action} {node_type} {adapter_prefix}{schema}.{alias}{materialization_suffix} [{progress}]`
 pub struct NodeProcessedEnd<'a> {
     pub node: &'a NodeProcessed,
     pub duration: std::time::Duration,
@@ -680,15 +694,20 @@ impl fmt::Display for NodeProcessedEnd<'_> {
             colorize,
         };
 
-        write!(f, "{action} {node_type_formatted} ")?;
+        write!(
+            f,
+            "{action} {node_type_formatted} {}",
+            AdapterPrefix {
+                adapter: secondary_adapter(node),
+                colorize,
+            }
+        )?;
         write_processed_qualifier_alias(f, qualifier, node_type, alias, colorize)?;
         write!(
             f,
             "{}",
             MaterializationSuffix {
                 materialization,
-                // Only named when nodes can run on different adapters.
-                adapter: node.adapter.as_deref().filter(|_| multi_adapter_enabled()),
                 // Determine description based on outcome
                 desc: NodeDescription::new(node),
             }
@@ -1100,7 +1119,7 @@ impl fmt::Display for BatchedCount {
 /// Displays the header line of an aggregated generic-test group
 ///
 /// Writes the pattern:
-/// `{worst_action} test {macro_name} on {model_name} ({member_count} batched) [{duration}]`
+/// `{worst_action} test {adapter_prefix}{macro_name} on {model_name} ({member_count} batched) [{duration}]`
 pub struct AggregatedTestGroupHeader<'a> {
     pub macro_name: &'a str,
     /// unique_id of the node the group's tests are attached to
@@ -1133,7 +1152,7 @@ impl fmt::Display for AggregatedTestGroupHeader<'_> {
             "{}",
             WithProgressField {
                 line: format_args!(
-                    "{} {} {}{}",
+                    "{} {} {}{}{}",
                     NodeAction {
                         node_outcome: NodeOutcome::Success,
                         skip_reason: None, // an aggregated group always executed
@@ -1146,6 +1165,10 @@ impl fmt::Display for AggregatedTestGroupHeader<'_> {
                         node_type: NodeType::Test.as_static_ref(),
                         colorize,
                     },
+                    AdapterPrefix {
+                        adapter: self.adapter,
+                        colorize,
+                    },
                     QualifierAlias {
                         qualifier: "",
                         alias: AggregatedTestGroupLabel {
@@ -1156,7 +1179,6 @@ impl fmt::Display for AggregatedTestGroupHeader<'_> {
                     },
                     MaterializationSuffix {
                         materialization: None,
-                        adapter: self.adapter,
                         desc: Some(BatchedCount(self.member_count)),
                     }
                 ),
@@ -1186,7 +1208,7 @@ impl fmt::Display for TreeBranch {
 /// the group header. `is_last` picks the terminating connector.
 ///
 /// Writes the pattern:
-/// `{indent}{connector} {action} {node_type} {name}{source_location_suffix}`
+/// `{indent}{connector} {action} {node_type} {adapter_prefix}{name}{source_location_suffix}`
 pub struct AggregatedTestGroupMember<'a> {
     pub node: &'a NodeProcessed,
     pub is_last: bool,
@@ -1216,11 +1238,15 @@ impl fmt::Display for AggregatedTestGroupMember<'_> {
         // shifts the rest of its own line right. Deliberate: padding reopens a wide gap.
         write!(
             f,
-            "{} {} {} {}{}",
+            "{} {} {} {}{}{}",
             TreeBranch { is_last },
             MaybeColored::new(action_style, action_label, colorize),
             NodeTypeFixedWidth {
                 node_type: node.node_type().as_static_ref(),
+                colorize,
+            },
+            AdapterPrefix {
+                adapter: secondary_adapter(node),
                 colorize,
             },
             QualifierAlias {
@@ -1230,8 +1256,6 @@ impl fmt::Display for AggregatedTestGroupMember<'_> {
             },
             MaterializationSuffix {
                 materialization: None,
-                // Only named when nodes can run on different adapters.
-                adapter: node.adapter.as_deref().filter(|_| multi_adapter_enabled()),
                 desc,
             }
         )
@@ -1592,6 +1616,7 @@ mod tests {
             Some(37),
             Some(13),
             "checksum".to_string(),
+            Default::default(),
         );
         node.set_node_outcome(NodeOutcome::Success);
         node.set_node_skip_reason(NodeSkipReason::Cached);
@@ -1727,29 +1752,10 @@ mod tests {
     }
 
     #[test]
-    fn materialization_suffix_places_adapter_before_description() {
+    fn materialization_suffix_joins_materialization_and_description() {
         assert_eq!(
             MaterializationSuffix {
                 materialization: Some("table"),
-                adapter: Some("snowflake"),
-                desc: Some("cached")
-            }
-            .to_string(),
-            " (table, snowflake - cached)"
-        );
-        assert_eq!(
-            MaterializationSuffix {
-                materialization: None,
-                adapter: Some("snowflake"),
-                desc: Some("cached")
-            }
-            .to_string(),
-            " (snowflake - cached)"
-        );
-        assert_eq!(
-            MaterializationSuffix {
-                materialization: Some("table"),
-                adapter: None,
                 desc: Some("cached")
             }
             .to_string(),
@@ -1758,12 +1764,50 @@ mod tests {
         assert_eq!(
             MaterializationSuffix {
                 materialization: None,
-                adapter: None,
+                desc: Some("cached")
+            }
+            .to_string(),
+            " (cached)"
+        );
+        assert_eq!(
+            MaterializationSuffix {
+                materialization: None,
                 desc: None::<&str>
             }
             .to_string(),
             ""
         );
+    }
+
+    #[test]
+    fn adapter_prefix_is_empty_without_adapter() {
+        assert_eq!(
+            AdapterPrefix {
+                adapter: Some("snowflake"),
+                colorize: false,
+            }
+            .to_string(),
+            "snowflake::"
+        );
+        assert_eq!(
+            AdapterPrefix {
+                adapter: None,
+                colorize: false,
+            }
+            .to_string(),
+            ""
+        );
+    }
+
+    #[test]
+    fn secondary_adapter_needs_a_known_non_default_adapter() {
+        let mut node = indexed_test_processed(None, None);
+        node.adapter = Some("snowflake".to_string());
+        assert_eq!(secondary_adapter(&node), None);
+        node.on_default_adapter = Some(true);
+        assert_eq!(secondary_adapter(&node), None);
+        node.on_default_adapter = Some(false);
+        assert_eq!(secondary_adapter(&node), Some("snowflake"));
     }
 
     fn indexed_test_processed(index: Option<u32>, total: Option<u32>) -> NodeProcessed {
@@ -2001,7 +2045,10 @@ mod tests {
         }
         .to_string();
 
-        assert!(output.contains("(snowflake - 2 batched)"), "{output}");
+        assert!(
+            output.contains(" snowflake::unique on unproven_unique (2 batched) "),
+            "{output}"
+        );
     }
 
     #[test]

@@ -616,14 +616,13 @@ mod tests {
         );
     }
 
-    // Records #17438.
     #[test]
-    fn seed_load_records_map_column_rendering_gap() {
-        let err = seed_load_error("map.csv", "c\n\"{a=1}\"\n", "MAP(VARCHAR, INTEGER)");
-        assert!(
-            err.contains(r#"Type "MAP" requires type parameters"#)
-                || err.contains(r#"Value "MAP" can not be converted"#),
-            "{err}"
+    fn seed_load_reads_map_column_as_its_type() {
+        assert_seed_loads_as(
+            "map.csv",
+            "c\n\"{a=1}\"\n",
+            "MAP(VARCHAR, INTEGER)",
+            "MAP(VARCHAR, INTEGER):{a=1}",
         );
     }
 
@@ -663,6 +662,7 @@ mod tests {
             "STRUCT(a BIGINT, b VARCHAR)",
             "STRUCT(a INTEGER[], b STRUCT(c VARCHAR))",
             "STRUCT(d DATE, v DOUBLE)[]",
+            "MAP(VARCHAR, INTEGER)",
         ];
         let (_database, mut conn) = memory_connection();
         let ddl = types

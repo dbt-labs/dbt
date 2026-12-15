@@ -26,6 +26,17 @@ impl Connection for NoopConnection {
         Ok(())
     }
 
+    fn set_option(
+        &mut self,
+        _key: adbc_core::options::OptionConnection,
+        _value: adbc_core::options::OptionValue,
+    ) -> adbc_core::error::Result<()> {
+        Err(adbc_core::error::Error::with_message_and_status(
+            "NoopConnection does not support connection options",
+            adbc_core::error::Status::NotImplemented,
+        ))
+    }
+
     fn get_table_schema(
         &self,
         _catalog: Option<&str>,

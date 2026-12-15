@@ -1,8 +1,9 @@
-c0fbf801:
+8cd6e7c1:
 - sequence: 0
   type: execute
   sql: |-
     select name from system.databases
+    
     /* {"app": "dbt", "dbt_version": "DBT_VERSION", "profile_name": "fusion_tests", "target_name": "clickhouse"} */
 model.test.a:
 - sequence: 0

@@ -279,7 +279,7 @@ pub async fn resolve_seeds(
         // TODO (deferred, not a bug here): dbt-core deep_merges the rendered and unrendered
         // schema.yml configs, which doubles list fields (e.g. tags) — the same class of issue as
         // the versioned-model `unrendered_config` divergence documented at
-        // `.agents/state-modified-conformance.md` § "Versioned models" (GT4). Seeds have no
+        // `.agents/skills/state-modified-conformance/SKILL.md` § "Versioned models" (GT4). Seeds have no
         // `versions:`, so there is nothing version-level to double-apply here today, but if seeds
         // ever grow one, do not replicate the duplication for the same reason models don't:
         // https://github.com/dbt-labs/dbt-mantle/blob/da5abca4f829b167bd1b1d5c6666c12cd8c719c0/core/dbt/parser/base.py#L424-L426
@@ -387,20 +387,18 @@ pub async fn resolve_seeds(
                         sql = format!("\"{}\"", key.replace('"', "\"\""));
                         sql.as_str()
                     };
-                    Ok((
-                        Dialect::Snowflake
-                            .parse_identifier(sql_str)
-                            .map_err(|e| {
-                                fs_err!(
-                                    code => ErrorCode::InvalidColumnReference,
-                                    loc => k.span().clone(),
-                                    "Invalid identifier: {e}",
-                                )
-                            })?
-                            .to_value()
-                            .into(),
-                        v.to_owned(),
-                    ))
+                    let normalized = Dialect::Snowflake
+                        .parse_identifier(sql_str)
+                        .map_err(|e| {
+                            fs_err!(
+                                code => ErrorCode::InvalidColumnReference,
+                                loc => k.span().clone(),
+                                "Invalid identifier: {e}",
+                            )
+                        })?
+                        .to_value();
+                    // Keep the key's YAML span so later diagnostics can point at it.
+                    Ok((k.clone().map(|_| normalized), v.to_owned()))
                 })
                 .collect::<FsResult<_>>()?;
 
@@ -514,6 +512,7 @@ pub async fn resolve_seeds(
                 delimiter: properties_config.delimiter.clone().map(|d| d.into_inner()),
                 root_path: Some(seed_file.base_path.clone()),
                 catalog_name: properties_config.catalog_name.clone(),
+                state: properties_config.state.clone(),
             },
             __other__: BTreeMap::new(),
             deprecated_config: properties_config.clone().into(),

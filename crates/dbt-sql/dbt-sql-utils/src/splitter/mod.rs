@@ -1,4 +1,4 @@
-use dbt_antlr4::{
+use dbt_antlr_runtime::{
     Arena, InputStream,
     char_stream::{CharStream, InputData as _},
     int_stream::{self, IntStream},
@@ -52,16 +52,39 @@ fn do_sql_find_statement_delimiters<'input, 'arena>(
         _ => dialect_dispatch!(dbt_lexer_trino, trinolexer),
     };
 
+    // Databricks SQL scripting (`BEGIN ... END`) is a single statement that
+    // contains semicolons, so we must not split on those.
+    let block_depths: Vec<usize> = if matches!(dialect, Dialect::Databricks) {
+        let words = token_stream
+            .iter()
+            .filter(|token| token.get_channel() == 0)
+            .map(|token| token.get_text().to_ascii_uppercase())
+            .collect::<Vec<_>>();
+        compound_block_depths(&words)
+    } else {
+        vec![]
+    };
+    let mut default_channel_idx = 0;
+
     let mut result = vec![];
     let mut start_token = None;
     let mut last_token = None;
     let mut unpaired_token_found = false;
     for token in token_stream {
+        // Nesting depth of compound statements at this token.
+        let block_depth = if token.get_channel() == 0 {
+            let depth = block_depths.get(default_channel_idx).copied().unwrap_or(0);
+            default_channel_idx += 1;
+            depth
+        } else {
+            0
+        };
         if start_token.is_none() {
             start_token = Some(token.clone());
         }
         if !unpaired_token_found {
-            if token.get_channel() == 0 && token.get_token_type() == semi_colon {
+            if token.get_channel() == 0 && token.get_token_type() == semi_colon && block_depth == 0
+            {
                 let start_token_ = start_token.unwrap();
                 let span = Span::new(
                     CodeLocation::new(
@@ -107,6 +130,67 @@ fn do_sql_find_statement_delimiters<'input, 'arena>(
         }
     }
     result
+}
+
+/// Given the upper-cased default-channel tokens of a Databricks SQL string,
+/// returns how deeply nested each token is inside a SQL scripting compound
+/// statement (`BEGIN ... END`).
+///
+/// A semicolon at depth > 0 does not end the statement.
+///
+/// This is an interim keyword heuristic over lexer tokens, not a parse: the
+/// splitter has no Databricks parser to ask.
+///
+/// TODO(https://github.com/dbt-labs/fs/issues/18651): find statement
+/// boundaries with the parser when one is registered, and keep this as the
+/// fallback.
+///
+/// Known gap: labelled blocks
+/// (`lbl: BEGIN ... END lbl`) are not recognised, because `BEGIN` must be the
+/// first word of a statement, so they still split at inner semicolons. If a
+/// block is still open at the end of the input (an unclosed `BEGIN`), every
+/// token is reported at depth 0, i.e. plain semicolon splitting.
+///
+/// `BEGIN` opens a block when it starts a statement (and isn't a transaction
+/// `BEGIN;`) or when we're already inside one. `CASE` opens a block inside a
+/// compound statement, and `END` closes one unless it terminates an `IF`,
+/// `WHILE`, `LOOP`, `REPEAT` or `FOR` (which are not counted as openers). A
+/// trailing `END CASE` closes the `CASE` opened earlier, so its `CASE` is not
+/// counted again.
+fn compound_block_depths(words: &[String]) -> Vec<usize> {
+    let mut depths = Vec::with_capacity(words.len());
+    let mut depth = 0usize;
+    let mut stmt_start = true;
+    let mut prev = "";
+    for (i, word) in words.iter().enumerate() {
+        depths.push(depth);
+        let next = words.get(i + 1).map(String::as_str);
+        match word.as_str() {
+            "BEGIN"
+                if depth > 0
+                    || (stmt_start
+                        && !matches!(next, None | Some(";" | "TRANSACTION" | "WORK"))) =>
+            {
+                depth += 1
+            }
+            "CASE" if depth > 0 && prev != "END" => depth += 1,
+            "END"
+                if depth > 0
+                    && !matches!(next, Some("IF" | "WHILE" | "LOOP" | "REPEAT" | "FOR")) =>
+            {
+                depth -= 1
+            }
+            _ => {}
+        }
+        stmt_start = word == ";";
+        prev = word;
+    }
+    // A block that is never closed would swallow the rest of the input, so
+    // fall back to plain semicolon splitting.
+    if depth > 0 {
+        return vec![0; words.len()];
+    }
+    depths
 }
 
 /// An input stream that can "mask" off parts of the input so they're
@@ -343,15 +427,14 @@ fn do_sql_split_statements(input: &str, dialect: Option<Dialect>) -> Vec<&str> {
 ///
 /// Falls back to the Trino lexer if the dialect is not fully supported yet.
 pub fn is_empty_or_comment_only(statement: &str, dialect: Dialect) -> bool {
-    use super::CaseInsensitiveInputStream;
     use Dialect::*;
-    use dbt_antlr4::{TokenSource, int_stream::EOF};
+    use dbt_antlr_runtime::{TokenSource, int_stream::EOF};
 
     let trimmed = statement.trim();
     if trimmed.is_empty() {
         return true;
     }
-    let input_stream = CaseInsensitiveInputStream::new(trimmed);
+    let input_stream = InputStream::new(trimmed);
 
     // Use the same macro pattern as do_sql_find_statement_delimiters
     macro_rules! dialect_dispatch {

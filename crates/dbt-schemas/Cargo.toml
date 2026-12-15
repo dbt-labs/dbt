@@ -18,6 +18,7 @@ dbt-fusion-workspace-hack = { version = "0.1" }
 dbt-jinja-vars = { workspace = true }
 dbt-proc-macros = { workspace = true }
 dbt-schema-store = { workspace = true }
+dbt-schemas-core = { workspace = true }
 dbt-telemetry = { workspace = true }
 dbt-tracing = { workspace = true }
 dbt-yaml = { workspace = true }
@@ -34,7 +35,6 @@ arrow = { workspace = true }
 blake3 = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }
-dirs = { workspace = true }
 hex = { workspace = true }
 humantime = { workspace = true }
 indexmap = { workspace = true, features = ["serde"] }

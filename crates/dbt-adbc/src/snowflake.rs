@@ -35,6 +35,20 @@ pub const APPLICATION_NAME: &str = "adbc.snowflake.sql.client_option.app_name";
 pub const SSL_SKIP_VERIFY: &str = "adbc.snowflake.sql.client_option.tls_skip_verify";
 pub const OCSP_FAIL_OPEN_MODE: &str = "adbc.snowflake.sql.client_option.ocsp_fail_open_mode";
 pub const AUTH_TOKEN: &str = "adbc.snowflake.sql.client_option.auth_token";
+/// The OAuth client id and secret for auth_type::OAUTH_AUTHORIZATION_CODE.
+///
+/// Distinct from [CLIENT_ID] and [CLIENT_SECRET], which are used with
+/// [REFRESH_TOKEN].
+///
+/// The driver rejects empty values, so set both to
+/// [OAUTH_LOCAL_APPLICATION] to use Snowflake's built-in client.
+/// <https://github.com/snowflakedb/gosnowflake/issues/1867>
+pub const OAUTH_CLIENT_ID: &str = "adbc.snowflake.sql.client_option.oauth_client_id";
+pub const OAUTH_CLIENT_SECRET: &str = "adbc.snowflake.sql.client_option.oauth_client_secret";
+/// Client id and secret of Snowflake's built-in "OAuth for local
+/// applications" client.
+/// <https://docs.snowflake.com/en/user-guide/oauth-local-applications>
+pub const OAUTH_LOCAL_APPLICATION: &str = "LOCAL_APPLICATION";
 pub const AUTH_OKTA_URL: &str = "adbc.snowflake.sql.client_option.okta_url";
 pub const KEEP_SESSION_ALIVE: &str = "adbc.snowflake.sql.client_option.keep_session_alive";
 pub const JWT_PRIVATE_KEY: &str = "adbc.snowflake.sql.client_option.jwt_private_key";
@@ -75,6 +89,10 @@ pub mod auth_type {
     pub const DEFAULT: &str = "auth_snowflake";
     /// OAuth authentication
     pub const OAUTH: &str = "auth_oauth";
+    /// Browser-based OAuth authorization code flow. Requires
+    /// [super::OAUTH_CLIENT_ID], [super::OAUTH_CLIENT_SECRET] and
+    /// [super::ROLE].
+    pub const OAUTH_AUTHORIZATION_CODE: &str = "auth_oauth_authorization_code";
     /// Use a browser to access an FED and perform SSO authentication
     pub const EXTERNAL_BROWSER: &str = "auth_ext_browser";
     /// Native okta URL to perform SSO authentication on Okta
@@ -102,4 +120,10 @@ pub const REFRESH_TOKEN: &str = "adbc.snowflake.sql.client_option.refresh_token"
 
 pub mod schema_metadata {
     pub const QUERY_ID: &str = "SNOWFLAKE_QUERY_ID";
+    /// DML counts the server reports for the statement. A key is absent when the server did
+    /// not report that count, which is not the same as 0.
+    pub const NUM_ROWS_INSERTED: &str = "SNOWFLAKE:num_rows_inserted";
+    pub const NUM_ROWS_UPDATED: &str = "SNOWFLAKE:num_rows_updated";
+    pub const NUM_ROWS_DELETED: &str = "SNOWFLAKE:num_rows_deleted";
+    pub const NUM_DML_DUPLICATES: &str = "SNOWFLAKE:num_dml_duplicates";
 }
