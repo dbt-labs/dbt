@@ -508,14 +508,22 @@ impl SdfSchemaBuilder {
         } else {
             current_type.clone()
         };
-        let field = new_arrow_field_with_metadata(
+        let mut new_field = new_arrow_field_with_metadata(
             field.name(),
             resolved_type,
             nullable,
             original_type_text.map(|s| s.to_string()),
             comment.cloned(),
         );
-        Ok(Arc::new(field))
+        if let Some(pseudo) = field.metadata().get(BIGQUERY_PSEUDO_COLUMN_METADATA_KEY) {
+            let mut meta = new_field.metadata().clone();
+            meta.insert(
+                BIGQUERY_PSEUDO_COLUMN_METADATA_KEY.to_string(),
+                pseudo.clone(),
+            );
+            new_field = new_field.with_metadata(meta);
+        }
+        Ok(Arc::new(new_field))
     }
 
     pub fn build_sdf_schema(self, type_ops: &dyn TypeOps) -> AdapterResult<SdfSchema> {
@@ -563,6 +571,12 @@ pub fn arrow_schema_to_sdf_schema(
     let builder = SdfSchemaBuilder::new(type_ops.adapter_type(), src_schema);
     builder.build_sdf_schema(type_ops)
 }
+
+/// Arrow `Field` metadata key marking synthesized or pulled BigQuery table pseudo-columns
+/// (`_PARTITIONTIME`, `_PARTITIONDATE`) so `SELECT *`, `t.*`, row structs, `NATURAL JOIN`,
+/// and `PIVOT`/`UNPIVOT` omit them on physical tables while keeping legitimate columns of the
+/// same name projected by views, CTEs, or subqueries.
+pub const BIGQUERY_PSEUDO_COLUMN_METADATA_KEY: &str = "BIGQUERY:pseudo_column";
 
 pub use dbt_adapter_engine::sql_types::databricks;
 

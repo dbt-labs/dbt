@@ -2313,10 +2313,13 @@ impl AdapterImpl {
             // Warn and name the relation, so an unpulled source is visible
             // (fs#17227).
             // Local identifiers resolve without case sensitivity, including quoted names.
-            let exists = client
-                .get_relation_type(&ResolvedQuoting::falses(), &database, &schema, &identifier)?
-                .is_some();
-            if !exists {
+            let Some(relation_type) = client.get_relation_type(
+                &ResolvedQuoting::falses(),
+                &database,
+                &schema,
+                &identifier,
+            )?
+            else {
                 emit_warn_log_message(
                     ErrorCode::SidecarRelationNotBuilt,
                     format!(
@@ -2326,7 +2329,7 @@ impl AdapterImpl {
                     ),
                 );
                 return Ok(Vec::new());
-            }
+            };
 
             let column_infos = client.get_columns(&relation_name)?;
             let columns = column_infos
@@ -2343,11 +2346,15 @@ impl AdapterImpl {
                     Arc::new(column)
                 })
                 .collect();
-            return Ok(columns);
+            return Ok(without_pseudo_columns(
+                self.adapter_type(),
+                Some(relation_type),
+                columns,
+            ));
         }
 
         // Check local schema cache first before reaching out to the warehouse
-        let mut columns = if let Some(from_cache) =
+        let columns = if let Some(from_cache) =
             // TODO: should we gracefully fallback to the cold path if there is an error
             // fetching from the schema cache? I didn't do it now because IMO it could swallow bugs
             self.get_columns_in_relation_via_cache(state, relation)?
@@ -2359,19 +2366,11 @@ impl AdapterImpl {
 
         // Post-process columns (regardless of how they've been fetched), or whether they've
         // been cached or not
-        let columns = match self.adapter_type() {
-            Bigquery => {
-                columns.retain(|c| {
-                    !BIGQUERY_PSEUDOCOLUMNS
-                        .iter()
-                        .any(|pseudocolumn| pseudocolumn.eq_ignore_ascii_case(c.name()))
-                });
-                columns
-            }
-            _ => columns,
-        };
-
-        Ok(columns)
+        Ok(without_pseudo_columns(
+            self.adapter_type(),
+            relation.relation_type(),
+            columns,
+        ))
     }
 
     /// Try to parse columns from a `DESCRIBE TABLE EXTENDED ... AS JSON` result.
@@ -6273,6 +6272,22 @@ pub trait Replayer: fmt::Debug + Send + Sync {
     -> AdapterResult<Option<serde_json::Value>>;
 }
 
+/// A BigQuery view can project an ordinary column with a reserved table name.
+fn without_pseudo_columns(
+    adapter_type: AdapterType,
+    relation_type: Option<RelationType>,
+    mut columns: Vec<Arc<Column>>,
+) -> Vec<Arc<Column>> {
+    if adapter_type == Bigquery && relation_type != Some(RelationType::View) {
+        columns.retain(|c| {
+            !BIGQUERY_PSEUDOCOLUMNS
+                .iter()
+                .any(|pseudocolumn| pseudocolumn.eq_ignore_ascii_case(c.name()))
+        });
+    }
+    columns
+}
+
 #[cfg(test)]
 mod tests {
     mod update_columns;
@@ -6298,6 +6313,53 @@ mod tests {
     use dbt_yaml::Mapping;
 
     use minijinja::{Environment, State, Value};
+
+    /// A local BigQuery table can carry `_PARTITIONTIME` / `_PARTITIONDATE` as physical columns;
+    /// `get_columns_in_relation` leaves them out, as BigQuery does, on every path.
+    #[test]
+    fn bigquery_columns_leave_out_pseudo_columns() {
+        let columns = |adapter_type: AdapterType| {
+            ["id", "_PARTITIONTIME", "_partitiondate"]
+                .into_iter()
+                .map(|name| {
+                    Arc::new(Column::new(
+                        adapter_type,
+                        name.to_string(),
+                        "INT64".to_string(),
+                        None,
+                        None,
+                        None,
+                    ))
+                })
+                .collect::<Vec<_>>()
+        };
+        let names = |columns: Vec<Arc<Column>>| {
+            columns
+                .iter()
+                .map(|c| c.name().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(without_pseudo_columns(
+                Bigquery,
+                Some(RelationType::Table),
+                columns(Bigquery)
+            )),
+            ["id"]
+        );
+        assert_eq!(
+            names(without_pseudo_columns(
+                Bigquery,
+                Some(RelationType::View),
+                columns(Bigquery)
+            )),
+            ["id", "_PARTITIONTIME", "_partitiondate"]
+        );
+        assert_eq!(
+            names(without_pseudo_columns(Snowflake, None, columns(Snowflake))),
+            ["id", "_PARTITIONTIME", "_partitiondate"]
+        );
+    }
 
     /// `is_uniform` for an iceberg Databricks model. Reads `use_catalogs_v2` from process
     /// state -- safe because nextest runs each test in its own process.
