@@ -263,9 +263,14 @@ pub(crate) fn truncate_at_describe_extended_separator(
 ) -> Vec<Arc<Column>> {
     let end = columns
         .iter()
-        .position(|c| c.name().is_empty() || c.name().starts_with('#'))
+        .position(|c| is_describe_extended_separator(c.name()))
         .unwrap_or(columns.len());
     columns.into_iter().take(end).collect()
+}
+
+/// Whether a `col_name` of a `describe table` result ends the leading column rows
+pub(crate) fn is_describe_extended_separator(col_name: &str) -> bool {
+    col_name.is_empty() || col_name.starts_with('#')
 }
 
 #[cfg(test)]

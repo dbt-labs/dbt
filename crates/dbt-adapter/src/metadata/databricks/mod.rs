@@ -32,6 +32,7 @@ use regex::Regex;
 use std::sync::LazyLock;
 
 use crate::adapter::adapter_impl::AdapterImpl;
+use crate::column::Column;
 use crate::connection::{AdapterConnectionFactory, ConnectionGuard};
 use crate::errors::{AdapterError, AdapterResult, AsyncAdapterResult};
 use crate::metadata::CatalogAndSchema;
@@ -48,6 +49,7 @@ use crate::metadata::freshness_overrides::{
     run_override_query,
 };
 use crate::metadata::get_relation::table_format_from_provider;
+use crate::metadata::spark;
 use crate::metadata::*;
 use crate::query_ctx::query_ctx_from_state;
 use crate::relation::Relation;
@@ -2149,6 +2151,38 @@ fn parse_view_catalog_and_namespace(value: Option<&str>, fqn: &str) -> Option<(S
     ))
 }
 
+/// Columns of a relation, from the rows of `describe table [table]`
+///
+/// Rows from the first section separator on are not columns:
+/// `# Partition Information` lists the partition columns a second time.
+///
+/// https://github.com/databricks/dbt-databricks/blob/f1dd323ffacaa1d58c8b2e553e52a5307a29c248/dbt/adapters/databricks/behaviors/columns.py#L56-L69
+pub(crate) fn columns_from_describe_table(batch: &RecordBatch) -> AdapterResult<Vec<Arc<Column>>> {
+    let names = batch.column_values::<StringArray>("col_name")?;
+    let data_types = batch.column_values::<StringArray>("data_type")?;
+    let comments = batch.column_values::<StringArray>("comment").ok();
+
+    let columns = (0..names.len())
+        .map(|i| {
+            let comment = comments
+                .as_ref()
+                .filter(|arr| !arr.is_null(i) && !arr.value(i).is_empty())
+                .map(|arr| arr.value(i).to_string());
+            let column = Column::new(
+                AdapterType::Databricks,
+                names.value(i).to_string(),
+                data_types.value(i).to_string(),
+                None, // char_size
+                None, // numeric_precision
+                None, // numeric_scale
+            )
+            .with_comment(comment);
+            Arc::new(column)
+        })
+        .collect();
+    Ok(spark::truncate_at_describe_extended_separator(columns))
+}
+
 /// Build a schema from `describe table [table]` (without extended ... as json)
 fn build_schema_from_basic_describe_table(
     batch: Arc<RecordBatch>,
@@ -2161,6 +2195,9 @@ fn build_schema_from_basic_describe_table(
     let mut fields: Vec<Field> = Vec::with_capacity(batch.num_rows());
     for i in 0..batch.num_rows() {
         let name = col_name.value(i).to_string();
+        if spark::is_describe_extended_separator(&name) {
+            break;
+        }
         let type_str = data_type.value(i).to_string();
         let comment = comments.value(i).to_string();
 
@@ -2238,6 +2275,60 @@ mod tests {
         assert_eq!(schema.fields().len(), 2);
         assert_eq!(schema.field(0).name(), "id");
         assert_eq!(schema.field(1).name(), "name");
+    }
+
+    /// `DESCRIBE TABLE` output of a table partitioned by `p_date`, which lists
+    /// the partition column again under `# Partition Information`
+    fn partitioned_describe_batch() -> RecordBatch {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("col_name", DataType::Utf8, false),
+                Field::new("data_type", DataType::Utf8, false),
+                Field::new("comment", DataType::Utf8, true),
+            ])),
+            vec![
+                Arc::new(StringArray::from(vec![
+                    "p_date",
+                    "id",
+                    "# Partition Information",
+                    "# col_name",
+                    "p_date",
+                ])),
+                Arc::new(StringArray::from(vec![
+                    "date",
+                    "int",
+                    "",
+                    "data_type",
+                    "date",
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("load date"),
+                    None,
+                    Some(""),
+                    Some("comment"),
+                    Some("load date"),
+                ])),
+            ],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn describe_table_columns_exclude_partition_information() {
+        let columns = columns_from_describe_table(&partitioned_describe_batch()).unwrap();
+        let names: Vec<&str> = columns.iter().map(|c| c.name()).collect();
+        assert_eq!(names, vec!["p_date", "id"]);
+    }
+
+    #[test]
+    fn plain_describe_schema_excludes_partition_information() {
+        let schema = build_schema_from_basic_describe_table(
+            Arc::new(partitioned_describe_batch()),
+            &crate::sql_types::DefaultTypeOps::new(AdapterType::Databricks),
+        )
+        .unwrap();
+        let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+        assert_eq!(names, vec!["p_date", "id"]);
     }
 
     #[test]
