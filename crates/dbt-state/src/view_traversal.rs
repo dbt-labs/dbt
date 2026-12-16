@@ -481,7 +481,11 @@ fn parse_view_upstreams(
     sources_extractor: &dyn SourcesExtractor,
 ) -> AdapterResult<Arc<ViewUpstreams>> {
     let extracted = extract_referenced_tables(adapter_type, view_def, sources_extractor)?;
-    let mut unsupported_references = extracted.table_functions.clone();
+    let mut unsupported_references = extracted
+        .table_functions
+        .iter()
+        .map(|f| f.name.clone())
+        .collect();
     // A stage in a view is qualified with the view's defaults
     let stages = stage_dependencies(
         adapter_type,
@@ -1604,7 +1608,12 @@ mod tests {
             _quoted_name_ignore_case: bool,
         ) -> FrontendResult<ExtractedUpstreams> {
             Ok(ExtractedUpstreams {
-                table_functions: BTreeSet::from([self.0.to_string()]),
+                table_functions: BTreeSet::from([
+                    dbt_frontend_common::table_functions::TableFunctionReference {
+                        name: self.0.to_string(),
+                        sql: None,
+                    },
+                ]),
                 ..Default::default()
             })
         }

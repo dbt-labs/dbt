@@ -5616,7 +5616,11 @@ fn relations_from_upstreams(
 ) -> FsResult<ParsedSqlRelations> {
     let mut relations = BTreeMap::new();
     // Table-valued functions read data State cannot see, like user stages.
-    let mut unsupported_references = upstreams.table_functions.clone();
+    let mut unsupported_references = upstreams
+        .table_functions
+        .iter()
+        .map(|f| f.name.clone())
+        .collect();
     let stages = stage_dependencies(
         adapter_type,
         &upstreams,
@@ -10036,7 +10040,16 @@ pub(crate) mod tests {
         fn upstreams(&self) -> ExtractedUpstreams {
             ExtractedUpstreams {
                 tables: self.tables.iter().cloned().map(Into::into).collect(),
-                table_functions: self.table_functions.iter().map(|f| f.to_string()).collect(),
+                table_functions: self
+                    .table_functions
+                    .iter()
+                    .map(
+                        |f| dbt_frontend_common::table_functions::TableFunctionReference {
+                            name: f.to_string(),
+                            sql: None,
+                        },
+                    )
+                    .collect(),
                 ..Default::default()
             }
         }
