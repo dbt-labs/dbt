@@ -381,23 +381,6 @@ fn parse_auth<'a>(
     }
 }
 
-fn apply_connection_args(
-    config: &AdapterConfig,
-    mut builder: DatabaseBuilder,
-    _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<DatabaseBuilder, AuthError> {
-    if let Some(secs) = config.get("connect_timeout").and_then(|v| v.as_i64()) {
-        if secs <= 0 {
-            return Err(AuthError::config(format!(
-                "connect_timeout must be a positive number of seconds, got {secs}"
-            )));
-        }
-        builder.with_named_option(CONNECT_TIMEOUT, format!("{secs}s"))?;
-    }
-
-    Ok(builder)
-}
-
 pub struct RedshiftAuth {
     pub warning_printer: Box<dyn AuthWarningPrinter>,
 }
@@ -428,9 +411,18 @@ impl Auth for RedshiftAuth {
     fn apply_connection_args(
         &self,
         config: &AdapterConfig,
-        builder: database::Builder,
-    ) -> Result<database::Builder, AuthError> {
-        apply_connection_args(config, builder, self.warning_printer())
+        mut builder: DatabaseBuilder,
+    ) -> Result<DatabaseBuilder, AuthError> {
+        if let Some(secs) = config.get("connect_timeout").and_then(|v| v.as_i64()) {
+            if secs <= 0 {
+                return Err(AuthError::config(format!(
+                    "connect_timeout must be a positive number of seconds, got {secs}"
+                )));
+            }
+            builder.with_named_option(CONNECT_TIMEOUT, format!("{secs}s"))?;
+        }
+
+        Ok(builder)
     }
 }
 

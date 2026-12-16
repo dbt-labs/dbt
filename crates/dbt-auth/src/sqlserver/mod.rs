@@ -4,10 +4,7 @@ use std::borrow::Cow;
 
 use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthWarningPrinter};
 
-use dbt_adbc::{
-    Backend,
-    database::{self, Builder as DatabaseBuilder},
-};
+use dbt_adbc::{Backend, database::Builder as DatabaseBuilder};
 use url::{Host, Url};
 
 const DEFAULT_AUTH: &str = "ActiveDirectoryServicePrincipal";
@@ -277,14 +274,6 @@ fn parse_connection_args<'a>(
     Ok(args)
 }
 
-fn apply_connection_args(
-    _config: &AdapterConfig,
-    mut builder: DatabaseBuilder,
-    _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<DatabaseBuilder, AuthError> {
-    Ok(builder)
-}
-
 pub struct SQLServerAuth {
     pub warning_printer: Box<dyn AuthWarningPrinter>,
 }
@@ -312,14 +301,6 @@ impl Auth for SQLServerAuth {
 
     fn warning_printer(&self) -> &dyn AuthWarningPrinter {
         self.warning_printer.as_ref()
-    }
-
-    fn apply_connection_args(
-        &self,
-        config: &AdapterConfig,
-        builder: database::Builder,
-    ) -> Result<database::Builder, AuthError> {
-        apply_connection_args(config, builder, self.warning_printer())
     }
 }
 

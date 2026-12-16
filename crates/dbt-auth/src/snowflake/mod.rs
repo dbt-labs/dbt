@@ -689,92 +689,6 @@ fn resolve_application_name<'a>(profile: Option<&'a str>, env: Option<&'a str>) 
         .unwrap_or(APP_NAME)
 }
 
-fn apply_connection_args(
-    config: &AdapterConfig,
-    mut builder: DatabaseBuilder,
-    _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<DatabaseBuilder, AuthError> {
-    for key in CONNECTION_PARAMS_STR {
-        if let Some(value) = config.get_str(key) {
-            match key {
-                "account" => builder.with_named_option(snowflake::ACCOUNT, value),
-                "database" => builder.with_named_option(snowflake::DATABASE, value),
-                "schema" => builder.with_named_option(snowflake::SCHEMA, value),
-                "role" => builder.with_named_option(snowflake::ROLE, value),
-                "warehouse" => builder.with_named_option(snowflake::WAREHOUSE, value),
-                "host" => builder.with_named_option(snowflake::HOST, value),
-                "protocol" => builder.with_named_option(snowflake::PROTOCOL, value),
-                snowflake::S3_STAGE_VPCE_DNS_NAME_PARAM_KEY => {
-                    builder.with_named_option(snowflake::S3_STAGE_VPCE_DNS_NAME_PARAM_KEY, value)
-                }
-                snowflake::QUERY_TAG_PARAM_KEY => {
-                    builder.with_named_option(snowflake::QUERY_TAG_PARAM_KEY, value)
-                }
-                _ => panic!("unexpected key: {key}"),
-            }?;
-        }
-    }
-
-    for key in CONNECTION_PARAMS {
-        if let Some(value) = config.get_string(key) {
-            match key {
-                "port" => builder.with_named_option(snowflake::PORT, value.into_owned()),
-                "client_session_keep_alive" => {
-                    builder.with_named_option(snowflake::KEEP_SESSION_ALIVE, value.into_owned())
-                }
-                _ => panic!("unexpected key: {key}"),
-            }?;
-        }
-    }
-    let env_application_name = std::env::var("DBT_APPLICATION_NAME").ok();
-    let application_name = resolve_application_name(
-        config.get_str("application_name"),
-        env_application_name.as_deref(),
-    );
-    builder.with_named_option(snowflake::APPLICATION_NAME, application_name)?;
-
-    // LOGIN_TIMEOUT defaults to 300s,
-    // see https://github.com/dbt-labs/gosnowflake/blob/c1d9c4ea1fde32184cbce1f728a4db2ea0cec048/dsn.go         = 300 * time.Second // Timeout for retry for login EXCLUDING clientTimeout
-    // but is configurable via an env var to fail fast in certain cases
-    if let Ok(login_timeout) = std::env::var("DBT_SNOWFLAKE_LOGIN_TIMEOUT") {
-        builder.with_named_option(snowflake::LOGIN_TIMEOUT, login_timeout)?;
-    }
-
-    let request_timeout = config
-        .get_string("request_timeout")
-        .map(|v| postfix_seconds_unit(v.as_ref()))
-        .unwrap_or_else(|| DEFAULT_REQUEST_TIMEOUT.to_string());
-    builder.with_named_option(snowflake::REQUEST_TIMEOUT, request_timeout)?;
-
-    builder.with_named_option(
-        snowflake::MAX_RETRY_COUNT,
-        UNCAPPED_MAX_RETRY_COUNT.to_string(),
-    )?;
-
-    // Keep every fractional digit of TIME and TIMESTAMP_* values, as dbt v1 does.
-    builder.with_named_option(snowflake::LOSSLESS_TIME_UNIT, "true")?;
-
-    if let Ok(client_timeout) = std::env::var("DBT_SNOWFLAKE_CLIENT_TIMEOUT") {
-        builder.with_named_option(snowflake::CLIENT_TIMEOUT, client_timeout)?;
-    }
-    if let Ok(auth_client_timeout) = std::env::var("DBT_SNOWFLAKE_AUTH_CLIENT_TIMEOUT") {
-        builder.with_named_option(snowflake::AUTH_CLIENT_TIMEOUT, auth_client_timeout)?;
-    }
-
-    // disable any logging from Gosnowflake that's not a fatal/panic by default;
-    // can be overridden via the `driver_log_level` profile field for debugging.
-    let log_tracing = match config.get_str("driver_log_level") {
-        Some(value) => value
-            .parse::<LogLevel>()
-            .map_err(|e| AuthError::config(e.to_string()))?
-            .to_string(),
-        None => LogLevel::Fatal.to_string(),
-    };
-    builder.with_named_option(snowflake::LOG_TRACING, log_tracing)?;
-
-    Ok(builder)
-}
-
 pub struct SnowflakeAuth {
     pub warning_printer: Box<dyn AuthWarningPrinter>,
 }
@@ -805,9 +719,86 @@ impl Auth for SnowflakeAuth {
     fn apply_connection_args(
         &self,
         config: &AdapterConfig,
-        builder: database::Builder,
-    ) -> Result<database::Builder, AuthError> {
-        apply_connection_args(config, builder, self.warning_printer())
+        mut builder: DatabaseBuilder,
+    ) -> Result<DatabaseBuilder, AuthError> {
+        for key in CONNECTION_PARAMS_STR {
+            if let Some(value) = config.get_str(key) {
+                match key {
+                    "account" => builder.with_named_option(snowflake::ACCOUNT, value),
+                    "database" => builder.with_named_option(snowflake::DATABASE, value),
+                    "schema" => builder.with_named_option(snowflake::SCHEMA, value),
+                    "role" => builder.with_named_option(snowflake::ROLE, value),
+                    "warehouse" => builder.with_named_option(snowflake::WAREHOUSE, value),
+                    "host" => builder.with_named_option(snowflake::HOST, value),
+                    "protocol" => builder.with_named_option(snowflake::PROTOCOL, value),
+                    snowflake::S3_STAGE_VPCE_DNS_NAME_PARAM_KEY => builder
+                        .with_named_option(snowflake::S3_STAGE_VPCE_DNS_NAME_PARAM_KEY, value),
+                    snowflake::QUERY_TAG_PARAM_KEY => {
+                        builder.with_named_option(snowflake::QUERY_TAG_PARAM_KEY, value)
+                    }
+                    _ => panic!("unexpected key: {key}"),
+                }?;
+            }
+        }
+
+        for key in CONNECTION_PARAMS {
+            if let Some(value) = config.get_string(key) {
+                match key {
+                    "port" => builder.with_named_option(snowflake::PORT, value.into_owned()),
+                    "client_session_keep_alive" => {
+                        builder.with_named_option(snowflake::KEEP_SESSION_ALIVE, value.into_owned())
+                    }
+                    _ => panic!("unexpected key: {key}"),
+                }?;
+            }
+        }
+        let env_application_name = std::env::var("DBT_APPLICATION_NAME").ok();
+        let application_name = resolve_application_name(
+            config.get_str("application_name"),
+            env_application_name.as_deref(),
+        );
+        builder.with_named_option(snowflake::APPLICATION_NAME, application_name)?;
+
+        // LOGIN_TIMEOUT defaults to 300s,
+        // see https://github.com/dbt-labs/gosnowflake/blob/c1d9c4ea1fde32184cbce1f728a4db2ea0cec048/dsn.go         = 300 * time.Second // Timeout for retry for login EXCLUDING clientTimeout
+        // but is configurable via an env var to fail fast in certain cases
+        if let Ok(login_timeout) = std::env::var("DBT_SNOWFLAKE_LOGIN_TIMEOUT") {
+            builder.with_named_option(snowflake::LOGIN_TIMEOUT, login_timeout)?;
+        }
+
+        let request_timeout = config
+            .get_string("request_timeout")
+            .map(|v| postfix_seconds_unit(v.as_ref()))
+            .unwrap_or_else(|| DEFAULT_REQUEST_TIMEOUT.to_string());
+        builder.with_named_option(snowflake::REQUEST_TIMEOUT, request_timeout)?;
+
+        builder.with_named_option(
+            snowflake::MAX_RETRY_COUNT,
+            UNCAPPED_MAX_RETRY_COUNT.to_string(),
+        )?;
+
+        // Keep every fractional digit of TIME and TIMESTAMP_* values, as dbt v1 does.
+        builder.with_named_option(snowflake::LOSSLESS_TIME_UNIT, "true")?;
+
+        if let Ok(client_timeout) = std::env::var("DBT_SNOWFLAKE_CLIENT_TIMEOUT") {
+            builder.with_named_option(snowflake::CLIENT_TIMEOUT, client_timeout)?;
+        }
+        if let Ok(auth_client_timeout) = std::env::var("DBT_SNOWFLAKE_AUTH_CLIENT_TIMEOUT") {
+            builder.with_named_option(snowflake::AUTH_CLIENT_TIMEOUT, auth_client_timeout)?;
+        }
+
+        // disable any logging from Gosnowflake that's not a fatal/panic by default;
+        // can be overridden via the `driver_log_level` profile field for debugging.
+        let log_tracing = match config.get_str("driver_log_level") {
+            Some(value) => value
+                .parse::<LogLevel>()
+                .map_err(|e| AuthError::config(e.to_string()))?
+                .to_string(),
+            None => LogLevel::Fatal.to_string(),
+        };
+        builder.with_named_option(snowflake::LOG_TRACING, log_tracing)?;
+
+        Ok(builder)
     }
 
     fn is_interactive_auth(&self, config: &AdapterConfig) -> bool {

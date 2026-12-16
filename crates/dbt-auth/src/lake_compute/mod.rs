@@ -122,30 +122,6 @@ fn parse_auth<'a>(
 /// the profile and the `DBT_COMPUTE_BASE_URL` environment variable.
 const DEFAULT_BASE_URL: &str = "https://api.lake-compute.fivetran.com/";
 
-fn apply_connection_args(
-    config: &AdapterConfig,
-    mut builder: DatabaseBuilder,
-    _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<DatabaseBuilder, AuthError> {
-    // Each branch hands its own natively-typed value (borrowed profile
-    // string, owned env var, or `'static` default) straight to
-    // `with_named_option`, which is the actual `impl Into<String>` boundary
-    // -- avoids unifying into an owned `String` any earlier than that.
-    if let Some(base_url) = config.get_str("base_url") {
-        builder.with_named_option(lake_compute::BASE_URL, base_url)?;
-    } else if let Ok(base_url) = std::env::var("DBT_COMPUTE_BASE_URL") {
-        builder.with_named_option(lake_compute::BASE_URL, base_url)?;
-    } else {
-        builder.with_named_option(lake_compute::BASE_URL, DEFAULT_BASE_URL)?;
-    }
-
-    if let Some(bundle) = config.get_str("catalog_bundle") {
-        builder.with_named_option(lake_compute::CATALOG_BUNDLE, bundle)?;
-    }
-
-    Ok(builder)
-}
-
 pub struct LakeComputeAuth {
     pub warning_printer: Box<dyn AuthWarningPrinter>,
 }
@@ -176,9 +152,25 @@ impl Auth for LakeComputeAuth {
     fn apply_connection_args(
         &self,
         config: &AdapterConfig,
-        builder: database::Builder,
-    ) -> Result<database::Builder, AuthError> {
-        apply_connection_args(config, builder, self.warning_printer())
+        mut builder: DatabaseBuilder,
+    ) -> Result<DatabaseBuilder, AuthError> {
+        // Each branch hands its own natively-typed value (borrowed profile
+        // string, owned env var, or `'static` default) straight to
+        // `with_named_option`, which is the actual `impl Into<String>` boundary
+        // -- avoids unifying into an owned `String` any earlier than that.
+        if let Some(base_url) = config.get_str("base_url") {
+            builder.with_named_option(lake_compute::BASE_URL, base_url)?;
+        } else if let Ok(base_url) = std::env::var("DBT_COMPUTE_BASE_URL") {
+            builder.with_named_option(lake_compute::BASE_URL, base_url)?;
+        } else {
+            builder.with_named_option(lake_compute::BASE_URL, DEFAULT_BASE_URL)?;
+        }
+
+        if let Some(bundle) = config.get_str("catalog_bundle") {
+            builder.with_named_option(lake_compute::CATALOG_BUNDLE, bundle)?;
+        }
+
+        Ok(builder)
     }
 }
 

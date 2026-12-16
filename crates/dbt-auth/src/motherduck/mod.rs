@@ -268,14 +268,6 @@ fn parse_connection_args<'a>(
     })
 }
 
-fn apply_connection_args(
-    _config: &AdapterConfig,
-    builder: database::Builder,
-    _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<database::Builder, AuthError> {
-    Ok(builder)
-}
-
 pub struct MotherDuckAuth {
     pub warning_printer: Box<dyn AuthWarningPrinter>,
 }
@@ -302,14 +294,6 @@ impl Auth for MotherDuckAuth {
 
     fn warning_printer(&self) -> &dyn AuthWarningPrinter {
         self.warning_printer.as_ref()
-    }
-
-    fn apply_connection_args(
-        &self,
-        config: &AdapterConfig,
-        builder: database::Builder,
-    ) -> Result<database::Builder, AuthError> {
-        apply_connection_args(config, builder, self.warning_printer())
     }
 }
 

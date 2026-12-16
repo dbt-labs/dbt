@@ -338,54 +338,6 @@ fn resolve_impersonate_scopes(config: &AdapterConfig) -> String {
     scopes
 }
 
-fn apply_connection_args(
-    config: &AdapterConfig,
-    mut builder: DatabaseBuilder,
-    warning_printer: &dyn AuthWarningPrinter,
-) -> Result<DatabaseBuilder, AuthError> {
-    if let Some(project_id) = project_id(config)? {
-        builder.with_named_option(bigquery::PROJECT_ID, project_id)?;
-    }
-
-    if let Some(quota_project) = config.get_string("quota_project") {
-        builder.with_named_option(bigquery::AUTH_QUOTA_PROJECT, quota_project.into_owned())?;
-    }
-
-    let dataset_id = dataset_id(config)?;
-    builder.with_named_option(bigquery::DATASET_ID, dataset_id)?;
-
-    if let Some(raw) = config.get_str("api_endpoint") {
-        let endpoint = HostEndpoint::parse("api_endpoint", raw)?;
-        if !raw.ends_with('/') {
-            warning_printer.warn(&format!(
-                "'api_endpoint' is missing a trailing '/', which dbt appends automatically. We suggest setting it to '{raw}/' instead."
-            ));
-        }
-        builder.with_named_option(bigquery::API_ENDPOINT, endpoint.url())?;
-    }
-
-    if let Some(raw) = config.get_str("storage_read_api_endpoint") {
-        let endpoint = HostEndpoint::parse("storage_read_api_endpoint", raw)?;
-        builder.with_named_option(bigquery::STORAGE_READ_API_ENDPOINT, endpoint.host_port())?;
-    }
-
-    if let Some(location) = config.get_str("location") {
-        builder.with_named_option(bigquery::LOCATION, location)?;
-    }
-
-    if let Some(impersonate_principal) = config.get_str("impersonate_service_account") {
-        builder.with_named_option(
-            bigquery::IMPERSONATE_TARGET_PRINCIPAL,
-            impersonate_principal,
-        )?;
-    }
-
-    let scopes = resolve_impersonate_scopes(config);
-    builder.with_named_option(bigquery::IMPERSONATE_SCOPES, scopes)?;
-
-    Ok(builder)
-}
-
 fn keyfile_json_to_credential_string(keyfile_json: &YmlValue) -> Result<String, AuthError> {
     let keyfile_yaml = match keyfile_json {
         YmlValue::Mapping(_, _) => keyfile_json.clone(),
@@ -447,9 +399,49 @@ impl Auth for BigqueryAuth {
     fn apply_connection_args(
         &self,
         config: &AdapterConfig,
-        builder: database::Builder,
-    ) -> Result<database::Builder, AuthError> {
-        apply_connection_args(config, builder, self.warning_printer())
+        mut builder: DatabaseBuilder,
+    ) -> Result<DatabaseBuilder, AuthError> {
+        if let Some(project_id) = project_id(config)? {
+            builder.with_named_option(bigquery::PROJECT_ID, project_id)?;
+        }
+
+        if let Some(quota_project) = config.get_string("quota_project") {
+            builder.with_named_option(bigquery::AUTH_QUOTA_PROJECT, quota_project.into_owned())?;
+        }
+
+        let dataset_id = dataset_id(config)?;
+        builder.with_named_option(bigquery::DATASET_ID, dataset_id)?;
+
+        if let Some(raw) = config.get_str("api_endpoint") {
+            let endpoint = HostEndpoint::parse("api_endpoint", raw)?;
+            if !raw.ends_with('/') {
+                self.warning_printer().warn(&format!(
+                    "'api_endpoint' is missing a trailing '/', which dbt appends automatically. We suggest setting it to '{raw}/' instead."
+                ));
+            }
+            builder.with_named_option(bigquery::API_ENDPOINT, endpoint.url())?;
+        }
+
+        if let Some(raw) = config.get_str("storage_read_api_endpoint") {
+            let endpoint = HostEndpoint::parse("storage_read_api_endpoint", raw)?;
+            builder.with_named_option(bigquery::STORAGE_READ_API_ENDPOINT, endpoint.host_port())?;
+        }
+
+        if let Some(location) = config.get_str("location") {
+            builder.with_named_option(bigquery::LOCATION, location)?;
+        }
+
+        if let Some(impersonate_principal) = config.get_str("impersonate_service_account") {
+            builder.with_named_option(
+                bigquery::IMPERSONATE_TARGET_PRINCIPAL,
+                impersonate_principal,
+            )?;
+        }
+
+        let scopes = resolve_impersonate_scopes(config);
+        builder.with_named_option(bigquery::IMPERSONATE_SCOPES, scopes)?;
+
+        Ok(builder)
     }
 }
 

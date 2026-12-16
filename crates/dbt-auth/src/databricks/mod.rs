@@ -235,59 +235,6 @@ fn parse_auth<'a>(
     }
 }
 
-fn apply_connection_args(
-    config: &AdapterConfig,
-    mut builder: DatabaseBuilder,
-    _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<DatabaseBuilder, AuthError> {
-    let http_path = resolve_http_path(config)?;
-
-    validate_config(config)?;
-
-    // all of the following options are required for any Databricks connection
-    builder.with_named_option(databricks::USER_AGENT, USER_AGENT_NAME)?;
-    builder.with_named_option(
-        databricks::HOST,
-        config.require_string("host")?.into_owned(),
-    )?;
-    builder.with_named_option(
-        databricks::SCHEMA,
-        config.require_string("schema")?.into_owned(),
-    )?;
-    builder.with_named_option(
-        databricks::CATALOG,
-        config.require_string("database")?.into_owned(),
-    )?;
-    builder.with_named_option(databricks::HTTP_PATH, http_path.into_owned())?;
-    apply_query_tag_defaults(config, &mut builder)?;
-
-    // `connect_timeout` (seconds) is the documented Databricks connection timeout. Pass it to the
-    // driver as a real connection-establishment deadline so a cold-starting warehouse has time to
-    // come up instead of failing once the driver's fixed retry budget is exhausted. Formatted as a
-    // Go duration string the driver parses (e.g. "600s").
-    if let Some(secs) = config.get("connect_timeout").and_then(|v| v.as_i64()) {
-        if secs <= 0 {
-            return Err(AuthError::config(format!(
-                "connect_timeout must be a positive number of seconds, got {secs}"
-            )));
-        }
-        builder.with_named_option(databricks::CONNECT_TIMEOUT, format!("{secs}s"))?;
-    }
-
-    // Azure SP: the tenant is a connection detail, not an auth credential, so it lives here
-    // rather than in the auth IR. Resolve it (explicit `azure_tenant_id`, else discover from
-    // the workspace) and pass it to the driver, which requires it.
-    if config.contains_key("azure_client_secret") {
-        let tenant_id = match config.get_str("azure_tenant_id") {
-            Some(tenant_id) => tenant_id.to_string(),
-            None => discover_azure_tenant_id(config.require_string("host")?.as_ref())?,
-        };
-        builder.with_named_option(databricks::AZURE_TENANT_ID, tenant_id)?;
-    }
-
-    Ok(builder)
-}
-
 fn apply_query_tag_defaults(
     config: &AdapterConfig,
     builder: &mut DatabaseBuilder,
@@ -434,9 +381,54 @@ impl Auth for DatabricksAuth {
     fn apply_connection_args(
         &self,
         config: &AdapterConfig,
-        builder: database::Builder,
-    ) -> Result<database::Builder, AuthError> {
-        apply_connection_args(config, builder, self.warning_printer())
+        mut builder: DatabaseBuilder,
+    ) -> Result<DatabaseBuilder, AuthError> {
+        let http_path = resolve_http_path(config)?;
+
+        validate_config(config)?;
+
+        // all of the following options are required for any Databricks connection
+        builder.with_named_option(databricks::USER_AGENT, USER_AGENT_NAME)?;
+        builder.with_named_option(
+            databricks::HOST,
+            config.require_string("host")?.into_owned(),
+        )?;
+        builder.with_named_option(
+            databricks::SCHEMA,
+            config.require_string("schema")?.into_owned(),
+        )?;
+        builder.with_named_option(
+            databricks::CATALOG,
+            config.require_string("database")?.into_owned(),
+        )?;
+        builder.with_named_option(databricks::HTTP_PATH, http_path.into_owned())?;
+        apply_query_tag_defaults(config, &mut builder)?;
+
+        // `connect_timeout` (seconds) is the documented Databricks connection timeout. Pass it to the
+        // driver as a real connection-establishment deadline so a cold-starting warehouse has time to
+        // come up instead of failing once the driver's fixed retry budget is exhausted. Formatted as a
+        // Go duration string the driver parses (e.g. "600s").
+        if let Some(secs) = config.get("connect_timeout").and_then(|v| v.as_i64()) {
+            if secs <= 0 {
+                return Err(AuthError::config(format!(
+                    "connect_timeout must be a positive number of seconds, got {secs}"
+                )));
+            }
+            builder.with_named_option(databricks::CONNECT_TIMEOUT, format!("{secs}s"))?;
+        }
+
+        // Azure SP: the tenant is a connection detail, not an auth credential, so it lives here
+        // rather than in the auth IR. Resolve it (explicit `azure_tenant_id`, else discover from
+        // the workspace) and pass it to the driver, which requires it.
+        if config.contains_key("azure_client_secret") {
+            let tenant_id = match config.get_str("azure_tenant_id") {
+                Some(tenant_id) => tenant_id.to_string(),
+                None => discover_azure_tenant_id(config.require_string("host")?.as_ref())?,
+            };
+            builder.with_named_option(databricks::AZURE_TENANT_ID, tenant_id)?;
+        }
+
+        Ok(builder)
     }
 }
 

@@ -168,42 +168,6 @@ fn parse_auth<'a>(
     Ok(AthenaAuthType::Iam)
 }
 
-fn apply_connection_args(
-    config: &AdapterConfig,
-    mut builder: DatabaseBuilder,
-    _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<DatabaseBuilder, AuthError> {
-    let region = config
-        .require_str("region_name")
-        .map_err(|_| AuthError::config("Athena requires 'region_name' in profile configuration"))?;
-    builder.with_named_option(athena::REGION, region)?;
-
-    let s3_staging_dir = config.require_str("s3_staging_dir").map_err(|_| {
-        AuthError::config("Athena requires 's3_staging_dir' in profile configuration")
-    })?;
-    builder.with_named_option(athena::S3_STAGING_DIR, s3_staging_dir)?;
-
-    // dbt-athena's `database` profile field maps to the Athena/Glue catalog name
-    // (not a Postgres-style database). `catalog` is accepted as an alias to match
-    // dbt-athena Python's `_ALIASES = {"catalog": "database"}`; `database` wins
-    // when both are set.
-    let catalog = config
-        .get_str("database")
-        .or_else(|| config.get_str("catalog"))
-        .unwrap_or(DEFAULT_CATALOG);
-    builder.with_named_option(athena::CATALOG, catalog)?;
-
-    let schema = config
-        .require_str("schema")
-        .map_err(|_| AuthError::config("Athena requires 'schema' in profile configuration"))?;
-    builder.with_named_option(athena::SCHEMA, schema)?;
-
-    let work_group = config.get_str("work_group").unwrap_or(DEFAULT_WORK_GROUP);
-    builder.with_named_option(athena::WORK_GROUP, work_group)?;
-
-    Ok(builder)
-}
-
 pub struct AthenaAuth {
     pub warning_printer: Box<dyn AuthWarningPrinter>,
 }
@@ -234,9 +198,37 @@ impl Auth for AthenaAuth {
     fn apply_connection_args(
         &self,
         config: &AdapterConfig,
-        builder: database::Builder,
-    ) -> Result<database::Builder, AuthError> {
-        apply_connection_args(config, builder, self.warning_printer())
+        mut builder: DatabaseBuilder,
+    ) -> Result<DatabaseBuilder, AuthError> {
+        let region = config.require_str("region_name").map_err(|_| {
+            AuthError::config("Athena requires 'region_name' in profile configuration")
+        })?;
+        builder.with_named_option(athena::REGION, region)?;
+
+        let s3_staging_dir = config.require_str("s3_staging_dir").map_err(|_| {
+            AuthError::config("Athena requires 's3_staging_dir' in profile configuration")
+        })?;
+        builder.with_named_option(athena::S3_STAGING_DIR, s3_staging_dir)?;
+
+        // dbt-athena's `database` profile field maps to the Athena/Glue catalog name
+        // (not a Postgres-style database). `catalog` is accepted as an alias to match
+        // dbt-athena Python's `_ALIASES = {"catalog": "database"}`; `database` wins
+        // when both are set.
+        let catalog = config
+            .get_str("database")
+            .or_else(|| config.get_str("catalog"))
+            .unwrap_or(DEFAULT_CATALOG);
+        builder.with_named_option(athena::CATALOG, catalog)?;
+
+        let schema = config
+            .require_str("schema")
+            .map_err(|_| AuthError::config("Athena requires 'schema' in profile configuration"))?;
+        builder.with_named_option(athena::SCHEMA, schema)?;
+
+        let work_group = config.get_str("work_group").unwrap_or(DEFAULT_WORK_GROUP);
+        builder.with_named_option(athena::WORK_GROUP, work_group)?;
+
+        Ok(builder)
     }
 }
 

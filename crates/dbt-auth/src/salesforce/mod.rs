@@ -129,14 +129,6 @@ fn parse_connection_args<'a>(
     })
 }
 
-fn apply_connection_args(
-    _config: &AdapterConfig,
-    builder: DatabaseBuilder,
-    _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<DatabaseBuilder, AuthError> {
-    Ok(builder)
-}
-
 impl Auth for SalesforceAuth {
     fn backend(&self) -> Backend {
         Backend::Salesforce
@@ -153,14 +145,6 @@ impl Auth for SalesforceAuth {
 
     fn warning_printer(&self) -> &dyn AuthWarningPrinter {
         self.warning_printer.as_ref()
-    }
-
-    fn apply_connection_args(
-        &self,
-        config: &AdapterConfig,
-        builder: database::Builder,
-    ) -> Result<database::Builder, AuthError> {
-        apply_connection_args(config, builder, self.warning_printer())
     }
 }
 

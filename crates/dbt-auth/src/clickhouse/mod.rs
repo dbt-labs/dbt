@@ -83,54 +83,6 @@ fn parse_auth<'a>(
     })
 }
 
-/// Mirrors dbclient.py `_conn_settings` as Database-level `clickhouse.setting.*`
-/// options: profile `custom_settings` first, then setdefault-style defaults.
-/// Divergence: no `session_id` — the driver generates one per connection.
-fn apply_connection_args(
-    config: &AdapterConfig,
-    mut builder: DatabaseBuilder,
-    _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<DatabaseBuilder, AuthError> {
-    let mut settings: Vec<(String, String)> = Vec::new();
-    if let Some(custom) = config.get("custom_settings") {
-        let YmlValue::Mapping(custom, _) = custom else {
-            return Err(AuthError::config("custom_settings must be a map"));
-        };
-        for (name, value) in custom {
-            let Some(name) = name.as_str() else {
-                return Err(AuthError::config("custom_settings keys must be strings"));
-            };
-            settings.push((name.to_string(), yml_value_to_string(value).into_owned()));
-        }
-    }
-    let mut setdefault = |name: &str, value: &str| {
-        if !settings.iter().any(|(existing, _)| existing == name) {
-            settings.push((name.to_string(), value.to_string()));
-        }
-    };
-    let database_engine = config.get_str("database_engine").unwrap_or("");
-    let cluster_mode = bool_flag(config, "cluster_mode");
-    if cluster_mode || database_engine == "Replicated" {
-        setdefault("database_replicated_enforce_synchronous_settings", "1");
-        setdefault("insert_quorum", "auto");
-    }
-    if database_engine == "Shared" {
-        setdefault("select_sequential_consistency", "1");
-    }
-    setdefault("mutations_sync", "3");
-    setdefault("lightweight_deletes_sync", "3");
-    setdefault("alter_sync", "3");
-    setdefault("insert_distributed_sync", "1");
-    for (name, value) in settings {
-        builder.with_named_option(clickhouse::setting_key(&name), value)?;
-    }
-    builder.with_named_option(
-        clickhouse::PRODUCT_INFO,
-        format!("{APP_NAME}/{}", env!("CARGO_PKG_VERSION")),
-    )?;
-    Ok(builder)
-}
-
 pub struct ClickHouseAuth {
     pub warning_printer: Box<dyn AuthWarningPrinter>,
 }
@@ -158,12 +110,52 @@ impl Auth for ClickHouseAuth {
         self.warning_printer.as_ref()
     }
 
+    /// Mirrors dbclient.py `_conn_settings` as Database-level `clickhouse.setting.*`
+    /// options: profile `custom_settings` first, then setdefault-style defaults.
+    /// Divergence: no `session_id` — the driver generates one per connection.
     fn apply_connection_args(
         &self,
         config: &AdapterConfig,
-        builder: database::Builder,
-    ) -> Result<database::Builder, AuthError> {
-        apply_connection_args(config, builder, self.warning_printer())
+        mut builder: DatabaseBuilder,
+    ) -> Result<DatabaseBuilder, AuthError> {
+        let mut settings: Vec<(String, String)> = Vec::new();
+        if let Some(custom) = config.get("custom_settings") {
+            let YmlValue::Mapping(custom, _) = custom else {
+                return Err(AuthError::config("custom_settings must be a map"));
+            };
+            for (name, value) in custom {
+                let Some(name) = name.as_str() else {
+                    return Err(AuthError::config("custom_settings keys must be strings"));
+                };
+                settings.push((name.to_string(), yml_value_to_string(value).into_owned()));
+            }
+        }
+        let mut setdefault = |name: &str, value: &str| {
+            if !settings.iter().any(|(existing, _)| existing == name) {
+                settings.push((name.to_string(), value.to_string()));
+            }
+        };
+        let database_engine = config.get_str("database_engine").unwrap_or("");
+        let cluster_mode = bool_flag(config, "cluster_mode");
+        if cluster_mode || database_engine == "Replicated" {
+            setdefault("database_replicated_enforce_synchronous_settings", "1");
+            setdefault("insert_quorum", "auto");
+        }
+        if database_engine == "Shared" {
+            setdefault("select_sequential_consistency", "1");
+        }
+        setdefault("mutations_sync", "3");
+        setdefault("lightweight_deletes_sync", "3");
+        setdefault("alter_sync", "3");
+        setdefault("insert_distributed_sync", "1");
+        for (name, value) in settings {
+            builder.with_named_option(clickhouse::setting_key(&name), value)?;
+        }
+        builder.with_named_option(
+            clickhouse::PRODUCT_INFO,
+            format!("{APP_NAME}/{}", env!("CARGO_PKG_VERSION")),
+        )?;
+        Ok(builder)
     }
 }
 
