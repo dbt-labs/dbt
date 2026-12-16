@@ -424,6 +424,7 @@ mod tests {
             compare_unrendered_code: None,
             ignore_external_modifications: ignore,
             compare_selected_columns: None,
+            enabled: None,
         }
     }
 

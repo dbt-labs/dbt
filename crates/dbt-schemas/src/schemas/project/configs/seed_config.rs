@@ -933,6 +933,7 @@ __additional_properties__: {}
             state: Some(SeedState {
                 execute_hooks_on_any_reuse: Some(true),
                 ignore_external_modifications: Some(true),
+                enabled: Some(false),
             }),
             ..Default::default()
         };
@@ -940,6 +941,7 @@ __additional_properties__: {}
             state: Some(SeedState {
                 execute_hooks_on_any_reuse: None,
                 ignore_external_modifications: Some(false),
+                enabled: None,
             }),
             ..Default::default()
         };
@@ -947,6 +949,7 @@ __additional_properties__: {}
         let state = child.state.expect("state should survive the merge");
         assert_eq!(state.execute_hooks_on_any_reuse, Some(true));
         assert_eq!(state.ignore_external_modifications, Some(false));
+        assert_eq!(state.enabled, Some(false));
 
         let mut empty = SeedConfig::default();
         empty.default_to(&parent);

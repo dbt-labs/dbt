@@ -183,6 +183,7 @@ impl DefaultTo for Option<ModelState> {
             compare_unrendered_code,
             ignore_external_modifications,
             compare_selected_columns,
+            enabled,
         } = state;
         *lag_tolerance = lag_tolerance
             .take()
@@ -199,6 +200,7 @@ impl DefaultTo for Option<ModelState> {
             ignore_external_modifications.or(parent_state.ignore_external_modifications);
         *compare_selected_columns =
             compare_selected_columns.or(parent_state.compare_selected_columns);
+        *enabled = enabled.or(parent_state.enabled);
     }
 }
 
@@ -218,6 +220,7 @@ impl DefaultTo for Option<DataTestState> {
             evaluate_volatile_sql,
             compare_unrendered_code,
             compare_selected_columns,
+            enabled,
         } = state;
         *require_fresh_data_from = require_fresh_data_from
             .take()
@@ -226,6 +229,7 @@ impl DefaultTo for Option<DataTestState> {
         *compare_unrendered_code = compare_unrendered_code.or(parent_state.compare_unrendered_code);
         *compare_selected_columns =
             compare_selected_columns.or(parent_state.compare_selected_columns);
+        *enabled = enabled.or(parent_state.enabled);
     }
 }
 
@@ -242,11 +246,13 @@ impl DefaultTo for Option<SeedState> {
         let SeedState {
             execute_hooks_on_any_reuse,
             ignore_external_modifications,
+            enabled,
         } = state;
         *execute_hooks_on_any_reuse =
             execute_hooks_on_any_reuse.or(parent_state.execute_hooks_on_any_reuse);
         *ignore_external_modifications =
             ignore_external_modifications.or(parent_state.ignore_external_modifications);
+        *enabled = enabled.or(parent_state.enabled);
     }
 }
 

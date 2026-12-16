@@ -141,6 +141,12 @@ pub trait TaskRunnerCtxFactory: Send + Sync + 'static {
             }
 
             let sources_extractor = self.sources_extractor();
+            let runnable_set = schedule
+                .selected_nodes
+                .iter()
+                .filter(|id| resolver_state.nodes.get_node(id).is_some())
+                .cloned()
+                .collect();
             let run_cache_ctx = RunCacheCtx {
                 run_cache_metadata,
                 run_cache_dev_cloned_nodes: SccHashMap::default(),
@@ -148,6 +154,10 @@ pub trait TaskRunnerCtxFactory: Send + Sync + 'static {
                 run_cache_service_requested: run_cache_service.requested,
                 run_cache_service_config: run_cache_service.config.clone(),
                 run_cache_service_client: run_cache_service.client.clone(),
+                state_disabled_by: dbt_state::node_state_config::resolve_state_disabled_by(
+                    &resolver_state.nodes,
+                    &runnable_set,
+                ),
                 state_explain_log_path,
                 view_traverser: adapter.metadata_adapter().map(|metadata_adapter| {
                     Arc::new(ViewDefinitionTraverser::new(

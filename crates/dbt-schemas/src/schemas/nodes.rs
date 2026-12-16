@@ -9748,6 +9748,7 @@ mod seed_has_same_content_tests {
                         evaluate_volatile_sql: Some(true),
                         compare_unrendered_code: None,
                         compare_selected_columns: None,
+                        enabled: None,
                     })
                 }),
             ),

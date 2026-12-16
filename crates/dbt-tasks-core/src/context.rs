@@ -65,6 +65,8 @@ pub struct RunCacheCtx {
     pub run_cache_service_requested: bool,
     pub run_cache_service_config: Option<RunCacheServiceConfig>,
     pub run_cache_service_client: Option<SharedRunCacheServiceClient>,
+    /// Runnable nodes dbt State makes no decision for, by the unique_id of the node that disabled state.
+    pub state_disabled_by: BTreeMap<String, String>,
     /// Run-scoped dbt State explain log file, when state config is available.
     pub state_explain_log_path: Option<PathBuf>,
     pub view_traverser: Option<Arc<ViewDefinitionTraverser>>,

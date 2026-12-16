@@ -40,7 +40,7 @@ use dbt_common::io_args::RunCacheMode;
 use dbt_common::sources_extractor::{ExtractedUpstreams, SourcesExtractor};
 use dbt_common::stats::NodeStatus;
 use dbt_common::tracing::dbt_emit::{
-    emit_debug_log_message, emit_trace_log_message, emit_warn_log_message,
+    emit_debug_log_message, emit_info_log_message, emit_trace_log_message, emit_warn_log_message,
 };
 use dbt_common::tracing::span_info::find_and_update_span_attrs;
 use dbt_common::{ErrorCode, FsError, FsResult, fs_err};
@@ -927,6 +927,17 @@ fn render_freshness_override(
     Ok(FreshnessOverride::Query(rendered))
 }
 
+/// The runnable nodes dbt State makes a decision for: `runnable_set` minus the disabled ones.
+/// A node that still gets a decision never depends on a disabled one.
+pub(crate) fn state_decidable_set(ctx: &TaskRunnerCtx) -> BTreeSet<String> {
+    ctx.inner
+        .runnable_set
+        .iter()
+        .filter(|id| !ctx.inner.run_cache_ctx.state_disabled_by.contains_key(*id))
+        .cloned()
+        .collect()
+}
+
 /// Batch-prefetch `last_modified_epoch` for all selected nodes and their
 /// runtime dependencies, warming `run_cache_metadata` before any per-node
 /// submit fires.
@@ -941,7 +952,7 @@ fn render_freshness_override(
 async fn prefetch_global_last_modified_epochs(ctx: &TaskRunnerCtx) -> FsResult<()> {
     let (relations, overrides) = collect_global_prefetch_relations(
         ctx.default_adapter_type(),
-        &ctx.inner.runnable_set,
+        &state_decidable_set(ctx),
         &ctx.inner.runtime_deps,
         ctx.nodes(),
         ctx.defer_nodes(),
@@ -1584,6 +1595,26 @@ pub async fn run_cache_service_before_execution(
     if client.is_disabled() {
         write_state_explain_node(ctx, node, None);
         return RunCacheServiceDecision::execute_without_confirmation();
+    }
+
+    if let Some(disabled_by) = ctx
+        .inner
+        .run_cache_ctx
+        .state_disabled_by
+        .get(node.unique_id())
+    {
+        let unique_id = node.unique_id();
+        emit_info_log_message(if disabled_by == unique_id {
+            format!(
+                "not submitting {unique_id} for a decision because state is explicitly disabled on this node"
+            )
+        } else {
+            format!(
+                "not submitting {unique_id} for a decision because {disabled_by} has disabled state for this whole subtree"
+            )
+        });
+        write_state_explain_node(ctx, node, None);
+        return RunCacheServiceDecision::execute_and_invalidate_freshness();
     }
 
     if !should_honor_service_skip(ctx) {
@@ -6059,6 +6090,7 @@ pub(crate) mod tests {
             compare_unrendered_code: None,
             ignore_external_modifications: None,
             compare_selected_columns: Some(flag),
+            enabled: None,
         });
         model.__common_attr__.unique_id = unique_id.to_string();
         model.__common_attr__.language = Some("sql".to_string());
@@ -6765,6 +6797,68 @@ pub(crate) mod tests {
                 sao_guard: None,
             }
         ));
+    }
+
+    #[dbt_runtime::test]
+    async fn state_disabled_node_and_downstream_are_not_submitted() {
+        let client = Arc::new(RecordingRunCacheClient::default());
+        let mut upstream = DbtModel::clone(&make_model(
+            "model.test.up",
+            "db",
+            "analytics",
+            "up",
+            DbtMaterialization::Table,
+        ));
+        upstream.__model_attr__.state = Some(dbt_yaml::from_str("enabled: false").unwrap());
+        let mut downstream = DbtModel::clone(&make_model(
+            "model.test.down",
+            "db",
+            "analytics",
+            "down",
+            DbtMaterialization::Table,
+        ));
+        downstream.__base_attr__.depends_on.nodes = vec!["model.test.up".to_string()];
+        downstream.__model_attr__.state = Some(dbt_yaml::from_str("enabled: true").unwrap());
+        let mut nodes = Nodes::default();
+        nodes
+            .models
+            .insert("model.test.up".to_string(), Arc::new(upstream.clone()));
+        nodes
+            .models
+            .insert("model.test.down".to_string(), Arc::new(downstream.clone()));
+        let ctx = test_task_runner_ctx_with_nodes(
+            Some(client.clone() as dbt_state::service_client::SharedRunCacheServiceClient),
+            RunCacheMode::ReadWrite,
+            false,
+            Arc::new(EmptySourcesExtractor),
+            nodes,
+            ["model.test.up", "model.test.down"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        );
+        assert_eq!(ctx.inner.run_cache_ctx.state_disabled_by.len(), 2);
+
+        for model in [&upstream, &downstream] {
+            let decision = run_cache_service_before_execution(
+                &ctx,
+                model,
+                &task_result_with_sql("select 1"),
+                None,
+            )
+            .await;
+            assert!(
+                matches!(
+                    decision,
+                    RunCacheServiceDecision::Execute {
+                        after_success: RunCacheAfterSuccess::InvalidateFreshness,
+                        sao_guard: None,
+                    }
+                ),
+                "expected execute-and-invalidate decision, got {decision:?}"
+            );
+        }
+        assert_eq!(client.submitted_count(), 0);
     }
 
     #[dbt_runtime::test]
@@ -8518,6 +8612,7 @@ pub(crate) mod tests {
             compare_unrendered_code: None,
             ignore_external_modifications: None,
             compare_selected_columns: None,
+            enabled: None,
         });
 
         assert!(should_execute_hooks_for_skip_reuse(&model, false));
@@ -8534,6 +8629,7 @@ pub(crate) mod tests {
             compare_unrendered_code: None,
             ignore_external_modifications: None,
             compare_selected_columns: None,
+            enabled: None,
         });
 
         assert!(should_execute_hooks_for_skip_reuse(&model, true));
@@ -8554,6 +8650,7 @@ pub(crate) mod tests {
             compare_unrendered_code: None,
             ignore_external_modifications: None,
             compare_selected_columns: None,
+            enabled: None,
         });
 
         assert_eq!(freshness_tolerance_seconds_for_node(&model, 2700), 7200);
@@ -8570,6 +8667,7 @@ pub(crate) mod tests {
             compare_unrendered_code: None,
             ignore_external_modifications: None,
             compare_selected_columns: None,
+            enabled: None,
         });
         model.__model_attr__.freshness = Some(ModelFreshness {
             build_after: Some(ModelFreshnessRules {
@@ -8598,6 +8696,7 @@ pub(crate) mod tests {
             compare_unrendered_code: None,
             ignore_external_modifications: None,
             compare_selected_columns: None,
+            enabled: None,
         });
         model.__model_attr__.freshness = Some(ModelFreshness {
             build_after: Some(ModelFreshnessRules {
@@ -8632,6 +8731,7 @@ pub(crate) mod tests {
             compare_unrendered_code: None,
             ignore_external_modifications: None,
             compare_selected_columns: None,
+            enabled: None,
         });
         model.__model_attr__.freshness = Some(ModelFreshness {
             build_after: Some(ModelFreshnessRules {
@@ -8659,6 +8759,7 @@ pub(crate) mod tests {
             compare_unrendered_code: None,
             ignore_external_modifications: None,
             compare_selected_columns: None,
+            enabled: None,
         });
         model.__common_attr__.meta.insert(
             "run_cache_tolerate_nondeterminism".to_string(),
@@ -8679,6 +8780,7 @@ pub(crate) mod tests {
             compare_unrendered_code: None,
             ignore_external_modifications: None,
             compare_selected_columns: None,
+            enabled: None,
         });
 
         assert!(resolve_tolerate_nondeterminism(&model, true, false));
@@ -8708,6 +8810,7 @@ pub(crate) mod tests {
             compare_unrendered_code: None,
             ignore_external_modifications: None,
             compare_selected_columns: None,
+            enabled: None,
         });
 
         assert!(should_execute_hooks_for_skip_reuse(&snapshot, false));
@@ -8729,6 +8832,7 @@ pub(crate) mod tests {
         seed.__seed_attr__.state = Some(SeedState {
             execute_hooks_on_any_reuse: Some(false),
             ignore_external_modifications: Some(false),
+            enabled: None,
         });
         assert!(!resolve_ignore_external_modifications(&seed, true));
         assert!(!should_execute_hooks_for_skip_reuse(&seed, true));
@@ -8736,6 +8840,7 @@ pub(crate) mod tests {
         seed.__seed_attr__.state = Some(SeedState {
             execute_hooks_on_any_reuse: Some(true),
             ignore_external_modifications: Some(true),
+            enabled: None,
         });
         assert!(resolve_ignore_external_modifications(&seed, false));
         assert!(should_execute_hooks_for_skip_reuse(&seed, false));
@@ -8758,6 +8863,7 @@ pub(crate) mod tests {
             evaluate_volatile_sql: Some(true),
             compare_unrendered_code: None,
             compare_selected_columns: None,
+            enabled: None,
         });
 
         assert!(!resolve_tolerate_nondeterminism(&test, false, true));
@@ -8780,6 +8886,7 @@ pub(crate) mod tests {
             compare_unrendered_code: None,
             ignore_external_modifications: None,
             compare_selected_columns: None,
+            enabled: None,
         });
 
         assert!(resolve_compare_unrendered_code(&model, true));
@@ -8800,6 +8907,7 @@ pub(crate) mod tests {
             compare_unrendered_code: Some(true),
             ignore_external_modifications: None,
             compare_selected_columns: None,
+            enabled: None,
         });
         let disabled = model_with_state(ModelState {
             lag_tolerance: None,
@@ -8810,6 +8918,7 @@ pub(crate) mod tests {
             compare_unrendered_code: Some(false),
             ignore_external_modifications: None,
             compare_selected_columns: None,
+            enabled: None,
         });
 
         assert!(resolve_compare_unrendered_code(&enabled, false));
@@ -8827,12 +8936,14 @@ pub(crate) mod tests {
             compare_unrendered_code: Some(true),
             ignore_external_modifications: None,
             compare_selected_columns: None,
+            enabled: None,
         });
         let test = data_test_with_state(DataTestState {
             require_fresh_data_from: None,
             evaluate_volatile_sql: None,
             compare_unrendered_code: Some(true),
             compare_selected_columns: None,
+            enabled: None,
         });
 
         assert!(resolve_compare_unrendered_code(&snapshot, false));
@@ -8850,6 +8961,7 @@ pub(crate) mod tests {
             compare_unrendered_code: None,
             ignore_external_modifications: Some(true),
             compare_selected_columns: None,
+            enabled: None,
         });
         view.__base_attr__.materialized = DbtMaterialization::View;
         assert!(resolve_ignore_external_modifications(&view, false));
@@ -8880,6 +8992,7 @@ pub(crate) mod tests {
                 compare_unrendered_code: None,
                 ignore_external_modifications: Some(true),
                 compare_selected_columns: None,
+                enabled: None,
             });
             assert!(resolve_ignore_external_modifications(&view, false));
         }
@@ -8893,12 +9006,14 @@ pub(crate) mod tests {
             compare_unrendered_code: None,
             ignore_external_modifications: Some(true),
             compare_selected_columns: None,
+            enabled: None,
         });
         let data_test = data_test_with_state(DataTestState {
             require_fresh_data_from: None,
             evaluate_volatile_sql: None,
             compare_unrendered_code: None,
             compare_selected_columns: None,
+            enabled: None,
         });
         assert!(resolve_ignore_external_modifications(&snapshot, false));
         assert!(!resolve_ignore_external_modifications(&data_test, false));
@@ -10301,6 +10416,8 @@ pub(crate) mod tests {
         let span = tracing::error_span!("run_cache_service_test");
         let _guard = span.enter();
 
+        let state_disabled_by =
+            dbt_state::node_state_config::resolve_state_disabled_by(&nodes, &selected_nodes);
         let resolver_state = Arc::new(test_resolver_state_with_nodes(nodes));
         let args = RunTasksArgs {
             run_cache_mode,
@@ -10336,6 +10453,7 @@ pub(crate) mod tests {
                 run_cache_service_requested: true,
                 run_cache_service_config: Some(RunCacheServiceConfig::disabled()),
                 run_cache_service_client,
+                state_disabled_by,
                 state_explain_log_path: None,
                 view_traverser: None,
                 heuristic_clock: std::sync::OnceLock::new(),
@@ -10976,6 +11094,7 @@ pub(crate) mod tests {
                 compare_unrendered_code: None,
                 ignore_external_modifications: Some(ignore),
                 compare_selected_columns: None,
+                enabled: None,
             });
 
             let result = verify_clone_source_freshness(&ctx, &model, &clone).await;
@@ -11379,6 +11498,33 @@ pub(crate) mod tests {
             "source dep should be included"
         );
         assert!(overrides.is_empty());
+
+        // A node with state disabled is dropped from the prefetch set.
+        let mut disabled = DbtModel::clone(&nodes.models["model.pkg.orders"]);
+        disabled.__model_attr__.state = Some(dbt_yaml::from_str("enabled: false").unwrap());
+        let mut nodes = nodes;
+        nodes
+            .models
+            .insert("model.pkg.orders".to_string(), Arc::new(disabled));
+        let ctx = test_task_runner_ctx_with_nodes(
+            None,
+            RunCacheMode::ReadWrite,
+            false,
+            Arc::new(EmptySourcesExtractor),
+            nodes.clone(),
+            runnable_set,
+        );
+        let decidable = state_decidable_set(&ctx);
+        assert!(decidable.is_empty());
+        let (relations, _) = collect_global_prefetch_relations(
+            AdapterType::Snowflake,
+            &decidable,
+            &runtime_deps,
+            &nodes,
+            None,
+            &BTreeSet::new(),
+        );
+        assert!(relations.is_empty());
     }
 
     fn make_exposure(unique_id: &str) -> Arc<dbt_schemas::schemas::nodes::DbtExposure> {
