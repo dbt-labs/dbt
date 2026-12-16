@@ -9,7 +9,11 @@ use chrono::{
 };
 use chrono_tz::Tz;
 use minijinja::arg_utils::ArgsIter;
-use minijinja::{arg_utils::ArgParser, value::Object, value::ObjectRepr, Error, ErrorKind, Value};
+use minijinja::{
+    arg_utils::ArgParser,
+    value::{DynObject, Object, ObjectRepr},
+    Error, ErrorKind, Value,
+};
 
 use crate::modules::py_datetime::bound_method::BoundMethod;
 use crate::modules::py_datetime::date::PyDate;
@@ -1212,6 +1216,26 @@ impl Object for PyDateTime {
 
     fn is_true(self: &Arc<Self>) -> bool {
         true
+    }
+
+    // Value comparison used by `Ord for Value`, which the `min`/`max`/`sort`
+    // filters order through. Without this, datetimes fall back to object
+    // identity ordering and the filters return arbitrary results.
+    // Mirrors the comparison semantics of `cmp_op`: aware datetimes compare
+    // by UTC instant even across timezone types, while naive and aware
+    // datetimes are incomparable.
+    fn custom_cmp(self: &Arc<Self>, other: &DynObject) -> Option<Ordering> {
+        other
+            .downcast_ref::<Self>()
+            .and_then(|other| match (&self.state, &other.state) {
+                (DateTimeState::Naive(l), DateTimeState::Naive(r)) => Some(l.cmp(r)),
+                (DateTimeState::Aware(l), DateTimeState::Aware(r)) => Some(l.cmp(r)),
+                (DateTimeState::FixedOffset(l), DateTimeState::FixedOffset(r)) => Some(l.cmp(r)),
+                // chrono compares datetimes with different timezone types by their UTC instant, so partial_cmp is safe here.
+                (DateTimeState::Aware(l), DateTimeState::FixedOffset(r)) => l.partial_cmp(r),
+                (DateTimeState::FixedOffset(l), DateTimeState::Aware(r)) => l.partial_cmp(r),
+                _ => None,
+            })
     }
 
     fn call_method(
