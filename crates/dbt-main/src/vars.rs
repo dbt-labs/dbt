@@ -9,6 +9,10 @@ use dbt_init::{ErrorCode, FsResult, fs_err};
 
 const ENGINE_ENV_PREFIX: &str = "DBT_ENGINE_";
 
+/// When true, the engine does not load `.env` from the working directory. For
+/// launchers that already loaded it and pass the engine a curated environment.
+pub(crate) const NO_DOTENV_ENV: &str = "DBT_ENGINE_NO_DOTENV";
+
 /// Environment variables from dbt-clap-core that can be aliased with DBT_ENGINE_ prefix.
 /// For each entry, if DBT_ENGINE_<SUFFIX> is set, we copy the value to
 /// DBT_<SUFFIX> before CLI parsing.
@@ -137,6 +141,7 @@ const USED_ENGINE_ENV_VARS: &[&str] = &[
     "DBT_ENGINE_INFO_SCHEMA_DIR",
     "DBT_ENGINE_MANAGE_STATE",
     "DBT_ENGINE_MANTLE_ARTIFACTS",
+    NO_DOTENV_ENV,
     "DBT_ENGINE_NO_WARN_SEMANTIC_MANIFEST_VALIDATION",
     "DBT_ENGINE_OVERRIDE_SELECTION_FROM_RECORDING",
     "DBT_ENGINE_OVERRIDE_SELECTION_FROM_RUN_RESULTS",
