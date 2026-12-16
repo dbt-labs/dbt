@@ -2129,7 +2129,7 @@ impl DbtProjectCompilation {
         // FEATURES: cmd_source_freshness on_run_hooks artifact_output
         let sources_only = arg.command.is_sources_only_freshness();
         let freshness_results = if arg.command.is_freshness_command() {
-            run_freshness_command(
+            let result = run_freshness_command(
                 arg,
                 &jinja_env,
                 &resolved_state,
@@ -2139,7 +2139,16 @@ impl DbtProjectCompilation {
                 artifacts_sink,
                 sources_only,
             )
-            .await?
+            .await;
+            // The freshness checkpoint exits even on success, before the task
+            // runner can close the client. Keep it open if execution continues.
+            if result.is_err()
+                && !token.is_cancelled()
+                && let Some(client) = &sidecar_client
+            {
+                let _ = client.shutdown();
+            }
+            result?
         } else {
             freshness_results
         };

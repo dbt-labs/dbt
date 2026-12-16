@@ -233,6 +233,20 @@ pub static PULL_BIGQUERY_PARTITION_PSEUDO_COLUMNS: FlagDef = FlagDef {
     docs_url: None,
 };
 
+/// Retry a model materialization after an out-of-memory failure.
+pub static SIDECAR_RETRY_OUT_OF_MEMORY: FlagDef = FlagDef {
+    name: "sidecar_retry_out_of_memory",
+    description: "Retry a model materialization after an out-of-memory failure.",
+    stage: Stage::Experimental,
+    default: false,
+    remote: Remote::Default,
+    aliases: &[],
+    legacy_env: &[],
+    tracking: None,
+    remove_by: None,
+    docs_url: None,
+};
+
 /// Every flag declared in this crate.
 pub static ALL: &[&FlagDef] = &[
     &GIT_DEPS_FAST_PATH,
@@ -250,6 +264,7 @@ pub static ALL: &[&FlagDef] = &[
     &WRITE_RENDER_TRACE,
     &PULL_PARTITION_FILTER_RETRY,
     &PULL_BIGQUERY_PARTITION_PSEUDO_COLUMNS,
+    &SIDECAR_RETRY_OUT_OF_MEMORY,
 ];
 
 #[cfg(test)]
