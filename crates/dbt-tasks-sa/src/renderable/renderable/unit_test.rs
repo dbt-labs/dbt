@@ -60,8 +60,11 @@ use itertools::Itertools;
 use minijinja::listener::RenderingEventListener;
 use minijinja::value::{Object, OverlayMap};
 use minijinja::{CodeLocation, State, Value, Value as MinijinjaValue};
-use regex::Regex;
-use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
+use sqlparser::ast::{
+    Expr, Ident, Query, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor,
+};
+use sqlparser::dialect::{DatabricksDialect, Dialect};
+use sqlparser::tokenizer::{Location, Token, Tokenizer, Whitespace};
 
 type YmlValue = dbt_yaml::Value;
 
@@ -1036,7 +1039,7 @@ fn build_unit_test_schema_probe(
                 if preserve_recorded_sql {
                     format!("{cte_name} as ({query})")
                 } else {
-                    format_unit_test_subquery(adapter_type, &cte_name, query)
+                    format_unit_test_subquery(adapter_type, &cte_name, query, false)
                 }
             })
         })
@@ -1493,24 +1496,616 @@ fn replace_subquery_refs_with_cte_names(
     mut sql: String,
     subqueries: &[(String, String)],
 ) -> String {
+    let quote = quote_char(adapter_type);
+    let mut aliases = HashMap::new();
     for (fqn, _) in subqueries
         .iter()
         .sorted_by_key(|(fqn, _)| std::cmp::Reverse(fqn.len()))
     {
         let formatted_cte_name = create_cte_name_from_fqn(adapter_type, type_ops, fqn);
-
-        if fqn.starts_with(quote_char(adapter_type)) || fqn.contains(".") {
-            sql = sql.replace(fqn, &formatted_cte_name);
+        let rewritten = replace_whole_relation_name(adapter_type, &sql, fqn, &formatted_cte_name);
+        if rewritten == sql {
             continue;
         }
-
-        let escaped = regex::escape(fqn);
-        let re = Regex::new(&format!(r"({escaped})\b")).expect("Must compile regexp");
-        sql = re
-            .replace_all(&sql, formatted_cte_name.as_str())
-            .to_string();
+        sql = rewritten;
+        let alias = last_fqn_part(fqn, quote);
+        let bare = alias.trim_matches(quote);
+        let cte = formatted_cte_name.trim_matches(quote);
+        if alias != fqn && !bare.is_empty() && !cte.eq_ignore_ascii_case(bare) {
+            aliases.insert(cte.to_ascii_lowercase(), alias);
+        }
     }
-    sql
+    preserve_fixture_aliases(adapter_type, sql, aliases)
+}
+
+/// `DatabricksDialect` in `sqlparser` leaves backslash string escapes disabled by
+/// default, but Databricks SQL (and `SqlLiteralFormatter::format_unit_test_str`)
+/// escapes quotes with `\'` and backslashes with `\\`.
+#[derive(Debug)]
+struct DatabricksTokenizerDialect;
+
+impl Dialect for DatabricksTokenizerDialect {
+    fn is_delimited_identifier_start(&self, ch: char) -> bool {
+        DatabricksDialect.is_delimited_identifier_start(ch)
+    }
+
+    fn is_identifier_start(&self, ch: char) -> bool {
+        DatabricksDialect.is_identifier_start(ch)
+    }
+
+    fn is_identifier_part(&self, ch: char) -> bool {
+        DatabricksDialect.is_identifier_part(ch)
+    }
+
+    fn supports_nested_comments(&self) -> bool {
+        DatabricksDialect.supports_nested_comments()
+    }
+
+    fn supports_string_literal_backslash_escape(&self) -> bool {
+        true
+    }
+}
+
+static DATABRICKS_TOKENIZER_DIALECT: DatabricksTokenizerDialect = DatabricksTokenizerDialect;
+
+/// `DuckDbDialect` in `sqlparser` leaves PostgreSQL-style `E'...'` escape strings
+/// and nested `/* ... */` block comments disabled by default, though DuckDB accepts both.
+#[derive(Debug)]
+struct DuckDbTokenizerDialect;
+
+impl Dialect for DuckDbTokenizerDialect {
+    fn is_delimited_identifier_start(&self, ch: char) -> bool {
+        sqlparser::dialect::DuckDbDialect.is_delimited_identifier_start(ch)
+    }
+
+    fn is_identifier_start(&self, ch: char) -> bool {
+        sqlparser::dialect::DuckDbDialect.is_identifier_start(ch)
+    }
+
+    fn is_identifier_part(&self, ch: char) -> bool {
+        sqlparser::dialect::DuckDbDialect.is_identifier_part(ch)
+    }
+
+    fn supports_nested_comments(&self) -> bool {
+        true
+    }
+
+    fn supports_string_escape_constant(&self) -> bool {
+        true
+    }
+}
+
+static DUCKDB_TOKENIZER_DIALECT: DuckDbTokenizerDialect = DuckDbTokenizerDialect;
+
+fn tokenizer_dialect_for(adapter_type: AdapterType) -> &'static dyn Dialect {
+    match adapter_type {
+        AdapterType::Databricks | AdapterType::Spark => &DATABRICKS_TOKENIZER_DIALECT,
+        AdapterType::DuckDB | AdapterType::LakeCompute | AdapterType::MotherDuck => {
+            &DUCKDB_TOKENIZER_DIALECT
+        }
+        _ => sqlparser_dialect_for(adapter_type),
+    }
+}
+
+fn is_string_or_comment_token(token: &Token) -> bool {
+    matches!(
+        token,
+        Token::SingleQuotedString(_)
+            | Token::DoubleQuotedString(_)
+            | Token::TripleSingleQuotedString(_)
+            | Token::TripleDoubleQuotedString(_)
+            | Token::DollarQuotedString(_)
+            | Token::SingleQuotedByteStringLiteral(_)
+            | Token::DoubleQuotedByteStringLiteral(_)
+            | Token::TripleSingleQuotedByteStringLiteral(_)
+            | Token::TripleDoubleQuotedByteStringLiteral(_)
+            | Token::SingleQuotedRawStringLiteral(_)
+            | Token::DoubleQuotedRawStringLiteral(_)
+            | Token::TripleSingleQuotedRawStringLiteral(_)
+            | Token::TripleDoubleQuotedRawStringLiteral(_)
+            | Token::NationalStringLiteral(_)
+            | Token::QuoteDelimitedStringLiteral(_)
+            | Token::NationalQuoteDelimitedStringLiteral(_)
+            | Token::EscapedStringLiteral(_)
+            | Token::UnicodeStringLiteral(_)
+            | Token::HexStringLiteral(_)
+            | Token::Whitespace(
+                Whitespace::SingleLineComment { .. } | Whitespace::MultiLineComment(_)
+            )
+    )
+}
+
+struct TokenByteSpan {
+    location: Location,
+    token: Token,
+    start: usize,
+    end: usize,
+}
+
+/// Tokenizes `sql` using the adapter's dialect and converts each token span to byte offsets.
+/// Returns `None` if tokenization fails (e.g. intentionally malformed SQL).
+fn tokenize_with_byte_spans(adapter_type: AdapterType, sql: &str) -> Option<Vec<TokenByteSpan>> {
+    let tokens = Tokenizer::new(tokenizer_dialect_for(adapter_type), sql)
+        .with_unescape(false)
+        .tokenize_with_location()
+        .ok()?;
+    // Token spans are ordered. Walk the source once, even for long generated lines.
+    let mut chars = sql.chars();
+    let mut cursor = Location::new(1, 1);
+    let mut offset = 0;
+    let mut byte_offset = |location: Location| {
+        while cursor < location {
+            let ch = chars.next()?;
+            offset += ch.len_utf8();
+            if ch == '\n' {
+                cursor.line += 1;
+                cursor.column = 1;
+            } else {
+                cursor.column += 1;
+            }
+        }
+        (cursor == location).then_some(offset)
+    };
+    let mut out = Vec::with_capacity(tokens.len());
+    for tok in tokens {
+        let start = byte_offset(tok.span.start)?;
+        let end = byte_offset(tok.span.end)?;
+        if start < end {
+            out.push(TokenByteSpan {
+                location: tok.span.start,
+                token: tok.token,
+                start,
+                end,
+            });
+        }
+    }
+    Some(out)
+}
+
+/// Partitions token byte spans into `(excluded, quoted_idents)`, where `excluded` holds
+/// string literals and SQL comments and `quoted_idents` holds delimited identifier tokens.
+fn excluded_and_quoted_ident_spans(
+    tokens: &[TokenByteSpan],
+) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
+    let mut excluded = Vec::new();
+    let mut quoted_idents = Vec::new();
+    for tok in tokens {
+        if is_string_or_comment_token(&tok.token) {
+            excluded.push((tok.start, tok.end));
+        } else if let Token::Word(w) = &tok.token
+            && w.quote_style.is_some()
+        {
+            quoted_idents.push((tok.start, tok.end));
+        }
+    }
+    (excluded, quoted_idents)
+}
+
+/// Returns `true` if `[start, end)` cuts through any delimited identifier token (overlapping it
+/// without completely containing it).
+fn overlaps_partial_quoted_ident(
+    quoted_idents: &[(usize, usize)],
+    start: usize,
+    end: usize,
+) -> bool {
+    let first = quoted_idents.partition_point(|&(_, q_end)| q_end <= start);
+    for &(q_start, q_end) in &quoted_idents[first..] {
+        if q_start >= end {
+            break;
+        }
+        if q_start < start || q_end > end {
+            return true;
+        }
+    }
+    false
+}
+
+/// Finds byte spans `[start, end)` of whole-relation occurrences of `fqn` outside
+/// `excluded` string/comment spans and without cutting through any delimited identifier.
+fn whole_relation_match_spans(
+    sql: &str,
+    fqn: &str,
+    excluded: &[(usize, usize)],
+    quoted_idents: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
+    if fqn.is_empty() {
+        return Vec::new();
+    }
+    let is_ident_char = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let starts_ident = fqn.chars().next().is_some_and(is_ident_char);
+    let ends_ident = fqn.chars().next_back().is_some_and(is_ident_char);
+    let mut matches = Vec::new();
+    let mut seg_start = 0;
+    for &(excl_start, excl_end) in excluded
+        .iter()
+        .chain(std::iter::once(&(sql.len(), sql.len())))
+    {
+        let seg_end = excl_start.max(seg_start);
+        let mut pos = seg_start;
+        while let Some(rel) = sql[pos..seg_end].find(fqn) {
+            let start = pos + rel;
+            let end = start + fqn.len();
+            let before = sql[..start].chars().next_back();
+            let after = sql[end..].chars().next();
+            let blocked = before == Some('.')
+                || overlaps_partial_quoted_ident(quoted_idents, start, end)
+                || (starts_ident && before.is_some_and(is_ident_char))
+                || (ends_ident && after.is_some_and(is_ident_char));
+            if !blocked {
+                matches.push((start, end));
+                pos = end;
+            } else {
+                pos = start + sql[start..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+        seg_start = excl_end.max(seg_start);
+    }
+    matches
+}
+
+/// Replaces occurrences of `fqn` that are a whole relation name outside SQL string
+/// literals and comments. Longest-first ordering only protects names in the rewrite
+/// list; the schema probe rewrites a subset of the givens, so an occurrence must also
+/// not continue a longer identifier (`DB.S.ORDERS` in `DB.S.ORDERS_DAILY`, `DB.S.T` in
+/// `OTHERDB.S.T`, `"DB"."S"."T"` in `"DB"."S"."T""DAILY"`) or qualify one (`X.DB.S.T`).
+/// A trailing `.` stays allowed so `DB.S.T.col` still resolves to the CTE.
+fn replace_whole_relation_name(
+    adapter_type: AdapterType,
+    sql: &str,
+    fqn: &str,
+    replacement: &str,
+) -> String {
+    if fqn.is_empty() {
+        return sql.to_string();
+    }
+    let is_ident_char = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let repl_starts_ident = replacement.chars().next().is_some_and(is_ident_char);
+    let repl_ends_ident = replacement.chars().next_back().is_some_and(is_ident_char);
+    let (excluded, quoted_idents) = tokenize_with_byte_spans(adapter_type, sql)
+        .map(|tokens| excluded_and_quoted_ident_spans(&tokens))
+        .unwrap_or_default();
+    let matches = whole_relation_match_spans(sql, fqn, &excluded, &quoted_idents);
+    if matches.is_empty() {
+        return sql.to_string();
+    }
+    let mut out = String::with_capacity(sql.len());
+    let mut copied_to = 0;
+    for (start, end) in matches {
+        let before = sql[..start].chars().next_back();
+        let after = sql[end..].chars().next();
+        out.push_str(&sql[copied_to..start]);
+        if repl_starts_ident && before.is_some_and(is_ident_char) {
+            out.push(' ');
+        }
+        out.push_str(replacement);
+        if repl_ends_ident && after.is_some_and(is_ident_char) {
+            out.push(' ');
+        }
+        copied_to = end;
+    }
+    out.push_str(&sql[copied_to..]);
+    out
+}
+
+/// The last part of `fqn` as written, quotes included: `` `p`.`d`.`t` `` gives `` `t` ``.
+fn last_fqn_part(fqn: &str, quote: char) -> &str {
+    let mut quoted = false;
+    let mut start = 0;
+    for (i, c) in fqn.char_indices() {
+        if c == quote {
+            quoted = !quoted;
+        } else if c == '.' && !quoted {
+            start = i + 1;
+        }
+    }
+    &fqn[start..]
+}
+
+/// An explicit alias, an unrelated table or an ambiguous name hides any outer
+/// binding with the same name. Each SELECT in a set operation has its own scope.
+type FixtureScope = HashMap<String, Option<usize>>;
+
+struct FixtureBinding<'a> {
+    table: Location,
+    cte: String,
+    alias: &'a str,
+    short_refs: Vec<Location>,
+    full_refs: Vec<Location>,
+    keep_cte: bool,
+}
+
+struct FixtureAliases<'a> {
+    aliases: HashMap<String, &'a str>,
+    quote: char,
+    bare_refs: HashSet<Location>,
+    row_projections: HashSet<Location>,
+    scopes: Vec<BTreeMap<Location, FixtureScope>>,
+    bindings: Vec<FixtureBinding<'a>>,
+}
+
+impl FixtureAliases<'_> {
+    fn add_table(&mut self, scope: &mut FixtureScope, table: &TableFactor) {
+        let alias = match table {
+            TableFactor::Table { alias, .. }
+            | TableFactor::Derived { alias, .. }
+            | TableFactor::TableFunction { alias, .. }
+            | TableFactor::Function { alias, .. }
+            | TableFactor::UNNEST { alias, .. }
+            | TableFactor::JsonTable { alias, .. }
+            | TableFactor::OpenJsonTable { alias, .. }
+            | TableFactor::NestedJoin { alias, .. }
+            | TableFactor::Pivot { alias, .. }
+            | TableFactor::Unpivot { alias, .. }
+            | TableFactor::MatchRecognize { alias, .. }
+            | TableFactor::XmlTable { alias, .. }
+            | TableFactor::SemanticView { alias, .. }
+            | TableFactor::Values { alias, .. } => alias,
+        };
+        if let Some(alias) = alias {
+            scope.insert(alias.name.value.to_ascii_lowercase(), None);
+            return;
+        }
+        if let TableFactor::NestedJoin {
+            table_with_joins: from,
+            ..
+        } = table
+        {
+            self.add_table(scope, &from.relation);
+            for join in &from.joins {
+                self.add_table(scope, &join.relation);
+            }
+            return;
+        }
+        let TableFactor::Table {
+            name,
+            args: None,
+            version: None,
+            sample: None,
+            ..
+        } = table
+        else {
+            return;
+        };
+        let Some(id) = name.0.last().and_then(|part| part.as_ident()) else {
+            return;
+        };
+        let key = id.value.to_ascii_lowercase();
+        let Some(&alias) = self.aliases.get(&key).filter(|_| name.0.len() == 1) else {
+            scope.insert(key, None);
+            return;
+        };
+        for name in [key, alias.trim_matches(self.quote).to_ascii_lowercase()] {
+            scope
+                .entry(name)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(self.bindings.len()));
+        }
+        self.bindings.push(FixtureBinding {
+            table: id.span.start,
+            cte: id.to_string(),
+            alias,
+            short_refs: Vec::new(),
+            full_refs: Vec::new(),
+            keep_cte: false,
+        });
+    }
+
+    fn reference(&mut self, id: &Ident) {
+        let key = id.value.to_ascii_lowercase();
+        let pos = id.span.start;
+        let resolve = |name: &str| {
+            self.scopes
+                .iter()
+                .rev()
+                .filter_map(|branches| branches.range(..=pos).next_back().map(|(_, scope)| scope))
+                .find_map(|scope| scope.get(name))
+                .copied()
+                .flatten()
+        };
+        let Some(index) = resolve(&key) else {
+            return;
+        };
+        let binding = &mut self.bindings[index];
+        let short = binding.alias.trim_matches(self.quote).to_ascii_lowercase();
+        if key == short {
+            binding.short_refs.push(pos);
+        } else {
+            binding.full_refs.push(pos);
+            // A correlated full reference must still name its outer table when
+            // an inner table also goes by the short name.
+            // A full row must also stay qualified. A column can have the
+            // same name as the table and take precedence over its alias.
+            binding.keep_cte |= resolve(&short) != Some(index) || self.bare_refs.contains(&pos);
+        }
+    }
+}
+
+impl dbt_sqlparser_compat::Visitor for FixtureAliases<'_> {
+    fn pre_visit_query(&mut self, query: &Query) -> dbt_sqlparser_compat::Flow {
+        let mut branches = BTreeMap::new();
+        let mut wildcards = Vec::new();
+        let mut pending = vec![query.body.as_ref()];
+        while let Some(body) = pending.pop() {
+            match body {
+                SetExpr::SetOperation { left, right, .. } => {
+                    pending.extend([left.as_ref(), right.as_ref()])
+                }
+                SetExpr::Select(select) => {
+                    let mut scope = FixtureScope::new();
+                    for from in &select.from {
+                        self.add_table(&mut scope, &from.relation);
+                        for join in &from.joins {
+                            self.add_table(&mut scope, &join.relation);
+                        }
+                    }
+                    branches.insert(select.select_token.0.span.start, scope);
+                    for item in &select.projection {
+                        if let SelectItem::UnnamedExpr(Expr::Identifier(id)) = item {
+                            self.row_projections.insert(id.span.start);
+                        }
+                        if let SelectItem::QualifiedWildcard(
+                            SelectItemQualifiedWildcardKind::ObjectName(name),
+                            _,
+                        ) = item
+                            && let Some(id) = name.0.first().and_then(|part| part.as_ident())
+                        {
+                            wildcards.push(id);
+                        }
+                    }
+                }
+                _ => {
+                    // A parenthesized query gets its own visit. It must not
+                    // inherit names from the preceding UNION branch.
+                    use sqlparser::ast::Spanned;
+                    branches.insert(body.span().start, FixtureScope::new());
+                }
+            }
+        }
+        self.scopes.push(branches);
+        for id in wildcards {
+            self.reference(id);
+        }
+        std::ops::ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &Query) -> dbt_sqlparser_compat::Flow {
+        self.scopes.pop();
+        std::ops::ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> dbt_sqlparser_compat::Flow {
+        let first = match expr {
+            Expr::Identifier(id) => {
+                self.bare_refs.insert(id.span.start);
+                Some(id)
+            }
+            Expr::Function(function) => {
+                use sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
+                if let FunctionArguments::List(args) = &function.args {
+                    for arg in &args.args {
+                        let (FunctionArg::Named { arg, .. }
+                        | FunctionArg::ExprNamed { arg, .. }
+                        | FunctionArg::Unnamed(arg)) = arg;
+                        if let FunctionArgExpr::QualifiedWildcard(name) = arg
+                            && let Some(id) = name.0.first().and_then(|part| part.as_ident())
+                        {
+                            self.reference(id);
+                        }
+                    }
+                }
+                None
+            }
+            Expr::CompoundIdentifier(ids) => ids.first(),
+            Expr::QualifiedWildcard(name, _) => name.0.first().and_then(|part| part.as_ident()),
+            _ => None,
+        };
+        if let Some(id) = first {
+            self.reference(id);
+        }
+        std::ops::ControlFlow::Continue(())
+    }
+}
+
+/// Parse after normalizing all qualified CTE definitions. Apply only identifier
+/// edits to the source so comments, literals and dialect-specific spelling survive.
+fn preserve_fixture_aliases(
+    adapter_type: AdapterType,
+    sql: String,
+    aliases: HashMap<String, &str>,
+) -> String {
+    if aliases.is_empty() {
+        return sql;
+    }
+    let Ok(mut tokens) =
+        Tokenizer::new(tokenizer_dialect_for(adapter_type), &sql).tokenize_with_location()
+    else {
+        return sql;
+    };
+    // sqlparser expects Snowflake's MATCH_CONDITION for ASOF. DuckDB uses
+    // ordinary JOIN constraints, so ignore only the modifier during analysis.
+    if matches!(
+        adapter_type,
+        AdapterType::DuckDB | AdapterType::MotherDuck | AdapterType::LakeCompute
+    ) {
+        use sqlparser::keywords::Keyword;
+        let mut next = Keyword::NoKeyword;
+        for token in tokens.iter_mut().rev() {
+            match &token.token {
+                Token::Whitespace(_) => continue,
+                Token::Word(word)
+                    if word.keyword == Keyword::ASOF
+                        && matches!(next, Keyword::JOIN | Keyword::LEFT | Keyword::INNER) =>
+                {
+                    token.token = Token::Whitespace(Whitespace::Space);
+                }
+                Token::Word(word) => next = word.keyword,
+                _ => next = Keyword::NoKeyword,
+            }
+        }
+    }
+    let Ok(statements) = sqlparser::parser::Parser::new(sqlparser_dialect_for(adapter_type))
+        .with_tokens_with_locations(tokens)
+        .parse_statements()
+    else {
+        return sql;
+    };
+    let mut visitor = FixtureAliases {
+        aliases,
+        quote: quote_char(adapter_type),
+        bare_refs: HashSet::new(),
+        row_projections: HashSet::new(),
+        scopes: Vec::new(),
+        bindings: Vec::new(),
+    };
+    let _ = dbt_sqlparser_compat::visit(statements.as_slice(), &mut visitor);
+    let mut edits = HashMap::new();
+    for binding in &visitor.bindings {
+        let cte = &binding.cte;
+        let alias = binding.alias;
+        if binding.keep_cte {
+            for &pos in &binding.full_refs {
+                if visitor.row_projections.contains(&pos) {
+                    edits.insert(pos, format!("{cte} AS {alias}"));
+                }
+            }
+            for &pos in &binding.short_refs {
+                let mut replacement = cte.clone();
+                if visitor.bare_refs.contains(&pos) {
+                    // The warehouse decides whether the bare name is a column
+                    // or the entire row. Expose the original name for this row
+                    // without hiding the CTE from the correlated subquery.
+                    replacement = format!("(SELECT {alias} FROM (SELECT {cte}.*) AS {alias})");
+                    if visitor.row_projections.contains(&pos) {
+                        replacement.push_str(&format!(" AS {alias}"));
+                    }
+                }
+                edits.insert(pos, replacement);
+            }
+        } else if !binding.short_refs.is_empty() {
+            edits.insert(binding.table, format!("{cte} AS {alias}"));
+            for &pos in &binding.full_refs {
+                edits.insert(pos, alias.to_string());
+            }
+        }
+    }
+    if edits.is_empty() {
+        return sql;
+    }
+    let Some(tokens) = tokenize_with_byte_spans(adapter_type, &sql) else {
+        return sql;
+    };
+    let mut out = String::with_capacity(sql.len());
+    let mut copied = 0;
+    for token in tokens {
+        let Some(replacement) = edits.get(&token.location) else {
+            continue;
+        };
+        out.push_str(&sql[copied..token.start]);
+        out.push_str(replacement);
+        copied = token.end;
+    }
+    out.push_str(&sql[copied..]);
+    out
 }
 
 /// Per-given: (rendered FQN string, relation Arc).
@@ -2493,7 +3088,7 @@ fn render_unit_test(
     // ... iterate over all subqueries
     let mut subqueries_vec = vec![];
     for (fqn, values) in &subqueries {
-        let query = format_unit_test_subquery(adapter_type, fqn, values);
+        let query = format_unit_test_subquery(adapter_type, fqn, values, true);
         subqueries_vec.push(query);
     }
 
@@ -2629,15 +3224,24 @@ fn strip_tested_model_terminator(rendered_sql: String, adapter_type: AdapterType
     let statement_start = statement.as_ptr() as usize - head.as_ptr() as usize;
     debug_assert!(statement_start + statement.len() <= head.len());
     let statement_end = statement_start + statement.len();
-    format!(
-        "{}{}",
-        &head[..statement_end],
-        &tail[TESTED_MODEL_END_MARKER.len()..]
-    )
+    let prefix = &head[..statement_end];
+    let rest = &tail[TESTED_MODEL_END_MARKER.len()..];
+    // After Jinja rendering (for example whitespace control or a macro expansion), the model's
+    // rendered SQL may end in an unterminated line comment. Close the line before `)` so the
+    // closing parenthesis is not commented out.
+    let newline = if !rest.starts_with('\n')
+        && !rest.starts_with('\r')
+        && ends_with_unterminated_line_comment(adapter_type, prefix)
+    {
+        "\n"
+    } else {
+        ""
+    };
+    format!("{prefix}{newline}{rest}")
 }
 
-fn format_unit_test_subquery(adapter_type: AdapterType, fqn: &str, values: &str) -> String {
-    let needs_newline = Tokenizer::new(sqlparser_dialect_for(adapter_type), values)
+fn ends_with_unterminated_line_comment(adapter_type: AdapterType, sql: &str) -> bool {
+    Tokenizer::new(tokenizer_dialect_for(adapter_type), sql)
         .tokenize()
         .is_ok_and(|tokens| {
             matches!(
@@ -2645,10 +3249,215 @@ fn format_unit_test_subquery(adapter_type: AdapterType, fqn: &str, values: &str)
                 Some(Token::Whitespace(Whitespace::SingleLineComment { comment, .. }))
                     if !comment.ends_with('\n') && !comment.ends_with('\r')
             )
-        });
-    let newline = if needs_newline { "\n" } else { "" };
+        })
+}
 
-    format!("\t{fqn} as ({values}{newline})")
+fn starts_whitespace_stripping_jinja_tag_at(body: &str, tok: &TokenByteSpan) -> bool {
+    tok.token == Token::LBrace
+        && body.get(tok.start..).is_some_and(|rest| {
+            rest.starts_with("{%-") || rest.starts_with("{{-") || rest.starts_with("{#-")
+        })
+}
+
+/// Finds the byte offset of the closing two-byte delimiter (`%}`, `}}`, or `#}`) for a Jinja
+/// tag whose opening delimiter (`{%`, `{{`, or `{#`) begins at `open_start`.
+fn find_jinja_tag_close(s: &str, open_start: usize, close_delim: &[u8; 2]) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = open_start + 2;
+    if close_delim == b"#}" {
+        while i + 1 < bytes.len() {
+            if &bytes[i..i + 2] == close_delim {
+                return Some(i);
+            }
+            i += 1;
+        }
+        return None;
+    }
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+        } else if b == b'\'' || b == b'"' {
+            quote = Some(b);
+            i += 1;
+        } else if i + 1 < bytes.len() && &bytes[i..i + 2] == close_delim {
+            return Some(i);
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Finds the next Jinja opener (`{%`, `{{`, or `{#`) at or after `from`, returning
+/// `(byte_offset, close_delimiter)`.
+fn find_next_jinja_opener(s: &str, from: usize) -> Option<(usize, &'static [u8; 2])> {
+    let bytes = s.as_bytes();
+    let mut i = from;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'{' {
+            match bytes[i + 1] {
+                b'%' => return Some((i, b"%}")),
+                b'{' => return Some((i, b"}}")),
+                b'#' => return Some((i, b"#}")),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Returns `true` when `tail` (starting at a whitespace-stripping Jinja opener right after a
+/// line comment) contains an unstripped top-level newline that is guaranteed to terminate the
+/// comment before the closing `)`.
+fn jinja_tail_has_unstripped_newline(tail: &str) -> bool {
+    let mut pos = 0;
+    let mut depth: usize = 0;
+    let mut prev_stripped_right = false;
+    while pos < tail.len() {
+        let next = find_next_jinja_opener(tail, pos);
+        let plain_end = next.map_or(tail.len(), |(idx, _)| idx);
+        let next_strips_left = next.is_some_and(|(idx, _)| tail[idx + 2..].starts_with('-'));
+        if depth == 0 && pos < plain_end {
+            let mut plain = &tail[pos..plain_end];
+            if prev_stripped_right {
+                plain = plain.trim_start();
+            }
+            if next_strips_left {
+                plain = plain.trim_end();
+            }
+            if plain.contains('\n') || plain.contains('\r') {
+                return true;
+            }
+        }
+        let Some((open_idx, close_delim)) = next else {
+            break;
+        };
+        let Some(close_idx) = find_jinja_tag_close(tail, open_idx, close_delim) else {
+            return false;
+        };
+        let interior = &tail[open_idx + 2..close_idx];
+        prev_stripped_right = interior.ends_with('-');
+        if close_delim == b"%}" {
+            let trimmed = interior
+                .trim_start_matches(['-', '+'])
+                .trim_end_matches(['-', '+'])
+                .trim();
+            let keyword = trimmed
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .next()
+                .unwrap_or("");
+            if keyword.starts_with("end") && keyword.len() > 3 {
+                depth = depth.saturating_sub(1);
+            } else if matches!(
+                keyword,
+                "if" | "for" | "block" | "filter" | "macro" | "call" | "with" | "raw"
+            ) || (keyword == "set" && !trimmed.contains('='))
+            {
+                depth += 1;
+            }
+        }
+        pos = close_idx + 2;
+    }
+    false
+}
+
+fn has_line_comment_before_jinja_strip(adapter_type: AdapterType, body: &str) -> bool {
+    if let Some(tokens) = tokenize_with_byte_spans(adapter_type, body) {
+        for (i, tok) in tokens.iter().enumerate() {
+            if !matches!(
+                tok.token,
+                Token::Whitespace(Whitespace::SingleLineComment { .. })
+            ) {
+                continue;
+            }
+            let mut j = i + 1;
+            while matches!(
+                tokens.get(j).map(|t| &t.token),
+                Some(Token::Whitespace(
+                    Whitespace::Space | Whitespace::Newline | Whitespace::Tab
+                ))
+            ) {
+                j += 1;
+            }
+            if let Some(next_tok) = tokens.get(j)
+                && starts_whitespace_stripping_jinja_tag_at(body, next_tok)
+                && !jinja_tail_has_unstripped_newline(&body[next_tok.start..])
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    // Non-SQL Jinja syntax (such as an apostrophe inside `{# ... #}`) can prevent SQL
+    // tokenization; check directly whether a line comment precedes a whitespace-stripping tag.
+    let comment_prefixes: &[&str] = match adapter_type {
+        AdapterType::Bigquery => &["--", "#"],
+        AdapterType::Snowflake => &["--", "//", "#"],
+        _ => &["--"],
+    };
+    for opener in ["{%-", "{{-", "{#-"] {
+        for (pos, _) in body.match_indices(opener) {
+            let before = &body[..pos];
+            let trimmed = before.trim_end();
+            let stripped = &before[trimmed.len()..];
+            if !(stripped.contains('\n') || stripped.contains('\r')) {
+                continue;
+            }
+            let prev_line = trimmed
+                .rsplit_once(['\n', '\r'])
+                .map_or(trimmed, |(_, line)| line);
+            if comment_prefixes
+                .iter()
+                .any(|prefix| prev_line.contains(prefix))
+                && !jinja_tail_has_unstripped_newline(&body[pos..])
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// `rendered_later`: `values` is part of the unit-test query that is still a Jinja template and
+/// is rendered as a whole afterwards (the model SQL, given and expected rows), as opposed to
+/// already-rendered SQL such as the schema probe.
+fn format_unit_test_subquery(
+    adapter_type: AdapterType,
+    fqn: &str,
+    values: &str,
+    rendered_later: bool,
+) -> String {
+    let body = values
+        .strip_suffix(TESTED_MODEL_END_MARKER)
+        .unwrap_or(values);
+    if ends_with_unterminated_line_comment(adapter_type, body) {
+        return format!("\t{fqn} as ({values}\n)");
+    }
+    // In a template, whitespace control right after a line comment
+    // (`-- note\n{%- if var('dry_run') %}...{% endif %}`) strips the newline that ends the
+    // comment, so a closing parenthesis on the same line would be commented out. A literal
+    // newline would be stripped too when the template ends in `-%}`; Jinja never strips
+    // expression output, so emit the newline as `{{ '\n' }}`.
+    let trimmed = body.trim_end();
+    let ends_with_jinja_tag =
+        trimmed.ends_with("%}") || trimmed.ends_with("}}") || trimmed.ends_with("#}");
+    if rendered_later
+        && ends_with_jinja_tag
+        && has_line_comment_before_jinja_strip(adapter_type, body)
+    {
+        return format!("\t{fqn} as ({values}{{{{ '\\n' }}}})");
+    }
+    format!("\t{fqn} as ({values})")
 }
 
 fn format_fqn(type_ops: &dyn TypeOps, catalog: &str, schema: &str, table: &str) -> String {
@@ -5246,12 +6055,628 @@ mod tests {
         assert_eq!(result, "\"database_schema_table\"");
     }
 
+    /// `{%-` after a line comment strips the newline that ends it when the unit-test query is
+    /// rendered; the closing parenthesis must still start a new line, also when the template
+    /// itself ends in `-%}` or is followed by `TESTED_MODEL_END_MARKER`.
+    #[test]
+    fn test_unit_test_subquery_closes_after_comment_before_jinja_whitespace_control() {
+        let env = minijinja::Environment::new();
+        for template in [
+            "select 1\n-- note\n{%- if x %}\n  limit 0\n{% endif %}",
+            "select 1\n-- note\n{%- if x %}\n  limit 0\n{% endif -%}",
+            "select 1\n-- note\n{%- if x %}\n  limit 0\n{% endif -%}\n",
+        ] {
+            let formatted = format_unit_test_subquery(AdapterType::Bigquery, "cte", template, true);
+            let rendered = env
+                .render_str(
+                    &format!("WITH {formatted} SELECT * FROM cte"),
+                    minijinja::context! { x => false },
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(
+                rendered, "WITH \tcte as (select 1\n-- note\n) SELECT * FROM cte",
+                "{template}"
+            );
+            sqlparser::parser::Parser::parse_sql(
+                &sqlparser::dialect::BigQueryDialect {},
+                &rendered,
+            )
+            .expect("rendered unit test CTE should parse cleanly");
+
+            // Exact path used for the tested model in `render_unit_test`, where
+            // `TESTED_MODEL_END_MARKER` sits between the model template and `)`.
+            let marked = format_unit_test_subquery(
+                AdapterType::Bigquery,
+                "cte",
+                &format!("{template}{TESTED_MODEL_END_MARKER}"),
+                true,
+            );
+            let rendered_marked = env
+                .render_str(
+                    &format!("WITH {marked} SELECT * FROM cte"),
+                    minijinja::context! { x => false },
+                    &[],
+                )
+                .unwrap();
+            let stripped = strip_tested_model_terminator(rendered_marked, AdapterType::Bigquery);
+            assert_eq!(
+                stripped, "WITH \tcte as (select 1\n-- note\n) SELECT * FROM cte",
+                "marked {template}"
+            );
+        }
+
+        // Exact shapes of models ending in inline/standalone `--` comments separated from
+        // `{%- if dry_run %}` by blank or whitespace-only lines.
+        for template in [
+            "select distinct session_id\nfrom t\nwhere coalesce(user_email, '') like '%@example.com' -- exclude test users\n\n{%- if dry_run %}\n  limit 0\n{% endif %}",
+            "select subscription_id\nfrom t\nwhere not is_test\n  -- first comment\n  -- second comment\n  \n{%- if dry_run %}\n  limit 0\n{% endif %}",
+        ] {
+            let marked = format_unit_test_subquery(
+                AdapterType::Bigquery,
+                "`p_d_m_actual`",
+                &format!("{template}{TESTED_MODEL_END_MARKER}"),
+                true,
+            );
+            let rendered = env
+                .render_str(
+                    &format!("WITH {marked} SELECT * FROM `p_d_m_actual`"),
+                    minijinja::context! { dry_run => false },
+                    &[],
+                )
+                .unwrap();
+            let stripped = strip_tested_model_terminator(rendered, AdapterType::Bigquery);
+            assert!(
+                stripped.ends_with("\n) SELECT * FROM `p_d_m_actual`"),
+                "closing paren must sit on its own line: {stripped}"
+            );
+            sqlparser::parser::Parser::parse_sql(
+                &sqlparser::dialect::BigQueryDialect {},
+                &stripped,
+            )
+            .expect("rendered model CTE must remain valid SQL");
+        }
+
+        // Post-render guard in `strip_tested_model_terminator` also protects macro output
+        // that renders a trailing line comment without whitespace control in the template.
+        let rendered_from_macro = format!(
+            "WITH \tcte as (select 1\n-- from macro{TESTED_MODEL_END_MARKER}) SELECT * FROM cte"
+        );
+        assert_eq!(
+            strip_tested_model_terminator(rendered_from_macro, AdapterType::Bigquery),
+            "WITH \tcte as (select 1\n-- from macro\n) SELECT * FROM cte"
+        );
+
+        // Template with an apostrophe inside a Jinja comment (preventing SQL tokenization
+        // pre-render) still closes on a new line when followed by whitespace control.
+        let jinja_apostrophe_template =
+            "{# don't drop newline #}\nselect 1\n-- note\n{%- if x %}\n  limit 0\n{% endif %}";
+        let formatted_apostrophe = format_unit_test_subquery(
+            AdapterType::Bigquery,
+            "cte",
+            jinja_apostrophe_template,
+            true,
+        );
+        let rendered_apostrophe = env
+            .render_str(
+                &format!("WITH {formatted_apostrophe} SELECT * FROM cte"),
+                minijinja::context! { x => false },
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            rendered_apostrophe,
+            "WITH \tcte as (\nselect 1\n-- note\n) SELECT * FROM cte"
+        );
+
+        // Dialect-specific tokenization of `{%-` (Postgres `CustomBinaryOperator("%-")`)
+        // and `{#-` (DuckDB `Token::HashMinus`, Postgres `CustomBinaryOperator("#-")`).
+        for (adapter, template) in [
+            (
+                AdapterType::Postgres,
+                "select 1\n-- note\n{%- if x %}\n  limit 0\n{% endif %}",
+            ),
+            (AdapterType::Postgres, "select 1\n-- note\n{#- trailing #}"),
+            (AdapterType::DuckDB, "select 1\n-- note\n{#- trailing #}"),
+            (AdapterType::Snowflake, "select 1\n# note\n{{- '' }}"),
+        ] {
+            let formatted = format_unit_test_subquery(adapter, "cte", template, true);
+            let rendered = env
+                .render_str(
+                    &format!("WITH {formatted} SELECT * FROM cte"),
+                    minijinja::context! { x => false },
+                    &[],
+                )
+                .unwrap();
+            assert!(
+                rendered.ends_with("\n) SELECT * FROM cte"),
+                "adapter={adapter:?} template={template:?} rendered={rendered:?}"
+            );
+        }
+
+        // No line comment before the whitespace control, comment only inside a string literal,
+        // earlier header comment already terminated by an unstripped top-level newline before
+        // SQL, trailing newline after `{% endif %}`, or already-rendered SQL: unchanged.
+        for (template, rendered_later) in [
+            ("select 1\n{%- if x %}\n  limit 0\n{% endif %}", true),
+            (
+                "select '-- not a comment\n{%- if x %}'\n{%- if x %}\n  limit 0\n{% endif %}",
+                true,
+            ),
+            (
+                "-- header comment\n{%- set k = 1 %}\nselect *\nfrom {{ ref('t') }}",
+                true,
+            ),
+            (
+                "select 1\n-- note\n{%- if x %}\n  limit 0\n{% endif %}\n",
+                true,
+            ),
+            (
+                "select 1\n-- note\n{%- if x %}\n  limit 0\n{% endif %}",
+                false,
+            ),
+        ] {
+            assert_eq!(
+                format_unit_test_subquery(AdapterType::Bigquery, "cte", template, rendered_later),
+                format!("\tcte as ({template})"),
+                "template={template:?} rendered_later={rendered_later}"
+            );
+        }
+    }
+
+    #[test]
+    fn fixture_token_offsets_follow_multibyte_text_and_line_breaks() {
+        let sql = "select '\u{e9} P.D.T', t.id -- \u{1f600} P.D.T\r\nfrom P.D.T";
+        assert_eq!(
+            replace_subquery_refs_with_cte_names(
+                AdapterType::DuckDB,
+                &DefaultTypeOps::new(AdapterType::DuckDB),
+                sql.to_string(),
+                &[("P.D.T".to_string(), String::new())],
+            ),
+            "select '\u{e9} P.D.T', t.id -- \u{1f600} P.D.T\r\nfrom P_D_T AS T"
+        );
+    }
+
+    #[test]
+    fn fixture_aliases_follow_select_scopes() {
+        let ops = DefaultTypeOps::new(AdapterType::DuckDB);
+        let fixtures = [
+            ("p.d.t".to_string(), String::new()),
+            ("p.e.t".to_string(), String::new()),
+        ];
+        for (sql, expected) in [
+            // With outer id = 11 and inner id = 22, both sums must be 33.
+            (
+                "select (select t.id + p.d.t.id from p.e.t t) from p.d.t",
+                "select (select t.id + p_d_t.id from p_e_t t) from p_d_t",
+            ),
+            (
+                "select t.id, (select t.id + p.d.t.id from p.e.t) from p.d.t",
+                "select p_d_t.id, (select t.id + p_d_t.id from p_e_t AS t) from p_d_t",
+            ),
+            (
+                "select (select t.id from (select 1) as other) from p.d.t",
+                "select (select t.id from (select 1) as other) from p_d_t AS t",
+            ),
+            (
+                "select p.d.t.id,p.e.t.id from p.d.t cross join p.e.t union all select t.id,t.id from p.d.t",
+                "select p_d_t.id,p_e_t.id from p_d_t cross join p_e_t union all select t.id,t.id from p_d_t AS t",
+            ),
+            (
+                "select p.d.t.id,p.e.t.id from p.d.t cross join p.e.t where exists(select t.id from p.d.t)",
+                "select p_d_t.id,p_e_t.id from p_d_t cross join p_e_t where exists(select t.id from p_d_t AS t)",
+            ),
+            (
+                "select (select 0 from p.e.t where false union all (select t.id)) from p.d.t",
+                "select (select 0 from p_e_t where false union all (select t.id)) from p_d_t AS t",
+            ),
+            ("select t.id from p_d_t", "select t.id from p_d_t"),
+            (
+                "select t.id, to_json(p.d.t) from p.d.t",
+                "select p_d_t.id, to_json(p_d_t) from p_d_t",
+            ),
+            (
+                "select t, (select t.id + p.d.t.id from p.e.t t) from p.d.t",
+                "select (SELECT t FROM (SELECT p_d_t.*) AS t) AS t, (select t.id + p_d_t.id from p_e_t t) from p_d_t",
+            ),
+            ("select p.d.t from p.d.t", "select p_d_t AS t from p_d_t"),
+            (
+                "select count(t.*) from p.d.t",
+                "select count(t.*) from p_d_t AS t",
+            ),
+            (
+                "select (select t.id + p.d.t.id from (p.e.t t cross join (select 1))) from p.d.t",
+                "select (select t.id + p_d_t.id from (p_e_t t cross join (select 1))) from p_d_t",
+            ),
+        ] {
+            assert_eq!(
+                replace_subquery_refs_with_cte_names(
+                    AdapterType::DuckDB,
+                    &ops,
+                    sql.to_string(),
+                    &fixtures,
+                ),
+                expected,
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn fixture_aliases_preserve_bigquery_row_references() {
+        let ops = DefaultTypeOps::new(AdapterType::Bigquery);
+        let fixtures = [("`p`.`d`.`t`".to_string(), String::new())];
+        for expr in ["t", "to_json_string(t)", "struct(t)", "t.*"] {
+            assert_eq!(
+                replace_subquery_refs_with_cte_names(
+                    AdapterType::Bigquery,
+                    &ops,
+                    format!("select {expr} from `p`.`d`.`t`"),
+                    &fixtures,
+                ),
+                format!("select {expr} from p_d_t AS `t`")
+            );
+        }
+    }
+
+    #[test]
+    fn test_replace_fqn_keeping_implicit_alias() {
+        let bq_type_ops = DefaultTypeOps::new(AdapterType::Bigquery);
+        let sf_type_ops = DefaultTypeOps::new(AdapterType::Snowflake);
+
+        // BigQuery unaliased FQN referenced by its implicit table alias (`record_type.id`).
+        let bq_fqn = "`my-gcp-project`.`salesforce`.`record_type`";
+        let bq_sql = format!(
+            "WITH\n\t{bq_fqn} as (select '1' as id, 'Sales' as name),\n\
+             \t`my-gcp-project`.`m`.`actual` as (\n\
+             \t\tselect record_type.id, `record_type`.name\n\
+             \t\tfrom {bq_fqn}\n\
+             \t\twhere record_type.id is not null\n\
+             \t)\nSELECT * FROM `my-gcp-project`.`m`.`actual`"
+        );
+        let bq_rewritten = replace_subquery_refs_with_cte_names(
+            AdapterType::Bigquery,
+            &bq_type_ops,
+            bq_sql,
+            &[
+                (bq_fqn.to_string(), String::new()),
+                ("`my-gcp-project`.`m`.`actual`".to_string(), String::new()),
+            ],
+        );
+        assert!(
+            bq_rewritten.contains("\t`my-gcp-project_salesforce_record_type` as (select"),
+            "CTE definition itself must not get an alias: {bq_rewritten}"
+        );
+        assert!(
+            bq_rewritten.contains(
+                "from `my-gcp-project_salesforce_record_type` AS `record_type`\n\t\twhere"
+            ),
+            "unaliased table ref must keep implicit alias: {bq_rewritten}"
+        );
+        sqlparser::parser::Parser::parse_sql(
+            &sqlparser::dialect::BigQueryDialect {},
+            &bq_rewritten,
+        )
+        .expect("BigQuery rewritten SQL should parse cleanly");
+
+        // Snowflake unaliased FQN referenced by its implicit table alias (`t.id` and `t.*`).
+        assert_eq!(
+            replace_subquery_refs_with_cte_names(
+                AdapterType::Snowflake,
+                &sf_type_ops,
+                "select t.id from \"DB\".\"S\".\"T\" join other on other.id = t.id".to_string(),
+                &[("\"DB\".\"S\".\"T\"".to_string(), String::new())],
+            ),
+            "select t.id from DB_S_T AS \"T\" join other on other.id = t.id"
+        );
+        assert_eq!(
+            replace_subquery_refs_with_cte_names(
+                AdapterType::Snowflake,
+                &sf_type_ops,
+                "select \"t\".id from \"db\".\"s\".\"t\" where \"t\".id = 1".to_string(),
+                &[("\"db\".\"s\".\"t\"".to_string(), String::new())],
+            ),
+            "select \"t\".id from \"db_s_t\" AS \"t\" where \"t\".id = 1"
+        );
+        assert_eq!(
+            replace_subquery_refs_with_cte_names(
+                AdapterType::Snowflake,
+                &sf_type_ops,
+                "select t.* from DB.S.T where t.id = 1".to_string(),
+                &[("DB.S.T".to_string(), String::new())],
+            ),
+            "select t.* from DB_S_T AS T where t.id = 1"
+        );
+
+        // DuckDB accepts both qualifiers in the same SELECT. AS T hides P_D_T.
+        assert_eq!(
+            replace_subquery_refs_with_cte_names(
+                AdapterType::DuckDB,
+                &DefaultTypeOps::new(AdapterType::DuckDB),
+                "select t.id, P.D.T.id from P.D.T".to_string(),
+                &[("P.D.T".to_string(), String::new())],
+            ),
+            "select t.id, T.id from P_D_T AS T"
+        );
+
+        // Explicit alias (with or without `AS`, or separated by a comment): unchanged.
+        for (sql, expected) in [
+            (
+                format!(
+                    "select record_type.id from {bq_fqn} as record_type where record_type.id = '1'"
+                ),
+                "select record_type.id from `my-gcp-project_salesforce_record_type` as record_type where record_type.id = '1'",
+            ),
+            (
+                format!("select record_type.id from {bq_fqn} r where record_type.id = '1'"),
+                "select record_type.id from `my-gcp-project_salesforce_record_type` r where record_type.id = '1'",
+            ),
+            (
+                format!(
+                    "select record_type.id from {bq_fqn} /* explicit */ r where record_type.id = '1'"
+                ),
+                "select record_type.id from `my-gcp-project_salesforce_record_type` /* explicit */ r where record_type.id = '1'",
+            ),
+        ] {
+            assert_eq!(
+                replace_subquery_refs_with_cte_names(
+                    AdapterType::Bigquery,
+                    &bq_type_ops,
+                    sql,
+                    &[(bq_fqn.to_string(), String::new())],
+                ),
+                expected
+            );
+        }
+
+        // No qualifier usage in SQL (or qualifier only in string/comment, or full-FQN qualifier):
+        // renders identically to plain CTE replacement so recorded SQL is unaffected.
+        for (sql, expected) in [
+            (
+                format!("select id from {bq_fqn} where id = '1'"),
+                "select id from `my-gcp-project_salesforce_record_type` where id = '1'",
+            ),
+            (
+                format!("select 'record_type.id' as label -- record_type.name\nfrom {bq_fqn}"),
+                "select 'record_type.id' as label -- record_type.name\nfrom `my-gcp-project_salesforce_record_type`",
+            ),
+            (
+                format!("select {bq_fqn}.id from {bq_fqn}"),
+                "select `my-gcp-project_salesforce_record_type`.id from `my-gcp-project_salesforce_record_type`",
+            ),
+        ] {
+            assert_eq!(
+                replace_subquery_refs_with_cte_names(
+                    AdapterType::Bigquery,
+                    &bq_type_ops,
+                    sql,
+                    &[(bq_fqn.to_string(), String::new())],
+                ),
+                expected
+            );
+        }
+
+        // Clauses that attach directly to the table reference (`FOR SYSTEM_TIME`, `TABLESAMPLE`,
+        // `PIVOT`, `AT`) are treated as aliased and keep the old rendering.
+        for (adapter, type_ops, fqn, sql, expected) in [
+            (
+                AdapterType::Bigquery,
+                &bq_type_ops as &dyn TypeOps,
+                bq_fqn,
+                format!(
+                    "select record_type.id from {bq_fqn} FOR SYSTEM_TIME AS OF CURRENT_TIMESTAMP() where record_type.id = '1'"
+                ),
+                "select record_type.id from `my-gcp-project_salesforce_record_type` FOR SYSTEM_TIME AS OF CURRENT_TIMESTAMP() where record_type.id = '1'",
+            ),
+            (
+                AdapterType::Bigquery,
+                &bq_type_ops as &dyn TypeOps,
+                bq_fqn,
+                format!(
+                    "select record_type.id from {bq_fqn} TABLESAMPLE SYSTEM (10 PERCENT) where record_type.id = '1'"
+                ),
+                "select record_type.id from `my-gcp-project_salesforce_record_type` TABLESAMPLE SYSTEM (10 PERCENT) where record_type.id = '1'",
+            ),
+            (
+                AdapterType::Bigquery,
+                &bq_type_ops as &dyn TypeOps,
+                bq_fqn,
+                format!(
+                    "select record_type.id from {bq_fqn} PIVOT (sum(x) FOR k IN ('a')) where record_type.id = '1'"
+                ),
+                "select record_type.id from `my-gcp-project_salesforce_record_type` PIVOT (sum(x) FOR k IN ('a')) where record_type.id = '1'",
+            ),
+            (
+                AdapterType::Snowflake,
+                &sf_type_ops as &dyn TypeOps,
+                "DB.S.T",
+                "select t.id from DB.S.T AT (OFFSET => -60) where t.id = 1".to_string(),
+                "select t.id from DB_S_T AT (OFFSET => -60) where t.id = 1",
+            ),
+        ] {
+            assert_eq!(
+                replace_subquery_refs_with_cte_names(
+                    adapter,
+                    type_ops,
+                    sql,
+                    &[(fqn.to_string(), String::new())],
+                ),
+                expected
+            );
+        }
+
+        // Occurrences of `fqn` inside string literals and SQL comments are never rewritten,
+        // while real table references still get the implicit alias when qualified.
+        let sql_with_literals_and_comments = format!(
+            "select '{bq_fqn}' as src, \"don't {bq_fqn}\" as d, record_type.id\n\
+             -- {bq_fqn}\n\
+             /* {bq_fqn} */ # {bq_fqn}\n\
+             from {bq_fqn}\n\
+             where record_type.id = '1'"
+        );
+        assert_eq!(
+            replace_subquery_refs_with_cte_names(
+                AdapterType::Bigquery,
+                &bq_type_ops,
+                sql_with_literals_and_comments,
+                &[(bq_fqn.to_string(), String::new())],
+            ),
+            format!(
+                "select '{bq_fqn}' as src, \"don't {bq_fqn}\" as d, record_type.id\n\
+                 -- {bq_fqn}\n\
+                 /* {bq_fqn} */ # {bq_fqn}\n\
+                 from `my-gcp-project_salesforce_record_type` AS `record_type`\n\
+                 where record_type.id = '1'"
+            )
+        );
+
+        // Comma joins, subqueries, and comments between table ref and WHERE keep the alias;
+        // longer identifiers with `fqn` as a prefix/suffix (including doubled-quote delimited
+        // identifiers) are left untouched in both alias-preserving and plain replacement paths.
+        assert_eq!(
+            replace_subquery_refs_with_cte_names(
+                AdapterType::Bigquery,
+                &bq_type_ops,
+                format!(
+                    "select record_type.id from {bq_fqn} /* note */ where record_type.id in (select record_type.id from {bq_fqn})"
+                ),
+                &[(bq_fqn.to_string(), String::new())],
+            ),
+            "select record_type.id from `my-gcp-project_salesforce_record_type` AS `record_type` /* note */ where record_type.id in (select record_type.id from `my-gcp-project_salesforce_record_type` AS `record_type`)"
+        );
+        assert_eq!(
+            replace_subquery_refs_with_cte_names(
+                AdapterType::Snowflake,
+                &sf_type_ops,
+                "select t.id, \"DB.S.T\" from DB.S.T join DB.S.T_DAILY on DB.S.T_DAILY.id = t.id"
+                    .to_string(),
+                &[("DB.S.T".to_string(), String::new())],
+            ),
+            "select t.id, \"DB.S.T\" from DB_S_T AS T join DB.S.T_DAILY on DB.S.T_DAILY.id = t.id"
+        );
+        assert_eq!(
+            replace_subquery_refs_with_cte_names(
+                AdapterType::Snowflake,
+                &sf_type_ops,
+                "select t.id from \"DB\".\"S\".\"T\" join \"DB\".\"S\".\"T\"\"DAILY\" on \"DB\".\"S\".\"T\"\"DAILY\".id = t.id join \"OTHER\"\"DB\".\"S\".\"T\" o on o.id = t.id"
+                    .to_string(),
+                &[("\"DB\".\"S\".\"T\"".to_string(), String::new())],
+            ),
+            "select t.id from DB_S_T AS \"T\" join \"DB\".\"S\".\"T\"\"DAILY\" on \"DB\".\"S\".\"T\"\"DAILY\".id = t.id join \"OTHER\"\"DB\".\"S\".\"T\" o on o.id = t.id"
+        );
+        assert_eq!(
+            replace_subquery_refs_with_cte_names(
+                AdapterType::Bigquery,
+                &bq_type_ops,
+                format!(
+                    "select record_type.id from {bq_fqn} join `my-gcp-project`.`salesforce`.`record_type``daily` d on d.id = record_type.id join `other``my-gcp-project`.`salesforce`.`record_type` o on o.id = record_type.id"
+                ),
+                &[(bq_fqn.to_string(), String::new())],
+            ),
+            "select record_type.id from `my-gcp-project_salesforce_record_type` AS `record_type` join `my-gcp-project`.`salesforce`.`record_type``daily` d on d.id = record_type.id join `other``my-gcp-project`.`salesforce`.`record_type` o on o.id = record_type.id"
+        );
+        // Single-part quoted FQN via `replace_whole_relation_name` also ignores partial quoted-ident overlaps.
+        assert_eq!(
+            replace_whole_relation_name(
+                AdapterType::Snowflake,
+                "select * from \"T\" join \"T\"\"DAILY\" d on d.id = 1 join \"OTHER\"\"T\" o on o.id = 1",
+                "\"T\"",
+                "CTE",
+            ),
+            "select * from CTE join \"T\"\"DAILY\" d on d.id = 1 join \"OTHER\"\"T\" o on o.id = 1"
+        );
+        assert_eq!(
+            replace_whole_relation_name(
+                AdapterType::Bigquery,
+                "select * from `t` join `t``daily` d on d.id = 1 join `other``t` o on o.id = 1",
+                "`t`",
+                "CTE",
+            ),
+            "select * from CTE join `t``daily` d on d.id = 1 join `other``t` o on o.id = 1"
+        );
+
+        // Identifier-fusion space guards when quoted FQN has no surrounding whitespace.
+        assert_eq!(
+            replace_whole_relation_name(
+                AdapterType::Snowflake,
+                "from\"DB\".\"S\".\"T\"as x",
+                "\"DB\".\"S\".\"T\"",
+                "DB_S_T",
+            ),
+            "from DB_S_T as x"
+        );
+        assert_eq!(
+            replace_subquery_refs_with_cte_names(
+                AdapterType::Snowflake,
+                &sf_type_ops,
+                "select \"T\".id from\"DB\".\"S\".\"T\"where \"T\".id = 1".to_string(),
+                &[("\"DB\".\"S\".\"T\"".to_string(), String::new())],
+            ),
+            "select \"T\".id from DB_S_T AS \"T\" where \"T\".id = 1"
+        );
+        assert_eq!(
+            replace_subquery_refs_with_cte_names(
+                AdapterType::Snowflake,
+                &sf_type_ops,
+                "select \"T\".id from\"DB\".\"S\".\"T\"as x where x.id = 1".to_string(),
+                &[("\"DB\".\"S\".\"T\"".to_string(), String::new())],
+            ),
+            "select \"T\".id from DB_S_T as x where x.id = 1"
+        );
+
+        // Single-part and ephemeral names use token-aware replacement (never rewriting literals/comments).
+        assert_eq!(
+            replace_subquery_refs_with_cte_names(
+                AdapterType::Snowflake,
+                &sf_type_ops,
+                "select '__dbt__cte__stg_ephem' as tag, my___dbt__cte__stg_ephem, id -- __dbt__cte__stg_ephem\nfrom __dbt__cte__stg_ephem".to_string(),
+                &[("__dbt__cte__stg_ephem".to_string(), "select 1 as id".to_string())],
+            ),
+            "select '__dbt__cte__stg_ephem' as tag, my___dbt__cte__stg_ephem, id -- __dbt__cte__stg_ephem\nfrom \"__dbt__cte__stg_ephem\""
+        );
+        assert_eq!(
+            replace_whole_relation_name(
+                AdapterType::Postgres,
+                "select 'orders' as kind, u.orders from orders join users u on u.id = orders.id",
+                "orders",
+                "cte_orders",
+            ),
+            "select 'orders' as kind, u.orders from cte_orders join users u on u.id = cte_orders.id"
+        );
+
+        // Spark backslash escapes, DuckDB nested comments, and additional post-table keywords (`ASOF`, `SEMI`).
+        let spark_ops = DefaultTypeOps::new(AdapterType::Spark);
+        assert_eq!(
+            replace_subquery_refs_with_cte_names(
+                AdapterType::Spark,
+                &spark_ops,
+                "select 'O\\'Brien', t.id from `cat`.`sch`.`t` semi join other on other.id = t.id"
+                    .to_string(),
+                &[("`cat`.`sch`.`t`".to_string(), String::new())],
+            ),
+            "select 'O\\'Brien', t.id from cat_sch_t AS `t` semi join other on other.id = t.id"
+        );
+        let duck_ops = DefaultTypeOps::new(AdapterType::DuckDB);
+        assert_eq!(
+            replace_subquery_refs_with_cte_names(
+                AdapterType::DuckDB,
+                &duck_ops,
+                "select /* outer /* inner */ db.s.t */ t.id from db.s.t asof join rhs on t.ts >= rhs.ts"
+                    .to_string(),
+                &[("db.s.t".to_string(), String::new())],
+            ),
+            "select /* outer /* inner */ db.s.t */ t.id from db_s_t AS t asof join rhs on t.ts >= rhs.ts"
+        );
+    }
+
     #[test]
     fn test_unit_test_subquery_closes_after_trailing_line_comment() {
         let result = format_unit_test_subquery(
             AdapterType::Snowflake,
             "\"database_schema_model_actual\"",
             "SELECT 1\n-- trailing comment",
+            true,
         );
 
         assert_eq!(
@@ -5276,6 +6701,7 @@ mod tests {
                     AdapterType::Snowflake,
                     "\"database_schema_model_actual\"",
                     values,
+                    true,
                 ),
                 format!("\t\"database_schema_model_actual\" as ({values})")
             );
@@ -5289,6 +6715,7 @@ mod tests {
             AdapterType::Snowflake,
             "\"database_schema_model_actual\"",
             &format!("{body}{TESTED_MODEL_END_MARKER}"),
+            true,
         );
         strip_tested_model_terminator(marked, AdapterType::Snowflake)
     }
@@ -5307,6 +6734,7 @@ mod tests {
                     AdapterType::Snowflake,
                     "\"database_schema_model_actual\"",
                     body,
+                    true,
                 ),
                 "{body:?}"
             );
