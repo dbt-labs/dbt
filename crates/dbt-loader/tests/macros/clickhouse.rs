@@ -304,6 +304,34 @@ mod get_columns_in_query {
     }
 }
 
+mod aggregated_test {
+    use super::*;
+
+    /// A bare `failures` would resolve to the select alias on ClickHouse and nest the
+    /// aggregate (ILLEGAL_AGGREGATION), so every reference is qualified.
+    #[test]
+    fn aggregated_test_sql_qualifies_the_failures_column() {
+        let harness = build_harness(None);
+
+        let rendered = harness
+            .render(
+                "{{ clickhouse__get_aggregated_test_sql('select 1') }}",
+                BTreeMap::<String, Value>::new(),
+            )
+            .expect("render should succeed");
+
+        assert_eq!(
+            normalize(&rendered),
+            "with aggregated_data as ( select 1 ) \
+             select column_name, \
+             sum(aggregated_data.failures) as failures, \
+             sum(aggregated_data.failures) > 0 as should_warn, \
+             sum(aggregated_data.failures) > 0 as should_error \
+             from aggregated_data group by column_name order by column_name"
+        );
+    }
+}
+
 mod persist_docs {
     use super::*;
     use crate::macro_test_harness::executed_sql;
