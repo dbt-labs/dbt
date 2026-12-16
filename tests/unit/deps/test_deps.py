@@ -1,4 +1,5 @@
 import os
+import tempfile
 import unittest
 from argparse import Namespace
 from copy import deepcopy
@@ -1385,3 +1386,21 @@ class TestInstallPathTraversalHubPackage(unittest.TestCase):
             pkg.install(self._project(), None)
         download.assert_not_called()
         untar_package.assert_not_called()
+
+
+class TestDepsInstallPathInsideProject(unittest.TestCase):
+    @mock.patch("dbt.task.deps.move_to_nearest_project_dir")
+    @mock.patch.object(DepsTask, "lock")
+    @mock.patch("dbt_common.clients.system.rmtree")
+    def test_install_path_outside_project_is_rejected(self, rmtree, lock, move_dir):
+        with tempfile.TemporaryDirectory() as tmp:
+            project_root = os.path.join(tmp, "project")
+            outside = os.path.join(tmp, "outside")
+            os.mkdir(project_root)
+            os.symlink(outside, os.path.join(project_root, "linked"))
+            args = Namespace(vars={}, project_dir=project_root, add_package=None, lock=False)
+            for install_path in [outside, "../outside", "linked/dbt_packages"]:
+                project = mock.Mock(project_root=project_root, packages_install_path=install_path)
+                with self.assertRaises(dbt.exceptions.DbtProjectError):
+                    DepsTask(args, project).run()
+        rmtree.assert_not_called()

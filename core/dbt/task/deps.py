@@ -301,6 +301,12 @@ class DepsTask(BaseTask):
         if self.args.lock:
             return
 
+        dbt.utils.resolve_path_within_base(
+            self.project.packages_install_path,
+            self.project.project_root,
+            "packages-install-path",
+            error_cls=dbt.exceptions.DbtProjectError,
+        )
         if system.path_exists(self.project.packages_install_path):
             system.rmtree(self.project.packages_install_path)
 
