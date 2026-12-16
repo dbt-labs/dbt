@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterator, List, NoReturn, Set, Type
+from typing import Any, Dict, Iterator, List, NoReturn, Optional, Set, Type
 
 from dbt.config import Project
 from dbt.config.renderer import PackageRenderer
@@ -14,6 +14,7 @@ from dbt.contracts.project import (
 from dbt.deps.base import BasePackage, PinnedPackage, UnpinnedPackage
 from dbt.deps.git import GitUnpinnedPackage
 from dbt.deps.local import LocalUnpinnedPackage
+from dbt.deps.package_hosts import PackageEnvVarCheck
 from dbt.deps.private_package import PrivateUnpinnedPackage
 from dbt.deps.registry import RegistryUnpinnedPackage
 from dbt.deps.tarball import TarballUnpinnedPackage
@@ -116,20 +117,42 @@ def resolve_packages(
     packages: List[PackageSpec],
     project: Project,
     cli_vars: Dict[str, Any],
+    env_var_check: Optional[PackageEnvVarCheck] = None,
 ) -> List[PinnedPackage]:
     pending = PackageListing.from_contracts(packages)
     final = PackageListing()
 
     renderer = PackageRenderer(cli_vars)
 
+    # The first package that couldn't be resolved, while looking for refused entries
+    failure: Optional[Exception] = None
+
     while pending:
         next_pending = PackageListing()
         # resolve the dependency in question
         for package in pending:
             final.incorporate(package)
-            target = final[package].resolved().fetch_metadata(project, renderer)
-            next_pending.update_from(target.packages)
+            try:
+                target = final[package].resolved().fetch_metadata(project, renderer)
+            except Exception as exc:
+                if env_var_check is None:
+                    raise
+                # Go on through the rest of the tree, so every refused entry is reported.
+                failure = failure or exc
+                continue
+            dependencies = target.packages
+            if env_var_check is not None:
+                # Checked before any request is sent for them
+                dependencies = env_var_check.allowed(
+                    dependencies, f"packages.yml of package '{target.name}'"
+                )
+            next_pending.update_from(dependencies)
         pending = next_pending
+
+    if env_var_check is not None:
+        env_var_check.raise_violations(cause=failure)
+    if failure is not None:
+        raise failure
 
     resolved = final.resolved()
     _check_for_duplicate_project_names(resolved, project, renderer)

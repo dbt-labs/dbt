@@ -241,3 +241,7 @@ class PackageRenderer(SecretRenderer):
     @property
     def name(self):
         return "Packages config"
+
+    def should_render_keypath(self, keypath: Keypath) -> bool:
+        # package_hosts names env vars rather than reading them
+        return not keypath or keypath[0] != "package_hosts"

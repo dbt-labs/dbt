@@ -86,6 +86,33 @@ class DependencyError(DbtRuntimeError):
     MESSAGE = "Dependency Error"
 
 
+class PackageEnvVarsNotAllowedError(DependencyError):
+    def __init__(self, violations: List[str], failure: Optional[BaseException] = None) -> None:
+        self.violations = violations
+        # An allowed package that couldn't be resolved while looking for these
+        self.failure = failure
+        super().__init__(self.get_message())
+
+    def get_message(self) -> str:
+        docs = "https://docs.getdbt.com/reference/global-configs/behavior-changes"
+        entries = "\n".join(f"  - {violation}" for violation in self.violations)
+        return (
+            "The 'require_listed_package_hosts' flag is on, so a package entry can only use the "
+            "env vars that package_hosts in packages.yml maps to the entry's host. These entries "
+            f"use other env vars:\n{entries}\n"
+            "To allow an env var for a host, map the host to it under package_hosts in "
+            "packages.yml, for example:\n"
+            "  package_hosts:\n"
+            "    github.com: DBT_ENV_SECRET_GIT_CREDENTIAL\n"
+            f"See {docs}"
+            + (
+                f"\ndbt deps also couldn't resolve an allowed package: {self.failure}"
+                if self.failure is not None
+                else ""
+            )
+        )
+
+
 class V2ParserError(DbtRuntimeError):
     CODE = 10025
     MESSAGE = "V2 Parser Error"

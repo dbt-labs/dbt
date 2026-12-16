@@ -1,0 +1,6 @@
+kind: Features
+body: Add package_hosts to packages.yml. With the require_listed_package_hosts behavior flag on, a package entry can only use the env vars that package_hosts maps to the entry's host.
+time: 2026-12-15T13:35:27.309139+05:30
+custom:
+    Author: aahel
+    Issue: N/A
