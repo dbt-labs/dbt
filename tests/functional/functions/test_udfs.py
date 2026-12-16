@@ -6,6 +6,7 @@ import pytest
 from dbt.artifacts.resources import FunctionReturns
 from dbt.artifacts.resources.types import FunctionType, FunctionVolatility
 from dbt.contracts.graph.nodes import FunctionNode
+from dbt.contracts.results import RunStatus
 from dbt.exceptions import ParsingError
 from dbt.tests.util import run_dbt, write_file
 
@@ -760,6 +761,30 @@ class TestFunctionSchemasInOnRunEnd:
         assert (
             expected_fn_schema in schemas
         ), f"Expected function schema '{expected_fn_schema}' in schemas, got {schemas}"
+
+
+function_materialization_without_return = """
+{% materialization function, default %}
+    {% set target_relation = this.incorporate(type=this.Function) %}
+    {% set build_sql = scalar_function_sql(target_relation) %}
+    {% call statement('main') %}
+        {{ build_sql }}
+    {% endcall %}
+{% endmaterialization %}
+"""
+
+
+class TestFunctionMaterializationWithoutReturn(BasicUDFSetup):
+    """A custom function materialization that does not call return() still succeeds."""
+
+    @pytest.fixture(scope="class")
+    def macros(self) -> Dict[str, str]:
+        return {"function_materialization.sql": function_materialization_without_return}
+
+    def test_build(self, project):
+        results = run_dbt(["build"])
+        assert len(results.results) == 1
+        assert results.results[0].status == RunStatus.Success
 
 
 class TestJavaScriptUDFUnsupportedAdapter:

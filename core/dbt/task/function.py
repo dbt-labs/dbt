@@ -88,6 +88,17 @@ class FunctionRunner(CompileRunner[FunctionNode]):
             batch_results=None,
         )
 
+    def _execute_root_function(
+        self, materialization_macro: MacroProtocol, context: Dict[str, Any]
+    ) -> None:
+        result = MacroGenerator(materialization_macro, context=context)()
+        # Cache the function so that later nodes in this invocation find it in the
+        # target and don't defer to the state version. A custom materialization
+        # without a return() gives its rendered text, so there is nothing to cache.
+        relations = result.get("relations", []) if isinstance(result, dict) else []
+        for relation in relations:
+            self.adapter.cache_added(relation.incorporate(dbt_created=True))
+
     def execute(self, compiled_node: FunctionNode, manifest: Manifest) -> RunResult:
         materialization_macro = self._get_materialization_macro(compiled_node, manifest)
         self._check_lang_supported(compiled_node, materialization_macro)
@@ -98,7 +109,7 @@ class FunctionRunner(CompileRunner[FunctionNode]):
 
         # Execute the root function
         context = generate_runtime_function_context(compiled_node, self.config, manifest)
-        MacroGenerator(materialization_macro, context=context)()
+        self._execute_root_function(materialization_macro, context)
 
         # Execute each overload with the same database name but different
         # arguments/returns/body. We attempt every overload regardless of

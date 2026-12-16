@@ -440,3 +440,85 @@ class TestFunctionDeferralWithAlias(BaseFunctionDeferState):
         result = self.build_and_defer(project, other_schema)
         assert len(result.results) == 1
         assert result.results[0].node.name == "double_it_model"
+
+
+class BaseFunctionDeferStateTargetResolution(BaseFunctionDeferState):
+    def build_state(self, project, other_schema):
+        project.create_test_schema(other_schema)
+        run_dbt(["build"])
+        self.copy_state(project.project_root)
+
+    def compiled_model_sql(self, results):
+        [node] = [r.node for r in results.results if r.node.name == "double_it_model"]
+        return node.compiled_code
+
+
+class TestFunctionDeferralUsesFunctionInTarget(BaseFunctionDeferStateTargetResolution):
+    """A function that already exists in the target is used instead of the deferred one."""
+
+    def test_defer_uses_function_in_target(self, project, other_schema):
+        self.build_state(project, other_schema)
+        run_dbt(["build", "-s", "double_it", "--target", "otherschema"])
+
+        results = run_dbt(
+            [
+                "run",
+                "-s",
+                "double_it_model",
+                "--state",
+                "state",
+                "--defer",
+                "--target",
+                "otherschema",
+            ]
+        )
+        assert other_schema in self.compiled_model_sql(results)
+
+
+class TestFunctionDeferralFavorState(BaseFunctionDeferStateTargetResolution):
+    """With --favor-state, an unselected function is deferred even if it exists in the target."""
+
+    def test_favor_state_defers_function_in_target(self, project, unique_schema, other_schema):
+        self.build_state(project, other_schema)
+        run_dbt(["build", "-s", "double_it", "--target", "otherschema"])
+
+        results = run_dbt(
+            [
+                "run",
+                "-s",
+                "double_it_model",
+                "--state",
+                "state",
+                "--defer",
+                "--favor-state",
+                "--target",
+                "otherschema",
+            ]
+        )
+        compiled_sql = self.compiled_model_sql(results)
+        assert unique_schema in compiled_sql
+        assert other_schema not in compiled_sql
+
+
+class TestFunctionDeferralUsesFunctionBuiltInSameInvocation(
+    BaseFunctionDeferStateTargetResolution
+):
+    """A function built earlier in the same invocation is used instead of the deferred one."""
+
+    def test_defer_uses_function_built_in_same_invocation(self, project, other_schema):
+        self.build_state(project, other_schema)
+
+        results = run_dbt(
+            [
+                "build",
+                "-s",
+                "double_it",
+                "double_it_model",
+                "--state",
+                "state",
+                "--defer",
+                "--target",
+                "otherschema",
+            ]
+        )
+        assert other_schema in self.compiled_model_sql(results)
