@@ -697,6 +697,25 @@ class ParseRefResolver(BaseRefResolver):
 ResolveRef = Union[Disabled, ManifestNode]
 
 
+def should_defer_to_state(config, target_model: ManifestNode) -> bool:
+    """Returns True if references to the target model should use its defer_relation."""
+    return bool(
+        getattr(target_model, "defer_relation", None)
+        and config.args.defer
+        and (
+            # User has explicitly opted to prefer defer_relation for unselected resources
+            (
+                config.args.favor_state
+                and target_model.unique_id not in selected_resources.SELECTED_RESOURCES
+            )
+            # Or, this node's relation does not exist in the expected target location (cache lookup)
+            or not get_adapter(config).get_relation(
+                target_model.database, target_model.schema, target_model.identifier
+            )
+        )
+    )
+
+
 class RuntimeRefResolver(BaseRefResolver):
     def resolve(
         self,
@@ -755,25 +774,10 @@ class RuntimeRefResolver(BaseRefResolver):
                 limit=self.resolve_limit,
                 event_time_filter=self.resolve_event_time_filter(target_model),
             )
-        elif (
-            hasattr(target_model, "defer_relation")
-            and target_model.defer_relation
-            and self.config.args.defer
-            and (
-                # User has explicitly opted to prefer defer_relation for unselected resources
-                (
-                    self.config.args.favor_state
-                    and target_model.unique_id not in selected_resources.SELECTED_RESOURCES
-                )
-                # Or, this node's relation does not exist in the expected target location (cache lookup)
-                or not get_adapter(self.config).get_relation(
-                    target_model.database, target_model.schema, target_model.identifier
-                )
-            )
-        ):
+        elif should_defer_to_state(self.config, target_model):
             return self.Relation.create_from(
                 self.config,
-                target_model.defer_relation,
+                getattr(target_model, "defer_relation"),
                 limit=self.resolve_limit,
                 event_time_filter=self.resolve_event_time_filter(target_model),
             )

@@ -70,7 +70,7 @@ from dbt.graph import (
     parse_difference,
 )
 from dbt.graph.thread_pool import DbtThreadPool
-from dbt.parser.manifest import write_manifest
+from dbt.parser.manifest import update_semantic_models_for_defer, write_manifest
 from dbt.task import group_lookup
 from dbt.task.base import BaseRunner, ConfiguredTask
 from dbt.task.printer import print_run_end_messages, print_run_result_error
@@ -683,6 +683,15 @@ class GraphRunnableTask(ConfiguredTask):
     def print_results_line(self, node_results, elapsed):
         pass
 
+    def update_semantic_model_relations(self) -> None:
+        """Points semantic models at the deferred or the local relation of their model.
+
+        Runs after the nodes were executed, so that relations built in this
+        invocation are in the adapter cache and are not deferred.
+        """
+        if self.manifest is not None:
+            update_semantic_models_for_defer(self.manifest, self.config)
+
     def execute_with_hooks(self, selected_uids: AbstractSet[str]):
         adapter = get_adapter(self.config)
 
@@ -729,6 +738,7 @@ class GraphRunnableTask(ConfiguredTask):
                         if skipped_node_result:
                             self.node_results.append(skipped_node_result)
 
+            self.update_semantic_model_relations()
             self.after_run(adapter, res)
         finally:
             adapter.cleanup_connections()

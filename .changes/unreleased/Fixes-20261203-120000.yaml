@@ -1,0 +1,6 @@
+kind: Fixes
+body: Respect `--defer` and `--favor-state` when resolving the `ref` of a semantic model, so its `node_relation` and `semantic_manifest.json` point at the deferred relation
+time: 2026-12-03T12:00:00.000000+00:00
+custom:
+    Author: artyom-vasilyev
+    Issue: ""
