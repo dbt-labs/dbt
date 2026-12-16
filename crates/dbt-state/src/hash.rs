@@ -1,7 +1,7 @@
 use dbt_common::path::DbtPath;
 use dbt_schemas::schemas::{
     DbtModel, DbtSeed, DbtTest, InternalDbtNode, InternalDbtNodeAttributes, config_excluded_keys,
-    macros::DbtMacro,
+    macros::{DbtMacro, resolve_macro_tree},
 };
 use dbt_schemas::state::{DbtRuntimeConfig, DbtVars};
 use md5;
@@ -527,36 +527,6 @@ fn node_macros_hash<'a>(
         .collect::<String>();
 
     Some(hash_parts(&[Some(macro_sqls.as_str())]))
-}
-
-fn resolve_macro_tree<'a>(
-    node: &'a dyn InternalDbtNode,
-    macro_resolver: impl Fn(&str) -> Option<&'a DbtMacro>,
-) -> BTreeMap<&'a String, &'a DbtMacro> {
-    // recursively resolve all the macros of the current node, plus all the
-    // macros that *those* macros depend on - etc until there are no more macros
-    let mut all_macros = BTreeMap::new();
-
-    let mut queue = node
-        .base()
-        .depends_on
-        .macros
-        .iter()
-        .collect::<BTreeSet<_>>();
-
-    while let Some(next_id) = queue.pop_first() {
-        if let Some(m) = macro_resolver(next_id) {
-            all_macros.insert(next_id, m);
-
-            for id in &m.depends_on.macros {
-                if !all_macros.contains_key(id) {
-                    queue.insert(id);
-                }
-            }
-        }
-    }
-
-    all_macros
 }
 
 /// Mirrors Python's `ModelNode.build_contract_checksum` (dbt-core/core/dbt/contracts/graph/nodes.py:687-709).
