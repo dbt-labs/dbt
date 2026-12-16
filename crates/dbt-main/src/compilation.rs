@@ -1904,7 +1904,6 @@ impl DbtProjectCompilation {
             } else {
                 AdapterConnectionMode::AllowRemote
             },
-            arg.command.executes_node_sql(),
         )?;
         let run_adapter_override = arg
             .adapter_override
@@ -2802,8 +2801,6 @@ async fn write_catalog(
         } else {
             AdapterConnectionMode::AllowRemote
         },
-        // No node is rendered with this adapter.
-        true,
     )?;
     let mut jinja_env = Arc::unwrap_or_clone(jinja_env.clone());
     configure_compile_and_run_jinja_environment(&mut jinja_env, adapter.clone());

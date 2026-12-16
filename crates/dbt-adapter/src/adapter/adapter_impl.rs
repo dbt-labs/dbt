@@ -35,7 +35,7 @@ use crate::metadata::redshift::RedshiftMetadataAdapter;
 use crate::metadata::salesforce::SalesforceMetadataAdapter;
 use crate::metadata::snowflake::SnowflakeMetadataAdapter;
 use crate::metadata::{self, CatalogAndSchema, MetadataAdapter};
-use crate::query_ctx::{node_id_from_state, query_ctx_from_state};
+use crate::query_ctx::{executes_sql_from_state, node_id_from_state, query_ctx_from_state};
 use crate::record_batch::StructArrayExt;
 use crate::relation::Relation;
 use crate::relation::RelationObject;
@@ -5566,8 +5566,6 @@ fn builtin_incremental_strategies() -> Vec<DbtIncrementalStrategy> {
 pub struct AdapterImpl {
     inner: AdapterImplInner,
     schema_store: Option<Arc<dyn SchemaStoreTrait>>,
-    /// Whether the invocation executes the SQL it renders. Set when the adapter is built.
-    executes_sql: bool,
 }
 
 #[derive(Clone)]
@@ -5632,7 +5630,6 @@ impl AdapterImpl {
         Self {
             inner: AdapterImplInner::Impl(engine),
             schema_store,
-            executes_sql: true,
         }
     }
 
@@ -5643,7 +5640,6 @@ impl AdapterImpl {
         Self {
             inner: AdapterImplInner::Replay(replay),
             schema_store,
-            executes_sql: true,
         }
     }
 
@@ -5694,17 +5690,7 @@ impl AdapterImpl {
                 behavior,
             }),
             schema_store: None,
-            executes_sql: true,
         }
-    }
-
-    /// This adapter, for an invocation that executes none of the SQL it renders.
-    ///
-    /// It answers a node with `schema_origin: local` about its own relation from the YAML of
-    /// the node. An adapter answers from the warehouse unless it is built this way.
-    pub fn executing_no_sql(mut self) -> Self {
-        self.executes_sql = false;
-        self
     }
 
     /// Whether the node that is being rendered has `schema_origin: local` and
@@ -5714,7 +5700,7 @@ impl AdapterImpl {
     /// say whether the table exists, and it is not the table. An invocation
     /// that executes SQL acts on the relation as the warehouse has it.
     pub(crate) fn renders_local_node_without_sql(&self, state: &State) -> bool {
-        !self.executes_sql
+        !executes_sql_from_state(state)
             && node_id_from_state(state).is_some_and(|unique_id| {
                 self.schema_store
                     .as_ref()
@@ -6469,8 +6455,8 @@ mod tests {
         }
     }
 
-    /// Hands `f` a Jinja state in which the node `unique_id` is being rendered.
-    fn with_rendered_node(unique_id: &str, f: impl FnOnce(&State)) {
+    /// Hands `f` a Jinja state in which the command `which` renders the node `unique_id`.
+    fn with_rendered_node(which: &str, unique_id: &str, f: impl FnOnce(&State)) {
         use dbt_schemas::jinja_node::LazyNodeContext;
         use dbt_schemas::schemas::DbtModel;
         use dbt_schemas::schemas::serialization_utils::SerializationMode;
@@ -6484,13 +6470,22 @@ mod tests {
         let env = Environment::new();
         let template = env.template_from_str("").unwrap();
         let state = template
-            .eval_to_state(BTreeMap::from([("model".to_string(), model)]), &[])
+            .eval_to_state(
+                BTreeMap::from([
+                    ("model".to_string(), model),
+                    (
+                        "flags".to_string(),
+                        Value::from(BTreeMap::from([("WHICH", which.to_string())])),
+                    ),
+                ]),
+                &[],
+            )
             .unwrap();
         f(&state);
     }
 
     #[test]
-    fn only_an_adapter_built_for_no_sql_answers_a_local_node_from_its_yaml() {
+    fn only_an_invocation_that_executes_no_sql_answers_a_local_node_from_its_yaml() {
         use crate::relation::do_create_relation;
         use dbt_schema_store::mock_store::MockSchemaStore;
 
@@ -6512,14 +6507,15 @@ mod tests {
         let store: Arc<dyn SchemaStoreTrait> = Arc::new(store);
 
         let adapter = AdapterImpl::new(engine(DuckDB), Some(store));
-        let no_sql_adapter = adapter.clone().executing_no_sql();
 
-        with_rendered_node(local_node, |state| {
+        with_rendered_node("run", local_node, |state| {
             assert!(!adapter.renders_local_node_without_sql(state));
-            assert!(no_sql_adapter.renders_local_node_without_sql(state));
         });
-        with_rendered_node("model.pkg.not_local", |state| {
-            assert!(!no_sql_adapter.renders_local_node_without_sql(state));
+        with_rendered_node("compile", local_node, |state| {
+            assert!(adapter.renders_local_node_without_sql(state));
+        });
+        with_rendered_node("compile", "model.pkg.not_local", |state| {
+            assert!(!adapter.renders_local_node_without_sql(state));
         });
     }
 
