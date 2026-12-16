@@ -393,6 +393,23 @@ impl<'a> AuthArgsIR for SnowflakeAuthIR<'a> {
     }
 }
 
+/// Picks out `authenticator: oauth_authorization_code` before [parse_auth], whose legacy
+/// loop would take `oauth_client_id`/`oauth_client_secret` for the refresh token flow.
+fn parse_auth_type<'a>(
+    config: &'a AdapterConfig,
+    warning_printer: &dyn AuthWarningPrinter,
+) -> Result<SnowflakeAuthType<'a>, AuthError> {
+    let is_authorization_code = config.get_str("method").is_none()
+        && config
+            .get_str("authenticator")
+            .is_some_and(|a| a.eq_ignore_ascii_case(OAUTH_AUTHORIZATION_CODE_AUTHENTICATOR));
+    if is_authorization_code {
+        parse_oauth_authorization_code(config, warning_printer)
+    } else {
+        parse_auth(config, warning_printer)
+    }
+}
+
 #[allow(clippy::cognitive_complexity)]
 fn parse_auth<'a>(
     config: &'a AdapterConfig,
@@ -542,15 +559,6 @@ fn parse_auth<'a>(
             return Err(AuthError::config(
                 "Cannot specify both `private_key` and `private_key_path`.".to_owned(),
             ));
-        }
-
-        // Checked before the loop, which would take `oauth_client_id`/`oauth_client_secret`
-        // for the refresh token flow.
-        if config
-            .get_str("authenticator")
-            .is_some_and(|a| a.eq_ignore_ascii_case(OAUTH_AUTHORIZATION_CODE_AUTHENTICATOR))
-        {
-            return parse_oauth_authorization_code(config, warning_printer);
         }
 
         // Take first matching, even if this isn't strictly correct right, fallback to user/pass
@@ -853,7 +861,7 @@ impl Auth for SnowflakeAuth {
         &self,
         config: &'a AdapterConfig,
     ) -> Result<Box<dyn AuthArgsIR + 'a>, AuthError> {
-        let auth = parse_auth(config, self.warning_printer.as_ref())?;
+        let auth = parse_auth_type(config, self.warning_printer.as_ref())?;
         Ok(Box::new(SnowflakeAuthIR { auth }))
     }
 
@@ -871,7 +879,7 @@ impl Auth for SnowflakeAuth {
 
     fn is_interactive_auth(&self, config: &AdapterConfig) -> bool {
         matches!(
-            parse_auth(config, &crate::NoopAuthWarningPrinter),
+            parse_auth_type(config, &crate::NoopAuthWarningPrinter),
             Ok(SnowflakeAuthType::Sso { .. } | SnowflakeAuthType::OauthAuthorizationCode { .. })
         )
     }
@@ -927,7 +935,7 @@ mod tests {
 
     fn assert_parse_auth_config_error(config: Mapping, expected_msg: &str) {
         let cfg = AdapterConfig::new(config);
-        let result = parse_auth(&cfg, &NoopAuthWarningPrinter);
+        let result = parse_auth_type(&cfg, &NoopAuthWarningPrinter);
         match result {
             Err(AuthError::Config(msg)) => assert_eq!(msg, expected_msg),
             other => panic!("Expected AuthError::Config({expected_msg:?}), got {other:?}"),
