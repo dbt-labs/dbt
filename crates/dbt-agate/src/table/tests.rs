@@ -10,7 +10,7 @@ use arrow::csv::reader::ReaderBuilder;
 use arrow::datatypes::{DataType, Field, Int32Type, Schema};
 use arrow::record_batch::RecordBatch;
 use arrow_array::{
-    Array, FixedSizeListArray, Float32Array, ListArray, RecordBatchOptions,
+    Array, FixedSizeListArray, Float32Array, Float64Array, ListArray, RecordBatchOptions,
     builder::{FixedSizeListBuilder, Float32Builder},
 };
 use arrow_schema::Fields;
@@ -1394,6 +1394,101 @@ fn test_print_table_keeps_boundary_limits_and_formats_nulls() {
 "
     );
     assert!(!printed.contains("none"));
+}
+
+/// | id | n                       |
+/// | 1  | `n[0]` (a signed zero)  |
+/// | 2  | `n[1]` (the other zero) |
+/// | 3  | 1.0                     |
+fn signed_zero_table(n: ArrayRef) -> AgateTable {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, true),
+        Field::new("n", n.data_type().clone(), true),
+    ]));
+    let id: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
+    AgateTable::from_record_batch(Arc::new(RecordBatch::try_new(schema, vec![id, n]).unwrap()))
+}
+
+fn signed_zero_tables() -> Vec<(bool, AgateTable)> {
+    [(-0.0, 0.0), (0.0, -0.0)]
+        .into_iter()
+        .flat_map(|(first, second): (f64, f64)| {
+            let n64: ArrayRef = Arc::new(Float64Array::from(vec![first, second, 1.0]));
+            let n32: ArrayRef =
+                Arc::new(Float32Array::from(vec![first as f32, second as f32, 1.0]));
+            let negative_first = first.is_sign_negative();
+            [
+                (negative_first, signed_zero_table(n64)),
+                (negative_first, signed_zero_table(n32)),
+            ]
+        })
+        .collect()
+}
+
+fn ids_of(table: &AgateTable) -> Vec<i64> {
+    (0..table.num_rows() as isize)
+        .map(|row| i64::try_from(table.cell(row, 0).unwrap()).unwrap())
+        .collect()
+}
+
+fn as_f64(value: Value) -> f64 {
+    f64::try_from(value).unwrap()
+}
+
+#[test]
+fn test_distinct_treats_signed_zeros_as_one_value() {
+    let env = Environment::new();
+    let state = env.empty_state();
+    for (negative_first, table) in signed_zero_tables() {
+        let table = Value::from_object(table);
+        let distinct = table
+            .call_method(&state, "distinct", &[Value::from("n")], &[])
+            .unwrap();
+        let distinct = distinct.downcast_object::<AgateTable>().unwrap();
+        assert_eq!(ids_of(&distinct), vec![1, 3]);
+        let zero = as_f64(distinct.cell(0, 1).unwrap());
+        assert_eq!(zero.is_sign_negative(), negative_first);
+    }
+}
+
+#[test]
+fn test_values_distinct_treats_signed_zeros_as_one_value() {
+    let env = Environment::new();
+    let state = env.empty_state();
+    for (negative_first, table) in signed_zero_tables() {
+        let n = table.columns().values().get(1).unwrap().clone();
+        let values = n.call_method(&state, "values_distinct", &[], &[]).unwrap();
+        assert_eq!(values.len(), Some(2));
+        let zero = as_f64(values.get_item_by_index(0).unwrap());
+        assert_eq!(
+            zero.to_bits(),
+            if negative_first {
+                (-0.0f64).to_bits()
+            } else {
+                0
+            }
+        );
+        assert_eq!(as_f64(values.get_item_by_index(1).unwrap()), 1.0);
+    }
+}
+
+#[test]
+fn test_group_by_treats_signed_zeros_as_one_value() {
+    let env = Environment::new();
+    let state = env.empty_state();
+    for (negative_first, table) in signed_zero_tables() {
+        let table = Value::from_object(table);
+        let table_set = table
+            .call_method(&state, "group_by", &[Value::from("n")], &[])
+            .unwrap();
+        let keys = table_set.call_method(&state, "keys", &[], &[]).unwrap();
+        assert_eq!(keys.len(), Some(2));
+        let zero = as_f64(keys.get_item_by_index(0).unwrap());
+        assert_eq!(zero.is_sign_negative(), negative_first);
+        let zeros = table_set.try_iter().unwrap().next().unwrap();
+        let zeros = zeros.downcast_object::<AgateTable>().unwrap();
+        assert_eq!(ids_of(&zeros), vec![1, 2]);
+    }
 }
 
 #[test]

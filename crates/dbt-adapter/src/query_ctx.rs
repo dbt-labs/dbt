@@ -4,6 +4,7 @@ use crate::errors::AdapterResult;
 
 use dbt_adapter_core::DBT_EXECUTION_PHASES;
 use dbt_adbc::QueryCtx;
+use dbt_common::io_args::FsCommand;
 use minijinja::{
     State,
     constants::{CURRENT_EXECUTION_PHASE, TARGET_UNIQUE_ID},
@@ -57,6 +58,16 @@ fn common_attrs_from_state(state: &State) -> Option<NodeIdentity> {
 
 pub fn node_id_from_state(state: &State) -> Option<String> {
     common_attrs_from_state(state).map(|attrs| attrs.unique_id)
+}
+
+/// Whether the invocation executes the SQL it renders, by its command in `flags.WHICH`.
+/// A state without the command, such as one built by a test, executes SQL.
+pub(crate) fn executes_sql_from_state(state: &State) -> bool {
+    state
+        .lookup("flags", &[])
+        .and_then(|flags| flags.get_attr("WHICH").ok())
+        .and_then(|which| which.as_str().map(FsCommand::name_executes_node_sql))
+        .unwrap_or(true)
 }
 
 /// Read the dbt invocation id, the same key the BigQuery job-label path uses.

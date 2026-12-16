@@ -1,9 +1,15 @@
-#[rustfmt::skip]
 pub mod generated {
-    #![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
-    #![allow(unused_parens)]
     pub mod bigquery {
-        pub mod bigquerylexer;
+        #[allow(
+            clippy::all,
+            clippy::pedantic,
+            clippy::nursery,
+            clippy::restriction,
+            warnings
+        )]
+        pub mod bigquerylexer {
+            include!(concat!(env!("OUT_DIR"), "/bigquerylexer.rs"));
+        }
 
         pub use bigquerylexer::BigqueryLexer as Lexer;
     }

@@ -1,10 +1,8 @@
 use dbt_frontend_common::Dialect;
 
-pub mod input_streams;
 pub mod splitter;
 pub mod tokens;
 
-pub use input_streams::CaseInsensitiveInputStream;
 pub use splitter::{
     is_empty_or_comment_only, jinja_sql_find_statement_spans, snowflake_terminal_flow_statement,
     sql_split_statements,

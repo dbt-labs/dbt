@@ -1,20 +1,18 @@
-use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 use dbt_adapter_core::AdapterType;
 use dbt_adbc::Connection;
-use dbt_adbc::bigquery::ERROR_DETAIL_JOB_ERROR_REASON;
 use dbt_adbc::duration::parse_duration;
 use dbt_auth::AdapterConfig;
 use dbt_common::Cancellable;
 use dbt_common::tracing::dbt_emit::emit_info_log_message;
 
+mod bigquery;
 mod databricks;
 mod lake_compute;
 mod redshift;
 mod snowflake;
 
-use crate::cow::lowercase;
 use crate::errors::is_bridge_adbc_error;
 
 #[derive(Debug)]
@@ -50,55 +48,17 @@ impl BackoffStrategy {
 #[derive(Debug)]
 pub struct ConnectionRetryPolicy {
     adapter_type: AdapterType,
-    /// Retries on top of the initial attempt. `0` is effectively no-retry.
+    /// Retries on top of the initial attempt.
     pub max_retries: u32,
-    /// Per-iteration sleep between retry attempts, sourced from the profile
-    /// field `connect_timeout`. `None` means "use [`BackoffStrategy`]".
-    /// Matches the role of `retry_timeout` in Python's
-    /// `dbt-adapters/base/connections.py::retry_connection` (Snowflake and
-    /// Databricks pass `connect_timeout if not None else exponential_backoff`).
+    /// Fixed sleep between attempts, as `retry_timeout` in v1's `retry_connection`.
+    /// `None` sleeps per `backoff`.
     pub retry_sleep: Option<Duration>,
-    /// See [`BackoffStrategy`]. Used only when `retry_sleep` is `None`.
     pub backoff: BackoffStrategy,
 }
 
 impl ConnectionRetryPolicy {
-    /// Build a connection-establishment retry policy from a profile ([AdapterConfig]).
-    ///
-    /// No retries will happen if `max_retries` is zero or [ConnectionRetryPolicy::is_retryable]
-    /// always returns `false`.
-    ///
-    /// Profile fields (all optional):
-    /// - `connect_retries: int` — retries on top of the initial attempt
-    ///   (default per [`default_connect_retries`]). LakeCompute falls back to
-    ///   `retries` before the default.
-    /// - `connect_timeout: int (seconds) | duration string` — per-iteration
-    ///   sleep between attempts. When unset, [`BackoffStrategy::Quadratic`]
-    ///   provides the delay sequence (1s, 4s, 9s, …). Matches Python's
-    ///   `retry_timeout` semantics in `dbt-adapters::retry_connection`.
-    /// - `retry_all: bool = false` — catch every error class
-    /// - `retry_on_database_errors: bool = false` — broaden the retryable set
-    ///   to include database-level / unknown errors
     pub fn new(adapter_type: AdapterType, config: &AdapterConfig) -> ConnectionRetryPolicy {
-        let retries_keys: &[&str] = match adapter_type {
-            // https://github.com/dbt-labs/dbt-adapters/blob/802d40f0f0eb663c17e5be08d1e3fb2e55b9ee34/dbt-redshift/src/dbt/adapters/redshift/connections.py#L149-L150
-            AdapterType::Redshift => &["retries"],
-            AdapterType::LakeCompute => &["connect_retries", "retries"],
-            _ => &["connect_retries"],
-        };
-        let max_retries = retries_keys
-            .iter()
-            .find_map(|key| config.get_string(key))
-            .and_then(|v| v.parse::<u32>().ok())
-            .unwrap_or_else(|| Self::default_connect_retries(adapter_type));
-
-        // `connect_timeout` is typed as `Option<i64>` in the profile schema
-        // (see `dbt-schemas/src/schemas/profiles.rs`). Accept both bare
-        // integer seconds and duration strings (e.g. "30s", "2m") for
-        // symmetry with `parse_duration`. Per Python's
-        // `dbt-adapters::retry_connection` semantics, this is the
-        // per-iteration sleep between attempts — not a cumulative budget
-        // and not a per-attempt driver deadline.
+        // Integer seconds or a duration string ("30s", "2m").
         let retry_sleep = config.get_string("connect_timeout").and_then(|v| {
             let s = v.as_ref();
             s.parse::<u64>()
@@ -109,24 +69,34 @@ impl ConnectionRetryPolicy {
 
         ConnectionRetryPolicy {
             adapter_type,
-            max_retries,
+            max_retries: Self::max_retries(adapter_type, config),
             retry_sleep,
             backoff: BackoffStrategy::Quadratic,
         }
     }
 
-    /// Execute a connection attempt with retry according to the policy.
-    ///
-    /// `connect_fn` is called for each attempt. On retryable failures, the
-    /// per-iteration sleep [`retry_sleep`](Self::retry_sleep) (or the
-    /// quadratic [`backoff`](Self::backoff) when unset) is applied before
-    /// the next attempt. The final error after exhausting retries is the
-    /// error from the last attempt.
-    ///
-    /// The loop terminates when any of:
-    /// - the connect succeeds,
-    /// - `attempt >= self.max_retries`, or
-    /// - the error is not retryable per [`is_retryable`](Self::is_retryable).
+    fn max_retries(adapter_type: AdapterType, config: &AdapterConfig) -> u32 {
+        use AdapterType::*;
+        let keys: &[&str] = match adapter_type {
+            // https://github.com/dbt-labs/dbt-adapters/blob/802d40f0f0eb663c17e5be08d1e3fb2e55b9ee34/dbt-redshift/src/dbt/adapters/redshift/connections.py#L149-L150
+            Redshift => &["retries"],
+            LakeCompute => &["connect_retries", "retries"],
+            _ => &["connect_retries"],
+        };
+        let default = match adapter_type {
+            // v1 defaults to 1. The driver retries instead; see `UNCAPPED_MAX_RETRY_COUNT`.
+            Snowflake => 0,
+            LakeCompute => lake_compute::LAKE_COMPUTE_DEFAULT_RETRIES,
+            _ => 1,
+        };
+        keys.iter()
+            .find_map(|key| config.get_string(key))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    }
+
+    /// Calls `connect_fn` until it succeeds, fails with a non-retryable error, or
+    /// runs out of retries. Returns the error of the last attempt.
     pub fn execute(
         &self,
         config: &AdapterConfig,
@@ -152,20 +122,6 @@ impl ConnectionRetryPolicy {
                 ));
             },
         )
-    }
-
-    /// Per-adapter default for the `connect_retries` profile field.
-    ///
-    /// Snowflake intentionally diverges from dbt 1.X's `dbt-snowflake`
-    /// default of `1` overall, but it is more tolerant; see `UNCAPPED_MAX_RETRY_COUNT`.
-    fn default_connect_retries(adapter_type: AdapterType) -> u32 {
-        use AdapterType::*;
-        match adapter_type {
-            Snowflake => 0,
-            LakeCompute => lake_compute::LAKE_COMPUTE_DEFAULT_RETRIES,
-            // XXX: expand if customization is required
-            _ => 1,
-        }
     }
 
     fn is_retryable(&self, config: &AdapterConfig, err: &adbc_core::error::Error) -> bool {
@@ -355,32 +311,9 @@ impl QueryRetryPolicy {
             // to clear, and the driver re-`Prepare`s fresh on every call -- enough to
             // recover from a stale-OID or missing-relation catalog race.
             AdapterType::Redshift => {
-                if self.retry_all {
-                    return true;
-                }
-                let msg = lowercase(Cow::Borrowed(&err.message));
-                // Catalog race after a concurrent DROP/CREATE.
-                msg.contains("could not open relation with oid")
-                    // MVCC serialization conflict.
-                    || msg.contains("conflict with concurrent transaction")
-                    // Schema catalog race (can also be a genuine permanent error).
-                    || (msg.contains("schema") && msg.contains("does not exist"))
+                redshift::is_retryable_redshift_query_error(self.retry_all, &err.message)
             }
-            AdapterType::Bigquery => err.details.as_ref().is_some_and(|details| {
-                details.iter().any(|(key, value)| {
-                    key == ERROR_DETAIL_JOB_ERROR_REASON
-                        && matches!(
-                            value.as_slice(),
-                            b"backendError"
-                                | b"internalError"
-                                | b"badGateway"
-                                | b"rateLimitExceeded"
-                                | b"jobBackendError"
-                                | b"jobInternalError"
-                                | b"jobRateLimitExceeded"
-                        )
-                })
-            }),
+            AdapterType::Bigquery => bigquery::is_retryable_bigquery_job_error(err),
             AdapterType::LakeCompute => lake_compute::is_retryable_lake_compute_error(err),
             _ => false,
         }
@@ -391,6 +324,7 @@ impl QueryRetryPolicy {
 mod tests {
     use super::*;
     use adbc_core::error::{Error as AdbcError, Status};
+    use dbt_adbc::bigquery::ERROR_DETAIL_JOB_ERROR_REASON;
     use std::time::Instant;
 
     pub(crate) fn adbc_err(status: Status, msg: &str) -> AdbcError {

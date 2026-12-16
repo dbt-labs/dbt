@@ -1351,6 +1351,18 @@ impl serde::Serialize for NodeEvaluated {
         if self.static_analysis.is_some() {
             len += 1;
         }
+        if self.store_failures.is_some() {
+            len += 1;
+        }
+        if self.has_constraints.is_some() {
+            len += 1;
+        }
+        if self.has_cross_project_ref.is_some() {
+            len += 1;
+        }
+        if self.has_deferred_ref.is_some() {
+            len += 1;
+        }
         if self.node_outcome_detail.is_some() {
             len += 1;
         }
@@ -1489,6 +1501,18 @@ impl serde::Serialize for NodeEvaluated {
                 .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", *v)))?;
             struct_ser.serialize_field("static_analysis", &v)?;
         }
+        if let Some(v) = self.store_failures.as_ref() {
+            struct_ser.serialize_field("store_failures", v)?;
+        }
+        if let Some(v) = self.has_constraints.as_ref() {
+            struct_ser.serialize_field("has_constraints", v)?;
+        }
+        if let Some(v) = self.has_cross_project_ref.as_ref() {
+            struct_ser.serialize_field("has_cross_project_ref", v)?;
+        }
+        if let Some(v) = self.has_deferred_ref.as_ref() {
+            struct_ser.serialize_field("has_deferred_ref", v)?;
+        }
         if let Some(v) = self.node_outcome_detail.as_ref() {
             match v {
                 node_evaluated::NodeOutcomeDetail::NodeCacheDetail(v) => {
@@ -1579,6 +1603,14 @@ impl<'de> serde::Deserialize<'de> for NodeEvaluated {
             "catalogName",
             "static_analysis",
             "staticAnalysis",
+            "store_failures",
+            "storeFailures",
+            "has_constraints",
+            "hasConstraints",
+            "has_cross_project_ref",
+            "hasCrossProjectRef",
+            "has_deferred_ref",
+            "hasDeferredRef",
             "node_cache_detail",
             "nodeCacheDetail",
             "node_test_detail",
@@ -1629,6 +1661,10 @@ impl<'de> serde::Deserialize<'de> for NodeEvaluated {
             TableFormat,
             CatalogName,
             StaticAnalysis,
+            StoreFailures,
+            HasConstraints,
+            HasCrossProjectRef,
+            HasDeferredRef,
             NodeCacheDetail,
             NodeTestDetail,
             NodeFreshnessOutcome,
@@ -1692,6 +1728,10 @@ impl<'de> serde::Deserialize<'de> for NodeEvaluated {
                             "tableFormat" | "table_format" => Ok(GeneratedField::TableFormat),
                             "catalogName" | "catalog_name" => Ok(GeneratedField::CatalogName),
                             "staticAnalysis" | "static_analysis" => Ok(GeneratedField::StaticAnalysis),
+                            "storeFailures" | "store_failures" => Ok(GeneratedField::StoreFailures),
+                            "hasConstraints" | "has_constraints" => Ok(GeneratedField::HasConstraints),
+                            "hasCrossProjectRef" | "has_cross_project_ref" => Ok(GeneratedField::HasCrossProjectRef),
+                            "hasDeferredRef" | "has_deferred_ref" => Ok(GeneratedField::HasDeferredRef),
                             "nodeCacheDetail" | "node_cache_detail" => Ok(GeneratedField::NodeCacheDetail),
                             "nodeTestDetail" | "node_test_detail" => Ok(GeneratedField::NodeTestDetail),
                             "nodeFreshnessOutcome" | "node_freshness_outcome" => Ok(GeneratedField::NodeFreshnessOutcome),
@@ -1752,6 +1792,10 @@ impl<'de> serde::Deserialize<'de> for NodeEvaluated {
                 let mut table_format__ = None;
                 let mut catalog_name__ = None;
                 let mut static_analysis__ = None;
+                let mut store_failures__ = None;
+                let mut has_constraints__ = None;
+                let mut has_cross_project_ref__ = None;
+                let mut has_deferred_ref__ = None;
                 let mut node_outcome_detail__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
@@ -1979,6 +2023,30 @@ impl<'de> serde::Deserialize<'de> for NodeEvaluated {
                             }
                             static_analysis__ = map_.next_value::<::std::option::Option<NodeStaticAnalysis>>()?.map(|x| x as i32);
                         }
+                        GeneratedField::StoreFailures => {
+                            if store_failures__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("storeFailures"));
+                            }
+                            store_failures__ = map_.next_value()?;
+                        }
+                        GeneratedField::HasConstraints => {
+                            if has_constraints__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("hasConstraints"));
+                            }
+                            has_constraints__ = map_.next_value()?;
+                        }
+                        GeneratedField::HasCrossProjectRef => {
+                            if has_cross_project_ref__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("hasCrossProjectRef"));
+                            }
+                            has_cross_project_ref__ = map_.next_value()?;
+                        }
+                        GeneratedField::HasDeferredRef => {
+                            if has_deferred_ref__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("hasDeferredRef"));
+                            }
+                            has_deferred_ref__ = map_.next_value()?;
+                        }
                         GeneratedField::NodeCacheDetail => {
                             if node_outcome_detail__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("nodeCacheDetail"));
@@ -2056,6 +2124,10 @@ impl<'de> serde::Deserialize<'de> for NodeEvaluated {
                     table_format: table_format__,
                     catalog_name: catalog_name__,
                     static_analysis: static_analysis__,
+                    store_failures: store_failures__,
+                    has_constraints: has_constraints__,
+                    has_cross_project_ref: has_cross_project_ref__,
+                    has_deferred_ref: has_deferred_ref__,
                     node_outcome_detail: node_outcome_detail__,
                 })
             }

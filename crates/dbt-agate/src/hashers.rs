@@ -194,8 +194,6 @@ make_primitive_array_hasher!(UInt8Type);
 make_primitive_array_hasher!(UInt16Type);
 make_primitive_array_hasher!(UInt32Type);
 make_primitive_array_hasher!(UInt64Type);
-// Float32Type is handled by transmuting to UInt32Type
-// Float64Type is handled by transmuting to UInt64Type
 // Date32Type is handled by transmuting to UInt32Type
 // Date64Type is handled by transmuting to UInt64Type
 // Time32SecondType is handled by transmuting to UInt32Type
@@ -206,6 +204,90 @@ make_primitive_array_hasher!(UInt64Type);
 // TimestampMillisecondType is handled by transmuting to UInt64Type
 // TimestampMicrosecondType is handled by transmuting to UInt64Type
 // TimestampNanosecondType is handled by transmuting to UInt64Type
+// }}}
+
+// Floats {{{
+trait HashableFloat: Copy + Into<f64> {
+    /// Hashed with the bits of a NaN, so NaNs of different widths never hash equal.
+    const NAN_TAG: u8;
+
+    /// The value's own bits, zero-extended to 64 bits.
+    fn native_bits(self) -> u64;
+}
+
+impl HashableFloat for f32 {
+    const NAN_TAG: u8 = 1;
+
+    fn native_bits(self) -> u64 {
+        self.to_bits() as u64
+    }
+}
+
+impl HashableFloat for f64 {
+    const NAN_TAG: u8 = 2;
+
+    fn native_bits(self) -> u64 {
+        self.to_bits()
+    }
+}
+
+struct FloatColumnHasher<T: ArrowPrimitiveType> {
+    values: ScalarBuffer<T::Native>,
+    nulls: Option<NullBuffer>,
+}
+
+impl<T: ArrowPrimitiveType> FloatColumnHasher<T>
+where
+    T::Native: HashableFloat,
+{
+    pub fn new(array: &PrimitiveArray<T>) -> Self {
+        Self {
+            values: array.values().clone(),
+            nulls: array.nulls().cloned(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_valid(&self, idx: usize) -> bool {
+        self.nulls.as_ref().is_none_or(|nulls| nulls.is_valid(idx))
+    }
+
+    #[inline(always)]
+    fn write_value(hasher: &mut sip128::SipHasher13, is_valid: bool, tag: u8, bits: u64) {
+        is_valid.hash(hasher);
+        tag.hash(hasher);
+        bits.hash(hasher);
+    }
+}
+
+/// Hashes a float by its numeric value: `-0.0` and `0.0` hash equal, and an `f32`
+/// hashes like the `f64` holding the same value. A NaN hashes its own bits.
+impl<T: ArrowPrimitiveType> ColumnHasher for FloatColumnHasher<T>
+where
+    T::Native: HashableFloat,
+{
+    fn write_row(&self, hasher: &mut sip128::SipHasher13, row_idx: usize) {
+        let is_valid = self.is_valid(row_idx);
+        let (tag, bits) = if !is_valid {
+            (0, 0)
+        } else {
+            let value = self.values[row_idx];
+            let widened: f64 = value.into();
+            if widened.is_nan() {
+                (T::Native::NAN_TAG, value.native_bits())
+            } else if widened == 0.0 {
+                (0, 0)
+            } else {
+                (0, widened.to_bits())
+            }
+        };
+        Self::write_value(hasher, is_valid, tag, bits);
+    }
+
+    fn write_null(&self, hasher: &mut sip128::SipHasher13) {
+        Self::write_value(hasher, false, 0, 0);
+    }
+}
 // }}}
 
 // Decimals {{{
@@ -576,14 +658,12 @@ pub fn make_column_hasher(array: &dyn Array) -> Result<Box<dyn ColumnHasher>, Ar
         DataType::UInt64 => Box::new(PrimitiveColumnHasher::<UInt64Type>::new(
             array.as_primitive::<UInt64Type>(),
         )),
-        DataType::Float32 => {
-            let typed = transmuted_primitive::<Float32Type, UInt32Type>(array.as_primitive());
-            Box::new(PrimitiveColumnHasher::<UInt32Type>::new(&typed))
-        }
-        DataType::Float64 => {
-            let typed = transmuted_primitive::<Float64Type, UInt64Type>(array.as_primitive());
-            Box::new(PrimitiveColumnHasher::<UInt64Type>::new(&typed))
-        }
+        DataType::Float32 => Box::new(FloatColumnHasher::<Float32Type>::new(
+            array.as_primitive::<Float32Type>(),
+        )),
+        DataType::Float64 => Box::new(FloatColumnHasher::<Float64Type>::new(
+            array.as_primitive::<Float64Type>(),
+        )),
         DataType::Decimal32(_, _) => {
             let typed = transmuted_primitive::<Decimal32Type, UInt32Type>(array.as_primitive());
             Box::new(PrimitiveColumnHasher::<UInt32Type>::new(&typed))
@@ -846,6 +926,60 @@ mod tests {
             hash_rows(&dictionary::<Int8Type>()),
             hash_rows(&dictionary::<UInt64Type>())
         );
+    }
+
+    #[test]
+    fn float_signed_zero_hashes_equal() {
+        let arrays: Vec<ArrayRef> = vec![
+            Arc::new(Float32Array::from(vec![-0.0, 0.0, 1.0])),
+            Arc::new(Float64Array::from(vec![-0.0, 0.0, 1.0])),
+        ];
+        for array in arrays {
+            let name = array.data_type().clone();
+            let hashes = hash_rows(&array);
+            assert_eq!(hashes[0], hashes[1], "{name}: -0.0 vs 0.0");
+            assert_ne!(hashes[0], hashes[2], "{name}: 0.0 vs 1.0");
+        }
+    }
+
+    #[test]
+    fn float_nan_hashes_unchanged() {
+        let arrays: Vec<ArrayRef> = vec![
+            Arc::new(Float32Array::from(vec![f32::NAN, f32::NAN])),
+            Arc::new(Float64Array::from(vec![f64::NAN, f64::NAN])),
+        ];
+        for array in arrays {
+            let name = array.data_type().clone();
+            let hashes = hash_rows(&array);
+            assert_eq!(hashes[0], hashes[1], "{name}: NaN vs NaN with equal bits");
+        }
+    }
+
+    #[test]
+    fn float32_hashes_like_float64() {
+        let f32s = hash_rows(&Float32Array::from(vec![0.5, -0.0, 0.1]));
+        let f64s = hash_rows(&Float64Array::from(vec![0.5, 0.0, 0.1]));
+        assert_eq!(f32s[0], f64s[0], "0.5");
+        assert_eq!(f32s[1], f64s[1], "-0.0 vs 0.0");
+        // f32 0.1 is 0.100000001490116..., a different number than f64 0.1
+        assert_ne!(f32s[2], f64s[2], "0.1");
+    }
+
+    #[test]
+    fn float32_nan_payloads_hash_apart() {
+        let nans = [0x7f800001, 0x7fc00001, 0x7fc00001].map(f32::from_bits);
+        let hashes = hash_rows(&Float32Array::from(nans.to_vec()));
+        assert_ne!(hashes[0], hashes[1], "signaling vs quiet NaN payload");
+        assert_eq!(hashes[1], hashes[2], "equal NaN bits");
+    }
+
+    #[test]
+    fn float32_nan_hashes_apart_from_float64() {
+        let nan = hash_first_row(&Float32Array::from(vec![f32::from_bits(0x7fc00001)]));
+        let widened_nan = Float64Array::from(vec![f64::from_bits(0x7ff8000020000000)]);
+        let same_bits = Float64Array::from(vec![f64::from_bits(0x7fc00001)]);
+        assert_ne!(nan, hash_first_row(&widened_nan), "f64 NaN");
+        assert_ne!(nan, hash_first_row(&same_bits), "f64 subnormal");
     }
 
     #[test]

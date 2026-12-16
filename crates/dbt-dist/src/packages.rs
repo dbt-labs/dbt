@@ -143,7 +143,8 @@ impl SidecarPackage {
         };
         self.cdn_path_template
             .replace("{target}", &cdn_target)
-            .replace("{version}", &self.upstream_version)
+            // The CDN reads a `+` in a path as a space.
+            .replace("{version}", &self.upstream_version.replace('+', "%2B"))
             .replace("{extension}", extension)
     }
 }
@@ -165,6 +166,34 @@ mod tests {
             bridge
                 .cdn_path("x86_64-unknown-linux-gnu")
                 .contains("x86_64-manylinux_2_17-linux-gnu.so.zst")
+        );
+    }
+
+    #[test]
+    fn cdn_path_encodes_a_plus_in_the_version() {
+        let manifest = PackageManifest::parse(
+            r#"
+            [[package]]
+            name = "example"
+            upstream_repo = "example/example"
+            upstream_version = "0.1.0+g1a2b3c4"
+            install_as = "example"
+            channels = ["standalone"]
+            source = "cdn"
+            cdn_path_template = "fs/example/example-{version}-{target}.{extension}.zst"
+
+            [package.checksums]
+            "#,
+        )
+        .unwrap();
+        let package = &manifest.package[0];
+        assert_eq!(
+            package.cdn_path("aarch64-unknown-linux-gnu"),
+            "fs/example/example-0.1.0%2Bg1a2b3c4-aarch64-manylinux_2_17-linux-gnu.so.zst"
+        );
+        assert_eq!(
+            package.cdn_path("aarch64-apple-darwin"),
+            "fs/example/example-0.1.0%2Bg1a2b3c4-aarch64-apple-darwin.dylib.zst"
         );
     }
 

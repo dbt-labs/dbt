@@ -34,6 +34,7 @@ use crate::schemas::project::configs::common::{
     take_databricks_catalog_alias,
 };
 use crate::schemas::project::configs::config_merge::{Tags, TblProperties};
+use crate::schemas::properties::SeedState;
 use crate::schemas::serde::PartitionsConfig;
 use crate::schemas::serde::StringOrArrayOfStrings;
 use crate::schemas::serde::bool_or_string_bool;
@@ -106,6 +107,8 @@ pub struct ProjectSeedConfig {
     pub static_analysis: Option<Spanned<StaticAnalysisKind>>,
     #[serde(rename = "+tags")]
     pub tags: Option<StringOrArrayOfStrings>,
+    #[serde(rename = "+state")]
+    pub state: Option<SeedState>,
     #[serde(rename = "+transient")]
     pub transient: Option<bool>,
     #[serde(rename = "+quoting")]
@@ -506,6 +509,8 @@ pub struct SeedConfig {
     #[resolved(promote, expect = "quoting set by apply_package_defaults")]
     pub quoting: Option<DbtQuoting>,
     pub materialized: Option<DbtMaterialization>,
+    // dbt State configs (state-aware run-cache behavior)
+    pub state: Option<SeedState>,
     // Adapter specific configs
     #[schemars(with = "WarehouseSpecificNodeConfig")]
     pub __warehouse_specific_config__: LazyWarehouseSpecificNodeConfig,
@@ -539,6 +544,7 @@ impl From<ProjectSeedConfig> for SeedConfig {
             tags: Tags(config.tags),
             quoting: config.quoting,
             materialized: Some(DbtMaterialization::Seed),
+            state: config.state,
             __warehouse_specific_config__: WarehouseSpecificNodeConfig {
                 description: None, // Only for BigQuery models
                 adapter_properties: config.adapter_properties,
@@ -713,6 +719,7 @@ impl From<SeedConfig> for ProjectSeedConfig {
             static_analysis: config.static_analysis,
             tags: config.tags.into_inner(),
             quoting: config.quoting,
+            state: config.state,
             // Snowflake fields
             adapter_properties: warehouse_specific.adapter_properties,
             snowflake_initialization_warehouse: warehouse_specific
@@ -896,7 +903,58 @@ mod tests {
         assert_catalog_alias_frees_default_warehouse_config,
         assert_warehouse_config_allocates_only_when_set,
     };
+    use crate::schemas::properties::SeedState;
     use dbt_adapter_core::AdapterType;
+
+    #[test]
+    fn test_project_seed_config_state_parses_with_plus_prefix() {
+        let config: ProjectSeedConfig = dbt_yaml::from_str(
+            r#"
++state:
+  execute_hooks_on_reuse: true
+  ignore_external_modifications: "false"
+__additional_properties__: {}
+"#,
+        )
+        .unwrap();
+
+        let state = SeedConfig::from(config)
+            .state
+            .expect("+state should propagate");
+        assert_eq!(state.execute_hooks_on_any_reuse, Some(true));
+        assert_eq!(state.ignore_external_modifications, Some(false));
+    }
+
+    #[test]
+    fn test_seed_config_state_merges_field_by_field() {
+        use crate::schemas::project::dbt_project::ResolvableConfig;
+
+        let parent = SeedConfig {
+            state: Some(SeedState {
+                execute_hooks_on_any_reuse: Some(true),
+                ignore_external_modifications: Some(true),
+                enabled: Some(false),
+            }),
+            ..Default::default()
+        };
+        let mut child = SeedConfig {
+            state: Some(SeedState {
+                execute_hooks_on_any_reuse: None,
+                ignore_external_modifications: Some(false),
+                enabled: None,
+            }),
+            ..Default::default()
+        };
+        child.default_to(&parent);
+        let state = child.state.expect("state should survive the merge");
+        assert_eq!(state.execute_hooks_on_any_reuse, Some(true));
+        assert_eq!(state.ignore_external_modifications, Some(false));
+        assert_eq!(state.enabled, Some(false));
+
+        let mut empty = SeedConfig::default();
+        empty.default_to(&parent);
+        assert_eq!(empty.state, parent.state);
+    }
 
     #[test]
     fn test_seed_query_tags_propagate_through_resolved_config() {

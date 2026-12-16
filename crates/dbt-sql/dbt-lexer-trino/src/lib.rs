@@ -1,9 +1,15 @@
-#[rustfmt::skip]
 pub mod generated {
-    #![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
-    #![allow(unused_parens)]
     pub mod trino {
-        pub mod trinolexer;
+        #[allow(
+            clippy::all,
+            clippy::pedantic,
+            clippy::nursery,
+            clippy::restriction,
+            warnings
+        )]
+        pub mod trinolexer {
+            include!(concat!(env!("OUT_DIR"), "/trinolexer.rs"));
+        }
 
         pub use trinolexer::TrinoLexer as Lexer;
     }

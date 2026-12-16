@@ -47,6 +47,7 @@ adbc-core = { workspace = true }
 arrow = { workspace = true, features = ["json", "chrono-tz"] }
 arrow-schema = { workspace = true }
 async-trait = { workspace = true }
+bigdecimal = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }
 csv = { workspace = true }

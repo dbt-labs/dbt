@@ -1154,6 +1154,8 @@ async fn build_model_nodes(
                 enabled: model_config.enabled,
                 compute: model_config.compute,
                 extended_model: false,
+                has_cross_project_ref: false,
+                has_deferred_ref: false,
                 persist_docs: model_config.persist_docs.clone(),
                 depends_on: NodeDependsOn {
                     macros: macro_dependencies,

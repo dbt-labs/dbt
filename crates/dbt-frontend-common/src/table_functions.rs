@@ -1,5 +1,15 @@
 use crate::Dialect;
 
+/// A table-valued function that a statement reads from in FROM.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TableFunctionReference {
+    /// The function name as written, e.g. `table_changes` or `db.sch.my_udtf`.
+    pub name: String,
+    /// The call in FROM, without an alias: as written, or rendered from the
+    /// parsed call by an extractor that has no source text. `None` if unknown.
+    pub sql: Option<String>,
+}
+
 /// Whether `function_name` is a table-valued function that only generates rows
 /// from its arguments (it never reads warehouse state), for `dialect`.
 ///

@@ -430,6 +430,14 @@ pub struct NodeEvaluatedConfig {
     pub catalog_name: Option<String>,
     /// Static analysis level the node runs with.
     pub static_analysis: Option<NodeStaticAnalysis>,
+    /// Whether a data test stores its failing rows.
+    pub store_failures: Option<bool>,
+    /// Whether a model has a model-level or column-level constraint.
+    pub has_constraints: Option<bool>,
+    /// Whether the node refs a public model of an upstream project.
+    pub has_cross_project_ref: Option<bool>,
+    /// Whether the node depends on a node that `--defer` resolved from the state manifest.
+    pub has_deferred_ref: Option<bool>,
 }
 
 impl NodeEvaluated {
@@ -482,6 +490,10 @@ impl NodeEvaluated {
             table_format,
             catalog_name,
             static_analysis,
+            store_failures,
+            has_constraints,
+            has_cross_project_ref,
+            has_deferred_ref,
         } = config;
         Self::new(
             unique_id,
@@ -520,6 +532,10 @@ impl NodeEvaluated {
             table_format,
             catalog_name,
             static_analysis,
+            store_failures,
+            has_constraints,
+            has_cross_project_ref,
+            has_deferred_ref,
             None, // node_outcome_detail
         )
     }

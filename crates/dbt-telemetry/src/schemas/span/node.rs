@@ -114,6 +114,14 @@ struct NodeEvaluatedJsonPayload {
     pub catalog_name: Option<String>,
     /// Static analysis level the node runs with.
     pub static_analysis: Option<NodeStaticAnalysis>,
+    /// Whether a data test stores its failing rows.
+    pub store_failures: Option<bool>,
+    /// Whether a model has a constraint.
+    pub has_constraints: Option<bool>,
+    /// Whether the node refs a public model of an upstream project.
+    pub has_cross_project_ref: Option<bool>,
+    /// Whether the node depends on a node resolved from the deferred state.
+    pub has_deferred_ref: Option<bool>,
 }
 
 /// Internal struct used for serializing/deserializing subset of
@@ -195,6 +203,10 @@ fn deserialize_node_evaluated_json_payload(
             || obj.contains_key("table_format")
             || obj.contains_key("catalog_name")
             || obj.contains_key("static_analysis")
+            || obj.contains_key("store_failures")
+            || obj.contains_key("has_constraints")
+            || obj.contains_key("has_cross_project_ref")
+            || obj.contains_key("has_deferred_ref")
     });
 
     if is_wrapped_payload {
@@ -262,7 +274,11 @@ impl ArrowSerializableTelemetryEvent for NodeEvaluated {
                 || self.versioned.is_some()
                 || self.table_format.is_some()
                 || self.catalog_name.is_some()
-                || self.static_analysis.is_some())
+                || self.static_analysis.is_some()
+                || self.store_failures.is_some()
+                || self.has_constraints.is_some()
+                || self.has_cross_project_ref.is_some()
+                || self.has_deferred_ref.is_some())
             .then(|| {
                 serde_json::to_string(&NodeEvaluatedJsonPayload {
                     node_outcome_detail: self.node_outcome_detail.clone(),
@@ -281,6 +297,10 @@ impl ArrowSerializableTelemetryEvent for NodeEvaluated {
                     table_format: self.table_format.clone(),
                     catalog_name: self.catalog_name.clone(),
                     static_analysis: self.static_analysis.map(|_| self.static_analysis()),
+                    store_failures: self.store_failures,
+                    has_constraints: self.has_constraints,
+                    has_cross_project_ref: self.has_cross_project_ref,
+                    has_deferred_ref: self.has_deferred_ref,
                 })
                 .unwrap_or_else(|_| {
                     panic!(
@@ -351,6 +371,10 @@ impl ArrowSerializableTelemetryEvent for NodeEvaluated {
             table_format: json_payload.table_format,
             catalog_name: json_payload.catalog_name,
             static_analysis: json_payload.static_analysis.map(|v| v as i32),
+            store_failures: json_payload.store_failures,
+            has_constraints: json_payload.has_constraints,
+            has_cross_project_ref: json_payload.has_cross_project_ref,
+            has_deferred_ref: json_payload.has_deferred_ref,
             dbt_core_event_code: record.dbt_core_event_code.as_deref().map(str::to_string),
             node_outcome_detail: json_payload.node_outcome_detail,
             relative_path: record

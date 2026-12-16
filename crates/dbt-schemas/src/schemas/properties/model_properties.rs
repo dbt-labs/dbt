@@ -220,6 +220,8 @@ pub struct ModelState {
     pub ignore_external_modifications: Option<bool>,
     #[serde(default, deserialize_with = "bool_or_string_bool")]
     pub compare_selected_columns: Option<bool>,
+    #[serde(default, deserialize_with = "bool_or_string_bool")]
+    pub enabled: Option<bool>,
 }
 
 impl PartialEq for ModelState {
@@ -235,6 +237,7 @@ impl PartialEq for ModelState {
             && self.compare_unrendered_code == other.compare_unrendered_code
             && self.ignore_external_modifications == other.ignore_external_modifications
             && self.compare_selected_columns == other.compare_selected_columns
+            && self.enabled == other.enabled
     }
 }
 
@@ -252,6 +255,8 @@ pub struct DataTestState {
     pub compare_unrendered_code: Option<bool>,
     #[serde(default, deserialize_with = "bool_or_string_bool")]
     pub compare_selected_columns: Option<bool>,
+    #[serde(default, deserialize_with = "bool_or_string_bool")]
+    pub enabled: Option<bool>,
 }
 
 impl PartialEq for DataTestState {
@@ -262,10 +267,24 @@ impl PartialEq for DataTestState {
         ) && self.evaluate_volatile_sql == other.evaluate_volatile_sql
             && self.compare_unrendered_code == other.compare_unrendered_code
             && self.compare_selected_columns == other.compare_selected_columns
+            && self.enabled == other.enabled
     }
 }
 
 impl Eq for DataTestState {}
+
+/// The dbt State configs supported on seeds: `execute_hooks_on_any_reuse` and
+/// `ignore_external_modifications`.
+#[skip_serializing_none]
+#[derive(Deserialize, Serialize, Debug, Clone, DbtSchema, PartialEq, Eq)]
+pub struct SeedState {
+    #[serde(alias = "execute_hooks_on_reuse")]
+    pub execute_hooks_on_any_reuse: Option<bool>,
+    #[serde(default, deserialize_with = "bool_or_string_bool")]
+    pub ignore_external_modifications: Option<bool>,
+    #[serde(default, deserialize_with = "bool_or_string_bool")]
+    pub enabled: Option<bool>,
+}
 
 fn updates_on_eq(a: &Option<UpdatesOn>, b: &Option<UpdatesOn>) -> bool {
     match (a.as_ref(), b.as_ref()) {
@@ -334,6 +353,7 @@ mod tests {
             compare_unrendered_code: None,
             ignore_external_modifications: None,
             compare_selected_columns: None,
+            enabled: None,
         };
         let other = ModelState {
             require_fresh_data_from: Some(UpdatesOn::Any),
@@ -344,6 +364,7 @@ mod tests {
             compare_unrendered_code: None,
             ignore_external_modifications: None,
             compare_selected_columns: None,
+            enabled: None,
         };
 
         assert_eq!(base, other);
@@ -360,6 +381,7 @@ mod tests {
             compare_unrendered_code: None,
             ignore_external_modifications: None,
             compare_selected_columns: None,
+            enabled: None,
         };
         let other = ModelState {
             require_fresh_data_from: Some(UpdatesOn::All),
@@ -370,6 +392,7 @@ mod tests {
             compare_unrendered_code: None,
             ignore_external_modifications: None,
             compare_selected_columns: None,
+            enabled: None,
         };
 
         assert_ne!(base, other);
@@ -407,6 +430,7 @@ execute_hooks_on_reuse: true
             compare_unrendered_code: None,
             ignore_external_modifications: None,
             compare_selected_columns: None,
+            enabled: None,
         };
         let other = ModelState {
             compare_unrendered_code: Some(true),
@@ -420,6 +444,7 @@ execute_hooks_on_reuse: true
             evaluate_volatile_sql: None,
             compare_unrendered_code: None,
             compare_selected_columns: None,
+            enabled: None,
         };
         let other_test = DataTestState {
             compare_unrendered_code: Some(true),
@@ -455,9 +480,11 @@ execute_hooks_on_reuse: true
             compare_unrendered_code: None,
             ignore_external_modifications: None,
             compare_selected_columns: None,
+            enabled: None,
         };
         let other = ModelState {
             compare_selected_columns: Some(true),
+            enabled: None,
             ..base.clone()
         };
         assert_ne!(base, other);
@@ -467,9 +494,11 @@ execute_hooks_on_reuse: true
             evaluate_volatile_sql: None,
             compare_unrendered_code: None,
             compare_selected_columns: None,
+            enabled: None,
         };
         let other_test = DataTestState {
             compare_selected_columns: Some(true),
+            enabled: None,
             ..base_test.clone()
         };
         assert_ne!(base_test, other_test);
@@ -490,6 +519,7 @@ execute_hooks_on_reuse: true
             compare_unrendered_code: None,
             ignore_external_modifications: None,
             compare_selected_columns: None,
+            enabled: None,
         };
         let other = ModelState {
             ignore_external_modifications: Some(true),

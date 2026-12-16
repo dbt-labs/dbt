@@ -505,6 +505,7 @@ impl<'a> Settings<'a> {
                 let mut safe =
                     adbc_core::error::Error::with_message_and_status(message, err.status);
                 safe.sqlstate = err.sqlstate;
+                safe.vendor_code = err.vendor_code;
                 AuthError::Adbc(safe)
             })?;
         }

@@ -185,6 +185,14 @@ async fn finish_dev_clone(
 }
 
 fn dev_clone_candidate_for_node(ctx: &TaskRunnerCtx, node_id: &str) -> Option<DevCloneCandidate> {
+    if ctx
+        .inner
+        .run_cache_ctx
+        .state_disabled_by
+        .contains_key(node_id)
+    {
+        return None;
+    }
     let defer_nodes = ctx.defer_nodes()?;
     let nodes = ctx.nodes();
 
@@ -709,6 +717,7 @@ mod tests {
             compare_unrendered_code: None,
             ignore_external_modifications: None,
             compare_selected_columns: None,
+            enabled: None,
         });
         let candidate = DevCloneCandidate::Model {
             local: Arc::new(local),
@@ -801,6 +810,7 @@ mod tests {
             compare_unrendered_code: None,
             ignore_external_modifications: None,
             compare_selected_columns: None,
+            enabled: None,
         });
         let candidate = DevCloneCandidate::Snapshot {
             local: Arc::new(local),

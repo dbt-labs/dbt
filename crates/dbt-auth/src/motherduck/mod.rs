@@ -1,7 +1,7 @@
 use dbt_adbc::{Backend, database};
 use url::Url;
 
-use crate::{AdapterConfig, Auth, AuthError, AuthWarningPrinter, auth_configure_pipeline};
+use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthMethod, AuthWarningPrinter};
 
 /// Seconds. "Kind of high" because a MotherDuck instance that is not running
 /// has to cold start. Once it is on, connecting is fast. 240 covers the p99
@@ -31,25 +31,53 @@ enum MotherDuckLocation<'a> {
 }
 
 #[derive(Debug)]
+struct MotherDuckConnArgs<'a> {
+    pub location: MotherDuckLocation<'a>,
+    /// `None` when the profile has no `port` or an empty one. Rendered as [DEFAULT_PORT].
+    pub port: Option<u16>,
+    /// The path of the URI.
+    pub database: &'a str,
+    /// Seconds.
+    pub connect_timeout: u64,
+    pub tls_root_cert_path: Option<&'a str>,
+    pub attach_mode: &'a str,
+    pub session_name: Option<&'a str>,
+}
+
+#[derive(Debug)]
 struct MotherDuckAuthIR<'a> {
     /// Sent as the ADBC password option, never as a URI query value.
     /// https://github.com/adbc-drivers/motherduck/pull/36
-    credential: MotherDuckCredential<'a>,
-    location: MotherDuckLocation<'a>,
-    port: u16,
+    pub auth: MotherDuckCredential<'a>,
+    pub conn: MotherDuckConnArgs<'a>,
 }
 
-impl MotherDuckAuthIR<'_> {
+impl AuthArgsIR for MotherDuckAuthIR<'_> {
+    fn auth_method(&self) -> AuthMethod {
+        use MotherDuckCredential::*;
+        match &self.auth {
+            Profile(_) | Env(_) => AuthMethod::PersonalAccessToken,
+        }
+    }
+
     fn apply(
-        self,
+        self: Box<Self>,
         mut builder: database::Builder,
         _warning_printer: &dyn AuthWarningPrinter,
     ) -> Result<database::Builder, AuthError> {
         let Self {
-            credential,
-            location,
-            port,
-        } = self;
+            auth: credential,
+            conn:
+                MotherDuckConnArgs {
+                    location,
+                    port,
+                    database,
+                    connect_timeout,
+                    tls_root_cert_path,
+                    attach_mode,
+                    session_name,
+                },
+        } = *self;
         let host = match &location {
             MotherDuckLocation::Host(host) => *host,
             MotherDuckLocation::Derived(host) => host.as_str(),
@@ -62,26 +90,44 @@ impl MotherDuckAuthIR<'_> {
                 "could not build the MotherDuck connection URI: {e}. This does not depend on your profile, so please report it as a bug."
             ))
         })?;
+        // Parse accepts only the region's host, up to case and trailing dots, and the region
+        // has only lowercase letters, digits and dashes. So the profile cannot make this fail.
         uri.set_host(Some(host)).map_err(|e| {
-            AuthError::config(format!("host '{host}' is not a valid hostname: {e}"))
+            AuthError::config(format!(
+                "could not set the host on the MotherDuck connection URI: {e}"
+            ))
         })?;
-        uri.set_port(Some(port)).map_err(|_| {
-            AuthError::config("could not set the port on the MotherDuck connection URI")
-        })?;
+        uri.set_port(Some(port.unwrap_or(DEFAULT_PORT)))
+            .map_err(|_| {
+                AuthError::config("could not set the port on the MotherDuck connection URI")
+            })?;
+        uri.set_path(database);
         builder.with_uri(uri);
 
         match &credential {
             MotherDuckCredential::Profile(token) => builder.with_password(*token),
             MotherDuckCredential::Env(token) => builder.with_password(token.as_str()),
         };
+
+        builder.with_named_option(
+            dbt_adbc::motherduck::CONNECT_TIMEOUT,
+            connect_timeout.to_string(),
+        )?;
+        if let Some(path) = tls_root_cert_path {
+            builder.with_named_option(dbt_adbc::motherduck::TLS_ROOT_CERT_PATH, path)?;
+        }
+        builder.with_named_option(dbt_adbc::motherduck::ATTACH_MODE, attach_mode)?;
+        if let Some(name) = session_name {
+            builder.with_named_option(dbt_adbc::motherduck::SESSION_NAME, name)?;
+        }
         Ok(builder)
     }
 }
 
-fn parse_auth<'a>(
+fn parse_auth_type<'a>(
     config: &'a AdapterConfig,
     _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<MotherDuckAuthIR<'a>, AuthError> {
+) -> Result<MotherDuckCredential<'a>, AuthError> {
     if config.contains_key("user") || config.contains_key("username") {
         return Err(AuthError::config(
             "MotherDuck profiles do not accept `user` or `username`",
@@ -92,6 +138,36 @@ fn parse_auth<'a>(
         .get_str_non_empty("method")
         .ok_or_else(|| AuthError::config("Missing required 'method' field in MotherDuck config"))?;
 
+    match method {
+        "token" => {
+            let credential = match (
+                config.get_str_non_empty("token"),
+                std::env::var("MOTHERDUCK_TOKEN")
+                    .ok()
+                    .filter(|t| !t.is_empty()),
+            ) {
+                (Some(token), _) => MotherDuckCredential::Profile(token),
+                (None, Some(token)) => MotherDuckCredential::Env(token),
+                (None, None) => {
+                    return Err(AuthError::config(
+                        "MotherDuck token not found: set `token` in the profile or the MOTHERDUCK_TOKEN environment variable",
+                    ));
+                }
+            };
+            Ok(credential)
+        }
+        "externalbrowser" => Err(AuthError::config(
+            "MotherDuck authentication method 'externalbrowser' is not implemented yet. Use 'token'.",
+        )),
+        other => Err(AuthError::config(format!(
+            "MotherDuck authentication method '{other}' is not supported. Use 'token'."
+        ))),
+    }
+}
+
+fn parse_connection_args<'a>(
+    config: &'a AdapterConfig,
+) -> Result<MotherDuckConnArgs<'a>, AuthError> {
     let region = config.get_str_non_empty("region").ok_or_else(|| {
         AuthError::config("region is required: MotherDuck tokens are keyed by region")
     })?;
@@ -157,55 +233,17 @@ fn parse_auth<'a>(
     };
 
     // https://github.com/adbc-drivers/motherduck/blob/80f8d1a82e0cb9cceaee320e3e61370845094cb9/src/motherduck/motherduck_database.cc#L373
-    let port = match config.get_string("port") {
-        Some(port) => port.parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(|| {
+    let port = match config.get_string("port").as_deref() {
+        None | Some("") => None,
+        Some(port) => Some(port.parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(|| {
             AuthError::config(format!(
                 "port must be a number between 1 and 65535, got '{port}'"
             ))
-        })?,
-        None => DEFAULT_PORT,
+        })?),
     };
 
-    match method {
-        "token" => {
-            let credential = match (
-                config.get_str_non_empty("token"),
-                std::env::var("MOTHERDUCK_TOKEN")
-                    .ok()
-                    .filter(|t| !t.is_empty()),
-            ) {
-                (Some(token), _) => MotherDuckCredential::Profile(token),
-                (None, Some(token)) => MotherDuckCredential::Env(token),
-                (None, None) => {
-                    return Err(AuthError::config(
-                        "MotherDuck token not found: set `token` in the profile or the MOTHERDUCK_TOKEN environment variable",
-                    ));
-                }
-            };
-            Ok(MotherDuckAuthIR {
-                credential,
-                location,
-                port,
-            })
-        }
-        "externalbrowser" => Err(AuthError::config(
-            "MotherDuck authentication method 'externalbrowser' is not implemented yet. Use 'token'.",
-        )),
-        other => Err(AuthError::config(format!(
-            "MotherDuck authentication method '{other}' is not supported. Use 'token'."
-        ))),
-    }
-}
-
-fn apply_connection_args(
-    config: &AdapterConfig,
-    mut builder: database::Builder,
-    _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<database::Builder, AuthError> {
-    if let Some(uri) = builder.uri.as_mut() {
-        // Required, but a connection argument, not part of authentication.
-        uri.set_path(config.require_str("database")?);
-    }
+    // Required, but a connection argument, not part of authentication.
+    let database = config.require_str("database")?;
     let connect_timeout = match config.get_string("connect_timeout") {
         Some(timeout) => timeout
             .parse::<u64>()
@@ -218,25 +256,23 @@ fn apply_connection_args(
             })?,
         None => DEFAULT_CONNECT_TIMEOUT,
     };
-    builder.with_named_option(
-        dbt_adbc::motherduck::CONNECT_TIMEOUT,
-        connect_timeout.to_string(),
-    )?;
     // The driver verifies TLS (verify-full) against the OS trust store by default.
     // https://github.com/adbc-drivers/motherduck/commit/8a35a7277de72f2a930f6b68ea4b300ee32e78a6
-    if let Some(path) = config.get_str_non_empty("sslrootcert") {
-        builder.with_named_option(dbt_adbc::motherduck::TLS_ROOT_CERT_PATH, path)?;
-    }
+    let tls_root_cert_path = config.get_str_non_empty("sslrootcert");
     // Invalid values are rejected by the driver (INVALID_ARGUMENT).
     // https://github.com/adbc-drivers/motherduck/blob/80f8d1a82e0cb9cceaee320e3e61370845094cb9/src/motherduck/motherduck_database.cc#L43
-    builder.with_named_option(
-        dbt_adbc::motherduck::ATTACH_MODE,
-        config.get_str("attach_mode").unwrap_or("single"),
-    )?;
-    if let Some(name) = config.get_str_non_empty("session_name") {
-        builder.with_named_option(dbt_adbc::motherduck::SESSION_NAME, name)?;
-    }
-    Ok(builder)
+    let attach_mode = config.get_str("attach_mode").unwrap_or("single");
+    let session_name = config.get_str_non_empty("session_name");
+
+    Ok(MotherDuckConnArgs {
+        location,
+        port,
+        database,
+        connect_timeout,
+        tls_root_cert_path,
+        attach_mode,
+        session_name,
+    })
 }
 
 pub struct MotherDuckAuth {
@@ -254,8 +290,17 @@ impl Auth for MotherDuckAuth {
         Backend::MotherDuck
     }
 
-    fn configure(&self, config: &AdapterConfig) -> Result<database::Builder, AuthError> {
-        auth_configure_pipeline!(self, config, parse_auth, apply_connection_args)
+    fn parse_auth<'a>(
+        &self,
+        config: &'a AdapterConfig,
+    ) -> Result<Box<dyn AuthArgsIR + 'a>, AuthError> {
+        let auth = parse_auth_type(config, self.warning_printer.as_ref())?;
+        let conn = parse_connection_args(config)?;
+        Ok(Box::new(MotherDuckAuthIR { auth, conn }))
+    }
+
+    fn warning_printer(&self) -> &dyn AuthWarningPrinter {
+        self.warning_printer.as_ref()
     }
 }
 
@@ -467,6 +512,18 @@ mod tests {
                 other_option_value(&builder, dbt_adbc::motherduck::CONNECT_TIMEOUT),
                 Some("30")
             );
+        }
+    }
+
+    #[test]
+    fn missing_or_empty_port_uses_the_default_port() {
+        for port in [None, Some("")] {
+            let mut mapping = config().repr().clone();
+            if let Some(port) = port {
+                mapping.insert("port".into(), port.into());
+            }
+            let builder = configure(mapping).expect("configure");
+            assert_contains!(&uri_value(&builder), ":5432/");
         }
     }
 

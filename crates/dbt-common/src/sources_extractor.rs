@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use dbt_adapter_core::AdapterType;
 use dbt_frontend_common::{
     FullyQualifiedName, error::FrontendResult, named_reference::NamedReference,
-    stage_ref::StageReference,
+    stage_ref::StageReference, table_functions::TableFunctionReference,
 };
 
 /// What an extraction found upstream of a statement.
@@ -14,9 +14,9 @@ use dbt_frontend_common::{
 pub struct ExtractedUpstreams {
     /// Upstream table references.
     pub tables: Vec<NamedReference<FullyQualifiedName>>,
-    /// Names of table-valued functions in FROM, as written, other than pure
-    /// row generators such as `range` (see `dbt_frontend_common::table_functions::is_pure_generator`).
-    pub table_functions: BTreeSet<String>,
+    /// Table-valued function calls in FROM, with their names and call text,
+    /// other than pure row generators such as `range` (see `dbt_frontend_common::table_functions::is_pure_generator`).
+    pub table_functions: BTreeSet<TableFunctionReference>,
     /// Snowflake stages in FROM, with the location and `PATTERN` that select
     /// the files read. Each one is also in `tables`, as a table named by its
     /// location. An extractor that does not report stages leaves this empty.

@@ -31,13 +31,6 @@ const BIGQUERY_STORAGE_API_ERROR_MESSAGE: &str = "There was a problem connecting
 /// Convert [adbc_core::error::Error] to [AdapterError]
 /// This will also chain the given error to the [AdapterError]
 pub fn adbc_error_to_adapter_error(err: adbc_core::error::Error) -> AdapterError {
-    if err
-        .message
-        .contains("Storage API is not available for query")
-    {
-        return AdapterError::new(AdapterErrorKind::Driver, BIGQUERY_STORAGE_API_ERROR_MESSAGE);
-    }
-
     let sqlstate = adbc_sqlstate(&err);
     // This special vendor code is used to indicate that the error information
     // lives in the `private_data` field and not in the vendor_code.
@@ -48,6 +41,18 @@ pub fn adbc_error_to_adapter_error(err: adbc_core::error::Error) -> AdapterError
     } else {
         Some(err.vendor_code)
     };
+
+    if err
+        .message
+        .contains("Storage API is not available for query")
+    {
+        return AdapterError::new_with_sqlstate_and_vendor_code(
+            AdapterErrorKind::Driver,
+            BIGQUERY_STORAGE_API_ERROR_MESSAGE.to_string(),
+            sqlstate,
+            vendor_code,
+        );
+    }
 
     let kind = match err.status {
         adbc_core::error::Status::Cancelled => AdapterErrorKind::Cancelled,
@@ -140,6 +145,21 @@ mod tests {
             "[Snowflake] 390114 (08001): Authentication token has expired.",
             Status::IO,
         )));
+    }
+
+    #[test]
+    fn storage_api_rewrite_keeps_sqlstate_and_vendor_code() {
+        let mut err = AdbcError::with_message_and_status(
+            "Storage API is not available for query",
+            Status::Unauthorized,
+        );
+        err.sqlstate = b"42501".map(|b| b as _);
+        err.vendor_code = 403;
+        let err = adbc_error_to_adapter_error(err);
+        assert_eq!(err.kind(), AdapterErrorKind::Driver);
+        assert_eq!(err.message(), BIGQUERY_STORAGE_API_ERROR_MESSAGE);
+        assert_eq!(err.sqlstate(), "42501");
+        assert_eq!(err.vendor_code(), Some(403));
     }
 
     #[test]

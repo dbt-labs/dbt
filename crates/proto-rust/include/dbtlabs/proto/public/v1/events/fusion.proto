@@ -432,6 +432,20 @@ message RunModel {
   // StaticAnalysisInvocation.max_static_analysis_level. empty string when the
   // node had no static analysis level.
   string static_analysis = 36;
+
+  // the time it took to render the node's SQL in seconds, measured the same
+  // way as execution_time. 0 when the render step was skipped before it
+  // started. Unset when the node has no render step.
+  optional double render_time = 37;
+
+  // the time the static analysis of the node took in seconds, measured the
+  // same way as execution_time. 0 when the analysis step was skipped before
+  // it started. Unset when the node has no analysis step (ex. a seed).
+  //
+  // execution_time covers the run step only. dbt Core's execution_time covers
+  // compile and execute, so the value to compare with it is
+  // render_time + analyze_time + execution_time.
+  optional double analyze_time = 38;
 }
 
 message Onboarding {
