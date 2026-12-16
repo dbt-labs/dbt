@@ -6,6 +6,7 @@ use std::io;
 use dbt_adbc::{Backend, database};
 
 mod config;
+mod method;
 
 // Database-specific auth implementations
 mod athena;
@@ -31,6 +32,7 @@ pub use config::AdapterConfig;
 pub use duckdb::init::{
     DuckDbTarget, Settings as DuckDbSettings, generate_duckdb_init_sql, motherduck_saas_mode_query,
 };
+pub use method::AuthMethod;
 
 pub trait AuthWarningPrinter: Send + Sync {
     fn warn(&self, message: &str);
@@ -85,6 +87,9 @@ pub trait Auth: Send + Sync {
 /// The intermediate representation between the profile and the ADBC options
 /// passed to the ADBC database builder.
 pub trait AuthArgsIR {
+    /// The kind of credential these arguments authenticate with.
+    fn auth_method(&self) -> AuthMethod;
+
     /// Writes the authentication arguments to the database builder.
     fn apply(
         self: Box<Self>,

@@ -1,6 +1,6 @@
 pub mod init;
 
-use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthWarningPrinter};
+use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthMethod, AuthWarningPrinter};
 
 use dbt_adbc::{Backend, database};
 
@@ -51,6 +51,19 @@ fn parse_auth(config: &AdapterConfig) -> Result<DuckDbAuthIR<'_>, AuthError> {
 }
 
 impl AuthArgsIR for DuckDbAuthIR<'_> {
+    fn auth_method(&self) -> AuthMethod {
+        use init::DuckDbTarget::*;
+        match &self.target {
+            Plain { .. } => AuthMethod::NoCredentials,
+            MotherduckBrowserLogin { .. } | MotherduckSaasBrowserLogin { .. } => {
+                AuthMethod::Browser
+            }
+            MotherduckTokenAuth { .. } | MotherduckSaasTokenAuth { .. } => {
+                AuthMethod::PersonalAccessToken
+            }
+        }
+    }
+
     fn apply(
         self: Box<Self>,
         mut builder: database::Builder,

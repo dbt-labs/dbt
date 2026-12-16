@@ -1,4 +1,4 @@
-use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthWarningPrinter};
+use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthMethod, AuthWarningPrinter};
 use database::Builder as DatabaseBuilder;
 
 use dbt_adbc::{Backend, database};
@@ -20,6 +20,13 @@ struct PostgresAuthIR<'a> {
 }
 
 impl<'a> AuthArgsIR for PostgresAuthIR<'a> {
+    fn auth_method(&self) -> AuthMethod {
+        use PostgresAuthType::*;
+        match &self.auth {
+            Database { .. } => AuthMethod::Password,
+        }
+    }
+
     fn apply(
         self: Box<Self>,
         mut builder: DatabaseBuilder,

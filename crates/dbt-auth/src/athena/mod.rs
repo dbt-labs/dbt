@@ -1,4 +1,4 @@
-use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthWarningPrinter};
+use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthMethod, AuthWarningPrinter};
 use database::Builder as DatabaseBuilder;
 use dbt_adbc::{Backend, athena, database};
 
@@ -28,6 +28,15 @@ struct AthenaAuthIR<'a> {
 }
 
 impl<'a> AuthArgsIR for AthenaAuthIR<'a> {
+    fn auth_method(&self) -> AuthMethod {
+        use AthenaAuthType::*;
+        match &self.auth {
+            Iam => AuthMethod::Ambient,
+            AccessKey { .. } | TemporaryCredentials { .. } => AuthMethod::CloudAccessKey,
+            Profile { .. } => AuthMethod::CloudProfile,
+        }
+    }
+
     fn apply(
         self: Box<Self>,
         mut builder: DatabaseBuilder,

@@ -1,4 +1,4 @@
-use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthWarningPrinter};
+use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthMethod, AuthWarningPrinter};
 use database::Builder as DatabaseBuilder;
 use dbt_adbc::{Backend, database};
 use std::borrow::Cow;
@@ -28,6 +28,13 @@ struct ExasolAuthIR<'a> {
 }
 
 impl<'a> AuthArgsIR for ExasolAuthIR<'a> {
+    fn auth_method(&self) -> AuthMethod {
+        use ExasolAuthType::*;
+        match &self.auth {
+            UserPass { .. } => AuthMethod::Password,
+        }
+    }
+
     fn apply(
         self: Box<Self>,
         mut builder: DatabaseBuilder,

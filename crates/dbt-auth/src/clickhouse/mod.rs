@@ -1,5 +1,5 @@
 use crate::config::yml_value_to_string;
-use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthWarningPrinter};
+use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthMethod, AuthWarningPrinter};
 use database::Builder as DatabaseBuilder;
 
 use dbt_adbc::{Backend, clickhouse, database};
@@ -28,6 +28,13 @@ struct ClickHouseAuthIR<'a> {
 }
 
 impl<'a> AuthArgsIR for ClickHouseAuthIR<'a> {
+    fn auth_method(&self) -> AuthMethod {
+        use ClickHouseAuthType::*;
+        match &self.auth {
+            UserPass { .. } => AuthMethod::Password,
+        }
+    }
+
     fn apply(
         self: Box<Self>,
         mut builder: DatabaseBuilder,

@@ -1,6 +1,6 @@
 mod token_service;
 
-use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthWarningPrinter};
+use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthMethod, AuthWarningPrinter};
 use database::Builder as DatabaseBuilder;
 
 use crate::redshift::token_service::TokenEndpoint;
@@ -117,6 +117,22 @@ struct RedshiftAuthIR<'a> {
 }
 
 impl<'a> AuthArgsIR for RedshiftAuthIR<'a> {
+    fn auth_method(&self) -> AuthMethod {
+        use RedshiftAuthType::*;
+        match &self.auth {
+            Database { .. } => AuthMethod::Password,
+            Iam { credentials, .. } => {
+                use RedshiftIamCredentials::*;
+                match credentials {
+                    AccessKeys { .. } => AuthMethod::CloudAccessKey,
+                    Profile { .. } => AuthMethod::CloudProfile,
+                }
+            }
+            BrowserIdentityCenter { .. } => AuthMethod::Browser,
+            OAuthTokenIdentityCenter { .. } => AuthMethod::AccessToken,
+        }
+    }
+
     fn apply(
         self: Box<Self>,
         mut builder: DatabaseBuilder,

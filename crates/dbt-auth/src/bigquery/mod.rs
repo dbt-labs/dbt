@@ -1,4 +1,4 @@
-use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthWarningPrinter};
+use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthMethod, AuthWarningPrinter};
 use database::Builder as DatabaseBuilder;
 use dbt_adbc::bigquery::auth_type;
 use dbt_adbc::{Backend, bigquery, database};
@@ -64,6 +64,17 @@ struct BigqueryAuthIR<'a> {
 }
 
 impl<'a> AuthArgsIR for BigqueryAuthIR<'a> {
+    fn auth_method(&self) -> AuthMethod {
+        use BigqueryAuthType::*;
+        match &self.auth {
+            Oauth => AuthMethod::Ambient,
+            ServiceAccount { .. } | ServiceAccountJson { .. } => AuthMethod::ServiceAccount,
+            OauthSecretsRefresh { .. } => AuthMethod::OAuthRefreshToken,
+            OauthSecretsTemporary { .. } => AuthMethod::AccessToken,
+            ExternalOauthWif { .. } => AuthMethod::WorkloadIdentityFederation,
+        }
+    }
+
     fn apply(
         self: Box<Self>,
         mut builder: DatabaseBuilder,

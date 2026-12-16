@@ -1,4 +1,4 @@
-use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthWarningPrinter};
+use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthMethod, AuthWarningPrinter};
 use database::Builder as DatabaseBuilder;
 use dbt_yaml::Value;
 use std::borrow::Cow;
@@ -87,6 +87,16 @@ struct DatabricksAuthIR<'a> {
 }
 
 impl<'a> AuthArgsIR for DatabricksAuthIR<'a> {
+    fn auth_method(&self) -> AuthMethod {
+        use DatabricksCredential::*;
+        match &self.auth {
+            OAuthM2M { .. } | AzureClientSecret { .. } => AuthMethod::OAuthClientCredentials,
+            ExternalBrowserOAuth { .. } => AuthMethod::Browser,
+            Token { .. } => AuthMethod::PersonalAccessToken,
+            EnvOIDC { .. } | FileOIDC { .. } => AuthMethod::WorkloadIdentityFederation,
+        }
+    }
+
     fn apply(
         self: Box<Self>,
         mut builder: DatabaseBuilder,

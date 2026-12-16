@@ -1,6 +1,6 @@
 pub mod key_format;
 
-use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthWarningPrinter};
+use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthMethod, AuthWarningPrinter};
 use database::Builder as DatabaseBuilder;
 use dbt_adbc::database::LogLevel;
 use dbt_adbc::{Backend, database, snowflake};
@@ -210,6 +210,20 @@ struct SnowflakeAuthIR<'a> {
 }
 
 impl<'a> AuthArgsIR for SnowflakeAuthIR<'a> {
+    fn auth_method(&self) -> AuthMethod {
+        use SnowflakeAuthType::*;
+        match &self.auth {
+            Warehouse { .. } => AuthMethod::Password,
+            WarehouseMFA { .. } => AuthMethod::PasswordMfa,
+            KeypairPath { .. } | KeypairInline { .. } => AuthMethod::KeyPair,
+            NativeOauth { .. } => AuthMethod::OAuthRefreshToken,
+            NativeOauthJWT { .. } => AuthMethod::AccessToken,
+            Sso { .. } => AuthMethod::Browser,
+            Pat { .. } => AuthMethod::PersonalAccessToken,
+            WorkloadIdentity { .. } => AuthMethod::WorkloadIdentityFederation,
+        }
+    }
+
     fn apply(
         self: Box<Self>,
         mut builder: DatabaseBuilder,

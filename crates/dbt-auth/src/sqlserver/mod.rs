@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthWarningPrinter};
+use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthMethod, AuthWarningPrinter};
 
 use dbt_adbc::{Backend, database::Builder as DatabaseBuilder};
 use url::{Host, Url};
@@ -97,6 +97,16 @@ struct SQLServerAuthIR<'a> {
 }
 
 impl<'a> AuthArgsIR for SQLServerAuthIR<'a> {
+    fn auth_method(&self) -> AuthMethod {
+        use SQLServerAuthType::*;
+        match &self.auth {
+            ActiveDirectoryServicePrincipal { .. } => AuthMethod::OAuthClientCredentials,
+            ActiveDirectoryAccessToken { .. } => AuthMethod::AccessToken,
+            ActiveDirectoryPassword { .. } => AuthMethod::Password,
+            ActiveDirectoryEnvironment => AuthMethod::Ambient,
+        }
+    }
+
     fn apply(
         self: Box<Self>,
         mut builder: DatabaseBuilder,

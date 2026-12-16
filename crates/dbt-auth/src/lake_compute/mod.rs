@@ -1,4 +1,4 @@
-use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthWarningPrinter};
+use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthMethod, AuthWarningPrinter};
 use database::Builder as DatabaseBuilder;
 
 use dbt_adbc::{Backend, database, lake_compute};
@@ -28,6 +28,15 @@ struct LakeComputeAuthIR<'a> {
 }
 
 impl<'a> AuthArgsIR for LakeComputeAuthIR<'a> {
+    fn auth_method(&self) -> AuthMethod {
+        use LakeComputeAuthType::*;
+        match &self.auth {
+            Token { .. } | Fivetran { .. } => AuthMethod::AccessToken,
+            ApiKey { .. } => AuthMethod::PersonalAccessToken,
+            OktaBrowser { .. } => AuthMethod::Browser,
+        }
+    }
+
     fn apply(
         self: Box<Self>,
         mut builder: DatabaseBuilder,

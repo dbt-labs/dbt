@@ -1,6 +1,8 @@
 use std::fs;
 
-use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthWarningPrinter, PrivateKeySource};
+use crate::{
+    AdapterConfig, Auth, AuthArgsIR, AuthError, AuthMethod, AuthWarningPrinter, PrivateKeySource,
+};
 use database::Builder as DatabaseBuilder;
 
 use dbt_adbc::salesforce::auth_type;
@@ -39,6 +41,14 @@ struct SalesforceAuthIR<'a> {
 }
 
 impl<'a> AuthArgsIR for SalesforceAuthIR<'a> {
+    fn auth_method(&self) -> AuthMethod {
+        use SalesforceAuthType::*;
+        match &self.auth {
+            JwtBearer { .. } => AuthMethod::KeyPair,
+            UsernamePassword { .. } => AuthMethod::Password,
+        }
+    }
+
     fn apply(
         self: Box<Self>,
         mut builder: DatabaseBuilder,
