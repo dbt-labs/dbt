@@ -125,23 +125,8 @@ class PartialParsing:
                     changed_or_deleted_macro_file = True
                 deleted.append(file_id)
 
-        changed = []
-        changed_schema_files = []
-        unchanged = []
-        for file_id in common:
-            if self.saved_files[file_id].checksum == self.new_files[file_id].checksum:
-                unchanged.append(file_id)
-            else:
-                # separate out changed schema files
-                if self.saved_files[file_id].parse_file_type == ParseFileType.Schema:
-                    sf = self.saved_files[file_id]
-                    if type(sf).__name__ != "SchemaSourceFile":
-                        raise DbtInternalError(f"Serialization failure for {file_id}")
-                    changed_schema_files.append(file_id)
-                else:
-                    if self.saved_files[file_id].parse_file_type in mg_files:
-                        changed_or_deleted_macro_file = True
-                    changed.append(file_id)
+        changed, changed_schema_files, unchanged, macro_changed = self.diff_common_files(common)
+        changed_or_deleted_macro_file |= macro_changed
 
         # handle changed env_vars for non-schema-files
         for file_id in self.env_vars_changed_source_files:
@@ -174,6 +159,79 @@ class PartialParsing:
         else:
             fire_event(event)
         self.file_diff = file_diff
+
+    # Classify files present in both manifests as changed, changed schema,
+    # or unchanged. Returns the three lists and whether a macro file changed.
+    def diff_common_files(self, common):
+        changed, changed_schema_files, unchanged = [], [], []
+        macro_changed = False
+        for file_id in common:
+            saved_file = self.saved_files[file_id]
+            if saved_file.checksum != self.new_files[file_id].checksum:
+                if saved_file.parse_file_type == ParseFileType.Schema:
+                    if type(saved_file).__name__ != "SchemaSourceFile":
+                        raise DbtInternalError(f"Serialization failure for {file_id}")
+                    changed_schema_files.append(file_id)
+                    continue
+            elif not self.handle_whitespace_only_edit(file_id):
+                # Checksums are over whitespace-normalized contents, so a
+                # whitespace-only edit also lands here and is re-parsed as
+                # needed so the carried manifest matches a full parse.
+                unchanged.append(file_id)
+                continue
+            macro_changed = macro_changed or saved_file.parse_file_type in mg_files
+            changed.append(file_id)
+        return changed, changed_schema_files, unchanged, macro_changed
+
+    # A file whose normalized checksum matches may still differ from the
+    # saved manifest in whitespace. Stored text that no longer matches the
+    # current contents means the carried node or macro is stale (raw_code,
+    # and anything derived from it such as unrendered_config), so the file
+    # must be re-parsed. Only files whose whitespace actually changed pay
+    # for this. For macro and snapshot files the stored text is extracted
+    # from the file, so staleness is detectable because it no longer
+    # appears in the current contents.
+    def handle_whitespace_only_edit(self, file_id) -> bool:
+        saved_file = self.saved_files[file_id]
+        contents = getattr(self.new_files[file_id], "contents", None)
+        if contents is None or not isinstance(saved_file, SourceFile):
+            return False
+        file_type = saved_file.parse_file_type
+        if file_type in (ParseFileType.Model, ParseFileType.Analysis, ParseFileType.SingularTest):
+            return self.has_stale_raw_code(saved_file, "nodes", contents, exact=True)
+        if file_type == ParseFileType.Function:
+            return self.has_stale_raw_code(saved_file, "functions", contents, exact=True)
+        if file_type == ParseFileType.Snapshot:
+            return self.has_stale_raw_code(saved_file, "nodes", contents, exact=False)
+        if file_type in mg_files:
+            return self.has_stale_macro_sql(saved_file, contents)
+        return False
+
+    # Saved resources for a file, including disabled ones from the same file.
+    def saved_resources(self, file_id, unique_ids, collection_name):
+        collection = getattr(self.saved_manifest, collection_name)
+        for unique_id in unique_ids:
+            if unique_id in collection:
+                yield collection[unique_id]
+            yield from (
+                node
+                for node in self.saved_manifest.disabled.get(unique_id, [])
+                if node.file_id == file_id
+            )
+
+    def has_stale_raw_code(self, saved_file, collection_name, contents, exact) -> bool:
+        unique_ids = getattr(saved_file, collection_name)
+        return any(
+            resource.raw_code != contents if exact else resource.raw_code not in contents
+            for resource in self.saved_resources(saved_file.file_id, unique_ids, collection_name)
+        )
+
+    def has_stale_macro_sql(self, saved_file, contents) -> bool:
+        return any(
+            macro.macro_sql not in contents
+            for unique_id in saved_file.macros
+            if (macro := self.saved_manifest.macros.get(unique_id)) is not None
+        )
 
     # generate the list of files that need parsing
     # uses self.manifest.files generated by 'read_files'

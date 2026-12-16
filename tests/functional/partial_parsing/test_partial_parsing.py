@@ -1012,3 +1012,50 @@ class TestExplicitDefaultProfileAndTarget:
         run_dbt(["parse"])
         run_dbt(["parse", "--target", "default"], callbacks=[event_catcher.catch])
         assert len(event_catcher.caught_events) == 0
+
+
+class TestWhitespaceOnlyEdit:
+    # #17519: a whitespace-only edit must not leave stale raw_code or
+    # macro_sql in the partial-parse manifest.
+    @pytest.fixture(scope="class")
+    def models(self):
+        return {"model_one.sql": "select 1 as id"}
+
+    @pytest.fixture(scope="class")
+    def macros(self):
+        return {"my_macro.sql": "{% macro my_macro() %}select 1{% endmacro %}"}
+
+    def test_whitespace_only_edit(self, project):
+        run_dbt(["parse"])
+
+        # Model only: the path #17519 is about.
+        write_file("select  1\n    as id", project.project_root, "models", "model_one.sql")
+        manifest = run_dbt(["--partial-parse", "parse"])
+        assert manifest.nodes["model.test.model_one"].raw_code == "select  1\n    as id"
+
+        write_file(
+            "{% macro my_macro() %}select  1{% endmacro %}",
+            project.project_root,
+            "macros",
+            "my_macro.sql",
+        )
+        manifest = run_dbt(["--partial-parse", "parse"])
+        assert (
+            manifest.macros["macro.test.my_macro"].macro_sql
+            == "{% macro my_macro() %}select  1{% endmacro %}"
+        )
+
+        # Nothing changed: still matches, no stale text comes back.
+        manifest = run_dbt(["--partial-parse", "parse"])
+        assert manifest.nodes["model.test.model_one"].raw_code == "select  1\n    as id"
+
+        # Partial parse output matches full parse output for the same files.
+        full_manifest = run_dbt(["--no-partial-parse", "parse"])
+        assert (
+            manifest.nodes["model.test.model_one"].raw_code
+            == full_manifest.nodes["model.test.model_one"].raw_code
+        )
+        assert (
+            manifest.macros["macro.test.my_macro"].macro_sql
+            == full_manifest.macros["macro.test.my_macro"].macro_sql
+        )

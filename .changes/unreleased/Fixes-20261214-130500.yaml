@@ -1,0 +1,7 @@
+kind: Fixes
+body: 'Partial parsing no longer leaves stale `raw_code` in the manifest after a
+  whitespace-only edit, so `state:modified` stops selecting unchanged models'
+time: 2026-12-14T13:05:00.000000-05:00
+custom:
+    Author: ksaiharshavinay
+    Issue: "17519"
