@@ -1,0 +1,6 @@
+kind: Fixes
+body: Ignore the user's git `column.ui` setting when listing package tags, so `dbt deps` works with `column.ui = always`
+time: 2026-12-10T02:23:21.7334194-06:00
+custom:
+    Author: Bishesh-Shahi
+    Issue: "10381"
