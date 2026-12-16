@@ -1,0 +1,7 @@
+kind: Fixes
+body: '[ClickHouse] Batched generic tests (`--batch-tests`) no longer fail with `ILLEGAL_AGGREGATION`.'
+time: 2026-12-16T16:31:05.229191+01:00
+custom:
+    author: koletzilla
+    issue: ""
+    project: dbt-core
