@@ -34,6 +34,7 @@ def _flags(**overrides):
         "VARS": None,
         "WRITE_JSON": True,
         "USE_COLORS": False,
+        "SEND_ANONYMOUS_USAGE_STATS": True,
     }
     base.update(overrides)
     return SimpleNamespace(**base)
@@ -208,6 +209,20 @@ class TestBuildArgv:
             assert argv[i + 1] == pair[1]
         i = argv.index("--vars")
         assert "k" in argv[i + 1] and "v" in argv[i + 1]
+
+    def test_forwards_anonymous_usage_stats_opt_out(self):
+        """dbt-core strips DBT_ENGINE_SEND_ANONYMOUS_USAGE_STATS from the
+        subprocess environment, so an opt-out only reaches the subprocess if
+        it is passed as an argument."""
+        argv = _build_argv(_flags(SEND_ANONYMOUS_USAGE_STATS=False))
+        assert "--no-send-anonymous-usage-stats" in argv
+
+    def test_does_not_forward_anonymous_usage_stats_opt_in(self):
+        """The subprocess already defaults to sending stats, and it cannot tell
+        an explicit --send-anonymous-usage-stats from that default, so there is
+        nothing to forward when the user has not opted out."""
+        argv = _build_argv(_flags(SEND_ANONYMOUS_USAGE_STATS=True))
+        assert not [arg for arg in argv if "send-anonymous-usage-stats" in arg]
 
     def test_forwards_log_format_otel(self):
         """--log-format otel is always forwarded (not user-configurable) so

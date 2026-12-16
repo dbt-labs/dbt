@@ -230,6 +230,15 @@ def _build_argv(flags, target_path_override: Optional[str] = None) -> List[str]:
       --project-dir, --profiles-dir, --profile, --target,
       --target-path, --vars, --packages-install-path
 
+    Also forwards --no-send-anonymous-usage-stats when the user has opted out
+    of tracking. dbt-core resolves that opt-out from the CLI, the environment
+    and profiles.yml, then strips the engine's own environment variables
+    before spawning, so an opt-out has to be passed explicitly or the
+    subprocess would fall back to its default and send telemetry. Only the
+    negative form is forwarded: the engine cannot tell an explicit
+    --send-anonymous-usage-stats from its own default, so passing it would not
+    opt anyone in who isn't already.
+
     Also always forwards --log-format otel so the subprocess emits
     newline-delimited otel-shaped JSON (self-describing LogRecord/SpanStart/
     SpanEnd records) on stdout/stderr instead of human-formatted text. This is
@@ -286,6 +295,13 @@ def _build_argv(flags, target_path_override: Optional[str] = None) -> List[str]:
     cli_vars = getattr(flags, "VARS", None)
     if cli_vars:
         forwarded += ["--vars", _serialize_vars(cli_vars)]
+
+    # flags.SEND_ANONYMOUS_USAGE_STATS is already resolved from the CLI, the
+    # environment, the project/profile flags and DO_NOT_TRACK, so an opt-out
+    # here covers every way the user can express one.
+    send_anonymous_usage_stats = getattr(flags, "SEND_ANONYMOUS_USAGE_STATS", True)
+    if send_anonymous_usage_stats is False:
+        forwarded += ["--no-send-anonymous-usage-stats"]
 
     # Forward dbt-core's invocation_id so fs telemetry shares the same trace.
     invocation_id = get_invocation_id()
