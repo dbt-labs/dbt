@@ -1,4 +1,4 @@
-use crate::{AdapterConfig, Auth, AuthError, AuthWarningPrinter, auth_configure_pipeline};
+use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthMethod, AuthWarningPrinter};
 use database::Builder as DatabaseBuilder;
 use dbt_adbc::bigquery::auth_type;
 use dbt_adbc::{Backend, bigquery, database};
@@ -34,7 +34,7 @@ impl BigqueryAuth {
     }
 }
 
-enum BigqueryAuthIR<'a> {
+enum BigqueryAuthType<'a> {
     /// Interactive `gcloud` login flow (driver default auth).
     Oauth,
     /// Service account credentials loaded from a JSON file path.
@@ -59,17 +59,32 @@ enum BigqueryAuthIR<'a> {
     },
 }
 
-impl<'a> BigqueryAuthIR<'a> {
-    pub fn apply(
-        self,
+struct BigqueryAuthIR<'a> {
+    pub auth: BigqueryAuthType<'a>,
+}
+
+impl<'a> AuthArgsIR for BigqueryAuthIR<'a> {
+    fn auth_method(&self) -> AuthMethod {
+        use BigqueryAuthType::*;
+        match &self.auth {
+            Oauth => AuthMethod::Ambient,
+            ServiceAccount { .. } | ServiceAccountJson { .. } => AuthMethod::ServiceAccount,
+            OauthSecretsRefresh { .. } => AuthMethod::OAuthRefreshToken,
+            OauthSecretsTemporary { .. } => AuthMethod::AccessToken,
+            ExternalOauthWif { .. } => AuthMethod::WorkloadIdentityFederation,
+        }
+    }
+
+    fn apply(
+        self: Box<Self>,
         mut builder: DatabaseBuilder,
         _warning_printer: &dyn AuthWarningPrinter,
     ) -> Result<DatabaseBuilder, AuthError> {
-        match self {
-            Self::Oauth => {
+        match self.auth {
+            BigqueryAuthType::Oauth => {
                 builder.with_named_option(bigquery::AUTH_TYPE, auth_type::DEFAULT)?;
             }
-            Self::ServiceAccount { keyfile } => {
+            BigqueryAuthType::ServiceAccount { keyfile } => {
                 let expanded_path = normalize(Path::new(keyfile));
                 if expanded_path.exists() {
                     builder
@@ -84,13 +99,13 @@ impl<'a> BigqueryAuthIR<'a> {
                     )));
                 }
             }
-            Self::ServiceAccountJson { keyfile_json } => {
+            BigqueryAuthType::ServiceAccountJson { keyfile_json } => {
                 let keyfile_json_string = keyfile_json_to_credential_string(keyfile_json)?;
                 builder
                     .with_named_option(bigquery::AUTH_TYPE, auth_type::JSON_CREDENTIAL_STRING)?;
                 builder.with_named_option(bigquery::AUTH_CREDENTIALS, keyfile_json_string)?;
             }
-            Self::OauthSecretsRefresh {
+            BigqueryAuthType::OauthSecretsRefresh {
                 refresh_token,
                 client_id,
                 client_secret,
@@ -102,12 +117,12 @@ impl<'a> BigqueryAuthIR<'a> {
                 builder.with_named_option(bigquery::AUTH_REFRESH_TOKEN, refresh_token)?;
                 builder.with_named_option(bigquery::AUTH_ACCESS_TOKEN_ENDPOINT, token_uri)?;
             }
-            Self::OauthSecretsTemporary { access_token } => {
+            BigqueryAuthType::OauthSecretsTemporary { access_token } => {
                 builder
                     .with_named_option(bigquery::AUTH_TYPE, auth_type::TEMPORARY_ACCESS_TOKEN)?;
                 builder.with_named_option(bigquery::AUTH_ACCESS_TOKEN, access_token)?;
             }
-            Self::ExternalOauthWif {
+            BigqueryAuthType::ExternalOauthWif {
                 workload_pool_provider_path,
                 service_account_impersonation_url,
                 request_url,
@@ -180,36 +195,36 @@ impl HostEndpoint {
 fn parse_auth<'a>(
     config: &'a AdapterConfig,
     _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<BigqueryAuthIR<'a>, AuthError> {
+) -> Result<BigqueryAuthType<'a>, AuthError> {
     let method = config
         .get_str("method")
         .ok_or_else(|| AuthError::config("Missing required 'method' field in BigQuery config"))?;
 
     match method {
-        "oauth" => Ok(BigqueryAuthIR::Oauth),
+        "oauth" => Ok(BigqueryAuthType::Oauth),
         "service-account" => {
             let keyfile = config.get_str("keyfile").ok_or_else(|| {
                 AuthError::config("Missing required field 'keyfile' for method 'service-account'")
             })?;
-            Ok(BigqueryAuthIR::ServiceAccount { keyfile })
+            Ok(BigqueryAuthType::ServiceAccount { keyfile })
         }
         "service-account-json" => {
             let keyfile_json = config.require("keyfile_json")?;
-            Ok(BigqueryAuthIR::ServiceAccountJson { keyfile_json })
+            Ok(BigqueryAuthType::ServiceAccountJson { keyfile_json })
         }
         "oauth-secrets" => {
             if let Some(refresh_token) = config.get_str("refresh_token") {
                 let client_id = config.require_str("client_id")?;
                 let client_secret = config.require_str("client_secret")?;
                 let token_uri = config.require_str("token_uri")?;
-                Ok(BigqueryAuthIR::OauthSecretsRefresh {
+                Ok(BigqueryAuthType::OauthSecretsRefresh {
                     refresh_token,
                     client_id,
                     client_secret,
                     token_uri,
                 })
             } else if let Some(access_token) = config.get_str("token") {
-                Ok(BigqueryAuthIR::OauthSecretsTemporary { access_token })
+                Ok(BigqueryAuthType::OauthSecretsTemporary { access_token })
             } else {
                 Err(AuthError::config(
                     "For method 'oauth-secrets', either 'refresh_token', 'client_secret', ... or 'token' must be provided",
@@ -258,7 +273,7 @@ fn parse_auth<'a>(
                     AuthError::config("Missing required key in token_endpoint: 'request_data'")
                 })?;
 
-            Ok(BigqueryAuthIR::ExternalOauthWif {
+            Ok(BigqueryAuthType::ExternalOauthWif {
                 workload_pool_provider_path,
                 service_account_impersonation_url,
                 request_url,
@@ -334,54 +349,6 @@ fn resolve_impersonate_scopes(config: &AdapterConfig) -> String {
     scopes
 }
 
-fn apply_connection_args(
-    config: &AdapterConfig,
-    mut builder: DatabaseBuilder,
-    warning_printer: &dyn AuthWarningPrinter,
-) -> Result<DatabaseBuilder, AuthError> {
-    if let Some(project_id) = project_id(config)? {
-        builder.with_named_option(bigquery::PROJECT_ID, project_id)?;
-    }
-
-    if let Some(quota_project) = config.get_string("quota_project") {
-        builder.with_named_option(bigquery::AUTH_QUOTA_PROJECT, quota_project.into_owned())?;
-    }
-
-    let dataset_id = dataset_id(config)?;
-    builder.with_named_option(bigquery::DATASET_ID, dataset_id)?;
-
-    if let Some(raw) = config.get_str("api_endpoint") {
-        let endpoint = HostEndpoint::parse("api_endpoint", raw)?;
-        if !raw.ends_with('/') {
-            warning_printer.warn(&format!(
-                "'api_endpoint' is missing a trailing '/', which dbt appends automatically. We suggest setting it to '{raw}/' instead."
-            ));
-        }
-        builder.with_named_option(bigquery::API_ENDPOINT, endpoint.url())?;
-    }
-
-    if let Some(raw) = config.get_str("storage_read_api_endpoint") {
-        let endpoint = HostEndpoint::parse("storage_read_api_endpoint", raw)?;
-        builder.with_named_option(bigquery::STORAGE_READ_API_ENDPOINT, endpoint.host_port())?;
-    }
-
-    if let Some(location) = config.get_str("location") {
-        builder.with_named_option(bigquery::LOCATION, location)?;
-    }
-
-    if let Some(impersonate_principal) = config.get_str("impersonate_service_account") {
-        builder.with_named_option(
-            bigquery::IMPERSONATE_TARGET_PRINCIPAL,
-            impersonate_principal,
-        )?;
-    }
-
-    let scopes = resolve_impersonate_scopes(config);
-    builder.with_named_option(bigquery::IMPERSONATE_SCOPES, scopes)?;
-
-    Ok(builder)
-}
-
 fn keyfile_json_to_credential_string(keyfile_json: &YmlValue) -> Result<String, AuthError> {
     let keyfile_yaml = match keyfile_json {
         YmlValue::Mapping(_, _) => keyfile_json.clone(),
@@ -428,8 +395,64 @@ impl Auth for BigqueryAuth {
         Backend::BigQuery
     }
 
-    fn configure(&self, config: &AdapterConfig) -> Result<database::Builder, AuthError> {
-        auth_configure_pipeline!(self, &config, parse_auth, apply_connection_args)
+    fn parse_auth<'a>(
+        &self,
+        config: &'a AdapterConfig,
+    ) -> Result<Box<dyn AuthArgsIR + 'a>, AuthError> {
+        let auth = parse_auth(config, self.warning_printer.as_ref())?;
+        Ok(Box::new(BigqueryAuthIR { auth }))
+    }
+
+    fn warning_printer(&self) -> &dyn AuthWarningPrinter {
+        self.warning_printer.as_ref()
+    }
+
+    fn apply_connection_args(
+        &self,
+        config: &AdapterConfig,
+        mut builder: DatabaseBuilder,
+    ) -> Result<DatabaseBuilder, AuthError> {
+        if let Some(project_id) = project_id(config)? {
+            builder.with_named_option(bigquery::PROJECT_ID, project_id)?;
+        }
+
+        if let Some(quota_project) = config.get_string("quota_project") {
+            builder.with_named_option(bigquery::AUTH_QUOTA_PROJECT, quota_project.into_owned())?;
+        }
+
+        let dataset_id = dataset_id(config)?;
+        builder.with_named_option(bigquery::DATASET_ID, dataset_id)?;
+
+        if let Some(raw) = config.get_str("api_endpoint") {
+            let endpoint = HostEndpoint::parse("api_endpoint", raw)?;
+            if !raw.ends_with('/') {
+                self.warning_printer().warn(&format!(
+                    "'api_endpoint' is missing a trailing '/', which dbt appends automatically. We suggest setting it to '{raw}/' instead."
+                ));
+            }
+            builder.with_named_option(bigquery::API_ENDPOINT, endpoint.url())?;
+        }
+
+        if let Some(raw) = config.get_str("storage_read_api_endpoint") {
+            let endpoint = HostEndpoint::parse("storage_read_api_endpoint", raw)?;
+            builder.with_named_option(bigquery::STORAGE_READ_API_ENDPOINT, endpoint.host_port())?;
+        }
+
+        if let Some(location) = config.get_str("location") {
+            builder.with_named_option(bigquery::LOCATION, location)?;
+        }
+
+        if let Some(impersonate_principal) = config.get_str("impersonate_service_account") {
+            builder.with_named_option(
+                bigquery::IMPERSONATE_TARGET_PRINCIPAL,
+                impersonate_principal,
+            )?;
+        }
+
+        let scopes = resolve_impersonate_scopes(config);
+        builder.with_named_option(bigquery::IMPERSONATE_SCOPES, scopes)?;
+
+        Ok(builder)
     }
 }
 

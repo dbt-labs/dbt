@@ -28,6 +28,7 @@ use dbt_jinja_utils::{
     jinja_environment::JinjaEnv,
     phases::{build_compile_base_ctx, run::build_run_node_ctx},
 };
+use dbt_schemas::jinja_node::LazyNodeContext;
 use dbt_schemas::schemas::telemetry::{ExecutionPhase, PhaseExecuted};
 use dbt_schemas::schemas::{
     DbtModel, DbtSource, FreshnessNodeRef, FreshnessResultsArtifact, FreshnessResultsMetadata,
@@ -35,6 +36,7 @@ use dbt_schemas::schemas::{
     common::{FreshnessDefinition, FreshnessPeriod, FreshnessRules, FreshnessStatus},
     is_freshness_node,
     relations::base::BaseRelation,
+    serialization_utils::SerializationMode,
 };
 use dbt_schemas::state::ResolverState;
 use dbt_tasks_core::PreTaskRunData;
@@ -1389,6 +1391,9 @@ fn build_result_nodes(
 /// variant attaches the resolved node so that macros like elementary's
 /// `upload_source_freshness` can access `result.node.unique_id` and other node
 /// fields. Do not drop `node: Some(..)`.
+///
+/// Serde skips `node`. Pass the rows through [`freshness_context_results_to_value`] to give
+/// them to a hook: `Value::from_serialize` on them gives results with no `node`.
 pub fn freshness_results_to_context(
     resolver_state: &ResolverState,
     results: &BTreeMap<String, FreshnessResult>,
@@ -1417,6 +1422,35 @@ pub fn freshness_results_to_context(
             }
         })
         .collect()
+}
+
+/// Builds the `results` value of one `on_run_end` hook from the context results.
+///
+/// Call it once per hook, so each hook gets its own node objects. `node` is a view over the
+/// node: a field serializes, with null fields kept, only when a hook reads it.
+pub fn freshness_context_results_to_value(results: &[FreshnessResultsNode]) -> Value {
+    Value::from(
+        results
+            .iter()
+            .map(|result| {
+                let base = Value::from_serialize(result);
+                let node = result.node.as_ref().map(|node| {
+                    Value::from_object(LazyNodeContext::from_node(
+                        Arc::clone(node),
+                        SerializationMode::KeepNone,
+                    ))
+                });
+                // `node` is not serialized. Append it after the serialized fields, so a result's
+                // keys stay in struct order.
+                base.try_iter()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|key| base.get_item(&key).ok().map(|value| (key, value)))
+                    .chain(node.map(|node| (Value::from("node"), node)))
+                    .collect::<Value>()
+            })
+            .collect::<Vec<_>>(),
+    )
 }
 
 /// Builds the `sources.json` artifact. Kept separate from the write so callers can

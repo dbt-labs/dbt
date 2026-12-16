@@ -2253,3 +2253,93 @@ fn snowflake_semi_structured_object_renders_as_object() {
     assert_eq!(Struct(None).to_string(DuckDB), "STRUCT");
     assert_eq!(Struct(None).to_string(Bigquery), "STRUCT");
 }
+
+#[test]
+fn duckdb_family_parses_struct_fields_fixed_arrays_and_timestamp_us() {
+    for backend in [DuckDB, LakeCompute, MotherDuck] {
+        let (sql_type, _) = SqlType::parse(backend, "STRUCT(a INTEGER, b VARCHAR[])[]").unwrap();
+        let Array(Some(element)) = sql_type else {
+            panic!("expected a list, got {sql_type:?}");
+        };
+        let Struct(Some(fields)) = *element else {
+            panic!("expected a struct with fields, got {element:?}");
+        };
+        let names: Vec<_> = fields
+            .iter()
+            .map(|field| field.name.display(backend).to_string())
+            .collect();
+        assert_eq!(names, ["a", "b"]);
+        assert!(matches!(fields[1].sql_type, Array(Some(_))));
+        assert_eq!(
+            SqlType::parse(backend, "STRUCT(a INTEGER, b VARCHAR[])[]")
+                .unwrap()
+                .0
+                .to_string(Bigquery),
+            "ARRAY<STRUCT<a INT64, b ARRAY<STRING>>>"
+        );
+        assert_eq!(
+            SqlType::parse(backend, "INTEGER[3]")
+                .unwrap()
+                .0
+                .to_string(Bigquery),
+            "ARRAY<INT64>"
+        );
+        assert_eq!(
+            SqlType::parse(backend, "MAP(VARCHAR, INTEGER[2])")
+                .unwrap()
+                .0
+                .to_string(backend),
+            "MAP(VARCHAR, INT[])"
+        );
+        assert!(matches!(
+            SqlType::parse(backend, "TIMESTAMP_US").unwrap().0,
+            Timestamp {
+                precision: Some(6),
+                time_zone_spec: TimeZoneSpec::Without,
+            }
+        ));
+    }
+}
+
+#[test]
+fn struct_field_names_requote_and_quote_target_keywords() {
+    let (sql_type, _) = SqlType::parse(DuckDB, r#"STRUCT("name" VARCHAR, plain INTEGER)"#).unwrap();
+    assert_eq!(
+        sql_type.to_string(Bigquery),
+        "STRUCT<`name` STRING, plain INT64>"
+    );
+    assert_eq!(
+        sql_type.to_string(DuckDB),
+        r#"STRUCT("name" VARCHAR, plain INT)"#
+    );
+
+    let (sql_type, _) = SqlType::parse(Bigquery, "STRUCT<`name` STRING>").unwrap();
+    assert_eq!(sql_type.to_string(Bigquery), "STRUCT<`name` STRING>");
+    assert_eq!(sql_type.to_string(DuckDB), r#"STRUCT("name" VARCHAR)"#);
+
+    // Escaped double quotes inside DuckDB quoted struct field names unescape cleanly.
+    let (escaped, _) = SqlType::parse(DuckDB, r#"STRUCT("a""b" VARCHAR)"#).unwrap();
+    assert_eq!(escaped.to_string(Bigquery), r#"STRUCT<`a"b` STRING>"#);
+    assert_eq!(escaped.to_string(DuckDB), r#"STRUCT("a""b" VARCHAR)"#);
+
+    // Plain identifiers that are reserved keywords in the target dialect get quoted.
+    let (bq_keywords, _) = SqlType::parse(
+        DuckDB,
+        "STRUCT(define VARCHAR, unnest INTEGER, match_recognize BOOLEAN)",
+    )
+    .unwrap();
+    assert_eq!(
+        bq_keywords.to_string(Bigquery),
+        "STRUCT<`define` STRING, `unnest` INT64, `match_recognize` BOOL>"
+    );
+
+    let (duckdb_keywords, _) = SqlType::parse(
+        Bigquery,
+        "STRUCT<describe STRING, summarize INT64, map BOOL>",
+    )
+    .unwrap();
+    assert_eq!(
+        duckdb_keywords.to_string(DuckDB),
+        r#"STRUCT("describe" VARCHAR, "summarize" BIGINT, "map" BOOLEAN)"#
+    );
+}

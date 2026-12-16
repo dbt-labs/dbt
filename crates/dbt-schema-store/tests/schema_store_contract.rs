@@ -8,7 +8,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use dbt_schema_store::{LocalSchemaEntry, store::LookupEntry};
 
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use dbt_schema_store::{CanonicalFqn, SchemaStoreTrait, store::SchemaStore};
+use dbt_schema_store::{CanonicalFqn, SchemaOwner, SchemaStoreTrait, store::SchemaStore};
 use dbt_sql_base::Ident;
 use tempfile::TempDir;
 
@@ -706,20 +706,16 @@ fn first_column(store: &SchemaStore, c: &CanonicalFqn) -> Option<String> {
         .map(|entry| entry.inner().field(0).name().clone())
 }
 
-/// A store that is kept between compiles is given the YAML columns of its
-/// local nodes again. It then answers with them as they are now. Which nodes
-/// are local is fixed when the store is made: a schema for a node that is not
-/// local in the store is left out.
+/// A store that is kept between compiles is given its local nodes again, with
+/// their YAML columns. It then answers with the columns as they are now.
 #[test]
-fn refresh_local_schemas_replaces_the_yaml_columns() {
+fn set_local_nodes_replaces_the_yaml_columns() {
     let dir = TempDir::new().unwrap();
     let local = cfqn("db", "s", "orders");
     let local_uid = "model.pkg.orders";
-    let selected = cfqn("db", "s", "customers");
-    let selected_uid = "model.pkg.customers";
     let store = SchemaStore::new(
         dir.path().to_path_buf(),
-        HashMap::from([(selected.clone(), selected_uid.to_string())]),
+        HashMap::new(),
         HashMap::new(),
         HashMap::from([(local.clone(), local_uid.to_string())]),
         vec![local_entry(&local, local_uid, "v1")],
@@ -727,15 +723,156 @@ fn refresh_local_schemas_replaces_the_yaml_columns() {
     );
     let generation = store.changes_since(0).generation;
 
-    store.refresh_local_schemas(vec![
-        local_entry(&local, local_uid, "v2"),
-        local_entry(&selected, selected_uid, "v2"),
-    ]);
+    store.set_local_nodes(vec![local_entry(&local, local_uid, "v2")]);
 
     assert_eq!(first_column(&store, &local).as_deref(), Some("v2"));
-    assert_eq!(first_column(&store, &selected), None);
     // The change is in the log, so a copy of the store is brought up to date.
     assert_eq!(store.changes_since(generation).registered, vec![local]);
+}
+
+/// A node of the selection gets `schema_origin: local` after the store is
+/// made. The store then answers with its YAML columns, and not with the
+/// schema that its analysis registered. A later registration does not take
+/// their place.
+#[test]
+fn set_local_nodes_makes_a_selected_node_local() {
+    let dir = TempDir::new().unwrap();
+    let c = cfqn("db", "s", "orders");
+    let uid = "model.pkg.orders";
+    let store = SchemaStore::new(
+        dir.path().to_path_buf(),
+        HashMap::from([(c.clone(), uid.to_string())]),
+        HashMap::new(),
+        HashMap::new(),
+        vec![],
+        HashMap::new(),
+    );
+    store
+        .register_schema(&c, None, make_schema("analyzed"), true)
+        .unwrap();
+    assert_eq!(store.local_relation_of(uid), None);
+    let generation = store.changes_since(0).generation;
+
+    store.set_local_nodes(vec![local_entry(&c, uid, "yaml")]);
+
+    assert_eq!(first_column(&store, &c).as_deref(), Some("yaml"));
+    assert_eq!(store.local_relation_of(uid), Some(c.clone()));
+    assert_eq!(
+        store
+            .get_schema_by_unique_id(uid)
+            .unwrap()
+            .inner()
+            .field(0)
+            .name(),
+        "yaml"
+    );
+    assert_eq!(store.changes_since(generation).registered, vec![c.clone()]);
+
+    store
+        .register_schema(&c, None, make_schema("analyzed again"), true)
+        .unwrap();
+    assert_eq!(first_column(&store, &c).as_deref(), Some("yaml"));
+}
+
+/// A node of the selection loses `schema_origin: local` after the store is
+/// made. Its analysis did not register a schema while the node was local, so
+/// the store has no schema for it until the analysis registers one. It does
+/// not answer with the YAML columns.
+#[test]
+fn set_local_nodes_makes_a_selected_node_not_local() {
+    let dir = TempDir::new().unwrap();
+    let c = cfqn("db", "s", "orders");
+    let uid = "model.pkg.orders";
+    let store = SchemaStore::new(
+        dir.path().to_path_buf(),
+        HashMap::from([(c.clone(), uid.to_string())]),
+        HashMap::new(),
+        HashMap::from([(c.clone(), uid.to_string())]),
+        vec![local_entry(&c, uid, "yaml")],
+        HashMap::new(),
+    );
+    assert_eq!(first_column(&store, &c).as_deref(), Some("yaml"));
+
+    store.set_local_nodes(vec![]);
+
+    assert_eq!(store.local_relation_of(uid), None);
+    assert!(!store.exists(&c), "the YAML columns must be gone");
+    assert_eq!(
+        store.schema_owner(&c),
+        Some(SchemaOwner::Current(uid.to_string()))
+    );
+
+    let generation = store.changes_since(0).generation;
+    store
+        .register_schema(&c, None, make_schema("analyzed"), true)
+        .unwrap();
+    assert_eq!(first_column(&store, &c).as_deref(), Some("analyzed"));
+    assert_eq!(store.changes_since(generation).registered, vec![c]);
+}
+
+/// A source gets `schema_origin: local` after the store is made, and loses it
+/// again. While it is local the store answers with its YAML columns. After
+/// that it answers with the schema that was fetched for it before.
+#[test]
+fn set_local_nodes_makes_a_frontier_node_local_and_back() {
+    let dir = TempDir::new().unwrap();
+    let c = cfqn("db", "s", "raw_orders");
+    let uid = "source.pkg.raw.orders";
+    let store = SchemaStore::new(
+        dir.path().to_path_buf(),
+        HashMap::new(),
+        HashMap::from([(c.clone(), uid.to_string())]),
+        HashMap::new(),
+        vec![],
+        HashMap::new(),
+    );
+    store
+        .register_schema(&c, None, make_schema("warehouse"), true)
+        .unwrap();
+
+    store.set_local_nodes(vec![local_entry(&c, uid, "yaml")]);
+    assert_eq!(first_column(&store, &c).as_deref(), Some("yaml"));
+
+    let generation = store.changes_since(0).generation;
+    store.set_local_nodes(vec![]);
+    assert_eq!(first_column(&store, &c).as_deref(), Some("warehouse"));
+    assert!(store.exists_by_unique_id(uid));
+    // The relation has another schema now, so it is in the log.
+    assert_eq!(store.changes_since(generation).registered, vec![c]);
+}
+
+/// A source that is local when the store is made is not in the frontier. When
+/// it loses `schema_origin: local` it is a node of the frontier: the store
+/// has no schema for it until one is fetched, and the schema that is fetched
+/// is the schema of the node.
+#[test]
+fn set_local_nodes_puts_a_node_that_was_only_local_in_the_frontier() {
+    let dir = TempDir::new().unwrap();
+    let c = cfqn("db", "s", "raw_orders");
+    let uid = "source.pkg.raw.orders";
+    let store = SchemaStore::new(
+        dir.path().to_path_buf(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::from([(c.clone(), uid.to_string())]),
+        vec![local_entry(&c, uid, "yaml")],
+        HashMap::new(),
+    );
+
+    store.set_local_nodes(vec![]);
+
+    assert!(!store.exists(&c), "the YAML columns must be gone");
+    assert!(!store.exists_by_unique_id(uid));
+
+    store
+        .register_schema(&c, None, make_schema("warehouse"), true)
+        .unwrap();
+    assert_eq!(first_column(&store, &c).as_deref(), Some("warehouse"));
+    assert!(store.exists_by_unique_id(uid));
+    assert_eq!(
+        store.schema_owner(&c),
+        Some(SchemaOwner::Current(uid.to_string()))
+    );
 }
 
 // ── delta writes: only dirty entries saved ────────────────────────────────────

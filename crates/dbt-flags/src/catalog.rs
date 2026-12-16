@@ -200,6 +200,53 @@ pub static WRITE_RENDER_TRACE: FlagDef = FlagDef {
     docs_url: None,
 };
 
+/// In `dbt pull`, sample a BigQuery relation that refuses an unfiltered query (it requires a
+/// partition filter) from a recent window on one of its time columns.
+pub static PULL_PARTITION_FILTER_RETRY: FlagDef = FlagDef {
+    name: "pull_partition_filter_retry",
+    description: "In dbt pull, sample a BigQuery relation that requires a partition filter from \
+                  a recent window on the first of its time columns that BigQuery accepts, capped \
+                  by the profile's maximum_bytes_billed.",
+    stage: Stage::Experimental,
+    default: false,
+    remote: Remote::Never,
+    aliases: &[],
+    legacy_env: &[],
+    tracking: None,
+    remove_by: None,
+    docs_url: None,
+};
+
+/// Whether `dbt pull` of an ingestion-time partitioned BigQuery table also fetches its
+/// `_PARTITIONTIME` (and, for daily partitioning, `_PARTITIONDATE`) pseudo-columns.
+pub static PULL_BIGQUERY_PARTITION_PSEUDO_COLUMNS: FlagDef = FlagDef {
+    name: "pull_bigquery_partition_pseudo_columns",
+    description: "Fetch _PARTITIONTIME / _PARTITIONDATE with dbt pull of an ingestion-time \
+                  partitioned BigQuery table.",
+    stage: Stage::Experimental,
+    default: false,
+    remote: Remote::Never,
+    aliases: &[],
+    legacy_env: &[],
+    tracking: None,
+    remove_by: None,
+    docs_url: None,
+};
+
+/// Retry a model materialization after an out-of-memory failure.
+pub static SIDECAR_RETRY_OUT_OF_MEMORY: FlagDef = FlagDef {
+    name: "sidecar_retry_out_of_memory",
+    description: "Retry a model materialization after an out-of-memory failure.",
+    stage: Stage::Experimental,
+    default: false,
+    remote: Remote::Default,
+    aliases: &[],
+    legacy_env: &[],
+    tracking: None,
+    remove_by: None,
+    docs_url: None,
+};
+
 /// Every flag declared in this crate.
 pub static ALL: &[&FlagDef] = &[
     &GIT_DEPS_FAST_PATH,
@@ -215,6 +262,9 @@ pub static ALL: &[&FlagDef] = &[
     &LOCAL_UNIT_TESTS,
     &LIST_UDFS,
     &WRITE_RENDER_TRACE,
+    &PULL_PARTITION_FILTER_RETRY,
+    &PULL_BIGQUERY_PARTITION_PSEUDO_COLUMNS,
+    &SIDECAR_RETRY_OUT_OF_MEMORY,
 ];
 
 #[cfg(test)]

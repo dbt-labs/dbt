@@ -297,6 +297,8 @@ pub async fn resolve_analyses(
                 relation_name: None,                // will be updated below
                 enabled: is_enabled,
                 extended_model: false,
+                has_cross_project_ref: false,
+                has_deferred_ref: false,
                 persist_docs: None,
                 materialized: DbtMaterialization::Analysis,
                 quoting: ResolvedQuoting::trues(),

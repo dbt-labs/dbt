@@ -1,4 +1,4 @@
-use crate::{AdapterConfig, Auth, AuthError, AuthWarningPrinter};
+use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthMethod, AuthWarningPrinter};
 use database::Builder as DatabaseBuilder;
 use dbt_yaml::Value;
 use std::borrow::Cow;
@@ -57,7 +57,7 @@ impl DatabricksAuthType {
 }
 
 #[derive(Debug)]
-enum DatabricksAuthIR<'a> {
+enum DatabricksCredential<'a> {
     OAuthM2M {
         client_id: &'a str,
         client_secret: &'a str,
@@ -82,14 +82,28 @@ enum DatabricksAuthIR<'a> {
     },
 }
 
-impl<'a> DatabricksAuthIR<'a> {
-    pub fn apply(
-        self,
+struct DatabricksAuthIR<'a> {
+    pub auth: DatabricksCredential<'a>,
+}
+
+impl<'a> AuthArgsIR for DatabricksAuthIR<'a> {
+    fn auth_method(&self) -> AuthMethod {
+        use DatabricksCredential::*;
+        match &self.auth {
+            OAuthM2M { .. } | AzureClientSecret { .. } => AuthMethod::OAuthClientCredentials,
+            ExternalBrowserOAuth { .. } => AuthMethod::Browser,
+            Token { .. } => AuthMethod::PersonalAccessToken,
+            EnvOIDC { .. } | FileOIDC { .. } => AuthMethod::WorkloadIdentityFederation,
+        }
+    }
+
+    fn apply(
+        self: Box<Self>,
         mut builder: DatabaseBuilder,
         _warning_printer: &dyn AuthWarningPrinter,
     ) -> Result<DatabaseBuilder, AuthError> {
-        match self {
-            Self::OAuthM2M {
+        match self.auth {
+            DatabricksCredential::OAuthM2M {
                 client_id,
                 client_secret,
             } => {
@@ -98,7 +112,7 @@ impl<'a> DatabricksAuthIR<'a> {
                 builder
                     .with_named_option(databricks::AUTH_TYPE, databricks::auth_type::OAUTH_M2M)?;
             }
-            Self::ExternalBrowserOAuth { client_id } => {
+            DatabricksCredential::ExternalBrowserOAuth { client_id } => {
                 if let Some(client_id) = client_id {
                     builder.with_named_option(databricks::CLIENT_ID, client_id)?;
                 }
@@ -107,7 +121,7 @@ impl<'a> DatabricksAuthIR<'a> {
                     databricks::auth_type::EXTERNAL_BROWSER,
                 )?;
             }
-            Self::AzureClientSecret {
+            DatabricksCredential::AzureClientSecret {
                 azure_client_id,
                 azure_client_secret,
             } => {
@@ -118,16 +132,16 @@ impl<'a> DatabricksAuthIR<'a> {
                     databricks::auth_type::AZURE_CLIENT_SECRET,
                 )?;
             }
-            Self::Token { token } => {
+            DatabricksCredential::Token { token } => {
                 builder.with_named_option(databricks::TOKEN, token)?;
                 builder.with_named_option(databricks::AUTH_TYPE, databricks::auth_type::PAT)?;
             }
-            Self::EnvOIDC { client_id } => {
+            DatabricksCredential::EnvOIDC { client_id } => {
                 builder
                     .with_named_option(databricks::AUTH_TYPE, databricks::auth_type::ENV_OIDC)?;
                 builder.with_named_option(databricks::OIDC_CLIENT_ID, client_id)?;
             }
-            Self::FileOIDC {
+            DatabricksCredential::FileOIDC {
                 client_id,
                 oidc_token_filepath,
             } => {
@@ -148,7 +162,7 @@ impl<'a> DatabricksAuthIR<'a> {
 fn parse_auth<'a>(
     config: &'a AdapterConfig,
     _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<DatabricksAuthIR<'a>, AuthError> {
+) -> Result<DatabricksCredential<'a>, AuthError> {
     // FIXME: dbt-databricks historically has allowed garbage in the auth_type field and only responds to
     // auth_type 'oauth'. Everything else means token
     match DatabricksAuthType::from_config(config) {
@@ -177,19 +191,19 @@ fn parse_auth<'a>(
             // with "access token is required when using auth type 'pat'".
             // https://app.notion.com/p/dbtlabs/Databricks-OAuth-for-Deployment-Environments-22bbb38ebda780dc9608ef05cfd757ff?source=copy_link
             if let Some(token) = config.get_str_non_empty("token") {
-                Ok(DatabricksAuthIR::Token { token })
+                Ok(DatabricksCredential::Token { token })
             } else if config.contains_key("azure_client_secret") {
-                Ok(DatabricksAuthIR::AzureClientSecret {
+                Ok(DatabricksCredential::AzureClientSecret {
                     azure_client_id: config.require_str("azure_client_id")?,
                     azure_client_secret: config.require_str("azure_client_secret")?,
                 })
             } else if config.contains_key("client_secret") {
-                Ok(DatabricksAuthIR::OAuthM2M {
+                Ok(DatabricksCredential::OAuthM2M {
                     client_id: config.require_str("client_id")?,
                     client_secret: config.require_str("client_secret")?,
                 })
             } else {
-                Ok(DatabricksAuthIR::ExternalBrowserOAuth {
+                Ok(DatabricksCredential::ExternalBrowserOAuth {
                     client_id: if config.contains_key("client_id") {
                         Some(config.require_str("client_id")?)
                     } else {
@@ -200,18 +214,18 @@ fn parse_auth<'a>(
         }
         Ok(DatabricksAuthType::EnvOIDC) => {
             if let Some(token) = config.get_str_non_empty("token") {
-                Ok(DatabricksAuthIR::Token { token })
+                Ok(DatabricksCredential::Token { token })
             } else {
-                Ok(DatabricksAuthIR::EnvOIDC {
+                Ok(DatabricksCredential::EnvOIDC {
                     client_id: config.require_str("client_id")?,
                 })
             }
         }
         Ok(DatabricksAuthType::FileOIDC) => {
             if let Some(token) = config.get_str_non_empty("token") {
-                Ok(DatabricksAuthIR::Token { token })
+                Ok(DatabricksCredential::Token { token })
             } else {
-                Ok(DatabricksAuthIR::FileOIDC {
+                Ok(DatabricksCredential::FileOIDC {
                     client_id: config.require_str("client_id")?,
                     // It's possible, though not recommended for this field to be provided
                     // as the environment variable DATABRICKS_OIDC_TOKEN_FILEPATH, or
@@ -225,63 +239,10 @@ fn parse_auth<'a>(
                 })
             }
         }
-        Ok(DatabricksAuthType::Token) | Err(_) => Ok(DatabricksAuthIR::Token {
+        Ok(DatabricksAuthType::Token) | Err(_) => Ok(DatabricksCredential::Token {
             token: config.require_str("token")?,
         }),
     }
-}
-
-fn apply_connection_args(
-    config: &AdapterConfig,
-    mut builder: DatabaseBuilder,
-    _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<DatabaseBuilder, AuthError> {
-    let http_path = resolve_http_path(config)?;
-
-    validate_config(config)?;
-
-    // all of the following options are required for any Databricks connection
-    builder.with_named_option(databricks::USER_AGENT, USER_AGENT_NAME)?;
-    builder.with_named_option(
-        databricks::HOST,
-        config.require_string("host")?.into_owned(),
-    )?;
-    builder.with_named_option(
-        databricks::SCHEMA,
-        config.require_string("schema")?.into_owned(),
-    )?;
-    builder.with_named_option(
-        databricks::CATALOG,
-        config.require_string("database")?.into_owned(),
-    )?;
-    builder.with_named_option(databricks::HTTP_PATH, http_path.into_owned())?;
-    apply_query_tag_defaults(config, &mut builder)?;
-
-    // `connect_timeout` (seconds) is the documented Databricks connection timeout. Pass it to the
-    // driver as a real connection-establishment deadline so a cold-starting warehouse has time to
-    // come up instead of failing once the driver's fixed retry budget is exhausted. Formatted as a
-    // Go duration string the driver parses (e.g. "600s").
-    if let Some(secs) = config.get("connect_timeout").and_then(|v| v.as_i64()) {
-        if secs <= 0 {
-            return Err(AuthError::config(format!(
-                "connect_timeout must be a positive number of seconds, got {secs}"
-            )));
-        }
-        builder.with_named_option(databricks::CONNECT_TIMEOUT, format!("{secs}s"))?;
-    }
-
-    // Azure SP: the tenant is a connection detail, not an auth credential, so it lives here
-    // rather than in the auth IR. Resolve it (explicit `azure_tenant_id`, else discover from
-    // the workspace) and pass it to the driver, which requires it.
-    if config.contains_key("azure_client_secret") {
-        let tenant_id = match config.get_str("azure_tenant_id") {
-            Some(tenant_id) => tenant_id.to_string(),
-            None => discover_azure_tenant_id(config.require_string("host")?.as_ref())?,
-        };
-        builder.with_named_option(databricks::AZURE_TENANT_ID, tenant_id)?;
-    }
-
-    Ok(builder)
 }
 
 fn apply_query_tag_defaults(
@@ -415,8 +376,69 @@ impl Auth for DatabricksAuth {
         Backend::Databricks
     }
 
-    fn configure(&self, config: &AdapterConfig) -> Result<database::Builder, AuthError> {
-        crate::auth_configure_pipeline!(self, &config, parse_auth, apply_connection_args)
+    fn parse_auth<'a>(
+        &self,
+        config: &'a AdapterConfig,
+    ) -> Result<Box<dyn AuthArgsIR + 'a>, AuthError> {
+        let auth = parse_auth(config, self.warning_printer.as_ref())?;
+        Ok(Box::new(DatabricksAuthIR { auth }))
+    }
+
+    fn warning_printer(&self) -> &dyn AuthWarningPrinter {
+        self.warning_printer.as_ref()
+    }
+
+    fn apply_connection_args(
+        &self,
+        config: &AdapterConfig,
+        mut builder: DatabaseBuilder,
+    ) -> Result<DatabaseBuilder, AuthError> {
+        let http_path = resolve_http_path(config)?;
+
+        validate_config(config)?;
+
+        // all of the following options are required for any Databricks connection
+        builder.with_named_option(databricks::USER_AGENT, USER_AGENT_NAME)?;
+        builder.with_named_option(
+            databricks::HOST,
+            config.require_string("host")?.into_owned(),
+        )?;
+        builder.with_named_option(
+            databricks::SCHEMA,
+            config.require_string("schema")?.into_owned(),
+        )?;
+        builder.with_named_option(
+            databricks::CATALOG,
+            config.require_string("database")?.into_owned(),
+        )?;
+        builder.with_named_option(databricks::HTTP_PATH, http_path.into_owned())?;
+        apply_query_tag_defaults(config, &mut builder)?;
+
+        // `connect_timeout` (seconds) is the documented Databricks connection timeout. Pass it to the
+        // driver as a real connection-establishment deadline so a cold-starting warehouse has time to
+        // come up instead of failing once the driver's fixed retry budget is exhausted. Formatted as a
+        // Go duration string the driver parses (e.g. "600s").
+        if let Some(secs) = config.get("connect_timeout").and_then(|v| v.as_i64()) {
+            if secs <= 0 {
+                return Err(AuthError::config(format!(
+                    "connect_timeout must be a positive number of seconds, got {secs}"
+                )));
+            }
+            builder.with_named_option(databricks::CONNECT_TIMEOUT, format!("{secs}s"))?;
+        }
+
+        // Azure SP: the tenant is a connection detail, not an auth credential, so it lives here
+        // rather than in the auth IR. Resolve it (explicit `azure_tenant_id`, else discover from
+        // the workspace) and pass it to the driver, which requires it.
+        if config.contains_key("azure_client_secret") {
+            let tenant_id = match config.get_str("azure_tenant_id") {
+                Some(tenant_id) => tenant_id.to_string(),
+                None => discover_azure_tenant_id(config.require_string("host")?.as_ref())?,
+            };
+            builder.with_named_option(databricks::AZURE_TENANT_ID, tenant_id)?;
+        }
+
+        Ok(builder)
     }
 }
 

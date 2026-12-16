@@ -155,16 +155,6 @@ impl Adapter {
         }
     }
 
-    /// This adapter, for an invocation that executes none of the SQL it renders. See
-    /// [`AdapterImpl::executing_no_sql`]. The parse-phase adapter is returned as it is.
-    pub fn executing_no_sql(&self) -> Adapter {
-        let mut adapter = self.clone();
-        if let Typed { adapter: typed } = &mut adapter.inner {
-            *typed = Arc::new(AdapterImpl::clone(typed).executing_no_sql());
-        }
-        adapter
-    }
-
     pub fn new_parse_phase_adapter(
         adapter_type: AdapterType,
         config: dbt_yaml::Mapping,

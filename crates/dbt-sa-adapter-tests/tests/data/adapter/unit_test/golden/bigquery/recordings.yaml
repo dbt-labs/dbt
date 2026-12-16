@@ -175,12 +175,15 @@ unit_test.test.struct_unit_test.test_financials_aggregation:
     expiration_timestamp=TIMESTAMP_ADD(CURRENT_TIMESTAMP(), INTERVAL 12 hour)
     )
     as (
-    select * from (
+    WITH \t`dbt-test-env_adapters_bigquery_unit_test_stg_struct_unit_test` as (SELECT 1337 AS company_id, CAST('2025-01-01' AS DATE) AS closing_date, STRUCT(40 AS revenue, 41 AS debt) AS financials
+    UNION ALL
+    SELECT 1337 AS company_id, CAST('2024-01-01' AS DATE) AS closing_date, STRUCT(75 AS revenue, 76 AS debt) AS financials
+    ) select * from (
     SELECT company_id, STRUCT(
     ARRAY_AGG(STRUCT(closing_date, financials.revenue AS amount)) AS revenue,
     ARRAY_AGG(STRUCT(closing_date, financials.debt AS amount)) AS debt
     ) AS financial_history
-    FROM `dbt-test-env`.`adapters_bigquery_unit_test`.`stg_struct_unit_test`
+    FROM `dbt-test-env_adapters_bigquery_unit_test_stg_struct_unit_test`
     GROUP BY company_id
     ) as __dbt_sbq
     where false and current_timestamp() = current_timestamp()

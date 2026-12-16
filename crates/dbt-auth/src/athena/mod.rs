@@ -1,4 +1,4 @@
-use crate::{AdapterConfig, Auth, AuthError, AuthWarningPrinter, auth_configure_pipeline};
+use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthMethod, AuthWarningPrinter};
 use database::Builder as DatabaseBuilder;
 use dbt_adbc::{Backend, athena, database};
 
@@ -6,7 +6,7 @@ const DEFAULT_CATALOG: &str = "awsdatacatalog";
 const DEFAULT_WORK_GROUP: &str = "primary";
 
 #[derive(Debug)]
-enum AthenaAuthIR<'a> {
+enum AthenaAuthType<'a> {
     Iam,
     AccessKey {
         access_key_id: &'a str,
@@ -23,17 +23,30 @@ enum AthenaAuthIR<'a> {
     },
 }
 
-impl<'a> AthenaAuthIR<'a> {
+struct AthenaAuthIR<'a> {
+    pub auth: AthenaAuthType<'a>,
+}
+
+impl<'a> AuthArgsIR for AthenaAuthIR<'a> {
+    fn auth_method(&self) -> AuthMethod {
+        use AthenaAuthType::*;
+        match &self.auth {
+            Iam => AuthMethod::Ambient,
+            AccessKey { .. } | TemporaryCredentials { .. } => AuthMethod::CloudAccessKey,
+            Profile { .. } => AuthMethod::CloudProfile,
+        }
+    }
+
     fn apply(
-        self,
+        self: Box<Self>,
         mut builder: DatabaseBuilder,
         _warning_printer: &dyn AuthWarningPrinter,
     ) -> Result<DatabaseBuilder, AuthError> {
-        match self {
-            Self::Iam => {
+        match self.auth {
+            AthenaAuthType::Iam => {
                 builder.with_named_option(athena::AUTH_TYPE, athena::auth_type::IAM)?;
             }
-            Self::AccessKey {
+            AthenaAuthType::AccessKey {
                 access_key_id,
                 secret_access_key,
             } => {
@@ -41,7 +54,7 @@ impl<'a> AthenaAuthIR<'a> {
                 builder.with_named_option(athena::ACCESS_KEY_ID, access_key_id)?;
                 builder.with_named_option(athena::SECRET_ACCESS_KEY, secret_access_key)?;
             }
-            Self::TemporaryCredentials {
+            AthenaAuthType::TemporaryCredentials {
                 access_key_id,
                 secret_access_key,
                 session_token,
@@ -51,7 +64,7 @@ impl<'a> AthenaAuthIR<'a> {
                 builder.with_named_option(athena::SECRET_ACCESS_KEY, secret_access_key)?;
                 builder.with_named_option(athena::SESSION_TOKEN, session_token)?;
             }
-            Self::Profile { profile_name } => {
+            AthenaAuthType::Profile { profile_name } => {
                 builder.with_named_option(athena::AUTH_TYPE, athena::auth_type::PROFILE)?;
                 builder.with_named_option(athena::PROFILE_NAME, profile_name)?;
             }
@@ -108,7 +121,7 @@ fn reject_unsupported_fields(config: &AdapterConfig) -> Result<(), AuthError> {
 fn parse_auth<'a>(
     config: &'a AdapterConfig,
     _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<AthenaAuthIR<'a>, AuthError> {
+) -> Result<AthenaAuthType<'a>, AuthError> {
     reject_unsupported_fields(config)?;
 
     // Auth path is inferred from which credential fields are set, matching
@@ -139,13 +152,13 @@ fn parse_auth<'a>(
         }
         let session_token = session_token.filter(|t| !t.is_empty());
         return Ok(if let Some(session_token) = session_token {
-            AthenaAuthIR::TemporaryCredentials {
+            AthenaAuthType::TemporaryCredentials {
                 access_key_id,
                 secret_access_key,
                 session_token,
             }
         } else {
-            AthenaAuthIR::AccessKey {
+            AthenaAuthType::AccessKey {
                 access_key_id,
                 secret_access_key,
             }
@@ -158,46 +171,10 @@ fn parse_auth<'a>(
                 "Athena 'aws_profile_name' must not be empty",
             ));
         }
-        return Ok(AthenaAuthIR::Profile { profile_name });
+        return Ok(AthenaAuthType::Profile { profile_name });
     }
 
-    Ok(AthenaAuthIR::Iam)
-}
-
-fn apply_connection_args(
-    config: &AdapterConfig,
-    mut builder: DatabaseBuilder,
-    _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<DatabaseBuilder, AuthError> {
-    let region = config
-        .require_str("region_name")
-        .map_err(|_| AuthError::config("Athena requires 'region_name' in profile configuration"))?;
-    builder.with_named_option(athena::REGION, region)?;
-
-    let s3_staging_dir = config.require_str("s3_staging_dir").map_err(|_| {
-        AuthError::config("Athena requires 's3_staging_dir' in profile configuration")
-    })?;
-    builder.with_named_option(athena::S3_STAGING_DIR, s3_staging_dir)?;
-
-    // dbt-athena's `database` profile field maps to the Athena/Glue catalog name
-    // (not a Postgres-style database). `catalog` is accepted as an alias to match
-    // dbt-athena Python's `_ALIASES = {"catalog": "database"}`; `database` wins
-    // when both are set.
-    let catalog = config
-        .get_str("database")
-        .or_else(|| config.get_str("catalog"))
-        .unwrap_or(DEFAULT_CATALOG);
-    builder.with_named_option(athena::CATALOG, catalog)?;
-
-    let schema = config
-        .require_str("schema")
-        .map_err(|_| AuthError::config("Athena requires 'schema' in profile configuration"))?;
-    builder.with_named_option(athena::SCHEMA, schema)?;
-
-    let work_group = config.get_str("work_group").unwrap_or(DEFAULT_WORK_GROUP);
-    builder.with_named_option(athena::WORK_GROUP, work_group)?;
-
-    Ok(builder)
+    Ok(AthenaAuthType::Iam)
 }
 
 pub struct AthenaAuth {
@@ -215,8 +192,52 @@ impl Auth for AthenaAuth {
         Backend::Athena
     }
 
-    fn configure(&self, config: &AdapterConfig) -> Result<database::Builder, AuthError> {
-        auth_configure_pipeline!(self, &config, parse_auth, apply_connection_args)
+    fn parse_auth<'a>(
+        &self,
+        config: &'a AdapterConfig,
+    ) -> Result<Box<dyn AuthArgsIR + 'a>, AuthError> {
+        let auth = parse_auth(config, self.warning_printer.as_ref())?;
+        Ok(Box::new(AthenaAuthIR { auth }))
+    }
+
+    fn warning_printer(&self) -> &dyn AuthWarningPrinter {
+        self.warning_printer.as_ref()
+    }
+
+    fn apply_connection_args(
+        &self,
+        config: &AdapterConfig,
+        mut builder: DatabaseBuilder,
+    ) -> Result<DatabaseBuilder, AuthError> {
+        let region = config.require_str("region_name").map_err(|_| {
+            AuthError::config("Athena requires 'region_name' in profile configuration")
+        })?;
+        builder.with_named_option(athena::REGION, region)?;
+
+        let s3_staging_dir = config.require_str("s3_staging_dir").map_err(|_| {
+            AuthError::config("Athena requires 's3_staging_dir' in profile configuration")
+        })?;
+        builder.with_named_option(athena::S3_STAGING_DIR, s3_staging_dir)?;
+
+        // dbt-athena's `database` profile field maps to the Athena/Glue catalog name
+        // (not a Postgres-style database). `catalog` is accepted as an alias to match
+        // dbt-athena Python's `_ALIASES = {"catalog": "database"}`; `database` wins
+        // when both are set.
+        let catalog = config
+            .get_str("database")
+            .or_else(|| config.get_str("catalog"))
+            .unwrap_or(DEFAULT_CATALOG);
+        builder.with_named_option(athena::CATALOG, catalog)?;
+
+        let schema = config
+            .require_str("schema")
+            .map_err(|_| AuthError::config("Athena requires 'schema' in profile configuration"))?;
+        builder.with_named_option(athena::SCHEMA, schema)?;
+
+        let work_group = config.get_str("work_group").unwrap_or(DEFAULT_WORK_GROUP);
+        builder.with_named_option(athena::WORK_GROUP, work_group)?;
+
+        Ok(builder)
     }
 }
 

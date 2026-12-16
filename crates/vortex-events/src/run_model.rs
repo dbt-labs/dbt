@@ -3,11 +3,11 @@
 //!
 //! In dbt-core, this is in core/dbt/task/run.py::track_model_run.
 
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use dbt_telemetry::{
-    ExecutionPhase, NodeCacheReason, NodeEvaluated, NodeLanguage, NodeMaterialization, NodeOutcome,
-    NodeOutcomeDetail, NodeSkipReason, NodeType, NodeWarningOutcome, TestOutcome,
+    ExecutionPhase, Invocation, NodeCacheReason, NodeEvaluated, NodeLanguage, NodeMaterialization,
+    NodeOutcome, NodeOutcomeDetail, NodeSkipReason, NodeType, NodeWarningOutcome, TestOutcome,
 };
 use dbt_tracing::{
     LogRecordInfo, SpanEndInfo, SpanStartInfo,
@@ -25,19 +25,36 @@ pub fn run_model_consumer() -> ConsumerLayer {
 /// Sends one `RunModel` per node, when the `NodeEvaluated` span of the node's Run phase closes.
 ///
 /// A node that the run executes or skips has one Run phase span, and that span has every
-/// value `RunModel` reports. A node with no Run phase task, e.g. an analysis, sends nothing.
+/// value `RunModel` reports but the time of the node's Render and Analyze phases. Those
+/// phases have a span each, which closes before the Run phase span, so their times wait in
+/// [`PhaseTimes`] for it. A node with no Run phase task, e.g. an analysis, sends nothing.
 struct RunModelConsumer;
+
+/// The seconds each node's Render and Analyze phase took, by unique id, until the node's Run
+/// phase span closes. It is kept on the invocation span, so each invocation has its own.
+#[derive(Default)]
+struct PhaseTimes {
+    render: HashMap<String, f64>,
+    analyze: HashMap<String, f64>,
+}
 
 impl TelemetryConsumer for RunModelConsumer {
     fn is_span_enabled(&self, span: &SpanStartInfo) -> bool {
-        span.attributes.is::<NodeEvaluated>()
+        // The invocation span too, so that `on_span_start` can put `PhaseTimes` on it.
+        span.attributes.is::<Invocation>() || span.attributes.is::<NodeEvaluated>()
     }
 
     fn is_log_enabled(&self, _: &LogRecordInfo) -> bool {
         false
     }
 
-    fn on_span_end(&self, span: &SpanEndInfo, _: &mut DataProvider<'_>) {
+    fn on_span_start(&self, span: &SpanStartInfo, data_provider: &mut DataProvider<'_>) {
+        if span.attributes.is::<Invocation>() {
+            data_provider.init_root(PhaseTimes::default());
+        }
+    }
+
+    fn on_span_end(&self, span: &SpanEndInfo, data_provider: &mut DataProvider<'_>) {
         let Some(node) = span.attributes.downcast_ref::<NodeEvaluated>() else {
             return;
         };
@@ -45,21 +62,54 @@ impl TelemetryConsumer for RunModelConsumer {
             .end_time_unix_nano
             .duration_since(span.start_time_unix_nano)
             .unwrap_or_default();
-        // The trace id of a span is the invocation id.
-        let invocation_id = Uuid::from_u128(span.trace_id).to_string();
-        if let Some(run_model) = run_model(&invocation_id, node, span_duration) {
-            // Fails only in dev mode, when the output file cannot be written.
-            let _ = dbt_vortex::log_proto(run_model);
+        match node.phase() {
+            ExecutionPhase::Render => {
+                let seconds = phase_time(node, span_duration);
+                data_provider.with_root_mut(|times: &mut PhaseTimes| {
+                    times.render.insert(node.unique_id.clone(), seconds);
+                });
+            }
+            ExecutionPhase::Analyze => {
+                let seconds = phase_time(node, span_duration);
+                data_provider.with_root_mut(|times: &mut PhaseTimes| {
+                    times.analyze.insert(node.unique_id.clone(), seconds);
+                });
+            }
+            ExecutionPhase::Run => {
+                let (mut render_time, mut analyze_time) = (None, None);
+                data_provider.with_root_mut(|times: &mut PhaseTimes| {
+                    render_time = times.render.remove(&node.unique_id);
+                    analyze_time = times.analyze.remove(&node.unique_id);
+                });
+                // The trace id of a span is the invocation id.
+                let invocation_id = Uuid::from_u128(span.trace_id).to_string();
+                if let Some(run_model) = run_model(
+                    &invocation_id,
+                    node,
+                    span_duration,
+                    render_time,
+                    analyze_time,
+                ) {
+                    // Fails only in dev mode, when the output file cannot be written.
+                    let _ = dbt_vortex::log_proto(run_model);
+                }
+            }
+            // The Lineage phase span of a node is inside its Analyze phase span, and a span
+            // of any other phase is not a step that `RunModel` reports.
+            _ => {}
         }
     }
 }
 
-/// The `RunModel` of the node whose span `node` closed after `span_duration`. `None` when
-/// the span is not of the Run phase, or has no status to send, see [`run_status`].
+/// The `RunModel` of the node whose span `node` closed after `span_duration`. `render_time`
+/// and `analyze_time` are the times of the node's earlier phases, see [`phase_time`]. `None`
+/// when the span is not of the Run phase, or has no status to send, see [`run_status`].
 fn run_model(
     invocation_id: &str,
     node: &NodeEvaluated,
     span_duration: Duration,
+    render_time: Option<f64>,
+    analyze_time: Option<f64>,
 ) -> Option<RunModel> {
     if node.phase() != ExecutionPhase::Run {
         return None;
@@ -73,7 +123,7 @@ fn run_model(
         // REQUIRED  event_id - unique identifier for this event (uuid)
         event_id: Uuid::new_v4().to_string(),
         // the time the node's Run task took in seconds
-        execution_time: execution_time(node, span_duration),
+        execution_time: phase_time(node, span_duration),
         // success or failure status of that model's run
         run_status: run_status.to_string(),
         // whether or not the model was skipped
@@ -120,18 +170,26 @@ fn run_model(
         adapter_type: node.adapter.clone().unwrap_or_default(),
         // the static analysis level the node runs with: strict, baseline or off
         static_analysis: node.static_analysis().as_static_ref().to_string(),
-        // Not reported.
-        store_failures: false,
-        has_constraints: false,
-        has_cross_project_ref: false,
-        has_deferred_ref: false,
+        // whether the data test stores its failing rows
+        store_failures: node.store_failures.unwrap_or(false),
+        // whether the model has a model-level or column-level constraint
+        has_constraints: node.has_constraints.unwrap_or(false),
+        // whether the node refs a public model of an upstream project
+        has_cross_project_ref: node.has_cross_project_ref.unwrap_or(false),
+        // whether the node depends on a node resolved from the deferred state
+        has_deferred_ref: node.has_deferred_ref.unwrap_or(false),
+        // the time the node's Render task took in seconds
+        render_time,
+        // the time the node's Analyze task took in seconds
+        analyze_time,
     })
 }
 
-/// `execution_time`: the seconds the Run task took. That is the span's wall time less the
-/// time the task waited for a thread, as the console shows it. It is 0 for a task that did
-/// not start, whose span only measures the wait until it was skipped.
-fn execution_time(node: &NodeEvaluated, span_duration: Duration) -> f64 {
+/// `execution_time`, `render_time` and `analyze_time`: the seconds the task of one phase
+/// took. That is the span's wall time less the time the task waited for a thread, as the
+/// console shows it. It is 0 for a task that did not start, whose span only measures the
+/// wait until it was skipped.
+fn phase_time(node: &NodeEvaluated, span_duration: Duration) -> f64 {
     let started = !(node.node_outcome() == NodeOutcome::Skipped
         && matches!(
             node.node_skip_reason(),
@@ -311,7 +369,7 @@ mod tests {
     }
 
     fn sent(node: &NodeEvaluated) -> Option<RunModel> {
-        run_model(INVOCATION_ID, node, SPAN_DURATION)
+        run_model(INVOCATION_ID, node, SPAN_DURATION, None, None)
     }
 
     /// Clears the ids that differ per event.
@@ -341,6 +399,9 @@ mod tests {
         model.catalog_type = Some("iceberg_rest".to_string());
         model.set_compute_mode(NodeComputeMode::Remote);
         model.set_static_analysis(NodeStaticAnalysis::Baseline);
+        model.has_constraints = Some(true);
+        model.has_cross_project_ref = Some(true);
+        model.has_deferred_ref = Some(true);
         model.rows_affected = Some(7);
         model.idle_time_ms = Some(500);
         // BigQuery job metrics; a microbatch model has the totals over its batches here.
@@ -384,6 +445,9 @@ mod tests {
                 slot_ms: Some(30),
                 adapter_type: "bigquery".to_string(),
                 static_analysis: "baseline".to_string(),
+                has_constraints: true,
+                has_cross_project_ref: true,
+                has_deferred_ref: true,
                 ..Default::default()
             }
         );

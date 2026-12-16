@@ -2040,18 +2040,19 @@ impl MetadataAdapter for SnowflakeMetadataAdapter {
             for relation in relations {
                 let semantic_fqn = relation.semantic_fqn();
                 let catalog_schema = CatalogAndSchema::from(relation);
-                let Some(schema_relations) = listed.get(&catalog_schema) else {
-                    result.insert(semantic_fqn, false);
-                    continue;
-                };
 
-                let schema_relations = schema_relations.as_ref().map_err(|err| {
-                    Cancellable::Error(AdapterError::new(err.kind(), err.message().to_string()))
-                })?;
-                let exists = schema_relations
-                    .iter()
-                    .any(|candidate| candidate.semantic_fqn() == semantic_fqn);
-                result.insert(semantic_fqn, exists);
+                match listed.get(&catalog_schema) {
+                    None => {
+                        result.insert(semantic_fqn, false);
+                    }
+                    Some(Ok(schema_relations)) => {
+                        let exists = schema_relations
+                            .iter()
+                            .any(|candidate| candidate.semantic_fqn() == semantic_fqn);
+                        result.insert(semantic_fqn, exists);
+                    }
+                    Some(Err(err)) => return Err(Cancellable::Error(err.clone())),
+                }
             }
 
             Ok(result)

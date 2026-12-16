@@ -29,6 +29,7 @@ use dbt_common::cancellation::{Cancellable, CancellationToken};
 use dbt_common::collections::SccHashMap;
 use dbt_common::sources_extractor::{ExtractedUpstreams, SourcesExtractor};
 use dbt_frontend_common::FullyQualifiedName;
+use dbt_frontend_common::table_functions::TableFunctionReference;
 use dbt_schemas::schemas::relations::base::BaseRelation;
 use futures::FutureExt as _;
 use futures::future::{BoxFuture, Shared};
@@ -71,10 +72,14 @@ pub struct ViewTraversalResult {
     /// A subset of `seen_tables` whose view definitions could not be fetched.
     pub unresolvable_tables: BTreeSet<String>,
 
-    /// Raw text of references skipped because they are not tables (for
-    /// example, Snowflake user and table stages or table-valued function
-    /// names); nothing can check their freshness.
+    /// Raw text of references skipped because they are not tables (Snowflake
+    /// user and table stages); nothing can check their freshness.
     pub unsupported_references: BTreeSet<String>,
+
+    /// Table-valued function calls read by the traversed views. They are not
+    /// tables; the caller resolves the tables they read, or runs without
+    /// State.
+    pub table_functions: BTreeSet<TableFunctionReference>,
 
     /// Snowflake named stages read by the traversed views, keyed by
     /// dependency name. Stages have no view definition; they are leaves, but
@@ -136,8 +141,10 @@ struct ViewUpstreams {
     /// Upstream tables and views, as relations keyed like seed relations.
     relations: Vec<Arc<dyn BaseRelation>>,
     /// References that are not tables and can't be checked for updates
-    /// (user and table stages, table-valued functions).
+    /// (user and table stages).
     unsupported_references: BTreeSet<String>,
+    /// Table-valued function calls.
+    table_functions: BTreeSet<TableFunctionReference>,
     /// Snowflake named stages, keyed by dependency name.
     stages: BTreeMap<String, StageDependency>,
 }
@@ -215,6 +222,7 @@ impl ViewDefinitionTraverser {
             view_definitions: BTreeMap::new(),
             unresolvable_tables: BTreeSet::new(),
             unsupported_references: BTreeSet::new(),
+            table_functions: BTreeSet::new(),
             stages: BTreeMap::new(),
             queue: relations.iter().cloned().collect(),
             to_fetch: Vec::new(),
@@ -236,6 +244,7 @@ struct Traversal<'a> {
     view_definitions: BTreeMap<String, Arc<CachedView>>,
     unresolvable_tables: BTreeSet<String>,
     unsupported_references: BTreeSet<String>,
+    table_functions: BTreeSet<TableFunctionReference>,
     stages: BTreeMap<String, StageDependency>,
     queue: VecDeque<Arc<dyn BaseRelation>>,
     /// Cache misses not yet submitted for fetching.
@@ -327,6 +336,8 @@ impl Traversal<'_> {
         };
         self.unsupported_references
             .extend(upstreams.unsupported_references.iter().cloned());
+        self.table_functions
+            .extend(upstreams.table_functions.iter().cloned());
         self.stages.extend(
             upstreams
                 .stages
@@ -468,6 +479,7 @@ impl Traversal<'_> {
             leaf_relations,
             unresolvable_tables: self.unresolvable_tables,
             unsupported_references: self.unsupported_references,
+            table_functions: self.table_functions,
             stages: self.stages,
         }
     }
@@ -481,8 +493,9 @@ fn parse_view_upstreams(
     sources_extractor: &dyn SourcesExtractor,
 ) -> AdapterResult<Arc<ViewUpstreams>> {
     let extracted = extract_referenced_tables(adapter_type, view_def, sources_extractor)?;
-    let mut unsupported_references = extracted.table_functions.clone();
+    let table_functions = extracted.table_functions.clone();
     // A stage in a view is qualified with the view's defaults
+    let mut unsupported_references = BTreeSet::new();
     let stages = stage_dependencies(
         adapter_type,
         &extracted,
@@ -493,6 +506,7 @@ fn parse_view_upstreams(
     let mut upstreams = ViewUpstreams {
         relations: Vec::with_capacity(extracted.tables.len()),
         unsupported_references,
+        table_functions,
         stages,
     };
     for ref_fqn in extracted.tables.into_iter().map(|nr| nr.into_inner()) {
@@ -1592,7 +1606,7 @@ mod tests {
     }
 
     /// Returns one table-valued function and no tables.
-    struct TableFunctionExtractor(&'static str);
+    struct TableFunctionExtractor(TableFunctionReference);
 
     impl SourcesExtractor for TableFunctionExtractor {
         fn extract_upstreams(
@@ -1604,7 +1618,7 @@ mod tests {
             _quoted_name_ignore_case: bool,
         ) -> FrontendResult<ExtractedUpstreams> {
             Ok(ExtractedUpstreams {
-                table_functions: BTreeSet::from([self.0.to_string()]),
+                table_functions: BTreeSet::from([self.0.clone()]),
                 ..Default::default()
             })
         }
@@ -1628,12 +1642,16 @@ mod tests {
     }
 
     #[dbt_runtime::test]
-    async fn view_over_table_function_reports_unsupported_reference() {
+    async fn view_over_table_function_reports_its_call() {
         let (_, mock) = stage_graph();
         let adapter: Arc<dyn MetadataAdapter> = mock.clone();
+        let reference = TableFunctionReference {
+            name: "table_changes".to_string(),
+            sql: Some("table_changes('t', 1)".to_string()),
+        };
         let traverser = ViewDefinitionTraverser::new(
             adapter,
-            Arc::new(TableFunctionExtractor("table_changes")),
+            Arc::new(TableFunctionExtractor(reference.clone())),
         );
 
         let result = traverser
@@ -1645,10 +1663,8 @@ mod tests {
             .await
             .expect("ok");
 
-        assert_eq!(
-            result.unsupported_references,
-            BTreeSet::from(["table_changes".to_string()])
-        );
+        assert!(result.unsupported_references.is_empty());
+        assert_eq!(result.table_functions, BTreeSet::from([reference]));
     }
 
     #[dbt_runtime::test]

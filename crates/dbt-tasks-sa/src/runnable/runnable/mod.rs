@@ -1599,6 +1599,7 @@ mod tests {
             compare_unrendered_code: None,
             ignore_external_modifications: None,
             compare_selected_columns: None,
+            enabled: None,
         });
         model.deprecated_config.pre_hook =
             Verbatim::from(Some(Hooks::String("select 1".to_string())));
