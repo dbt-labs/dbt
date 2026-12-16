@@ -170,6 +170,7 @@ pub trait TaskRunnerCtxFactory: Send + Sync + 'static {
                 schema_prefetch: Default::default(),
                 dependency_kinds: std::sync::OnceLock::new(),
                 selected_target_fqns: std::sync::OnceLock::new(),
+                source_freshness_overrides: std::sync::OnceLock::new(),
                 shared_event_order: shared_event_order.unwrap_or_default(),
                 telemetry_session_start: std::sync::OnceLock::new(),
                 telemetry_session_ended: std::sync::atomic::AtomicBool::new(false),

@@ -781,10 +781,7 @@ async fn check_redshift_case_sensitivity(ctx: &TaskRunnerCtx) -> bool {
 ///   relation in addition to the local one
 ///
 /// Graph-only nodes with no warehouse relation are skipped (see
-/// `has_metadata_address`). A second map carries `FreshnessOverride` entries
-/// for sources that declare `loaded_at_query` or `loaded_at_field`; these are
-/// passed through to `freshness_with_overrides` so the prefetch uses the same
-/// freshness strategy as per-node submits.
+/// `has_metadata_address`).
 ///
 /// Taking the individual components rather than a `&TaskRunnerCtx` keeps this
 /// function unit-testable without a live adapter.
@@ -795,22 +792,18 @@ fn collect_global_prefetch_relations(
     nodes: &dbt_schemas::schemas::Nodes,
     defer_nodes: Option<&dbt_schemas::schemas::Nodes>,
     deferred_fqns: &BTreeSet<String>,
-) -> (
-    BTreeMap<String, Arc<dyn BaseRelation>>,
-    BTreeMap<String, FreshnessOverride>,
-) {
+) -> BTreeMap<String, Arc<dyn BaseRelation>> {
     let mut relations: BTreeMap<String, Arc<dyn BaseRelation>> = BTreeMap::new();
-    let mut overrides: BTreeMap<String, FreshnessOverride> = BTreeMap::new();
-    let mut add = |node: &dyn InternalDbtNodeAttributes| -> Option<String> {
-        let relation = create_relation_from_node(adapter_type, node, None).ok()?;
+    let mut add = |node: &dyn InternalDbtNodeAttributes| {
+        let Ok(relation) = create_relation_from_node(adapter_type, node, None) else {
+            return;
+        };
         if !has_metadata_address(adapter_type, relation.as_ref()) {
-            return None;
+            return;
         }
-        let fqn = relation.semantic_fqn();
         relations
-            .entry(fqn.clone())
+            .entry(relation.semantic_fqn())
             .or_insert_with(|| relation.into());
-        Some(fqn)
     };
 
     for node_id in runnable_set {
@@ -862,12 +855,7 @@ fn collect_global_prefetch_relations(
             {
                 continue;
             }
-            if let Some(fqn) = add(dep_node)
-                && let Some(source) = dep_any.downcast_ref::<DbtSource>()
-                && let Some(kind) = source_freshness_override(source)
-            {
-                overrides.insert(fqn, kind);
-            }
+            add(dep_node);
             if !runnable_set.contains(dep_id)
                 && let Some(deferred_node) = defer_nodes.and_then(|d| d.get_node(dep_id))
                 && let Ok(relation) = create_relation_from_node(adapter_type, deferred_node, None)
@@ -878,7 +866,7 @@ fn collect_global_prefetch_relations(
         }
     }
 
-    (relations, overrides)
+    relations
 }
 
 /// Render a `Query` override's `loaded_at_query` Jinja so macros / `{{ this }}`
@@ -950,7 +938,7 @@ pub(crate) fn state_decidable_set(ctx: &TaskRunnerCtx) -> BTreeSet<String> {
 /// no longer aborts the run. The error is propagated to the caller, which logs
 /// it and lets the per-node paths fall back to their own freshness lookups.
 async fn prefetch_global_last_modified_epochs(ctx: &TaskRunnerCtx) -> FsResult<()> {
-    let (relations, overrides) = collect_global_prefetch_relations(
+    let relations = collect_global_prefetch_relations(
         ctx.default_adapter_type(),
         &state_decidable_set(ctx),
         &ctx.inner.runtime_deps,
@@ -961,18 +949,9 @@ async fn prefetch_global_last_modified_epochs(ctx: &TaskRunnerCtx) -> FsResult<(
     if relations.is_empty() {
         return Ok(());
     }
-    let mut rendered_overrides = BTreeMap::new();
-    for (fqn, ovr) in overrides {
-        let ovr = match relations.get(&fqn) {
-            Some(relation) => {
-                render_freshness_override(ovr, relation, ctx.env.as_ref(), &ctx.inner.base_context)?
-            }
-            None => ovr,
-        };
-        rendered_overrides.insert(fqn, ovr);
-    }
+    let overrides = source_freshness_overrides_for(ctx, relations.keys())?;
     let started_at = Instant::now();
-    let result = bulk_prefetch_last_modified_by_schema(ctx, &relations, &rendered_overrides).await;
+    let result = bulk_prefetch_last_modified_by_schema(ctx, &relations, &overrides).await;
     maybe_warn_slow_metadata_prefetch(ctx, started_at.elapsed());
     result
 }
@@ -2473,7 +2452,7 @@ impl RunCachePendingExecutionRecord {
 /// speculative snapshot:
 /// 1. await the global prefetch so the cache is fully warm;
 /// 2. reconstruct a relation for each recorded table name and re-fetch any
-///    epochs still missing from the cache, using the node's source-freshness
+///    epochs still missing from the cache, using the source-freshness
 ///    overrides so sources keep their custom freshness strategy;
 /// 3. re-read the cache per table name, using the resolved entry whenever the
 ///    relation is present — including an explicit resolved-unknown, which clears
@@ -2502,8 +2481,18 @@ async fn finalize_speculative_sql_request(
         }
     }
 
-    let overrides = collect_source_freshness_overrides(ctx, node);
-    prefetch_last_modified_epochs(ctx, &relations, &overrides).await;
+    match source_freshness_overrides_for(ctx, relations.keys()) {
+        Ok(overrides) => prefetch_last_modified_epochs(ctx, &relations, &overrides).await,
+        // Not expected: the speculative build rendered the same overrides.
+        // Skip the refresh, which would otherwise cache the default epoch of a
+        // source that has an override.
+        Err(err) => emit_trace_log_message(|| {
+            format!(
+                "dbt State could not render source freshness overrides for node {}: {err}; skipping the freshness refresh",
+                node.unique_id()
+            )
+        }),
+    }
 
     for table in &mut request.tables {
         // `last_modified_epoch` is `Some(resolved)` when the cache has an entry
@@ -2522,37 +2511,54 @@ async fn finalize_speculative_sql_request(
     request
 }
 
-/// Collect source-freshness overrides for a node's runtime dependencies.
-///
-/// Mirrors the override collection in `collect_table_modified_infos`: sources
-/// declaring `loaded_at_query` or `loaded_at_field` get a `FreshnessOverride`
-/// keyed by the relation's `semantic_fqn` — the key `freshness_with_overrides`
-/// and the miss-refresh planner expect. Query takes precedence over field
-/// (matching the dbt-core plugin); empty strings from the deserializer are
-/// treated as "not set".
-fn collect_source_freshness_overrides(
+/// A source's freshness override (`loaded_at_query` / `loaded_at_field`) and
+/// the source relation its query is rendered against.
+pub struct SourceFreshnessOverride {
+    relation: Arc<dyn BaseRelation>,
+    kind: FreshnessOverride,
+}
+
+/// Freshness overrides of every source in the project, keyed by the source
+/// relation's `semantic_fqn`: the key the metadata cache, the view traversal
+/// and `freshness_with_overrides` use. Covers every source, not only the
+/// direct sources of one node, so an override still applies when its source is
+/// only reached through views. Built once per run.
+fn source_freshness_overrides(ctx: &TaskRunnerCtx) -> &BTreeMap<String, SourceFreshnessOverride> {
+    ctx.inner
+        .run_cache_ctx
+        .source_freshness_overrides
+        .get_or_init(|| {
+            ctx.nodes()
+                .sources
+                .values()
+                .filter_map(|source| {
+                    let kind = source_freshness_override(source)?;
+                    let (fqn, relation) = relation_for_node(source.as_ref()).ok()?;
+                    Some((fqn, SourceFreshnessOverride { relation, kind }))
+                })
+                .collect()
+        })
+}
+
+/// The freshness overrides of the given relations, for those that are a source
+/// with one. A `loaded_at_query` is rendered against its source relation.
+fn source_freshness_overrides_for<'a>(
     ctx: &TaskRunnerCtx,
-    node: &dyn InternalDbtNodeAttributes,
-) -> BTreeMap<String, FreshnessOverride> {
-    let mut overrides: BTreeMap<String, FreshnessOverride> = BTreeMap::new();
-    let Some(deps) = ctx.inner.runtime_deps.get(node.unique_id()) else {
-        return overrides;
-    };
-    for dep_id in deps {
-        let Some(dep_node) = ctx.nodes().get_node(dep_id) else {
-            continue;
-        };
-        let Some(source) = dep_node.as_any().downcast_ref::<DbtSource>() else {
-            continue;
-        };
-        let Ok((name, _)) = relation_for_node(dep_node) else {
-            continue;
-        };
-        if let Some(kind) = source_freshness_override(source) {
-            overrides.insert(name, kind);
-        }
-    }
-    overrides
+    fqns: impl IntoIterator<Item = &'a String>,
+) -> FsResult<BTreeMap<String, FreshnessOverride>> {
+    let overrides = source_freshness_overrides(ctx);
+    fqns.into_iter()
+        .filter_map(|fqn| overrides.get(fqn).map(|ovr| (fqn, ovr)))
+        .map(|(fqn, ovr)| {
+            let kind = render_freshness_override(
+                ovr.kind.clone(),
+                &ovr.relation,
+                ctx.env.as_ref(),
+                &ctx.inner.base_context,
+            )?;
+            Ok((fqn.clone(), kind))
+        })
+        .collect()
 }
 
 /// The source-freshness override a source declares via `loaded_at_query` /
@@ -4139,8 +4145,6 @@ async fn collect_table_modified_infos(
         relations.insert(target_name.clone(), target_relation);
     }
 
-    let mut freshness_overrides: BTreeMap<String, FreshnessOverride> = BTreeMap::new();
-
     if !target_only && let Some(deps) = ctx.inner.runtime_deps.get(node.unique_id()) {
         for dep_id in deps {
             let Some(dep_node) = ctx.nodes().get_node(dep_id) else {
@@ -4152,22 +4156,6 @@ async fn collect_table_modified_infos(
                 || dep_id.starts_with("source.")
             {
                 if let Ok((name, relation)) = relation_for_node(dep_node) {
-                    // For sources with `loaded_at_query` or `loaded_at_field` set,
-                    // build an override entry keyed by the relation's semantic_fqn —
-                    // that's what MetadataAdapter::freshness_with_overrides expects.
-                    // Empty strings come from the deserializer for absent values, so
-                    // treat empty as "not set" (matches the dbt-core plugin guard).
-                    if let Some(source) = dep_node.as_any().downcast_ref::<DbtSource>()
-                        && let Some(kind) = source_freshness_override(source)
-                    {
-                        let kind = render_freshness_override(
-                            kind,
-                            &relation,
-                            ctx.env.as_ref(),
-                            &ctx.inner.base_context,
-                        )?;
-                        freshness_overrides.insert(relation.semantic_fqn(), kind);
-                    }
                     relations.insert(name, relation);
                 } else {
                     metadata_complete = false;
@@ -4202,6 +4190,10 @@ async fn collect_table_modified_infos(
         })
         .map(|(fqn, rel)| (fqn.clone(), Arc::clone(rel)))
         .collect();
+
+    // A source keeps its freshness override (`loaded_at_query` /
+    // `loaded_at_field`) wherever it is read from, including behind views.
+    let freshness_overrides = source_freshness_overrides_for(ctx, leaf_tables)?;
 
     // Unresolvable relations are filtered by table type below, so make sure
     // the type is cached for any whose freshness the prefetch did not cover.
@@ -5324,9 +5316,7 @@ async fn collect_query_dependencies_from_relations(
     // determines its own last-modified time, so keep it as a dependency but
     // don't expand it into its underlying tables; otherwise the override, keyed
     // by the source's relation, would never be applied.
-    let terminal_fqns: BTreeSet<String> = collect_source_freshness_overrides(ctx, node)
-        .into_keys()
-        .collect();
+    let terminal_fqns: BTreeSet<String> = source_freshness_overrides(ctx).keys().cloned().collect();
     let traversal = match traverser
         .traverse(
             &relation_values,
@@ -8525,6 +8515,37 @@ pub(crate) mod tests {
         assert!(sql.from_speculative_submit);
     }
 
+    #[dbt_runtime::test]
+    async fn finalize_speculative_request_still_reads_the_cache_when_an_override_fails_to_render() {
+        let source = make_source_with_override("users", None, Some("{{ undefined_macro() }}"));
+        let ctx = ctx_with_sources(vec![source.clone()]);
+        let model = speculative_test_model();
+        let source_fqn = source_fqn(&source);
+        let warm_fqn = fqn_of("db", "analytics", "warm_dep");
+        ctx.inner
+            .run_cache_ctx
+            .run_cache_metadata
+            .insert_last_modified_epoch(&warm_fqn, Some(999));
+        let table = |name: &String, epoch| TableModifiedInfo {
+            name: name.clone(),
+            last_modified_epoch: Some(epoch),
+            kind: DependencyKind::Unknown as i32,
+        };
+        let request = SubmitEnrichedSqlRequest {
+            tables: vec![table(&warm_fqn, 111), table(&source_fqn, 222)],
+            ..Default::default()
+        };
+
+        let finalized = finalize_speculative_sql_request(&ctx, model.as_ref(), request).await;
+
+        assert_eq!(
+            finalized.tables,
+            // The source was not refreshed without its override, so it keeps
+            // the speculative epoch; the warm dependency is still refreshed.
+            vec![table(&warm_fqn, 999), table(&source_fqn, 222)],
+        );
+    }
+
     #[test]
     fn env_requested_service_uses_read_write_when_cli_mode_is_noop() {
         assert!(effective_run_cache_service_use_cache(
@@ -10461,6 +10482,7 @@ pub(crate) mod tests {
                 schema_prefetch: Default::default(),
                 dependency_kinds: std::sync::OnceLock::new(),
                 selected_target_fqns: std::sync::OnceLock::new(),
+                source_freshness_overrides: std::sync::OnceLock::new(),
                 shared_event_order: SharedEventOrder::new(),
                 telemetry_session_start: std::sync::OnceLock::new(),
                 telemetry_session_ended: std::sync::atomic::AtomicBool::new(false),
@@ -11423,8 +11445,7 @@ pub(crate) mod tests {
             &nodes,
             None,
             &BTreeSet::new(),
-        )
-        .0;
+        );
 
         assert!(relations.is_empty());
     }
@@ -11446,7 +11467,7 @@ pub(crate) mod tests {
         )]);
         let nodes = nodes_from(vec![model], vec![source]);
 
-        let (relations, _) = collect_global_prefetch_relations(
+        let relations = collect_global_prefetch_relations(
             AdapterType::Bigquery,
             &runnable_set,
             &runtime_deps,
@@ -11480,7 +11501,7 @@ pub(crate) mod tests {
         .collect();
         let nodes = nodes_from(vec![model], vec![source]);
 
-        let (relations, overrides) = collect_global_prefetch_relations(
+        let relations = collect_global_prefetch_relations(
             AdapterType::Snowflake,
             &runnable_set,
             &runtime_deps,
@@ -11497,7 +11518,6 @@ pub(crate) mod tests {
             relations.contains_key(&fqn_of("db", "raw", "events")),
             "source dep should be included"
         );
-        assert!(overrides.is_empty());
 
         // A node with state disabled is dropped from the prefetch set.
         let mut disabled = DbtModel::clone(&nodes.models["model.pkg.orders"]);
@@ -11516,7 +11536,7 @@ pub(crate) mod tests {
         );
         let decidable = state_decidable_set(&ctx);
         assert!(decidable.is_empty());
-        let (relations, _) = collect_global_prefetch_relations(
+        let relations = collect_global_prefetch_relations(
             AdapterType::Snowflake,
             &decidable,
             &runtime_deps,
@@ -11555,7 +11575,7 @@ pub(crate) mod tests {
         .into_iter()
         .collect();
 
-        let (relations, _) = collect_global_prefetch_relations(
+        let relations = collect_global_prefetch_relations(
             AdapterType::Snowflake,
             &runnable_set,
             &BTreeMap::new(),
@@ -11619,7 +11639,7 @@ pub(crate) mod tests {
         let runtime_deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let nodes = nodes_from(vec![ephemeral], vec![]);
 
-        let (relations, _) = collect_global_prefetch_relations(
+        let relations = collect_global_prefetch_relations(
             AdapterType::Snowflake,
             &runnable_set,
             &runtime_deps,
@@ -11656,7 +11676,7 @@ pub(crate) mod tests {
             BTreeSet::from(["model.pkg.orders".to_string()]),
         )]);
 
-        let (relations, _) = collect_global_prefetch_relations(
+        let relations = collect_global_prefetch_relations(
             AdapterType::Snowflake,
             &runnable_set,
             &runtime_deps,
@@ -11713,7 +11733,7 @@ pub(crate) mod tests {
             ),
         ]);
 
-        let (relations, _) = collect_global_prefetch_relations(
+        let relations = collect_global_prefetch_relations(
             AdapterType::Snowflake,
             &runnable_set,
             &runtime_deps,
@@ -11787,7 +11807,7 @@ pub(crate) mod tests {
         // Only `customers` was deferred by static analysis.
         let deferred_fqns = BTreeSet::from([fqn_of("db", "prod", "customers")]);
 
-        let (relations, _) = collect_global_prefetch_relations(
+        let relations = collect_global_prefetch_relations(
             AdapterType::Snowflake,
             &runnable_set,
             &runtime_deps,
@@ -11807,104 +11827,111 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn prefetch_includes_source_freshness_overrides() {
-        let model = make_model(
-            "model.pkg.fact",
-            "db",
-            "analytics",
-            "fact",
-            DbtMaterialization::Incremental,
-        );
-        let mut source = DbtSource::default();
-        source.__common_attr__.unique_id = "source.pkg.raw.users".to_string();
-        source.__base_attr__.database = "db".to_string();
-        source.__base_attr__.schema = "raw".to_string();
-        source.__base_attr__.alias = "users".to_string();
-        source.__base_attr__.materialized = DbtMaterialization::View;
-        source.__source_attr__.loaded_at_field = Some("updated_at".to_string());
-        let source = Arc::new(source);
-
-        let runnable_set: BTreeSet<String> = ["model.pkg.fact".to_string()].into_iter().collect();
-        let runtime_deps: BTreeMap<String, BTreeSet<String>> = [(
-            "model.pkg.fact".to_string(),
-            ["source.pkg.raw.users".to_string()].into_iter().collect(),
-        )]
-        .into_iter()
-        .collect();
-        let nodes = nodes_from(vec![model], vec![source]);
-
-        let (_, overrides) = collect_global_prefetch_relations(
-            AdapterType::Snowflake,
-            &runnable_set,
-            &runtime_deps,
-            &nodes,
-            None,
-            &BTreeSet::new(),
-        );
-
-        let source_fqn = fqn_of("db", "raw", "users");
-        assert!(
-            overrides.contains_key(&source_fqn),
-            "source with loaded_at_field should produce an override"
-        );
-        assert!(
-            matches!(overrides[&source_fqn], FreshnessOverride::Field { .. }),
-            "override kind should be Field"
-        );
-    }
-
     // Regression #15796: a source's `freshness.filter` must reach the run-cache
     // clone-verification override query, not just the plain `source freshness`
     // command's macro-based query.
     #[test]
-    fn prefetch_source_freshness_override_includes_filter() {
-        let model = make_model(
-            "model.pkg.fact",
-            "db",
-            "analytics",
-            "fact",
-            DbtMaterialization::Incremental,
-        );
-        let mut source = DbtSource::default();
-        source.__common_attr__.unique_id = "source.pkg.raw.users".to_string();
-        source.__base_attr__.database = "db".to_string();
-        source.__base_attr__.schema = "raw".to_string();
-        source.__base_attr__.alias = "users".to_string();
-        source.__base_attr__.materialized = DbtMaterialization::View;
-        source.__source_attr__.loaded_at_field = Some("updated_at".to_string());
+    fn source_freshness_override_includes_filter() {
+        let mut source =
+            Arc::unwrap_or_clone(make_source_with_override("users", Some("updated_at"), None));
         source.__source_attr__.freshness = Some(FreshnessDefinition {
             filter: Some("deleted_at is null".to_string()),
             ..Default::default()
         });
         let source = Arc::new(source);
+        let ctx = ctx_with_sources(vec![source.clone()]);
+        let fqn = source_fqn(&source);
 
-        let runnable_set: BTreeSet<String> = ["model.pkg.fact".to_string()].into_iter().collect();
-        let runtime_deps: BTreeMap<String, BTreeSet<String>> = [(
-            "model.pkg.fact".to_string(),
-            ["source.pkg.raw.users".to_string()].into_iter().collect(),
-        )]
-        .into_iter()
-        .collect();
-        let nodes = nodes_from(vec![model], vec![source]);
+        let overrides = source_freshness_overrides_for(&ctx, [&fqn]).unwrap();
 
-        let (_, overrides) = collect_global_prefetch_relations(
-            AdapterType::Snowflake,
-            &runnable_set,
-            &runtime_deps,
-            &nodes,
-            None,
-            &BTreeSet::new(),
-        );
-
-        let source_fqn = fqn_of("db", "raw", "users");
         assert!(
             matches!(
-                &overrides[&source_fqn],
+                &overrides[&fqn],
                 FreshnessOverride::Field { field, filter: Some(filter) }
                     if field == "updated_at" && filter == "deleted_at is null"
             ),
             "freshness.filter should be threaded into the Field override"
+        );
+    }
+
+    fn make_source_with_override(
+        alias: &str,
+        loaded_at_field: Option<&str>,
+        loaded_at_query: Option<&str>,
+    ) -> Arc<DbtSource> {
+        let unique_id = format!("source.pkg.raw.{alias}");
+        let mut source = Arc::unwrap_or_clone(make_source(&unique_id, "db", "raw", alias));
+        source.__source_attr__.loaded_at_field = loaded_at_field.map(str::to_string);
+        source.__source_attr__.loaded_at_query = loaded_at_query.map(str::to_string);
+        Arc::new(source)
+    }
+
+    /// A run that selects nothing and has no runtime dependencies, so no source
+    /// is a direct dependency of a selected node.
+    fn ctx_with_sources(sources: Vec<Arc<DbtSource>>) -> TaskRunnerCtx {
+        test_task_runner_ctx_with_nodes(
+            None,
+            RunCacheMode::ReadWrite,
+            false,
+            Arc::new(EmptySourcesExtractor),
+            nodes_from(vec![], sources),
+            BTreeSet::new(),
+        )
+    }
+
+    fn source_fqn(source: &Arc<DbtSource>) -> String {
+        relation_for_node(source.as_ref()).unwrap().0
+    }
+
+    #[test]
+    fn source_freshness_overrides_cover_every_source_with_an_override() {
+        let with_field = make_source_with_override("users", Some("updated_at"), None);
+        let with_query = make_source_with_override("orders", None, Some("select max(ts) from t"));
+        let without = make_source_with_override("events", None, None);
+        let ctx = ctx_with_sources(vec![with_field.clone(), with_query.clone(), without]);
+
+        assert_eq!(
+            source_freshness_overrides(&ctx)
+                .keys()
+                .cloned()
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([source_fqn(&with_field), source_fqn(&with_query)]),
+        );
+    }
+
+    #[test]
+    fn source_freshness_override_applies_to_a_source_that_is_not_a_direct_dependency() {
+        let source = make_source_with_override("users", Some("updated_at"), None);
+        let ctx = ctx_with_sources(vec![source.clone()]);
+        let fqn = source_fqn(&source);
+        let other = fqn_of("db", "raw", "no_override");
+
+        let overrides = source_freshness_overrides_for(&ctx, [&fqn, &other]).unwrap();
+
+        assert_eq!(overrides.keys().collect::<Vec<_>>(), vec![&fqn]);
+        assert!(matches!(
+            &overrides[&fqn],
+            FreshnessOverride::Field { field, filter: None } if field == "updated_at"
+        ));
+    }
+
+    #[test]
+    fn source_freshness_override_prefers_loaded_at_query_and_renders_it() {
+        let source = make_source_with_override(
+            "users",
+            Some("updated_at"),
+            Some("select max(ts) from {{ this }}"),
+        );
+        let ctx = ctx_with_sources(vec![source.clone()]);
+        let (fqn, relation) = relation_for_node(source.as_ref()).unwrap();
+
+        let overrides = source_freshness_overrides_for(&ctx, [&fqn]).unwrap();
+
+        let expected = format!("select max(ts) from {}", relation.render_self_as_str());
+        assert!(
+            matches!(&overrides[&fqn], FreshnessOverride::Query(query) if *query == expected),
+            "expected the rendered loaded_at_query, got {:?}",
+            overrides[&fqn]
         );
     }
 
@@ -12032,7 +12059,7 @@ pub(crate) mod tests {
         .collect();
         let nodes = nodes_from(vec![model_a, model_b], vec![shared_source]);
 
-        let (relations, _) = collect_global_prefetch_relations(
+        let relations = collect_global_prefetch_relations(
             AdapterType::Snowflake,
             &runnable_set,
             &runtime_deps,

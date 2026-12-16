@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use crate::run_cache::run_cache_service::{
-    CachedTestExecutionResult, HeuristicClock, TelemetryDispatcher,
+    CachedTestExecutionResult, HeuristicClock, SourceFreshnessOverride, TelemetryDispatcher,
 };
 use dbt_adapter::relation::create_relation_from_node;
 use dbt_adapter::response::AdapterResponse;
@@ -84,6 +84,9 @@ pub struct RunCacheCtx {
     pub dependency_kinds: std::sync::OnceLock<HashMap<String, DependencyKind>>,
     /// Targets of the selected models and snapshots, built once.
     pub selected_target_fqns: std::sync::OnceLock<BTreeSet<String>>,
+    /// Freshness overrides of every source by `semantic_fqn`, built once (see
+    /// `source_freshness_overrides`).
+    pub source_freshness_overrides: std::sync::OnceLock<BTreeMap<String, SourceFreshnessOverride>>,
     /// Shared telemetry event order counter for monotonic ordering across
     /// state selector (compilation phase) and task execution (run phase).
     ///
