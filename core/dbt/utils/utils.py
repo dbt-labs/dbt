@@ -255,6 +255,18 @@ def _coerce_decimal(value):
     return value
 
 
+def dedupe_grantees(grants: Dict[str, Any]) -> Dict[str, Any]:
+    """Drop repeated grantees from each privilege's list, keeping the first occurrence."""
+    return {
+        privilege: (
+            list(dict.fromkeys(grantees))
+            if isinstance(grantees, list) and all(isinstance(g, str) for g in grantees)
+            else grantees
+        )
+        for privilege, grantees in grants.items()
+    }
+
+
 def fqn_search(root: Dict[str, Any], fqn: List[str]) -> Iterator[Dict[str, Any]]:
     """Iterate into a nested dictionary, looking for keys in the fqn as levels.
     Yield the level config.
