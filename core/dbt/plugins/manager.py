@@ -1,8 +1,10 @@
 import functools
 import importlib
+import importlib.util
 import logging
 import os
 import pkgutil
+import sys
 from types import MappingProxyType
 from typing import Callable, Dict, List, Mapping, NamedTuple, Sequence, Set, Tuple
 
@@ -116,6 +118,45 @@ def _notify_bundled_plugin_conflict(preferred: str, skipped: str) -> None:
         preferred,
         skipped,
     )
+
+
+def _is_running_as_main(module_name: str) -> bool:
+    """Return True if importing `module_name` would re-run the script executing as `__main__`.
+
+    A user script named `dbt_<something>.py` that invokes dbt programmatically sits on
+    `sys.path` (its directory is `sys.path[0]`), so plugin discovery finds it under the
+    `dbt_` prefix. Importing it again would execute the whole script a second time under
+    a new module name (#8562). This covers both `python dbt_job.py` and
+    `python -m dbt_job`."""
+    main = sys.modules.get("__main__")
+    if main is None:
+        return False
+
+    main_spec = getattr(main, "__spec__", None)
+    if main_spec is not None and main_spec.name == module_name:
+        return True
+
+    main_file = getattr(main, "__file__", None)
+    if not main_file:
+        return False
+    # Cheap name check first so discovery doesn't resolve a spec for every candidate.
+    if os.path.splitext(os.path.basename(main_file))[0] != module_name:
+        return False
+    try:
+        spec = importlib.util.find_spec(module_name)
+    except (ImportError, ValueError):
+        return False
+    origin = getattr(spec, "origin", None)
+    if not origin or not os.path.isfile(origin):
+        return False
+    return _same_file(origin, main_file)
+
+
+def _same_file(a: str, b: str) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
 
 
 def dbt_hook(func):
@@ -314,7 +355,9 @@ class PluginManager:
         disabled = cls._not_opted_in_bundled_modules(names_on_path)
         candidates = [n for n in names_on_path if n not in disabled]
         conflict_skips = cls._resolve_bundled_plugin_conflicts(candidates)
-        to_import = [n for n in candidates if n not in conflict_skips]
+        to_import = [
+            n for n in candidates if n not in conflict_skips and not _is_running_as_main(n)
+        ]
 
         # Bridge the Click-resolved value to the plugin's own gating before
         # import. See `_sync_bundled_plugin_env_vars` for the rationale.
