@@ -1045,10 +1045,13 @@ fn build_unit_test_schema_probe(
         })
         .collect::<Vec<_>>()
         .join(",");
+    // `query_sql` never reaches the warehouse, which receives `ctes` and
+    // `schema_sql`. It is the local probe and the cache-key shape, so it nests
+    // the model even when the recorded text is preserved: the historical
+    // `WITH {ctes} {schema_sql}` repeats WITH for a model that starts with one
+    // (dbt-labs/fs#18477).
     let query_sql = if ctes.is_empty() {
         schema_sql.clone()
-    } else if preserve_recorded_sql {
-        format!("WITH {ctes} {schema_sql}")
     } else {
         let body =
             DefaultStmtSplitter.strip_trailing_statement_terminator(&schema_sql, adapter_type);
@@ -1199,7 +1202,7 @@ fn infer_unit_test_expected_schema(
                 type_ops.as_ref(),
                 compiled_model_sql,
                 &rendered_subqueries,
-                options.preserve_recorded_probe_sql,
+                false,
             )
             .query_sql,
         )
@@ -5804,8 +5807,49 @@ mod tests {
         );
         assert_eq!(
             probe.query_sql,
-            format!("WITH {} {}", probe.ctes, probe.schema_sql)
+            format!(
+                "WITH {} SELECT * FROM (\n{}\n) AS __dbt_schema_probe",
+                probe.ctes,
+                DefaultStmtSplitter.strip_trailing_statement_terminator(&probe.schema_sql, adapter)
+            )
         );
+    }
+
+    /// With `preserve_recorded_probe_sql` (Mantle replay, old recordings), the
+    /// local probe handed to `RenderTaskHooks::try_infer_unit_test_schema`
+    /// used the historical `WITH <fixtures> <model>` text. A model with its
+    /// own WITH clause yielded `WITH <fixtures> WITH <model ctes> ...`, which
+    /// no dialect parses, so local schema inference failed with dbt0101
+    /// "mismatched input 'WITH'" or, after a CTE with OVER (...), "mismatched
+    /// input ')'" (dbt-labs/fs#18477). The local probe must nest the model
+    /// instead, while the warehouse texts (`ctes`, `schema_sql`) stay as
+    /// recorded.
+    #[test]
+    fn local_schema_probe_with_recorded_sql_nests_model_with_clause() {
+        for adapter in [AdapterType::Snowflake, AdapterType::Bigquery] {
+            let type_ops = DefaultTypeOps::new(adapter);
+            let model = "WITH ranked AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY id ORDER BY id DESC) AS rn FROM raw.events) SELECT id FROM ranked WHERE rn = 1";
+            let fixture = "SELECT 1 AS id UNION ALL SELECT 2 AS id";
+            let probe = build_unit_test_schema_probe(
+                adapter,
+                &type_ops,
+                model,
+                &[("raw.events".to_string(), fixture.to_string())],
+                true,
+            );
+            let name = create_cte_name_from_fqn(adapter, &type_ops, "raw.events");
+            assert_eq!(probe.ctes, format!("{name} as ({fixture})"), "{adapter:?}");
+            assert_eq!(
+                probe.query_sql,
+                format!(
+                    "WITH {} SELECT * FROM (\n{}\n) AS __dbt_schema_probe",
+                    probe.ctes, probe.schema_sql
+                ),
+                "{adapter:?}"
+            );
+            sqlparser::parser::Parser::parse_sql(sqlparser_dialect_for(adapter), &probe.query_sql)
+                .unwrap_or_else(|error| panic!("{adapter:?}: {error}: {}", probe.query_sql));
+        }
     }
 
     #[test]
