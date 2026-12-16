@@ -557,7 +557,8 @@ pub fn replay_dev_clone_decision(node_id: &str) -> Option<RunCacheCloneDecision>
 /// Deferred view models are not inserted — they are resolved via the
 /// remote fetch performed by [`run_cache_service_before_run`].
 /// Non-view materializations are no-ops (their compiled SQL is not
-/// view DDL).
+/// view DDL). Redshift views are no-ops too: their definition is read from
+/// the warehouse.
 pub fn insert_compiled_view_definition(
     ctx: &TaskRunnerCtx,
     node: &dyn InternalDbtNodeAttributes,
@@ -581,6 +582,15 @@ pub fn insert_compiled_view_definition(
     }
 
     let adapter_type = node.node_adapter();
+    // Redshift resolves the view body at `CREATE VIEW` and stores the resolved
+    // form: `select id from "db"."s"."t"` reads back as `SELECT t.id FROM s.t;`.
+    // A run that builds the view would send the compiled SQL, and a run that
+    // does not select the view would send the stored form. The service would
+    // see a changed view definition and rebuild a model behind the view. Every
+    // run reads the definition from the warehouse instead, as v1 does.
+    if adapter_type == AdapterType::Redshift {
+        return;
+    }
     let Ok(relation) = create_relation_from_node(adapter_type, node, None) else {
         return;
     };
