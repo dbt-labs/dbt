@@ -1,4 +1,4 @@
-use crate::{AdapterConfig, Auth, AuthError, AuthWarningPrinter, auth_configure_pipeline};
+use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthWarningPrinter};
 use database::Builder as DatabaseBuilder;
 use dbt_adbc::{Backend, athena, database};
 
@@ -6,7 +6,7 @@ const DEFAULT_CATALOG: &str = "awsdatacatalog";
 const DEFAULT_WORK_GROUP: &str = "primary";
 
 #[derive(Debug)]
-enum AthenaAuthIR<'a> {
+enum AthenaAuthType<'a> {
     Iam,
     AccessKey {
         access_key_id: &'a str,
@@ -23,17 +23,21 @@ enum AthenaAuthIR<'a> {
     },
 }
 
-impl<'a> AthenaAuthIR<'a> {
+struct AthenaAuthIR<'a> {
+    pub auth: AthenaAuthType<'a>,
+}
+
+impl<'a> AuthArgsIR for AthenaAuthIR<'a> {
     fn apply(
-        self,
+        self: Box<Self>,
         mut builder: DatabaseBuilder,
         _warning_printer: &dyn AuthWarningPrinter,
     ) -> Result<DatabaseBuilder, AuthError> {
-        match self {
-            Self::Iam => {
+        match self.auth {
+            AthenaAuthType::Iam => {
                 builder.with_named_option(athena::AUTH_TYPE, athena::auth_type::IAM)?;
             }
-            Self::AccessKey {
+            AthenaAuthType::AccessKey {
                 access_key_id,
                 secret_access_key,
             } => {
@@ -41,7 +45,7 @@ impl<'a> AthenaAuthIR<'a> {
                 builder.with_named_option(athena::ACCESS_KEY_ID, access_key_id)?;
                 builder.with_named_option(athena::SECRET_ACCESS_KEY, secret_access_key)?;
             }
-            Self::TemporaryCredentials {
+            AthenaAuthType::TemporaryCredentials {
                 access_key_id,
                 secret_access_key,
                 session_token,
@@ -51,7 +55,7 @@ impl<'a> AthenaAuthIR<'a> {
                 builder.with_named_option(athena::SECRET_ACCESS_KEY, secret_access_key)?;
                 builder.with_named_option(athena::SESSION_TOKEN, session_token)?;
             }
-            Self::Profile { profile_name } => {
+            AthenaAuthType::Profile { profile_name } => {
                 builder.with_named_option(athena::AUTH_TYPE, athena::auth_type::PROFILE)?;
                 builder.with_named_option(athena::PROFILE_NAME, profile_name)?;
             }
@@ -108,7 +112,7 @@ fn reject_unsupported_fields(config: &AdapterConfig) -> Result<(), AuthError> {
 fn parse_auth<'a>(
     config: &'a AdapterConfig,
     _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<AthenaAuthIR<'a>, AuthError> {
+) -> Result<AthenaAuthType<'a>, AuthError> {
     reject_unsupported_fields(config)?;
 
     // Auth path is inferred from which credential fields are set, matching
@@ -139,13 +143,13 @@ fn parse_auth<'a>(
         }
         let session_token = session_token.filter(|t| !t.is_empty());
         return Ok(if let Some(session_token) = session_token {
-            AthenaAuthIR::TemporaryCredentials {
+            AthenaAuthType::TemporaryCredentials {
                 access_key_id,
                 secret_access_key,
                 session_token,
             }
         } else {
-            AthenaAuthIR::AccessKey {
+            AthenaAuthType::AccessKey {
                 access_key_id,
                 secret_access_key,
             }
@@ -158,10 +162,10 @@ fn parse_auth<'a>(
                 "Athena 'aws_profile_name' must not be empty",
             ));
         }
-        return Ok(AthenaAuthIR::Profile { profile_name });
+        return Ok(AthenaAuthType::Profile { profile_name });
     }
 
-    Ok(AthenaAuthIR::Iam)
+    Ok(AthenaAuthType::Iam)
 }
 
 fn apply_connection_args(
@@ -215,8 +219,24 @@ impl Auth for AthenaAuth {
         Backend::Athena
     }
 
-    fn configure(&self, config: &AdapterConfig) -> Result<database::Builder, AuthError> {
-        auth_configure_pipeline!(self, &config, parse_auth, apply_connection_args)
+    fn parse_auth<'a>(
+        &self,
+        config: &'a AdapterConfig,
+    ) -> Result<Box<dyn AuthArgsIR + 'a>, AuthError> {
+        let auth = parse_auth(config, self.warning_printer.as_ref())?;
+        Ok(Box::new(AthenaAuthIR { auth }))
+    }
+
+    fn warning_printer(&self) -> &dyn AuthWarningPrinter {
+        self.warning_printer.as_ref()
+    }
+
+    fn apply_connection_args(
+        &self,
+        config: &AdapterConfig,
+        builder: database::Builder,
+    ) -> Result<database::Builder, AuthError> {
+        apply_connection_args(config, builder, self.warning_printer())
     }
 }
 

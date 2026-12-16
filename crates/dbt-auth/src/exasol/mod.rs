@@ -1,4 +1,4 @@
-use crate::{AdapterConfig, Auth, AuthError, AuthWarningPrinter, auth_configure_pipeline};
+use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthWarningPrinter};
 use database::Builder as DatabaseBuilder;
 use dbt_adbc::{Backend, database};
 use std::borrow::Cow;
@@ -7,7 +7,7 @@ const DEFAULT_HOST: &str = "localhost";
 const DEFAULT_PORT: &str = "8563";
 
 #[derive(Debug)]
-enum ExasolAuthIR<'a> {
+enum ExasolAuthType<'a> {
     UserPass {
         user: &'a str,
         password: Cow<'a, str>,
@@ -23,14 +23,18 @@ enum ExasolAuthIR<'a> {
     },
 }
 
-impl<'a> ExasolAuthIR<'a> {
-    pub fn apply(
-        self,
+struct ExasolAuthIR<'a> {
+    pub auth: ExasolAuthType<'a>,
+}
+
+impl<'a> AuthArgsIR for ExasolAuthIR<'a> {
+    fn apply(
+        self: Box<Self>,
         mut builder: DatabaseBuilder,
         _warning_printer: &dyn AuthWarningPrinter,
     ) -> Result<DatabaseBuilder, AuthError> {
-        match self {
-            Self::UserPass {
+        match self.auth {
+            ExasolAuthType::UserPass {
                 user,
                 password,
                 host,
@@ -94,7 +98,7 @@ impl<'a> ExasolAuthIR<'a> {
 fn parse_auth<'a>(
     config: &'a AdapterConfig,
     _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<ExasolAuthIR<'a>, AuthError> {
+) -> Result<ExasolAuthType<'a>, AuthError> {
     let encryption = config
         .get_string("encryption")
         .map(|s| s != "false" && s != "0" && s != "False")
@@ -113,7 +117,7 @@ fn parse_auth<'a>(
         .get_string("password")
         .ok_or_else(|| AuthError::config("Exasol requires 'password' in profile configuration"))?;
 
-    Ok(ExasolAuthIR::UserPass {
+    Ok(ExasolAuthType::UserPass {
         user,
         password,
         host: config.get_str("host").unwrap_or(DEFAULT_HOST),
@@ -153,8 +157,24 @@ impl Auth for ExasolAuth {
         Backend::Exasol
     }
 
-    fn configure(&self, config: &AdapterConfig) -> Result<database::Builder, AuthError> {
-        auth_configure_pipeline!(self, &config, parse_auth, apply_connection_args)
+    fn parse_auth<'a>(
+        &self,
+        config: &'a AdapterConfig,
+    ) -> Result<Box<dyn AuthArgsIR + 'a>, AuthError> {
+        let auth = parse_auth(config, self.warning_printer.as_ref())?;
+        Ok(Box::new(ExasolAuthIR { auth }))
+    }
+
+    fn warning_printer(&self) -> &dyn AuthWarningPrinter {
+        self.warning_printer.as_ref()
+    }
+
+    fn apply_connection_args(
+        &self,
+        config: &AdapterConfig,
+        builder: database::Builder,
+    ) -> Result<database::Builder, AuthError> {
+        apply_connection_args(config, builder, self.warning_printer())
     }
 }
 

@@ -2,15 +2,16 @@
 
 use std::borrow::Cow;
 
-use crate::{AdapterConfig, Auth, AuthError, AuthWarningPrinter};
+use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthWarningPrinter};
 
 use dbt_adbc::{
     Backend,
     database::{self, Builder as DatabaseBuilder},
 };
+use url::{Host, Url};
 
 const DEFAULT_AUTH: &str = "ActiveDirectoryServicePrincipal";
-const DEFAULT_PORT: &str = "1433";
+const DEFAULT_PORT: u16 = 1433;
 
 /// Parsed Microsoft Entra authentication settings for SQL Server / Fabric.
 ///
@@ -20,7 +21,7 @@ const DEFAULT_PORT: &str = "1433";
 /// for supported `authentication` profile values.
 #[derive(Debug)]
 #[allow(clippy::enum_variant_names)]
-enum SQLServerAuthIR<'a> {
+enum SQLServerAuthType<'a> {
     /// Unattended service-principal auth (default for Fabric).
     ///
     /// Profile: `authentication: ActiveDirectoryServicePrincipal` (alias: `ServicePrincipal`),
@@ -84,74 +85,103 @@ enum SQLServerAuthIR<'a> {
     ActiveDirectoryEnvironment,
 }
 
-impl<'a> SQLServerAuthIR<'a> {
-    pub fn apply(
-        self,
+#[derive(Debug)]
+struct SQLServerConnArgs<'a> {
+    pub host: Host,
+    /// `None` when the profile has no `port` or an empty one. Rendered as [DEFAULT_PORT].
+    pub port: Option<u16>,
+    pub database: &'a str,
+}
+
+#[derive(Debug)]
+struct SQLServerAuthIR<'a> {
+    pub auth: SQLServerAuthType<'a>,
+    pub conn: SQLServerConnArgs<'a>,
+}
+
+impl<'a> AuthArgsIR for SQLServerAuthIR<'a> {
+    fn apply(
+        self: Box<Self>,
         mut builder: DatabaseBuilder,
         _warning_printer: &dyn AuthWarningPrinter,
     ) -> Result<DatabaseBuilder, AuthError> {
+        use SQLServerAuthType::*;
+
+        // both "mssql://" and "sqlserver://" are supported by the driver,
+        // but it seems like "sqlserver://" is the preferred scheme according to the underlying Go driver docs.
+        //
+        // See: https://github.com/microsoft/go-mssqldb?tab=readme-ov-file#deprecated
+        let mut uri = {
+            let host = self.conn.host;
+            let port = self.conn.port.unwrap_or(DEFAULT_PORT);
+            let s = format!("sqlserver://{}:{port}", host);
+            Url::parse(&s).map_err(|error| {
+                adbc_core::error::Error::with_message_and_status(
+                    error.to_string(),
+                    adbc_core::error::Status::InvalidArguments,
+                )
+            })?
+        };
+        uri.query_pairs_mut()
+            .append_pair("database", self.conn.database)
+            .finish();
+
         // nearly all auth parameters are set in the URI
         // There are quite a few parameters that can be set
         // See: https://github.com/microsoft/go-mssqldb/tree/main?tab=readme-ov-file#connection-parameters-and-dsn
-        match self {
-            Self::ActiveDirectoryServicePrincipal {
+        match self.auth {
+            ActiveDirectoryServicePrincipal {
                 tenant_id,
                 client_id,
                 client_secret,
             } => {
-                if let Some(uri) = builder.uri.as_mut() {
-                    let uid: Cow<str> = tenant_id.map_or_else(
-                        || client_id.into(),
-                        |tenant_id| format!("{client_id}@{tenant_id}").into(),
-                    );
+                let uid: Cow<str> = tenant_id.map_or_else(
+                    || client_id.into(),
+                    |tenant_id| format!("{client_id}@{tenant_id}").into(),
+                );
 
-                    uri.query_pairs_mut()
-                        .append_pair("fedauth", "ActiveDirectoryServicePrincipal")
-                        .append_pair("user id", &uid)
-                        .append_pair("password", client_secret)
-                        .finish();
-                }
+                uri.query_pairs_mut()
+                    .append_pair("fedauth", "ActiveDirectoryServicePrincipal")
+                    .append_pair("user id", &uid)
+                    .append_pair("password", client_secret)
+                    .finish();
             }
-            Self::ActiveDirectoryAccessToken { access_token } => {
-                if let Some(uri) = builder.uri.as_mut() {
-                    // go-mssqldb reads the bearer token from `password` and requires no
-                    // `user id` for this workflow.
-                    uri.query_pairs_mut()
-                        .append_pair("fedauth", "ActiveDirectoryServicePrincipalAccessToken")
-                        .append_pair("password", access_token)
-                        .finish();
-                }
+            ActiveDirectoryAccessToken { access_token } => {
+                // go-mssqldb reads the bearer token from `password` and requires no
+                // `user id` for this workflow.
+                uri.query_pairs_mut()
+                    .append_pair("fedauth", "ActiveDirectoryServicePrincipalAccessToken")
+                    .append_pair("password", access_token)
+                    .finish();
             }
-            Self::ActiveDirectoryPassword {
+            ActiveDirectoryPassword {
                 client_id,
                 user,
                 password,
             } => {
-                if let Some(uri) = builder.uri.as_mut() {
-                    uri.query_pairs_mut()
-                        .append_pair("fedauth", "ActiveDirectoryPassword")
-                        .append_pair("user id", user)
-                        .append_pair("password", password)
-                        .append_pair("applicationclientid", client_id)
-                        .finish();
-                }
+                uri.query_pairs_mut()
+                    .append_pair("fedauth", "ActiveDirectoryPassword")
+                    .append_pair("user id", user)
+                    .append_pair("password", password)
+                    .append_pair("applicationclientid", client_id)
+                    .finish();
             }
-            Self::ActiveDirectoryEnvironment => {
-                if let Some(uri) = builder.uri.as_mut() {
-                    uri.query_pairs_mut()
-                        .append_pair("fedauth", "ActiveDirectoryEnvironment")
-                        .finish();
-                }
+            ActiveDirectoryEnvironment => {
+                uri.query_pairs_mut()
+                    .append_pair("fedauth", "ActiveDirectoryEnvironment")
+                    .finish();
             }
         }
+        builder.with_uri(uri);
         Ok(builder)
     }
 }
 
-fn parse_auth<'a>(
+fn parse_auth_type<'a>(
     config: &'a AdapterConfig,
     _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<SQLServerAuthIR<'a>, AuthError> {
+) -> Result<SQLServerAuthType<'a>, AuthError> {
+    use SQLServerAuthType::*;
     let mut authentication = config.get_str("authentication").unwrap_or(DEFAULT_AUTH);
 
     // https://github.com/microsoft/dbt-fabric/blob/0de219082282724a789b0d1b18509d39899da8e1/dbt/adapters/fabric/fabric_credentials.py#L78-L79
@@ -165,8 +195,8 @@ fn parse_auth<'a>(
         authentication = "ActiveDirectoryAccessToken";
     }
 
-    match authentication {
-        "ActiveDirectoryServicePrincipal" => Ok(SQLServerAuthIR::ActiveDirectoryServicePrincipal {
+    let auth = match authentication {
+        "ActiveDirectoryServicePrincipal" => Ok(ActiveDirectoryServicePrincipal {
             tenant_id: config.get_str("tenant_id"),
             client_id: config.require_str("client_id")?,
             client_secret: config.require_str("client_secret")?,
@@ -181,46 +211,53 @@ fn parse_auth<'a>(
                     "`access_token` must not be empty when using ActiveDirectoryAccessToken authentication",
                 ));
             }
-            Ok(SQLServerAuthIR::ActiveDirectoryAccessToken { access_token })
+            Ok(ActiveDirectoryAccessToken { access_token })
         }
-        "ActiveDirectoryPassword" => Ok(SQLServerAuthIR::ActiveDirectoryPassword {
+        "ActiveDirectoryPassword" => Ok(ActiveDirectoryPassword {
             user: config.require_str("UID")?,
             password: config.require_str("PWD")?,
             client_id: config.require_str("client_id")?,
         }),
-        "environment" => Ok(SQLServerAuthIR::ActiveDirectoryEnvironment),
+        "environment" => Ok(ActiveDirectoryEnvironment),
         "ActiveDirectoryInteractive" | "ActiveDirectoryIntegrated" | "CLI" | "auto" => {
             unimplemented!("authentication method {} not implemented", authentication)
         }
         _ => Err(AuthError::config(format!(
             "Invalid authentication method: {authentication} must be one of: [ActiveDirectoryServicePrincipal, ActiveDirectoryAccessToken, ActiveDirectoryPassword, environment]"
         ))),
-    }
+    }?;
+    Ok(auth)
 }
 
-fn apply_connection_args(
-    config: &AdapterConfig,
-    mut builder: DatabaseBuilder,
-    _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<DatabaseBuilder, AuthError> {
+fn parse_connection_args<'a>(
+    config: &'a AdapterConfig,
+) -> Result<SQLServerConnArgs<'a>, AuthError> {
+    // Parse `host` the way `Url::parse` parses the host of a `sqlserver://` URI. `sqlserver` is
+    // not a special scheme, so its host is an opaque host.
     let host = config.require_str("host")?;
-    let port = config
-        .get_string("port")
-        .unwrap_or_else(|| DEFAULT_PORT.into());
-
-    // both "mssql://" and "sqlserver://" are supported by the driver,
-    // but it seems like "sqlserver://" is the preferred scheme according to the underlying Go driver docs.
-    //
-    // See: https://github.com/microsoft/go-mssqldb?tab=readme-ov-file#deprecated
-    //
-    // TODO: we probably want to be a bit smarter about constructing the URI, but this is a start
-    builder.with_parse_uri(format!("sqlserver://{host}:{port}"))?;
-
-    if let Some(uri) = builder.uri.as_mut() {
-        uri.query_pairs_mut()
-            .append_pair("database", config.require_str("database")?)
-            .finish();
+    if host.is_empty() {
+        return Err(AuthError::config("`host` must not be empty"));
     }
+    let host = Host::parse_opaque(host)
+        .map_err(|e| AuthError::config(format!("Invalid `host` '{host}': {e}")))?;
+
+    // Parse `port` the way `Url::parse` parses the port of a URI: ASCII digits only, at most
+    // 65535. An empty `port` is the same as no `port`.
+    let port = match config.get_string("port").as_deref() {
+        None | Some("") => None,
+        Some(port) => port
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| port.parse::<u16>().ok())
+            .flatten()
+            .ok_or_else(|| {
+                AuthError::config(format!(
+                    "Invalid `port` '{port}': expected a number from 0 to 65535"
+                ))
+            })
+            .map(Some)?,
+    };
+    let database = config.require_str("database")?;
 
     // TODO: other parameters, i.e.
     // - connection timeout
@@ -231,6 +268,20 @@ fn apply_connection_args(
     // - retries
     //
     // See: https://github.com/microsoft/go-mssqldb/tree/main?tab=readme-ov-file#less-common-parameters
+
+    let args = SQLServerConnArgs {
+        host,
+        port,
+        database,
+    };
+    Ok(args)
+}
+
+fn apply_connection_args(
+    _config: &AdapterConfig,
+    mut builder: DatabaseBuilder,
+    _warning_printer: &dyn AuthWarningPrinter,
+) -> Result<DatabaseBuilder, AuthError> {
     Ok(builder)
 }
 
@@ -249,12 +300,26 @@ impl Auth for SQLServerAuth {
         Backend::SQLServer
     }
 
-    fn configure(&self, config: &AdapterConfig) -> Result<database::Builder, AuthError> {
-        let authentication_args = parse_auth(config, self.warning_printer.as_ref())?;
-        let builder = database::Builder::new(self.backend());
-        let builder = apply_connection_args(config, builder, self.warning_printer.as_ref())?;
-        let builder = authentication_args.apply(builder, self.warning_printer.as_ref())?;
-        Ok(builder)
+    fn parse_auth<'a>(
+        &self,
+        config: &'a AdapterConfig,
+    ) -> Result<Box<dyn AuthArgsIR + 'a>, AuthError> {
+        let auth = parse_auth_type(config, self.warning_printer.as_ref())?;
+        let conn = parse_connection_args(config)?;
+        let args = SQLServerAuthIR { auth, conn };
+        Ok(Box::new(args))
+    }
+
+    fn warning_printer(&self) -> &dyn AuthWarningPrinter {
+        self.warning_printer.as_ref()
+    }
+
+    fn apply_connection_args(
+        &self,
+        config: &AdapterConfig,
+        builder: database::Builder,
+    ) -> Result<database::Builder, AuthError> {
+        apply_connection_args(config, builder, self.warning_printer())
     }
 }
 
@@ -369,6 +434,23 @@ mod tests {
         let uri = uri_value(&outcome);
 
         assert_contains!(&uri, ":1433");
+    }
+
+    #[test]
+    fn test_empty_port_is_1433() {
+        let config = make_config([
+            ("authentication", "environment"),
+            ("host", "myserver.database.windows.net"),
+            ("port", ""),
+            ("database", "mydb"),
+        ]);
+
+        let outcome = SQLServerAuth::new(Box::new(crate::NoopAuthWarningPrinter))
+            .configure(&config)
+            .expect("configure");
+        let uri = uri_value(&outcome);
+
+        assert_contains!(&uri, "sqlserver://myserver.database.windows.net:1433?");
     }
 
     #[test]
@@ -489,6 +571,46 @@ mod tests {
             .expect_err("empty access_token must fail");
 
         assert_contains!(err.msg(), "`access_token` must not be empty");
+    }
+
+    fn configure_err(pairs: impl IntoIterator<Item = (&'static str, &'static str)>) -> AuthError {
+        let config = make_config(
+            [("authentication", "environment"), ("database", "mydb")]
+                .into_iter()
+                .chain(pairs),
+        );
+        SQLServerAuth::new(Box::new(crate::NoopAuthWarningPrinter))
+            .configure(&config)
+            .expect_err("configure must fail")
+    }
+
+    #[test]
+    fn test_invalid_host_fails_in_parse() {
+        for host in ["", "my server", "a/b", "user@host"] {
+            let err = configure_err([("host", host)]);
+            assert_contains!(err.msg(), "`host`");
+        }
+    }
+
+    #[test]
+    fn test_invalid_port_fails_in_parse() {
+        for port in ["+1433", "65536", "14x", "1433/x"] {
+            let err = configure_err([("host", "myserver"), ("port", port)]);
+            assert_contains!(err.msg(), "Invalid `port`");
+        }
+    }
+
+    #[test]
+    fn test_ipv6_host_and_numeric_port() {
+        let config: Mapping = dbt_yaml::from_str(
+            "{authentication: environment, host: '[::1]', port: 1434, database: mydb}",
+        )
+        .unwrap();
+        let outcome = SQLServerAuth::new(Box::new(crate::NoopAuthWarningPrinter))
+            .configure(&AdapterConfig::new(config))
+            .expect("configure");
+
+        assert_contains!(&uri_value(&outcome), "sqlserver://[::1]:1434");
     }
 
     #[test]

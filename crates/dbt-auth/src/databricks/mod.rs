@@ -1,4 +1,4 @@
-use crate::{AdapterConfig, Auth, AuthError, AuthWarningPrinter};
+use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthWarningPrinter};
 use database::Builder as DatabaseBuilder;
 use dbt_yaml::Value;
 use std::borrow::Cow;
@@ -57,7 +57,7 @@ impl DatabricksAuthType {
 }
 
 #[derive(Debug)]
-enum DatabricksAuthIR<'a> {
+enum DatabricksCredential<'a> {
     OAuthM2M {
         client_id: &'a str,
         client_secret: &'a str,
@@ -82,14 +82,18 @@ enum DatabricksAuthIR<'a> {
     },
 }
 
-impl<'a> DatabricksAuthIR<'a> {
-    pub fn apply(
-        self,
+struct DatabricksAuthIR<'a> {
+    pub auth: DatabricksCredential<'a>,
+}
+
+impl<'a> AuthArgsIR for DatabricksAuthIR<'a> {
+    fn apply(
+        self: Box<Self>,
         mut builder: DatabaseBuilder,
         _warning_printer: &dyn AuthWarningPrinter,
     ) -> Result<DatabaseBuilder, AuthError> {
-        match self {
-            Self::OAuthM2M {
+        match self.auth {
+            DatabricksCredential::OAuthM2M {
                 client_id,
                 client_secret,
             } => {
@@ -98,7 +102,7 @@ impl<'a> DatabricksAuthIR<'a> {
                 builder
                     .with_named_option(databricks::AUTH_TYPE, databricks::auth_type::OAUTH_M2M)?;
             }
-            Self::ExternalBrowserOAuth { client_id } => {
+            DatabricksCredential::ExternalBrowserOAuth { client_id } => {
                 if let Some(client_id) = client_id {
                     builder.with_named_option(databricks::CLIENT_ID, client_id)?;
                 }
@@ -107,7 +111,7 @@ impl<'a> DatabricksAuthIR<'a> {
                     databricks::auth_type::EXTERNAL_BROWSER,
                 )?;
             }
-            Self::AzureClientSecret {
+            DatabricksCredential::AzureClientSecret {
                 azure_client_id,
                 azure_client_secret,
             } => {
@@ -118,16 +122,16 @@ impl<'a> DatabricksAuthIR<'a> {
                     databricks::auth_type::AZURE_CLIENT_SECRET,
                 )?;
             }
-            Self::Token { token } => {
+            DatabricksCredential::Token { token } => {
                 builder.with_named_option(databricks::TOKEN, token)?;
                 builder.with_named_option(databricks::AUTH_TYPE, databricks::auth_type::PAT)?;
             }
-            Self::EnvOIDC { client_id } => {
+            DatabricksCredential::EnvOIDC { client_id } => {
                 builder
                     .with_named_option(databricks::AUTH_TYPE, databricks::auth_type::ENV_OIDC)?;
                 builder.with_named_option(databricks::OIDC_CLIENT_ID, client_id)?;
             }
-            Self::FileOIDC {
+            DatabricksCredential::FileOIDC {
                 client_id,
                 oidc_token_filepath,
             } => {
@@ -148,7 +152,7 @@ impl<'a> DatabricksAuthIR<'a> {
 fn parse_auth<'a>(
     config: &'a AdapterConfig,
     _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<DatabricksAuthIR<'a>, AuthError> {
+) -> Result<DatabricksCredential<'a>, AuthError> {
     // FIXME: dbt-databricks historically has allowed garbage in the auth_type field and only responds to
     // auth_type 'oauth'. Everything else means token
     match DatabricksAuthType::from_config(config) {
@@ -177,19 +181,19 @@ fn parse_auth<'a>(
             // with "access token is required when using auth type 'pat'".
             // https://app.notion.com/p/dbtlabs/Databricks-OAuth-for-Deployment-Environments-22bbb38ebda780dc9608ef05cfd757ff?source=copy_link
             if let Some(token) = config.get_str_non_empty("token") {
-                Ok(DatabricksAuthIR::Token { token })
+                Ok(DatabricksCredential::Token { token })
             } else if config.contains_key("azure_client_secret") {
-                Ok(DatabricksAuthIR::AzureClientSecret {
+                Ok(DatabricksCredential::AzureClientSecret {
                     azure_client_id: config.require_str("azure_client_id")?,
                     azure_client_secret: config.require_str("azure_client_secret")?,
                 })
             } else if config.contains_key("client_secret") {
-                Ok(DatabricksAuthIR::OAuthM2M {
+                Ok(DatabricksCredential::OAuthM2M {
                     client_id: config.require_str("client_id")?,
                     client_secret: config.require_str("client_secret")?,
                 })
             } else {
-                Ok(DatabricksAuthIR::ExternalBrowserOAuth {
+                Ok(DatabricksCredential::ExternalBrowserOAuth {
                     client_id: if config.contains_key("client_id") {
                         Some(config.require_str("client_id")?)
                     } else {
@@ -200,18 +204,18 @@ fn parse_auth<'a>(
         }
         Ok(DatabricksAuthType::EnvOIDC) => {
             if let Some(token) = config.get_str_non_empty("token") {
-                Ok(DatabricksAuthIR::Token { token })
+                Ok(DatabricksCredential::Token { token })
             } else {
-                Ok(DatabricksAuthIR::EnvOIDC {
+                Ok(DatabricksCredential::EnvOIDC {
                     client_id: config.require_str("client_id")?,
                 })
             }
         }
         Ok(DatabricksAuthType::FileOIDC) => {
             if let Some(token) = config.get_str_non_empty("token") {
-                Ok(DatabricksAuthIR::Token { token })
+                Ok(DatabricksCredential::Token { token })
             } else {
-                Ok(DatabricksAuthIR::FileOIDC {
+                Ok(DatabricksCredential::FileOIDC {
                     client_id: config.require_str("client_id")?,
                     // It's possible, though not recommended for this field to be provided
                     // as the environment variable DATABRICKS_OIDC_TOKEN_FILEPATH, or
@@ -225,7 +229,7 @@ fn parse_auth<'a>(
                 })
             }
         }
-        Ok(DatabricksAuthType::Token) | Err(_) => Ok(DatabricksAuthIR::Token {
+        Ok(DatabricksAuthType::Token) | Err(_) => Ok(DatabricksCredential::Token {
             token: config.require_str("token")?,
         }),
     }
@@ -415,8 +419,24 @@ impl Auth for DatabricksAuth {
         Backend::Databricks
     }
 
-    fn configure(&self, config: &AdapterConfig) -> Result<database::Builder, AuthError> {
-        crate::auth_configure_pipeline!(self, &config, parse_auth, apply_connection_args)
+    fn parse_auth<'a>(
+        &self,
+        config: &'a AdapterConfig,
+    ) -> Result<Box<dyn AuthArgsIR + 'a>, AuthError> {
+        let auth = parse_auth(config, self.warning_printer.as_ref())?;
+        Ok(Box::new(DatabricksAuthIR { auth }))
+    }
+
+    fn warning_printer(&self) -> &dyn AuthWarningPrinter {
+        self.warning_printer.as_ref()
+    }
+
+    fn apply_connection_args(
+        &self,
+        config: &AdapterConfig,
+        builder: database::Builder,
+    ) -> Result<database::Builder, AuthError> {
+        apply_connection_args(config, builder, self.warning_printer())
     }
 }
 

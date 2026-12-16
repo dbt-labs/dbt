@@ -47,8 +47,29 @@ pub trait Auth: Send + Sync {
     /// Return the XDBC backend this authenticator is for.
     fn backend(&self) -> Backend;
 
+    /// Parse the authentication arguments of `config`.
+    fn parse_auth<'a>(
+        &self,
+        config: &'a AdapterConfig,
+    ) -> Result<Box<dyn AuthArgsIR + 'a>, AuthError>;
+
+    /// The printer for warnings about the profile.
+    fn warning_printer(&self) -> &dyn AuthWarningPrinter;
+
+    /// Write the connection arguments of `config` to the database builder.
+    fn apply_connection_args(
+        &self,
+        config: &AdapterConfig,
+        builder: database::Builder,
+    ) -> Result<database::Builder, AuthError>;
+
     /// Configure the XDBC database builder.
-    fn configure(&self, config: &AdapterConfig) -> Result<database::Builder, AuthError>;
+    fn configure(&self, config: &AdapterConfig) -> Result<database::Builder, AuthError> {
+        let auth_args = self.parse_auth(config)?;
+        let builder = database::Builder::new(self.backend());
+        let builder = auth_args.apply(builder, self.warning_printer())?;
+        self.apply_connection_args(config, builder)
+    }
 
     /// Whether connecting with `config` waits on the user at the terminal. Defaults to `false`.
     fn is_interactive_auth(&self, _config: &AdapterConfig) -> bool {
@@ -56,18 +77,17 @@ pub trait Auth: Send + Sync {
     }
 }
 
-/// Macro used to structure the AdapterConfig -> database::Builder pipeline
-#[macro_export]
-macro_rules! auth_configure_pipeline {
-    ($self:expr, $cfg:expr, $parse_auth:path, $apply_connection_args:path) => {{
-        let authentication_args = $parse_auth($cfg, $self.warning_printer.as_ref())?;
-
-        let builder = database::Builder::new($self.backend());
-        let builder = authentication_args.apply(builder, $self.warning_printer.as_ref())?;
-        let builder = $apply_connection_args($cfg, builder, $self.warning_printer.as_ref())?;
-
-        Ok(builder)
-    }};
+/// Authentication arguments (intermediate representation) parsed from a profile.
+///
+/// The intermediate representation between the profile and the ADBC options
+/// passed to the ADBC database builder.
+pub trait AuthArgsIR {
+    /// Writes the authentication arguments to the database builder.
+    fn apply(
+        self: Box<Self>,
+        builder: database::Builder,
+        warning_printer: &dyn AuthWarningPrinter,
+    ) -> Result<database::Builder, AuthError>;
 }
 
 /// Factory function to create an Auth instance based on the backend type.

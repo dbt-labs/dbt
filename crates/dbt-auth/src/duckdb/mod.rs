@@ -1,12 +1,11 @@
 pub mod init;
 
-use crate::{AdapterConfig, Auth, AuthError, AuthWarningPrinter};
+use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthWarningPrinter};
 
 use dbt_adbc::{Backend, database};
 
 pub struct DuckDbAuth {
     backend: Backend,
-    #[allow(dead_code, reason = "unused until DuckDB auth has a warning to raise")]
     pub warning_printer: Box<dyn AuthWarningPrinter>,
 }
 
@@ -25,14 +24,51 @@ impl Auth for DuckDbAuth {
         self.backend
     }
 
-    fn configure(&self, config: &AdapterConfig) -> Result<database::Builder, AuthError> {
-        let mut builder = database::Builder::new(self.backend());
+    fn parse_auth<'a>(
+        &self,
+        config: &'a AdapterConfig,
+    ) -> Result<Box<dyn AuthArgsIR + 'a>, AuthError> {
+        let auth_args = parse_auth(config)?;
+        Ok(Box::new(auth_args))
+    }
 
-        let target = init::DuckDbTarget::from_config(config)?;
+    fn warning_printer(&self) -> &dyn AuthWarningPrinter {
+        self.warning_printer.as_ref()
+    }
+
+    fn apply_connection_args(
+        &self,
+        config: &AdapterConfig,
+        builder: database::Builder,
+    ) -> Result<database::Builder, AuthError> {
+        apply_connection_args(config, builder, self.warning_printer())
+    }
+}
+
+struct DuckDbAuthIR<'a> {
+    target: init::DuckDbTarget<'a>,
+    /// Whether the profile sets `path`. The builder gets the `path` option only then.
+    set_path: bool,
+}
+
+fn parse_auth(config: &AdapterConfig) -> Result<DuckDbAuthIR<'_>, AuthError> {
+    Ok(DuckDbAuthIR {
+        target: init::DuckDbTarget::from_config(config)?,
+        set_path: config.get_string("path").is_some(),
+    })
+}
+
+impl AuthArgsIR for DuckDbAuthIR<'_> {
+    fn apply(
+        self: Box<Self>,
+        mut builder: database::Builder,
+        _warning_printer: &dyn AuthWarningPrinter,
+    ) -> Result<database::Builder, AuthError> {
+        let DuckDbAuthIR { target, set_path } = *self;
 
         // DuckDB requires the database path to be specified
         // The path option from profiles.yml specifies where to store the database file
-        if config.get_string("path").is_some() {
+        if set_path {
             let path = match &target {
                 init::DuckDbTarget::Plain { path } => *path,
                 init::DuckDbTarget::MotherduckBrowserLogin { path, .. }
@@ -72,6 +108,14 @@ impl Auth for DuckDbAuth {
 
         Ok(builder)
     }
+}
+
+fn apply_connection_args(
+    _config: &AdapterConfig,
+    builder: database::Builder,
+    _warning_printer: &dyn AuthWarningPrinter,
+) -> Result<database::Builder, AuthError> {
+    Ok(builder)
 }
 
 #[cfg(test)]

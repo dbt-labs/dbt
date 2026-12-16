@@ -1,10 +1,10 @@
-use crate::{AdapterConfig, Auth, AuthError, AuthWarningPrinter, auth_configure_pipeline};
+use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthWarningPrinter};
 use database::Builder as DatabaseBuilder;
 
 use dbt_adbc::{Backend, database, lake_compute};
 
 #[derive(Debug)]
-enum LakeComputeAuthIR<'a> {
+enum LakeComputeAuthType<'a> {
     Token {
         token: &'a str,
     },
@@ -23,24 +23,28 @@ enum LakeComputeAuthIR<'a> {
     },
 }
 
-impl<'a> LakeComputeAuthIR<'a> {
+struct LakeComputeAuthIR<'a> {
+    pub auth: LakeComputeAuthType<'a>,
+}
+
+impl<'a> AuthArgsIR for LakeComputeAuthIR<'a> {
     fn apply(
-        self,
+        self: Box<Self>,
         mut builder: DatabaseBuilder,
         _warning_printer: &dyn AuthWarningPrinter,
     ) -> Result<DatabaseBuilder, AuthError> {
-        match self {
-            Self::ApiKey { api_key } => {
+        match self.auth {
+            LakeComputeAuthType::ApiKey { api_key } => {
                 builder
                     .with_named_option(lake_compute::AUTH_TYPE, lake_compute::auth_type::API_KEY)?;
                 builder.with_named_option(lake_compute::AUTH_API_KEY, api_key)?;
             }
-            Self::Token { token } => {
+            LakeComputeAuthType::Token { token } => {
                 builder
                     .with_named_option(lake_compute::AUTH_TYPE, lake_compute::auth_type::TOKEN)?;
                 builder.with_named_option(lake_compute::AUTH_TOKEN, token)?;
             }
-            Self::OktaBrowser {
+            LakeComputeAuthType::OktaBrowser {
                 auth_url,
                 token_url,
                 client_id,
@@ -59,7 +63,7 @@ impl<'a> LakeComputeAuthIR<'a> {
                     builder.with_named_option(lake_compute::OKTA_CLIENT_ID, v)?;
                 }
             }
-            Self::Fivetran {
+            LakeComputeAuthType::Fivetran {
                 credential,
                 auth_url,
             } => {
@@ -81,7 +85,7 @@ impl<'a> LakeComputeAuthIR<'a> {
 fn parse_auth<'a>(
     config: &'a AdapterConfig,
     _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<LakeComputeAuthIR<'a>, AuthError> {
+) -> Result<LakeComputeAuthType<'a>, AuthError> {
     // Absent `method` defaults to `'token'` -- the common case for a secondary
     // (non-default) `lake_compute` output, which otherwise needs no auth
     // config beyond a token. See fs#13653.
@@ -89,18 +93,18 @@ fn parse_auth<'a>(
         .get_str("method")
         .unwrap_or(lake_compute::auth_type::TOKEN);
     match method {
-        lake_compute::auth_type::API_KEY => Ok(LakeComputeAuthIR::ApiKey {
+        lake_compute::auth_type::API_KEY => Ok(LakeComputeAuthType::ApiKey {
             api_key: config.require_str("api_key")?,
         }),
-        lake_compute::auth_type::TOKEN => Ok(LakeComputeAuthIR::Token {
+        lake_compute::auth_type::TOKEN => Ok(LakeComputeAuthType::Token {
             token: config.require_str("token")?,
         }),
-        lake_compute::auth_type::OKTA_BROWSER => Ok(LakeComputeAuthIR::OktaBrowser {
+        lake_compute::auth_type::OKTA_BROWSER => Ok(LakeComputeAuthType::OktaBrowser {
             auth_url: config.get_str("okta_auth_url"),
             token_url: config.get_str("okta_token_url"),
             client_id: config.get_str("okta_client_id"),
         }),
-        lake_compute::auth_type::FIVETRAN => Ok(LakeComputeAuthIR::Fivetran {
+        lake_compute::auth_type::FIVETRAN => Ok(LakeComputeAuthType::Fivetran {
             credential: config.require_str("fivetran_credential")?,
             auth_url: config.get_str("fivetran_auth_url"),
         }),
@@ -157,8 +161,24 @@ impl Auth for LakeComputeAuth {
         Backend::LakeCompute
     }
 
-    fn configure(&self, config: &AdapterConfig) -> Result<database::Builder, AuthError> {
-        auth_configure_pipeline!(self, &config, parse_auth, apply_connection_args)
+    fn parse_auth<'a>(
+        &self,
+        config: &'a AdapterConfig,
+    ) -> Result<Box<dyn AuthArgsIR + 'a>, AuthError> {
+        let auth = parse_auth(config, self.warning_printer.as_ref())?;
+        Ok(Box::new(LakeComputeAuthIR { auth }))
+    }
+
+    fn warning_printer(&self) -> &dyn AuthWarningPrinter {
+        self.warning_printer.as_ref()
+    }
+
+    fn apply_connection_args(
+        &self,
+        config: &AdapterConfig,
+        builder: database::Builder,
+    ) -> Result<database::Builder, AuthError> {
+        apply_connection_args(config, builder, self.warning_printer())
     }
 }
 

@@ -1,5 +1,5 @@
 use crate::config::yml_value_to_string;
-use crate::{AdapterConfig, Auth, AuthError, AuthWarningPrinter, auth_configure_pipeline};
+use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthWarningPrinter};
 use database::Builder as DatabaseBuilder;
 
 use dbt_adbc::{Backend, clickhouse, database};
@@ -13,7 +13,7 @@ const DEFAULT_USER: &str = "default";
 const APP_NAME: &str = "dbt";
 
 #[derive(Debug)]
-enum ClickHouseAuthIR<'a> {
+enum ClickHouseAuthType<'a> {
     UserPass {
         user: &'a str,
         password: Cow<'a, str>,
@@ -23,14 +23,18 @@ enum ClickHouseAuthIR<'a> {
     },
 }
 
-impl<'a> ClickHouseAuthIR<'a> {
-    pub fn apply(
-        self,
+struct ClickHouseAuthIR<'a> {
+    pub auth: ClickHouseAuthType<'a>,
+}
+
+impl<'a> AuthArgsIR for ClickHouseAuthIR<'a> {
+    fn apply(
+        self: Box<Self>,
         mut builder: DatabaseBuilder,
         _warning_printer: &dyn AuthWarningPrinter,
     ) -> Result<DatabaseBuilder, AuthError> {
-        match self {
-            Self::UserPass {
+        match self.auth {
+            ClickHouseAuthType::UserPass {
                 user,
                 password,
                 host,
@@ -59,7 +63,7 @@ fn bool_flag(config: &AdapterConfig, key: &str) -> bool {
 fn parse_auth<'a>(
     config: &'a AdapterConfig,
     _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<ClickHouseAuthIR<'a>, AuthError> {
+) -> Result<ClickHouseAuthType<'a>, AuthError> {
     let secure = bool_flag(config, "secure");
 
     let default_port = if secure {
@@ -68,7 +72,7 @@ fn parse_auth<'a>(
         DEFAULT_HTTP_PORT
     };
 
-    Ok(ClickHouseAuthIR::UserPass {
+    Ok(ClickHouseAuthType::UserPass {
         user: config.get_str("user").unwrap_or(DEFAULT_USER),
         password: config.get_string("password").unwrap_or(Cow::Borrowed("")),
         host: config.get_str("host").unwrap_or(DEFAULT_HOST),
@@ -142,8 +146,24 @@ impl Auth for ClickHouseAuth {
         Backend::ClickHouse
     }
 
-    fn configure(&self, config: &AdapterConfig) -> Result<database::Builder, AuthError> {
-        auth_configure_pipeline!(self, &config, parse_auth, apply_connection_args)
+    fn parse_auth<'a>(
+        &self,
+        config: &'a AdapterConfig,
+    ) -> Result<Box<dyn AuthArgsIR + 'a>, AuthError> {
+        let auth = parse_auth(config, self.warning_printer.as_ref())?;
+        Ok(Box::new(ClickHouseAuthIR { auth }))
+    }
+
+    fn warning_printer(&self) -> &dyn AuthWarningPrinter {
+        self.warning_printer.as_ref()
+    }
+
+    fn apply_connection_args(
+        &self,
+        config: &AdapterConfig,
+        builder: database::Builder,
+    ) -> Result<database::Builder, AuthError> {
+        apply_connection_args(config, builder, self.warning_printer())
     }
 }
 
