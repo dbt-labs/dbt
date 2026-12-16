@@ -41,7 +41,9 @@
     {% if raw_strategy == 'merge' and file_format not in ['delta', 'iceberg', 'hudi'] %}
       {% do exceptions.raise_compiler_error(invalid_merge_msg) %}
     {% endif %}
-    {% if raw_strategy in ['insert_overwrite', 'microbatch'] and target.endpoint %}
+    {#-- DIVERGENCE: a Fabric Lakehouse profile sets `endpoint` to the Fabric API URL, which is
+         not the SQL endpoint this check is for. v1 dbt-fabricspark did not apply it. --#}
+    {% if raw_strategy in ['insert_overwrite', 'microbatch'] and target.endpoint and spark__target_platform() != 'fabric_lakehouse' %}
       {% do exceptions.raise_compiler_error(invalid_insert_overwrite_endpoint_msg) %}
     {% endif %}
   {% endif %}

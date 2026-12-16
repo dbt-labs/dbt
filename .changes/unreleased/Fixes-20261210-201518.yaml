@@ -1,0 +1,7 @@
+kind: Fixes
+body: 'Spark on Fabric Lakehouse: incremental models no longer fail with REQUIRES_SINGLE_PART_NAMESPACE when the model reads a table by three-part name. Every strategy now reads the model SQL as a subquery instead of a temp view, and insert_overwrite and microbatch are no longer rejected because the profile sets an endpoint.'
+time: 2026-12-10T20:15:18.682823+13:00
+custom:
+    author: arkin-nz
+    issue: "17474"
+    project: dbt-core

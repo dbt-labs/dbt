@@ -52,12 +52,23 @@
     {% do persist_constraints(target_relation, model) %}
   {%- else -%}
     {#-- Relation must be merged --#}
-    {%- call statement('create_tmp_relation', language=language) -%}
-      {{ create_table_as(True, tmp_relation, compiled_code, language) }}
-    {%- endcall -%}
-    {%- do process_schema_changes(on_schema_change, tmp_relation, existing_relation) -%}
+    {#-- DIVERGENCE BEGIN: Fabric cannot read a temp view that uses three-part names,
+         so read the model SQL as a subquery. https://github.com/dbt-labs/dbt/issues/17474 --#}
+    {%- if language == 'sql' and spark__target_platform() == 'fabric_lakehouse' -%}
+      {%- set source_sql = adapter.strip_trailing_statement_terminator(compiled_code) -%}
+      {#-- The closing paren is on its own line so a trailing `--` comment cannot hide it --#}
+      {%- set source = '(\n' ~ source_sql ~ '\n)' -%}
+      {%- do spark__process_schema_changes_from_query(on_schema_change, source_sql, existing_relation) -%}
+    {%- else -%}
+      {%- call statement('create_tmp_relation', language=language) -%}
+        {{ create_table_as(True, tmp_relation, compiled_code, language) }}
+      {%- endcall -%}
+      {%- do process_schema_changes(on_schema_change, tmp_relation, existing_relation) -%}
+      {%- set source = tmp_relation -%}
+    {%- endif -%}
+    {#-- DIVERGENCE END --#}
     {%- call statement('main') -%}
-      {{ dbt_spark_get_incremental_sql(strategy, tmp_relation, target_relation, existing_relation, unique_key, incremental_predicates) }}
+      {{ dbt_spark_get_incremental_sql(strategy, source, target_relation, existing_relation, unique_key, incremental_predicates) }}
     {%- endcall -%}
     {%- if language == 'python' -%}
       {#--
