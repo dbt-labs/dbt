@@ -98,6 +98,7 @@ impl DefaultAdapterFactory {
         behavior_flag_overrides: BTreeMap<String, bool>,
         cloud_config: Option<&ResolvedCloudConfig>,
         threads: Option<usize>,
+        log_driver_downloads: bool,
     ) -> FsResult<Arc<dyn AdapterEngine>> {
         let backend = backend_of(adapter_type);
         let auth: Arc<dyn Auth> = auth_for_backend(backend).into();
@@ -142,7 +143,7 @@ impl DefaultAdapterFactory {
                 ))
             }
             _ => {
-                let inner = Arc::new(AdbcEngine::new(
+                let inner = Box::new(AdbcEngine::new(
                     adapter_type,
                     auth,
                     adapter_config,
@@ -155,6 +156,8 @@ impl DefaultAdapterFactory {
                     threads,
                     dbt_cloud_project_id,
                 ));
+                let inner: Arc<AdbcEngine> =
+                    Arc::from(inner.with_driver_download_logging(log_driver_downloads));
                 match replay_mode {
                     Some(ReplayMode::FsRecord(path)) => {
                         Arc::new(RecordReplayEngine::record(inner, path.clone()))
@@ -186,6 +189,8 @@ impl AdapterFactory for DefaultAdapterFactory {
 
         let behavior_flag_overrides = dbt_adapter_engine::behavior::overrides_from_flags(&flags);
 
+        // We don't log on the OSS distro that uses the DefaultAdapterFactory.
+        let log_driver_downloads = false;
         let engine = Self::create_engine(
             adapter_type,
             AdapterConfig::new(adapter_config.repr().clone()),
@@ -196,6 +201,7 @@ impl AdapterFactory for DefaultAdapterFactory {
             behavior_flag_overrides,
             cloud_config,
             threads,
+            log_driver_downloads,
         )?;
 
         let adapter_impl = Arc::new(AdapterImpl::new(engine, schema_cache));
@@ -247,6 +253,7 @@ mod tests {
             BTreeMap::new(),
             None,
             None,
+            false,
         )
         .expect("create_engine should succeed")
     }

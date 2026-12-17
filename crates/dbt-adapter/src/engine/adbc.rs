@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
-use adbc_core::options::{OptionDatabase, OptionValue};
+use adbc_core::options::{AdbcVersion, OptionDatabase, OptionValue};
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, RecordBatch};
 use arrow_schema::Schema;
@@ -24,7 +24,7 @@ use dbt_auth::{AdapterConfig, Auth, AuthError};
 use dbt_common::AdapterResult;
 use dbt_common::behavior_flags::Behavior;
 use dbt_common::cancellation::CancellationToken;
-use dbt_common::tracing::dbt_emit::emit_debug_log_message;
+use dbt_common::tracing::dbt_emit::{emit_debug_log_message, emit_info_log_message};
 use dbt_common::tracing::emit::{create_info_span, emit_trace_event};
 use dbt_common::tracing::layers::tui_layer::TuiSuspendProgressBars;
 use dbt_schemas::schemas::common::ResolvedQuoting;
@@ -214,6 +214,7 @@ pub struct AdbcEngine {
     /// The platform token `configured_databases` hold and when to resolve the
     /// credential again. Lock it before `configured_databases`.
     platform_token_state: Mutex<PlatformTokenState>,
+    log_driver_downloads: bool,
 }
 
 impl AdbcEngine {
@@ -253,6 +254,7 @@ impl AdbcEngine {
             dbt_cloud_project_id,
             clickhouse_capabilities: OnceLock::new(),
             platform_token_state: Mutex::new(PlatformTokenState::default()),
+            log_driver_downloads: false,
         }
     }
 
@@ -322,6 +324,11 @@ impl AdbcEngine {
         &self.mode
     }
 
+    pub fn with_driver_download_logging(mut self: Box<Self>, enabled: bool) -> Box<Self> {
+        self.log_driver_downloads = enabled;
+        self
+    }
+
     fn load_driver_and_configure_database(
         &self,
         config: &AdapterConfig,
@@ -349,9 +356,19 @@ impl AdbcEngine {
         };
 
         // This will load the "bridge" driver if load_strategy is Remote.
-        let mut driver = driver::Builder::new(backend, load_strategy)
-            .try_load()
-            .map_err(adbc_error_to_adapter_error)?;
+        let adbc_driver =
+            driver::AdbcDriver::try_load_dynamic(backend, AdbcVersion::default(), load_strategy)
+                .map_err(adbc_error_to_adapter_error)?;
+        if self.log_driver_downloads
+            && matches!(adbc_driver.origin, driver::DriverOrigin::Downloaded)
+        {
+            let (backend_name, triplet) = install::driver_parameters(backend);
+            emit_info_log_message(format!(
+                "Downloaded ADBC driver for {backend_name} {} ({}-{})",
+                triplet.version, triplet.arch, triplet.os
+            ));
+        }
+        let mut driver: Box<dyn Driver> = Box::new(adbc_driver);
 
         // The database is configured only once even if this runs multiple times,
         // unless a different configuration is provided.
