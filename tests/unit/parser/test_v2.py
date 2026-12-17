@@ -393,6 +393,26 @@ class TestParseWithV2:
         assert child_env["DBT_ENGINE_STATE_OAUTH_CLIENT_ID"] == "client-id"
         assert child_env["DBT_ENGINE_STATE_API_URL"] == "https://state.example.com"
 
+    def test_tells_subprocess_to_skip_dotenv(self, tmp_path: Path, _patch_v2_deps):
+        """dbt-core already loaded .env. If fs loaded it again, it would restore
+        the vars stripped above, so the child env must disable that."""
+        captured = {}
+
+        def _capture(argv, *args, **kwargs):
+            captured["env"] = kwargs.get("env")
+            return _fake_parser(json.dumps({"metadata": {}}))(argv, *args, **kwargs)
+
+        with mock.patch.dict("os.environ", {"DBT_ENGINE_NO_DOTENV": "0"}, clear=False), mock.patch(
+            "dbt.parser.v2.subprocess.Popen", side_effect=_capture
+        ), mock.patch(
+            "dbt.parser.v2._load_writable_manifest", return_value=mock.MagicMock()
+        ), mock.patch(
+            "dbt.parser.v2.Manifest.from_writable_manifest", return_value=mock.MagicMock()
+        ):
+            parse_with_v2(self._runtime_config(tmp_path), write=False, write_json=False)
+
+        assert captured["env"]["DBT_ENGINE_NO_DOTENV"] == "1"
+
     def test_nonzero_exit_raises(self, tmp_path: Path, _patch_v2_deps):
         with mock.patch(
             "dbt.parser.v2.subprocess.Popen",

@@ -1,0 +1,6 @@
+kind: Fixes
+body: Stop the v2 parser from reloading .env, which restored engine env vars dbt-core had removed
+time: 2026-12-14T14:22:23.559732-07:00
+custom:
+    Author: aiguofer
+    Issue: N/A
