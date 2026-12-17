@@ -8,18 +8,32 @@ requires-python = ">=3.10"
 dynamic = ["version"]
 dependencies = ["mashumaro[msgpack]>=3.14"]
 
-# The `dbt` CLI is served from this wheel's compiled extension (dbt._core), so
-# `pip install dbt-core` provides both the command line and the programmatic API.
+# The `dbt` CLI is served from this wheel's compiled extension (dbt_oss_engine._core),
+# so `pip install dbt-core` provides both the command line and the programmatic API.
 [project.scripts]
 dbt = "dbt.cli.main:cli"
 
+# The shim (`dbt/_engine.py`, shipped by every distribution) loads the registered
+# engine with the highest `PRIORITY`. The open-source engine registers lowest, so
+# it only runs when no other engine is installed.
+[project.entry-points."dbt.engines"]
+oss = "dbt_oss_engine"
+
 [tool.maturin]
-# The compiled extension lands at dbt/_core.so inside the installed package.
-module-name = "dbt._core"
+# The compiled extension lands at dbt_oss_engine/_core.abi3.so. Each distribution
+# names its own engine module so the wheels can be installed side by side; the
+# `dbt` shim package is the same in all of them.
+module-name = "dbt_oss_engine._core"
 # Pure-Python sources shipped alongside the extension. Kept inside the crate so
 # maturin bundles them into the wheel (a python-source outside the crate dir is
 # not picked up by `maturin build`).
 python-source = "python"
+# maturin only bundles the package named by `module-name` (dbt_oss_engine);
+# the shim package `dbt` has to be named explicitly.
+include = [{ path = "python/dbt/**/*", format = ["sdist", "wheel"] }]
+# That glob also matches bytecode left by a local test run; every distribution must
+# ship exactly the same shim files (scripts/check_wheel_layout.py).
+exclude = [{ path = "**/__pycache__/**", format = ["sdist", "wheel"] }]
 
 [dependency-groups]
 test = ["pytest>=9.1"]
@@ -48,7 +62,7 @@ mypy_path = "python"
 
 # The compiled extension has no type stubs yet (pyo3-stub-gen is a follow-up).
 [[tool.mypy.overrides]]
-module = "dbt._core"
+module = "dbt_oss_engine._core"
 ignore_missing_imports = true
 
 # pytest is only installed in the test venv, not the lint venv (check-py).
