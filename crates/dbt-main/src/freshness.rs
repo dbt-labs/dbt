@@ -10,8 +10,9 @@ use dbt_common::{ErrorCode, FsResult};
 use dbt_dag::schedule::Schedule;
 use dbt_freshness::freshness::{
     FreshnessTimestamps, build_freshness_artifact, build_sources_artifact, emit_freshness_stats,
-    freshness_results_to_context, run_freshness_with_errors, should_write_sources_json,
-    write_freshness_json, write_freshness_results_parquet, write_sources_json,
+    freshness_context_results_to_value, freshness_results_to_context, run_freshness_with_errors,
+    should_write_sources_json, write_freshness_json, write_freshness_results_parquet,
+    write_sources_json,
 };
 use dbt_jinja_utils::jinja_environment::JinjaEnv;
 use dbt_schemas::schemas::DbtCommandExecutionArtifacts;
@@ -128,7 +129,7 @@ pub async fn run_freshness_command(
             None,
             jinja_env,
             &base_context,
-            Value::from_serialize(&freshness_context_results),
+            freshness_context_results_to_value(&freshness_context_results),
         )
         .await?;
     }
