@@ -16,6 +16,7 @@ use dbt_common::io_args::{
 use dbt_common::tracing::dbt_emit::emit_warn_log_message;
 use dbt_schemas::dbt_utils::resolve_package_quoting;
 use dbt_schemas::schemas::common::DbtQuoting;
+use dbt_schemas::schemas::profiles::DbConfig;
 use dbt_schemas::schemas::project::AdapterProjectConfig;
 use dbt_schemas::state::{ProfileAdapter, resolve_effective_propagation_target};
 use indexmap::IndexMap;
@@ -404,6 +405,20 @@ pub(crate) fn select_node_adapter(
 ) -> FsResult<AdapterType> {
     validate_node_adapter(authored, path)?;
     Ok(picked.unwrap_or(default_adapter))
+}
+
+// Special `default_catalog` values that do not require a catalog configuration.
+const RESERVED_DEFAULT_CATALOGS: &[&str] = &["mdls", "horizon"];
+
+// TODO: Decide whether a node's `database` config should beat `default_catalog`; for now it does.
+pub(crate) fn lake_compute_default_catalog_name(config: &DbConfig) -> Option<&str> {
+    match config {
+        DbConfig::LakeCompute(config) => config
+            .default_catalog
+            .as_deref()
+            .filter(|default_catalog| !RESERVED_DEFAULT_CATALOGS.contains(default_catalog)),
+        _ => None,
+    }
 }
 
 /// Fills a node's `quoting` from `adapter`'s `adapters:` entry, then from `adapter`'s default.

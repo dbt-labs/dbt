@@ -110,7 +110,8 @@ use super::resolve_tests::persist_generic_data_tests::{
     TestUnrenderedConfigs, extract_test_unrendered_configs,
 };
 use super::resolve_utils::{
-    node_effective_propagation_target, resolve_node_quoting, select_node_adapter, validate_compute,
+    lake_compute_default_catalog_name, node_effective_propagation_target, resolve_node_quoting,
+    select_node_adapter, validate_compute,
 };
 use super::validate_models::validate_model;
 
@@ -884,6 +885,21 @@ async fn build_model_nodes(
             selected_adapter,
             &dbt_asset.path,
         )?;
+        if selected_adapter == AdapterType::LakeCompute
+            && model_config.catalog_name.is_none()
+            && model_config
+                .database
+                .clone()
+                .into_inner()
+                .unwrap_or(None)
+                .is_none()
+        {
+            let scope = parse_adapter_scopes
+                .get(selected_adapter)
+                .map_err(|e| e.with_location(dbt_asset.path.to_path_buf()))?;
+            model_config.catalog_name =
+                lake_compute_default_catalog_name(&scope.config).map(str::to_string);
+        }
 
         // catalog check: a catalog_name with no match would otherwise silently materialize to the default catalog
         if model_config.enabled
