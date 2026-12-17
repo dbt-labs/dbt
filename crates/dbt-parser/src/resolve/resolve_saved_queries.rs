@@ -346,6 +346,8 @@ pub async fn resolve_saved_queries(
                     compute: None,
                     enabled: true,
                     extended_model: false,
+                    has_cross_project_ref: false,
+                    has_deferred_ref: false,
                     persist_docs: None,
                     columns: Default::default(),
                     refs: vec![],

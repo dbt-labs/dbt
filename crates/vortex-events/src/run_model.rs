@@ -170,11 +170,14 @@ fn run_model(
         adapter_type: node.adapter.clone().unwrap_or_default(),
         // the static analysis level the node runs with: strict, baseline or off
         static_analysis: node.static_analysis().as_static_ref().to_string(),
-        // Not reported.
-        store_failures: false,
-        has_constraints: false,
-        has_cross_project_ref: false,
-        has_deferred_ref: false,
+        // whether the data test stores its failing rows
+        store_failures: node.store_failures.unwrap_or(false),
+        // whether the model has a model-level or column-level constraint
+        has_constraints: node.has_constraints.unwrap_or(false),
+        // whether the node refs a public model of an upstream project
+        has_cross_project_ref: node.has_cross_project_ref.unwrap_or(false),
+        // whether the node depends on a node resolved from the deferred state
+        has_deferred_ref: node.has_deferred_ref.unwrap_or(false),
         // the time the node's Render task took in seconds
         render_time,
         // the time the node's Analyze task took in seconds
@@ -396,6 +399,9 @@ mod tests {
         model.catalog_type = Some("iceberg_rest".to_string());
         model.set_compute_mode(NodeComputeMode::Remote);
         model.set_static_analysis(NodeStaticAnalysis::Baseline);
+        model.has_constraints = Some(true);
+        model.has_cross_project_ref = Some(true);
+        model.has_deferred_ref = Some(true);
         model.rows_affected = Some(7);
         model.idle_time_ms = Some(500);
         // BigQuery job metrics; a microbatch model has the totals over its batches here.
@@ -439,6 +445,9 @@ mod tests {
                 slot_ms: Some(30),
                 adapter_type: "bigquery".to_string(),
                 static_analysis: "baseline".to_string(),
+                has_constraints: true,
+                has_cross_project_ref: true,
+                has_deferred_ref: true,
                 ..Default::default()
             }
         );

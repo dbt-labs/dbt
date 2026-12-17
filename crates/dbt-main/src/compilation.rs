@@ -2052,6 +2052,12 @@ impl DbtProjectCompilation {
             )
             .await?;
 
+        // Deferral is final here, so each node can record which of its upstream nodes come from
+        // an upstream project or from the deferred state.
+        resolved_state
+            .nodes
+            .set_upstream_ref_flags(defer_state.deferred_unique_ids.values());
+
         // Step 5: Fixup resolved state to store the defer nodes. Node resolver also gets fixed-up too.
         if let Some(nodes) = defer_state.defer_nodes {
             dbt_defer::set_defer_context_on_resolver(
