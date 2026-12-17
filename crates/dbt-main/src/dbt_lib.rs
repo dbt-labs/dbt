@@ -1771,11 +1771,12 @@ impl<'a> AllPhasesExecutor<'a> {
     }
 
     /// Warns when a flag that writes the index or the information schema will write less than
-    /// the user may expect, for lack of `--static-analysis strict` or of lineage.
-    fn advise_on_index_flags(&self) {
-        // Inform the user that schemas and CLL require --static-analysis strict.
+    /// the user may expect, for lack of strict static analysis or of lineage.
+    fn advise_on_index_flags(&self, resolved_state: &ResolverState) {
+        // Inform the user that schemas require strict static analysis (from the CLI or a
+        // model's config) and that CLL requires --static-analysis strict.
         // CLL is auto-enabled when generate-info-schema (or write-index) meets
-        // strict SA; this advisory covers the remaining epochs-only path.
+        // --static-analysis strict; this advisory covers the remaining epochs-only path.
         // Emitted after load_and_resolve_state so the project's
         // warn_error_options (applied during loading) can silence/upgrade these warnings.
         //
@@ -1800,7 +1801,12 @@ impl<'a> AllPhasesExecutor<'a> {
         let strict_static_analysis = self
             .arg
             .static_analysis
-            .is_some_and(dbt_common::static_analysis::is_strict_static_analysis);
+            .is_some_and(dbt_common::static_analysis::is_strict_static_analysis)
+            || resolved_state.nodes.models.values().any(|m| {
+                dbt_common::static_analysis::is_strict_static_analysis(
+                    *m.__base_attr__.static_analysis,
+                )
+            });
         // Name the public flag when the user passed one, so the advice is actionable.
         // `--write-index` / `--write-metadata` are hidden; still name them if that is
         // what the invocation actually set.
@@ -1997,7 +2003,7 @@ impl<'a> AllPhasesExecutor<'a> {
         self.captured_artifacts.invocation_facts =
             Some(invocation_facts(&compilation.resolved_state));
 
-        self.advise_on_index_flags();
+        self.advise_on_index_flags(&compilation.resolved_state);
 
         let schedule_desc = retry_schedule
             .as_ref()
