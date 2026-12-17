@@ -46,6 +46,7 @@ use dbt_common::tracing::span_info::find_and_update_span_attrs;
 use dbt_common::{ErrorCode, FsError, FsResult, fs_err};
 use dbt_frontend_common::ident::FullyQualifiedName;
 use dbt_frontend_common::named_reference::NamedReference;
+use dbt_frontend_common::table_functions::TableFunctionReference;
 use dbt_jinja_utils::jinja_environment::JinjaEnv;
 use dbt_jinja_utils::phases::run::build_run_node_context;
 use dbt_schemas::materialization_resolver::MaterializationResolver;
@@ -83,6 +84,7 @@ use dbt_state::request_builder::{
 };
 use dbt_state::service_client::RunCacheServiceError;
 use dbt_state::stage::{StageDependency, stage_dependencies};
+use dbt_state::table_function::resolve_table_functions;
 use dbt_telemetry::{ExecutionPhase, NodeEvaluated, NodeType};
 
 use crate::run_cache::column_aware::{
@@ -5247,6 +5249,7 @@ async fn collect_query_dependencies(
     let ParsedSqlRelations {
         relations,
         unsupported_references,
+        table_functions,
         stages,
     } = match parse_sql_relations_for_run_cache(
         ctx,
@@ -5264,7 +5267,7 @@ async fn collect_query_dependencies(
             &unsupported_references,
         ));
     }
-    if relations.is_empty() {
+    if relations.is_empty() && table_functions.is_empty() {
         // A custom materialization's compiled SQL isn't necessarily a query,
         // so an empty SQL-derived result isn't proof of no upstreams. Fall
         // back to the manifest's depends_on graph. Built-ins are exempt:
@@ -5280,6 +5283,7 @@ async fn collect_query_dependencies(
                     node,
                     manifest_relations,
                     BTreeMap::new(),
+                    BTreeSet::new(),
                 )
                 .await;
             }
@@ -5293,16 +5297,18 @@ async fn collect_query_dependencies(
         ));
     }
 
-    collect_query_dependencies_from_relations(ctx, node, relations, stages).await
+    collect_query_dependencies_from_relations(ctx, node, relations, stages, table_functions).await
 }
 
-/// `stages` are the stages the node's own SQL reads; the stages read by the
-/// views it reads are added to them.
+/// `stages` and `table_functions` are the stages and table-valued function
+/// calls the node's own SQL reads; those read by the views it reads are added
+/// to them.
 async fn collect_query_dependencies_from_relations(
     ctx: &TaskRunnerCtx,
     node: &dyn InternalDbtNodeAttributes,
     relations: BTreeMap<String, Arc<dyn BaseRelation>>,
     mut stages: BTreeMap<String, StageDependency>,
+    mut table_functions: BTreeSet<TableFunctionReference>,
 ) -> FsResult<CollectedViewQueryDependencies> {
     let Some(traverser) = ctx.inner.run_cache_ctx.view_traverser.as_deref() else {
         return Ok(CollectedViewQueryDependencies::incomplete());
@@ -5345,6 +5351,7 @@ async fn collect_query_dependencies_from_relations(
     }
 
     let seen_tables = traversal.seen_tables;
+    table_functions.extend(traversal.table_functions);
     let unresolvable_tables = traversal.unresolvable_tables;
     stages.extend(traversal.stages);
     let dependencies = traversal
@@ -5361,13 +5368,74 @@ async fn collect_query_dependencies_from_relations(
     for (fqn, leaf_relation) in traversal.leaf_relations {
         parser_seen_relations.entry(fqn).or_insert(leaf_relation);
     }
-    Ok(CollectedViewQueryDependencies::complete(
+    let deps = CollectedViewQueryDependencies::complete(
         dependencies,
         seen_tables,
         parser_seen_relations,
         unresolvable_tables,
         stages,
-    ))
+    );
+    let type_ops = adapter.engine().type_ops();
+    with_table_function_sources(ctx, node, deps, table_functions, type_ops.as_ref()).await
+}
+
+/// Adds the tables that `calls` read to `deps` as leaf tables, or warns and
+/// returns incomplete metadata if any call can't be resolved. `deps` is
+/// returned as is when `calls` is empty.
+async fn with_table_function_sources(
+    ctx: &TaskRunnerCtx,
+    node: &dyn InternalDbtNodeAttributes,
+    mut deps: CollectedViewQueryDependencies,
+    calls: BTreeSet<TableFunctionReference>,
+    type_ops: &dyn TypeOps,
+) -> FsResult<CollectedViewQueryDependencies> {
+    if calls.is_empty() {
+        return Ok(deps);
+    }
+    let run_cache_ctx = &ctx.inner.run_cache_ctx;
+    let sources = match run_cache_ctx.run_cache_service_client.as_deref() {
+        Some(client) => {
+            resolve_table_functions(
+                client,
+                &run_cache_ctx.table_function_resolutions,
+                &run_cache_dialect(ctx),
+                node.database(),
+                node.schema(),
+                &calls,
+            )
+            .await
+        }
+        None => None,
+    };
+    let Some(sources) = sources else {
+        let refs = calls
+            .into_iter()
+            .map(|call| call.sql.unwrap_or(call.name))
+            .collect();
+        return Ok(unsupported_references_dependencies(node, &refs));
+    };
+    // Each source is a leaf table: its freshness is checked like any other
+    for source in sources {
+        let quoting = ResolvedQuoting {
+            database: type_ops.need_quotes_for_ident(&source.catalog),
+            schema: type_ops.need_quotes_for_ident(&source.schema),
+            identifier: type_ops.need_quotes_for_ident(&source.table),
+        };
+        let relation = create_relation(
+            ctx.default_adapter_type(),
+            source.catalog,
+            source.schema,
+            Some(source.table),
+            None,
+            quoting,
+        )?;
+        let name = relation.semantic_fqn();
+        deps.seen_tables.insert(name.clone());
+        deps.parser_seen_relations
+            .entry(name)
+            .or_insert_with(|| relation.into());
+    }
+    Ok(deps)
 }
 
 async fn query_dependencies_for_parse_error(
@@ -5402,6 +5470,7 @@ async fn query_dependencies_for_parse_error(
     let ParsedSqlRelations {
         relations,
         unsupported_references,
+        table_functions,
         stages,
     } = if upstreams.tables.is_empty() && upstreams.table_functions.is_empty() {
         ParsedSqlRelations::default()
@@ -5424,7 +5493,7 @@ async fn query_dependencies_for_parse_error(
         ));
     }
 
-    if relations.is_empty() {
+    if relations.is_empty() && table_functions.is_empty() {
         // Same fallback as in `collect_query_dependencies`: an empty
         // expression-parse result isn't proof of no upstreams.
         if stages.is_empty() {
@@ -5435,6 +5504,7 @@ async fn query_dependencies_for_parse_error(
                     node,
                     manifest_relations,
                     BTreeMap::new(),
+                    BTreeSet::new(),
                 )
                 .await;
             }
@@ -5453,7 +5523,7 @@ async fn query_dependencies_for_parse_error(
             stages,
         ));
     }
-    collect_query_dependencies_from_relations(ctx, node, relations, stages).await
+    collect_query_dependencies_from_relations(ctx, node, relations, stages, table_functions).await
 }
 
 /// Resolves a node's manifest depends_on graph into relations, restricted
@@ -5504,13 +5574,13 @@ fn node_uses_custom_materialization(
         .is_some_and(|model| model_is_custom_materialization(model, materialization_resolver))
 }
 
-/// Relations and Snowflake named stages parsed from SQL, plus references dbt
-/// State cannot check (such as user and table stages and table-valued
-/// functions).
+/// Relations, Snowflake named stages and table-valued function calls parsed
+/// from SQL, plus references dbt State cannot check (user and table stages).
 #[derive(Default)]
 struct ParsedSqlRelations {
     relations: BTreeMap<String, Arc<dyn BaseRelation>>,
     unsupported_references: BTreeSet<String>,
+    table_functions: BTreeSet<TableFunctionReference>,
     stages: BTreeMap<String, StageDependency>,
 }
 
@@ -5626,8 +5696,8 @@ fn extract_standalone_expression_upstreams_for_run_cache(
 }
 
 /// Unqualified stage names are qualified with `default_catalog` and
-/// `default_schema`, the defaults the request sends, so the stage names match
-/// the ones the dbt State service extracts from the SQL.
+/// `default_schema`, the defaults the request sends, so they match the ones
+/// the dbt State service extracts from the SQL.
 fn relations_from_upstreams(
     adapter_type: AdapterType,
     upstreams: ExtractedUpstreams,
@@ -5636,12 +5706,8 @@ fn relations_from_upstreams(
     type_ops: &dyn TypeOps,
 ) -> FsResult<ParsedSqlRelations> {
     let mut relations = BTreeMap::new();
-    // Table-valued functions read data State cannot see, like user stages.
-    let mut unsupported_references = upstreams
-        .table_functions
-        .iter()
-        .map(|f| f.name.clone())
-        .collect();
+    let table_functions = upstreams.table_functions.clone();
+    let mut unsupported_references = BTreeSet::new();
     let stages = stage_dependencies(
         adapter_type,
         &upstreams,
@@ -5671,6 +5737,7 @@ fn relations_from_upstreams(
     Ok(ParsedSqlRelations {
         relations,
         unsupported_references,
+        table_functions,
         stages,
     })
 }
@@ -6002,6 +6069,7 @@ pub(crate) mod tests {
     use dbt_state::telemetry::SharedEventOrder;
     use indexmap::IndexMap;
     use std::any::Any;
+    use std::collections::VecDeque;
     use std::future::Future;
     use std::path::{Path, PathBuf};
     use std::pin::Pin;
@@ -6012,7 +6080,7 @@ pub(crate) mod tests {
     use arrow::array::RecordBatch;
     use arrow_schema::{DataType, Field, Schema, SchemaRef};
     use chrono::TimeZone;
-    use dbt_adapter::metadata::{RelationSchemaPair, RelationVec};
+    use dbt_adapter::metadata::{RelationSchemaPair, RelationVec, ViewDefinitionFetchResult};
 
     static TIME_MACHINE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     use dbt_adapter::sql_types::DefaultTypeOps;
@@ -6048,14 +6116,16 @@ pub(crate) mod tests {
     };
     use dbt_state::metadata_cache::RunCacheMetadataCache;
     use dbt_state::proto::query_cache::{
-        ConfirmExecutionResponse, ReadyToCloneResponse, ReadyToExecuteResponse,
-        ReadyToExecuteUntrackedResponse, RecordExecutionsRequest, RecordExecutionsResponse,
-        SubmitSqlSpeculativeResponse, UndecidedResponse, execution_record,
+        ConfirmExecutionResponse, ExtractTableReferencesRequest, ExtractTableReferencesResponse,
+        ReadyToCloneResponse, ReadyToExecuteResponse, ReadyToExecuteUntrackedResponse,
+        RecordExecutionsRequest, RecordExecutionsResponse, SqlTableReferences,
+        SubmitSqlSpeculativeResponse, TableReference, UndecidedResponse, execution_record,
     };
     use dbt_state::service_client::{
         ClientVersionStatus, RunCacheServiceClient, RunCacheServiceError,
     };
     use dbt_state::service_config::RunCacheServiceConfig;
+    use dbt_state::view_traversal::ViewDefinitionTraverser;
 
     fn model_with_state(state: ModelState) -> DbtModel {
         let mut model = DbtModel::default();
@@ -9307,6 +9377,10 @@ pub(crate) mod tests {
         /// `Disabled` (the trait default), mirroring a server that does not
         /// answer speculatively so the caller falls back to a regular submit.
         speculative_response: Option<SubmitSqlSpeculativeResponse>,
+        /// Replies to `ExtractTableReferences`, in order. With none left, the
+        /// RPC reports `Disabled`.
+        table_references: Mutex<VecDeque<ExtractTableReferencesResponse>>,
+        extract_requests: Mutex<Vec<ExtractTableReferencesRequest>>,
     }
 
     impl Default for RecordingRunCacheClient {
@@ -9316,11 +9390,24 @@ pub(crate) mod tests {
                 speculative_submitted: Mutex::new(Vec::new()),
                 response: ready_to_execute_response(),
                 speculative_response: None,
+                table_references: Mutex::new(VecDeque::new()),
+                extract_requests: Mutex::new(Vec::new()),
             }
         }
     }
 
     impl RecordingRunCacheClient {
+        fn with_table_references(replies: Vec<ExtractTableReferencesResponse>) -> Self {
+            Self {
+                table_references: Mutex::new(replies.into()),
+                ..Self::default()
+            }
+        }
+
+        fn extract_requests(&self) -> Vec<ExtractTableReferencesRequest> {
+            self.extract_requests.lock().unwrap().clone()
+        }
+
         fn with_response(response: SubmitSqlResponse) -> Self {
             Self {
                 response,
@@ -9408,6 +9495,18 @@ pub(crate) mod tests {
             _request: RecordExecutionsRequest,
         ) -> Result<RecordExecutionsResponse, RunCacheServiceError> {
             Err(RunCacheServiceError::Disabled)
+        }
+
+        async fn extract_table_references(
+            &self,
+            request: ExtractTableReferencesRequest,
+        ) -> Result<ExtractTableReferencesResponse, RunCacheServiceError> {
+            self.extract_requests.lock().unwrap().push(request);
+            self.table_references
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or(RunCacheServiceError::Disabled)
         }
     }
 
@@ -10166,29 +10265,60 @@ pub(crate) mod tests {
         }));
     }
 
-    /// Returns the given tables and table-valued functions.
+    /// Returns the given tables, table-valued functions and stages.
+    #[derive(Default)]
     struct TableFunctionSourcesExtractor {
         tables: Vec<FullyQualifiedName>,
-        table_functions: Vec<&'static str>,
+        table_functions: Vec<TableFunctionReference>,
+        stages: Vec<StageReference>,
     }
 
     impl TableFunctionSourcesExtractor {
         fn upstreams(&self) -> ExtractedUpstreams {
             ExtractedUpstreams {
                 tables: self.tables.iter().cloned().map(Into::into).collect(),
-                table_functions: self
-                    .table_functions
-                    .iter()
-                    .map(
-                        |f| dbt_frontend_common::table_functions::TableFunctionReference {
-                            name: f.to_string(),
-                            sql: None,
-                        },
-                    )
-                    .collect(),
-                ..Default::default()
+                table_functions: self.table_functions.iter().cloned().collect(),
+                stages: self.stages.iter().cloned().collect(),
             }
         }
+    }
+
+    /// `table_changes` reading `db.s.<table>`.
+    fn table_changes(table: &str) -> TableFunctionReference {
+        TableFunctionReference {
+            name: "table_changes".to_string(),
+            sql: Some(format!("table_changes('db.s.{table}', 0)")),
+        }
+    }
+
+    /// A reply that resolves each call to the matching table.
+    fn resolved(tables: &[[&str; 3]]) -> ExtractTableReferencesResponse {
+        ExtractTableReferencesResponse {
+            results: tables
+                .iter()
+                .map(|parts| SqlTableReferences {
+                    parsed: true,
+                    references: vec![TableReference {
+                        parts: parts.iter().map(|p| p.to_string()).collect(),
+                        fqn: format!("\"{}\"", parts.join("\".\"")),
+                    }],
+                    unresolved_references: vec![],
+                })
+                .collect(),
+        }
+    }
+
+    /// The name the run cache gives the table `db.s.<table>`, as the target
+    /// of a model.
+    fn tvf_source_fqn(table: &str) -> String {
+        let model = make_model(
+            "model.test.source",
+            "db",
+            "s",
+            table,
+            DbtMaterialization::Table,
+        );
+        relation_for_node(model.as_ref()).unwrap().0
     }
 
     impl SourcesExtractor for TableFunctionSourcesExtractor {
@@ -10220,22 +10350,24 @@ pub(crate) mod tests {
         let type_ops = DefaultTypeOps::new(AdapterType::Databricks);
         let parsed = parse_sql_relations_for_adapter(
             AdapterType::Databricks,
-            "select * from t, table_changes('c.s.t', 1)",
+            "select * from t, table_changes('db.s.src', 0)",
             "db",
             "s",
             false,
             &TableFunctionSourcesExtractor {
                 tables: vec![FullyQualifiedName::new("db", "s", "t")],
-                table_functions: vec!["table_changes"],
+                table_functions: vec![table_changes("src")],
+                ..Default::default()
             },
             &type_ops,
         )
         .expect("table functions should not fail parsing");
 
         assert_eq!(parsed.relations.len(), 1);
+        assert!(parsed.unsupported_references.is_empty());
         assert_eq!(
-            parsed.unsupported_references,
-            BTreeSet::from(["table_changes".to_string()])
+            parsed.table_functions,
+            BTreeSet::from([table_changes("src")])
         );
     }
 
@@ -10250,7 +10382,7 @@ pub(crate) mod tests {
             false,
             &TableFunctionSourcesExtractor {
                 tables: vec![FullyQualifiedName::new("db", "s", "t")],
-                table_functions: vec![],
+                ..Default::default()
             },
             &type_ops,
         )
@@ -10258,86 +10390,118 @@ pub(crate) mod tests {
 
         assert_eq!(parsed.relations.len(), 1);
         assert!(parsed.unsupported_references.is_empty());
+        assert!(parsed.table_functions.is_empty());
     }
 
-    #[dbt_runtime::test]
-    async fn model_reading_table_function_directly_has_incomplete_metadata() {
-        let ctx = test_task_runner_ctx_with_mode_and_sources_extractor(
-            None,
+    /// A context whose model reads what `extractor` returns, with `client` as
+    /// the dbt State service and a view traverser that finds no views.
+    fn table_function_ctx(
+        client: Option<Arc<RecordingRunCacheClient>>,
+        extractor: TableFunctionSourcesExtractor,
+    ) -> TaskRunnerCtx {
+        let extractor: Arc<dyn SourcesExtractor> = Arc::new(extractor);
+        let traverser = ViewDefinitionTraverser::new(
+            Arc::new(MockMetadataAdapter::with_response(
+                MockFreshnessResponse::Ok(Vec::new()),
+            )),
+            Arc::clone(&extractor),
+        );
+        let ctx = test_task_runner_ctx_with_view_traverser(
+            client.map(|client| client as dbt_state::service_client::SharedRunCacheServiceClient),
             RunCacheMode::ReadWrite,
             false,
-            Arc::new(TableFunctionSourcesExtractor {
-                tables: vec![],
-                table_functions: vec!["table_changes"],
-            }),
+            extractor,
+            Nodes::default(),
+            BTreeSet::new(),
+            Some(Arc::new(traverser)),
         );
         let adapter = ctx
             .adapter_store()
             .get(AdapterType::Snowflake)
             .expect("mock adapter");
-        let ctx = ctx_with_adapter_in_env(&ctx, &adapter);
-        let model = make_model(
-            "model.test.reads_tvf",
+        ctx_with_adapter_in_env(&ctx, &adapter)
+    }
+
+    fn table_model(name: &str) -> Arc<DbtModel> {
+        make_model(
+            &format!("model.test.{name}"),
             "db",
             "s",
-            "reads_tvf",
+            name,
             DbtMaterialization::Table,
-        );
-
-        let deps = collect_query_dependencies(&ctx, model.as_ref(), "select 1", false)
-            .await
-            .expect("table functions should fail open");
-
-        assert!(!deps.metadata_complete);
+        )
     }
 
     #[dbt_runtime::test]
-    async fn model_reading_table_and_table_function_has_incomplete_metadata() {
-        let ctx = test_task_runner_ctx_with_mode_and_sources_extractor(
-            None,
-            RunCacheMode::ReadWrite,
-            false,
-            Arc::new(TableFunctionSourcesExtractor {
+    async fn model_reading_table_function_directly_resolves_its_source() {
+        let client = Arc::new(RecordingRunCacheClient::with_table_references(vec![
+            resolved(&[["db", "s", "src"]]),
+        ]));
+        let ctx = table_function_ctx(
+            Some(client.clone()),
+            TableFunctionSourcesExtractor {
+                table_functions: vec![table_changes("src")],
+                ..Default::default()
+            },
+        );
+        let model = table_model("reads_tvf");
+
+        let deps = collect_query_dependencies(&ctx, model.as_ref(), "select 1", false)
+            .await
+            .expect("collect");
+
+        assert!(deps.metadata_complete);
+        assert!(deps.seen_tables.contains(&tvf_source_fqn("src")));
+        assert!(
+            deps.parser_seen_relations
+                .contains_key(&tvf_source_fqn("src"))
+        );
+        let requests = client.extract_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].sqls,
+            ["SELECT * FROM table_changes('db.s.src', 0)"]
+        );
+        assert_eq!(requests[0].default_catalog, "db");
+        assert_eq!(requests[0].default_schema.as_deref(), Some("s"));
+    }
+
+    #[dbt_runtime::test]
+    async fn model_reading_table_and_table_function_resolves() {
+        let client = Arc::new(RecordingRunCacheClient::with_table_references(vec![
+            resolved(&[["db", "s", "src"]]),
+        ]));
+        let ctx = table_function_ctx(
+            Some(client),
+            TableFunctionSourcesExtractor {
                 tables: vec![FullyQualifiedName::new("db", "s", "t")],
-                table_functions: vec!["table_changes"],
-            }),
+                table_functions: vec![table_changes("src")],
+                ..Default::default()
+            },
         );
-        let adapter = ctx
-            .adapter_store()
-            .get(AdapterType::Snowflake)
-            .expect("mock adapter");
-        let ctx = ctx_with_adapter_in_env(&ctx, &adapter);
-        let model = make_model(
-            "model.test.reads_table_and_tvf",
-            "db",
-            "s",
-            "reads_table_and_tvf",
-            DbtMaterialization::Table,
-        );
+        let model = table_model("reads_table_and_tvf");
 
         let deps = collect_query_dependencies(&ctx, model.as_ref(), "select 1", false)
             .await
-            .expect("table functions should fail open");
+            .expect("collect");
 
-        assert!(!deps.metadata_complete);
+        assert!(deps.metadata_complete);
+        assert!(deps.seen_tables.contains(&tvf_source_fqn("t")));
+        assert!(deps.seen_tables.contains(&tvf_source_fqn("src")));
     }
 
     #[dbt_runtime::test]
-    async fn custom_materialization_reading_table_function_has_incomplete_metadata() {
-        let ctx = test_task_runner_ctx_with_mode_and_sources_extractor(
-            None,
-            RunCacheMode::ReadWrite,
-            false,
-            Arc::new(TableFunctionSourcesExtractor {
-                tables: vec![],
-                table_functions: vec!["table_changes"],
-            }),
+    async fn custom_materialization_reading_table_function_resolves() {
+        let client = Arc::new(RecordingRunCacheClient::with_table_references(vec![
+            resolved(&[["db", "s", "src"]]),
+        ]));
+        let ctx = table_function_ctx(
+            Some(client.clone()),
+            TableFunctionSourcesExtractor {
+                table_functions: vec![table_changes("src")],
+                ..Default::default()
+            },
         );
-        let adapter = ctx
-            .adapter_store()
-            .get(AdapterType::Snowflake)
-            .expect("mock adapter");
-        let ctx = ctx_with_adapter_in_env(&ctx, &adapter);
         let model = make_model(
             "model.test.custom_reads_tvf",
             "db",
@@ -10353,9 +10517,167 @@ pub(crate) mod tests {
             synthetic_extraction_error(),
         )
         .await
-        .expect("table functions should fail open");
+        .expect("collect");
+
+        // Resolved from the SQL, without falling back to the manifest graph.
+        assert!(deps.metadata_complete);
+        assert_eq!(deps.seen_tables, BTreeSet::from([tvf_source_fqn("src")]));
+        assert_eq!(client.extract_requests().len(), 1);
+    }
+
+    #[dbt_runtime::test]
+    async fn model_with_unresolved_table_function_runs_without_state() {
+        let unresolved = ExtractTableReferencesResponse {
+            results: vec![SqlTableReferences {
+                parsed: true,
+                references: vec![],
+                unresolved_references: vec!["read_files('/x')".to_string()],
+            }],
+        };
+        let client = Arc::new(RecordingRunCacheClient::with_table_references(vec![
+            unresolved,
+        ]));
+        let ctx = table_function_ctx(
+            Some(client),
+            TableFunctionSourcesExtractor {
+                table_functions: vec![TableFunctionReference {
+                    name: "read_files".to_string(),
+                    sql: Some("read_files('/x')".to_string()),
+                }],
+                ..Default::default()
+            },
+        );
+        let model = table_model("reads_files");
+
+        let deps = collect_query_dependencies(&ctx, model.as_ref(), "select 1", false)
+            .await
+            .expect("table functions should fail open");
 
         assert!(!deps.metadata_complete);
+    }
+
+    #[dbt_runtime::test]
+    async fn model_with_table_function_and_no_client_runs_without_state() {
+        let ctx = table_function_ctx(
+            None,
+            TableFunctionSourcesExtractor {
+                table_functions: vec![table_changes("src")],
+                ..Default::default()
+            },
+        );
+        let model = table_model("reads_tvf_no_client");
+
+        let deps = collect_query_dependencies(&ctx, model.as_ref(), "select 1", false)
+            .await
+            .expect("table functions should fail open");
+
+        assert!(!deps.metadata_complete);
+    }
+
+    #[dbt_runtime::test]
+    async fn table_function_with_user_stage_skips_resolution() {
+        let client = Arc::new(RecordingRunCacheClient::with_table_references(vec![
+            resolved(&[["db", "s", "src"]]),
+        ]));
+        let ctx = table_function_ctx(
+            Some(client.clone()),
+            TableFunctionSourcesExtractor {
+                table_functions: vec![table_changes("src")],
+                stages: vec![StageReference {
+                    location: "@~/f.csv".to_string(),
+                    pattern: None,
+                }],
+                ..Default::default()
+            },
+        );
+        let model = table_model("reads_tvf_and_user_stage");
+
+        let deps = collect_query_dependencies(&ctx, model.as_ref(), "select 1", false)
+            .await
+            .expect("unsupported references should fail open");
+
+        assert!(!deps.metadata_complete);
+        assert!(client.extract_requests().is_empty());
+    }
+
+    #[dbt_runtime::test]
+    async fn table_function_reading_own_target_is_declared_once() {
+        let client = Arc::new(RecordingRunCacheClient::with_table_references(vec![
+            resolved(&[["db", "s", "incremental"]]),
+        ]));
+        let ctx = table_function_ctx(
+            Some(client),
+            TableFunctionSourcesExtractor {
+                table_functions: vec![table_changes("incremental")],
+                ..Default::default()
+            },
+        );
+        let model = table_model("incremental");
+        let target = tvf_source_fqn("incremental");
+        ctx.inner
+            .run_cache_ctx
+            .run_cache_metadata
+            .insert_last_modified_epoch(&target, Some(123));
+
+        let deps = collect_query_dependencies(&ctx, model.as_ref(), "select 1", false)
+            .await
+            .expect("collect");
+        assert!(deps.metadata_complete);
+        let tables = collect_table_modified_infos(
+            &ctx,
+            model.as_ref(),
+            false,
+            &deps.seen_tables,
+            &deps.parser_seen_relations,
+            &deps.unresolvable_tables,
+            &deps.stages,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert!(tables.metadata_complete);
+        let declared = tables.tables.iter().filter(|t| t.name == target).count();
+        assert_eq!(declared, 1);
+    }
+
+    #[dbt_runtime::test]
+    async fn speculative_build_sends_table_function_source_without_epoch() {
+        let client = Arc::new(RecordingRunCacheClient::with_table_references(vec![
+            resolved(&[["db", "s", "src"]]),
+        ]));
+        let ctx = table_function_ctx(
+            Some(client),
+            TableFunctionSourcesExtractor {
+                table_functions: vec![table_changes("src")],
+                ..Default::default()
+            },
+        );
+        let model = table_model("reads_tvf_speculative");
+
+        let deps = collect_query_dependencies(&ctx, model.as_ref(), "select 1", false)
+            .await
+            .expect("collect");
+        let tables = collect_table_modified_infos(
+            &ctx,
+            model.as_ref(),
+            false,
+            &deps.seen_tables,
+            &deps.parser_seen_relations,
+            &deps.unresolvable_tables,
+            &deps.stages,
+            true,
+        )
+        .await
+        .unwrap();
+
+        // The prefetch has not seen the source, and a speculative build
+        // queries nothing: the source is sent without an epoch ("now").
+        assert!(tables.tables.contains(&TableModifiedInfo {
+            name: tvf_source_fqn("src"),
+            last_modified_epoch: None,
+            kind: DependencyKind::Unknown as i32,
+        }));
     }
 
     fn synthetic_frontend_error() -> FrontendError {
@@ -10431,6 +10753,26 @@ pub(crate) mod tests {
         nodes: Nodes,
         selected_nodes: BTreeSet<String>,
     ) -> TaskRunnerCtx {
+        test_task_runner_ctx_with_view_traverser(
+            run_cache_service_client,
+            run_cache_mode,
+            full_refresh,
+            sources_extractor,
+            nodes,
+            selected_nodes,
+            None,
+        )
+    }
+
+    fn test_task_runner_ctx_with_view_traverser(
+        run_cache_service_client: Option<dbt_state::service_client::SharedRunCacheServiceClient>,
+        run_cache_mode: RunCacheMode,
+        full_refresh: bool,
+        sources_extractor: Arc<dyn SourcesExtractor>,
+        nodes: Nodes,
+        selected_nodes: BTreeSet<String>,
+        view_traverser: Option<Arc<ViewDefinitionTraverser>>,
+    ) -> TaskRunnerCtx {
         let _ = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::ERROR)
             .try_init();
@@ -10476,7 +10818,8 @@ pub(crate) mod tests {
                 run_cache_service_client,
                 state_disabled_by,
                 state_explain_log_path: None,
-                view_traverser: None,
+                view_traverser,
+                table_function_resolutions: Default::default(),
                 heuristic_clock: std::sync::OnceLock::new(),
                 prefetch: Default::default(),
                 schema_prefetch: Default::default(),
@@ -12857,6 +13200,14 @@ pub(crate) mod tests {
         ) -> AsyncAdapterResult<'_, BTreeMap<CatalogAndSchema, AdapterResult<RelationVec>>>
         {
             Box::pin(async { Ok(BTreeMap::new()) })
+        }
+
+        fn fetch_view_definitions_inner<'a>(
+            &'a self,
+            _: &'a [Arc<dyn BaseRelation>],
+            _: CancellationToken,
+        ) -> AsyncAdapterResult<'a, ViewDefinitionFetchResult> {
+            Box::pin(async { Ok(ViewDefinitionFetchResult::default()) })
         }
 
         fn freshness_with_overrides_and_options<'a>(

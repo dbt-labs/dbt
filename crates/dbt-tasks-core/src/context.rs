@@ -39,6 +39,7 @@ use dbt_state::metadata_cache::RunCacheMetadataCache;
 use dbt_state::proto::query_cache::table_modified_info::DependencyKind;
 use dbt_state::service_client::SharedRunCacheServiceClient;
 use dbt_state::service_config::RunCacheServiceConfig;
+use dbt_state::table_function::TableFunctionResolutions;
 use dbt_state::telemetry::SharedEventOrder;
 use dbt_state::view_traversal::ViewDefinitionTraverser;
 use dbt_telemetry::NodeType;
@@ -70,6 +71,8 @@ pub struct RunCacheCtx {
     /// Run-scoped dbt State explain log file, when state config is available.
     pub state_explain_log_path: Option<PathBuf>,
     pub view_traverser: Option<Arc<ViewDefinitionTraverser>>,
+    /// Tables that table-valued function calls resolved to, for this run.
+    pub table_function_resolutions: TableFunctionResolutions,
     /// Run-start warehouse clock, set once in `run_cache_service_before_run`.
     /// When present, `confirm_run_cache_service_execution` uses it to stamp
     /// freshly-executed tables without an additional warehouse round-trip.

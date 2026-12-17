@@ -165,6 +165,7 @@ pub trait TaskRunnerCtxFactory: Send + Sync + 'static {
                         Arc::clone(&sources_extractor),
                     ))
                 }),
+                table_function_resolutions: Default::default(),
                 heuristic_clock: std::sync::OnceLock::new(),
                 prefetch: Default::default(),
                 schema_prefetch: Default::default(),
