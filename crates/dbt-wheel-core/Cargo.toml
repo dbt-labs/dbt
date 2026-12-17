@@ -2,7 +2,7 @@
 authors.workspace = true
 edition.workspace = true
 license.workspace = true
-name = "dbt-python-core"
+name = "dbt-wheel-core"
 version.workspace = true
 
 [dependencies]
@@ -19,7 +19,7 @@ dbt-schemas = { workspace = true }
 dbt-tracing = { workspace = true }
 dbt-yaml = { workspace = true }
 # abi3-py310 to match the distribution cdylibs; feature unification would apply it
-# anyway, and stating it keeps a lone `cargo check -p dbt-python-core` honest.
+# anyway, and stating it keeps a lone `cargo check -p dbt-wheel-core` honest.
 pyo3 = { workspace = true, features = ["abi3-py310"] }
 rmp-serde = { workspace = true }
 serde = { workspace = true }

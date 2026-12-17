@@ -29,7 +29,7 @@ nearest `lib/` directory and loads from its `dbt/` subdirectory.
 | PyPI | the environment prefix; the wheel's data scheme installs to `<prefix>/lib/dbt/` |
 
 Inside the Python extension the executable is the interpreter, so
-`dbt_python_core::register` locates `lib/dbt` from the installed `dbt` package and
+`dbt_wheel_core::register` locates `lib/dbt` from the installed `dbt` package and
 hands it to `dbt_adbc::driver::set_libs_directory`.
 
 The managed (bridge) connection loads `adbc_driver_bridge` from this directory.

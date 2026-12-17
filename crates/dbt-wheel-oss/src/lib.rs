@@ -1,5 +1,5 @@
 //! The `dbt-core` distribution's Python extension module: the CLI surface and
-//! runtime configuration over the shared glue in `dbt-python-core`.
+//! runtime configuration over the shared glue in `dbt-wheel-core`.
 
 use dbt_clap_core::{Cli, CliParser, CliParserFactory as _};
 use dbt_common::io_args::SystemArgs;
@@ -7,7 +7,7 @@ use dbt_features::cli::DefaultCliParserFactory;
 use dbt_features::feature_stack::{FeatureStack, FeatureStackConfig};
 use dbt_features::feature_stack_builder::FeatureStackBuilder;
 use dbt_features::tracing::TracingFeature;
-use dbt_python_core::{Distribution, register};
+use dbt_wheel_core::{Distribution, register};
 use pyo3::prelude::*;
 use std::sync::Arc;
 
@@ -32,7 +32,7 @@ fn dbt_core_feature_stack(
 
 #[pymodule]
 #[pyo3(name = "_core")]
-fn dbt_core_pyo3(m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn dbt_wheel_oss(m: &Bound<'_, PyModule>) -> PyResult<()> {
     register(
         m,
         Distribution {
