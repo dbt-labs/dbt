@@ -14,8 +14,11 @@ use dbt_common::io_args::{
     multi_adapter_enabled,
 };
 use dbt_common::tracing::dbt_emit::emit_warn_log_message;
+use dbt_jinja_utils::phases::AdapterScopes;
 use dbt_schemas::dbt_utils::resolve_package_quoting;
 use dbt_schemas::schemas::common::DbtQuoting;
+use dbt_schemas::schemas::dbt_catalogs::CatalogType;
+use dbt_schemas::schemas::dbt_catalogs_deprecated::LoadedCatalogs;
 use dbt_schemas::schemas::profiles::DbConfig;
 use dbt_schemas::schemas::project::AdapterProjectConfig;
 use dbt_schemas::state::{ProfileAdapter, resolve_effective_propagation_target};
@@ -419,6 +422,77 @@ pub(crate) fn lake_compute_default_catalog_name(config: &DbConfig) -> Option<&st
             .filter(|default_catalog| !RESERVED_DEFAULT_CATALOGS.contains(default_catalog)),
         _ => None,
     }
+}
+
+/// Checks the write catalog of a Lake Compute node when Lake Compute writes without MDLS.
+/// `catalog_name` is the node's, after `default_catalog` has filled it in.
+pub(crate) fn validate_lake_compute_catalog(
+    scopes: &AdapterScopes,
+    default_adapter: AdapterType,
+    catalog_name: Option<&str>,
+    catalogs: LoadedCatalogs,
+) -> FsResult<()> {
+    let DbConfig::LakeCompute(config) = &scopes.get(AdapterType::LakeCompute)?.config else {
+        return Ok(());
+    };
+    let default_catalog = config.default_catalog.as_deref();
+    // TODO: Read whether MDLS is used from the node instead of repeating
+    // `DbtProfile::lake_compute_uses_mdls` here.
+    if default_catalog.is_some_and(|default_catalog| default_catalog.eq_ignore_ascii_case("mdls")) {
+        return Ok(());
+    }
+    let is_horizon_catalog = |name: &str| -> FsResult<bool> {
+        Ok(match catalogs {
+            LoadedCatalogs::Active(catalogs) => {
+                catalogs.catalog_type(name)? == Some(CatalogType::Horizon)
+            }
+            _ => false,
+        })
+    };
+    // Without MDLS, the node writes into its `catalog_name`, or else into `default_catalog`.
+    match (catalog_name, default_catalog) {
+        // The node specifies a catalog; ensure that it is a Horizon catalog.
+        (Some(name), _) => {
+            if !is_horizon_catalog(name)? {
+                return Err(fs_err!(
+                    ErrorCode::InvalidConfig,
+                    "Lake Compute without MDLS needs catalog_name to name a catalog of type '{}'; \
+                     catalog '{name}' is not one",
+                    CatalogType::Horizon.as_str()
+                ));
+            }
+        }
+        // The node does not specify a catalog. Use the target's `default_catalog` and
+        // ensure it is a Horizon catalog.
+        (None, Some("horizon")) => {}
+        (None, Some(name)) => {
+            if !is_horizon_catalog(name)? {
+                return Err(fs_err!(
+                    ErrorCode::InvalidConfig,
+                    "Lake Compute without MDLS needs default_catalog to be 'horizon' or name a \
+                     catalog of type '{}'; catalog '{name}' is not one",
+                    CatalogType::Horizon.as_str()
+                ));
+            }
+        }
+        // No specified catalog at all. Use the default adapter if it is Snowflake.
+        (None, None) => {
+            if default_adapter != AdapterType::Snowflake {
+                return Err(fs_err!(
+                    ErrorCode::UnsupportedFusionFeature,
+                    "Lake Compute without MDLS needs a Snowflake default output when \
+                     default_catalog is omitted; the default output is '{default_adapter}'"
+                ));
+            }
+        }
+    }
+    if scopes.get(AdapterType::Snowflake)?.adapter_type != AdapterType::Snowflake {
+        return Err(fs_err!(
+            ErrorCode::InvalidConfig,
+            "Lake Compute without MDLS needs Snowflake credentials in the profile"
+        ));
+    }
+    Ok(())
 }
 
 /// Fills a node's `quoting` from `adapter`'s `adapters:` entry, then from `adapter`'s default.
@@ -946,6 +1020,121 @@ my_project:
         // The merged container keeps the destination's line (a mapping's span starts at its
         // first entry, hence 3 rather than the key's 2).
         assert_eq!(line_of(&["persist_docs"]), 3);
+    }
+
+    #[test]
+    fn lake_compute_without_mdls_needs_horizon_catalog() {
+        use dbt_schemas::schemas::dbt_catalogs_deprecated::DbtCatalogs;
+        use dbt_schemas::schemas::profiles::{LakeComputeConfig, SnowflakeDbConfig};
+        use dbt_schemas::state::DbtProfile;
+        let catalogs: dbt_yaml::Mapping = dbt_yaml::from_str(
+            r#"
+catalogs:
+  - name: snowflake_write
+    type: horizon
+    table_format: iceberg
+    config:
+      snowflake:
+        external_volume: write_volume
+        catalog_database: write_db
+  - name: glue_read
+    type: glue
+    table_format: iceberg
+    config:
+      snowflake:
+        catalog_database: glue_db
+"#,
+        )
+        .unwrap();
+        let catalogs = DbtCatalogs::new(catalogs, Default::default());
+
+        let check = |catalog_name, default_catalog: Option<&str>, outputs: &[AdapterType]| {
+            let lake_compute = DbConfig::LakeCompute(Box::new(LakeComputeConfig {
+                default_catalog: default_catalog.map(str::to_string),
+                ..Default::default()
+            }));
+            let adapters: IndexMap<_, _> = outputs
+                .iter()
+                .map(|output| match output {
+                    AdapterType::Snowflake => SnowflakeDbConfig {
+                        account: Some("my_account".to_string()),
+                        database: Some("my_db".to_string()),
+                        schema: Some("my_schema".to_string()),
+                        ..Default::default()
+                    }
+                    .into(),
+                    AdapterType::Bigquery => {
+                        DbConfig::Bigquery(dbt_yaml::from_str("project: example").unwrap())
+                    }
+                    other => panic!("no test config for {other}"),
+                })
+                .chain([lake_compute])
+                .map(|config| (config.adapter_type(), ProfileAdapter::single(config)))
+                .collect();
+            let default_adapter = *adapters.keys().next().unwrap();
+            let profile = DbtProfile {
+                profile: "p".to_string(),
+                target: "dev".to_string(),
+                defer_to_target: None,
+                allow_clones: true,
+                default_adapter,
+                adapters,
+                schema: String::new(),
+                database: String::new(),
+                relative_profile_path: "profiles.yml".into(),
+                threads: None,
+            };
+            validate_lake_compute_catalog(
+                &AdapterScopes::from_profile(&profile),
+                default_adapter,
+                catalog_name,
+                LoadedCatalogs::Active(&catalogs),
+            )
+        };
+        let snowflake_default = &[AdapterType::Snowflake][..];
+        let snowflake_not_default = &[AdapterType::Bigquery, AdapterType::Snowflake][..];
+        let no_snowflake = &[AdapterType::Bigquery][..];
+
+        check(None, None, snowflake_default).unwrap();
+        check(Some("glue_read"), Some("MDLS"), no_snowflake).unwrap();
+        for outputs in [snowflake_default, snowflake_not_default] {
+            check(None, Some("horizon"), outputs).unwrap();
+            check(None, Some("snowflake_write"), outputs).unwrap();
+            check(Some("snowflake_write"), None, outputs).unwrap();
+            check(Some("snowflake_write"), Some("glue_read"), outputs).unwrap();
+        }
+
+        for outputs in [snowflake_not_default, no_snowflake] {
+            let error = check(None, None, outputs).unwrap_err();
+            assert_eq!(error.code, ErrorCode::UnsupportedFusionFeature);
+            assert!(error.to_string().contains("'bigquery'"), "{error}");
+        }
+
+        for (catalog_name, default_catalog) in [
+            (None, Some("horizon")),
+            (None, Some("snowflake_write")),
+            (Some("snowflake_write"), None),
+            (Some("snowflake_write"), Some("horizon")),
+        ] {
+            let error = check(catalog_name, default_catalog, no_snowflake).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidConfig);
+            assert!(
+                error.to_string().contains("Snowflake credentials"),
+                "{error}"
+            );
+        }
+
+        for name in ["glue_read", "missing"] {
+            let error = check(Some(name), Some("horizon"), snowflake_default).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidConfig);
+            assert!(error.to_string().contains("catalog_name"), "{error}");
+            assert!(error.to_string().contains(&format!("'{name}'")), "{error}");
+
+            let error = check(None, Some(name), snowflake_default).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidConfig);
+            assert!(error.to_string().contains("default_catalog"), "{error}");
+            assert!(error.to_string().contains(&format!("'{name}'")), "{error}");
+        }
     }
 }
 

@@ -9,7 +9,7 @@ use crate::resolve::resolvable_node::{ResolvableNode, ResolveCtx};
 use crate::resolve::resolve_utils::{
     RawProjectConfigsByAdapter, err_resource_name_has_spaces, extract_config_map,
     lake_compute_default_catalog_name, node_effective_propagation_target, resolve_node_quoting,
-    select_node_adapter,
+    select_node_adapter, validate_lake_compute_catalog,
 };
 use crate::utils::{
     RelationComponents, get_node_fqn, node_starting_database_and_schema,
@@ -360,6 +360,18 @@ pub async fn resolve_seeds(
                 .map_err(|e| e.with_location(path.to_path_buf()))?;
             properties_config.catalog_name =
                 lake_compute_default_catalog_name(&scope.config).map(str::to_string);
+        }
+        if properties_config.enabled
+            && selected_adapter == AdapterType::LakeCompute
+            && let Err(err) = validate_lake_compute_catalog(
+                parse_adapter_scopes,
+                default_adapter,
+                properties_config.catalog_name.as_deref(),
+                catalogs_state,
+            )
+        {
+            emit_error_log_from_fs_error(err.with_location(path.to_path_buf()));
+            continue;
         }
         // Built above only when the alias table cannot change, which keeps the output order.
         let unrendered_config = match early_unrendered_config {

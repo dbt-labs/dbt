@@ -111,7 +111,7 @@ use super::resolve_tests::persist_generic_data_tests::{
 };
 use super::resolve_utils::{
     lake_compute_default_catalog_name, node_effective_propagation_target, resolve_node_quoting,
-    select_node_adapter, validate_compute,
+    select_node_adapter, validate_compute, validate_lake_compute_catalog,
 };
 use super::validate_models::validate_model;
 
@@ -921,6 +921,18 @@ async fn build_model_nodes(
                 ),
             };
             emit_error_log_from_fs_error(*err);
+            continue;
+        }
+        if model_config.enabled
+            && selected_adapter == AdapterType::LakeCompute
+            && let Err(err) = validate_lake_compute_catalog(
+                parse_adapter_scopes,
+                default_adapter,
+                model_config.catalog_name.as_deref(),
+                catalogs_state,
+            )
+        {
+            emit_error_log_from_fs_error(err.with_location(dbt_asset.path.to_path_buf()));
             continue;
         }
 
