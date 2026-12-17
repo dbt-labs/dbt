@@ -845,24 +845,23 @@ async fn build_model_nodes(
                 .contract
                 .as_ref()
                 .is_some_and(|contract| contract.enforced)
-            && !matches!(
-                model_config.on_schema_change,
-                Some(OnSchemaChange::AppendNewColumns) | Some(OnSchemaChange::Fail)
-            )
         {
-            let osc_str = match model_config.on_schema_change.as_ref() {
-                None | Some(OnSchemaChange::Ignore) => "ignore",
-                Some(OnSchemaChange::SyncAllColumns) => "sync_all_columns",
-                _ => "unknown",
+            let invalid_value = match model_config.on_schema_change.as_ref() {
+                Some(OnSchemaChange::AppendNewColumns | OnSchemaChange::Fail) => None,
+                None | Some(OnSchemaChange::Ignore) => Some("ignore"),
+                Some(OnSchemaChange::SyncAllColumns) => Some("sync_all_columns"),
+                Some(OnSchemaChange::Custom(value)) => Some(value.as_str()),
             };
-            let err = fs_err!(
-                code => ErrorCode::InvalidConfig,
-                loc => dbt_asset.path.clone(),
-                "Invalid value for on_schema_change: {}. Models materialized as incremental with contracts enabled must set on_schema_change to 'append_new_columns' or 'fail'",
-                osc_str,
-            );
-            emit_error_log_from_fs_error(*err);
-            continue;
+            if let Some(value) = invalid_value {
+                let err = fs_err!(
+                    code => ErrorCode::InvalidConfig,
+                    loc => dbt_asset.path.clone(),
+                    "Invalid value for on_schema_change: {}. Models materialized as incremental with contracts enabled must set on_schema_change to 'append_new_columns' or 'fail'",
+                    value,
+                );
+                emit_error_log_from_fs_error(*err);
+                continue;
+            }
         }
 
         let deprecation_date = resolved_versioned.deprecation_date;
