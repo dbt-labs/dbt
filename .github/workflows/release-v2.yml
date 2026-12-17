@@ -15,7 +15,7 @@
 # and serves tarballs straight from the GitHub Release.
 #
 # dbt-core itself, though, is the maturin abi3 extension wheel (CLI +
-# dbtRunner) built from `crates/dbt-sa-python` — see **PyPI publishing** below.
+# dbtRunner) built from `crates/dbt-wheel-oss` — see **PyPI publishing** below.
 #
 # **when?**
 # Manual `workflow_dispatch` only — every release goes through
@@ -57,15 +57,21 @@
 # dbt-core publish step so the sdist's manifest matches the maturin wheel
 # filenames actually sitting at the GitHub Release download URL (the default
 # `py3`/`none` tags are for the binary-CLI wheel, used for the parser publish
-# step instead), and `--runtime-metadata-from crates/dbt-sa-python` so the
+# step instead), and `--runtime-metadata-from crates/dbt-wheel-oss` so the
 # sdist declares those wheels' `requires-python`/dependencies while keeping
 # the root pyproject's descriptive metadata — uv trusts the sdist's PKG-INFO
 # for the former, and the PyPI project page renders from the latter.
 #
-# `dbt-oss` is the identical rebrand of `dbt-core` — same extension, only
-# `[project].name` differs — built by a second `maturin build` in the
-# `build` job and published with the same `cp310`/`abi3` tags. Its publish
-# step swaps `[project].name` in the root pyproject, like the parser's.
+# `dbt-core` and `dbt-oss` ship the identical `dbt` launcher package and each
+# registers its engine in its own module, so the three dbt distributions
+# (`dbt-core`, `dbt-oss`, and the proprietary `dbt`) must be at one version;
+# `dbt/_engine.py` refuses to run otherwise. `dbt-oss` carries no engine: it is a
+# pure-Python wheel built once (`build-oss`, hatchling, from
+# `crates/dbt-wheel-oss/packaging/dbt-oss`), stamped with the `dbt-core` wheel
+# version and a `dbt-core==<that version>` pin, and uploaded directly. It is
+# published after `dbt-core`, because of the pin. `check-layout` fails the release
+# before `pack` if the two wheels disagree on the launcher files or if the pin is
+# wrong (`crates/dbt-wheel-oss/scripts/check_wheel_layout.py`).
 #
 # **Homebrew publishing**
 # `publish-homebrew` renders `Formula/dbt-core.rb` from the SHA256SUMS the
@@ -120,7 +126,7 @@ on:
         required: true
         type: string
       core_wheel_version:
-        description: "Optional dbt-core Python package SemVer (same format as version). Defaults to version; does not change the Rust build, release tag, dbt-oss, or parser version."
+        description: "Optional dbt-core Python package SemVer (same format as version). Defaults to version. Also the dbt-oss version, which pins dbt-core==this version. Does not change the Rust build, release tag, or parser version."
         required: false
         type: string
       dry_run:
@@ -412,7 +418,7 @@ jobs:
 
       # dbt-core is the maturin abi3 extension wheel (CLI + dbtRunner), not a
       # packed binary. abi3-py310 → one cp310-abi3 wheel per platform, valid
-      # on any interpreter >= 3.10 (crates/dbt-sa-python's own requires-python
+      # on any interpreter >= 3.10 (crates/dbt-wheel-oss's own requires-python
       # floor). abi3 does NOT support older interpreters — maturin only
       # *warns* and silently falls back to a version-specific, non-abi3
       # cp3xx-cp3xx wheel if handed one, so `--interpreter` must resolve to
@@ -472,7 +478,7 @@ jobs:
       # rust-cache restores `target/`; these wheel dirs aren't cargo-managed
       # so nothing else prunes stale wheels left from a prior cached run.
       - name: Clean stale wheel output dirs
-        run: rm -rf target/wheels target/wheels-oss
+        run: rm -rf target/wheels
 
       - name: Build maturin wheel (dbt-core)
         env:
@@ -497,7 +503,7 @@ jobs:
           "$VENV_BIN/python" -m pip install --upgrade pip "maturin>=1.0,<2.0"
 
           if [ -n "$CORE_WHEEL_VERSION" ]; then
-            PYPROJECT=crates/dbt-sa-python/pyproject.toml
+            PYPROJECT=crates/dbt-wheel-oss/pyproject.toml
             sed "s/dynamic = \[\"version\"\]/version = \"$CORE_WHEEL_VERSION\"/" "$PYPROJECT" > "$PYPROJECT.tmp"
             mv "$PYPROJECT.tmp" "$PYPROJECT"
             # Guard against a silent no-op sed (exits 0 either way).
@@ -507,18 +513,13 @@ jobs:
           "$VENV_BIN/maturin" build --release --locked \
             --target "$TARGET" \
             --interpreter "$PY" \
-            -m crates/dbt-sa-python/Cargo.toml \
+            -m crates/dbt-wheel-oss/Cargo.toml \
             --out target/wheels
           ls -la target/wheels/
 
-          # Reused by the dbt-oss build below so it doesn't need to re-detect
-          # the interpreter/venv.
-          echo "MATURIN_PY=$PY" >> "$GITHUB_ENV"
-          echo "MATURIN_VENV_BIN=$VENV_BIN" >> "$GITHUB_ENV"
-
       - name: Restore pyproject after dbt-core wheel
         if: ${{ always() && inputs.core_wheel_version != '' }}
-        run: git -c safe.directory="$GITHUB_WORKSPACE" restore -- crates/dbt-sa-python/pyproject.toml
+        run: git -c safe.directory="$GITHUB_WORKSPACE" restore -- crates/dbt-wheel-oss/pyproject.toml
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact@v4
@@ -541,41 +542,121 @@ jobs:
           path: target/wheels/*.whl
           if-no-files-found: error
 
-      # dbt-oss is an identical rebrand of dbt-core (same compiled extension,
-      # only [project].name differs) — swap it, rebuild (cache hits mean this
-      # just repackages, no recompile), restore. Python, not `sed -i`: BSD
-      # sed (macOS) and GNU sed disagree on `-i`. `$MATURIN_PY`, not `python3`:
-      # the manylinux container legs don't put Python on PATH by default.
-      # `grep -qx` asserts the swap actually landed, not just that some
-      # `name =` line exists.
-      - name: Rename pyproject for oss wheel
-        run: |
-          "$MATURIN_PY" -c 'import pathlib; p = pathlib.Path("crates/dbt-sa-python/pyproject.toml"); p.write_text(p.read_text().replace("name = \"dbt-core\"", "name = \"dbt-oss\"", 1))'
-          grep -qx 'name = "dbt-oss"' crates/dbt-sa-python/pyproject.toml
+  # ------------------------------------------------------------------
+  # dbt-oss: the `dbt` launcher and no engine, requiring dbt-core==<its version>.
+  # Pure Python, so one wheel for every platform.
+  # ------------------------------------------------------------------
+  build-oss:
+    name: Build dbt-oss
+    needs: [prepare-release]
+    runs-on: ${{ vars.UBUNTU_RUNNER_32 }}
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ inputs.core_wheel_version || needs.prepare-release.outputs.version }}
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-release.outputs.branch }}
 
-      - name: Build maturin wheel (dbt-oss)
+      - name: Setup Python
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      # Same SemVer-to-PEP-440 conversion as the dbt-core wheel and the sdist
+      # publisher, so the version and the pin match what is published for dbt-core.
+      - name: Convert version to PEP 440
+        id: version
+        run: |
+          python - <<'PY'
+          import os
+          import re
+
+          version = os.environ["VERSION"]
+          number = r"(?:0|[1-9][0-9]*)"
+          match = re.fullmatch(
+              rf"({number}\.{number}\.{number})(?:-(alpha|beta|rc|preview|dev)\.({number}))?",
+              version,
+          )
+          if match is None:
+              raise SystemExit("version must be X.Y.Z or X.Y.Z-{alpha|beta|rc|preview|dev}.N")
+          base, lane, sequence = match.groups()
+          suffix = {"alpha": "a", "beta": "b", "rc": "rc", "preview": "rc", "dev": ".dev"}
+          version = base if lane is None else f"{base}{suffix[lane]}{sequence}"
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"pep440={version}\n")
+          PY
+
+      # The checked-in pyproject carries 0.0.0 placeholders. `grep -q` guards against
+      # a silent no-op `sed` (exits 0 either way).
+      - name: Stamp version and dbt-core pin
+        working-directory: crates/dbt-wheel-oss/packaging/dbt-oss
         env:
-          TARGET: ${{ matrix.target }}
+          PEP440: ${{ steps.version.outputs.pep440 }}
         run: |
-          "$MATURIN_VENV_BIN/maturin" build --release --locked \
-            --target "$TARGET" \
-            --interpreter "$MATURIN_PY" \
-            -m crates/dbt-sa-python/Cargo.toml \
-            --out target/wheels-oss
-          ls -la target/wheels-oss/
+          sed -i -e "s/^version = \"0.0.0\"/version = \"$PEP440\"/" \
+                 -e "s/\"dbt-core==0.0.0\"/\"dbt-core==$PEP440\"/" pyproject.toml
+          grep -qx "version = \"$PEP440\"" pyproject.toml
+          grep -q "\"dbt-core==$PEP440\"" pyproject.toml
+          ! grep -Eq '^(version|dependencies) = .*0\.0\.0' pyproject.toml
 
-      - name: Restore pyproject name after oss wheel
-        if: always()
+      - name: Write README with the PyPI banner
+        working-directory: crates/dbt-wheel-oss/packaging/dbt-oss
+        run: cat ../../../../../.github/dbt-oss-pypi-banner.md ../../../../../README.md > README.md
+
+      - name: Build wheel
+        working-directory: crates/dbt-wheel-oss/packaging/dbt-oss
         run: |
-          "$MATURIN_PY" -c 'import pathlib; p = pathlib.Path("crates/dbt-sa-python/pyproject.toml"); p.write_text(p.read_text().replace("name = \"dbt-oss\"", "name = \"dbt-core\"", 1))'
-          grep -qx 'name = "dbt-core"' crates/dbt-sa-python/pyproject.toml
+          python -m pip install build hatchling
+          python -m build --wheel --outdir "$GITHUB_WORKSPACE/dist-oss" .
+          ls -la "$GITHUB_WORKSPACE/dist-oss"
 
       - name: Upload wheel artifact (dbt-oss)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact@v4
         with:
-          name: wheel-oss-${{ matrix.target }}
-          path: target/wheels-oss/*.whl
+          name: dbt-oss-wheel
+          path: dist-oss/*.whl
           if-no-files-found: error
+
+  # ------------------------------------------------------------------
+  # The dbt-core and dbt-oss wheels must carry byte-identical launcher files and
+  # console scripts, share no other path, and dbt-oss must pin dbt-core to its own
+  # version. Gates `pack`, so nothing is tagged or published if it fails. The
+  # proprietary `dbt` wheel is built in the private repo and checked there.
+  # ------------------------------------------------------------------
+  check-layout:
+    name: Check wheel layout
+    needs: [prepare-release, build, build-oss]
+    runs-on: ${{ vars.UBUNTU_RUNNER_32 }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-release.outputs.branch }}
+
+      - name: Setup Python
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Download the dbt-core wheel (linux x86_64)
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # actions/download-artifact@v4
+        with:
+          name: wheel-x86_64-unknown-linux-gnu
+          path: layout-wheels
+
+      - name: Download the dbt-oss wheel
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # actions/download-artifact@v4
+        with:
+          name: dbt-oss-wheel
+          path: layout-wheels
+
+      - name: Check layout
+        run: |
+          ls -la layout-wheels
+          python crates/dbt-wheel-oss/scripts/check_wheel_layout.py layout-wheels/*.whl
 
   # ------------------------------------------------------------------
   # Static musl binaries for the parser wheel's musllinux platforms only
@@ -679,7 +760,7 @@ jobs:
 
   # ------------------------------------------------------------------
   # Run the workspace test suite, then the dbt-python crate's pytest suite
-  # (crates/dbt-sa-python) in the same job so both reuse the Rust
+  # (crates/dbt-wheel-oss) in the same job so both reuse the Rust
   # toolchain/sccache/protoc setup instead of paying for it twice. No
   # lint (ruff/mypy) — that's a PR-time check, not a release gate.
   # Parallel to `build` (both fan out from `prepare-release`) and gates
@@ -753,7 +834,7 @@ jobs:
       # Pinned to 3.10 explicitly, same as the `build` job's maturin
       # invocation — this job's whole point is gating `pack` on a build of
       # the actual shipped artifact, so testing against anything other than
-      # the abi3 floor (crates/dbt-sa-python's own requires-python) wouldn't
+      # the abi3 floor (crates/dbt-wheel-oss's own requires-python) wouldn't
       # actually exercise what gets published.
       - name: Setup Python
         uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # actions/setup-python@v6
@@ -762,10 +843,10 @@ jobs:
 
       # Prepending .venv/bin to PATH lets every later step call `maturin`/
       # `pytest` directly instead of the full .venv/bin/... path. This
-      # doesn't require declaring maturin/pytest in crates/dbt-sa-python's own
+      # doesn't require declaring maturin/pytest in crates/dbt-wheel-oss's own
       # pyproject.toml.
       - name: Create venv and install maturin + pytest
-        working-directory: crates/dbt-sa-python
+        working-directory: crates/dbt-wheel-oss
         run: |
           python -m venv .venv
           .venv/bin/python -m pip install --upgrade pip "maturin>=1.0,<2.0" "pytest>=9.1"
@@ -783,11 +864,11 @@ jobs:
       # real artifact can fail here and nowhere else, exercising a code path
       # end users never hit while still gating the release.
       - name: Build extension (maturin develop)
-        working-directory: crates/dbt-sa-python
+        working-directory: crates/dbt-wheel-oss
         run: maturin develop --release
 
       - name: pytest (dbt-python)
-        working-directory: crates/dbt-sa-python
+        working-directory: crates/dbt-wheel-oss
         run: pytest
 
       - name: sccache stats
@@ -800,7 +881,7 @@ jobs:
   # ------------------------------------------------------------------
   pack:
     name: Pack wheels
-    needs: [prepare-release, build, build-musl, test]
+    needs: [prepare-release, build, build-musl, test, check-layout]
     runs-on: ${{ vars.UBUNTU_RUNNER_32 }}
     permissions:
       contents: read
@@ -836,11 +917,11 @@ jobs:
       - name: List binaries
         run: ls -la binaries/
 
-      # dbt-core and dbt-oss are maturin wheels built in `build` (artifacts
-      # `wheel-<target>`/`wheel-oss-<target>`, both matched below);
-      # dbt-core-experimental-parser is packed from the binary further down
-      # via `cargo ci pypi pack`.
-      - name: Download all wheels (dbt-core, dbt-oss, maturin)
+      # dbt-core is a maturin wheel built in `build` (artifacts `wheel-<target>`);
+      # dbt-oss is a pure-Python wheel from `build-oss` (artifact `dbt-oss-wheel`,
+      # not matched below: it is uploaded to PyPI directly); dbt-core-experimental-parser
+      # is packed from the binary further down via `cargo ci pypi pack`.
+      - name: Download all wheels (dbt-core, maturin)
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # actions/download-artifact@v4
         with:
           path: target/wheels
@@ -1030,7 +1111,7 @@ jobs:
             --environment ${{ inputs.dry_run_with_test_pypi && 'test-pypi' || 'prod' }} \
             --version "$CORE_WHEEL_VERSION" \
             --download-base-url "$BASE_URL" \
-            --runtime-metadata-from crates/dbt-sa-python \
+            --runtime-metadata-from crates/dbt-wheel-oss \
             --python-tag cp310 \
             --abi-tag abi3 \
             --target x86_64-unknown-linux-gnu \
@@ -1042,6 +1123,27 @@ jobs:
       - name: Restore README after dbt-core publish
         if: ${{ always() && (inputs.release_target == 'all' || inputs.release_target == 'core') }}
         run: git -c safe.directory="$GITHUB_WORKSPACE" restore -- README.md
+
+      # dbt-oss pins dbt-core==<its version>, so it goes up after the dbt-core step
+      # above. It is a pure-Python wheel (see `build-oss`), uploaded as is rather than
+      # through the download-at-install sdist that dbt-core uses.
+      - name: Download the dbt-oss wheel
+        if: inputs.release_target == 'all' || inputs.release_target == 'oss'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # actions/download-artifact@v4
+        with:
+          name: dbt-oss-wheel
+          path: dist-oss
+
+      - name: Publish (dbt-oss)
+        if: inputs.release_target == 'all' || inputs.release_target == 'oss'
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ inputs.dry_run_with_test_pypi && secrets.TEST_PYPI_API_TOKEN || secrets.PYPI_API_TOKEN }}
+          TWINE_REPOSITORY_URL: ${{ inputs.dry_run_with_test_pypi && 'https://test.pypi.org/legacy/' || 'https://upload.pypi.org/legacy/' }}
+        run: |
+          python3 -m pip install --user twine
+          python3 -m twine check dist-oss/*.whl
+          python3 -m twine upload --skip-existing dist-oss/*.whl
 
       - name: Rename pyproject for parser publish
         if: inputs.release_target == 'all' || inputs.release_target == 'parser'
@@ -1069,49 +1171,6 @@ jobs:
         run: |
           sed -i 's/^name = "dbt-core-experimental-parser"$/name = "dbt-core"/' pyproject.toml
           grep '^name = ' pyproject.toml
-
-      # dbt-oss is the identical rebrand of dbt-core (see the `build` job) —
-      # same tags, same --runtime-metadata-from. The name swap targets the
-      # root pyproject, like the parser's above: with no --project-dir that's
-      # where the sdist's name and descriptive metadata come from.
-      # `grep -qx` guards against a silent no-op `sed` (exits 0 either way).
-      - name: Rename pyproject for oss publish
-        if: inputs.release_target == 'all' || inputs.release_target == 'oss'
-        run: |
-          sed -i 's/^name = "dbt-core"$/name = "dbt-oss"/' pyproject.toml
-          grep -qx 'name = "dbt-oss"' pyproject.toml
-
-      - name: Prepend PyPI banner to README (dbt-oss)
-        if: inputs.release_target == 'all' || inputs.release_target == 'oss'
-        run: |
-          cat .github/dbt-oss-pypi-banner.md README.md > README.md.tmp
-          mv README.md.tmp README.md
-
-      - name: Publish (dbt-oss)
-        if: inputs.release_target == 'all' || inputs.release_target == 'oss'
-        run: |
-          cargo ci pypi publish \
-            --environment ${{ inputs.dry_run_with_test_pypi && 'test-pypi' || 'prod' }} \
-            --version "${{ needs.prepare-release.outputs.version }}" \
-            --download-base-url "$BASE_URL" \
-            --runtime-metadata-from crates/dbt-sa-python \
-            --python-tag cp310 \
-            --abi-tag abi3 \
-            --target x86_64-unknown-linux-gnu \
-            --target aarch64-unknown-linux-gnu \
-            --target x86_64-apple-darwin \
-            --target aarch64-apple-darwin \
-            --target x86_64-pc-windows-msvc
-
-      - name: Restore README after dbt-oss publish
-        if: ${{ always() && (inputs.release_target == 'all' || inputs.release_target == 'oss') }}
-        run: git -c safe.directory="$GITHUB_WORKSPACE" restore -- README.md
-
-      - name: Restore pyproject name after oss publish
-        if: ${{ always() && (inputs.release_target == 'all' || inputs.release_target == 'oss') }}
-        run: |
-          sed -i 's/^name = "dbt-oss"$/name = "dbt-core"/' pyproject.toml
-          grep -qx 'name = "dbt-core"' pyproject.toml
 
   # ------------------------------------------------------------------
   # Create the GitHub Release with all assets. Skipped on dry-run.
