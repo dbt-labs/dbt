@@ -1,5 +1,5 @@
 use crate::config::yml_value_to_string;
-use crate::{AdapterConfig, Auth, AuthError, AuthWarningPrinter, auth_configure_pipeline};
+use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthMethod, AuthWarningPrinter};
 use dbt_adbc::{Backend, database, spark};
 
 pub use dbt_yaml::Value as YmlValue;
@@ -141,7 +141,7 @@ impl<'a> SessionParamsView<'a> {
 }
 
 #[derive(Debug)]
-enum SparkAuthIR<'a> {
+enum SparkAuthType<'a> {
     Thrift {
         host: &'a str,
         auth: ThriftAuthType<'a>,
@@ -172,14 +172,54 @@ enum SparkAuthIR<'a> {
     },
 }
 
-impl<'a> SparkAuthIR<'a> {
-    pub fn apply(
-        self,
+struct SparkAuthIR<'a> {
+    pub auth: SparkAuthType<'a>,
+}
+
+impl<'a> AuthArgsIR for SparkAuthIR<'a> {
+    fn auth_method(&self) -> AuthMethod {
+        use SparkAuthType::*;
+        match &self.auth {
+            Thrift { auth, .. } => {
+                use ThriftAuthType::*;
+                match auth {
+                    Plain { .. } | Ldap => AuthMethod::Password,
+                    NoSasl => AuthMethod::NoCredentials,
+                    Kerberos { .. } => AuthMethod::Kerberos,
+                }
+            }
+            Livy { auth, .. } => {
+                use LivyAuthType::*;
+                match auth {
+                    Basic => AuthMethod::Password,
+                    AwsSigV4 => AuthMethod::Ambient,
+                }
+            }
+            Connect { auth, .. } => {
+                use SparkConnectAuthType::*;
+                match auth {
+                    Ambient => AuthMethod::NoCredentials,
+                    Token { .. } | TokenWithUser { .. } => AuthMethod::AccessToken,
+                }
+            }
+            Fabric { auth, .. } => {
+                use FabricAuthType::*;
+                match auth {
+                    Cli | Default | Environment => AuthMethod::Ambient,
+                    ManagedIdentity(_) => AuthMethod::ManagedIdentity,
+                    ClientSecret { .. } => AuthMethod::OAuthClientCredentials,
+                }
+            }
+        }
+    }
+
+    fn apply(
+        self: Box<Self>,
         mut builder: database::Builder,
         _warning_printer: &dyn AuthWarningPrinter,
     ) -> Result<database::Builder, AuthError> {
-        match self {
-            SparkAuthIR::Thrift {
+        match self.auth {
+            SparkAuthType::Thrift {
                 host,
                 auth,
                 transport,
@@ -226,7 +266,7 @@ impl<'a> SparkAuthIR<'a> {
                 session_params.apply(&mut builder)?;
             }
 
-            SparkAuthIR::Livy {
+            SparkAuthType::Livy {
                 host,
                 port,
                 auth,
@@ -261,7 +301,7 @@ impl<'a> SparkAuthIR<'a> {
                 session_params.apply(&mut builder)?;
             }
 
-            SparkAuthIR::Connect {
+            SparkAuthType::Connect {
                 host,
                 port,
                 auth,
@@ -290,7 +330,7 @@ impl<'a> SparkAuthIR<'a> {
                 session_params.apply(&mut builder)?;
             }
 
-            SparkAuthIR::Fabric {
+            SparkAuthType::Fabric {
                 endpoint,
                 workspace_id,
                 lakehouse_id,
@@ -373,7 +413,7 @@ impl<'a> SparkAuthIR<'a> {
 fn parse_auth<'a>(
     config: &'a AdapterConfig,
     warning_printer: &dyn AuthWarningPrinter,
-) -> Result<SparkAuthIR<'a>, AuthError> {
+) -> Result<SparkAuthType<'a>, AuthError> {
     let method = config
         .get_str("method")
         .ok_or_else(|| AuthError::config("'method' is a required Spark configuration"))?;
@@ -448,7 +488,7 @@ fn parse_auth<'a>(
                 _ => unreachable!(),
             };
 
-            SparkAuthIR::Thrift {
+            SparkAuthType::Thrift {
                 host: config
                     .get_str("host")
                     .ok_or_else(|| AuthError::config("'host' is a required Spark configuration"))?,
@@ -561,7 +601,7 @@ fn parse_auth<'a>(
                     // FIXME(versusfacit): `session.ttl` is dropped for Fabric (see `SKIP_FIELDS`)
                     // and never applied. Investigate whether Fabric's Livy API honors `ttl` on
                     // session creation; if so, add a `LivySessionTtl` field here like Livy.
-                    SparkAuthIR::Fabric {
+                    SparkAuthType::Fabric {
                         endpoint,
                         workspace_id,
                         lakehouse_id,
@@ -581,7 +621,7 @@ fn parse_auth<'a>(
                         ));
                     }
 
-                    SparkAuthIR::Livy {
+                    SparkAuthType::Livy {
                         host: config.get_str("host").ok_or_else(|| {
                             AuthError::config("'host' is a required Spark configuration")
                         })?,
@@ -612,7 +652,7 @@ fn parse_auth<'a>(
                         ));
                     }
 
-                    SparkAuthIR::Livy {
+                    SparkAuthType::Livy {
                         host: config.get_str("host").ok_or_else(|| {
                             AuthError::config("'host' is a required Spark configuration")
                         })?,
@@ -643,7 +683,7 @@ fn parse_auth<'a>(
                         ));
                     }
 
-                    SparkAuthIR::Livy {
+                    SparkAuthType::Livy {
                         host: config.get_str("host").ok_or_else(|| {
                             AuthError::config("'host' is a required Spark configuration")
                         })?,
@@ -700,7 +740,7 @@ fn parse_auth<'a>(
                 Some(_) => Err(AuthError::config("invalid 'auth' for Spark Connect")),
             }?;
 
-            SparkAuthIR::Connect {
+            SparkAuthType::Connect {
                 host,
                 port,
                 auth,
@@ -711,14 +751,6 @@ fn parse_auth<'a>(
     };
 
     Ok(ir)
-}
-
-fn apply_connection_args(
-    _config: &AdapterConfig,
-    builder: database::Builder,
-    _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<database::Builder, AuthError> {
-    Ok(builder)
 }
 
 pub struct SparkAuth {
@@ -736,8 +768,16 @@ impl Auth for SparkAuth {
         Backend::Spark
     }
 
-    fn configure(&self, config: &AdapterConfig) -> Result<database::Builder, AuthError> {
-        auth_configure_pipeline!(self, &config, parse_auth, apply_connection_args)
+    fn parse_auth<'a>(
+        &self,
+        config: &'a AdapterConfig,
+    ) -> Result<Box<dyn AuthArgsIR + 'a>, AuthError> {
+        let auth = parse_auth(config, self.warning_printer.as_ref())?;
+        Ok(Box::new(SparkAuthIR { auth }))
+    }
+
+    fn warning_printer(&self) -> &dyn AuthWarningPrinter {
+        self.warning_printer.as_ref()
     }
 }
 

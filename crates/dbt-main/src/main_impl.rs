@@ -22,7 +22,7 @@ use dbt_features::feature_stack::FeatureStack;
 use crate::ctrl_c::run_future_with_ctrlc_support;
 
 use crate::dbt_lib::execute_fs_and_shutdown;
-use crate::vars::{apply_color_env_overrides, apply_engine_env_var_aliases};
+use crate::vars::{NO_DOTENV_ENV, apply_color_env_overrides, apply_engine_env_var_aliases};
 
 const FS_DEFAULT_STACK_SIZE: usize = 8 * 1024 * 1024;
 
@@ -49,6 +49,12 @@ fn on_tokio_thread_stop() {
     DBT_RT_GUARD.set(None);
 }
 
+/// Whether a value of [`NO_DOTENV_ENV`] asks to skip loading `.env`. A value that is not a
+/// boolean counts as unset, since nothing can report an error this early.
+fn dotenv_disabled(value: Option<&str>) -> bool {
+    value.and_then(dbt_flags::parse_bool).unwrap_or(false)
+}
+
 /// Load environment variables from .env file in the current working directory.
 ///
 /// Does not override existing env vars.
@@ -56,6 +62,9 @@ fn on_tokio_thread_stop() {
 /// SAFETY: This modifies the process environment. Must be called before spawning
 /// any threads and before CLI parsing.
 fn maybe_load_dotenv() {
+    if dotenv_disabled(std::env::var(NO_DOTENV_ENV).ok().as_deref()) {
+        return;
+    }
     if let Ok(cwd) = std::env::current_dir() {
         let env_path = cwd.join(".env");
         if env_path.is_file() {

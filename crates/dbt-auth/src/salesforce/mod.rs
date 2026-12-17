@@ -1,7 +1,7 @@
 use std::fs;
 
 use crate::{
-    AdapterConfig, Auth, AuthError, AuthWarningPrinter, PrivateKeySource, auth_configure_pipeline,
+    AdapterConfig, Auth, AuthArgsIR, AuthError, AuthMethod, AuthWarningPrinter, PrivateKeySource,
 };
 use database::Builder as DatabaseBuilder;
 
@@ -19,7 +19,7 @@ impl SalesforceAuth {
 }
 
 /// Salesforce authentication methods
-enum AuthMethod<'a> {
+enum SalesforceAuthType<'a> {
     /// JWT Bearer authentication for Salesforce
     JwtBearer { private_key: PrivateKeySource<'a> },
     /// Username/Password authentication
@@ -29,14 +29,33 @@ enum AuthMethod<'a> {
     },
 }
 
-impl<'a> AuthMethod<'a> {
-    pub fn apply(
-        self,
+struct SalesforceConnArgs<'a> {
+    pub username: &'a str,
+    pub client_id: &'a str,
+    pub login_url: &'a str,
+}
+
+struct SalesforceAuthIR<'a> {
+    pub auth: SalesforceAuthType<'a>,
+    pub conn: SalesforceConnArgs<'a>,
+}
+
+impl<'a> AuthArgsIR for SalesforceAuthIR<'a> {
+    fn auth_method(&self) -> AuthMethod {
+        use SalesforceAuthType::*;
+        match &self.auth {
+            JwtBearer { .. } => AuthMethod::KeyPair,
+            UsernamePassword { .. } => AuthMethod::Password,
+        }
+    }
+
+    fn apply(
+        self: Box<Self>,
         mut builder: DatabaseBuilder,
         _warning_printer: &dyn AuthWarningPrinter,
     ) -> Result<DatabaseBuilder, AuthError> {
-        match self {
-            AuthMethod::JwtBearer { private_key } => {
+        match self.auth {
+            SalesforceAuthType::JwtBearer { private_key } => {
                 builder.with_named_option(salesforce::AUTH_TYPE, auth_type::JWT)?;
                 let private_key = match private_key {
                     PrivateKeySource::Raw(key) => key.to_string(),
@@ -44,7 +63,7 @@ impl<'a> AuthMethod<'a> {
                 };
                 builder.with_named_option(salesforce::JWT_PRIVATE_KEY, private_key)?;
             }
-            AuthMethod::UsernamePassword {
+            SalesforceAuthType::UsernamePassword {
                 client_secret,
                 password,
             } => {
@@ -54,14 +73,23 @@ impl<'a> AuthMethod<'a> {
             }
         }
 
+        let SalesforceConnArgs {
+            username,
+            client_id,
+            login_url,
+        } = self.conn;
+        builder.with_named_option(salesforce::USERNAME, username)?;
+        builder.with_named_option(salesforce::CLIENT_ID, client_id)?;
+        builder.with_named_option(salesforce::LOGIN_URL, login_url)?;
+
         Ok(builder)
     }
 }
 
-fn parse_auth<'a>(
+fn parse_auth_type<'a>(
     config: &'a AdapterConfig,
     _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<AuthMethod<'a>, AuthError> {
+) -> Result<SalesforceAuthType<'a>, AuthError> {
     let method = config.require_str("method")?;
 
     let auth_method = match method {
@@ -84,9 +112,9 @@ fn parse_auth<'a>(
                 (Some(private_key), None) => PrivateKeySource::Raw(private_key),
                 (None, Some(private_key_path)) => PrivateKeySource::FilePath(private_key_path),
             };
-            AuthMethod::JwtBearer { private_key }
+            SalesforceAuthType::JwtBearer { private_key }
         }
-        "username_password" => AuthMethod::UsernamePassword {
+        "username_password" => SalesforceAuthType::UsernamePassword {
             client_secret: config.require_str("client_secret")?,
             password: config.require_str("password")?,
         },
@@ -101,21 +129,14 @@ fn parse_auth<'a>(
     Ok(auth_method)
 }
 
-fn apply_connection_args(
-    config: &AdapterConfig,
-    mut builder: DatabaseBuilder,
-    _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<DatabaseBuilder, AuthError> {
-    for (opt_name, adbc_opt_name) in [
-        ("username", salesforce::USERNAME),
-        ("client_id", salesforce::CLIENT_ID),
-        ("login_url", salesforce::LOGIN_URL),
-    ] {
-        let opt_value = config.require_str(opt_name)?;
-        builder.with_named_option(adbc_opt_name, opt_value)?;
-    }
-
-    Ok(builder)
+fn parse_connection_args<'a>(
+    config: &'a AdapterConfig,
+) -> Result<SalesforceConnArgs<'a>, AuthError> {
+    Ok(SalesforceConnArgs {
+        username: config.require_str("username")?,
+        client_id: config.require_str("client_id")?,
+        login_url: config.require_str("login_url")?,
+    })
 }
 
 impl Auth for SalesforceAuth {
@@ -123,8 +144,17 @@ impl Auth for SalesforceAuth {
         Backend::Salesforce
     }
 
-    fn configure(&self, config: &AdapterConfig) -> Result<database::Builder, AuthError> {
-        auth_configure_pipeline!(self, &config, parse_auth, apply_connection_args)
+    fn parse_auth<'a>(
+        &self,
+        config: &'a AdapterConfig,
+    ) -> Result<Box<dyn AuthArgsIR + 'a>, AuthError> {
+        let auth = parse_auth_type(config, self.warning_printer.as_ref())?;
+        let conn = parse_connection_args(config)?;
+        Ok(Box::new(SalesforceAuthIR { auth, conn }))
+    }
+
+    fn warning_printer(&self) -> &dyn AuthWarningPrinter {
+        self.warning_printer.as_ref()
     }
 }
 

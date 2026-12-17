@@ -1,11 +1,11 @@
-use crate::{AdapterConfig, Auth, AuthError, AuthWarningPrinter, auth_configure_pipeline};
+use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthMethod, AuthWarningPrinter};
 use database::Builder as DatabaseBuilder;
 
 use dbt_adbc::{Backend, database};
 use std::borrow::Cow;
 
 #[derive(Debug)]
-enum PostgresAuthIR<'a> {
+enum PostgresAuthType<'a> {
     Database {
         user: &'a str,
         password: &'a str,
@@ -15,14 +15,25 @@ enum PostgresAuthIR<'a> {
     },
 }
 
-impl<'a> PostgresAuthIR<'a> {
-    pub fn apply(
-        self,
+struct PostgresAuthIR<'a> {
+    pub auth: PostgresAuthType<'a>,
+}
+
+impl<'a> AuthArgsIR for PostgresAuthIR<'a> {
+    fn auth_method(&self) -> AuthMethod {
+        use PostgresAuthType::*;
+        match &self.auth {
+            Database { .. } => AuthMethod::Password,
+        }
+    }
+
+    fn apply(
+        self: Box<Self>,
         mut builder: DatabaseBuilder,
         _warning_printer: &dyn AuthWarningPrinter,
     ) -> Result<DatabaseBuilder, AuthError> {
-        match self {
-            Self::Database {
+        match self.auth {
+            PostgresAuthType::Database {
                 user,
                 password,
                 host,
@@ -42,8 +53,8 @@ impl<'a> PostgresAuthIR<'a> {
 fn parse_auth<'a>(
     config: &'a AdapterConfig,
     _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<PostgresAuthIR<'a>, AuthError> {
-    Ok(PostgresAuthIR::Database {
+) -> Result<PostgresAuthType<'a>, AuthError> {
+    Ok(PostgresAuthType::Database {
         user: config.require_str("user")?,
         password: config.require_str("password")?,
         host: config.require_str("host")?,
@@ -51,14 +62,6 @@ fn parse_auth<'a>(
         port: config.require_string("port")?,
         database: config.require_str("database")?,
     })
-}
-
-fn apply_connection_args(
-    _config: &AdapterConfig,
-    builder: DatabaseBuilder,
-    _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<DatabaseBuilder, AuthError> {
-    Ok(builder)
 }
 
 pub struct PostgresAuth {
@@ -76,8 +79,16 @@ impl Auth for PostgresAuth {
         Backend::Postgres
     }
 
-    fn configure(&self, config: &AdapterConfig) -> Result<database::Builder, AuthError> {
-        auth_configure_pipeline!(self, &config, parse_auth, apply_connection_args)
+    fn parse_auth<'a>(
+        &self,
+        config: &'a AdapterConfig,
+    ) -> Result<Box<dyn AuthArgsIR + 'a>, AuthError> {
+        let auth = parse_auth(config, self.warning_printer.as_ref())?;
+        Ok(Box::new(PostgresAuthIR { auth }))
+    }
+
+    fn warning_printer(&self) -> &dyn AuthWarningPrinter {
+        self.warning_printer.as_ref()
     }
 }
 

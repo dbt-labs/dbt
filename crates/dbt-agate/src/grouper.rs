@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 use arrow_array::RecordBatch;
-use arrow_schema::ArrowError;
+use arrow_schema::{ArrowError, DataType};
 use siphasher::sip128;
 
 use crate::hashers::ColumnHasher;
@@ -28,10 +28,12 @@ impl Grouper {
             let schema_ref = record_batch.schema_ref();
             let mut initial_hasher = sip128::SipHasher13::new();
             for column_idx in column_indices {
-                schema_ref
-                    .field(*column_idx)
-                    .data_type()
-                    .hash(&mut initial_hasher);
+                // Float32 values hash like Float64 values, so a Float32 key can match a Float64 key
+                let data_type = match schema_ref.field(*column_idx).data_type() {
+                    DataType::Float32 => &DataType::Float64,
+                    data_type => data_type,
+                };
+                data_type.hash(&mut initial_hasher);
                 initial_hasher.write_u64(MARKER);
             }
             initial_hasher

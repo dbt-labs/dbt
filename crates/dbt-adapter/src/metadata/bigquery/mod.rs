@@ -1362,13 +1362,23 @@ impl MetadataAdapter for BigqueryMetadataAdapter {
                     && let Some(time_partitioning_type) =
                         schema.metadata().get("TimePartitioning.Type")
                 {
-                    schema_builder.push(Field::new(
-                        "_PARTITIONTIME",
-                        DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
-                        true,
-                    ));
+                    let pseudo_meta = std::collections::HashMap::from([(
+                        crate::sql_types::BIGQUERY_PSEUDO_COLUMN_METADATA_KEY.to_string(),
+                        "true".to_string(),
+                    )]);
+                    schema_builder.push(
+                        Field::new(
+                            "_PARTITIONTIME",
+                            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                            true,
+                        )
+                        .with_metadata(pseudo_meta.clone()),
+                    );
                     if time_partitioning_type == "DAY" {
-                        schema_builder.push(Field::new("_PARTITIONDATE", DataType::Date32, true));
+                        schema_builder.push(
+                            Field::new("_PARTITIONDATE", DataType::Date32, true)
+                                .with_metadata(pseudo_meta),
+                        );
                     }
                 }
 

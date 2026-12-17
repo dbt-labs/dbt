@@ -315,10 +315,13 @@ impl FsCommand {
     /// Whether this command executes the SQL of the nodes that it renders. False only for the
     /// commands whose task graph stops after render and analyze; true for every other command.
     pub fn executes_node_sql(&self) -> bool {
-        !matches!(
-            self,
-            FsCommand::Compile | FsCommand::Check | FsCommand::Extension("lineage")
-        )
+        Self::name_executes_node_sql(self.as_str())
+    }
+
+    /// [`Self::executes_node_sql`] of the command whose [`Self::as_str`] is `name`, as Jinja
+    /// sees it in `flags.WHICH`.
+    pub fn name_executes_node_sql(name: &str) -> bool {
+        !matches!(name, "compile" | "check" | "lineage")
     }
 }
 

@@ -129,6 +129,8 @@ pub(crate) async fn any_hook_references_target(
     let request = ExtractTableReferencesRequest {
         dialect: run_cache_dialect(ctx),
         sqls: rendered_sqls.to_vec(),
+        default_catalog: String::new(),
+        default_schema: None,
     };
     match client.extract_table_references(request).await {
         Ok(response) => {
@@ -306,6 +308,7 @@ mod tests {
                             fqn: String::new(),
                         })
                         .collect(),
+                    unresolved_references: vec![],
                 })
                 .collect(),
         }
@@ -424,6 +427,7 @@ mod tests {
             compare_unrendered_code: None,
             ignore_external_modifications: ignore,
             compare_selected_columns: None,
+            enabled: None,
         }
     }
 

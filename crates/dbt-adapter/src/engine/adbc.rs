@@ -203,8 +203,8 @@ pub struct AdbcEngine {
     /// Config fingerprint identifying this engine's connections. Used by the
     /// pool to reuse a connection only among engines with an identical
     /// connection configuration (not merely the same engine instance). Lazily
-    /// set: `0` until the first real connection is created, then the config
-    /// fingerprint of that connection.
+    /// set: `0` until a real connection is created with the profile's own config
+    /// (no per-node override), then the config fingerprint of that connection.
     connection_fingerprint: std::sync::atomic::AtomicU64,
     /// `ResolvedCloudConfig::project_id`, forwarded as the `dbt_cloud.project_id`
     /// bridge-adbc driver option alongside whichever credential is resolved.
@@ -543,11 +543,10 @@ impl AdbcEngine {
             let mut stmt = conn.new_statement().map_err(adbc_error_to_adapter_error)?;
             stmt.set_sql_query(sql)
                 .map_err(adbc_error_to_adapter_error)?;
-            let _ = stmt.execute_update().map_err(|e| {
-                adbc_error_to_adapter_error(adbc_core::error::Error::with_message_and_status(
-                    format!("DuckDB init SQL statement {} failed: {e}", idx + 1),
-                    adbc_core::error::Status::Internal,
-                ))
+            let _ = stmt.execute_update().map_err(|mut e| {
+                e.message = format!("DuckDB init SQL statement {} failed: {e}", idx + 1);
+                e.status = adbc_core::error::Status::Internal;
+                adbc_error_to_adapter_error(e)
             })?;
         }
         if uses_native_duckdb {
@@ -745,7 +744,16 @@ impl AdapterEngine for AdbcEngine {
             }
             EngineMode::Live => {
                 let config = resolve_connection_config(self.adapter_type, &self.config, state);
-                self.new_connection_with_config(config.as_ref())
+                let conn = self.new_connection_with_config(config.as_ref())?;
+                // Only the profile's own config sets the engine fingerprint, so a node
+                // without a per-node compute override never reuses a connection opened
+                // for one. v1 falls back to the profile's http_path the same way:
+                // https://github.com/databricks/dbt-databricks/blob/f1dd323ffacaa1d58c8b2e553e52a5307a29c248/dbt/adapters/databricks/connections.py#L587
+                if let Cow::Borrowed(_) = config {
+                    self.connection_fingerprint
+                        .store(conn.fingerprint(), std::sync::atomic::Ordering::Relaxed);
+                }
+                Ok(conn)
             }
         }
     }
@@ -851,13 +859,10 @@ impl AdapterEngine for AdbcEngine {
             }
             _ => {}
         }
-        // Tag the connection with its config fingerprint and cache it on the
-        // engine, so the pool reuses a connection only among engines with an
-        // identical connection configuration.
+        // Tag the connection with its config fingerprint, so the pool reuses a
+        // connection only among identical connection configurations.
         let fp = session_fingerprint(self.adapter_type, fingerprint.as_u64(), config)?;
         conn.set_fingerprint(fp);
-        self.connection_fingerprint
-            .store(fp, std::sync::atomic::Ordering::Relaxed);
         emit_trace_event(|| {
             (
                 AdapterConnectionOpen {
@@ -942,7 +947,7 @@ fn disable_buggy_duckdb_window_optimizer(conn: &mut dyn Connection) -> AdapterRe
 /// Enrich connection errors with adapter-specific hints where possible.
 fn enrich_connection_error(
     adapter_type: AdapterType,
-    err: adbc_core::error::Error,
+    mut err: adbc_core::error::Error,
     config: &AdapterConfig,
 ) -> AdapterError {
     use AdapterType::*;
@@ -964,7 +969,7 @@ fn enrich_connection_error(
                 .get_string("account")
                 .map(|a| format!("'{a}'"))
                 .unwrap_or_else(|| "<unknown>".to_string());
-            let message = format!(
+            err.message = format!(
                 "Could not connect to Snowflake. One possible cause is an incorrect \
 account identifier ({account_display}).\n\n\
 If the 'account' field in your profile is wrong, the value should be \
@@ -977,7 +982,7 @@ See: https://docs.snowflake.com/en/user-guide/admin-account-identifier#requireme
 Original error: {}",
                 err.message
             );
-            AdapterError::new(adbc_error_to_adapter_error(err).kind(), message)
+            adbc_error_to_adapter_error(err)
         }
         _ => adbc_error_to_adapter_error(err),
     }
@@ -1015,6 +1020,25 @@ mod tests {
 
     fn settings_config(yaml: &str) -> AdapterConfig {
         AdapterConfig::new(dbt_yaml::from_str(yaml).unwrap())
+    }
+
+    #[test]
+    fn snowflake_403_hint_keeps_sqlstate_and_vendor_code() {
+        let mut err = adbc_core::error::Error::with_message_and_status(
+            "[Snowflake] 261000 (08001): 403 Forbidden: 403",
+            adbc_core::error::Status::IO,
+        );
+        err.sqlstate = b"08001".map(|b| b as _);
+        err.vendor_code = 261000;
+        let config = settings_config("account: myorg-myaccount");
+        let err = enrich_connection_error(AdapterType::Snowflake, err, &config);
+        assert!(err.message().contains("'myorg-myaccount'"), "{err}");
+        assert!(
+            err.message().contains("Original error: [Snowflake]"),
+            "{err}"
+        );
+        assert_eq!(err.sqlstate(), "08001");
+        assert_eq!(err.vendor_code(), Some(261000));
     }
 
     #[test]

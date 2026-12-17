@@ -1,17 +1,9 @@
 use crate::catalog_relation::CatalogRelation;
 use crate::column::{BigqueryColumnMode, Column, ColumnBuilder};
 use crate::config::AdapterConfig;
-use crate::connection::{
-    ConnectionGuard, borrow_tlocal_connection, clear_open_transaction, open_transaction,
-    set_open_transaction,
-};
-use crate::engine::stmt::{
-    TransactionBoundary, is_server_error, transaction_boundary, warn_duplicate_columns,
-    with_create_or_alter_hint,
-};
-use crate::engine::{
-    AdapterEngine, AdbcEngine, Options as ExecuteOptions, execute_query_with_retry,
-};
+use crate::connection::{ConnectionGuard, borrow_tlocal_connection, open_transaction};
+use crate::engine::stmt::Stmt;
+use crate::engine::{AdapterEngine, AdbcEngine, Options as ExecuteOptions};
 use crate::errors::{
     AdapterError, AdapterErrorKind, adbc_error_to_adapter_error, arrow_error_to_adapter_error,
 };
@@ -43,8 +35,8 @@ use crate::metadata::redshift::RedshiftMetadataAdapter;
 use crate::metadata::salesforce::SalesforceMetadataAdapter;
 use crate::metadata::snowflake::SnowflakeMetadataAdapter;
 use crate::metadata::{self, CatalogAndSchema, MetadataAdapter};
-use crate::query_ctx::{node_id_from_state, query_ctx_from_state};
-use crate::record_batch::{StructArrayExt, jsonify_column};
+use crate::query_ctx::{executes_sql_from_state, node_id_from_state, query_ctx_from_state};
+use crate::record_batch::StructArrayExt;
 use crate::relation::Relation;
 use crate::relation::RelationObject;
 use crate::relation::config_v2::{ComponentConfigLoader, RelationConfig};
@@ -70,7 +62,6 @@ use dbt_adapter_engine::databricks::query_tags::QueryTags;
 use dbt_adapter_sql::ident::escaped_identifier;
 use dbt_adapter_sql::{IdentContext, is_keyword_ignore_ascii_case};
 use dbt_adbc::bigquery::*;
-use dbt_adbc::salesforce::DATA_TRANSFORM_RUN_TIMEOUT;
 use dbt_adbc::{Connection, QueryCtx};
 use dbt_agate::AgateTable;
 use dbt_common::behavior_flags::{Behavior, BehaviorFlag};
@@ -806,266 +797,21 @@ impl AdapterImpl {
         borrow_tlocal_connection(self.engine().as_ref(), state, node_id)
     }
 
-    /// Helper method for execute
-    #[allow(clippy::too_many_arguments)]
-    #[inline(always)]
-    pub fn execute_inner(
+    /// A [`Stmt`] on `engine` with this adapter's statement options and transaction handling.
+    pub(crate) fn stmt<'a, 's, 'e, 'g>(
         &self,
         engine: Arc<dyn AdapterEngine>,
-        state: Option<&State>,
-        conn: &mut ConnectionGuard<'_>,
-        ctx: &QueryCtx,
-        sql: &str,
-        auto_begin: bool,
-        fetch: bool,
-        limit: Option<i64>,
-        options: Option<ExecuteOptions>,
-        token: CancellationToken,
-    ) -> AdapterResult<(AdapterResponse, AgateTable)> {
-        let bridge = engine.get_config().use_dbt_cloud_credentials();
-        let result = self.execute_statements(
-            engine, state, conn, ctx, sql, auto_begin, fetch, limit, options, token,
-        );
-        if let Err(err) = &result {
-            conn.discard_on_lost_session(self.adapter_type(), bridge, err);
-        }
-        result
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    #[inline(always)]
-    fn execute_statements(
-        &self,
-        engine: Arc<dyn AdapterEngine>,
-        state: Option<&State>,
-        conn: &mut ConnectionGuard<'_>,
-        ctx: &QueryCtx,
-        sql: &str,
-        auto_begin: bool,
-        fetch: bool,
-        _limit: Option<i64>,
-        options: Option<ExecuteOptions>,
-        token: CancellationToken,
-    ) -> AdapterResult<(AdapterResponse, AgateTable)> {
-        let splitter = engine.splitter();
-        let adapter_type = self.adapter_type();
-        let all_stmts = match adapter_type {
-            // BigQuery, DuckDB, and lake compute support multi-statement execution.
-            //
-            // BigQuery: https://cloud.google.com/bigquery/docs/reference/standard-sql/procedural-language
-            //
-            // DuckDB: temp tables are connection-scoped; batching CREATE TEMP + DML in one
-            // execute() call avoids the need for cross-call connection caching.
-            //
-            // Lake compute: also supports batching
-            //
-            // ClickHouse and MotherDuck: the script is not split on the client side.
-            // - CH: server rejects multi-statement requests. dbt-clickhouse 1.x sends
-            //   every SQL string as one statement.
-            // - MD: the ADBC driver splits the script itself, using the connection's
-            //   backslash-escape setting. The client-side splitter lexes `\'` as an escape,
-            //   which DuckDB does not.
-            Bigquery | DuckDB | LakeCompute | ClickHouse | MotherDuck => vec![sql],
-            _ => splitter.split(sql, adapter_type),
-        };
-        // Filter out empty and comment-only statements.
-        let statements = all_stmts
-            .into_iter()
-            .filter(|stmt| !splitter.is_empty(stmt, adapter_type))
-            .collect::<Vec<_>>();
-        if statements.is_empty() {
-            return Ok((AdapterResponse::default(), AgateTable::default()));
-        }
-
-        let mut options = options.unwrap_or_default();
-        if let Some(state) = state {
-            options.extend(self.get_adbc_execute_options(state));
-        }
-
-        // Configure warehouse specific options
-        #[allow(clippy::single_match)]
-        match self.adapter_type() {
-            Salesforce => {
-                if let Some(timeout) = engine.config("data_transform_run_timeout") {
-                    let timeout = timeout.parse::<i64>().map_err(|e| {
-                        AdapterError::new(
-                            AdapterErrorKind::Configuration,
-                            format!("data_transform_run_timeout must be an integer string: {e}",),
-                        )
-                    })?;
-                    options.push((
-                        DATA_TRANSFORM_RUN_TIMEOUT.to_string(),
-                        OptionValue::Int(timeout),
-                    ));
-                }
-            }
-            _ => {}
-        }
-
-        let mut response_batch = None;
-        let mut transaction_open = false;
-        let manages_transactions = self.manages_transactions();
-        let node_id = state.and_then(node_id_from_state);
-        if manages_transactions && let Some(owner) = open_transaction() {
-            if owner.is_some() && node_id.is_some() && owner != node_id {
-                // shortcut: a node that never called `adapter.commit()` is rolled back when the
-                // next node reaches this connection, not when it finishes; revisit if that
-                // holds locks too long.
-                if let Err(err) = execute_query_with_retry(
-                    engine.clone(),
-                    state,
-                    conn.as_mut(),
-                    ctx,
-                    "rollback",
-                    /* retry_limit = */ 1,
-                    &options,
-                    false,
-                    token.clone(),
-                ) {
-                    conn.discard_conn_on_drop();
-                    return Err(err);
-                }
-                clear_open_transaction();
-            } else {
-                transaction_open = true;
-            }
-        }
-        for sql in statements {
-            // dbt-redshift opens a transaction before the first statement that asks for one
-            // (`auto_begin`) and `adapter.commit()` ends it.
-            if manages_transactions
-                && auto_begin
-                && !transaction_open
-                && transaction_boundary(sql).is_none()
-            {
-                execute_query_with_retry(
-                    engine.clone(),
-                    state,
-                    conn.as_mut(),
-                    ctx,
-                    "begin",
-                    /* retry_limit = */ 1,
-                    &options,
-                    false,
-                    token.clone(),
-                )?;
-                transaction_open = true;
-                set_open_transaction(node_id.clone());
-            }
-            match execute_query_with_retry(
-                engine.clone(),
-                state,
-                conn.as_mut(),
-                ctx,
-                sql,
-                /* retry_limit = */ 1,
-                &options,
-                fetch,
-                token.clone(),
-            ) {
-                Ok(batch) => {
-                    let boundary = transaction_boundary(sql);
-                    match boundary {
-                        Some(TransactionBoundary::Begin) => {
-                            transaction_open = true;
-                            if manages_transactions {
-                                set_open_transaction(node_id.clone());
-                            }
-                        }
-                        Some(TransactionBoundary::Commit | TransactionBoundary::Rollback) => {
-                            transaction_open = false;
-                            if manages_transactions {
-                                clear_open_transaction();
-                            }
-                        }
-                        None => {}
-                    }
-                    // `begin` and `commit` carry no result, so they must not replace the
-                    // result of the statement they wrap. `rollback` undoes the preceding
-                    // statements, so it does replace the response.
-                    if !matches!(
-                        boundary,
-                        Some(TransactionBoundary::Begin | TransactionBoundary::Commit)
-                    ) || response_batch.is_none()
-                    {
-                        response_batch = Some(batch);
-                    }
-                }
-                Err(err) => {
-                    if transaction_open {
-                        // The warehouse answered with an error, so the session is idle and its
-                        // transaction is aborted. Roll it back and keep the connection, as
-                        // dbt-adapters does (`rollback_if_open` in its exception handler):
-                        // closing it would also drop the session's state.
-                        if manages_transactions
-                            && is_server_error(&err)
-                            && execute_query_with_retry(
-                                engine.clone(),
-                                state,
-                                conn.as_mut(),
-                                ctx,
-                                "rollback",
-                                /* retry_limit = */ 1,
-                                &options,
-                                false,
-                                token,
-                            )
-                            .is_ok()
-                        {
-                            clear_open_transaction();
-                            return Err(with_create_or_alter_hint(adapter_type, sql, err));
-                        }
-                        // Any other failure (a cancelled or abandoned request, a lost
-                        // connection, or a failed rollback): the driver may have given up on a
-                        // request the warehouse is still running, so the session's transaction
-                        // state is unknown. Retire the connection (closing its session) instead
-                        // of recycling it.
-                        conn.discard_conn_on_drop();
-                        return Err(AdapterError::new_with_sqlstate_and_vendor_code(
-                            err.kind(),
-                            format!(
-                                "{} (the open transaction was left uncommitted and its \
-                                 connection was closed)",
-                                err.message()
-                            ),
-                            err.sqlstate().as_bytes().try_into().unwrap_or([b'0'; 5]),
-                            err.vendor_code(),
-                        ));
-                    }
-                    return Err(with_create_or_alter_hint(adapter_type, sql, err));
-                }
-            }
-        }
-
-        let response_batch = response_batch.expect("response_batch should never be None");
-        let response = AdapterResponse::from_record_batch(&response_batch, self.adapter_type())
-            .with_connection_info(self.adapter_type(), engine.as_ref());
-
-        // Deduplicate column names to match dbt-core's behavior, which renames
-        // duplicate columns to `col_2`, `col_3`, etc.
-        // BigQuery is the exception to this deduping
-        let response_batch = match self.adapter_type() {
-            Bigquery => response_batch,
-            _ => {
-                let node_id = state.and_then(node_id_from_state);
-                response_batch.disambiguate_column_names(Some(warn_duplicate_columns(node_id)))
-            }
-        };
-
-        // Keep native query values when the display uses JSON strings.
-        let table = match self.adapter_type() {
-            Databricks => {
-                let original = Arc::new(response_batch);
-                let display = original
-                    .as_ref()
-                    .clone()
-                    .jsonify_nested_columns(jsonify_column);
-                AgateTable::from_record_batch_impl(Arc::new(display), Some(original), None)
-            }
-            _ => AgateTable::from_record_batch(Arc::new(response_batch)),
-        };
-
-        Ok((response, table))
+        state: Option<&'a State<'s, 'e>>,
+        conn: &'a mut ConnectionGuard<'g>,
+        ctx: &'a QueryCtx,
+        sql: &'a str,
+    ) -> Stmt<'a, 's, 'e, 'g> {
+        let adapter_options = state
+            .map(|state| self.get_adbc_execute_options(state))
+            .unwrap_or_default();
+        Stmt::new(engine, state, conn, ctx, sql)
+            .adapter_options(adapter_options)
+            .manages_transactions(self.manages_transactions())
     }
 
     /// BaseAdapter https://github.com/dbt-labs/dbt-adapters/blob/0efd8d3d1081e1ab43e38797d5104f7b424a6284/dbt-adapters/src/dbt/adapters/base/impl.py#L453
@@ -1128,18 +874,12 @@ impl AdapterImpl {
                 limit,
                 options,
             ),
-            Impl(_, engine) => self.execute_inner(
-                Arc::clone(engine),
-                state,
-                conn,
-                ctx.as_ref(),
-                sql,
-                auto_begin,
-                fetch,
-                limit,
-                options,
-                token,
-            ),
+            Impl(_, engine) => self
+                .stmt(Arc::clone(engine), state, conn, ctx.as_ref(), sql)
+                .auto_begin(auto_begin)
+                .fetch(fetch)
+                .options(options.unwrap_or_default())
+                .run(token),
         };
         // Keep the statement with the error so callers can show users the SQL that failed,
         // not just the message the warehouse returned for it.
@@ -1245,19 +985,10 @@ impl AdapterImpl {
                     }
                     _ => (),
                 }
-                let options = options.into_iter().collect::<Vec<_>>();
-                self.execute_inner(
-                    Arc::clone(engine),
-                    None,
-                    conn,
-                    &ctx,
-                    sql.as_ref(),
-                    auto_begin,
-                    false,
-                    None,
-                    Some(options),
-                    token,
-                )?;
+                self.stmt(Arc::clone(engine), None, conn, &ctx, sql.as_ref())
+                    .auto_begin(auto_begin)
+                    .options(options.into_iter().collect())
+                    .run(token)?;
                 Ok(())
             }
         }
@@ -1282,18 +1013,9 @@ impl AdapterImpl {
         match self.inner_adapter() {
             Impl(Snowflake, engine) => {
                 let code = python::snowflake::finalize_python_code(state, model, compiled_code)?;
-                let (response, _) = self.execute_inner(
-                    Arc::clone(engine),
-                    Some(state),
-                    conn,
-                    ctx,
-                    &code,
-                    false,
-                    false,
-                    None,
-                    None,
-                    token,
-                )?;
+                let (response, _) = self
+                    .stmt(Arc::clone(engine), Some(state), conn, ctx, &code)
+                    .run(token)?;
                 Ok(response)
             }
             Replay(Snowflake, replay) => {
@@ -2594,10 +2316,13 @@ impl AdapterImpl {
             // Warn and name the relation, so an unpulled source is visible
             // (fs#17227).
             // Local identifiers resolve without case sensitivity, including quoted names.
-            let exists = client
-                .get_relation_type(&ResolvedQuoting::falses(), &database, &schema, &identifier)?
-                .is_some();
-            if !exists {
+            let Some(relation_type) = client.get_relation_type(
+                &ResolvedQuoting::falses(),
+                &database,
+                &schema,
+                &identifier,
+            )?
+            else {
                 emit_warn_log_message(
                     ErrorCode::SidecarRelationNotBuilt,
                     format!(
@@ -2607,7 +2332,7 @@ impl AdapterImpl {
                     ),
                 );
                 return Ok(Vec::new());
-            }
+            };
 
             let column_infos = client.get_columns(&relation_name)?;
             let columns = column_infos
@@ -2624,11 +2349,15 @@ impl AdapterImpl {
                     Arc::new(column)
                 })
                 .collect();
-            return Ok(columns);
+            return Ok(without_pseudo_columns(
+                self.adapter_type(),
+                Some(relation_type),
+                columns,
+            ));
         }
 
         // Check local schema cache first before reaching out to the warehouse
-        let mut columns = if let Some(from_cache) =
+        let columns = if let Some(from_cache) =
             // TODO: should we gracefully fallback to the cold path if there is an error
             // fetching from the schema cache? I didn't do it now because IMO it could swallow bugs
             self.get_columns_in_relation_via_cache(state, relation)?
@@ -2640,19 +2369,11 @@ impl AdapterImpl {
 
         // Post-process columns (regardless of how they've been fetched), or whether they've
         // been cached or not
-        let columns = match self.adapter_type() {
-            Bigquery => {
-                columns.retain(|c| {
-                    !BIGQUERY_PSEUDOCOLUMNS
-                        .iter()
-                        .any(|pseudocolumn| pseudocolumn.eq_ignore_ascii_case(c.name()))
-                });
-                columns
-            }
-            _ => columns,
-        };
-
-        Ok(columns)
+        Ok(without_pseudo_columns(
+            self.adapter_type(),
+            relation.relation_type(),
+            columns,
+        ))
     }
 
     /// Try to parse columns from a `DESCRIBE TABLE EXTENDED ... AS JSON` result.
@@ -4163,18 +3884,10 @@ impl AdapterImpl {
                     .collect())
             }
             Impl(_, engine) => {
-                let (_, table) = self.execute_inner(
-                    Arc::clone(engine),
-                    Some(state),
-                    conn,
-                    ctx,
-                    sql,
-                    false,
-                    true,
-                    None,
-                    None,
-                    token,
-                )?;
+                let (_, table) = self
+                    .stmt(Arc::clone(engine), Some(state), conn, ctx, sql)
+                    .fetch(true)
+                    .run(token)?;
                 let schema = table.original_record_batch().schema();
                 self.schema_to_columns(None, &schema)
             }
@@ -5856,8 +5569,6 @@ fn builtin_incremental_strategies() -> Vec<DbtIncrementalStrategy> {
 pub struct AdapterImpl {
     inner: AdapterImplInner,
     schema_store: Option<Arc<dyn SchemaStoreTrait>>,
-    /// Whether the invocation executes the SQL it renders. Set when the adapter is built.
-    executes_sql: bool,
 }
 
 #[derive(Clone)]
@@ -5922,7 +5633,6 @@ impl AdapterImpl {
         Self {
             inner: AdapterImplInner::Impl(engine),
             schema_store,
-            executes_sql: true,
         }
     }
 
@@ -5933,7 +5643,6 @@ impl AdapterImpl {
         Self {
             inner: AdapterImplInner::Replay(replay),
             schema_store,
-            executes_sql: true,
         }
     }
 
@@ -5984,17 +5693,7 @@ impl AdapterImpl {
                 behavior,
             }),
             schema_store: None,
-            executes_sql: true,
         }
-    }
-
-    /// This adapter, for an invocation that executes none of the SQL it renders.
-    ///
-    /// It answers a node with `schema_origin: local` about its own relation from the YAML of
-    /// the node. An adapter answers from the warehouse unless it is built this way.
-    pub fn executing_no_sql(mut self) -> Self {
-        self.executes_sql = false;
-        self
     }
 
     /// Whether the node that is being rendered has `schema_origin: local` and
@@ -6004,7 +5703,7 @@ impl AdapterImpl {
     /// say whether the table exists, and it is not the table. An invocation
     /// that executes SQL acts on the relation as the warehouse has it.
     pub(crate) fn renders_local_node_without_sql(&self, state: &State) -> bool {
-        !self.executes_sql
+        !executes_sql_from_state(state)
             && node_id_from_state(state).is_some_and(|unique_id| {
                 self.schema_store
                     .as_ref()
@@ -6562,6 +6261,22 @@ pub trait Replayer: fmt::Debug + Send + Sync {
     -> AdapterResult<Option<serde_json::Value>>;
 }
 
+/// A BigQuery view can project an ordinary column with a reserved table name.
+fn without_pseudo_columns(
+    adapter_type: AdapterType,
+    relation_type: Option<RelationType>,
+    mut columns: Vec<Arc<Column>>,
+) -> Vec<Arc<Column>> {
+    if adapter_type == Bigquery && relation_type != Some(RelationType::View) {
+        columns.retain(|c| {
+            !BIGQUERY_PSEUDOCOLUMNS
+                .iter()
+                .any(|pseudocolumn| pseudocolumn.eq_ignore_ascii_case(c.name()))
+        });
+    }
+    columns
+}
+
 #[cfg(test)]
 mod tests {
     mod update_columns;
@@ -6587,6 +6302,53 @@ mod tests {
     use dbt_yaml::Mapping;
 
     use minijinja::{Environment, State, Value};
+
+    /// A local BigQuery table can carry `_PARTITIONTIME` / `_PARTITIONDATE` as physical columns;
+    /// `get_columns_in_relation` leaves them out, as BigQuery does, on every path.
+    #[test]
+    fn bigquery_columns_leave_out_pseudo_columns() {
+        let columns = |adapter_type: AdapterType| {
+            ["id", "_PARTITIONTIME", "_partitiondate"]
+                .into_iter()
+                .map(|name| {
+                    Arc::new(Column::new(
+                        adapter_type,
+                        name.to_string(),
+                        "INT64".to_string(),
+                        None,
+                        None,
+                        None,
+                    ))
+                })
+                .collect::<Vec<_>>()
+        };
+        let names = |columns: Vec<Arc<Column>>| {
+            columns
+                .iter()
+                .map(|c| c.name().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(without_pseudo_columns(
+                Bigquery,
+                Some(RelationType::Table),
+                columns(Bigquery)
+            )),
+            ["id"]
+        );
+        assert_eq!(
+            names(without_pseudo_columns(
+                Bigquery,
+                Some(RelationType::View),
+                columns(Bigquery)
+            )),
+            ["id", "_PARTITIONTIME", "_partitiondate"]
+        );
+        assert_eq!(
+            names(without_pseudo_columns(Snowflake, None, columns(Snowflake))),
+            ["id", "_PARTITIONTIME", "_partitiondate"]
+        );
+    }
 
     /// `is_uniform` for an iceberg Databricks model. Reads `use_catalogs_v2` from process
     /// state -- safe because nextest runs each test in its own process.
@@ -6696,8 +6458,8 @@ mod tests {
         }
     }
 
-    /// Hands `f` a Jinja state in which the node `unique_id` is being rendered.
-    fn with_rendered_node(unique_id: &str, f: impl FnOnce(&State)) {
+    /// Hands `f` a Jinja state in which the command `which` renders the node `unique_id`.
+    fn with_rendered_node(which: &str, unique_id: &str, f: impl FnOnce(&State)) {
         use dbt_schemas::jinja_node::LazyNodeContext;
         use dbt_schemas::schemas::DbtModel;
         use dbt_schemas::schemas::serialization_utils::SerializationMode;
@@ -6711,13 +6473,22 @@ mod tests {
         let env = Environment::new();
         let template = env.template_from_str("").unwrap();
         let state = template
-            .eval_to_state(BTreeMap::from([("model".to_string(), model)]), &[])
+            .eval_to_state(
+                BTreeMap::from([
+                    ("model".to_string(), model),
+                    (
+                        "flags".to_string(),
+                        Value::from(BTreeMap::from([("WHICH", which.to_string())])),
+                    ),
+                ]),
+                &[],
+            )
             .unwrap();
         f(&state);
     }
 
     #[test]
-    fn only_an_adapter_built_for_no_sql_answers_a_local_node_from_its_yaml() {
+    fn only_an_invocation_that_executes_no_sql_answers_a_local_node_from_its_yaml() {
         use crate::relation::do_create_relation;
         use dbt_schema_store::mock_store::MockSchemaStore;
 
@@ -6739,14 +6510,15 @@ mod tests {
         let store: Arc<dyn SchemaStoreTrait> = Arc::new(store);
 
         let adapter = AdapterImpl::new(engine(DuckDB), Some(store));
-        let no_sql_adapter = adapter.clone().executing_no_sql();
 
-        with_rendered_node(local_node, |state| {
+        with_rendered_node("run", local_node, |state| {
             assert!(!adapter.renders_local_node_without_sql(state));
-            assert!(no_sql_adapter.renders_local_node_without_sql(state));
         });
-        with_rendered_node("model.pkg.not_local", |state| {
-            assert!(!no_sql_adapter.renders_local_node_without_sql(state));
+        with_rendered_node("compile", local_node, |state| {
+            assert!(adapter.renders_local_node_without_sql(state));
+        });
+        with_rendered_node("compile", "model.pkg.not_local", |state| {
+            assert!(!adapter.renders_local_node_without_sql(state));
         });
     }
 

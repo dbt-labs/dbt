@@ -499,6 +499,20 @@ pub struct RunModel {
     /// node had no static analysis level.
     #[prost(string, tag = "36")]
     pub static_analysis: ::prost::alloc::string::String,
+    /// the time it took to render the node's SQL in seconds, measured the same
+    /// way as execution_time. 0 when the render step was skipped before it
+    /// started. Unset when the node has no render step.
+    #[prost(double, optional, tag = "37")]
+    pub render_time: ::core::option::Option<f64>,
+    /// the time the static analysis of the node took in seconds, measured the
+    /// same way as execution_time. 0 when the analysis step was skipped before
+    /// it started. Unset when the node has no analysis step (ex. a seed).
+    ///
+    /// execution_time covers the run step only. dbt Core's execution_time covers
+    /// compile and execute, so the value to compare with it is
+    /// render_time + analyze_time + execution_time.
+    #[prost(double, optional, tag = "38")]
+    pub analyze_time: ::core::option::Option<f64>,
 }
 impl ::prost::Name for RunModel {
     const NAME: &'static str = "RunModel";

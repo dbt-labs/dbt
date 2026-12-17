@@ -512,6 +512,7 @@ pub async fn resolve_seeds(
                 delimiter: properties_config.delimiter.clone().map(|d| d.into_inner()),
                 root_path: Some(seed_file.base_path.clone()),
                 catalog_name: properties_config.catalog_name.clone(),
+                state: properties_config.state.clone(),
             },
             __other__: BTreeMap::new(),
             deprecated_config: properties_config.clone().into(),

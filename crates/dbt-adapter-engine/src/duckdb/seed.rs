@@ -626,15 +626,14 @@ mod tests {
         );
     }
 
-    // Records #17438.
     #[test]
-    fn seed_load_records_struct_field_name_quoting_gap() {
-        let err = seed_load_error(
+    fn seed_load_reads_quoted_struct_field_names() {
+        assert_seed_loads_as(
             "struct_names.csv",
             "c\n\"{'my col': 1, 'order': 2}\"\n",
             r#"STRUCT("my col" INTEGER, "order" INTEGER)"#,
+            r#"STRUCT("my col" INTEGER, "order" INTEGER):{'my col': 1, 'order': 2}"#,
         );
-        assert!(err.contains(r#""STRUCT(my col INT, order INT)""#), "{err}");
     }
 
     /// Seed loading reads each column as the target type rendered by `SqlType`. DuckDB

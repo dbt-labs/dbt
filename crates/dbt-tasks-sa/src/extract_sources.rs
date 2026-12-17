@@ -9,10 +9,12 @@ use core::ops::ControlFlow;
 use dbt_adapter::AdapterType;
 use dbt_common::adapter::dialect_of;
 use dbt_frontend_common::{
-    Dialect, FullyQualifiedName, ident::Identifier, table_functions::is_pure_generator,
+    Dialect, FullyQualifiedName,
+    ident::Identifier,
+    table_functions::{TableFunctionReference, is_pure_generator},
 };
 use dbt_sqlparser_compat::{Flow, Visitor, visit};
-use sqlparser::ast::{Expr, ObjectName, Query, TableFactor};
+use sqlparser::ast::{Expr, FunctionArg, ObjectName, Query, TableFactor};
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::Token;
 
@@ -52,7 +54,7 @@ pub fn extract_sources_from_str(
 #[derive(Debug, Default)]
 pub(crate) struct Extraction {
     pub sources: BTreeSet<FullyQualifiedName>,
-    pub table_functions: BTreeSet<String>,
+    pub table_functions: BTreeSet<TableFunctionReference>,
 }
 
 /// Like [`extract_sources_from_str`], also reporting table-valued functions.
@@ -110,7 +112,7 @@ struct SourceExtractor<'a> {
     cte_scopes: Vec<HashSet<Identifier>>,
     sources: BTreeSet<FullyQualifiedName>,
     dialect: Option<Dialect>,
-    table_functions: BTreeSet<String>,
+    table_functions: BTreeSet<TableFunctionReference>,
 }
 
 impl Visitor for SourceExtractor<'_> {
@@ -140,12 +142,15 @@ impl Visitor for SourceExtractor<'_> {
     fn pre_visit_table_factor(&mut self, table_factor: &TableFactor) -> Flow {
         match table_factor {
             // `name(args)` in FROM is a table-valued function, not a table.
+            // The call is rendered from the AST, without any alias.
             TableFactor::Table {
                 name,
-                args: Some(_),
+                args: Some(args),
                 ..
+            } => self.record_table_function(name.to_string(), render_call(name, &args.args)),
+            TableFactor::Function { name, args, .. } => {
+                self.record_table_function(name.to_string(), render_call(name, args))
             }
-            | TableFactor::Function { name, .. } => self.record_table_function(name.to_string()),
             TableFactor::Table { name, .. } => self.record_source(name),
             // Snowflake `TABLE(f(...))`.
             TableFactor::TableFunction { expr, .. } => {
@@ -153,12 +158,18 @@ impl Visitor for SourceExtractor<'_> {
                     Expr::Function(function) => function.name.to_string(),
                     other => other.to_string(),
                 };
-                self.record_table_function(name);
+                self.record_table_function(name, format!("TABLE({expr})"));
             }
             _ => {}
         }
         ControlFlow::Continue(())
     }
+}
+
+/// Renders `name(args)` from the AST, without any alias.
+fn render_call(name: &ObjectName, args: &[FunctionArg]) -> String {
+    let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+    format!("{name}({})", args.join(", "))
 }
 
 impl<'a> SourceExtractor<'a> {
@@ -181,12 +192,15 @@ impl<'a> SourceExtractor<'a> {
         }
     }
 
-    fn record_table_function(&mut self, name: String) {
+    fn record_table_function(&mut self, name: String, sql: String) {
         let pure = self
             .dialect
             .is_some_and(|dialect| is_pure_generator(dialect, &name));
         if !pure {
-            self.table_functions.insert(name);
+            self.table_functions.insert(TableFunctionReference {
+                name,
+                sql: Some(sql),
+            });
         }
     }
 
@@ -524,7 +538,11 @@ mod tests {
         .unwrap();
         assert!(found.sources.is_empty());
         assert_eq!(
-            found.table_functions.iter().collect::<Vec<_>>(),
+            found
+                .table_functions
+                .iter()
+                .map(|f| f.name.as_str())
+                .collect::<Vec<_>>(),
             ["table_changes"]
         );
 
@@ -677,7 +695,7 @@ mod tests {
             let actual_fns: BTreeSet<String> = found
                 .table_functions
                 .iter()
-                .map(|f| f.to_lowercase())
+                .map(|f| f.name.to_lowercase())
                 .collect();
             if found.sources != expected_tables || actual_fns != expected_fns {
                 failures.push(format!(
@@ -687,5 +705,30 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");
+
+        let found = extract_from_str(
+            "select * from table_changes('c.s.t', 1) t",
+            Databricks,
+            "c",
+            "s",
+        )
+        .unwrap();
+        let sqls: Vec<_> = found
+            .table_functions
+            .iter()
+            .map(|f| f.sql.clone())
+            .collect();
+        assert_eq!(sqls, [Some("table_changes('c.s.t', 1)".to_string())]);
+
+        let found =
+            extract_from_str("select * from table(my_udtf(1))", Snowflake, "c", "s").unwrap();
+        let sql = found
+            .table_functions
+            .iter()
+            .next()
+            .and_then(|f| f.sql.clone())
+            .expect("sql recorded");
+        assert!(sql.to_lowercase().starts_with("table("), "{sql}");
+        assert!(sql.contains("my_udtf(1)"), "{sql}");
     }
 }

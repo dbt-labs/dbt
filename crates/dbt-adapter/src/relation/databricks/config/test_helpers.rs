@@ -74,6 +74,8 @@ pub(crate) fn create_mock_dbt_model(cfg: TestModelConfig) -> DbtModel {
         static_analysis_off_reason: None,
         enabled: true,
         extended_model: false,
+        has_cross_project_ref: false,
+        has_deferred_ref: false,
         persist_docs: Some(persist_docs),
         columns: cfg
             .columns

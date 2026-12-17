@@ -18,7 +18,7 @@ use crate::schemas::common::{
     DbtQuoting, DocsConfig, Hooks, SqlStaticAnalysisConfig, StaticAnalysisConfig, merge_meta,
     merge_tags, merge_vec,
 };
-use crate::schemas::properties::model_properties::{DataTestState, ModelState};
+use crate::schemas::properties::model_properties::{DataTestState, ModelState, SeedState};
 use crate::schemas::serde::{
     IndexesConfig, OmissibleGrantConfig, PrimaryKeyConfig, StringOrArrayOfStrings,
 };
@@ -183,6 +183,7 @@ impl DefaultTo for Option<ModelState> {
             compare_unrendered_code,
             ignore_external_modifications,
             compare_selected_columns,
+            enabled,
         } = state;
         *lag_tolerance = lag_tolerance
             .take()
@@ -199,6 +200,7 @@ impl DefaultTo for Option<ModelState> {
             ignore_external_modifications.or(parent_state.ignore_external_modifications);
         *compare_selected_columns =
             compare_selected_columns.or(parent_state.compare_selected_columns);
+        *enabled = enabled.or(parent_state.enabled);
     }
 }
 
@@ -218,6 +220,7 @@ impl DefaultTo for Option<DataTestState> {
             evaluate_volatile_sql,
             compare_unrendered_code,
             compare_selected_columns,
+            enabled,
         } = state;
         *require_fresh_data_from = require_fresh_data_from
             .take()
@@ -226,6 +229,30 @@ impl DefaultTo for Option<DataTestState> {
         *compare_unrendered_code = compare_unrendered_code.or(parent_state.compare_unrendered_code);
         *compare_selected_columns =
             compare_selected_columns.or(parent_state.compare_selected_columns);
+        *enabled = enabled.or(parent_state.enabled);
+    }
+}
+
+/// Field-level merge, as for [`Option<ModelState>`], for the `state:` keys seeds support.
+impl DefaultTo for Option<SeedState> {
+    fn inherit_from(&mut self, parent: &Self) {
+        let Some(parent_state) = parent.as_ref() else {
+            return;
+        };
+        let Some(state) = self.as_mut() else {
+            *self = Some(parent_state.clone());
+            return;
+        };
+        let SeedState {
+            execute_hooks_on_any_reuse,
+            ignore_external_modifications,
+            enabled,
+        } = state;
+        *execute_hooks_on_any_reuse =
+            execute_hooks_on_any_reuse.or(parent_state.execute_hooks_on_any_reuse);
+        *ignore_external_modifications =
+            ignore_external_modifications.or(parent_state.ignore_external_modifications);
+        *enabled = enabled.or(parent_state.enabled);
     }
 }
 

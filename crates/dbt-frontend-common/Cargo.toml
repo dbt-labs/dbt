@@ -15,7 +15,7 @@ workspace = true
 [dependencies]
 arrow = { workspace = true }
 arrow-schema = { workspace = true }
-dbt-antlr4 = { workspace = true }
+dbt-antlr-runtime = { workspace = true }
 dbt-fusion-workspace-hack = { version = "0.1" }
 dbt-proc-macros = { workspace = true }
 dbt-sql-base = { workspace = true }

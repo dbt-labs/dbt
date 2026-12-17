@@ -185,6 +185,8 @@ pub(crate) fn make_local_config(cfg: TestTableConfig) -> DbtModel {
         static_analysis_off_reason: None,
         enabled: true,
         extended_model: false,
+        has_cross_project_ref: false,
+        has_deferred_ref: false,
         persist_docs: None,
         columns: vec![],
         refs: vec![],
