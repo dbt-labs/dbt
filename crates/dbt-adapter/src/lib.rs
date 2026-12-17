@@ -21,7 +21,6 @@ pub mod formatter;
 pub mod introspective_taint;
 pub use dbt_adapter_engine::load_catalogs;
 pub mod metadata;
-pub use dbt_adapter_engine::need_quotes;
 pub(crate) mod python;
 pub mod query_ctx;
 pub mod relation;
