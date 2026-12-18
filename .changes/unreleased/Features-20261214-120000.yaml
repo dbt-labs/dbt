@@ -1,0 +1,7 @@
+kind: Features
+body: Add a `huggingface` catalog type so DuckDB can attach Hugging Face datasets served as Iceberg tables by faceberg (read-only)
+time: 2026-12-14T12:00:00.000000-08:00
+custom:
+    author: dataders
+    issue: ""
+    project: dbt
