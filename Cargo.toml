@@ -51,6 +51,7 @@ members = [
   "crates/dbt-metadata",
   "crates/dbt-metadata-parquet",
   "crates/dbt-profile",
+  "crates/dbt-python-interpreter",
   "crates/dbt-wheel-core",
   "crates/dbt-wheel-oss",
   "crates/dbt-state",
@@ -301,6 +302,7 @@ dbt-proc-macros = { path = "crates/dbt-proc-macros" }
 dbt-profile = { path = "crates/dbt-profile" }
 dbt-profile-schemas = { path = "crates/dbt-profile-schemas" }
 dbt-pse = { path = "crates/dbt-pse" }
+dbt-python-interpreter = { path = "crates/dbt-python-interpreter" }
 dbt-runtime = { path = "crates/dbt-runtime" }
 dbt-runtime-macros = { path = "crates/dbt-runtime-macros" }
 dbt-scheduler = { path = "crates/dbt-scheduler" }
