@@ -14,6 +14,7 @@ mod function_grants;
 mod motherduck;
 mod multi_adapter;
 mod persist_docs;
+mod postgres;
 mod python;
 mod relations;
 mod snowflake;
