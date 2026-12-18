@@ -32,6 +32,7 @@ use dbt_telemetry::AdapterConnectionOpen;
 
 use crate::cache::RelationCache;
 use crate::engine::adapter_engine::*;
+use crate::engine::database::AdapterDatabase;
 use crate::engine::query_comment::QueryCommentConfig;
 use crate::engine::retry::{ConnectionRetryPolicy, QueryRetryPolicy};
 use crate::errors::{
@@ -409,9 +410,12 @@ impl AdbcEngine {
             if let Some(database) = write_guard.inner.get(&fingerprint) {
                 Ok(database.clone())
             } else {
-                let database = driver
-                    .new_database_with_opts(opts)
-                    .map_err(adbc_error_to_adapter_error)?;
+                let database = {
+                    let database = driver
+                        .new_database_with_opts(opts)
+                        .map_err(adbc_error_to_adapter_error)?;
+                    Box::new(AdapterDatabase::new(database)) as Box<dyn Database>
+                };
                 match self.adapter_type {
                     AdapterType::DuckDB => self.apply_duckdb_init_sql(database.as_ref(), config)?,
                     AdapterType::ClickHouse => {

@@ -22,6 +22,8 @@ pub use adapter_engine::AdapterEngine;
 
 mod adbc;
 pub use adbc::AdbcEngine;
+
+mod database;
 #[cfg(test)]
 pub(crate) use adbc::config_fingerprint;
 pub(crate) use adbc::resolve_connection_config;
