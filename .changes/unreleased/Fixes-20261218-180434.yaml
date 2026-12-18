@@ -1,0 +1,7 @@
+kind: Fixes
+body: Report a source as stale instead of failing with dbt1058 when its loaded_at_field returns NULL
+time: 2026-12-18T18:04:34.8073374+09:00
+custom:
+    author: lumpenop
+    issue: "17537"
+    project: dbt-core
