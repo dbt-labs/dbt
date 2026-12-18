@@ -1,0 +1,7 @@
+kind: Fixes
+body: Accept DuckDB incremental merge config keys (merge_clauses, merge_update_condition, merge_insert_condition, merge_on_using_columns, merge_update_set_expressions, merge_returning_columns) in ModelConfig
+time: 2026-12-12T15:18:24.430004+01:00
+custom:
+    author: Ayoub-BOUCHACHIA
+    issue: "17509"
+    project: dbt-core
