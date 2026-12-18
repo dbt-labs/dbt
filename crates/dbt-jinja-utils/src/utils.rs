@@ -169,10 +169,14 @@ pub fn inject_and_persist_ephemeral_models(
     is_current_model_ephemeral: bool,
     ephemeral_dir: &Path,
 ) -> FsResult<String> {
+    // A model's file is found by the name characters after the CTE prefix
+    // (`extract_ephemeral_model_names`). A name with any other character can never be read
+    // back, and it can name a path outside `ephemeral_dir`, so its file is not written.
+    let persist = is_current_model_ephemeral && model_name.chars().all(is_cte_name_char);
+    let ephemeral_path = ephemeral_dir.join(format!("{model_name}.sql"));
     if !sql.contains(DBT_CTE_PREFIX) {
         // Write the ephemeral model to the ephemeral directory
-        if is_current_model_ephemeral {
-            let ephemeral_path = ephemeral_dir.join(format!("{model_name}.sql"));
+        if persist {
             stdfs::create_dir_all(ephemeral_path.parent().unwrap())?;
             stdfs::write(
                 ephemeral_path,
@@ -202,6 +206,21 @@ pub fn inject_and_persist_ephemeral_models(
                     Err(err) => return Err(err),
                 }
             }
+            Err(_) if matches!(stdfs::exists(&ephemeral_path), Ok(false)) => {
+                // Not a breaking change: this read failed before too, with an error that
+                // named only the missing file. The message now says the root cause.
+                return Err(fs_err!(
+                    ErrorCode::IoError,
+                    "The ephemeral model '{}' was not found: {} does not exist. dbt reads \
+                     the name of an ephemeral model after `{}` up to the first character \
+                     that is not a letter, a digit or `_`. A model cannot refer to an \
+                     ephemeral model whose alias has another character, such as `/`, `.` \
+                     or `-`: change that alias.",
+                    model_name,
+                    ephemeral_path.display(),
+                    DBT_CTE_PREFIX,
+                ));
+            }
             Err(err) => return Err(err),
         };
 
@@ -216,8 +235,7 @@ pub fn inject_and_persist_ephemeral_models(
     }
     // Write all CTEs up to this point for this model for next use.
     // this avoid graph walk for ephemeral models
-    if is_current_model_ephemeral {
-        let ephemeral_path = ephemeral_dir.join(format!("{model_name}.sql"));
+    if persist {
         stdfs::create_dir_all(ephemeral_path.parent().unwrap())?;
         let cte_line = format!("{DBT_CTE_PREFIX}{model_name} as (\n{final_sql}\n)");
         all_ctes.push(cte_line);
@@ -417,6 +435,11 @@ fn shift_span_position(line: &mut u32, col: &mut u32, offset: &mut u32, insertio
     }
 }
 
+/// Whether `c` can be part of the model name in a `__dbt__cte__` reference.
+fn is_cte_name_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
 /// Extract all model names from `__dbt__cte__` references
 fn extract_ephemeral_model_names(sql: &str) -> Vec<&str> {
     let mut seen = HashSet::new();
@@ -432,8 +455,7 @@ fn extract_ephemeral_model_names(sql: &str) -> Vec<&str> {
         .skip(1) // first Item is a excluded, remaining Items begin with the model name
         .flat_map(|part| {
             // extract by splitting again, taking first Item
-            part.split(|c: char| !c.is_alphanumeric() && c != '_')
-                .next()
+            part.split(|c: char| !is_cte_name_char(c)).next()
         })
         .filter(|&name| seen.insert(name)) // Deduplicate the extracted names
         .collect()
@@ -1190,5 +1212,59 @@ mod tests {
                 span.macro_span.start.line == 2 && span.expanded_span.start.line == 2
             })
         );
+    }
+
+    #[test]
+    fn missing_ephemeral_model_error_says_which_aliases_can_be_referred_to() {
+        let dir = tempfile::tempdir().unwrap();
+        // What a reference to an ephemeral model with the alias `nested/x` renders to.
+        let err = inject_and_persist_ephemeral_models(
+            "select * from __dbt__cte__nested/x".to_string(),
+            &mut MacroSpans::default(),
+            "reader",
+            false,
+            dir.path(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, dbt_common::ErrorCode::IoError);
+        let message = err.to_string();
+        assert!(
+            message.contains("The ephemeral model 'nested' was not found")
+                && message.contains("nested.sql does not exist")
+                && message.contains("change that alias"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn ephemeral_model_whose_name_is_not_a_cte_name_is_not_written() {
+        for sql in ["select 1", "select * from __dbt__cte__other"] {
+            let dir = tempfile::tempdir().unwrap();
+            let ephemeral_dir = dir.path().join("ephemeral");
+            std::fs::create_dir(&ephemeral_dir).unwrap();
+            std::fs::write(ephemeral_dir.join("other.sql"), "__dbt__cte__other as (\n)").unwrap();
+            for name in ["../x", "nested/other", "other", "x"] {
+                inject_and_persist_ephemeral_models(
+                    sql.to_string(),
+                    &mut MacroSpans::default(),
+                    name,
+                    true,
+                    &ephemeral_dir,
+                )
+                .unwrap();
+            }
+            // Only the two names that a reference can find are written, and `nested/other`
+            // does not replace the file of `other`.
+            let mut written = std::fs::read_dir(&ephemeral_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect::<Vec<_>>();
+            written.sort();
+            assert_eq!(written, ["other.sql", "x.sql"], "{sql}");
+            assert!(!dir.path().join("x.sql").exists(), "{sql}");
+            let other = std::fs::read_to_string(ephemeral_dir.join("other.sql")).unwrap();
+            assert!(other.contains("__dbt__cte__other as ("), "{sql}: {other}");
+            assert!(!other.contains("nested"), "{sql}: {other}");
+        }
     }
 }
