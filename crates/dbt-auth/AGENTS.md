@@ -136,7 +136,7 @@ An IR with only required fields is the goal: it can be audited without reading p
 - Parse validates, resolves defaults, and builds an IR that can only hold valid states.
 - Parse also does every conversion. The IR holds final types (`u16` port, `u64` timeout), never a string that apply or the driver re-parses. A YAML int-or-string value is read with `get_string`, parsed in parse, and stored as the number.
 - Apply matches on the IR and writes fields. No validation or defaulting.
-- `configure` is a default method of `Auth`: `parse_auth`, `apply`, then `apply_connection_args`. Do not override it. A platform that needs extra logic there is missing something in parse or apply.
+- `configure` is a default method of `Auth`: `parse_auth`, then `apply`. Do not override it. A platform that needs extra logic there is missing something in parse or apply.
 
 ---
 

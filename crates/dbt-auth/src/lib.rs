@@ -61,22 +61,11 @@ pub trait Auth: Send + Sync {
     /// The printer for warnings about the profile.
     fn warning_printer(&self) -> &dyn AuthWarningPrinter;
 
-    /// Write the connection arguments of `config` to the database builder. The default writes
-    /// nothing, for platforms whose IR carries every connection argument.
-    fn apply_connection_args(
-        &self,
-        _config: &AdapterConfig,
-        builder: database::Builder,
-    ) -> Result<database::Builder, AuthError> {
-        Ok(builder)
-    }
-
     /// Configure the XDBC database builder.
     fn configure(&self, config: &AdapterConfig) -> Result<database::Builder, AuthError> {
         let auth_args = self.parse_auth(config)?;
         let builder = database::Builder::new(self.backend());
-        let builder = auth_args.apply(builder, self.warning_printer())?;
-        self.apply_connection_args(config, builder)
+        auth_args.apply(builder, self.warning_printer())
     }
 
     /// Whether connecting with `config` waits on the user at the terminal. Defaults to `false`.
