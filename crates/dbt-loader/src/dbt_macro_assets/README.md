@@ -5,6 +5,9 @@ All adapter macros are currently maintained in:
 
 ## Changelog
 
+### [2026-12-14]
+  - dbt-snowflake, dbt-databricks, dbt-exasol, dbt-fabric, dbt-clickhouse: microbatch macros copy `incremental_predicates` before appending the batch window, so windows do not accumulate in the shared config list across batches (#17512; not yet upstream)
+
 ### [2026-11-12]
   - dbt-bigquery: new shared `get_function_javascript_options` hook (dispatched, renders nothing by default) called after `LANGUAGE js` in `default__get_aggregate_function_create_replace_signature` and `bigquery__scalar_function_create_replace_signature_javascript`; `bigquery__get_function_javascript_options` renders `OPTIONS (library=[...])` from the `external_libraries` config for JavaScript UDFs (Fusion-first; not yet upstream)
 

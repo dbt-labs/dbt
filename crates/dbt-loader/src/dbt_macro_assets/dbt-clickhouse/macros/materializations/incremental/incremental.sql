@@ -73,6 +73,7 @@
     {% elif incremental_strategy == 'delete_insert' %}
       {% do clickhouse__incremental_delete_insert(existing_relation, unique_key, incremental_predicates) %}
     {% elif incremental_strategy == 'microbatch' %}
+      {% set incremental_predicates = [] + incremental_predicates %}
       {%- if config.get("__dbt_internal_microbatch_event_time_start") -%}
         {% do incremental_predicates.append(config.get("event_time") ~ " >= toDateTime('" ~ config.get("__dbt_internal_microbatch_event_time_start").strftime("%Y-%m-%d %H:%M:%S") ~ "')") %}
       {%- endif -%}

@@ -7,7 +7,7 @@
     {%- set target = arg_dict["target_relation"] -%}
     {%- set source = arg_dict["temp_relation"] -%}
     {%- set dest_columns = arg_dict["dest_columns"] -%}
-    {%- set incremental_predicates = [] if arg_dict.get('incremental_predicates') is none else arg_dict.get('incremental_predicates') -%}
+    {%- set incremental_predicates = [] if arg_dict.get('incremental_predicates') is none else [] + arg_dict.get('incremental_predicates') -%}
 
     {% if model.batch and model.batch.event_time_start -%}
         {%- set start_ts = model.config.__dbt_internal_microbatch_event_time_start | replace('T', ' ') | replace('+00:00', '') | replace('Z', '') -%}

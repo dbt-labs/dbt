@@ -1014,6 +1014,43 @@ mod glue_incremental_quoting {
     }
 
     #[test]
+    fn microbatch_does_not_mutate_shared_incremental_predicates() {
+        // Two calls sharing one predicates list, as batches share the config
+        // list; appending the batch window in place piles windows up (#17512).
+        for runtime in [V2, FUSION_V1, CORE_1X] {
+            let h = harness(&runtime);
+            h.mock()
+                .on("build_catalog_relation", |_| Ok(cld_relation()));
+            let template = "\
+                {% set predicates = ['x = 1'] %}\
+                {% set arg1 = {'target_relation': 'T', 'temp_relation': 'S', \
+                    'dest_columns': dest_columns, 'incremental_predicates': predicates} %}\
+                {{ snowflake__get_incremental_microbatch_sql(arg1) }}\
+                {% set arg2 = {'target_relation': 'T', 'temp_relation': 'S', \
+                    'dest_columns': dest_columns, 'incremental_predicates': predicates} %}\
+                {{ snowflake__get_incremental_microbatch_sql(arg2) }}\
+                PREDICATES={{ predicates | join('|') }}";
+            let rendered = h
+                .render(template, microbatch_ctx(&runtime, Value::UNDEFINED))
+                .expect("microbatch sql should render twice");
+            assert_eq!(
+                rendered.matches(EVENT_TIME_START).count(),
+                2,
+                "each batch should carry its window exactly once, got:\n{rendered}"
+            );
+            assert_eq!(
+                rendered.matches("x = 1").count(),
+                3,
+                "the user predicate should survive in both batches, got:\n{rendered}"
+            );
+            assert!(
+                rendered.trim_end().ends_with("PREDICATES=x = 1"),
+                "the shared predicates list must be left unchanged, got:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
     fn microbatch_skips_transaction_for_catalog_linked_database() {
         let config_model = Value::from_serialize(BTreeMap::from([(
             "config",

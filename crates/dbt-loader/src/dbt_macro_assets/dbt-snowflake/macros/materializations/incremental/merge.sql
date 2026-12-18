@@ -88,7 +88,7 @@
     {%- set target = arg_dict["target_relation"] -%}
     {%- set source = arg_dict["temp_relation"] -%}
     {%- set dest_columns = arg_dict["dest_columns"] -%}
-    {%- set incremental_predicates = [] if arg_dict.get('incremental_predicates') is none else arg_dict.get('incremental_predicates') -%}
+    {%- set incremental_predicates = [] if arg_dict.get('incremental_predicates') is none else [] + arg_dict.get('incremental_predicates') -%}
     {%- set event_time = snowflake__quote_glue_columns(model.config.event_time, dest_columns, arg_dict.get('catalog_relation')) -%}
 
     {#-- Add additional incremental_predicates to filter for batch --#}
