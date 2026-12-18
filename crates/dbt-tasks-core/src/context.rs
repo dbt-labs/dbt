@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
+use crate::run_cache::run_cache_on_run_end::OnRunEndTrackedExecution;
 use crate::run_cache::run_cache_service::{
     CachedTestExecutionResult, HeuristicClock, SourceFreshnessOverride, TelemetryDispatcher,
 };
@@ -62,6 +63,9 @@ use dbt_schemas::schemas::common::DbtMaterialization;
 pub struct RunCacheCtx {
     pub run_cache_metadata: Arc<RunCacheMetadataCache>,
     pub run_cache_dev_cloned_nodes: SccHashMap<String, StateExplainDevClone>,
+    /// Executions confirmed or reused this run, by node unique id, whose
+    /// targets on-run-end hooks may modify.
+    pub on_run_end_executions: SccHashMap<String, OnRunEndTrackedExecution>,
     pub run_cache_deferred_fqns: BTreeSet<String>,
     pub run_cache_service_requested: bool,
     pub run_cache_service_config: Option<RunCacheServiceConfig>,
