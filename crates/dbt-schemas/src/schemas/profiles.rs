@@ -1522,6 +1522,11 @@ pub struct SparkDbConfig {
     pub client_secret: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token_scope: Option<String>,
+    /// Keep Livy sessions alive after the run and attach to them on the next
+    /// one, instead of starting a new session each time. Sessions are found by
+    /// name through the Fabric API; nothing is stored locally.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reuse_session: Option<bool>,
     // TODO: python supports some extra properties:
     // - cluster
     // - connect_retries

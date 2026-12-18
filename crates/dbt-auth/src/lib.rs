@@ -30,6 +30,7 @@ mod redshift;
 mod salesforce;
 pub mod snowflake;
 mod spark;
+pub use spark::{FabricToken, SessionReuse};
 mod sqlserver;
 
 pub use duckdb::session_init::{

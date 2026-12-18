@@ -34,6 +34,7 @@ use crate::cache::RelationCache;
 use crate::engine::adapter_engine::*;
 use crate::engine::query_comment::QueryCommentConfig;
 use crate::engine::retry::{ConnectionRetryPolicy, QueryRetryPolicy};
+use crate::engine::session_reuse;
 use crate::errors::{
     AdapterError, AdapterErrorKind, adbc_error_to_adapter_error, arrow_error_to_adapter_error,
     is_bridge_adbc_error,
@@ -409,8 +410,7 @@ impl AdbcEngine {
             if let Some(database) = write_guard.inner.get(&fingerprint) {
                 Ok(database.clone())
             } else {
-                let database = driver
-                    .new_database_with_opts(opts)
+                let database = session_reuse::new_database(self.adapter_type, driver, opts, config)
                     .map_err(adbc_error_to_adapter_error)?;
                 match self.adapter_type {
                     AdapterType::DuckDB => self.apply_duckdb_init_sql(database.as_ref(), config)?,

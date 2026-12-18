@@ -4,6 +4,9 @@ use dbt_adbc::{Backend, database, spark};
 
 pub use dbt_yaml::Value as YmlValue;
 
+mod fabric_token;
+pub use fabric_token::FabricToken;
+
 use url::Url;
 
 const FABRIC_DEFAULT_ENDPOINT: &str = "https://api.fabric.microsoft.com/v1";
@@ -168,8 +171,19 @@ enum SparkAuthType<'a> {
         lakehouse_id: &'a str,
         auth: FabricAuthType<'a>,
         token_scope: &'a str,
+        session: FabricSession,
         session_params: SessionParamsView<'a>,
     },
+}
+
+/// The Livy session of a Fabric connection (`reuse_session`).
+#[derive(Debug)]
+enum FabricSession {
+    /// A new session, ended when the connection closes.
+    Release,
+    /// A session kept alive when the connection closes, so a later run can
+    /// attach to it. The engine picks the session to attach to.
+    Keep,
 }
 
 struct SparkAuthIR<'a> {
@@ -336,9 +350,16 @@ impl<'a> AuthArgsIR for SparkAuthIR<'a> {
                 lakehouse_id,
                 auth,
                 token_scope,
+                session,
                 session_params,
             } => {
                 builder.with_named_option(spark::TRANSPORT_API, spark::transport_api::LIVY)?;
+                match session {
+                    FabricSession::Release => {}
+                    FabricSession::Keep => {
+                        builder.with_named_option(spark::livy::RELEASE_SESSION, "false")?;
+                    }
+                }
                 builder
                     .with_named_option(spark::livy::SESSION_KIND, spark::livy::session_kind::SQL)?;
 
@@ -407,6 +428,42 @@ impl<'a> AuthArgsIR for SparkAuthIR<'a> {
         };
 
         Ok(builder)
+    }
+}
+
+/// `reuse_session`, as a YAML bool or a string ("true").
+fn reuse_session(config: &AdapterConfig) -> bool {
+    config
+        .get_string("reuse_session")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+}
+
+/// The credential of a Fabric Lakehouse profile with `reuse_session`, which
+/// finds and creates its Livy sessions through the Fabric API.
+#[derive(Debug)]
+pub struct SessionReuse<'a> {
+    auth: FabricAuthType<'a>,
+    token_scope: &'a str,
+}
+
+impl<'a> SessionReuse<'a> {
+    /// `Some` for a Fabric Lakehouse profile with `reuse_session: true`.
+    pub fn from_config(config: &'a AdapterConfig) -> Option<Self> {
+        // `configure` has already parsed this profile and printed its warnings.
+        match parse_auth(config, &crate::NoopAuthWarningPrinter).ok()? {
+            SparkAuthType::Fabric {
+                auth,
+                token_scope,
+                session: FabricSession::Keep,
+                ..
+            } => Some(Self { auth, token_scope }),
+            _ => None,
+        }
+    }
+
+    /// An access token for the Fabric API, for the identity the driver uses.
+    pub fn access_token(&self) -> Result<FabricToken, AuthError> {
+        fabric_token::acquire(&self.auth, self.token_scope)
     }
 }
 
@@ -609,6 +666,11 @@ fn parse_auth<'a>(
                         token_scope: config
                             .get_str("token_scope")
                             .unwrap_or(FABRIC_DEFAULT_TOKEN_SCOPE),
+                        session: if reuse_session(config) {
+                            FabricSession::Keep
+                        } else {
+                            FabricSession::Release
+                        },
                         session_params: SessionParamsView::try_new(config)?,
                     }
                 }
@@ -1165,6 +1227,58 @@ mod tests {
             ("lakehouseid".into(), "lh-guid".into()),
             ("schema".into(), "dbo".into()),
         ])
+    }
+
+    #[test]
+    fn fabric_reuse_session_keeps_the_session_alive() {
+        let release_session = |reuse: Option<YmlValue>| {
+            let mut config = fabric_base_config();
+            if let Some(reuse) = reuse {
+                config.insert("reuse_session".into(), reuse);
+            }
+            let builder = SparkAuth::new(Box::new(crate::NoopAuthWarningPrinter))
+                .configure(&AdapterConfig::new(config))
+                .expect("configure");
+            other_option_value(&builder, spark::livy::RELEASE_SESSION).map(str::to_owned)
+        };
+        assert_eq!(release_session(None), None);
+        assert_eq!(release_session(Some(false.into())), None);
+        for on in [YmlValue::from(true), "true".into(), "True".into()] {
+            assert_eq!(release_session(Some(on)), Some("false".into()));
+        }
+    }
+
+    #[test]
+    fn session_reuse_from_config() {
+        let mut config = fabric_base_config();
+        assert!(SessionReuse::from_config(&AdapterConfig::new(config.clone())).is_none());
+        config.insert("reuse_session".into(), true.into());
+        let on = AdapterConfig::new(config.clone());
+        let reuse = SessionReuse::from_config(&on).expect("reuse_session is on");
+        assert!(matches!(reuse.auth, FabricAuthType::Cli));
+        assert_eq!(reuse.token_scope, FABRIC_DEFAULT_TOKEN_SCOPE);
+
+        // The credential the driver gets, so dbt's token is for the same identity.
+        config.insert("authentication".into(), "SPN".into());
+        config.insert("tenant_id".into(), "tenant".into());
+        config.insert("client_id".into(), "client".into());
+        config.insert("client_secret".into(), "secret".into());
+        config.insert("token_scope".into(), "https://example.com/.default".into());
+        let spn = AdapterConfig::new(config.clone());
+        let reuse = SessionReuse::from_config(&spn).expect("reuse_session is on");
+        assert!(matches!(
+            reuse.auth,
+            FabricAuthType::ClientSecret {
+                tenant_id: "tenant",
+                client_id: "client",
+                client_secret: "secret",
+            }
+        ));
+        assert_eq!(reuse.token_scope, "https://example.com/.default");
+
+        // Only Fabric Lakehouse.
+        config.remove("platform_hint");
+        assert!(SessionReuse::from_config(&AdapterConfig::new(config)).is_none());
     }
 
     #[test]
