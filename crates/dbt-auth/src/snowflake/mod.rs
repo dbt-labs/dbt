@@ -92,6 +92,13 @@ const DEFAULT_REQUEST_TIMEOUT: &str = "900s";
 const UNCAPPED_MAX_RETRY_COUNT: i32 = i32::MAX;
 const ADBC_STUB_PASSWORD: &str = "fs_pass";
 
+/// `authenticator` value (any case) for Snowflake's browser-based "OAuth for local
+/// applications" flow. v1 hands `authenticator` to snowflake-connector-python as is and never
+/// passes `oauth_client_id`/`oauth_client_secret` for it, so the built-in client is always used.
+/// - https://github.com/dbt-labs/dbt-adapters/blob/e6747c5b3195eb7ed6e0de93909df43305284167/dbt-snowflake/src/dbt/adapters/snowflake/connections.py#L242-L264
+/// - https://docs.snowflake.com/en/user-guide/oauth-local-applications
+const OAUTH_AUTHORIZATION_CODE_AUTHENTICATOR: &str = "oauth_authorization_code";
+
 /// dbt Core expects durations in seconds only so this utility appends that s
 /// https://pkg.go.dev/time#ParseDuration for permitted units
 fn postfix_seconds_unit(value: &str) -> String {
@@ -142,6 +149,69 @@ fn parse_workload_identity<'a>(
         entra_resource,
         token: config.get_str("token"),
     })
+}
+
+/// Whether the profile asks for `authenticator: oauth_authorization_code`. Checked before
+/// [parse_auth], whose legacy loop would take `oauth_client_id`/`oauth_client_secret` for the
+/// refresh token flow.
+fn is_oauth_authorization_code(config: &AdapterConfig) -> bool {
+    config.get_str("method").is_none()
+        && config
+            .get_str("authenticator")
+            .is_some_and(|a| a.eq_ignore_ascii_case(OAUTH_AUTHORIZATION_CODE_AUTHENTICATOR))
+}
+
+fn parse_oauth_authorization_code<'a>(
+    config: &'a AdapterConfig,
+    warning_printer: &dyn AuthWarningPrinter,
+) -> Result<OauthAuthorizationCodeIR<'a>, AuthError> {
+    let user = config.get_str("user").ok_or_else(|| {
+        AuthError::config("Snowflake OAuth authorization code authentication requires 'user'.")
+    })?;
+    // The driver requests the scope `session:role:<role>`, which Snowflake rejects without a role.
+    if config.get_str("role").is_none() {
+        return Err(AuthError::config(
+            "Snowflake OAuth authorization code authentication requires 'role'.",
+        ));
+    }
+    for field in ["password", "oauth_client_id", "oauth_client_secret"] {
+        if config.contains_key(field) {
+            warn_ignored_auth_field(warning_printer, "OAuth authorization code", field);
+        }
+    }
+    Ok(OauthAuthorizationCodeIR { user })
+}
+
+/// Browser login with Snowflake's built-in OAuth client. Like the other OAuth flows it is NOT
+/// given the stub password.
+#[derive(Debug)]
+struct OauthAuthorizationCodeIR<'a> {
+    user: &'a str,
+}
+
+impl AuthArgsIR for OauthAuthorizationCodeIR<'_> {
+    fn apply(
+        self: Box<Self>,
+        mut builder: DatabaseBuilder,
+        _warning_printer: &dyn AuthWarningPrinter,
+    ) -> Result<DatabaseBuilder, AuthError> {
+        builder.with_username(self.user);
+        builder.with_named_option(
+            snowflake::AUTH_TYPE,
+            snowflake::auth_type::OAUTH_AUTHORIZATION_CODE,
+        )?;
+        // The driver rejects an empty client id or secret.
+        builder.with_named_option(
+            snowflake::OAUTH_CLIENT_ID,
+            snowflake::OAUTH_LOCAL_APPLICATION,
+        )?;
+        builder.with_named_option(
+            snowflake::OAUTH_CLIENT_SECRET,
+            snowflake::OAUTH_LOCAL_APPLICATION,
+        )?;
+        builder.with_named_option(snowflake::CLIENT_STORE_TEMP_CREDS, "true")?;
+        Ok(builder)
+    }
 }
 
 static WARN_3DES_KEY_ONCE: Once = Once::new();
@@ -722,6 +792,10 @@ impl Auth for SnowflakeAuth {
         &self,
         config: &'a AdapterConfig,
     ) -> Result<Box<dyn AuthArgsIR + 'a>, AuthError> {
+        if is_oauth_authorization_code(config) {
+            let auth = parse_oauth_authorization_code(config, self.warning_printer.as_ref())?;
+            return Ok(Box::new(auth));
+        }
         let auth = parse_auth(config, self.warning_printer.as_ref())?;
         Ok(Box::new(SnowflakeAuthIR { auth }))
     }
@@ -816,6 +890,9 @@ impl Auth for SnowflakeAuth {
     }
 
     fn is_interactive_auth(&self, config: &AdapterConfig) -> bool {
+        if is_oauth_authorization_code(config) {
+            return parse_oauth_authorization_code(config, &crate::NoopAuthWarningPrinter).is_ok();
+        }
         matches!(
             parse_auth(config, &crate::NoopAuthWarningPrinter),
             Ok(SnowflakeAuthType::Sso { .. })
@@ -1468,6 +1545,71 @@ mod tests {
             (snowflake::CLIENT_STORE_TEMP_CREDS, "true"),
         ];
         run_config_test(config, &expected);
+    }
+
+    /// https://github.com/dbt-labs/dbt/issues/17348
+    #[test]
+    fn test_oauth_authorization_code_authentication() {
+        let mut config = base_config();
+        // Any case, and the OAuth client fields must not select the refresh token flow.
+        config.insert("authenticator".into(), "OAUTH_AUTHORIZATION_CODE".into());
+        config.insert("oauth_client_id".into(), "id".into());
+        config.insert("oauth_client_secret".into(), "secret".into());
+        let expected = [
+            ("user", "U"),
+            (snowflake::ACCOUNT, "A"),
+            (snowflake::ROLE, "role"),
+            (snowflake::WAREHOUSE, "warehouse"),
+            (
+                snowflake::AUTH_TYPE,
+                snowflake::auth_type::OAUTH_AUTHORIZATION_CODE,
+            ),
+            (
+                snowflake::OAUTH_CLIENT_ID,
+                snowflake::OAUTH_LOCAL_APPLICATION,
+            ),
+            (
+                snowflake::OAUTH_CLIENT_SECRET,
+                snowflake::OAUTH_LOCAL_APPLICATION,
+            ),
+            (snowflake::LOG_TRACING, "fatal"),
+            (snowflake::REQUEST_TIMEOUT, DEFAULT_REQUEST_TIMEOUT),
+            (snowflake::CLIENT_STORE_TEMP_CREDS, "true"),
+        ];
+        run_config_test(config, &expected);
+    }
+
+    #[test]
+    fn test_oauth_authorization_code_authentication_requires_user_and_role() {
+        let auth = SnowflakeAuth::new(Box::new(NoopAuthWarningPrinter));
+        let config_error =
+            |config: Mapping| match auth.parse_auth(&AdapterConfig::new(config)).err() {
+                Some(AuthError::Config(msg)) => msg,
+                other => panic!("Expected AuthError::Config, got {other:?}"),
+            };
+
+        let mut config = base_config_without_user_password();
+        config.insert("authenticator".into(), "oauth_authorization_code".into());
+        assert_eq!(
+            config_error(config),
+            "Snowflake OAuth authorization code authentication requires 'user'."
+        );
+
+        let mut config = base_config();
+        config.remove("role");
+        config.insert("authenticator".into(), "oauth_authorization_code".into());
+        assert_eq!(
+            config_error(config),
+            "Snowflake OAuth authorization code authentication requires 'role'."
+        );
+    }
+
+    #[test]
+    fn test_oauth_authorization_code_authentication_is_interactive() {
+        let auth = SnowflakeAuth::new(Box::new(NoopAuthWarningPrinter));
+        let mut config = base_config();
+        config.insert("authenticator".into(), "oauth_authorization_code".into());
+        assert!(auth.is_interactive_auth(&AdapterConfig::new(config)));
     }
 
     #[test]
