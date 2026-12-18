@@ -1,0 +1,7 @@
+kind: Fixes
+body: Fail when --defer is used and the --state directory has no manifest.json, instead of running without deferral.
+time: 2026-12-18T10:53:55.131691-07:00
+custom:
+    author: neo-bumblebee-ai
+    issue: "16397"
+    project: dbt-core
