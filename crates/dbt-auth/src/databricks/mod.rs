@@ -87,9 +87,11 @@ type QueryTags<'a> = Vec<(Cow<'a, str>, Cow<'a, str>)>;
 
 struct DatabricksConnArgs<'a> {
     pub host: Cow<'a, str>,
-    pub schema: Cow<'a, str>,
-    /// Written as the catalog.
-    pub database: Cow<'a, str>,
+    /// Optional because the driver only uses it as the session's default schema.
+    pub schema: Option<Cow<'a, str>>,
+    /// Written as the catalog. Optional for the same reason as `schema`; when
+    /// unset, the workspace default catalog applies.
+    pub database: Option<Cow<'a, str>>,
     /// Resolved through `databricks_compute` when the profile sets it.
     pub http_path: Cow<'a, str>,
     /// The profile `query_tags`, checked. Owned only when they come from a JSON string.
@@ -188,8 +190,12 @@ impl<'a> AuthArgsIR for DatabricksAuthIR<'a> {
         // all of the following options are required for any Databricks connection
         builder.with_named_option(databricks::USER_AGENT, USER_AGENT_NAME)?;
         builder.with_named_option(databricks::HOST, host)?;
-        builder.with_named_option(databricks::SCHEMA, schema)?;
-        builder.with_named_option(databricks::CATALOG, database)?;
+        if let Some(schema) = schema {
+            builder.with_named_option(databricks::SCHEMA, schema)?;
+        }
+        if let Some(database) = database {
+            builder.with_named_option(databricks::CATALOG, database)?;
+        }
         builder.with_named_option(databricks::HTTP_PATH, http_path)?;
 
         builder.with_named_option(
@@ -310,8 +316,8 @@ fn parse_connection_args<'a>(
     validate_config(config)?;
 
     let host = config.require_string("host")?;
-    let schema = config.require_string("schema")?;
-    let database = config.require_string("database")?;
+    let schema = config.get_string("schema");
+    let database = config.get_string("database");
 
     let query_tags = match config.get("query_tags") {
         Some(query_tags) => parse_query_tags(query_tags)?,
@@ -1305,24 +1311,28 @@ mod tests {
     }
 
     #[test]
-    fn test_missing_schema_is_yaml_error() {
-        for (missing_key, expected_msg) in [
-            ("schema", "missing field `schema`"),
-            ("database", "missing field `database`"),
-            ("token", "missing field `token`"),
-        ] {
-            let mut config = base_config();
-            config.insert("token".into(), "T".into());
-            config.remove(missing_key);
+    fn test_schema_and_catalog_are_optional() {
+        let mut config = base_config();
+        config.insert("token".into(), "T".into());
+        config.remove("schema");
+        config.remove("database");
 
-            let err = DatabricksAuth::new(Box::new(crate::NoopAuthWarningPrinter))
-                .configure(&AdapterConfig::new(config))
-                .expect_err("configure should fail");
+        let builder = DatabricksAuth::new(Box::new(crate::NoopAuthWarningPrinter))
+            .configure(&AdapterConfig::new(config))
+            .expect("configure without a schema or catalog");
+        assert_eq!(other_option_value(&builder, databricks::SCHEMA), None);
+        assert_eq!(other_option_value(&builder, databricks::CATALOG), None);
+    }
 
-            match err {
-                AuthError::YAML(e) => assert!(e.to_string().contains(expected_msg)),
-                other => panic!("expected YAML missing-field error, got {other:?}"),
-            }
+    #[test]
+    fn test_missing_token_is_yaml_error() {
+        let err = DatabricksAuth::new(Box::new(crate::NoopAuthWarningPrinter))
+            .configure(&AdapterConfig::new(base_config()))
+            .expect_err("configure should fail");
+
+        match err {
+            AuthError::YAML(e) => assert!(e.to_string().contains("missing field `token`")),
+            other => panic!("expected YAML missing-field error, got {other:?}"),
         }
     }
 
