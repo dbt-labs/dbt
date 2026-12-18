@@ -1334,6 +1334,11 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         "bae94830fe269a89e048ec0d9620e3dfb375b964482e8418e4ce429e11a1cdec",
     ),
     (
+        ("dbt", "apple-darwin", "aarch64", "0.4.0+dbt0.1.18.g00485c3"),
+        "14c2584520dec30da99036097ea04686ba6fd487bbb1e1f48c8546b5a6d1072d",
+        "625fd99184bebdcbab9051f2ecec65d1b3ef6596a16e93cd6fa9bb1b3636b6ed",
+    ),
+    (
         ("dbt", "apple-darwin", "aarch64", "0.4.0+dbt0.1.2.gd85701a"),
         "09e99a6d365bd5549cafc35a48e151551938668fdb6988a6df31a0f17d5a2d70",
         "e35da70b685076528b4cbd5e3461ef5926973d36f92fb87728752787012e273e",
@@ -1417,6 +1422,11 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         ("dbt", "apple-darwin", "x86_64", "0.4.0+dbt0.1.17.gdd4f974"),
         "cd47d425c511bf6248f542f0a46a6b47bba7a82408f684bd2f202be18e4ed1d8",
         "e0278a5bd10448448dd31b06a2eef4ceeeaf65b0c30be6021816f31b9986d603",
+    ),
+    (
+        ("dbt", "apple-darwin", "x86_64", "0.4.0+dbt0.1.18.g00485c3"),
+        "7d038213625ae64d1bab2c988e20821e07268cbebfc7a2a7061fbc5d72bd8968",
+        "49021d40d7da743174251fc9912c62adb3a76f7ac19649392ffaab052eb01f26",
     ),
     (
         ("dbt", "apple-darwin", "x86_64", "0.4.0+dbt0.1.2.gd85701a"),
@@ -1504,6 +1514,11 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         "dc1ea852541767b491788af5ef80b274e5f5c75f28331c65a4f9c3c66eb09c9e",
     ),
     (
+        ("dbt", "manylinux_2_28-linux-gnu", "aarch64", "0.4.0+dbt0.1.18.g00485c3"),
+        "d5282a2b1356f56088fb49c3ff22df61dea0165bcb9b996c3539108d8883bc36",
+        "91fcddb4fcb6c15bc2d4e6117c3dc0f93c0763b69471671520b5393e654f5805",
+    ),
+    (
         ("dbt", "manylinux_2_28-linux-gnu", "aarch64", "0.4.0+dbt0.1.2.gd85701a"),
         "0c4eebb307a2bd35d269848e327d5a78aaabcbf0b7938969c39add7c94d02a1f",
         "c3c4b88cc5c13cfa57f67205d86d3bd76df1fa202d468f8469a18bee21605aa7",
@@ -1589,6 +1604,11 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         "232bdd19a7461f0f611755c2c440d9599377a9682ab51baebe6449b6b5dad167",
     ),
     (
+        ("dbt", "manylinux_2_28-linux-gnu", "x86_64", "0.4.0+dbt0.1.18.g00485c3"),
+        "9bd41ee62eb24f6fd7259a3cabf7f1507812851e4ceebcce17091eb617cca7a1",
+        "2ef46ed50575617ca5aba17bd1ac86779b9681c9e4752cb0dbdf255145d9cd48",
+    ),
+    (
         ("dbt", "manylinux_2_28-linux-gnu", "x86_64", "0.4.0+dbt0.1.2.gd85701a"),
         "c0681921eb23ac203d50ffebfde527f46ca8632b9b73b716f4fb67bd65eb31e6",
         "b321f991289a7ac08a6309f7628e4103cde22cd4d5e2a357b9fdb4954467b022",
@@ -1672,6 +1692,11 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         ("dbt", "pc-windows-msvc", "x86_64", "0.4.0+dbt0.1.17.gdd4f974"),
         "aa184485016926d3b98ea7ddb7f7a216bd5609ac0be7ecd6186caf89f081ecb4",
         "4bde81b81cb36474d396a8855133eb3d1877b60700cb026f55609189597e2359",
+    ),
+    (
+        ("dbt", "pc-windows-msvc", "x86_64", "0.4.0+dbt0.1.18.g00485c3"),
+        "cb0377bd3d0edc47d22417b8dc700499b7456aeb3e8148574122610814eccb64",
+        "295cdf49e2ba9b75f0dd2bef3b3797ec6d89a751fd4d2f6a7f2e76600cf5fffb",
     ),
     (
         ("dbt", "pc-windows-msvc", "x86_64", "0.4.0+dbt0.1.2.gd85701a"),
