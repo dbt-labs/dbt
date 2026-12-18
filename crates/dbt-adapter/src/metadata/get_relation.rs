@@ -901,7 +901,7 @@ fn postgres_get_relation_sql(schema: &str, identifier: &str) -> String {
     )
 }
 
-fn postgres_string_literal(value: &str) -> String {
+pub(crate) fn postgres_string_literal(value: &str) -> String {
     let escaped = escape_string_literal(value, AdapterType::Postgres);
     // Backslash-escaped output from the Postgres arm requires an E'...' literal.
     if value.contains('\\') {

@@ -2,6 +2,7 @@ use crate::AdapterEngine;
 use crate::adapter::adapter_impl::AdapterImpl;
 use crate::connection::{AdapterConnectionFactory, ConnectionGuard};
 use crate::errors::{AdapterError, AdapterErrorKind};
+use crate::metadata::get_relation::postgres_string_literal;
 use crate::sql_types::{TypeOps, make_arrow_field_v2};
 use crate::{AdapterResult, errors::AsyncAdapterResult, metadata::*};
 use arrow_schema::{Field, Schema};
@@ -293,7 +294,6 @@ fn get_relation_columns_sql(relation: &dyn BaseRelation) -> AdapterResult<String
 /// (`format_type`), from the catalog rather than `information_schema`, which shows only the
 /// relations the user holds privileges on and spells user-defined types as `USER-DEFINED`.
 fn get_columns_sql(schema: &str, identifier: &str) -> String {
-    let literal = |s: &str| format!("'{}'", s.replace('\'', "''"));
     format!(
         "select
     a.attname::text as column_name,
@@ -308,8 +308,8 @@ where n.nspname = {schema}
   and a.attnum > 0
   and not a.attisdropped
 order by a.attnum",
-        schema = literal(schema),
-        identifier = literal(identifier),
+        schema = postgres_string_literal(schema),
+        identifier = postgres_string_literal(identifier),
     )
 }
 
@@ -433,5 +433,11 @@ mod tests {
         let sql = get_columns_sql("o'brien", "it's");
         assert!(sql.contains("n.nspname = 'o''brien'"));
         assert!(sql.contains("c.relname = 'it''s'"));
+    }
+
+    #[test]
+    fn get_columns_sql_escapes_backslashes_in_names() {
+        let sql = get_columns_sql(r"back\slash", "orders");
+        assert!(sql.contains(r"n.nspname = E'back\\slash'"));
     }
 }
