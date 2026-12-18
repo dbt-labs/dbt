@@ -1,0 +1,1 @@
+[error] [ManifestLoadFailed (dbt1150)]: Failed to load manifest.json from state path 'missing_state_dir': Failed to read file: missing_state_dir/manifest.json: <os error>: <os error>

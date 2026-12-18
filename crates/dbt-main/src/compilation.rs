@@ -710,10 +710,12 @@ impl<'a> CompilationPhasesExecutor<'a> {
             // (state:modified / state:new). Selectors like source_status:fresher and
             // result: only need sources.json / run_results.json respectively, so a missing
             // manifest.json should be silently ignored for them.
-            let manifest_on_failure = if selectors_require_manifest(
-                self.arg.select.as_ref(),
-                self.arg.exclude.as_ref(),
-            ) {
+            // --defer without --defer-state also needs it: that is the manifest it defers to,
+            // and dbt 1.x fails with "Could not find manifest in --state path" (issue #16397).
+            let defers_to_state = self.arg.defer && self.arg.defer_state.is_none();
+            let manifest_on_failure = if defers_to_state
+                || selectors_require_manifest(self.arg.select.as_ref(), self.arg.exclude.as_ref())
+            {
                 OnManifestLoadFailure::Error
             } else {
                 OnManifestLoadFailure::Ignore
