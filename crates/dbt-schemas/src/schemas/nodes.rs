@@ -919,6 +919,24 @@ fn overloads_have_same_content(a: &[AbsorbedOverload], b: &[AbsorbedOverload]) -
         })
 }
 
+/// Mirrors dbt-core's `FunctionNode.same_arguments`/`same_returns` on the parts that shape the
+/// `CREATE FUNCTION` statement: argument names, types and defaults, and the return type.
+/// Descriptions are left to the persisted-descriptions check. A missing `arguments` list and an
+/// empty one are the same signature, since dbt-core manifests always write `arguments: []`.
+fn functions_have_same_signature(a: &DbtFunctionAttr, b: &DbtFunctionAttr) -> bool {
+    fn arguments(f: &DbtFunctionAttr) -> Vec<(&Option<String>, &Option<String>, &Option<String>)> {
+        f.arguments
+            .iter()
+            .flatten()
+            .map(|arg| (&arg.name, &arg.data_type, &arg.default_value))
+            .collect()
+    }
+    fn return_type(f: &DbtFunctionAttr) -> Option<&String> {
+        f.returns.as_ref().and_then(|r| r.data_type.as_ref())
+    }
+    arguments(a) == arguments(b) && return_type(a) == return_type(b)
+}
+
 // Helper function to normalize descriptions: treat None and Some("") as equal
 // and strip all whitespace for non-empty descriptions
 fn canonicalize_typographic_quotes(s: &str) -> String {
@@ -4399,22 +4417,21 @@ impl InternalDbtNode for DbtFunction {
 
     fn has_same_content(&self, other: &dyn InternalDbtNode, _adapter_type: AdapterType) -> bool {
         if let Some(other_function) = other.as_any().downcast_ref::<DbtFunction>() {
-            // TODO: checksum-only under-selects relative to dbt-core.
-            // `FunctionNode.same_contents` also ANDs `same_arguments`/`same_returns`/`same_overloads`
-            // (dbt-mantle core/dbt/contracts/graph/nodes.py:1764-1783), so a signature-only change
-            // in schema.yml (arguments/returns/overloads) that leaves the SQL body checksum
-            // unchanged is not selected. See the ignored marker test
-            // `test_function_signature_change_not_selected_content_gap`.
-            // HAZARD when fixing: compare arguments/returns/overloads *structurally* against what
-            // dbt-core manifests carry — do not just fold them into the checksum.
+            // Like dbt-core's `FunctionNode.same_contents`, which ANDs `same_arguments`,
+            // `same_returns` and `same_overloads` onto the checksum: a signature change in
+            // the properties YAML leaves the SQL body checksum unchanged.
             let same_checksum_result =
                 self.__common_attr__.checksum == other_function.__common_attr__.checksum;
+            let same_signature = functions_have_same_signature(
+                &self.__function_attr__,
+                &other_function.__function_attr__,
+            );
             let same_overloads = overloads_have_same_content(
                 &self.__function_attr__.overloads,
                 &other_function.__function_attr__.overloads,
             );
 
-            let result = same_checksum_result && same_overloads;
+            let result = same_checksum_result && same_signature && same_overloads;
 
             if !result {
                 log_state_mod_diff(
@@ -4427,6 +4444,22 @@ impl InternalDbtNode for DbtFunction {
                             Some((
                                 format!("{:?}", &self.__common_attr__.checksum),
                                 format!("{:?}", &other_function.__common_attr__.checksum),
+                            )),
+                        ),
+                        (
+                            "same_signature",
+                            same_signature,
+                            Some((
+                                format!(
+                                    "{:?} -> {:?}",
+                                    &self.__function_attr__.arguments,
+                                    &self.__function_attr__.returns
+                                ),
+                                format!(
+                                    "{:?} -> {:?}",
+                                    &other_function.__function_attr__.arguments,
+                                    &other_function.__function_attr__.returns
+                                ),
                             )),
                         ),
                         (
@@ -7253,10 +7286,10 @@ mod tests {
 
     use super::{
         AbsorbedOverload, DbtAnalysis, DbtExposure, DbtFunction, DbtMacro, DbtModel, DbtSeed,
-        DbtSnapshot, DbtSource, DbtTest, DbtUnitTest, InternalDbtNode, InternalDbtNodeAttributes,
-        ModelConfig, ModelFreshness, NodePathKind, constraint_equal, hooks_equal,
-        model_constraint_equal, normalize_description, persist_docs_configs_equal, quoting_equal,
-        test_alias_config_equal,
+        DbtSnapshot, DbtSource, DbtTest, DbtUnitTest, FunctionArgument, FunctionReturnType,
+        InternalDbtNode, InternalDbtNodeAttributes, ModelConfig, ModelFreshness, NodePathKind,
+        constraint_equal, hooks_equal, model_constraint_equal, normalize_description,
+        persist_docs_configs_equal, quoting_equal, test_alias_config_equal,
     };
     use crate::schemas::common::{
         Access, FreshnessPeriod, FreshnessRules, Hooks, ModelFreshnessRules, PersistDocsConfig,
@@ -7573,6 +7606,49 @@ mod tests {
             !c.has_same_content(&d, AdapterType::Snowflake),
             "an overload raw_body change must flag the function as state:modified"
         );
+    }
+
+    #[test]
+    fn function_signature_change_is_state_modified() {
+        // Same SQL body (checksum) on both sides; only the properties YAML differs.
+        let make_function = |arg_name: &str, return_type: &str| {
+            let mut function = function_with_paths("add_one", "functions/add_one.sql");
+            function.__function_attr__.arguments = Some(vec![FunctionArgument {
+                name: Some(arg_name.to_string()),
+                data_type: Some("integer".to_string()),
+                description: None,
+                default_value: None,
+            }]);
+            function.__function_attr__.returns = Some(FunctionReturnType {
+                data_type: Some(return_type.to_string()),
+                description: None,
+            });
+            function
+        };
+
+        let base = make_function("x", "integer");
+        assert!(base.has_same_content(&make_function("x", "integer"), AdapterType::DuckDB));
+        assert!(
+            !base.has_same_content(&make_function("x", "float"), AdapterType::DuckDB),
+            "a return type change must flag the function as state:modified"
+        );
+        assert!(
+            !base.has_same_content(&make_function("y", "integer"), AdapterType::DuckDB),
+            "an argument rename must flag the function as state:modified"
+        );
+
+        // Descriptions don't change the signature.
+        let mut described = make_function("x", "integer");
+        described.__function_attr__.arguments.as_mut().unwrap()[0].description =
+            Some("the input".to_string());
+        assert!(base.has_same_content(&described, AdapterType::DuckDB));
+
+        // No arguments: a missing list and an empty one (as dbt-core writes it) are the same.
+        let mut no_args = make_function("x", "integer");
+        no_args.__function_attr__.arguments = None;
+        let mut empty_args = make_function("x", "integer");
+        empty_args.__function_attr__.arguments = Some(vec![]);
+        assert!(no_args.has_same_content(&empty_args, AdapterType::DuckDB));
     }
 
     fn seed_with_paths(name: &str, original_file_path: &str) -> DbtSeed {
