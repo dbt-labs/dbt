@@ -550,6 +550,7 @@ async fn do_execute_fs(
                     serve_args.clone(),
                     &feature_stack,
                     &eval_arg.io.in_dir,
+                    &eval_arg.io.out_dir,
                     &cli.common_args(),
                 )
                 .await
@@ -2740,12 +2741,17 @@ async fn run_docs_serve(
     serve_args: ClapDocsServeArgs,
     feature_stack: &Arc<FeatureStack>,
     project_dir: &std::path::Path,
+    project_target_dir: &std::path::Path,
     common_args: &dbt_clap_core::CommonArgs,
 ) -> FsResult<()> {
     let has_dbt_state = common_args.get_manage_state(project_dir, false);
     let send_anonymous_usage_stats = common_args.get_send_anonymous_usage_stats();
+    // Without an explicit `--target-path`, serve the project's target directory.
+    let target = serve_args
+        .target_path
+        .unwrap_or_else(|| project_target_dir.to_path_buf());
     let args = dbt_docs_server::DocsServeArgs {
-        target_path: serve_args.target_path,
+        target_path: Some(target.clone()),
         host: serve_args.host,
         port: serve_args.port,
         no_open: serve_args.no_open,
@@ -2756,10 +2762,6 @@ async fn run_docs_serve(
     };
     let info_schema_dir = dbt_docs_server::resolve_info_schema_dir(&args);
 
-    let target = args
-        .target_path
-        .clone()
-        .unwrap_or_else(|| std::path::PathBuf::from("./target"));
     let metadata_dir = default_metadata_dir(&target);
     let index_dir = default_index_dir(&target);
     let info_schema_root = target.join(dbt_common::constants::DBT_INFO_SCHEMA_DIR_NAME);

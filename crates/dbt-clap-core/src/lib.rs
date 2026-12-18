@@ -677,6 +677,16 @@ got {:?}, expected an instance of {}",
         }
     }
 
+    fn is_docs_serve(&self) -> bool {
+        matches!(
+            &self.command,
+            Command::Core(CoreCommand::Docs(DocsArgs {
+                subcommand: Some(DocsSubcommand::Serve(_)),
+                ..
+            }))
+        )
+    }
+
     pub fn to_eval_args(&self, system_arg: SystemArgs) -> FsResult<EvalArgs> {
         validate_manage_state_env()?;
 
@@ -686,6 +696,15 @@ got {:?}, expected an instance of {}",
         let (in_dir, out_dir) = {
             if self.is_project_command() {
                 in_out_dir(&common_args)?
+            } else if self.is_docs_serve() {
+                // `docs serve` needs no project, but its default target directory is
+                // the project's when `--project-dir` names one, not `./target`.
+                let in_dir = common_args
+                    .project_dir
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let out_dir = join_target_path(&in_dir, common_args.target_path.as_deref());
+                (in_dir, out_dir)
             } else {
                 (PathBuf::from("."), PathBuf::from("."))
             }
@@ -4927,6 +4946,34 @@ mod tests {
         assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
         assert!(!err.use_stderr());
         assert_eq!(err.exit_code(), 0);
+    }
+
+    // `docs serve` needs no project, but when `--project-dir` names one, its
+    // default target directory is that project's, not `./target` in the working
+    // directory (dbt-labs/dbt#16912).
+    #[test]
+    fn docs_serve_defaults_to_the_project_target_dir() {
+        let project_dir = tempfile::tempdir().unwrap();
+        let dir = project_dir.path().to_str().unwrap();
+        let eval = |argv: &[&str]| {
+            let cli = CliParser::new("dbt", "2.0.0", Box::new(NoopParser))
+                .try_parse_from(argv)
+                .expect("args should parse");
+            cli.to_eval_args(from_lib(&cli)).expect("eval args")
+        };
+
+        let with_project = eval(&["dbt", "docs", "serve", "--project-dir", dir]);
+        assert_eq!(with_project.io.in_dir, project_dir.path());
+        assert_eq!(
+            with_project.io.out_dir,
+            project_dir.path().join(DBT_TARGET_DIR_NAME)
+        );
+
+        let without_project = eval(&["dbt", "docs", "serve"]);
+        assert_eq!(
+            without_project.io.out_dir,
+            Path::new(".").join(DBT_TARGET_DIR_NAME)
+        );
     }
 
     #[test]
