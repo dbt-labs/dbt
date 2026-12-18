@@ -1,0 +1,26 @@
+   dbt-oss 
+   Loading profiles.yml
+   Parsing models/one.yml
+   Parsing models/one.sql
+ Rendering models/one.sql
+   Running models/one.sql
+ Succeeded model adapters_clickhouse_batch_tests.one (view) [1 of 5 in duration]
+   Running ../scratch/target/run/batch_tests/generic_tests/unique_one_id.sql
+   Running ../scratch/target/run/batch_tests/generic_tests/unique_one_name.sql
+    Failed test  unique on one (2 batched) [duration]
+    ├─ Failed test  unique_one_id (models/one.yml:7:13)
+    └─ Passed test  unique_one_name
+   Running ../scratch/target/run/batch_tests/generic_tests/not_null_one_id.sql
+   Running ../scratch/target/run/batch_tests/generic_tests/not_null_one_name.sql
+    Failed test  not_null on one (2 batched) [duration]
+    ├─ Passed test  not_null_one_id
+    └─ Failed test  not_null_one_name (models/one.yml:10:13)
+====================== Test Failures =======================
+Test failed (1 failed row(s)): unique_one_id
+Test failed (1 failed row(s)): not_null_one_name
+==================== Test Optimization =====================
+4 tests batched (reduced to 2 queries)
+==================== Execution Summary =====================
+Finished 'build' with 2 errors for target 'clickhouse' [duration]
+Processed: 1 model | 4 tests
+Summary: 5 total | 3 success | 2 error

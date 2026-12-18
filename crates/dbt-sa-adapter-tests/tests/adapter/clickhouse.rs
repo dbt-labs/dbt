@@ -236,6 +236,22 @@ async fn adapters_clickhouse_store_failures() -> FsResult<()> {
 }
 
 #[dbt_runtime::test]
+async fn adapters_clickhouse_batch_tests() -> FsResult<()> {
+    run_fs_record_replay_task_seq(
+        env!("CARGO_MANIFEST_DIR"),
+        &FS_RUNNER,
+        current_function_name!(),
+        "tests/data/adapter/batch_tests",
+        AdapterType::ClickHouse.as_ref(),
+        None,
+        &["build --batch-tests"],
+        Some("--static-analysis off".to_string()),
+        &[],
+    )
+    .await
+}
+
+#[dbt_runtime::test]
 async fn adapters_clickhouse_metadata_source_schemas() -> FsResult<()> {
     assert!(
         !is_update_mode_with_warehouse(),
