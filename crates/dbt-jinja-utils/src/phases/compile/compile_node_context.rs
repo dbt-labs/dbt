@@ -8,7 +8,12 @@ use dbt_common::serde_utils::convert_yml_to_scc_map;
 use dbt_common::{FsResult, collections::SccHashMap};
 use dbt_schemas::schemas::InternalDbtNode;
 use dbt_schemas::{
-    schemas::{InternalDbtNodeAttributes, common::DbtMaterialization, telemetry::NodeType},
+    schemas::{
+        InternalDbtNodeAttributes,
+        common::{DbtIncrementalStrategy, DbtMaterialization},
+        nodes::DbtModel,
+        telemetry::NodeType,
+    },
     state::{DbtRuntimeConfig, NodeResolverTracker, ResolverState},
 };
 use minijinja::constants::{CURRENT_EXECUTION_PHASE, CURRENT_PATH, CURRENT_SPAN, DIALECT};
@@ -346,14 +351,18 @@ where
             MinijinjaValue::from(jinja_path.to_string_lossy().into_owned()),
         );
     }
-    // Unit tests have no batch window. Models still need the placeholder for
-    // their pre-batch render; microbatch execution installs the real window.
+    // Only a microbatch model has a batch window. It still needs the placeholder
+    // for its pre-batch render; microbatch execution installs the real window.
+    // Every other node, unit tests included, sees `model.batch` as None, as in dbt-core.
+    let is_microbatch_model = model.as_any().downcast_ref::<DbtModel>().is_some_and(|m| {
+        m.__model_attr__.incremental_strategy == Some(DbtIncrementalStrategy::Microbatch)
+    });
     model_map.insert(
         MinijinjaValue::from("batch"),
-        if model.resource_type() == NodeType::UnitTest {
-            MinijinjaValue::from(())
-        } else {
+        if is_microbatch_model {
             MinijinjaValue::from_object(init_batch_context())
+        } else {
+            MinijinjaValue::from(())
         },
     );
 
@@ -469,9 +478,7 @@ mod tests {
     use dbt_common::ErrorCode;
     use dbt_schemas::schemas::Nodes;
     use dbt_schemas::schemas::common::ResolvedQuoting;
-    use dbt_schemas::schemas::nodes::{
-        CommonAttributes, DbtModel, DbtSnapshot, NodeBaseAttributes,
-    };
+    use dbt_schemas::schemas::nodes::{CommonAttributes, DbtSnapshot, NodeBaseAttributes};
     use dbt_schemas::state::ModelStatus;
     use dbt_schemas_core::filter::RunFilter;
 
@@ -756,6 +763,40 @@ mod tests {
         assert_eq!(
             render_ref_to_up(up, None, lakecompute_caller),
             "__dbt__cte__MyEph"
+        );
+    }
+
+    fn render_with_model_ctx(model: DbtModel, template: &str) -> String {
+        let mut node_resolver = NodeResolver::default();
+        node_resolver
+            .insert_ref(&model, ModelStatus::Enabled, false)
+            .expect("insert model ref");
+        let ctx = build_ctx(&model, node_resolver).expect("build compile context");
+        minijinja::Environment::new()
+            .render_str(template, ctx, &[])
+            .expect("render template")
+    }
+
+    // dbt-core leaves `model.batch` as None outside a microbatch batch, so a
+    // `{% if model.batch %}` guard must skip its filter on other models (dbt-labs/dbt#17044).
+    #[test]
+    fn model_batch_is_none_on_a_model_that_is_not_microbatch() {
+        let model = model_on(AdapterType::DuckDB, "plain");
+        assert_eq!(
+            render_with_model_ctx(model, "{{ model.batch is none }}"),
+            "True"
+        );
+    }
+
+    // A microbatch model keeps the placeholder for its pre-batch render.
+    #[test]
+    fn model_batch_is_set_on_a_microbatch_model() {
+        let mut model = model_on(AdapterType::DuckDB, "mb");
+        model.__base_attr__.materialized = DbtMaterialization::Incremental;
+        model.__model_attr__.incremental_strategy = Some(DbtIncrementalStrategy::Microbatch);
+        assert_eq!(
+            render_with_model_ctx(model, "{{ model.batch.event_time_start is defined }}"),
+            "True"
         );
     }
 }
