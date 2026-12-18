@@ -77,7 +77,7 @@ pub const SNOWFLAKE_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.21.29";
 pub const BIGQUERY_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.21.29";
 /// Built from `dbt-labs/bigquery-adbc repository
 pub const BIGQUERY_FOUNDRY_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.1.16";
-pub const POSTGRES_DRIVER_VERSION: &str = "0.21.0+dbt0.21.0";
+pub const POSTGRES_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.21.1";
 pub const DATABRICKS_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.21.16";
 pub const REDSHIFT_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.18.11";
 pub const DUCKDB_DRIVER_VERSION: &str = "2.0.1";

@@ -2564,6 +2564,11 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         "ef2de5ac724601c416a9c30be19e0b726bdc99e97ffad9afa4cb8601dceb07f0",
     ),
     (
+        ("postgresql", "apple-darwin", "aarch64", "0.21.0.dev+dbt0.21.1"),
+        "0767b8a7410c1085bcbfa31ce5aca0ae9a17db1315aac86877ae9ad80d213eec",
+        "bb8fdd27387b4e5ef5550413abe490c0d18343517f349ca8420c89ed85ca80fa",
+    ),
+    (
         ("postgresql", "apple-darwin", "x86_64", "0.18.0+dbt0.0.3"),
         "aa0b1da8145aa3b374dd0bd2b52cd02a8814ce3b03490aa8b5fc99178682803c",
         "247f2da46e89bbf859136496b353f74b1159742a24385f36f6cf05a804cb943b",
@@ -2572,6 +2577,11 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         ("postgresql", "apple-darwin", "x86_64", "0.21.0+dbt0.21.0"),
         "cca3bb3f50a93879a346b50fb49374ced4494f65796ccd60e933c841eea3f27f",
         "d238ca0f67448c875e596c767df3dfa0408a23dd602389af4ebd074935782397",
+    ),
+    (
+        ("postgresql", "apple-darwin", "x86_64", "0.21.0.dev+dbt0.21.1"),
+        "a0e6d8a78ebac2d0d1af12acbc8d26103567d9208db5728b453dbf9c4b05fee9",
+        "f67184c118d4776107809f0332ebce88526dd1bc83aa3b7c14d21c346dba7ffd",
     ),
     (
         ("postgresql", "manylinux_2_17-linux-gnu", "aarch64", "0.18.0+dbt0.0.3"),
@@ -2584,6 +2594,11 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         "e73b6729d32d14c275d0e79652fa5da6ccf97e52cc8cb8b1f1ea1d30761da2ef",
     ),
     (
+        ("postgresql", "manylinux_2_17-linux-gnu", "aarch64", "0.21.0.dev+dbt0.21.1"),
+        "d949c7f76fdd82431705d468ad000f043c58504187e0110c403dee51e90e0323",
+        "baf0ffe09cdd903e300dc28b25396e1a9326d8bf2d51fce341bbcfb9d03b2376",
+    ),
+    (
         ("postgresql", "manylinux_2_17-linux-gnu", "x86_64", "0.18.0+dbt0.0.3"),
         "ff3cd85d65c0425eb31471f536812c333dec6ef0eb5e51d537ce607c9d2853dc",
         "3f5939166663b352b552a28a8206cb8fa540863f82297a581b2d4f5232c10f0a",
@@ -2594,6 +2609,11 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         "b4e089dab3fd3fedfc8080f497a0ec18b241339f740c4c4b4e1dd637317fd9d2",
     ),
     (
+        ("postgresql", "manylinux_2_17-linux-gnu", "x86_64", "0.21.0.dev+dbt0.21.1"),
+        "90db224c16d072334e84e52e57164ba559d9458f32f0456719d564a53e66b03c",
+        "2ae777aab81ae6721288c7a33b36543dd4b9637e606f08f067afc788c7498f84",
+    ),
+    (
         ("postgresql", "pc-windows-msvc", "x86_64", "0.18.0+dbt0.0.3"),
         "6f38377190af7320b0020c11f726e018cae0932272adba88359bf395c0f8ad94",
         "5034ec2ac8bbde0953ef57c0a16797734eded65ba32924d75be55093960cd22e",
@@ -2602,6 +2622,11 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         ("postgresql", "pc-windows-msvc", "x86_64", "0.21.0+dbt0.21.0"),
         "4986f51e67888f77999525301386505f6375edcb36af4018becff374bb3f82e2",
         "ff55733f27465bb5e0cd941fb98e1f7d96c6cf4345fd685c33616893f7dc5fb7",
+    ),
+    (
+        ("postgresql", "pc-windows-msvc", "x86_64", "0.21.0.dev+dbt0.21.1"),
+        "696e62c9dcf5100ee20fe9d3ae83bf3a55ed421fd87e841d1d5d179d6d3c01bc",
+        "31a72f15fdaa4435f5d78eb36e621c768424f568416f88900d5bd991261979e0",
     ),
     (
         ("redshift", "apple-darwin", "aarch64", "0.18.0+dbt0.18.2"),

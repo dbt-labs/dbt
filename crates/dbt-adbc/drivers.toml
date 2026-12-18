@@ -106,6 +106,7 @@ drivers = [
   "duckdb_extended-0.21.0.dev+dbt0.0.52",
   "postgresql-0.18.0+dbt0.0.3",
   "postgresql-0.21.0+dbt0.21.0",
+  "postgresql-0.21.0.dev+dbt0.21.1",
   # skipped: "snowflake-0.21.0.dev+dbt0.21.8"
   "snowflake-0.21.0.dev+dbt0.21.10",
   "snowflake-0.21.0.dev+dbt0.21.11",
