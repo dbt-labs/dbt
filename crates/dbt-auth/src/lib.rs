@@ -6,7 +6,13 @@ use std::io;
 use dbt_adbc::{Backend, database};
 
 mod config;
+pub use config::AdapterConfig;
+
 mod method;
+pub use method::AuthMethod;
+
+#[cfg(test)]
+mod test_options;
 
 // Database-specific auth implementations
 mod athena;
@@ -25,14 +31,11 @@ mod salesforce;
 pub mod snowflake;
 mod spark;
 mod sqlserver;
-#[cfg(test)]
-mod test_options;
 
-pub use config::AdapterConfig;
-pub use duckdb::init::{
-    DuckDbTarget, Settings as DuckDbSettings, generate_duckdb_init_sql, motherduck_saas_mode_query,
+pub use duckdb::session_init::{
+    Settings as DuckDbSettings, generate_duckdb_init_sql, motherduck_saas_mode_query,
 };
-pub use method::AuthMethod;
+pub use duckdb::target::Target as DuckDbTarget;
 
 pub trait AuthWarningPrinter: Send + Sync {
     fn warn(&self, message: &str);
