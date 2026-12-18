@@ -4,14 +4,15 @@ use dbt_adbc::{Backend, database, spark};
 
 pub use dbt_yaml::Value as YmlValue;
 
+mod fabric_token;
+pub use fabric_token::FabricToken;
+
 use url::Url;
 
 const FABRIC_DEFAULT_ENDPOINT: &str = "https://api.fabric.microsoft.com/v1";
 const FABRIC_LIVY_API_VERSION: &str = "2023-12-01";
 // based on: dbt-labs/adbc-spark: go/sparkutil/options.go
 const FABRIC_DEFAULT_TOKEN_SCOPE: &str = "https://api.fabric.microsoft.com/.default";
-// dbt-fabricspark's `session_id_file` is relative to the working directory too.
-const FABRIC_DEFAULT_SESSION_FILE: &str = "target/livy-sessions.json";
 
 // https://github.com/dbt-labs/adbc-spark/blob/ee15c868eb93e18fbe81bb973e24cd1deed8bfbc/go/connectclient/client/channel/channel.go#L160-L162
 const SPARK_CONNECT_DEFAULT_PORT: u64 = 15002;
@@ -437,31 +438,32 @@ fn reuse_session(config: &AdapterConfig) -> bool {
         .is_some_and(|v| v.eq_ignore_ascii_case("true"))
 }
 
-/// Where a Fabric Lakehouse profile with `reuse_session` records its sessions.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The credential of a Fabric Lakehouse profile with `reuse_session`, which
+/// finds and creates its Livy sessions through the Fabric API.
+#[derive(Debug)]
 pub struct SessionReuse<'a> {
-    /// `session_id_file`, relative to the working directory.
-    pub file: &'a str,
-    /// Sessions belong to one lakehouse.
-    pub workspace_id: &'a str,
-    pub lakehouse_id: &'a str,
+    auth: FabricAuthType<'a>,
+    token_scope: &'a str,
 }
 
 impl<'a> SessionReuse<'a> {
     /// `Some` for a Fabric Lakehouse profile with `reuse_session: true`.
     pub fn from_config(config: &'a AdapterConfig) -> Option<Self> {
-        let fabric = config.get_str("method") == Some("livy")
-            && config.get_str("platform_hint") == Some("fabric_lakehouse");
-        if !fabric || !reuse_session(config) {
-            return None;
+        // `configure` has already parsed this profile and printed its warnings.
+        match parse_auth(config, &crate::NoopAuthWarningPrinter).ok()? {
+            SparkAuthType::Fabric {
+                auth,
+                token_scope,
+                session: FabricSession::Keep,
+                ..
+            } => Some(Self { auth, token_scope }),
+            _ => None,
         }
-        Some(Self {
-            file: config
-                .get_str_non_empty("session_id_file")
-                .unwrap_or(FABRIC_DEFAULT_SESSION_FILE),
-            workspace_id: config.get_str("workspaceid")?,
-            lakehouse_id: config.get_str("lakehouseid")?,
-        })
+    }
+
+    /// An access token for the Fabric API, for the identity the driver uses.
+    pub fn access_token(&self) -> Result<FabricToken, AuthError> {
+        fabric_token::acquire(&self.auth, self.token_scope)
     }
 }
 
@@ -1249,29 +1251,34 @@ mod tests {
     #[test]
     fn session_reuse_from_config() {
         let mut config = fabric_base_config();
-        assert_eq!(
-            SessionReuse::from_config(&AdapterConfig::new(config.clone())),
-            None
-        );
+        assert!(SessionReuse::from_config(&AdapterConfig::new(config.clone())).is_none());
         config.insert("reuse_session".into(), true.into());
         let on = AdapterConfig::new(config.clone());
-        assert_eq!(
-            SessionReuse::from_config(&on),
-            Some(SessionReuse {
-                file: "target/livy-sessions.json",
-                workspace_id: "ws-guid",
-                lakehouse_id: "lh-guid",
-            })
-        );
-        config.insert("session_id_file".into(), "./livy.json".into());
-        let custom = AdapterConfig::new(config.clone());
-        assert_eq!(
-            SessionReuse::from_config(&custom).map(|reuse| reuse.file),
-            Some("./livy.json")
-        );
+        let reuse = SessionReuse::from_config(&on).expect("reuse_session is on");
+        assert!(matches!(reuse.auth, FabricAuthType::Cli));
+        assert_eq!(reuse.token_scope, FABRIC_DEFAULT_TOKEN_SCOPE);
+
+        // The credential the driver gets, so dbt's token is for the same identity.
+        config.insert("authentication".into(), "SPN".into());
+        config.insert("tenant_id".into(), "tenant".into());
+        config.insert("client_id".into(), "client".into());
+        config.insert("client_secret".into(), "secret".into());
+        config.insert("token_scope".into(), "https://example.com/.default".into());
+        let spn = AdapterConfig::new(config.clone());
+        let reuse = SessionReuse::from_config(&spn).expect("reuse_session is on");
+        assert!(matches!(
+            reuse.auth,
+            FabricAuthType::ClientSecret {
+                tenant_id: "tenant",
+                client_id: "client",
+                client_secret: "secret",
+            }
+        ));
+        assert_eq!(reuse.token_scope, "https://example.com/.default");
+
         // Only Fabric Lakehouse.
         config.remove("platform_hint");
-        assert_eq!(SessionReuse::from_config(&AdapterConfig::new(config)), None);
+        assert!(SessionReuse::from_config(&AdapterConfig::new(config)).is_none());
     }
 
     #[test]
