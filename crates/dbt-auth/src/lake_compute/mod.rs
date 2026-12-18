@@ -25,8 +25,7 @@ enum LakeComputeAuthType<'a> {
 }
 
 struct LakeComputeConnArgs<'a> {
-    /// From the profile, else the `DBT_COMPUTE_BASE_URL` environment variable, else
-    /// [DEFAULT_BASE_URL].
+    /// From the profile, else the `DBT_COMPUTE_BASE_URL` environment variable.
     pub base_url: Cow<'a, str>,
     pub catalog_bundle: Option<&'a str>,
 }
@@ -146,11 +145,11 @@ fn parse_auth<'a>(
     }
 }
 
-/// Production dbt Compute service, used when `base_url` is absent from both
-/// the profile and the `DBT_COMPUTE_BASE_URL` environment variable.
-const DEFAULT_BASE_URL: &str = "https://api.lake-compute.fivetran.com/";
-
 fn parse_connection_args<'a>(config: &'a AdapterConfig) -> LakeComputeConnArgs<'a> {
+    // Production dbt Compute service, used when `base_url` is absent from both
+    // the profile and the `DBT_COMPUTE_BASE_URL` environment variable.
+    const DEFAULT_BASE_URL: &str = "https://api.lake-compute.fivetran.com/";
+
     // Only the environment variable is owned: the profile value and the default stay
     // borrowed until `with_named_option`, the `impl Into<String>` boundary.
     let base_url = if let Some(base_url) = config.get_str("base_url") {
