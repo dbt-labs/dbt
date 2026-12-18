@@ -486,10 +486,20 @@ pub(crate) fn validate_lake_compute_catalog(
             }
         }
     }
-    if scopes.get(AdapterType::Snowflake)?.adapter_type != AdapterType::Snowflake {
+    let DbConfig::Snowflake(snowflake_config) = &scopes.get(AdapterType::Snowflake)?.config else {
         return Err(fs_err!(
             ErrorCode::InvalidConfig,
             "Lake Compute without MDLS needs Snowflake credentials in the profile"
+        ));
+    };
+    // The only Snowflake credentials we support for direct writes are self-signed JWTs.
+    if snowflake_config.method.as_deref() != Some("self_signed_jwt") {
+        return Err(fs_err!(
+            ErrorCode::InvalidConfig,
+            "Lake Compute without MDLS requires the Snowflake output to use the \
+             'self_signed_jwt' authentication method. To use Lake Compute, set \
+             `method: self_signed_jwt` (with your private key settings) on the Snowflake \
+             output in profiles.yml."
         ));
     }
     Ok(())
@@ -1048,7 +1058,10 @@ catalogs:
         .unwrap();
         let catalogs = DbtCatalogs::new(catalogs, Default::default());
 
-        let check = |catalog_name, default_catalog: Option<&str>, outputs: &[AdapterType]| {
+        let check_with_method = |catalog_name,
+                                 default_catalog: Option<&str>,
+                                 outputs: &[AdapterType],
+                                 snowflake_method: Option<&str>| {
             let lake_compute = DbConfig::LakeCompute(Box::new(LakeComputeConfig {
                 default_catalog: default_catalog.map(str::to_string),
                 ..Default::default()
@@ -1060,6 +1073,7 @@ catalogs:
                         account: Some("my_account".to_string()),
                         database: Some("my_db".to_string()),
                         schema: Some("my_schema".to_string()),
+                        method: snowflake_method.map(str::to_string),
                         ..Default::default()
                     }
                     .into(),
@@ -1091,6 +1105,14 @@ catalogs:
                 LoadedCatalogs::Active(&catalogs),
             )
         };
+        let check = |catalog_name, default_catalog: Option<&str>, outputs: &[AdapterType]| {
+            check_with_method(
+                catalog_name,
+                default_catalog,
+                outputs,
+                Some("self_signed_jwt"),
+            )
+        };
         let snowflake_default = &[AdapterType::Snowflake][..];
         let snowflake_not_default = &[AdapterType::Bigquery, AdapterType::Snowflake][..];
         let no_snowflake = &[AdapterType::Bigquery][..];
@@ -1102,6 +1124,12 @@ catalogs:
             check(None, Some("snowflake_write"), outputs).unwrap();
             check(Some("snowflake_write"), None, outputs).unwrap();
             check(Some("snowflake_write"), Some("glue_read"), outputs).unwrap();
+        }
+
+        for method in [Some("keypair"), None] {
+            let error = check_with_method(None, None, snowflake_default, method).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidConfig);
+            assert!(error.to_string().contains("self_signed_jwt"), "{error}");
         }
 
         for outputs in [snowflake_not_default, no_snowflake] {
