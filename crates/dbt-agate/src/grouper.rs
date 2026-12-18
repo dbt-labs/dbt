@@ -29,11 +29,13 @@ impl Grouper {
             let mut initial_hasher = sip128::SipHasher13::new();
             for column_idx in column_indices {
                 // Float32 values hash like Float64 values, so a Float32 key can match a Float64 key
-                let data_type = match schema_ref.field(*column_idx).data_type() {
+                let field = schema_ref.field(*column_idx);
+                let data_type = match field.data_type() {
                     DataType::Float32 => &DataType::Float64,
                     data_type => data_type,
                 };
                 data_type.hash(&mut initial_hasher);
+                field.extension_type_name().hash(&mut initial_hasher);
                 initial_hasher.write_u64(MARKER);
             }
             initial_hasher

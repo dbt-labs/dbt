@@ -132,6 +132,89 @@ fn agate_table_keeps_fixed_size_list_as_single_column() {
     assert_eq!(table.column_name(0).unwrap(), "embedding");
 }
 
+/// `arrow.uuid` (`FixedSizeBinary(16)`) converts lazily to standard 8-4-4-4-12 UUID text
+/// while preserving the underlying Arrow type, whereas plain `FixedSizeBinary` yields bytes.
+#[test]
+fn agate_table_reads_arrow_uuid_column() {
+    use arrow::array::{FixedSizeBinaryArray, FixedSizeBinaryBuilder, ListBuilder};
+    use arrow_schema::extension::Uuid;
+    use minijinja::value::ValueKind;
+
+    let uuid_a = *uuid::Uuid::from_u128(0x550e8400_e29b_41d4_a716_446655440000).as_bytes();
+    let uuid_b = [0u8; 16];
+
+    let ids = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+        [Some(uuid_a.as_slice()), None, Some(uuid_a.as_slice())].into_iter(),
+        16,
+    )
+    .unwrap();
+    let mut list_builder = ListBuilder::new(FixedSizeBinaryBuilder::new(16)).with_field(
+        Field::new("item", DataType::FixedSizeBinary(16), true).with_extension_type(Uuid),
+    );
+    list_builder.values().append_value(uuid_a).unwrap();
+    list_builder.values().append_value(uuid_b).unwrap();
+    list_builder.append(true);
+    list_builder.append(false);
+    list_builder.values().append_value(uuid_b).unwrap();
+    list_builder.append(true);
+    let id_lists = list_builder.finish();
+
+    let blobs = FixedSizeBinaryArray::try_from_iter(
+        [[0x0au8, 0x0b], [0x00, 0xff], [0x0a, 0x0b]].into_iter(),
+    )
+    .unwrap();
+
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::FixedSizeBinary(16), true).with_extension_type(Uuid),
+        Field::new("tags", id_lists.data_type().clone(), true),
+        Field::new("blob", DataType::FixedSizeBinary(2), true),
+    ]);
+    let batch = Arc::new(
+        RecordBatch::try_new(
+            Arc::new(schema),
+            vec![Arc::new(ids), Arc::new(id_lists), Arc::new(blobs)],
+        )
+        .unwrap(),
+    );
+
+    let table = AgateTable::from_record_batch(batch);
+    assert_eq!(table.original_record_batch().num_columns(), 3);
+    assert_eq!(
+        table.to_record_batch().column(0).data_type(),
+        &DataType::FixedSizeBinary(16)
+    );
+    assert_eq!(table.column_types()[0].type_name(), "Text");
+    assert_eq!(
+        table.cell(0, 0).unwrap(),
+        Value::from("550e8400-e29b-41d4-a716-446655440000")
+    );
+    assert!(table.cell(1, 0).unwrap().is_none());
+    assert_eq!(
+        table.cell(0, 1).unwrap(),
+        Value::from("550e8400-e29b-41d4-a716-446655440000")
+    );
+    assert_eq!(
+        table.cell(0, 2).unwrap(),
+        Value::from("00000000-0000-0000-0000-000000000000")
+    );
+    assert!(table.cell(1, 1).unwrap().is_none());
+    let blob = table.cell(0, 3).unwrap();
+    assert_eq!(blob.kind(), ValueKind::Bytes);
+    assert_eq!(blob.as_bytes(), Some([0x0au8, 0x0b].as_slice()));
+
+    let out = Environment::new()
+        .render_str(
+            "{{ t.columns[0].values_distinct() | list }}|{{ t.columns[0].values_without_nulls_sorted() | list }}|{{ t.join(t, 'id', inner=true).rows[0]['tags.02'] }}",
+            context! { t => table.to_value() },
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        "['550e8400-e29b-41d4-a716-446655440000', None]|['550e8400-e29b-41d4-a716-446655440000', '550e8400-e29b-41d4-a716-446655440000']|550e8400-e29b-41d4-a716-446655440000"
+    );
+}
+
 #[test]
 fn jinja_sequence_value_matrix() {
     let table = Arc::new(main_table(&[1, 2], &["a", "b"], &[None, Some(1)]));
