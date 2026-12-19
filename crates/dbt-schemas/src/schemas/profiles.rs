@@ -1360,6 +1360,11 @@ pub struct DuckDbConfig {
     /// Root path for external materializations (defaults to ".")
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external_root: Option<String>,
+    /// The Python interpreter that runs Python models: a path, or a name on `PATH`.
+    /// Default: the active virtual environment, then the interpreter that runs dbt,
+    /// then `python3` on `PATH`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub python_executable: Option<String>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
