@@ -150,6 +150,20 @@ where
     )
 }
 
+/// Only a microbatch model has a batch window. It still needs the placeholder
+/// for its pre-batch render; microbatch execution installs the real window.
+/// Every other node, unit tests included, sees `model.batch` as None, as in dbt-core.
+fn initial_batch_value<T: InternalDbtNodeAttributes + ?Sized>(model: &T) -> MinijinjaValue {
+    let is_microbatch_model = model.as_any().downcast_ref::<DbtModel>().is_some_and(|m| {
+        m.__model_attr__.incremental_strategy == Some(DbtIncrementalStrategy::Microbatch)
+    });
+    if is_microbatch_model {
+        MinijinjaValue::from_object(init_batch_context())
+    } else {
+        MinijinjaValue::from(())
+    }
+}
+
 /// Build a compile model context
 /// Returns a context and the current relation
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
@@ -351,19 +365,9 @@ where
             MinijinjaValue::from(jinja_path.to_string_lossy().into_owned()),
         );
     }
-    // Only a microbatch model has a batch window. It still needs the placeholder
-    // for its pre-batch render; microbatch execution installs the real window.
-    // Every other node, unit tests included, sees `model.batch` as None, as in dbt-core.
-    let is_microbatch_model = model.as_any().downcast_ref::<DbtModel>().is_some_and(|m| {
-        m.__model_attr__.incremental_strategy == Some(DbtIncrementalStrategy::Microbatch)
-    });
     model_map.insert(
         MinijinjaValue::from("batch"),
-        if is_microbatch_model {
-            MinijinjaValue::from_object(init_batch_context())
-        } else {
-            MinijinjaValue::from(())
-        },
+        initial_batch_value(model.as_ref()),
     );
 
     let result_store = ResultStore::default();
