@@ -687,28 +687,30 @@ got {:?}, expected an instance of {}",
         )
     }
 
+    fn eval_dirs(&self, common_args: &CommonArgs) -> FsResult<(PathBuf, PathBuf)> {
+        if self.is_project_command() {
+            return in_out_dir(common_args);
+        }
+        if !self.is_docs_serve() {
+            return Ok((PathBuf::from("."), PathBuf::from(".")));
+        }
+        // `docs serve` needs no project, but its default target directory is
+        // the project's when `--project-dir` names one, not `./target`.
+        let in_dir = common_args
+            .project_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("."));
+        let out_dir = join_target_path(&in_dir, common_args.target_path.as_deref());
+        Ok((in_dir, out_dir))
+    }
+
     pub fn to_eval_args(&self, system_arg: SystemArgs) -> FsResult<EvalArgs> {
         validate_manage_state_env()?;
 
         use CoreCommand::*;
         let common_args = self.common_args();
         // Determine the input and output directories based on the command.
-        let (in_dir, out_dir) = {
-            if self.is_project_command() {
-                in_out_dir(&common_args)?
-            } else if self.is_docs_serve() {
-                // `docs serve` needs no project, but its default target directory is
-                // the project's when `--project-dir` names one, not `./target`.
-                let in_dir = common_args
-                    .project_dir
-                    .clone()
-                    .unwrap_or_else(|| PathBuf::from("."));
-                let out_dir = join_target_path(&in_dir, common_args.target_path.as_deref());
-                (in_dir, out_dir)
-            } else {
-                (PathBuf::from("."), PathBuf::from("."))
-            }
-        };
+        let (in_dir, out_dir) = self.eval_dirs(&common_args)?;
 
         let from_main = system_arg.from_main;
 

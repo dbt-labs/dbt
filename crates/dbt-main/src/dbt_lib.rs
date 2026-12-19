@@ -549,8 +549,7 @@ async fn do_execute_fs(
                 run_docs_serve(
                     serve_args.clone(),
                     &feature_stack,
-                    &eval_arg.io.in_dir,
-                    &eval_arg.io.out_dir,
+                    &eval_arg.io,
                     &cli.common_args(),
                 )
                 .await
@@ -2740,16 +2739,14 @@ async fn build_index_for_docs(
 async fn run_docs_serve(
     serve_args: ClapDocsServeArgs,
     feature_stack: &Arc<FeatureStack>,
-    project_dir: &std::path::Path,
-    project_target_dir: &std::path::Path,
+    io: &dbt_common::io_args::IoArgs,
     common_args: &dbt_clap_core::CommonArgs,
 ) -> FsResult<()> {
+    let project_dir = io.in_dir.as_path();
     let has_dbt_state = common_args.get_manage_state(project_dir, false);
     let send_anonymous_usage_stats = common_args.get_send_anonymous_usage_stats();
     // Without an explicit `--target-path`, serve the project's target directory.
-    let target = serve_args
-        .target_path
-        .unwrap_or_else(|| project_target_dir.to_path_buf());
+    let target = serve_args.target_path.unwrap_or_else(|| io.out_dir.clone());
     let args = dbt_docs_server::DocsServeArgs {
         target_path: Some(target.clone()),
         host: serve_args.host,
