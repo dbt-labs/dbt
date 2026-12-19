@@ -85,6 +85,27 @@ class Target:
         self._channel.call({"op": "unregister", "name": name})
 
 
+def expose_this(session, channel, this):
+    """Makes `dbt.this` readable in the session, under the name that it renders to.
+
+    An incremental model reads its own table, for example
+    `session.sql(f"select max(id) from {dbt.this}")`. The table is in the database of
+    dbt, so the session gets a view of a copy of it, in a database and a schema of the
+    same names. The copy is the whole table.
+    """
+    path = channel.call({"op": "export", "relation": str(this)})["path"]
+    database = quote_identifier(this.database)
+    schema = database + "." + quote_identifier(this.schema)
+    databases = session.execute("SELECT database_name FROM duckdb_databases()").fetchall()
+    if (this.database,) not in databases:
+        session.execute("ATTACH ':memory:' AS " + database)
+    session.execute("CREATE SCHEMA IF NOT EXISTS " + schema)
+    session.execute(
+        "CREATE OR REPLACE VIEW %s.%s AS SELECT * FROM read_parquet(%s)"
+        % (schema, quote_identifier(this.identifier), quote_literal(path))
+    )
+
+
 def run(job, duckdb, channel):
     """Loads the compiled model and runs it, as dbt-duckdb does in the dbt process:
     https://github.com/duckdb/dbt-duckdb/blob/67b43f1f86ef6b4252b184ebeb00b750a7e9a513/dbt/adapters/duckdb/environments/__init__.py#L259
@@ -100,6 +121,8 @@ def run(job, duckdb, channel):
     spec.loader.exec_module(module)
 
     dbt = module.dbtObj(load)
+    if dbt.is_incremental:
+        expose_this(session, channel, dbt.this)
     df = module.model(dbt, session)
     module.materialize(df, Target(session, channel, job["directory"]))
 

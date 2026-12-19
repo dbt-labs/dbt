@@ -21,6 +21,26 @@ def test_python_models_build_and_feed_a_sql_model(tmp_project, invoke):
     }
 
 
+def test_an_incremental_python_model_reads_its_own_table(tmp_project, invoke):
+    project = tmp_project("python_incremental")
+    expected = {
+        "model.python_incremental.events": "success",
+        "model.python_incremental.seen_events": "success",
+        "test.python_incremental.seen_events_has_each_event_once": "pass",
+        "test.python_incremental.no_staging_table_is_left": "pass",
+    }
+
+    first = invoke(project, "build")
+    assert first.success, first.exception
+    assert {r.unique_id: r.status for r in first.result.results} == expected
+
+    # The model reads `dbt.this` to find the events that it has. The test of the
+    # fixture fails when the run adds an event twice, or rebuilds the table.
+    second = invoke(project, "build", "--vars", "{events: 4}")
+    assert second.success, second.exception
+    assert {r.unique_id: r.status for r in second.result.results} == expected
+
+
 def test_a_python_model_that_raises_fails_with_its_traceback(tmp_project, invoke):
     res = invoke(tmp_project("python_model_raises"), "build")
 
