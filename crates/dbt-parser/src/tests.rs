@@ -2862,4 +2862,136 @@ mod tests {
             ResolvedDefault::Rejected
         );
     }
+
+    /// Renders the Jinja of a column's properties with `ctx` and returns its
+    /// `data_governance_tags` as `(key, value)` pairs.
+    fn rendered_data_governance_tags(
+        env: &JinjaEnv,
+        column: dbt_yaml::Value,
+        ctx: &BTreeMap<String, Value>,
+    ) -> Vec<(String, String)> {
+        use dbt_schemas::schemas::dbt_column::ColumnProperties;
+
+        let listeners: Vec<Rc<dyn minijinja::listener::RenderingEventListener>> = Vec::new();
+        let column: ColumnProperties = dbt_jinja_utils::serde::into_typed_with_jinja(
+            column, false, env, ctx, &listeners, None, false,
+        )
+        .expect("Jinja in the tag key and value should render and parse");
+        let tags = column.data_governance_tags.unwrap_or_default();
+        tags.into_iter().map(|tag| (tag.key, tag.value)).collect()
+    }
+
+    #[test]
+    fn test_column_data_governance_tags_jinja_templating() {
+        let (env, _sql_resources, _init_cfg) = setup_test_env();
+        let ctx = BTreeMap::from([
+            ("project_id".to_string(), Value::from("my-project")),
+            ("dg_tag_value".to_string(), Value::from("ssn")),
+            ("email_tag_value".to_string(), Value::from("email")),
+        ]);
+
+        // Single-dict form: Jinja interpolation works natively in BOTH `key` and `value`
+        let single_dict_yaml = r#"
+name: email
+data_governance_tags:
+  key: "{{ project_id }}/data_classification"
+  value: "{{ email_tag_value }}"
+"#;
+        assert_eq!(
+            rendered_data_governance_tags(
+                &env,
+                dbt_yaml::from_str(single_dict_yaml).unwrap(),
+                &ctx
+            ),
+            vec![(
+                "my-project/data_classification".to_string(),
+                "email".to_string()
+            )]
+        );
+
+        // List form: multiple entries with Jinja in both `key` and `value`
+        let list_yaml = r#"
+name: ssn
+data_governance_tags:
+  - key: "{{ project_id }}/data_classification"
+    value: "{{ dg_tag_value }}"
+  - key: "{{ project_id }}/domain"
+    value: finance
+"#;
+        assert_eq!(
+            rendered_data_governance_tags(&env, dbt_yaml::from_str(list_yaml).unwrap(), &ctx),
+            vec![
+                (
+                    "my-project/data_classification".to_string(),
+                    "ssn".to_string()
+                ),
+                ("my-project/domain".to_string(), "finance".to_string()),
+            ]
+        );
+
+        // Whole-field Jinja expression returning a dict or list also parses
+        let expr_yaml = r#"
+name: dynamic_col
+data_governance_tags: "{{ [{'key': project_id ~ '/data_classification', 'value': dg_tag_value}] }}"
+"#;
+        assert_eq!(
+            rendered_data_governance_tags(&env, dbt_yaml::from_str(expr_yaml).unwrap(), &ctx),
+            vec![(
+                "my-project/data_classification".to_string(),
+                "ssn".to_string()
+            )]
+        );
+    }
+
+    /// `var()` and `env_var()` in the tags of a nested column name (same parse path as
+    /// persist/CREATE tags).
+    #[test]
+    fn test_column_data_governance_tags_var_and_env_var_templating() {
+        use dbt_jinja_utils::ConfiguredVar;
+
+        let (env, _sql_resources, _init_cfg) = setup_test_env();
+        struct EnvGuard(&'static str);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    #[allow(clippy::disallowed_methods)]
+                    std::env::remove_var(self.0);
+                }
+            }
+        }
+        let _guard_project = EnvGuard("DBT_DGT_TEST_PROJECT");
+        let _guard_unset = EnvGuard("DBT_DGT_TEST_UNSET");
+        unsafe {
+            #[allow(clippy::disallowed_methods)]
+            std::env::set_var("DBT_DGT_TEST_PROJECT", "env-project");
+            #[allow(clippy::disallowed_methods)]
+            std::env::remove_var("DBT_DGT_TEST_UNSET");
+        }
+        let cli_vars = BTreeMap::from([(
+            "gcp_project".to_string(),
+            dbt_yaml::from_str("var-project").unwrap(),
+        )]);
+        let var = ConfiguredVar::new(BTreeMap::new(), cli_vars).bind_package("common");
+        let var_ctx = BTreeMap::from([("var".to_string(), Value::from_object(var))]);
+        let var_env_yaml = r#"
+name: address.email
+data_governance_tags:
+  - key: "{{ var('gcp_project') }}/data_class"
+    value: email
+  - key: "{{ env_var('DBT_DGT_TEST_PROJECT') }}/domain"
+    value: "{{ env_var('DBT_DGT_TEST_UNSET', 'finance') }}"
+"#;
+
+        assert_eq!(
+            rendered_data_governance_tags(
+                &env,
+                dbt_yaml::from_str(var_env_yaml).unwrap(),
+                &var_ctx
+            ),
+            vec![
+                ("var-project/data_class".to_string(), "email".to_string()),
+                ("env-project/domain".to_string(), "finance".to_string()),
+            ]
+        );
+    }
 }

@@ -17,6 +17,7 @@ pub mod yml_view;
 
 pub mod schemas {
     pub mod common;
+    pub mod data_governance_tags;
     pub mod data_tests;
     pub mod dbt_catalogs;
     pub mod dbt_catalogs_deprecated;
