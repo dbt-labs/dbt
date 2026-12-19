@@ -1,0 +1,7 @@
+kind: Fixes
+body: Fix Databricks enforced contracts on STRUCT and ARRAY columns with uppercase field names or not null nested fields.
+time: 2026-12-19T12:00:00.000000-08:00
+custom:
+    author: neo-bumblebee-ai
+    issue: "17569"
+    project: dbt-core
