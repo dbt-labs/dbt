@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde::Deserialize;
 
@@ -109,6 +110,9 @@ impl fmt::Display for FindError {
     }
 }
 
+/// The interpreter that runs dbt. See [`LocalPythonInterpreter::set_host`].
+static HOST: OnceLock<PathBuf> = OnceLock::new();
+
 /// The parts of the process environment that [`LocalPythonInterpreter::find`] reads.
 trait Environment {
     fn var(&self, name: &str) -> Option<OsString>;
@@ -143,7 +147,17 @@ impl LocalPythonInterpreter {
     /// installed as an isolated tool (`pipx`, `uv tool`), and there the active environment
     /// is the one with the user's packages.
     pub fn find(profile: Option<&str>) -> Result<Self, FindError> {
-        Self::find_in(profile, None, &ProcessEnvironment)
+        let host = HOST.get().map(PathBuf::as_path);
+        Self::find_in(profile, host, &ProcessEnvironment)
+    }
+
+    /// Records the interpreter that runs dbt, for [`Self::find`]. A Python distribution
+    /// of dbt calls this when Python imports its extension module.
+    ///
+    /// A process has one host. When one is recorded already, this records nothing and
+    /// gives `executable` back: the caller decides what a second call means.
+    pub fn set_host(executable: PathBuf) -> Result<(), PathBuf> {
+        HOST.set(executable)
     }
 
     /// [`Self::find`], with the interpreter that runs dbt and the environment as arguments.
@@ -509,6 +523,19 @@ mod tests {
             message.starts_with("dbt found no Python interpreter. It looked at:\n- VIRTUAL_ENV")
         );
         assert!(message.ends_with("or set `python_executable` in the profile."));
+    }
+
+    #[test]
+    fn a_second_host_is_refused_and_given_back() {
+        assert_eq!(
+            LocalPythonInterpreter::set_host(PathBuf::from("/host/python")),
+            Ok(())
+        );
+        assert_eq!(
+            LocalPythonInterpreter::set_host(PathBuf::from("/other/python")),
+            Err(PathBuf::from("/other/python"))
+        );
+        assert_eq!(HOST.get(), Some(&PathBuf::from("/host/python")));
     }
 
     fn report(python: &[u32], duckdb: Option<&str>) -> Report {
