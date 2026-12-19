@@ -28,6 +28,7 @@ use dbt_common::tracing::dbt_emit::{emit_debug_log_message, emit_info_log_messag
 use dbt_common::tracing::emit::{create_info_span, emit_trace_event};
 use dbt_common::tracing::layers::tui_layer::TuiSuspendProgressBars;
 use dbt_schemas::schemas::common::ResolvedQuoting;
+use dbt_schemas_core::dbt_cloud::ResolvedCloudConfig;
 use dbt_telemetry::AdapterConnectionOpen;
 
 use crate::cache::RelationCache;
@@ -41,6 +42,23 @@ use crate::errors::{
 };
 use crate::sql_types::TypeOps;
 use crate::stmt_splitter::StmtSplitter;
+
+/// The dbt platform project and account this engine connects on behalf of.
+#[derive(Debug, Clone, Default)]
+pub struct CloudProjectIds {
+    /// Forwarded as the `dbt_cloud.project_id` bridge-adbc driver option.
+    pub project_id: Option<String>,
+    pub account_id: Option<String>,
+}
+
+impl From<Option<&ResolvedCloudConfig>> for CloudProjectIds {
+    fn from(config: Option<&ResolvedCloudConfig>) -> Self {
+        Self {
+            project_id: config.and_then(|c| c.project_id.clone()),
+            account_id: config.and_then(|c| c.account_id.clone()),
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct DatabaseMap {
@@ -207,9 +225,7 @@ pub struct AdbcEngine {
     /// set: `0` until a real connection is created with the profile's own config
     /// (no per-node override), then the config fingerprint of that connection.
     connection_fingerprint: std::sync::atomic::AtomicU64,
-    /// `ResolvedCloudConfig::project_id`, forwarded as the `dbt_cloud.project_id`
-    /// bridge-adbc driver option alongside whichever credential is resolved.
-    dbt_cloud_project_id: Option<String>,
+    dbt_cloud: CloudProjectIds,
     /// See [`AdapterEngine::clickhouse_capabilities`].
     clickhouse_capabilities: OnceLock<ClickHouseCapabilities>,
     /// The platform token `configured_databases` hold and when to resolve the
@@ -232,7 +248,7 @@ impl AdbcEngine {
         behavior_flag_overrides: BTreeMap<String, bool>,
         mode: EngineMode,
         threads: Option<usize>,
-        dbt_cloud_project_id: Option<String>,
+        dbt_cloud: CloudProjectIds,
     ) -> Self {
         let behavior = make_behavior(adapter_type, &behavior_flag_overrides);
         let query_retry_policy = QueryRetryPolicy::new(adapter_type, &config);
@@ -252,7 +268,7 @@ impl AdbcEngine {
             mode,
             threads,
             connection_fingerprint: std::sync::atomic::AtomicU64::new(0),
-            dbt_cloud_project_id,
+            dbt_cloud,
             clickhouse_capabilities: OnceLock::new(),
             platform_token_state: Mutex::new(PlatformTokenState::default()),
             log_driver_downloads: false,
@@ -271,7 +287,7 @@ impl AdbcEngine {
         relation_cache: Arc<RelationCache>,
         behavior_flag_overrides: BTreeMap<String, bool>,
         threads: Option<usize>,
-        dbt_cloud_project_id: Option<String>,
+        dbt_cloud: CloudProjectIds,
     ) -> Self {
         Self::build(
             adapter_type,
@@ -285,7 +301,7 @@ impl AdbcEngine {
             behavior_flag_overrides,
             EngineMode::Live,
             threads,
-            dbt_cloud_project_id,
+            dbt_cloud,
         )
     }
 
@@ -316,7 +332,7 @@ impl AdbcEngine {
             behavior_flag_overrides,
             EngineMode::Mock,
             None,
-            None,
+            CloudProjectIds::default(),
         )
     }
 
@@ -339,7 +355,7 @@ impl AdbcEngine {
             "load_driver_and_configure_database called in {:?} mode",
             self.mode,
         );
-        let use_cloud_credentials = config.use_dbt_cloud_credentials();
+        let use_cloud_credentials = config.use_remote_credentials();
         let backend = self.auth.backend();
 
         let mut platform_token_expires_at = None;
@@ -456,18 +472,20 @@ impl AdbcEngine {
     }
 
     /// Build a [database::Builder] configured with dbt platform credentials, resolved via
-    /// `dbt-platform-auth`'s credential chain. Platform credentials are only used when the
-    /// user has explicitly opted in via configuration (`use_dbt_cloud_credentials`), so a
-    /// resolution failure here is a hard configuration error rather than a silent no-op.
-    /// Also returns when the resolved token expires, if it does.
+    /// `dbt-platform-auth`'s credential chain. A resolution failure is a hard
+    /// configuration error rather than a silent no-op.
     fn configure_cloud_database(
         &self,
         backend: Backend,
     ) -> Result<(database::Builder, Option<SystemTime>), AuthError> {
+        let mut chain = dbt_platform_auth::AuthChainBuilder::default();
+        if let Some(account_id) = &self.dbt_cloud.account_id {
+            chain = chain.account_id(account_id);
+        }
         Self::configure_cloud_database_with_chain(
             backend,
-            dbt_platform_auth::AuthChainBuilder::default().build(),
-            self.dbt_cloud_project_id.as_deref(),
+            chain.build(),
+            self.dbt_cloud.project_id.as_deref(),
         )
     }
 
@@ -512,7 +530,7 @@ impl AdbcEngine {
         // client-side instead of sending a token the server will reject anyway.
         if matches!(credential, Credential::ServiceToken { .. }) {
             return Err(AuthError::config(
-                "service token credentials are not yet supported for dbt Cloud/bridge \
+                "service token credentials are not yet supported for Bridge \
                  connections; use a personal access token or run `dbt login` instead",
             ));
         }
@@ -543,7 +561,7 @@ impl AdbcEngine {
         }
 
         let uses_native_duckdb =
-            self.auth.backend() == Backend::DuckDB && !config.use_dbt_cloud_credentials();
+            self.auth.backend() == Backend::DuckDB && !config.use_remote_credentials();
         if all_stmts.is_empty() && !uses_native_duckdb {
             return Ok(());
         }
@@ -619,7 +637,10 @@ pub(crate) fn resolve_connection_config<'a>(
                 Some(databricks_compute) => {
                     let mut mapping = base_config.repr().clone();
                     mapping.insert("databricks_compute".into(), databricks_compute.into());
-                    Cow::Owned(AdapterConfig::new(mapping))
+                    Cow::Owned(
+                        AdapterConfig::new(mapping)
+                            .with_remote_credentials(base_config.use_remote_credentials()),
+                    )
                 }
                 None => Cow::Borrowed(base_config),
             }
@@ -800,7 +821,7 @@ impl AdapterEngine for AdbcEngine {
     }
 
     fn refresh_platform_credential(&self) {
-        if !self.mode.has_real_connections() || !self.config.use_dbt_cloud_credentials() {
+        if !self.mode.has_real_connections() || !self.config.use_remote_credentials() {
             return;
         }
         let result = refresh_platform_token(
@@ -862,7 +883,7 @@ impl AdapterEngine for AdbcEngine {
         match self.adapter_type {
             // Relation listing only needs table names and types. We're also not using
             // wildcards.
-            AdapterType::Bigquery if !config.use_dbt_cloud_credentials() => {
+            AdapterType::Bigquery if !config.use_remote_credentials() => {
                 for key in [
                     bigquery::GET_OBJECTS_SKIP_TABLE_METADATA,
                     bigquery::GET_OBJECTS_DISABLE_WILDCARDS,
@@ -1109,7 +1130,7 @@ settings:
             Arc::new(RelationCache::default()),
             BTreeMap::new(),
             None,
-            None,
+            CloudProjectIds::default(),
         );
         let mut driver = driver::Builder::new(Backend::DuckDB, LoadStrategy::CdnCache)
             .try_load()
@@ -1211,6 +1232,19 @@ settings:
         let resolved = resolve_connection_config(AdapterType::Databricks, &config, None);
 
         assert!(matches!(resolved, Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn resolve_connection_config_compute_override_keeps_remote_credentials() {
+        let config = config_with_compute_block().with_remote_credentials(true);
+        let mut env = Environment::new();
+        env.add_global("model", model_with_databricks_compute("large_warehouse"));
+        let state = State::new_for_env(&env);
+
+        let resolved = resolve_connection_config(AdapterType::Databricks, &config, Some(&state));
+
+        assert!(matches!(resolved, Cow::Owned(_)));
+        assert!(resolved.use_remote_credentials());
     }
 
     #[test]

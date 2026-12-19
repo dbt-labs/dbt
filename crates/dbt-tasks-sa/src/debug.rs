@@ -1,3 +1,4 @@
+use dbt_adapter::config::AdapterConfig;
 use dbt_adapter_core::AdapterType;
 use std::process::Command;
 use std::sync::Arc;
@@ -424,10 +425,17 @@ async fn debug_adapter_connection(
         }
     }
 
+    let use_remote_credentials = loaded_project
+        .dbt_state()
+        .dbt_profile
+        .adapters
+        .get(&adapter_type)
+        .is_some_and(|adapter| adapter.use_remote_credentials);
+
     // Attempt connection using 'select 1 as id'
     let base_adapter = loaded_project.init_base_adapter(
         adapter_type,
-        config_as_mapping,
+        AdapterConfig::new(config_as_mapping).with_remote_credentials(use_remote_credentials),
         replay.cloned(),
         token.clone(),
     )?;
