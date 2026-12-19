@@ -230,6 +230,10 @@ def _build_argv(flags, target_path_override: Optional[str] = None) -> List[str]:
       --project-dir, --profiles-dir, --profile, --target,
       --target-path, --vars, --packages-install-path
 
+    Also forwards --warn-error. It doesn't change the manifest, but it decides
+    whether the parse succeeds: the v2 parser reports its own warnings as
+    errors and exits non-zero, which _run_v2 raises as a V2ParserError.
+
     Also always forwards --log-format otel so the subprocess emits
     newline-delimited otel-shaped JSON (self-describing LogRecord/SpanStart/
     SpanEnd records) on stdout/stderr instead of human-formatted text. This is
@@ -286,6 +290,12 @@ def _build_argv(flags, target_path_override: Optional[str] = None) -> List[str]:
     cli_vars = getattr(flags, "VARS", None)
     if cli_vars:
         forwarded += ["--vars", _serialize_vars(cli_vars)]
+
+    # Only the v2 parser can fail the parse on one of its own warnings.
+    # dbt-core sees those warnings as relayed log lines on _run_v2's reader
+    # threads, where raising cannot stop the run.
+    if getattr(flags, "WARN_ERROR", None):
+        forwarded += ["--warn-error"]
 
     # Forward dbt-core's invocation_id so fs telemetry shares the same trace.
     invocation_id = get_invocation_id()

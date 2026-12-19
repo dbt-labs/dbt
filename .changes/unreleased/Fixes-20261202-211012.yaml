@@ -1,0 +1,6 @@
+kind: Fixes
+body: Pass `--warn-error` on to the v2 parser, so `--use-v2-parser` fails on a parser warning as the v1 parser does instead of exiting 0
+time: 2026-12-02T21:10:12.199416821-06:00
+custom:
+    Author: ashwinkrkumar
+    Issue: "17369"
