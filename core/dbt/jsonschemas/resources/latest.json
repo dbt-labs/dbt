@@ -2588,6 +2588,20 @@
             }
           ]
         },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            {
+              "type": "string",
+              "pattern": "^\\{.*\\}$"
+            }
+          ]
+        },
         "evaluate_volatile_sql": {
           "anyOf": [
             {
@@ -8238,6 +8252,20 @@
             }
           ]
         },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            {
+              "type": "string",
+              "pattern": "^\\{.*\\}$"
+            }
+          ]
+        },
         "evaluate_volatile_sql": {
           "anyOf": [
             {
@@ -8330,14 +8358,7 @@
       ]
     },
     "OnSchemaChange": {
-      "type": "string",
-      "enum": [
-        "ignore",
-        "append_new_columns",
-        "fail",
-        "sync_all_columns",
-        "unknown"
-      ]
+      "type": "string"
     },
     "PartitionConfig": {
       "description": "Configuration for partition by columns.\n\ndbt-core allows either of the variants for the `partition_by` in the model config but the bigquery-adapter throws RunTime error the behaviors are tested from the latest dbt-core + bigquery-adapter as this is written we're conformant to this behavior via here and via the `into_bigquery()` method",
@@ -10115,6 +10136,16 @@
             "null"
           ]
         },
+        "state": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SeedState"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "static_analysis": {
           "anyOf": [
             {
@@ -10416,6 +10447,55 @@
           "items": {
             "$ref": "#/definitions/DataTests"
           }
+        }
+      },
+      "additionalProperties": false
+    },
+    "SeedState": {
+      "description": "The dbt State configs supported on seeds: `execute_hooks_on_any_reuse` and `ignore_external_modifications`.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "anyOf": [
+            {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            {
+              "type": "string",
+              "pattern": "^\\{.*\\}$"
+            }
+          ]
+        },
+        "execute_hooks_on_any_reuse": {
+          "anyOf": [
+            {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            {
+              "type": "string",
+              "pattern": "^\\{.*\\}$"
+            }
+          ]
+        },
+        "ignore_external_modifications": {
+          "anyOf": [
+            {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            {
+              "type": "string",
+              "pattern": "^\\{.*\\}$"
+            }
+          ]
         }
       },
       "additionalProperties": false
@@ -12139,6 +12219,13 @@
       "description": "This configuration is a superset of all warehouse specific configurations that users can set",
       "type": "object",
       "properties": {
+        "adapter": {
+          "writeOnly": true,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "adapter_properties": {
           "type": [
             "object",
@@ -13848,6 +13935,12 @@
     "TablesConfig": {
       "type": "object",
       "properties": {
+        "adapter": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "enabled": {
           "anyOf": [
             {
