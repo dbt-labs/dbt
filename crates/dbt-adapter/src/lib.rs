@@ -21,7 +21,8 @@ pub mod formatter;
 pub mod introspective_taint;
 pub use dbt_adapter_engine::load_catalogs;
 pub mod metadata;
-pub(crate) mod python;
+/// Running Python models.
+pub mod python;
 pub mod query_ctx;
 pub mod relation;
 pub mod render_constraint;

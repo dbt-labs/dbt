@@ -14,10 +14,10 @@
 //! model's table is created in the materialization's transaction, as in dbt-duckdb.
 //!
 //! A Python model is code of the project that runs on this machine, with the environment
-//! and the files of dbt. A host that must not run it turns [`LOCAL_PYTHON_MODELS`] off,
+//! and the files of dbt. A host that must not run it turns `local_python_models` off,
 //! and then nothing here starts an interpreter.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
@@ -32,7 +32,6 @@ use dbt_adbc::QueryCtx;
 use dbt_common::cancellation::CancellationToken;
 use dbt_common::tracing::dbt_emit::emit_info_log_message;
 use dbt_common::{AdapterError, AdapterErrorKind, AdapterResult};
-use dbt_flags::{LOCAL_PYTHON_MODELS, ProjectFlags};
 use dbt_python_interpreter::{LocalPythonInterpreter, PROFILE_KEY, Package, Report};
 use minijinja::{State, Value};
 use serde::{Deserialize, Serialize};
@@ -41,6 +40,9 @@ use crate::AdapterResponse;
 use crate::adapter::adapter_impl::AdapterImpl;
 use crate::connection::ConnectionGuard;
 use crate::engine::AdapterEngine;
+use crate::python::{
+    ProjectFlagOverrides, check_report, find_interpreter, named, require_local_python_models,
+};
 
 /// The script that the interpreter runs.
 const RUNNER: &str = include_str!("runner.py");
@@ -102,10 +104,7 @@ pub fn submit_python_job(
     compiled_code: &str,
     token: CancellationToken,
 ) -> AdapterResult<AdapterResponse> {
-    let project = ProjectFlagOverrides(engine.behavior_flag_overrides());
-    if !LOCAL_PYTHON_MODELS.resolve_with_project(&project).value {
-        return Err(turned_off());
-    }
+    require_local_python_models(&ProjectFlagOverrides(engine.behavior_flag_overrides()))?;
 
     let identifier = model
         .get_attr("alias")
@@ -182,36 +181,13 @@ fn start(
     directory: &Path,
     token: &CancellationToken,
 ) -> AdapterResult<((LocalPythonInterpreter, Report), Worker)> {
-    let interpreter = LocalPythonInterpreter::find(profile)
-        .map_err(|error| AdapterError::new(AdapterErrorKind::Configuration, error.to_string()))?;
+    let interpreter = find_interpreter(profile)?;
 
     let runner_path = directory.join("runner.py");
     std::fs::write(&runner_path, RUNNER)?;
     let mut worker = Worker::spawn(&interpreter.path, &runner_path)?;
     let report = worker.accept_report(&interpreter, token)?;
     Ok(((interpreter, report), worker))
-}
-
-/// The boolean entries of the `flags:` of the root project, as the engine keeps them.
-struct ProjectFlagOverrides<'a>(&'a BTreeMap<String, bool>);
-
-impl ProjectFlags for ProjectFlagOverrides<'_> {
-    fn value(&self, name: &str) -> Option<bool> {
-        self.0.get(name).copied()
-    }
-
-    fn beta_features(&self, _: &mut dyn FnMut(&str, Option<bool>)) {}
-}
-
-/// The error where [`LOCAL_PYTHON_MODELS`] is off.
-fn turned_off() -> AdapterError {
-    AdapterError::new(
-        AdapterErrorKind::NotSupported,
-        format!(
-            "dbt does not run Python models on this machine: `{}` is off.",
-            LOCAL_PYTHON_MODELS.name
-        ),
-    )
 }
 
 /// A temporary directory that only this user can read: it holds copies of the model's
@@ -307,11 +283,6 @@ impl Worker {
         interpreter: &LocalPythonInterpreter,
         token: &CancellationToken,
     ) -> AdapterResult<Report> {
-        let described = format!(
-            "The Python interpreter {} (from {})",
-            interpreter.path.display(),
-            interpreter.source
-        );
         let report = self
             .next_line(token)?
             .and_then(|line| serde_json::from_str::<Report>(&line).ok());
@@ -320,22 +291,13 @@ impl Worker {
             return Err(AdapterError::new(
                 AdapterErrorKind::Configuration,
                 format!(
-                    "{described} did not start the dbt worker. {}",
+                    "{} did not start the dbt worker. {}",
+                    named(interpreter),
                     stopped.message()
                 ),
             ));
         };
-        report.check(PACKAGES).map_err(|unmet| {
-            AdapterError::new(
-                AdapterErrorKind::Configuration,
-                format!(
-                    "{described} cannot run Python models:\n- {}\nInstall what is missing in \
-                     that environment, or set `{PROFILE_KEY}` in the profile to another \
-                     interpreter.",
-                    unmet.join("\n- ")
-                ),
-            )
-        })?;
+        check_report(interpreter, &report, PACKAGES)?;
         Ok(report)
     }
 
@@ -543,49 +505,5 @@ mod tests {
             unregister_sql("__dbt_python_model_df_my_model"),
             r#"DROP VIEW IF EXISTS "__dbt_python_model_df_my_model""#
         );
-    }
-
-    /// How the switch resolves, with `variable` as its environment variable, `project`
-    /// as the `flags:` of the root project, and `forced` as a forced remote value.
-    fn local_python_models(
-        variable: Option<&'static str>,
-        project: Option<bool>,
-        forced: Option<bool>,
-    ) -> bool {
-        let mut builder = dbt_flags::FlagSnapshot::builder().env_lookup(move |name| {
-            (name == LOCAL_PYTHON_MODELS.env_var())
-                .then_some(variable)
-                .flatten()
-                .map(Into::into)
-        });
-        if let Some(value) = forced {
-            builder = builder.remote(LOCAL_PYTHON_MODELS.name, value, true);
-        }
-        let flags: BTreeMap<String, bool> = project
-            .map(|value| (LOCAL_PYTHON_MODELS.name.to_string(), value))
-            .into_iter()
-            .collect();
-        builder
-            .build()
-            .resolve(&LOCAL_PYTHON_MODELS, &ProjectFlagOverrides(&flags))
-            .value
-    }
-
-    #[test]
-    fn python_models_run_unless_something_turns_them_off() {
-        assert!(local_python_models(None, None, None));
-        assert!(!local_python_models(None, Some(false), None));
-        assert!(!local_python_models(Some("0"), None, None));
-    }
-
-    #[test]
-    fn a_project_cannot_turn_on_what_the_host_turned_off() {
-        assert!(!local_python_models(Some("0"), Some(true), None));
-        assert!(!local_python_models(None, Some(true), Some(false)));
-    }
-
-    #[test]
-    fn a_forced_remote_value_wins_over_the_environment_variable() {
-        assert!(!local_python_models(Some("1"), Some(true), Some(false)));
     }
 }
