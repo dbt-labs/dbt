@@ -1,0 +1,29 @@
+   dbt-oss 
+   Loading profiles.yml
+   Parsing models/my_ctas.sql
+   Parsing models/my_ctas_empty.sql
+   Parsing models/my_inc.sql
+   Parsing models/my_merge.sql
+   Started downloading referenced relations (1 items)
+  Finished [duration] downloading referenced relations (1 items)
+ Rendering models/my_merge.sql
+   Running models/my_merge.sql
+ Succeeded model adapters_snowflake_repros_rows_affected.my_merge (incremental) [1 of 4 in duration, 5 rows]
+ Rendering models/my_inc.sql
+   Running models/my_inc.sql
+ Succeeded model adapters_snowflake_repros_rows_affected.my_inc (incremental) [2 of 4 in duration, 3 rows]
+ Rendering models/my_ctas_empty.sql
+   Running models/my_ctas_empty.sql
+ Succeeded model adapters_snowflake_repros_rows_affected.my_ctas_empty (table) [3 of 4 in duration]
+ Rendering models/my_ctas.sql
+   Running models/my_ctas.sql
+ Succeeded model adapters_snowflake_repros_rows_affected.my_ctas (table) [4 of 4 in duration, 4 rows]
+my_ctas: rows_affected=4 rows_inserted=4 rows_updated=0 rows_deleted=0
+my_ctas_empty: rows_affected= rows_inserted= rows_updated= rows_deleted=
+my_inc: rows_affected=3 rows_inserted=3 rows_updated=0 rows_deleted=0
+my_merge: rows_affected=5 rows_inserted=2 rows_updated=3 rows_deleted=0
+  Finished [duration] hook  snowflake_rows_affected-on-run-end-0
+==================== Execution Summary =====================
+Finished 'run' successfully for target 'snowflake' [duration]
+Processed: 1 hook | 4 models
+Summary: 5 total | 5 success

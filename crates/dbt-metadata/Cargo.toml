@@ -1,0 +1,38 @@
+[package]
+name = "dbt-metadata"
+version.workspace = true
+homepage.workspace = true
+repository.workspace = true
+authors.workspace = true
+description.workspace = true
+license.workspace = true
+keywords.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+dbt-common = { workspace = true }
+dbt-metadata-parquet = { workspace = true }
+dbt-schemas = { workspace = true }
+dbt-schemas-core = { workspace = true }
+dbt-yaml = { workspace = true }
+
+arrow = { workspace = true }
+gix = { workspace = true }
+gix-discover = { workspace = true }
+parquet = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_arrow = { workspace = true }
+serde_json = { workspace = true }
+
+dbt-fusion-workspace-hack = { version = "0.1" }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lib]
+name = "dbt_metadata"
+path = "src/lib.rs"
+doctest = false

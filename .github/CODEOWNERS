@@ -1,0 +1,34 @@
+# This file contains the code owners for the dbt-core repo.
+# PRs will be automatically assigned for review to the associated
+# team(s) or person(s) that touches any files that are mapped to them.
+#
+# A statement takes precedence over the statements above it so more general
+# assignments are found at the top with specific assignments being lower in
+# the ordering (i.e. catch all assignment should be the first item)
+#
+# Consult GitHub documentation for formatting guidelines:
+# https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners#example-of-a-codeowners-file
+
+# As a default for areas with no assignment,
+# the dbt v2 engine team will be assigned
+*       @dbt-labs/dbt-v2-engine
+
+### ADAPTERS
+
+/crates/dbt-adapter/                    @dbt-labs/dbt-v2-adapters
+/crates/dbt-adapter-core/               @dbt-labs/dbt-v2-adapters
+/crates/dbt-adapter-engine/             @dbt-labs/dbt-v2-adapters
+/crates/dbt-adapter-sql/                @dbt-labs/dbt-v2-adapters
+/crates/dbt-auth/                       @dbt-labs/dbt-v2-adapters
+/crates/dbt-sql-keywords/               @dbt-labs/dbt-v2-adapters
+/crates/dbt-adbc/                       @dbt-labs/dbt-v2-adapters
+/crates/dbt-agate/                      @dbt-labs/dbt-v2-adapters
+/crates/dbt-runtime/                    @dbt-labs/dbt-v2-adapters
+/crates/dbt-runtime-macros/             @dbt-labs/dbt-v2-adapters
+/crates/adbc-record-replay/             @dbt-labs/dbt-v2-adapters
+/crates/dbt-sa-adapter-tests/           @dbt-labs/dbt-v2-adapters
+/crates/dbt-loader/src/dbt_macro_assets/ @dbt-labs/dbt-v2-adapters
+
+### README
+
+/README.md                              @dbt-labs/v2-readme-owners

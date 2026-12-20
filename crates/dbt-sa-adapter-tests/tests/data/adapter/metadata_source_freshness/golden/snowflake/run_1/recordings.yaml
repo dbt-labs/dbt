@@ -1,0 +1,12 @@
+c26abd65:
+- sequence: 0
+  type: execute
+  sql: |-
+    SELECT
+    table_schema,
+    table_name,
+    last_altered,
+    (table_type = 'VIEW' OR table_type = 'MATERIALIZED VIEW') AS is_view,
+    table_type
+    FROM "DEVELOPMENT".INFORMATION_SCHEMA.TABLES
+    WHERE table_schema = 'ADAPTERS_SNOWFLAKE_METADATA_SOURCE_FRESHNESS' and table_name = 'SOURCE'
