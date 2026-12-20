@@ -242,7 +242,7 @@ class RefableLookup(dbtClassMixin):
         version: Optional[NodeVersion],
         node: Optional[GraphMemberNode] = None,
     ) -> Optional[UniqueID]:
-        if version:
+        if version is not None:
             key = f"{key}.v{version}"
 
         unique_ids = self._find_unique_ids_for_package(key, package)
@@ -499,7 +499,7 @@ class DisabledLookup(dbtClassMixin):
         version: Optional[NodeVersion] = None,
         resource_types: Optional[List[NodeType]] = None,
     ) -> Optional[List[Any]]:
-        if version:
+        if version is not None:
             search_name = f"{search_name}.v{version}"
 
         if search_name not in self.storage:

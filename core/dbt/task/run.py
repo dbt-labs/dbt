@@ -166,7 +166,7 @@ def track_model_run(index, num_nodes, run_model_result, adapter=None):
     if node.resource_type == NodeType.Model:
         access = node.access.value if node.access is not None else None
         contract_enforced = node.contract.enforced
-        versioned = True if node.version else False
+        versioned = node.version is not None
         incremental_strategy = node.config.incremental_strategy
         model_config = node.config
     else:

@@ -69,7 +69,7 @@ class RefArgs(dbtClassMixin):
 
     @property
     def keyword_args(self) -> Dict[str, Optional[NodeVersion]]:
-        if self.version:
+        if self.version is not None:
             return {"version": self.version}
         else:
             return {}

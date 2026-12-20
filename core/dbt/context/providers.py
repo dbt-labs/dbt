@@ -404,7 +404,9 @@ class BaseRefResolver(BaseResolver):
         else:
             raise RefArgsError(node=self.model, args=args)
 
-        version = kwargs.get("version") or kwargs.get("v")
+        version = kwargs.get("version")
+        if version is None:
+            version = kwargs.get("v")
         self.validate_args(name, package, version)
         return self.resolve(name, package, version)
 
@@ -2121,7 +2123,9 @@ class ExposureRefResolver(BaseResolver):
         else:
             raise RefArgsError(node=self.model, args=args)
 
-        version = kwargs.get("version") or kwargs.get("v")
+        version = kwargs.get("version")
+        if version is None:
+            version = kwargs.get("v")
 
         self.model.refs.append(RefArgs(package=package, name=name, version=version))
         return ""
@@ -2183,7 +2187,9 @@ class SemanticModelRefResolver(BaseResolver):
         else:
             raise RefArgsError(node=self.model, args=args)
 
-        version = kwargs.get("version") or kwargs.get("v")
+        version = kwargs.get("version")
+        if version is None:
+            version = kwargs.get("v")
         self.validate_args(name, package, version)
 
         # "model" here is any node

@@ -585,7 +585,7 @@ class UnparsedModelUpdate(UnparsedNodeUpdate):
     derived_semantics: Optional[UnparsedDerivedSemantics] = None
 
     def __post_init__(self) -> None:
-        if self.latest_version:
+        if self.latest_version is not None:
             version_values = [version.v for version in self.versions]
             if self.latest_version not in version_values:
                 raise ParsingError(
@@ -607,7 +607,7 @@ class UnparsedModelUpdate(UnparsedNodeUpdate):
         if self.time_spine:
             columns = (
                 self.get_columns_for_version(self.latest_version)
-                if self.latest_version
+                if self.latest_version is not None
                 else self.columns
             )
             column_names_to_columns = {column.name: column for column in columns}
@@ -615,7 +615,7 @@ class UnparsedModelUpdate(UnparsedNodeUpdate):
                 raise ParsingError(
                     f"Time spine standard granularity column must be defined on the model. Got invalid "
                     f"column name '{self.time_spine.standard_granularity_column}' for model '{self.name}'. Valid names"
-                    f"{' for latest version' if self.latest_version else ''}: {list(column_names_to_columns.keys())}."
+                    f"{' for latest version' if self.latest_version is not None else ''}: {list(column_names_to_columns.keys())}."
                 )
             standard_column = column_names_to_columns[self.time_spine.standard_granularity_column]
             if not standard_column.granularity:

@@ -2389,3 +2389,46 @@ class TestDisabledLookup:
         lookup = DisabledLookup(manifest)
 
         assert lookup.find("name", "package", resource_types=[]) is None
+
+
+def _versioned_model(version, latest_version=2):
+    return ModelNode(
+        name="my_model",
+        database="dbt",
+        schema="analytics",
+        alias=f"my_model_v{version}",
+        resource_type=NodeType.Model,
+        unique_id=f"model.pkg.my_model.v{version}",
+        fqn=["pkg", "my_model", f"v{version}"],
+        package_name="pkg",
+        refs=[],
+        sources=[],
+        metrics=[],
+        depends_on=DependsOn(),
+        config=ModelConfig(),
+        tags=[],
+        path=f"my_model_v{version}.sql",
+        original_file_path=f"my_model_v{version}.sql",
+        meta={},
+        language="sql",
+        raw_code="select 1 as id",
+        checksum=FileHash.empty(),
+        version=version,
+        latest_version=latest_version,
+    )
+
+
+class TestVersionZeroRefLookup:
+    def test_ref_pinned_to_version_zero_resolves_to_v0_not_latest(self):
+        manifest = Manifest(
+            nodes={
+                "model.pkg.my_model.v0": _versioned_model(0),
+                "model.pkg.my_model.v2": _versioned_model(2),
+            }
+        )
+        assert manifest.ref_lookup.get_unique_id("my_model", "pkg", 0) == "model.pkg.my_model.v0"
+        assert manifest.ref_lookup.get_unique_id("my_model", "pkg", 2) == "model.pkg.my_model.v2"
+        assert manifest.ref_lookup.get_unique_id("my_model", "pkg", None) == "model.pkg.my_model.v2"
+
+    def test_ref_args_version_zero_keyword_args(self):
+        assert RefArgs(name="my_model", version=0).keyword_args == {"version": 0}

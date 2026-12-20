@@ -312,7 +312,7 @@ class TestBuilder(Generic[Testable]):
         target_name = self.target.name
         if isinstance(self.target, UnparsedModelUpdate):
             name = self.name
-            if self.version:
+            if self.version is not None:
                 target_name = f"{self.target.name}_v{self.version}"
         elif isinstance(self.target, UnparsedNodeUpdate):
             name = self.name
@@ -353,7 +353,7 @@ class TestBuilder(Generic[Testable]):
     def build_model_str(self):
         targ = self.target
         if isinstance(self.target, UnparsedModelUpdate):
-            if self.version:
+            if self.version is not None:
                 target_str = f"ref('{targ.name}', version='{self.version}')"
             else:
                 target_str = f"ref('{targ.name}')"
