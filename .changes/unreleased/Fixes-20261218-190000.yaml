@@ -1,0 +1,6 @@
+kind: Fixes
+body: Resolve ref() pinned to version 0 to the v0 model instead of the latest version
+time: 2026-12-18T19:00:00.000000-05:00
+custom:
+    Author: ksaiharshavinay
+    Issue: "17598"

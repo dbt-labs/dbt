@@ -156,9 +156,9 @@ class UnitTestManifestLoader:
                     defer_relation=original_input_node.defer_relation,
                 )
                 if resource_type == NodeType.Model:
-                    if original_input_node.version:
+                    if original_input_node.version is not None:
                         input_node.version = original_input_node.version
-                    if original_input_node.latest_version:
+                    if original_input_node.latest_version is not None:
                         input_node.latest_version = original_input_node.latest_version
 
             elif resource_type == NodeType.Source:

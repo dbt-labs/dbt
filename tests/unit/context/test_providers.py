@@ -12,6 +12,7 @@ from dbt.artifacts.resources.types import BatchSize
 from dbt.context.providers import (
     BaseResolver,
     EventTimeFilter,
+    ExposureRefResolver,
     RuntimeRefResolver,
     RuntimeSourceResolver,
 )
@@ -497,3 +498,24 @@ class TestRuntimeSourceResolver:
         # create limited relation
         relation = resolver.resolve("test", "test")
         assert relation.limit == expected_limit
+
+
+class TestRefVersionZero:
+    def test_exposure_ref_version_zero_is_recorded(self):
+        model = mock.Mock()
+        model.refs = []
+        resolver = ExposureRefResolver(
+            db_wrapper=mock.Mock(), model=model, config=mock.Mock(), manifest=mock.Mock()
+        )
+        resolver("my_model", version=0)
+        assert model.refs[0].version == 0
+        assert model.refs[0].keyword_args == {"version": 0}
+
+    def test_exposure_ref_v_zero_is_recorded(self):
+        model = mock.Mock()
+        model.refs = []
+        resolver = ExposureRefResolver(
+            db_wrapper=mock.Mock(), model=model, config=mock.Mock(), manifest=mock.Mock()
+        )
+        resolver("my_model", v=0)
+        assert model.refs[0].version == 0
