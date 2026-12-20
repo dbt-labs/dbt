@@ -624,11 +624,11 @@ class TestTypeSelectorMethod(SelectorMethod):
         # continue supporting 'schema' + 'data' for backwards compatibility
         if selector in ("generic", "schema"):
             search_types = [GenericTestNode]
-        elif selector in ("data"):
+        elif selector == "data":
             search_types = [GenericTestNode, SingularTestNode]
-        elif selector in ("singular"):
+        elif selector == "singular":
             search_types = [SingularTestNode]
-        elif selector in ("unit"):
+        elif selector == "unit":
             search_types = [UnitTestDefinition]
         else:
             raise DbtRuntimeError(

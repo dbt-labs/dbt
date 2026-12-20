@@ -549,6 +549,10 @@ def test_select_test_type(manifest):
     assert search_manifest_using_method(manifest, method, "unit") == {
         "unit_test_table_model",
     }
+    # partial values are not valid test types and must not match by substring
+    for invalid in ("sing", "dat", "uni", "a", ""):
+        with pytest.raises(dbt_common.exceptions.DbtRuntimeError):
+            search_manifest_using_method(manifest, method, invalid)
 
 
 def test_select_version(manifest):
