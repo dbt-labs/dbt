@@ -1,6 +1,7 @@
 use core::fmt;
 use indexmap::IndexMap;
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::LazyLock;
@@ -405,11 +406,25 @@ pub trait InternalDbtNode:
             // Mirror write_file's filename rule for other node types: alias if non-empty,
             // else name.
             let alias = &self.base().alias;
-            if alias.is_empty() {
-                common.name.clone()
+            let name = if alias.is_empty() {
+                &common.name
             } else {
-                alias.clone()
+                alias
+            };
+            if Path::new(name).file_name() == Some(OsStr::new(name)) {
+                return name.clone();
             }
+            // The name is not a single file name: as a path it can leave the directory of
+            // the node. A unit test has no file of its own, so it keeps the last component
+            // of its name. Any other node is named after its file.
+            let file_name = if self.resource_type() == NodeType::UnitTest {
+                Path::new(name)
+                    .file_name()
+                    .or_else(|| Path::new(&common.name).file_name())
+            } else {
+                common.path.file_stem()
+            };
+            file_name.unwrap_or_default().to_string_lossy().into_owned()
         };
         match path_kind {
             NodePathKind::Compiled => {
@@ -7238,9 +7253,10 @@ mod tests {
 
     use super::{
         AbsorbedOverload, DbtAnalysis, DbtExposure, DbtFunction, DbtMacro, DbtModel, DbtSeed,
-        DbtSnapshot, DbtSource, DbtTest, InternalDbtNode, InternalDbtNodeAttributes, ModelConfig,
-        ModelFreshness, NodePathKind, constraint_equal, hooks_equal, model_constraint_equal,
-        normalize_description, persist_docs_configs_equal, quoting_equal, test_alias_config_equal,
+        DbtSnapshot, DbtSource, DbtTest, DbtUnitTest, InternalDbtNode, InternalDbtNodeAttributes,
+        ModelConfig, ModelFreshness, NodePathKind, constraint_equal, hooks_equal,
+        model_constraint_equal, normalize_description, persist_docs_configs_equal, quoting_equal,
+        test_alias_config_equal,
     };
     use crate::schemas::common::{
         Access, FreshnessPeriod, FreshnessRules, Hooks, ModelFreshnessRules, PersistDocsConfig,
@@ -7341,6 +7357,54 @@ mod tests {
             .join("generic_tests")
             .join("not_null_model_column_4f8cc80baaff29183132758d312c335a.sql");
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn alias_file_name_stays_in_the_node_directory() {
+        let (in_dir, out_dir) = (Path::new("/w"), Path::new("/w/target"));
+        let (run, compiled) = (NodePathKind::Executable, NodePathKind::Compiled);
+        let mut model = DbtModel::default();
+        model.__common_attr__.package_name = "pkg".to_string();
+        model.__common_attr__.path = DbtPath::from("models/m.sql");
+        model.__common_attr__.original_file_path = DbtPath::from("models/m.sql");
+        let mut unit_test = DbtUnitTest {
+            __common_attr__: model.__common_attr__.clone(),
+            ..Default::default()
+        };
+        for alias in ["../../x", "/abs/x", "a/b", ".."] {
+            model.__base_attr__.alias = alias.to_string();
+            unit_test.__base_attr__.alias = alias.to_string();
+            for (path, dir) in [
+                (model.get_node_path_abs(run, in_dir, out_dir), "run"),
+                (unit_test.get_node_path_abs(run, in_dir, out_dir), "run"),
+                (
+                    unit_test.get_node_path_abs(compiled, in_dir, out_dir),
+                    "compiled",
+                ),
+            ] {
+                let expected = out_dir.join(dir).join("pkg/models");
+                assert_eq!(path.parent(), Some(expected.as_path()), "{alias}");
+            }
+        }
+
+        // A model is named after its file, so two aliases that end in the same component
+        // do not share a file. A unit test keeps the last component of its name.
+        let file_name = |path: PathBuf| path.file_name().unwrap().to_owned();
+        model.__base_attr__.alias = "a/b".to_string();
+        unit_test.__base_attr__.alias = "a/b".to_string();
+        assert_eq!(
+            file_name(model.get_node_path_abs(run, in_dir, out_dir)),
+            "m.sql"
+        );
+        assert_eq!(
+            file_name(unit_test.get_node_path_abs(run, in_dir, out_dir)),
+            "b.sql"
+        );
+        model.__base_attr__.alias = "plain".to_string();
+        assert_eq!(
+            file_name(model.get_node_path_abs(run, in_dir, out_dir)),
+            "plain.sql"
+        );
     }
 
     #[test]

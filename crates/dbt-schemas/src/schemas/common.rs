@@ -910,7 +910,7 @@ pub enum DbtUniqueKey {
     Multiple(Vec<String>),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default, DbtSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum OnSchemaChange {
     // Matches dbt-core's default: `on_schema_change: Optional[str] = "ignore"`
@@ -920,8 +920,20 @@ pub enum OnSchemaChange {
     AppendNewColumns,
     Fail,
     SyncAllColumns,
-    #[serde(other)]
-    Unknown,
+    // Projects can override `incremental_validate_on_schema_change` to accept custom values.
+    #[serde(untagged)]
+    Custom(String),
+}
+
+// The derived schema wraps the untagged custom value in an object.
+impl schemars::JsonSchema for OnSchemaChange {
+    fn schema_name() -> String {
+        "OnSchemaChange".to_string()
+    }
+
+    fn json_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+        String::json_schema(generator)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default, DbtSchema)]
@@ -2308,6 +2320,23 @@ mod tests {
         let node_materialization = NodeMaterialization::from(&DbtMaterialization::InteractiveTable);
         assert_eq!(node_materialization, NodeMaterialization::InteractiveTable);
         assert_ne!(node_materialization, NodeMaterialization::Custom);
+    }
+
+    #[test]
+    fn on_schema_change_keeps_custom_value() {
+        let custom: OnSchemaChange =
+            serde_json::from_str("\"append_new_alter_existing_columns\"").unwrap();
+        assert_eq!(
+            custom,
+            OnSchemaChange::Custom("append_new_alter_existing_columns".to_string())
+        );
+        assert_eq!(
+            serde_json::to_string(&custom).unwrap(),
+            "\"append_new_alter_existing_columns\""
+        );
+
+        let known: OnSchemaChange = serde_json::from_str("\"sync_all_columns\"").unwrap();
+        assert_eq!(known, OnSchemaChange::SyncAllColumns);
     }
 
     #[test]

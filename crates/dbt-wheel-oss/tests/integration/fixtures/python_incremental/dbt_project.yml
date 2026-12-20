@@ -1,0 +1,10 @@
+name: 'python_incremental'
+config-version: 2
+version: '0.1'
+
+profile: 'python_incremental'
+
+model-paths: ["models"]
+test-paths: ["tests"]
+clean-targets:
+  - "target"

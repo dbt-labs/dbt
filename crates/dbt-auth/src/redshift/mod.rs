@@ -112,8 +112,14 @@ enum RedshiftAuthType<'a> {
     },
 }
 
+struct RedshiftConnArgs {
+    /// Seconds, always positive. `None` when the profile has no integer `connect_timeout`.
+    pub connect_timeout: Option<u64>,
+}
+
 struct RedshiftAuthIR<'a> {
     pub auth: RedshiftAuthType<'a>,
+    pub conn: RedshiftConnArgs,
 }
 
 impl<'a> AuthArgsIR for RedshiftAuthIR<'a> {
@@ -248,6 +254,11 @@ impl<'a> AuthArgsIR for RedshiftAuthIR<'a> {
                 let connection_str = build_connection_uri(host, &port, database, None);
                 builder.with_parse_uri(connection_str)?;
             }
+        }
+
+        let RedshiftConnArgs { connect_timeout } = self.conn;
+        if let Some(secs) = connect_timeout {
+            builder.with_named_option(CONNECT_TIMEOUT, format!("{secs}s"))?;
         }
 
         Ok(builder)
@@ -397,6 +408,21 @@ fn parse_auth<'a>(
     }
 }
 
+fn parse_connection_args(config: &AdapterConfig) -> Result<RedshiftConnArgs, AuthError> {
+    let connect_timeout = match config.get("connect_timeout").and_then(|v| v.as_i64()) {
+        None => None,
+        Some(secs) => match u64::try_from(secs) {
+            Ok(secs) if secs > 0 => Some(secs),
+            _ => {
+                return Err(AuthError::config(format!(
+                    "connect_timeout must be a positive number of seconds, got {secs}"
+                )));
+            }
+        },
+    };
+    Ok(RedshiftConnArgs { connect_timeout })
+}
+
 pub struct RedshiftAuth {
     pub warning_printer: Box<dyn AuthWarningPrinter>,
 }
@@ -417,28 +443,12 @@ impl Auth for RedshiftAuth {
         config: &'a AdapterConfig,
     ) -> Result<Box<dyn AuthArgsIR + 'a>, AuthError> {
         let auth = parse_auth(config, self.warning_printer.as_ref())?;
-        Ok(Box::new(RedshiftAuthIR { auth }))
+        let conn = parse_connection_args(config)?;
+        Ok(Box::new(RedshiftAuthIR { auth, conn }))
     }
 
     fn warning_printer(&self) -> &dyn AuthWarningPrinter {
         self.warning_printer.as_ref()
-    }
-
-    fn apply_connection_args(
-        &self,
-        config: &AdapterConfig,
-        mut builder: DatabaseBuilder,
-    ) -> Result<DatabaseBuilder, AuthError> {
-        if let Some(secs) = config.get("connect_timeout").and_then(|v| v.as_i64()) {
-            if secs <= 0 {
-                return Err(AuthError::config(format!(
-                    "connect_timeout must be a positive number of seconds, got {secs}"
-                )));
-            }
-            builder.with_named_option(CONNECT_TIMEOUT, format!("{secs}s"))?;
-        }
-
-        Ok(builder)
     }
 }
 

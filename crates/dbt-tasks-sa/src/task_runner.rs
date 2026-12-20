@@ -31,6 +31,7 @@ use dbt_tasks_core::RunTasksArgs;
 use dbt_tasks_core::TaskRunnerStats;
 use dbt_tasks_core::context::TaskRunnerCtx;
 use dbt_tasks_core::context_factory::TaskRunnerCtxFactory;
+use dbt_tasks_core::run_cache::run_cache_on_run_end::OnRunEndMetadataRefresh;
 use dbt_tasks_core::run_cache_lifecycle::RunCacheLifecycle;
 use dbt_tasks_core::static_analysis_buckets::StaticAnalysisBuckets;
 use dbt_tasks_core::task::{TP, Task};
@@ -575,6 +576,8 @@ impl TaskRunner {
             if let Some(ref span) = on_run_end_span {
                 let mut hook_failed = false;
                 async {
+                    let mut metadata_refresh =
+                        OnRunEndMetadataRefresh::before_on_run_end_statement(&ctx).await;
                     for (idx, operation) in
                         self.resolved_state.operations.on_run_end.iter().enumerate()
                     {
@@ -608,7 +611,7 @@ impl TaskRunner {
                             unique_id.as_str(),
                         ));
 
-                        let result = run_operation_on_run_with_ctx(
+                        let result: Result<String, Box<FsError>> = run_operation_on_run_with_ctx(
                             operation,
                             &ctx,
                             &schemas_option,
@@ -618,6 +621,18 @@ impl TaskRunner {
                         .instrument(hook_span.clone())
                         .await;
                         let _ = result.as_ref().record_status(span);
+
+                        // An empty hook body renders to "" without executing anything.
+                        if let (Some(refresh), Ok(rendered_sql)) =
+                            (metadata_refresh.as_mut(), &result)
+                            && operation
+                                .__common_attr__
+                                .raw_code
+                                .as_ref()
+                                .is_some_and(|c| !c.trim().is_empty())
+                        {
+                            refresh.after_on_run_end_statement(&ctx, rendered_sql).await;
+                        }
 
                         let (hook_outcome, error_message) = match &result {
                             Ok(_) => (HookOutcome::Success, None),
@@ -671,6 +686,9 @@ impl TaskRunner {
                             emit_error_log_from_fs_error(*e);
                             hook_failed = true;
                         }
+                    }
+                    if let Some(refresh) = metadata_refresh {
+                        refresh.update_metadata_after_on_run_end(&ctx).await;
                     }
                 }
                 .instrument(span.clone())

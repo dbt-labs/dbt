@@ -88,6 +88,7 @@ message ExecutionOutcome {
 
 message RecordExecutionsResponse {
   uint32 records_stored = 1;
+  repeated string execution_ids = 2;
 }
 
 

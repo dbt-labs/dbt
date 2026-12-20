@@ -1003,7 +1003,7 @@ mod stmt_txn {
         open_transaction, tlocal_slot_occupied,
     };
     use crate::engine::query_comment::QueryCommentConfig;
-    use crate::engine::{AdapterEngine, AdbcEngine, execute_query_with_retry};
+    use crate::engine::{AdapterEngine, AdbcEngine, CloudProjectIds, execute_query_with_retry};
     use crate::sql_types::DefaultTypeOps;
     use crate::stmt_splitter::DefaultStmtSplitter;
     use dbt_schemas::schemas::relations::SNOWFLAKE_RESOLVED_QUOTING;
@@ -1275,7 +1275,6 @@ mod stmt_txn {
 
     fn snowflake_engine_with(bridge: bool) -> Arc<dyn AdapterEngine> {
         let config = Mapping::from_iter([
-            ("use_dbt_cloud_credentials".into(), bridge.into()),
             ("user".into(), "U".into()),
             ("password".into(), "P".into()),
             ("account".into(), "A".into()),
@@ -1288,7 +1287,7 @@ mod stmt_txn {
         Arc::new(AdbcEngine::new(
             adapter_type,
             auth_for_backend(backend_of(adapter_type)).into(),
-            AdapterConfig::new(config),
+            AdapterConfig::new(config).with_remote_credentials(bridge),
             SNOWFLAKE_RESOLVED_QUOTING,
             QueryCommentConfig::from_query_comment(None, adapter_type, false, None),
             Arc::new(DefaultTypeOps::new(adapter_type)),
@@ -1296,7 +1295,7 @@ mod stmt_txn {
             Arc::new(RelationCache::default()),
             BTreeMap::new(),
             None,
-            None,
+            CloudProjectIds::default(),
         ))
     }
 
@@ -1594,7 +1593,6 @@ mod stmt_txn {
         flags: &[(&str, bool)],
     ) -> Arc<dyn AdapterEngine> {
         let config = Mapping::from_iter([
-            ("use_dbt_cloud_credentials".into(), bridge.into()),
             ("host".into(), "H".into()),
             ("user".into(), "U".into()),
             ("password".into(), "P".into()),
@@ -1608,7 +1606,7 @@ mod stmt_txn {
         Arc::new(AdbcEngine::new(
             adapter_type,
             auth_for_backend(backend_of(adapter_type)).into(),
-            AdapterConfig::new(config),
+            AdapterConfig::new(config).with_remote_credentials(bridge),
             dbt_schemas::schemas::relations::DEFAULT_RESOLVED_QUOTING,
             QueryCommentConfig::from_query_comment(None, adapter_type, false, None),
             Arc::new(DefaultTypeOps::new(adapter_type)),
@@ -1616,7 +1614,7 @@ mod stmt_txn {
             Arc::new(RelationCache::default()),
             overrides,
             None,
-            None,
+            CloudProjectIds::default(),
         ))
     }
 

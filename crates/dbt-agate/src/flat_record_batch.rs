@@ -556,7 +556,7 @@ impl FlatRecordBatch {
             .iter()
             .zip(flat.columns())
             .map(|(field, array)| {
-                make_array_converter(array.as_ref()).map_err(|e| {
+                make_array_converter(field.as_ref(), array.as_ref()).map_err(|e| {
                     // Name the column whose converter failed. See https://github.com/dbt-labs/fs/issues/15412
                     ArrowError::NotYetImplemented(format!(
                         "no agate converter for column '{}' (Arrow type {}): {e}",
@@ -714,7 +714,9 @@ pub(crate) fn single_column_batch(batch: &RecordBatch, idx: usize) -> RecordBatc
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::{FixedSizeBinaryArray, Int32Array, StringArray};
+    use arrow::array::{FixedSizeBinaryArray, Int32Array, StringArray, UnionArray};
+    use arrow_buffer::ScalarBuffer;
+    use arrow_schema::UnionFields;
 
     /// The error must name the *offending* column, not merely the Arrow type.
     ///
@@ -723,20 +725,33 @@ mod tests {
     /// plausible-looking message naming the wrong column.
     #[test]
     fn converter_error_names_the_offending_column() {
-        let embedding =
-            FixedSizeBinaryArray::try_from_iter(vec![vec![1u8, 2], vec![3u8, 4]].into_iter())
-                .unwrap();
+        // Arrow casts a union to Utf8 by casting each variant, so a FixedSizeBinary
+        // variant is needed to make the fallback Utf8 cast fail.
+        let child = FixedSizeBinaryArray::try_from_iter([[1u8, 2], [3, 4]].into_iter()).unwrap();
+        let union_fields: UnionFields = [(
+            0,
+            Arc::new(Field::new("a", DataType::FixedSizeBinary(2), true)),
+        )]
+        .into_iter()
+        .collect();
+        let payload = UnionArray::try_new(
+            union_fields,
+            ScalarBuffer::from(vec![0_i8, 0]),
+            None,
+            vec![Arc::new(child)],
+        )
+        .unwrap();
         let schema = Schema::new(vec![
             Field::new("id", DataType::Int32, true),
             Field::new("name", DataType::Utf8, true),
-            Field::new("embedding", embedding.data_type().clone(), true),
+            Field::new("payload", payload.data_type().clone(), true),
         ]);
         let batch = RecordBatch::try_new(
             Arc::new(schema),
             vec![
                 Arc::new(Int32Array::from(vec![1, 2])),
                 Arc::new(StringArray::from(vec!["a", "b"])),
-                Arc::new(embedding),
+                Arc::new(payload),
             ],
         )
         .unwrap();
@@ -744,11 +759,9 @@ mod tests {
         let err = FlatRecordBatch::try_new(Arc::new(batch)).unwrap_err();
         let msg = err.to_string();
 
-        assert_eq!(
-            msg,
-            "Not yet implemented: no agate converter for column 'embedding' \
-             (Arrow type FixedSizeBinary(2)): Cast error: Casting from FixedSizeBinary(2) \
-             to Utf8 not supported"
+        assert!(
+            msg.contains("column 'payload'"),
+            "error must name the offending column, got: {msg}"
         );
         assert!(
             !msg.contains("'id'") && !msg.contains("'name'"),

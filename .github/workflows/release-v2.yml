@@ -15,7 +15,7 @@
 # and serves tarballs straight from the GitHub Release.
 #
 # dbt-core itself, though, is the maturin abi3 extension wheel (CLI +
-# dbtRunner) built from `crates/dbt-sa-python` — see **PyPI publishing** below.
+# dbtRunner) built from `crates/dbt-wheel-oss` — see **PyPI publishing** below.
 #
 # **when?**
 # Manual `workflow_dispatch` only — every release goes through
@@ -57,7 +57,7 @@
 # dbt-core publish step so the sdist's manifest matches the maturin wheel
 # filenames actually sitting at the GitHub Release download URL (the default
 # `py3`/`none` tags are for the binary-CLI wheel, used for the parser publish
-# step instead), and `--runtime-metadata-from crates/dbt-sa-python` so the
+# step instead), and `--runtime-metadata-from crates/dbt-wheel-oss` so the
 # sdist declares those wheels' `requires-python`/dependencies while keeping
 # the root pyproject's descriptive metadata — uv trusts the sdist's PKG-INFO
 # for the former, and the PyPI project page renders from the latter.
@@ -412,7 +412,7 @@ jobs:
 
       # dbt-core is the maturin abi3 extension wheel (CLI + dbtRunner), not a
       # packed binary. abi3-py310 → one cp310-abi3 wheel per platform, valid
-      # on any interpreter >= 3.10 (crates/dbt-sa-python's own requires-python
+      # on any interpreter >= 3.10 (crates/dbt-wheel-oss's own requires-python
       # floor). abi3 does NOT support older interpreters — maturin only
       # *warns* and silently falls back to a version-specific, non-abi3
       # cp3xx-cp3xx wheel if handed one, so `--interpreter` must resolve to
@@ -497,7 +497,7 @@ jobs:
           "$VENV_BIN/python" -m pip install --upgrade pip "maturin>=1.0,<2.0"
 
           if [ -n "$CORE_WHEEL_VERSION" ]; then
-            PYPROJECT=crates/dbt-sa-python/pyproject.toml
+            PYPROJECT=crates/dbt-wheel-oss/pyproject.toml
             sed "s/dynamic = \[\"version\"\]/version = \"$CORE_WHEEL_VERSION\"/" "$PYPROJECT" > "$PYPROJECT.tmp"
             mv "$PYPROJECT.tmp" "$PYPROJECT"
             # Guard against a silent no-op sed (exits 0 either way).
@@ -507,7 +507,7 @@ jobs:
           "$VENV_BIN/maturin" build --release --locked \
             --target "$TARGET" \
             --interpreter "$PY" \
-            -m crates/dbt-sa-python/Cargo.toml \
+            -m crates/dbt-wheel-oss/Cargo.toml \
             --out target/wheels
           ls -la target/wheels/
 
@@ -518,7 +518,7 @@ jobs:
 
       - name: Restore pyproject after dbt-core wheel
         if: ${{ always() && inputs.core_wheel_version != '' }}
-        run: git -c safe.directory="$GITHUB_WORKSPACE" restore -- crates/dbt-sa-python/pyproject.toml
+        run: git -c safe.directory="$GITHUB_WORKSPACE" restore -- crates/dbt-wheel-oss/pyproject.toml
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact@v4
@@ -550,8 +550,8 @@ jobs:
       # `name =` line exists.
       - name: Rename pyproject for oss wheel
         run: |
-          "$MATURIN_PY" -c 'import pathlib; p = pathlib.Path("crates/dbt-sa-python/pyproject.toml"); p.write_text(p.read_text().replace("name = \"dbt-core\"", "name = \"dbt-oss\"", 1))'
-          grep -qx 'name = "dbt-oss"' crates/dbt-sa-python/pyproject.toml
+          "$MATURIN_PY" -c 'import pathlib; p = pathlib.Path("crates/dbt-wheel-oss/pyproject.toml"); p.write_text(p.read_text().replace("name = \"dbt-core\"", "name = \"dbt-oss\"", 1))'
+          grep -qx 'name = "dbt-oss"' crates/dbt-wheel-oss/pyproject.toml
 
       - name: Build maturin wheel (dbt-oss)
         env:
@@ -560,15 +560,15 @@ jobs:
           "$MATURIN_VENV_BIN/maturin" build --release --locked \
             --target "$TARGET" \
             --interpreter "$MATURIN_PY" \
-            -m crates/dbt-sa-python/Cargo.toml \
+            -m crates/dbt-wheel-oss/Cargo.toml \
             --out target/wheels-oss
           ls -la target/wheels-oss/
 
       - name: Restore pyproject name after oss wheel
         if: always()
         run: |
-          "$MATURIN_PY" -c 'import pathlib; p = pathlib.Path("crates/dbt-sa-python/pyproject.toml"); p.write_text(p.read_text().replace("name = \"dbt-oss\"", "name = \"dbt-core\"", 1))'
-          grep -qx 'name = "dbt-core"' crates/dbt-sa-python/pyproject.toml
+          "$MATURIN_PY" -c 'import pathlib; p = pathlib.Path("crates/dbt-wheel-oss/pyproject.toml"); p.write_text(p.read_text().replace("name = \"dbt-oss\"", "name = \"dbt-core\"", 1))'
+          grep -qx 'name = "dbt-core"' crates/dbt-wheel-oss/pyproject.toml
 
       - name: Upload wheel artifact (dbt-oss)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact@v4
@@ -679,7 +679,7 @@ jobs:
 
   # ------------------------------------------------------------------
   # Run the workspace test suite, then the dbt-python crate's pytest suite
-  # (crates/dbt-sa-python) in the same job so both reuse the Rust
+  # (crates/dbt-wheel-oss) in the same job so both reuse the Rust
   # toolchain/sccache/protoc setup instead of paying for it twice. No
   # lint (ruff/mypy) — that's a PR-time check, not a release gate.
   # Parallel to `build` (both fan out from `prepare-release`) and gates
@@ -753,7 +753,7 @@ jobs:
       # Pinned to 3.10 explicitly, same as the `build` job's maturin
       # invocation — this job's whole point is gating `pack` on a build of
       # the actual shipped artifact, so testing against anything other than
-      # the abi3 floor (crates/dbt-sa-python's own requires-python) wouldn't
+      # the abi3 floor (crates/dbt-wheel-oss's own requires-python) wouldn't
       # actually exercise what gets published.
       - name: Setup Python
         uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # actions/setup-python@v6
@@ -762,10 +762,10 @@ jobs:
 
       # Prepending .venv/bin to PATH lets every later step call `maturin`/
       # `pytest` directly instead of the full .venv/bin/... path. This
-      # doesn't require declaring maturin/pytest in crates/dbt-sa-python's own
+      # doesn't require declaring maturin/pytest in crates/dbt-wheel-oss's own
       # pyproject.toml.
       - name: Create venv and install maturin + pytest
-        working-directory: crates/dbt-sa-python
+        working-directory: crates/dbt-wheel-oss
         run: |
           python -m venv .venv
           .venv/bin/python -m pip install --upgrade pip "maturin>=1.0,<2.0" "pytest>=9.1"
@@ -783,11 +783,11 @@ jobs:
       # real artifact can fail here and nowhere else, exercising a code path
       # end users never hit while still gating the release.
       - name: Build extension (maturin develop)
-        working-directory: crates/dbt-sa-python
+        working-directory: crates/dbt-wheel-oss
         run: maturin develop --release
 
       - name: pytest (dbt-python)
-        working-directory: crates/dbt-sa-python
+        working-directory: crates/dbt-wheel-oss
         run: pytest
 
       - name: sccache stats
@@ -1030,7 +1030,7 @@ jobs:
             --environment ${{ inputs.dry_run_with_test_pypi && 'test-pypi' || 'prod' }} \
             --version "$CORE_WHEEL_VERSION" \
             --download-base-url "$BASE_URL" \
-            --runtime-metadata-from crates/dbt-sa-python \
+            --runtime-metadata-from crates/dbt-wheel-oss \
             --python-tag cp310 \
             --abi-tag abi3 \
             --target x86_64-unknown-linux-gnu \
@@ -1094,7 +1094,7 @@ jobs:
             --environment ${{ inputs.dry_run_with_test_pypi && 'test-pypi' || 'prod' }} \
             --version "${{ needs.prepare-release.outputs.version }}" \
             --download-base-url "$BASE_URL" \
-            --runtime-metadata-from crates/dbt-sa-python \
+            --runtime-metadata-from crates/dbt-wheel-oss \
             --python-tag cp310 \
             --abi-tag abi3 \
             --target x86_64-unknown-linux-gnu \

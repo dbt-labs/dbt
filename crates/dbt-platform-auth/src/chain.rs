@@ -74,6 +74,7 @@ pub struct AuthChainBuilder {
     source_application: Option<String>,
     include_interactive: bool,
     account_id: Option<String>,
+    required_scopes: Vec<String>,
     allow_kinds: Option<HashSet<ResolverKind>>,
     deny_kinds: Option<HashSet<ResolverKind>>,
 }
@@ -92,6 +93,7 @@ impl AuthChainBuilder {
             source_application: None,
             include_interactive: false,
             account_id: None,
+            required_scopes: Vec::new(),
             allow_kinds: None,
             deny_kinds: None,
         }
@@ -109,6 +111,13 @@ impl AuthChainBuilder {
     /// resolves whichever session comes first.
     pub fn account_id(mut self, account_id: impl Into<String>) -> Self {
         self.account_id = Some(account_id.into());
+        self
+    }
+
+    /// Fail with [`AuthError::InadequateScopes`] if a cached OAuth session
+    /// lacks any of `scopes`.
+    pub fn require_scopes(mut self, scopes: &[&str]) -> Self {
+        self.required_scopes = scopes.iter().map(|s| (*s).to_owned()).collect();
         self
     }
 
@@ -135,6 +144,7 @@ impl AuthChainBuilder {
         let client_id = std::env::var("DBT_OAUTH_CLIENT_ID").unwrap_or(self.client_id);
         let mut passive = OAuthPassiveResolver::new(&client_id);
         passive.account_id = self.account_id.clone();
+        passive.scopes = self.required_scopes.clone();
         let mut resolvers = vec![
             AuthResolver::EnvVar(EnvVarResolver),
             AuthResolver::OAuthPassive(passive),
@@ -186,6 +196,22 @@ projects:
     token-name: "my-token"
     token-value: "dbtc_abc123"
 "#
+    }
+
+    #[test]
+    fn require_scopes_sets_passive_resolver_scopes() {
+        let chain = AuthChainBuilder::new("client")
+            .require_scopes(&["projects:develop"])
+            .build();
+        let passive = chain
+            .resolvers
+            .iter()
+            .find_map(|r| match r {
+                AuthResolver::OAuthPassive(p) => Some(p),
+                _ => None,
+            })
+            .expect("passive resolver present");
+        assert_eq!(passive.scopes, vec!["projects:develop".to_owned()]);
     }
 
     #[dbt_runtime::test]

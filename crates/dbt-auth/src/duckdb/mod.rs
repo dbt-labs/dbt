@@ -1,8 +1,11 @@
-pub mod init;
+use dbt_adbc::{Backend, database};
 
 use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthMethod, AuthWarningPrinter};
 
-use dbt_adbc::{Backend, database};
+use self::target::Target;
+
+pub mod session_init;
+pub mod target;
 
 pub struct DuckDbAuth {
     backend: Backend,
@@ -38,21 +41,21 @@ impl Auth for DuckDbAuth {
 }
 
 struct DuckDbAuthIR<'a> {
-    target: init::DuckDbTarget<'a>,
+    target: Target<'a>,
     /// Whether the profile sets `path`. The builder gets the `path` option only then.
     set_path: bool,
 }
 
 fn parse_auth(config: &AdapterConfig) -> Result<DuckDbAuthIR<'_>, AuthError> {
     Ok(DuckDbAuthIR {
-        target: init::DuckDbTarget::from_config(config)?,
+        target: Target::from_config(config)?,
         set_path: config.get_string("path").is_some(),
     })
 }
 
 impl AuthArgsIR for DuckDbAuthIR<'_> {
     fn auth_method(&self) -> AuthMethod {
-        use init::DuckDbTarget::*;
+        use Target::*;
         match &self.target {
             Plain { .. } => AuthMethod::NoCredentials,
             MotherduckBrowserLogin { .. } | MotherduckSaasBrowserLogin { .. } => {
@@ -75,11 +78,11 @@ impl AuthArgsIR for DuckDbAuthIR<'_> {
         // The path option from profiles.yml specifies where to store the database file
         if set_path {
             let path = match &target {
-                init::DuckDbTarget::Plain { path } => *path,
-                init::DuckDbTarget::MotherduckBrowserLogin { path, .. }
-                | init::DuckDbTarget::MotherduckTokenAuth { path, .. }
-                | init::DuckDbTarget::MotherduckSaasBrowserLogin { path, .. }
-                | init::DuckDbTarget::MotherduckSaasTokenAuth { path, .. } => path.as_str(),
+                Target::Plain { path } => *path,
+                Target::MotherduckBrowserLogin { path, .. }
+                | Target::MotherduckTokenAuth { path, .. }
+                | Target::MotherduckSaasBrowserLogin { path, .. }
+                | Target::MotherduckSaasTokenAuth { path, .. } => path.as_str(),
             };
             builder
                 .with_named_option("path", path)
@@ -87,20 +90,19 @@ impl AuthArgsIR for DuckDbAuthIR<'_> {
         }
 
         match &target {
-            init::DuckDbTarget::Plain { .. }
-            | init::DuckDbTarget::MotherduckBrowserLogin { .. } => {}
-            init::DuckDbTarget::MotherduckTokenAuth { token, .. } => {
+            Target::Plain { .. } | Target::MotherduckBrowserLogin { .. } => {}
+            Target::MotherduckTokenAuth { token, .. } => {
                 builder
                     .with_named_option("motherduck_token", token.as_str())
                     .map_err(|e| AuthError::Config(e.to_string()))?;
             }
-            init::DuckDbTarget::MotherduckSaasBrowserLogin { .. } => {
+            Target::MotherduckSaasBrowserLogin { .. } => {
                 // this would normally be a SET GLOBAL
                 builder
                     .with_named_option("motherduck_saas_mode", "true")
                     .map_err(|e| AuthError::Config(e.to_string()))?;
             }
-            init::DuckDbTarget::MotherduckSaasTokenAuth { token, .. } => {
+            Target::MotherduckSaasTokenAuth { token, .. } => {
                 builder
                     .with_named_option("motherduck_token", token.as_str())
                     .map_err(|e| AuthError::Config(e.to_string()))?;
