@@ -340,6 +340,23 @@ mod tests {
         assert_configs_equal(&config, &expected_config);
     }
 
+    /// An empty comment turns query comments off, even where a default would
+    /// apply. `query-comment: null` and `query-comment: ''` both arrive here as
+    /// the empty comment.
+    #[test]
+    fn test_query_comment_empty_string() {
+        for adapter_type in [Bigquery, Databricks, Redshift, Snowflake] {
+            let config = QueryCommentConfig::from_query_comment(
+                Some(QueryComment::String(String::new())),
+                adapter_type,
+                true,
+                None,
+            );
+            assert_eq!(config.comment, "");
+            assert_eq!(config.add_comment("select 1", ""), "select 1");
+        }
+    }
+
     #[test]
     fn test_query_comment_object_comment() {
         let config_str = "comment: \"cool comment\"";

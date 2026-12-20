@@ -1,0 +1,7 @@
+kind: Fixes
+body: Turn query comments off when dbt_project.yml sets query-comment to null, as dbt Core does. Only an absent key selects the default comment.
+time: 2026-12-04T06:50:58.213437175-06:00
+custom:
+    author: ashwinkrkumar
+    issue: "17166"
+    project: dbt-core
