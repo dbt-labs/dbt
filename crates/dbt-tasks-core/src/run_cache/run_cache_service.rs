@@ -90,6 +90,7 @@ use dbt_telemetry::{ExecutionPhase, NodeEvaluated, NodeType};
 use crate::run_cache::column_aware::{
     ColumnAwareFields, collect_column_aware_fields, dependency_kinds_by_fqn,
 };
+use crate::run_cache::run_cache_on_run_end;
 use crate::run_cache::run_cache_request::{
     DbtProjectInfo, SeedRunCacheRequestContext, SqlRunCacheRequestContext, build_model_sql_request,
     build_seed_values_request, build_snapshot_sql_request, build_test_sql_request,
@@ -1993,6 +1994,7 @@ pub async fn confirm_run_cache_service_execution(
                     )
                 });
                 // The response request_id is the execution id, which differs from request_id for clones.
+                run_cache_on_run_end::track_confirmed_execution(ctx, node, &response.execution_id);
                 write_state_explain_execution_confirmed(ctx, node, response.execution_id);
             } else {
                 emit_trace_log_message(|| {
@@ -2048,31 +2050,35 @@ pub async fn record_run_cache_service_execution(
         }
     };
 
-    if let Err(err) = client.record_executions(request).await {
-        let unique_id = node.unique_id();
-        match err {
-            RunCacheServiceError::Disabled => {}
-            err if err.is_transient_transport_rpc() => {
-                emit_trace_log_message(|| {
-                    format!(
-                        "dbt State service record transport failed for node {unique_id}: {err}; command remains successful"
-                    )
-                });
-            }
-            err => {
-                emit_warn_log_message(
-                    ErrorCode::StateServiceWarn,
-                    format!(
-                        "dbt State service record failed for node {unique_id}: {err}; command remains successful"
-                    ),
-                );
+    match client.record_executions(request).await {
+        Err(err) => {
+            let unique_id = node.unique_id();
+            match err {
+                RunCacheServiceError::Disabled => {}
+                err if err.is_transient_transport_rpc() => {
+                    emit_trace_log_message(|| {
+                        format!(
+                            "dbt State service record transport failed for node {unique_id}: {err}; command remains successful"
+                        )
+                    });
+                }
+                err => {
+                    emit_warn_log_message(
+                        ErrorCode::StateServiceWarn,
+                        format!(
+                            "dbt State service record failed for node {unique_id}: {err}; command remains successful"
+                        ),
+                    );
+                }
             }
         }
-    } else {
-        let unique_id = node.unique_id();
-        emit_trace_log_message(|| {
-            format!("dbt State service execution recorded for node {unique_id}")
-        });
+        Ok(response) => {
+            let unique_id = node.unique_id();
+            emit_trace_log_message(|| {
+                format!("dbt State service execution recorded for node {unique_id}")
+            });
+            run_cache_on_run_end::track_recorded_execution(ctx, node, &response);
+        }
     }
 }
 
@@ -4364,6 +4370,26 @@ pub async fn refresh_final_last_modified_epoch_for_node(
         .run_cache_metadata
         .invalidate_relation_metadata(&name);
     refresh_last_modified_epoch_for_relation(ctx, &name, relation).await
+}
+
+/// Re-reads the epochs of the given relations from the warehouse in one
+/// batched lookup, first dropping their cached metadata. Missing values are `None`.
+pub(crate) async fn refresh_final_last_modified_epochs(
+    ctx: &TaskRunnerCtx,
+    relations: &BTreeMap<String, Arc<dyn BaseRelation>>,
+) -> FsResult<BTreeMap<String, Option<i64>>> {
+    if relations.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let cache = &ctx.inner.run_cache_ctx.run_cache_metadata;
+    for name in relations.keys() {
+        cache.invalidate_relation_metadata(name);
+    }
+    refresh_last_modified_epochs(ctx, relations, &BTreeMap::new()).await?;
+    Ok(relations
+        .keys()
+        .map(|n| (n.clone(), cache.last_modified_epoch(n).flatten()))
+        .collect())
 }
 
 pub fn clear_stale_missing_last_modified_epoch_for_node(
@@ -10812,6 +10838,7 @@ pub(crate) mod tests {
             RunCacheCtx {
                 run_cache_metadata: Arc::new(RunCacheMetadataCache::new()),
                 run_cache_dev_cloned_nodes: SccHashMap::default(),
+                on_run_end_executions: SccHashMap::default(),
                 run_cache_deferred_fqns: BTreeSet::new(),
                 run_cache_service_requested: true,
                 run_cache_service_config: Some(RunCacheServiceConfig::disabled()),

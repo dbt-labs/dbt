@@ -6,7 +6,9 @@ use std::{
 };
 
 use dbt_schemas_core::dbt_cloud::{DbtCloudConfig, DbtCloudProject};
-pub use resolve::{detect_unlinked_project, resolve_cloud_config};
+pub use resolve::{
+    detect_unlinked_project, resolve_cloud_config, resolve_cloud_config_with_env_reader,
+};
 
 /// Test-only env var honored by [`get_cloud_project_path`] in debug builds.
 /// Set by the test harness to point the loader at a non-existent directory,

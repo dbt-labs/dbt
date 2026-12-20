@@ -3,6 +3,7 @@ mod deps;
 mod load_packages;
 mod load_profiles;
 mod load_vars;
+pub mod managed_profile;
 mod upload_artifact_ingest;
 
 pub mod loader;
@@ -15,7 +16,7 @@ pub use load_packages::{
     is_metadata_file, is_under_macros_or_tests, load_internal_packages, load_packages,
     persist_internal_packages,
 };
-pub use load_profiles::load_profiles;
+pub use load_profiles::{load_profiles, load_profiles_with_managed_resolver};
 pub use load_vars::load_vars;
 pub use loader::{load, load_dbtignore, load_for_clean};
 pub use upload_artifact_ingest::upload_artifacts_ingest_if_enabled;

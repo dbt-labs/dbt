@@ -35,6 +35,7 @@
   {{ drop_relation_if_exists(preexisting_backup_relation) }}
 
   {% set to_drop = [] %}
+  {% set python_staging_relation = none %}
   {% if not temporary %}
     -- if not using a temporary table we will update the temp relation to use a different temp schema ("dbt_temp" by default)
     -- for microbatch with concurrent batches, include batch timestamps in the identifier to avoid collisions
@@ -70,6 +71,10 @@
       {% call statement("pre", language=language) %}
         {{- build_python }}
       {% endcall %}
+      {# py_write_table creates a regular table for the staging relation even when it is meant to be temporary #}
+      {% if temporary %}
+        {% set python_staging_relation = temp_relation %}
+      {% endif %}
     {% endif %}
 
     {% set dest_columns = process_schema_changes(on_schema_change, temp_relation, existing_relation) %}
@@ -105,9 +110,13 @@
 
     {#-- Emit CREATE TEMP TABLE + strategy as ONE multi-statement batch.
          DuckDB does not split on ';', so the entire batch runs in a single execute() call
-         on one connection, ensuring the temp table is visible to the subsequent DML. --#}
-    {% set create_tmp_sql = create_table_as(temporary, temp_relation, compiled_code) %}
-    {% set build_sql = create_tmp_sql ~ ";\n" ~ build_sql %}
+         on one connection, ensuring the temp table is visible to the subsequent DML.
+         A Python model already built the temp relation in the "pre" statement above;
+         its compiled_code is Python, not a query. --#}
+    {% if model['language'] != 'python' %}
+      {% set create_tmp_sql = create_table_as(temporary, temp_relation, compiled_code) %}
+      {% set build_sql = create_tmp_sql ~ ";\n" ~ build_sql %}
+    {% endif %}
 
   {% endif %}
 
@@ -147,6 +156,13 @@
       {% endif %}
       {% do adapter.drop_relation(rel) %}
   {% endfor %}
+  {% if python_staging_relation is not none %}
+    {#-- The relation is unqualified, so drop_relation cannot tell whether it resolves to a DuckLake
+         catalog, which rejects CASCADE. The staging table has no dependents, so a plain drop is enough. --#}
+    {% call statement('drop_python_staging_relation', auto_begin=False) -%}
+      drop table if exists {{ python_staging_relation }}
+    {%- endcall %}
+  {% endif %}
 
   {{ run_hooks(post_hooks, inside_transaction=False) }}
 

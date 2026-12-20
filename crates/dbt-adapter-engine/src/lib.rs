@@ -23,7 +23,6 @@ pub mod map_reduce;
 pub use map_reduce::ConnectionFactory;
 pub use map_reduce::MapReduce;
 
-pub mod need_quotes;
 pub mod noop_connection;
 pub mod query_comment;
 pub mod record_batch;

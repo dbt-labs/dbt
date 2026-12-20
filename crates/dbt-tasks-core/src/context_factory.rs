@@ -150,6 +150,7 @@ pub trait TaskRunnerCtxFactory: Send + Sync + 'static {
             let run_cache_ctx = RunCacheCtx {
                 run_cache_metadata,
                 run_cache_dev_cloned_nodes: SccHashMap::default(),
+                on_run_end_executions: SccHashMap::default(),
                 run_cache_deferred_fqns,
                 run_cache_service_requested: run_cache_service.requested,
                 run_cache_service_config: run_cache_service.config.clone(),

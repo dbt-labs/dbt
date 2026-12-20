@@ -8,11 +8,13 @@ use arrow::compute::{CastOptions, cast_with_options};
 use arrow::datatypes::*;
 use arrow::util::display::FormatOptions;
 use arrow_array::{
-    Array, ArrowPrimitiveType, BooleanArray, FixedSizeListArray, GenericByteArray,
-    GenericByteViewArray, GenericListArray, MapArray, OffsetSizeTrait, StructArray,
+    Array, ArrowPrimitiveType, BooleanArray, DictionaryArray, FixedSizeBinaryArray,
+    FixedSizeListArray, GenericByteArray, GenericByteViewArray, GenericListArray, MapArray,
+    OffsetSizeTrait, StructArray, downcast_dictionary_array,
 };
 use arrow_buffer::i256;
-use arrow_schema::ArrowError;
+use arrow_schema::extension::{ExtensionType as _, Uuid};
+use arrow_schema::{ArrowError, Field};
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
 use minijinja::{Value, value::ValueMap};
@@ -655,6 +657,83 @@ type StringViewArrayConverter = ByteViewArrayConverter<StringViewType>;
 type BinaryViewArrayConverter = ByteViewArrayConverter<BinaryViewType>;
 // }}}
 
+// FixedSizeBinary and UUID {{{
+struct FixedSizeBinaryArrayConverter {
+    array: FixedSizeBinaryArray,
+}
+
+impl FixedSizeBinaryArrayConverter {
+    pub fn new(array: &FixedSizeBinaryArray) -> Self {
+        Self {
+            array: array.clone(),
+        }
+    }
+}
+
+impl ArrayConverter for FixedSizeBinaryArrayConverter {
+    fn to_value(&self, idx: usize) -> Value {
+        if self.array.is_valid(idx) {
+            Value::from(self.array.value(idx))
+        } else {
+            Value::from(())
+        }
+    }
+}
+
+struct UuidArrayConverter {
+    array: FixedSizeBinaryArray,
+}
+
+impl UuidArrayConverter {
+    pub fn new(array: &FixedSizeBinaryArray) -> Self {
+        debug_assert_eq!(array.value_length(), 16);
+        Self {
+            array: array.clone(),
+        }
+    }
+}
+
+impl ArrayConverter for UuidArrayConverter {
+    fn to_value(&self, idx: usize) -> Value {
+        if self.array.is_valid(idx) {
+            let uuid = uuid::Uuid::from_slice(self.array.value(idx))
+                .expect("FixedSizeBinary(16) slice has 16 bytes");
+            let mut buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
+            Value::from(&*uuid.hyphenated().encode_lower(&mut buf))
+        } else {
+            Value::from(())
+        }
+    }
+}
+// }}}
+
+// Dictionary {{{
+struct DictionaryArrayConverter<K: ArrowDictionaryKeyType> {
+    keys: PrimitiveArray<K>,
+    values: Box<dyn ArrayConverter>,
+}
+
+impl<K: ArrowDictionaryKeyType> DictionaryArrayConverter<K> {
+    pub fn try_new(field: &Field, array: &DictionaryArray<K>) -> Result<Self, ArrowError> {
+        let values = make_array_converter(field, array.values().as_ref())?;
+        Ok(Self {
+            keys: array.keys().clone(),
+            values,
+        })
+    }
+}
+
+impl<K: ArrowDictionaryKeyType> ArrayConverter for DictionaryArrayConverter<K> {
+    fn to_value(&self, idx: usize) -> Value {
+        if self.keys.is_valid(idx) {
+            self.values.to_value(self.keys.value(idx).as_usize())
+        } else {
+            Value::from(())
+        }
+    }
+}
+// }}}
+
 // List {{{
 struct GenericListArrayConverter<O: OffsetSizeTrait> {
     offsets: OffsetBuffer<O>,
@@ -663,9 +742,12 @@ struct GenericListArrayConverter<O: OffsetSizeTrait> {
 }
 
 impl<O: OffsetSizeTrait> GenericListArrayConverter<O> {
-    pub fn try_new(list_array: &GenericListArray<O>) -> Result<Self, ArrowError> {
+    pub fn try_new(
+        inner_field: &Field,
+        list_array: &GenericListArray<O>,
+    ) -> Result<Self, ArrowError> {
         let child_array = list_array.values();
-        let child = make_array_converter(child_array.as_ref())?;
+        let child = make_array_converter(inner_field, child_array.as_ref())?;
         Ok(Self {
             offsets: list_array.offsets().clone(),
             child,
@@ -715,10 +797,13 @@ struct FixedSizeListArrayConverter {
 }
 
 impl FixedSizeListArrayConverter {
-    pub fn try_new(list_array: &FixedSizeListArray) -> Result<Self, ArrowError> {
+    pub fn try_new(
+        inner_field: &Field,
+        list_array: &FixedSizeListArray,
+    ) -> Result<Self, ArrowError> {
         // `values()` is already sliced to this array's window, so child positions are
         // relative to it and need no further offset adjustment.
-        let child = make_array_converter(list_array.values().as_ref())?;
+        let child = make_array_converter(inner_field, list_array.values().as_ref())?;
         Ok(Self {
             value_length: list_array.value_length() as usize,
             child,
@@ -765,8 +850,9 @@ struct MapConverter {
 
 impl MapConverter {
     pub fn try_new(array: &MapArray) -> Result<Self, ArrowError> {
-        let keys = make_array_converter(array.keys().as_ref())?;
-        let values = make_array_converter(array.values().as_ref())?;
+        let entry_fields = array.entries().fields();
+        let keys = make_array_converter(&entry_fields[0], array.keys().as_ref())?;
+        let values = make_array_converter(&entry_fields[1], array.values().as_ref())?;
         Ok(Self {
             keys,
             values,
@@ -821,8 +907,8 @@ impl StructConverter {
             "struct field count must match column count"
         );
         let mut field_converters = Vec::with_capacity(array.num_columns());
-        for column in array.columns() {
-            let field_converter = make_array_converter(column.as_ref())?;
+        for (field, column) in array.fields().iter().zip(array.columns()) {
+            let field_converter = make_array_converter(field.as_ref(), column.as_ref())?;
             field_converters.push(field_converter);
         }
         Ok(Self {
@@ -853,7 +939,10 @@ impl ArrayConverter for StructConverter {
 }
 // }}}
 
-pub fn make_array_converter(array: &dyn Array) -> Result<Box<dyn ArrayConverter>, ArrowError> {
+pub fn make_array_converter(
+    field: &Field,
+    array: &dyn Array,
+) -> Result<Box<dyn ArrayConverter>, ArrowError> {
     let converter: Box<dyn ArrayConverter> = match array.data_type() {
         data_type if is_timestamp_bound_type(data_type) => Box::new(
             TimestampBoundConverter::try_new(array.as_fixed_size_list())?,
@@ -904,6 +993,12 @@ pub fn make_array_converter(array: &dyn Array) -> Result<Box<dyn ArrayConverter>
         DataType::Utf8 => Box::new(StringArrayConverter::new(array.as_string())),
         DataType::LargeUtf8 => Box::new(LargeStringArrayConverter::new(array.as_string::<i64>())),
         DataType::Binary => Box::new(BinaryArrayConverter::new(array.as_binary())),
+        DataType::FixedSizeBinary(16) if field.extension_type_name() == Some(Uuid::NAME) => {
+            Box::new(UuidArrayConverter::new(array.as_fixed_size_binary()))
+        }
+        DataType::FixedSizeBinary(_) => Box::new(FixedSizeBinaryArrayConverter::new(
+            array.as_fixed_size_binary(),
+        )),
         DataType::LargeBinary => Box::new(LargeBinaryArrayConverter::new(array.as_binary::<i64>())),
         DataType::Utf8View => Box::new(StringViewArrayConverter::new(array.as_string_view())),
         DataType::BinaryView => Box::new(BinaryViewArrayConverter::new(array.as_binary_view())),
@@ -957,16 +1052,21 @@ pub fn make_array_converter(array: &dyn Array) -> Result<Box<dyn ArrayConverter>
                 maybe_tz.clone(),
             ))
         }
-        DataType::List(_field) => {
-            let converter = ListArrayConverter::try_new(array.as_list::<i32>())?;
+        DataType::Dictionary(_, _) => downcast_dictionary_array!(
+            array => Box::new(DictionaryArrayConverter::try_new(field, array)?),
+            _ => unreachable!("expected dictionary array"),
+        ),
+        DataType::List(inner_field) => {
+            let converter = ListArrayConverter::try_new(inner_field, array.as_list::<i32>())?;
             Box::new(converter)
         }
-        DataType::LargeList(_field) => {
-            let converter = LargeListArrayConverter::try_new(array.as_list::<i64>())?;
+        DataType::LargeList(inner_field) => {
+            let converter = LargeListArrayConverter::try_new(inner_field, array.as_list::<i64>())?;
             Box::new(converter)
         }
-        DataType::FixedSizeList(_field, _size) => {
-            let converter = FixedSizeListArrayConverter::try_new(array.as_fixed_size_list())?;
+        DataType::FixedSizeList(inner_field, _size) => {
+            let converter =
+                FixedSizeListArrayConverter::try_new(inner_field, array.as_fixed_size_list())?;
             Box::new(converter)
         }
         DataType::Map(_field, _is_sorted) => {
@@ -1185,9 +1285,21 @@ mod tests {
     #[test]
     fn timestamp_bounds_reject_invalid_visible_payloads() {
         let invalid = timestamp_bounds("timestamp_ntz", &[Some((0, 1_000_000_000, 0))]);
-        assert!(make_array_converter(&invalid).is_err());
+        assert!(
+            make_array_converter(
+                &Field::new("item", invalid.data_type().clone(), true),
+                &invalid
+            )
+            .is_err()
+        );
         let invalid = timestamp_bounds("timestamp_tz", &[Some((0, 0, 86_400))]);
-        assert!(make_array_converter(&invalid).is_err());
+        assert!(
+            make_array_converter(
+                &Field::new("item", invalid.data_type().clone(), true),
+                &invalid
+            )
+            .is_err()
+        );
         // A NULL wrapper does not expose its placeholder payload.
         let DataType::FixedSizeList(field, 1) = invalid.data_type() else {
             unreachable!()
@@ -1198,13 +1310,22 @@ mod tests {
             Arc::clone(invalid.values()),
             Some(NullBuffer::from(vec![false])),
         );
-        assert!(make_array_converter(&hidden).unwrap().to_value(0).is_none());
+        assert!(
+            make_array_converter(
+                &Field::new("item", hidden.data_type().clone(), true),
+                &hidden
+            )
+            .unwrap()
+            .to_value(0)
+            .is_none()
+        );
     }
 
     const MAX_DECIMAL128: i128 = MAX_DECIMAL128_FOR_EACH_PRECISION[38];
 
     fn arrow_to_values(array: &dyn Array) -> Result<Vec<Value>, ArrowError> {
-        let converter = make_array_converter(array)?;
+        let field = Field::new("item", array.data_type().clone(), true);
+        let converter = make_array_converter(&field, array)?;
         let nrows = array.len();
         let mut values = Vec::with_capacity(nrows);
         for idx in 0..nrows {
@@ -1884,5 +2005,43 @@ mod tests {
         outer.insert(Value::from("k"), Value::from(inner));
 
         assert_eq!(result, vec![Value::from(outer)]);
+    }
+
+    #[test]
+    fn test_fixed_size_binary_and_uuid_converters() {
+        use minijinja::value::ValueKind;
+
+        let uuid_bytes = *uuid::Uuid::from_u128(0x550e8400_e29b_41d4_a716_446655440000).as_bytes();
+        let uuid_array = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+            [
+                Some(uuid_bytes.as_slice()),
+                None,
+                Some([0u8; 16].as_slice()),
+            ]
+            .into_iter(),
+            16,
+        )
+        .unwrap();
+        let uuid_field =
+            Field::new("id", DataType::FixedSizeBinary(16), true).with_extension_type(Uuid);
+
+        let uuid_conv = make_array_converter(&uuid_field, &uuid_array).unwrap();
+        assert_eq!(
+            uuid_conv.to_value(0),
+            Value::from("550e8400-e29b-41d4-a716-446655440000")
+        );
+        assert!(uuid_conv.to_value(1).is_none());
+        assert_eq!(
+            uuid_conv.to_value(2),
+            Value::from("00000000-0000-0000-0000-000000000000")
+        );
+
+        // Without the `arrow.uuid` extension, FixedSizeBinary(16) remains raw bytes.
+        let plain_field = Field::new("raw", DataType::FixedSizeBinary(16), true);
+        let plain_conv = make_array_converter(&plain_field, &uuid_array).unwrap();
+        let raw_val = plain_conv.to_value(0);
+        assert_eq!(raw_val.kind(), ValueKind::Bytes);
+        assert_eq!(raw_val.as_bytes(), Some(uuid_bytes.as_slice()));
+        assert!(plain_conv.to_value(1).is_none());
     }
 }

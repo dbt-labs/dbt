@@ -2825,8 +2825,7 @@ fn render_unit_test(
         ctx.inner.arg.io.in_dir.as_path(),
         ctx.inner.arg.io.out_dir.as_path(),
     );
-    let new_macro_span_name = format!("{}.macro_spans.json", node.__common_attr__.name);
-    let absolute_path_macro_span = absolute_path_unit_test.with_file_name(&new_macro_span_name);
+    let absolute_path_macro_span = absolute_path_unit_test.with_extension("macro_spans.json");
     let relative_path_unit_test = absolute_path_unit_test
         .strip_prefix(&ctx.inner.arg.io.out_dir)
         .map(Path::to_path_buf)

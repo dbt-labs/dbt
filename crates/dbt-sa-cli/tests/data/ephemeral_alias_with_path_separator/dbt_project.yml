@@ -1,0 +1,8 @@
+name: 'ephemeral_alias_with_path_separator'
+
+config-version: 2
+version: '0.1'
+
+profile: 'ephemeral_alias_with_path_separator'
+
+model-paths: ["models"]

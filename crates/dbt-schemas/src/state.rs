@@ -244,6 +244,10 @@ pub struct ProfileAdapter {
     /// Several connections may be declared but only this one is reachable; profile
     /// load warns about the rest.
     pub default_connection: usize,
+    /// Authenticate this adapter with remotely supplied credentials instead of
+    /// the config's own. Never read from `profiles.yml`.
+    #[serde(default)]
+    pub use_remote_credentials: bool,
 }
 
 impl ProfileAdapter {
@@ -256,6 +260,7 @@ impl ProfileAdapter {
                 config,
             }],
             default_connection: 0,
+            use_remote_credentials: false,
         }
     }
 
@@ -324,6 +329,19 @@ impl DbtProfile {
     /// The adapter a node's `+adapter` config selects, if the target declares it.
     pub fn adapter(&self, adapter_type: AdapterType) -> Option<&DbConfig> {
         self.adapters.get(&adapter_type).map(ProfileAdapter::config)
+    }
+
+    /// Whether the profile's Lake Compute output writes through MDLS, which is
+    /// when its `default_catalog` is `mdls`.
+    /// TODO: This should be something computed on the node, instead of at runtime like this.
+    pub fn lake_compute_uses_mdls(&self) -> bool {
+        match self.adapter(AdapterType::LakeCompute) {
+            Some(DbConfig::LakeCompute(config)) => config
+                .default_catalog
+                .as_deref()
+                .is_some_and(|default_catalog| default_catalog.eq_ignore_ascii_case("mdls")),
+            _ => false,
+        }
     }
 
     /// Whether the adapter map upholds the invariants [`Self::default_db_config`] relies
@@ -1641,6 +1659,38 @@ mod dbt_profile_adapter_tests {
 
     fn one(config: DbConfig) -> (AdapterType, ProfileAdapter) {
         (config.adapter_type(), ProfileAdapter::single(config))
+    }
+
+    fn lake_compute_profile(lake_compute_yaml: &str) -> DbtProfile {
+        let config: LakeComputeConfig =
+            dbt_yaml::from_str(lake_compute_yaml).expect("lake compute config should parse");
+        profile(
+            IndexMap::from([
+                one(snowflake()),
+                one(DbConfig::LakeCompute(Box::new(config))),
+            ]),
+            AdapterType::Snowflake,
+        )
+    }
+
+    #[test]
+    fn default_catalog_mdls_uses_mdls() {
+        assert!(lake_compute_profile("default_catalog: mdls").lake_compute_uses_mdls());
+    }
+
+    #[test]
+    fn other_default_catalogs_do_not_use_mdls() {
+        for yaml in ["default_catalog: horizon", "default_catalog: my_catalog"] {
+            assert!(
+                !lake_compute_profile(yaml).lake_compute_uses_mdls(),
+                "{yaml}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_omitted_default_catalog_does_not_use_mdls() {
+        assert!(!lake_compute_profile("method: token").lake_compute_uses_mdls());
     }
 
     #[test]

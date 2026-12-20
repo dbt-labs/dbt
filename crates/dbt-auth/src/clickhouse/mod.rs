@@ -23,8 +23,14 @@ enum ClickHouseAuthType<'a> {
     },
 }
 
+struct ClickHouseConnArgs<'a> {
+    /// The `clickhouse.setting.*` options, in the order they are written.
+    pub settings: Vec<(&'a str, Cow<'a, str>)>,
+}
+
 struct ClickHouseAuthIR<'a> {
     pub auth: ClickHouseAuthType<'a>,
+    pub conn: ClickHouseConnArgs<'a>,
 }
 
 impl<'a> AuthArgsIR for ClickHouseAuthIR<'a> {
@@ -54,6 +60,15 @@ impl<'a> AuthArgsIR for ClickHouseAuthIR<'a> {
                 builder.with_password(password.as_ref());
             }
         }
+
+        let ClickHouseConnArgs { settings } = self.conn;
+        for (name, value) in settings {
+            builder.with_named_option(clickhouse::setting_key(name), value.as_ref())?;
+        }
+        builder.with_named_option(
+            clickhouse::PRODUCT_INFO,
+            format!("{APP_NAME}/{}", env!("CARGO_PKG_VERSION")),
+        )?;
 
         Ok(builder)
     }
@@ -90,6 +105,45 @@ fn parse_auth<'a>(
     })
 }
 
+/// Mirrors dbclient.py `_conn_settings` as Database-level `clickhouse.setting.*`
+/// options: profile `custom_settings` first, then setdefault-style defaults.
+/// Divergence: no `session_id` — the driver generates one per connection.
+fn parse_connection_args<'a>(
+    config: &'a AdapterConfig,
+) -> Result<ClickHouseConnArgs<'a>, AuthError> {
+    let mut settings: Vec<(&'a str, Cow<'a, str>)> = Vec::new();
+    if let Some(custom) = config.get("custom_settings") {
+        let YmlValue::Mapping(custom, _) = custom else {
+            return Err(AuthError::config("custom_settings must be a map"));
+        };
+        for (name, value) in custom {
+            let Some(name) = name.as_str() else {
+                return Err(AuthError::config("custom_settings keys must be strings"));
+            };
+            settings.push((name, yml_value_to_string(value)));
+        }
+    }
+    let mut setdefault = |name: &'static str, value: &'static str| {
+        if !settings.iter().any(|(existing, _)| *existing == name) {
+            settings.push((name, Cow::Borrowed(value)));
+        }
+    };
+    let database_engine = config.get_str("database_engine").unwrap_or("");
+    let cluster_mode = bool_flag(config, "cluster_mode");
+    if cluster_mode || database_engine == "Replicated" {
+        setdefault("database_replicated_enforce_synchronous_settings", "1");
+        setdefault("insert_quorum", "auto");
+    }
+    if database_engine == "Shared" {
+        setdefault("select_sequential_consistency", "1");
+    }
+    setdefault("mutations_sync", "3");
+    setdefault("lightweight_deletes_sync", "3");
+    setdefault("alter_sync", "3");
+    setdefault("insert_distributed_sync", "1");
+    Ok(ClickHouseConnArgs { settings })
+}
+
 pub struct ClickHouseAuth {
     pub warning_printer: Box<dyn AuthWarningPrinter>,
 }
@@ -110,59 +164,12 @@ impl Auth for ClickHouseAuth {
         config: &'a AdapterConfig,
     ) -> Result<Box<dyn AuthArgsIR + 'a>, AuthError> {
         let auth = parse_auth(config, self.warning_printer.as_ref())?;
-        Ok(Box::new(ClickHouseAuthIR { auth }))
+        let conn = parse_connection_args(config)?;
+        Ok(Box::new(ClickHouseAuthIR { auth, conn }))
     }
 
     fn warning_printer(&self) -> &dyn AuthWarningPrinter {
         self.warning_printer.as_ref()
-    }
-
-    /// Mirrors dbclient.py `_conn_settings` as Database-level `clickhouse.setting.*`
-    /// options: profile `custom_settings` first, then setdefault-style defaults.
-    /// Divergence: no `session_id` — the driver generates one per connection.
-    fn apply_connection_args(
-        &self,
-        config: &AdapterConfig,
-        mut builder: DatabaseBuilder,
-    ) -> Result<DatabaseBuilder, AuthError> {
-        let mut settings: Vec<(String, String)> = Vec::new();
-        if let Some(custom) = config.get("custom_settings") {
-            let YmlValue::Mapping(custom, _) = custom else {
-                return Err(AuthError::config("custom_settings must be a map"));
-            };
-            for (name, value) in custom {
-                let Some(name) = name.as_str() else {
-                    return Err(AuthError::config("custom_settings keys must be strings"));
-                };
-                settings.push((name.to_string(), yml_value_to_string(value).into_owned()));
-            }
-        }
-        let mut setdefault = |name: &str, value: &str| {
-            if !settings.iter().any(|(existing, _)| existing == name) {
-                settings.push((name.to_string(), value.to_string()));
-            }
-        };
-        let database_engine = config.get_str("database_engine").unwrap_or("");
-        let cluster_mode = bool_flag(config, "cluster_mode");
-        if cluster_mode || database_engine == "Replicated" {
-            setdefault("database_replicated_enforce_synchronous_settings", "1");
-            setdefault("insert_quorum", "auto");
-        }
-        if database_engine == "Shared" {
-            setdefault("select_sequential_consistency", "1");
-        }
-        setdefault("mutations_sync", "3");
-        setdefault("lightweight_deletes_sync", "3");
-        setdefault("alter_sync", "3");
-        setdefault("insert_distributed_sync", "1");
-        for (name, value) in settings {
-            builder.with_named_option(clickhouse::setting_key(&name), value)?;
-        }
-        builder.with_named_option(
-            clickhouse::PRODUCT_INFO,
-            format!("{APP_NAME}/{}", env!("CARGO_PKG_VERSION")),
-        )?;
-        Ok(builder)
     }
 }
 

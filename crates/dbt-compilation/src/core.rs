@@ -29,6 +29,7 @@ use dbt_loader::{
     args::{IoArgs, LoadArgs},
     load,
     loader_hooks::LoaderHooks,
+    managed_profile::ManagedProfileResolver,
 };
 use dbt_metadata::incremental_resolve::{
     PreviousResolvedState, add_all_unchanged_nodes, drop_all_unchanged_nodes,
@@ -87,6 +88,7 @@ async fn load_phase(
     token: &CancellationToken,
     loader_hooks: Arc<dyn LoaderHooks>,
     private_package_resolver: Arc<dyn PrivatePackageResolver>,
+    managed_profile_resolver: Arc<dyn ManagedProfileResolver>,
     jinja_factory: Arc<dyn JinjaFactory>,
 ) -> FsResult<DbtLoadedProject> {
     // Set previous state for incremental compilation if provided
@@ -105,6 +107,7 @@ async fn load_phase(
         token,
         loader_hooks,
         private_package_resolver,
+        managed_profile_resolver,
     )
     .await?;
 
@@ -440,6 +443,7 @@ impl DbtLoadedProject {
         token: &CancellationToken,
         loader_hooks: Arc<dyn LoaderHooks>,
         private_package_resolver: Arc<dyn PrivatePackageResolver>,
+        managed_profile_resolver: Arc<dyn ManagedProfileResolver>,
         jinja_factory: Arc<dyn JinjaFactory>,
     ) -> FsResult<DbtLoadedProject> {
         load_phase(
@@ -453,6 +457,7 @@ impl DbtLoadedProject {
             token,
             loader_hooks,
             private_package_resolver,
+            managed_profile_resolver,
             jinja_factory,
         )
         .await
@@ -617,6 +622,13 @@ impl DbtLoadedProject {
             .iter()
             .map(|(adapter_type, adapter)| (*adapter_type, adapter.config().clone()))
             .collect();
+        let remote_credentials: Vec<AdapterType> = resolved_state
+            .dbt_profile
+            .adapters
+            .iter()
+            .filter(|(_, adapter)| adapter.use_remote_credentials)
+            .map(|(adapter_type, _)| *adapter_type)
+            .collect();
         let declared: Vec<AdapterType> = configs.iter().map(|(t, _)| *t).collect();
         let default_adapter = resolved_state.dbt_profile.default_adapter;
 
@@ -666,6 +678,8 @@ impl DbtLoadedProject {
                     "could not read the '{adapter_type}' connection: {e}"
                 )
             })?;
+            let db_config = AdapterConfig::new(db_config)
+                .with_remote_credentials(remote_credentials.contains(&adapter_type));
             let quoting =
                 resolve_package_quoting(authored_quoting.get(&adapter_type).copied(), adapter_type)
                     .try_into()?;
@@ -740,7 +754,7 @@ impl DbtLoadedProject {
     fn build_adapter(
         &self,
         adapter_type: AdapterType,
-        db_config: dbt_yaml::Mapping,
+        db_config: AdapterConfig,
         replay_mode: Option<ReplayMode>,
         flags: Arc<Flags>,
         schema_store: Option<Arc<dyn SchemaStoreTrait>>,
@@ -870,7 +884,7 @@ impl DbtLoadedProject {
     pub fn init_base_adapter(
         &self,
         adapter_type: AdapterType,
-        config_as_mapping: dbt_yaml::Mapping,
+        config: AdapterConfig,
         replay_mode: Option<ReplayMode>,
         token: CancellationToken,
     ) -> FsResult<Arc<Adapter>> {
@@ -878,7 +892,7 @@ impl DbtLoadedProject {
 
         self.adapter_factory.create_adapter(
             adapter_type,
-            config_as_mapping,
+            config,
             type_ops_factory,
             replay_mode,
             BTreeMap::new(),

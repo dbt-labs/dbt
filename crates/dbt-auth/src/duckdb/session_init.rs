@@ -1,4 +1,4 @@
-//! Generates DuckDB initialization SQL from an [`AdapterConfig`].
+//! Generates DuckDB session setup SQL from an [`AdapterConfig`].
 //!
 //! Produces statements in the same order as upstream dbt-duckdb:
 //! 1. `INSTALL` + `LOAD` for each extension (including auto-injected `motherduck`)
@@ -7,192 +7,13 @@
 //! 4. `SET` for each setting
 //! 5. `ATTACH IF NOT EXISTS` for each attachment
 //!
-//! FIXME: this module has nothing to do with authentication — it is DuckDB session
-//! setup logic that ended up here because `dbt-auth` was the first crate that needed
-//! it. `dbt-index` depends on `dbt-auth` solely to reach this function. It should
-//! move to `dbt-adapter` or a small shared crate, but that requires untangling the
-//! `dbt-index` → `dbt-adapter` dependency graph first.
-
-use std::borrow::Cow;
+//! FIXME: this is session setup, not authentication. It belongs with the
+//! connection setup of the adapter engine. It stays in `dbt-auth` because some
+//! callers that open DuckDB connections do not depend on the adapter crates.
 
 use crate::AuthError;
 use crate::config::{AdapterConfig, YmlValue};
-
-pub enum DuckDbTarget<'a> {
-    // COPY from local files.
-    Plain { path: &'a str },
-    // COPY from local files.
-    MotherduckBrowserLogin { path: String },
-    // COPY from local files.
-    MotherduckTokenAuth { path: String, token: String },
-    // No COPY from files. Seeds load by in-memory insert. Python models disabled.
-    MotherduckSaasBrowserLogin { path: String },
-    // No COPY from files. Seeds load by in-memory insert. Python models disabled.
-    MotherduckSaasTokenAuth { path: String, token: String },
-}
-
-fn is_motherduck(path: &str) -> bool {
-    path.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("md:"))
-        || path
-            .get(..11)
-            .is_some_and(|p| p.eq_ignore_ascii_case("motherduck:"))
-}
-
-fn parse_query(query: &str) -> impl Iterator<Item = (Cow<'_, str>, Cow<'_, str>)> {
-    url::form_urlencoded::parse(query.as_bytes())
-}
-
-impl<'a> DuckDbTarget<'a> {
-    pub fn from_config(config: &'a AdapterConfig) -> Result<Self, AuthError> {
-        let raw = config
-            .get("path")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        let settings = Settings::from_config(config)?;
-        let attachments = Attachments::from_config(config)?;
-        if std::iter::once(&raw)
-            .chain(attachments.paths.iter())
-            .any(|p| is_motherduck(p))
-        {
-            let path = Self::attach_path(raw);
-
-            // https://github.com/duckdb/dbt-duckdb/blob/67b43f1f86ef6b4252b184ebeb00b750a7e9a513/dbt/adapters/duckdb/credentials.py#L339
-            let derived = match Self::database_name(raw) {
-                name if name.is_empty() => "my_db".to_owned(),
-                name => name,
-            };
-            match config.get("database").and_then(|v| v.as_str()) {
-                None | Some("") => {}
-                Some(requested) if requested == derived => {}
-                Some(_) => {
-                    return Err(AuthError::config(format!(
-                        "Inconsistency detected between 'path' and 'database' fields in profile; \
-                             the 'database' property must be set to '{derived}' to match the 'path'"
-                    )));
-                }
-            }
-
-            let target = if settings.is_saas_mode() {
-                match Self::resolve_token(raw, config) {
-                    Some(token) => DuckDbTarget::MotherduckSaasTokenAuth { path, token },
-                    None => DuckDbTarget::MotherduckSaasBrowserLogin { path },
-                }
-            } else {
-                match Self::resolve_token(raw, config) {
-                    Some(token) => DuckDbTarget::MotherduckTokenAuth { path, token },
-                    None => DuckDbTarget::MotherduckBrowserLogin { path },
-                }
-            };
-            Ok(target)
-        } else {
-            // Matches upstream dbt-duckdb: `database:` for a local/in-memory
-            // connection must match the name DuckDB derives from `path`, else
-            // it's a hard config error (no aliasing on the primary connection).
-            {
-                if settings.is_saas_mode() {
-                    return Err(AuthError::config(
-                        "settings: motherduck_saas_mode requires a MotherDuck path (md: or motherduck:)",
-                    ));
-                }
-                let path = match raw {
-                    "" | ":memory:" => ":memory:",
-                    _ => raw,
-                };
-                // `ducklake:` is a transparent prefix over the real path for
-                // database-name derivation purposes (matches upstream).
-                let derivation_path = path.strip_prefix("ducklake:").unwrap_or(path);
-                let base = derivation_path
-                    .rsplit(['/', '\\'])
-                    .next()
-                    .unwrap_or(derivation_path);
-                let derived = if derivation_path == ":memory:" {
-                    "memory"
-                } else {
-                    match base.rsplit_once('.') {
-                        Some((stem, _)) if !stem.is_empty() => stem,
-                        _ => base,
-                    }
-                };
-
-                match config.get("database").and_then(|v| v.as_str()) {
-                    None | Some("") => Ok(DuckDbTarget::Plain { path }),
-                    Some(requested) if requested == derived => Ok(DuckDbTarget::Plain { path }),
-                    Some(requested) if requested.eq_ignore_ascii_case("main") => {
-                        Err(AuthError::config(
-                            "database: 'main' is invalid. 'main' is DuckDB's reserved default database name"
-                                .to_owned(),
-                        ))
-                    }
-                    Some(_) => Err(AuthError::config(format!(
-                        "Inconsistency detected between 'path' and 'database' fields in profile; \
-                         the 'database' property must be set to '{derived}' to match the 'path'"
-                    ))),
-                }
-            }
-        }
-    }
-
-    // FIXME: token hierarchy is missing parts of the Python adapter (plugins/motherduck.py):
-    // - token in attachment path query strings (Python reads these for attach-only MotherDuck)
-    // - token in `plugins[].config` (Python passes MD keys from plugin config)
-    // - bare `token` / `TOKEN` keys (Python's get_md_config_settings accepts them)
-    // - `settings:` token is applied per cursor in Python; here it is set on the init connection
-    fn resolve_token(path: &str, config: &AdapterConfig) -> Option<String> {
-        if let Some(token) = config
-            .get("settings")
-            .and_then(|v| match v {
-                YmlValue::Mapping(map, _) => map.get("motherduck_token"),
-                _ => None,
-            })
-            .and_then(|v| v.as_str())
-        {
-            if !token.is_empty() {
-                return Some(token.to_owned());
-            }
-        }
-
-        let from_path = path.split_once('?').and_then(|(_, query)| {
-            parse_query(query).find_map(|(key, value)| {
-                (key == "motherduck_token" && !value.is_empty()).then(|| value.into_owned())
-            })
-        });
-        from_path.or_else(|| std::env::var("MOTHERDUCK_TOKEN").ok())
-    }
-
-    /// Derive a database name from a MotherDuck path.
-    fn database_name(path: &str) -> String {
-        let stripped = if let Some(rest) = path.strip_prefix("motherduck:").or_else(|| {
-            let lower = path.to_lowercase();
-            if lower.starts_with("motherduck:") {
-                Some(&path["motherduck:".len()..])
-            } else {
-                None
-            }
-        }) {
-            rest
-        } else if let Some(rest) = path.strip_prefix("md:").or_else(|| {
-            let lower = path.to_lowercase();
-            if lower.starts_with("md:") {
-                Some(&path["md:".len()..])
-            } else {
-                None
-            }
-        }) {
-            rest
-        } else {
-            path
-        };
-
-        stripped.split('?').next().unwrap_or("").to_owned()
-    }
-
-    /// Strip URL query parameters from a MotherDuck attach path.
-    fn attach_path(path: &str) -> String {
-        path.split_once('?')
-            .map(|(base, _)| base.to_owned())
-            .unwrap_or_else(|| path.to_owned())
-    }
-}
+use crate::duckdb::target::Target;
 
 /// One parsed `extensions:` entry: a bare name (`httpfs`) or a map with a
 /// required `name` and an optional repository to install from
@@ -282,7 +103,7 @@ impl<'a> Extensions<'a> {
 
     /// Same as [`Self::render`], with `motherduck` auto-injected if absent.
     /// `install` is false under SaaS, where file access is locked at open and only `LOAD` can run.
-    fn render_with_motherduck(&self, target: &DuckDbTarget<'_>) -> Vec<String> {
+    fn render_with_motherduck(&self, target: &Target<'_>) -> Vec<String> {
         let has_motherduck = self
             .items
             .iter()
@@ -299,8 +120,7 @@ impl<'a> Extensions<'a> {
         // not verified there.
         let saas = matches!(
             target,
-            DuckDbTarget::MotherduckSaasBrowserLogin { .. }
-                | DuckDbTarget::MotherduckSaasTokenAuth { .. }
+            Target::MotherduckSaasBrowserLogin { .. } | Target::MotherduckSaasTokenAuth { .. }
         );
 
         let mut out = Vec::with_capacity(items.len() * 2);
@@ -428,7 +248,7 @@ impl Settings<'_> {
         self.keys.iter().zip(self.values.iter())
     }
 
-    fn is_saas_mode(&self) -> bool {
+    pub(super) fn is_saas_mode(&self) -> bool {
         self.settings().any(|(key, value)| {
             key == "motherduck_saas_mode"
                 && (value.as_bool() == Some(true) || value.as_str() == Some("true"))
@@ -520,15 +340,15 @@ const ATTACHMENT_FIELDS: &[&str] = &["path", "alias", "type", "read_only", "is_d
 /// If any attachment is `md:` / `motherduck:` prefixed, the `motherduck` extension is
 /// auto-loaded and the profile is treated as a MotherDuck setup, even when the main
 /// path was not intended to be MotherDuck.
-struct Attachments<'a> {
-    paths: Vec<&'a str>,
+pub(super) struct Attachments<'a> {
+    pub(super) paths: Vec<&'a str>,
     aliases: Vec<Option<String>>,
     db_types: Vec<Option<String>>,
     read_onlys: Vec<bool>,
 }
 
 impl<'a> Attachments<'a> {
-    fn from_config(config: &'a AdapterConfig) -> Result<Self, AuthError> {
+    pub(super) fn from_config(config: &'a AdapterConfig) -> Result<Self, AuthError> {
         match config.get("attach") {
             Some(YmlValue::Sequence(seq, _)) => {
                 let mut paths = Vec::with_capacity(seq.len());
@@ -644,7 +464,7 @@ pub fn motherduck_saas_mode_query() -> &'static str {
 /// When the path is a MotherDuck connection (`md:` / `motherduck:`), the
 /// `motherduck` extension is auto-installed/loaded and the token is injected.
 pub fn generate_duckdb_init_sql(config: &AdapterConfig) -> Result<Vec<String>, AuthError> {
-    let target = DuckDbTarget::from_config(config)?;
+    let target = Target::from_config(config)?;
     let extensions = Extensions::from_config(config)?;
     let secrets = Secrets::from_config(config)?;
     let settings = Settings::from_config(config)?;
@@ -652,7 +472,7 @@ pub fn generate_duckdb_init_sql(config: &AdapterConfig) -> Result<Vec<String>, A
 
     let mut out = Vec::new();
     out.extend(match target {
-        DuckDbTarget::Plain { .. } => extensions.render(),
+        Target::Plain { .. } => extensions.render(),
         _ => extensions.render_with_motherduck(&target),
     });
     out.extend(secrets.render());
@@ -1660,30 +1480,6 @@ settings:
     }
 
     #[test]
-    fn test_database_name() {
-        assert_eq!(DuckDbTarget::database_name("md:my_db"), "my_db");
-        assert_eq!(DuckDbTarget::database_name("md:"), "");
-        assert_eq!(DuckDbTarget::database_name("motherduck:sales"), "sales");
-        assert_eq!(
-            DuckDbTarget::database_name("md:my_db?motherduck_token=tok123"),
-            "my_db"
-        );
-    }
-
-    #[test]
-    fn test_attach_path_strips_query() {
-        assert_eq!(
-            DuckDbTarget::attach_path("md:my_db?motherduck_token=tok"),
-            "md:my_db"
-        );
-        assert_eq!(
-            DuckDbTarget::attach_path("motherduck:sales?user=1"),
-            "motherduck:sales"
-        );
-        assert_eq!(DuckDbTarget::attach_path("md:plain"), "md:plain");
-    }
-
-    #[test]
     fn test_motherduck_auto_extension() {
         let config = config_from_yaml(
             r#"
@@ -1724,68 +1520,6 @@ settings:
         assert!(
             !stmts.iter().any(|s| s.starts_with("SET motherduck_token")),
             "motherduck_token should not be emitted for local DuckDB paths"
-        );
-    }
-
-    #[test]
-    fn test_resolve_motherduck_token_from_settings() {
-        let config = config_from_yaml(
-            r#"
-path: "md:my_db"
-settings:
-  motherduck_token: "my_secret_token"
-"#,
-        );
-        assert_eq!(
-            DuckDbTarget::resolve_token(
-                config
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default(),
-                &config
-            ),
-            Some("my_secret_token".to_owned())
-        );
-    }
-
-    #[test]
-    fn test_resolve_motherduck_token_from_path_query() {
-        let config = config_from_yaml(
-            r#"
-path: "md:my_db?motherduck_token=tok_from_path"
-"#,
-        );
-        assert_eq!(
-            DuckDbTarget::resolve_token(
-                config
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default(),
-                &config
-            ),
-            Some("tok_from_path".to_owned())
-        );
-    }
-
-    #[test]
-    fn test_resolve_motherduck_token_settings_wins() {
-        // When token is in both settings and path, settings wins
-        let config = config_from_yaml(
-            r#"
-path: "md:my_db?motherduck_token=tok_from_path"
-settings:
-  motherduck_token: "tok_from_settings"
-"#,
-        );
-        assert_eq!(
-            DuckDbTarget::resolve_token(
-                config
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default(),
-                &config
-            ),
-            Some("tok_from_settings".to_owned())
         );
     }
 
@@ -1841,53 +1575,6 @@ settings:
             stmts[0].starts_with("SET my_map = '"),
             "expected quoted fallback literal: {}",
             stmts[0]
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // Empty token in settings falls through to other sources
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn test_empty_settings_token_falls_through_to_path_query() {
-        let config = config_from_yaml(
-            r#"
-path: "md:my_db?motherduck_token=tok_from_path"
-settings:
-  motherduck_token: ""
-"#,
-        );
-        // Empty settings token should be skipped; path query should win
-        assert_eq!(
-            DuckDbTarget::resolve_token(
-                config
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default(),
-                &config
-            ),
-            Some("tok_from_path".to_owned())
-        );
-    }
-
-    #[test]
-    fn test_empty_settings_token_with_no_other_source_returns_none() {
-        let config = config_from_yaml(
-            r#"
-path: "md:my_db"
-settings:
-  motherduck_token: ""
-"#,
-        );
-        assert_eq!(
-            DuckDbTarget::resolve_token(
-                config
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default(),
-                &config
-            ),
-            None
         );
     }
 
@@ -2063,21 +1750,6 @@ settings:
 "#,
         );
         assert!(generate_duckdb_init_sql(&config).is_ok());
-    }
-
-    #[test]
-    fn test_parse_query_cases() {
-        assert_eq!(parse_query("").count(), 0);
-
-        let encoded: Vec<_> = parse_query("motherduck_token=ab%2Bc+d%3D").collect();
-        assert_eq!(encoded.len(), 1);
-        assert_eq!(encoded[0].0, "motherduck_token");
-        assert_eq!(encoded[0].1, "ab+c d=");
-
-        let decoded: Vec<_> = parse_query("motherduck_token=abc123").collect();
-        assert_eq!(decoded.len(), 1);
-        assert_eq!(decoded[0].1, "abc123");
-        assert!(matches!(decoded[0].1, Cow::Borrowed(_)));
     }
 
     #[test]

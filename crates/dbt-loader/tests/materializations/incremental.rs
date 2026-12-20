@@ -17,6 +17,7 @@ fn incremental_macro_name(adapter_type: AdapterType) -> &'static str {
     match adapter_type {
         AdapterType::Databricks => "materialization_incremental_databricks",
         AdapterType::Bigquery => "materialization_incremental_bigquery",
+        AdapterType::DuckDB => "materialization_incremental_duckdb",
         other => panic!("unsupported adapter for incremental materialization test: {other:?}"),
     }
 }
@@ -688,6 +689,126 @@ mod bigquery {
 
         let sql = main_create_sql(&harness);
         assert!(sql.contains("create or replace table"), "{sql}");
+    }
+}
+
+mod duckdb {
+    use std::sync::Mutex;
+
+    use super::*;
+    const ADAPTER: AdapterType = AdapterType::DuckDB;
+    const PYTHON_MODEL: &str = "def model(dbt, session):\n    return dbt.ref('source')";
+    const STAGING: &str = r#""my_incr__dbt_tmp_test""#;
+
+    /// Renders an incremental run of a Python model whose table exists. Returns the
+    /// harness and the code that reached `submit_python_job`.
+    fn render_python_incremental_run() -> (MacroTestHarness, Vec<String>) {
+        let mut harness = MacroTestHarness::for_adapter(ADAPTER)
+            .load_all_macros()
+            .with_stub_functions()
+            .build()
+            .expect("harness should build");
+
+        let submitted = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&submitted);
+        harness.env_mut().env.add_function(
+            "submit_python_job",
+            move |_model: Value, compiled_code: String| {
+                recorded.lock().unwrap().push(compiled_code);
+                Ok(Value::from_serialize(BTreeMap::from([("code", "OK")])))
+            },
+        );
+
+        let existing = harness.relation("dev", "main", "my_incr", Some(RelationType::Table));
+        let mock = harness.mock();
+        // Only the model's table exists: no intermediate or backup relation is left over.
+        mock.on("get_relation", move |args| {
+            let identifier = args
+                .last()
+                .and_then(|kwargs| kwargs.get_attr("identifier").ok());
+            Ok(match identifier.as_ref().and_then(|v| v.as_str()) {
+                Some("my_incr") => RelationObject::new(Arc::clone(&existing)).into_value(),
+                _ => Value::from(()),
+            })
+        });
+        mock.on("has_feature", |args| {
+            let feature = args.first().and_then(|v| v.as_str());
+            Ok(Value::from(feature == Some("transactions")))
+        });
+        mock.on("generate_unique_temporary_table_suffix", |_| {
+            Ok(Value::from("__dbt_tmp_test"))
+        });
+        mock.on("build_catalog_relation", |_| {
+            Ok(Value::from_serialize(BTreeMap::from([(
+                "duckdb_write_strategy",
+                "create_as_select",
+            )])))
+        });
+        mock.on("get_columns_in_relation", |_| {
+            Ok(Value::from(Vec::<Value>::new()))
+        });
+        mock.on("get_incremental_strategy_macro", |_| {
+            Ok(Value::from_function(
+                |_args: &[Value]| -> Result<Value, minijinja::Error> {
+                    Ok(Value::from("insert into my_incr select * from staging"))
+                },
+            ))
+        });
+        mock.on("commit", |_| Ok(Value::UNDEFINED));
+        mock.on("drop_relation", |_| Ok(Value::UNDEFINED));
+
+        let mut model = BTreeMap::from([
+            ("language", Value::from("python")),
+            ("compiled_code", Value::from(PYTHON_MODEL)),
+        ]);
+        model.extend(
+            ["name", "alias"]
+                .into_iter()
+                .map(|key| (key, Value::from("my_incr"))),
+        );
+        let ctx = harness
+            .materialization_context("my_incr", PYTHON_MODEL)
+            .database("dev")
+            .schema("main")
+            .relation_type(RelationType::Table)
+            .config(Value::from_dyn_object(incremental_config()))
+            .with("model", Value::from_serialize(model))
+            .build();
+        render_incremental(&harness, ADAPTER, ctx)
+            .unwrap_or_else(|e| panic!("DuckDB incremental materialization failed: {e:?}"));
+
+        let submitted = submitted.lock().unwrap().clone();
+        (harness, submitted)
+    }
+
+    #[test]
+    fn a_python_model_builds_its_staging_table_in_python_only() {
+        let (harness, submitted) = render_python_incremental_run();
+
+        let [job] = submitted.as_slice() else {
+            panic!("expected one Python job, got: {submitted:?}");
+        };
+        assert!(job.trim_start().starts_with(PYTHON_MODEL), "{job}");
+        assert!(
+            job.contains(&format!("create table {STAGING} as select * from")),
+            "the Python job should create the staging table, got: {job}"
+        );
+
+        let sqls = executed_sql(harness.mock());
+        assert!(
+            sqls.iter().all(|sql| !sql.contains("def model")),
+            "the model's Python code must not run as SQL, got: {sqls:?}"
+        );
+        assert_executed_contains(harness.mock(), "insert into my_incr select * from staging");
+    }
+
+    /// `py_write_table` creates a regular table, also where a SQL model gets a
+    /// temporary one, so the materialization drops it after the commit.
+    #[test]
+    fn a_python_model_drops_its_staging_table() {
+        let (harness, _) = render_python_incremental_run();
+
+        assert_executed_contains(harness.mock(), &format!("drop table if exists {STAGING}"));
     }
 }
 

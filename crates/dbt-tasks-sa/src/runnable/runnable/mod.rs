@@ -54,6 +54,7 @@ use crate::runnable::model::{
 };
 use crate::runnable::seed::{execute_seed_remote, maybe_resolve_remote_seed_column_hint};
 use crate::runnable::unit_test::execute_unit_test_remote;
+use dbt_tasks_core::run_cache::run_cache_on_run_end::track_skipped_execution;
 use dbt_tasks_core::run_cache::run_cache_post_hooks::{
     last_modified_epoch_before_hooks, update_execution_metadata_after_skip_post_hooks,
 };
@@ -383,6 +384,9 @@ impl Task for RunTask {
                             record_cache_skip(&unique_id, status, source);
                             status.clone()
                         };
+                        if let Some(execution_id) = execution_id.as_deref() {
+                            track_skipped_execution(ctx, self.node.as_ref(), execution_id);
+                        }
                         execute_hooks_for_run_cache_skip_reuse(
                             ctx,
                             self.node.as_ref(),

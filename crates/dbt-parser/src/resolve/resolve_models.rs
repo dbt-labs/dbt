@@ -110,7 +110,8 @@ use super::resolve_tests::persist_generic_data_tests::{
     TestUnrenderedConfigs, extract_test_unrendered_configs,
 };
 use super::resolve_utils::{
-    node_effective_propagation_target, resolve_node_quoting, select_node_adapter, validate_compute,
+    lake_compute_default_catalog_name, node_effective_propagation_target, resolve_node_quoting,
+    select_node_adapter, validate_compute, validate_lake_compute_catalog,
 };
 use super::validate_models::validate_model;
 
@@ -845,24 +846,23 @@ async fn build_model_nodes(
                 .contract
                 .as_ref()
                 .is_some_and(|contract| contract.enforced)
-            && !matches!(
-                model_config.on_schema_change,
-                Some(OnSchemaChange::AppendNewColumns) | Some(OnSchemaChange::Fail)
-            )
         {
-            let osc_str = match model_config.on_schema_change.as_ref() {
-                None | Some(OnSchemaChange::Ignore) => "ignore",
-                Some(OnSchemaChange::SyncAllColumns) => "sync_all_columns",
-                _ => "unknown",
+            let invalid_value = match model_config.on_schema_change.as_ref() {
+                Some(OnSchemaChange::AppendNewColumns | OnSchemaChange::Fail) => None,
+                None | Some(OnSchemaChange::Ignore) => Some("ignore"),
+                Some(OnSchemaChange::SyncAllColumns) => Some("sync_all_columns"),
+                Some(OnSchemaChange::Custom(value)) => Some(value.as_str()),
             };
-            let err = fs_err!(
-                code => ErrorCode::InvalidConfig,
-                loc => dbt_asset.path.clone(),
-                "Invalid value for on_schema_change: {}. Models materialized as incremental with contracts enabled must set on_schema_change to 'append_new_columns' or 'fail'",
-                osc_str,
-            );
-            emit_error_log_from_fs_error(*err);
-            continue;
+            if let Some(value) = invalid_value {
+                let err = fs_err!(
+                    code => ErrorCode::InvalidConfig,
+                    loc => dbt_asset.path.clone(),
+                    "Invalid value for on_schema_change: {}. Models materialized as incremental with contracts enabled must set on_schema_change to 'append_new_columns' or 'fail'",
+                    value,
+                );
+                emit_error_log_from_fs_error(*err);
+                continue;
+            }
         }
 
         let deprecation_date = resolved_versioned.deprecation_date;
@@ -885,6 +885,21 @@ async fn build_model_nodes(
             selected_adapter,
             &dbt_asset.path,
         )?;
+        if selected_adapter == AdapterType::LakeCompute
+            && model_config.catalog_name.is_none()
+            && model_config
+                .database
+                .clone()
+                .into_inner()
+                .unwrap_or(None)
+                .is_none()
+        {
+            let scope = parse_adapter_scopes
+                .get(selected_adapter)
+                .map_err(|e| e.with_location(dbt_asset.path.to_path_buf()))?;
+            model_config.catalog_name =
+                lake_compute_default_catalog_name(&scope.config).map(str::to_string);
+        }
 
         // catalog check: a catalog_name with no match would otherwise silently materialize to the default catalog
         if model_config.enabled
@@ -906,6 +921,18 @@ async fn build_model_nodes(
                 ),
             };
             emit_error_log_from_fs_error(*err);
+            continue;
+        }
+        if model_config.enabled
+            && selected_adapter == AdapterType::LakeCompute
+            && let Err(err) = validate_lake_compute_catalog(
+                parse_adapter_scopes,
+                default_adapter,
+                model_config.catalog_name.as_deref(),
+                catalogs_state,
+            )
+        {
+            emit_error_log_from_fs_error(err.with_location(dbt_asset.path.to_path_buf()));
             continue;
         }
 

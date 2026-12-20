@@ -51,6 +51,7 @@ members = [
   "crates/dbt-metadata",
   "crates/dbt-metadata-parquet",
   "crates/dbt-profile",
+  "crates/dbt-python-interpreter",
   "crates/dbt-wheel-core",
   "crates/dbt-wheel-oss",
   "crates/dbt-state",
@@ -144,10 +145,10 @@ ring = { git = "https://github.com/sdf-labs/ring.git", rev = "3c35ce0b7e1bd9fe83
 # However, note that we declare dependencies in our crates with the same version
 # numbers as crates.io / the upstream repository.
 # See https://doc.rust-lang.org/cargo/reference/overriding-dependencies.html#the-patch-section
-datafusion-common = { git = "https://github.com/sdf-labs/datafusion", rev = "78ad604c76ab205ae6c410f1f8403e853446bd13" } # @ sdf/53_1
-datafusion-expr = { git = "https://github.com/sdf-labs/datafusion", rev = "78ad604c76ab205ae6c410f1f8403e853446bd13" } # @ sdf/53_1
-datafusion = { git = "https://github.com/sdf-labs/datafusion", rev = "78ad604c76ab205ae6c410f1f8403e853446bd13" } # @ sdf/53_1
-datafusion-catalog = { git = "https://github.com/sdf-labs/datafusion", rev = "78ad604c76ab205ae6c410f1f8403e853446bd13" } # @ sdf/53_1
+datafusion-common = { git = "https://github.com/sdf-labs/datafusion", rev = "1018bbbf3d4c5d18efa3f5cd75f0aaea21f94430" } # @ out-of-line-replace-items (sdf-labs/datafusion#150)
+datafusion-expr = { git = "https://github.com/sdf-labs/datafusion", rev = "1018bbbf3d4c5d18efa3f5cd75f0aaea21f94430" } # @ out-of-line-replace-items (sdf-labs/datafusion#150)
+datafusion = { git = "https://github.com/sdf-labs/datafusion", rev = "1018bbbf3d4c5d18efa3f5cd75f0aaea21f94430" } # @ out-of-line-replace-items (sdf-labs/datafusion#150)
+datafusion-catalog = { git = "https://github.com/sdf-labs/datafusion", rev = "1018bbbf3d4c5d18efa3f5cd75f0aaea21f94430" } # @ out-of-line-replace-items (sdf-labs/datafusion#150)
 
 
 # sqlparser
@@ -301,6 +302,7 @@ dbt-proc-macros = { path = "crates/dbt-proc-macros" }
 dbt-profile = { path = "crates/dbt-profile" }
 dbt-profile-schemas = { path = "crates/dbt-profile-schemas" }
 dbt-pse = { path = "crates/dbt-pse" }
+dbt-python-interpreter = { path = "crates/dbt-python-interpreter" }
 dbt-runtime = { path = "crates/dbt-runtime" }
 dbt-runtime-macros = { path = "crates/dbt-runtime-macros" }
 dbt-scheduler = { path = "crates/dbt-scheduler" }

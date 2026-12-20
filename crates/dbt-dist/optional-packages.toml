@@ -2,15 +2,15 @@
 [[package]]
 name = "bridge-adbc"
 upstream_repo = "dbt-labs/bridge-adbc"
-upstream_version = "0.2.0"
+upstream_version = "0.3.0"
 install_as = "adbc_driver_bridge"
 channels = ["standalone", "native-update", "homebrew", "winget", "pypi"]
 source = "cdn"
 cdn_path_template = "fs/adbc/bridge/adbc_driver_bridge-{version}-{target}.{extension}.zst"
 
 [package.checksums]
-aarch64-apple-darwin = "95153eb2b79b75e15d971fb656ed0cb8a1d1697f219f2430e74158accf85fd3e"
-aarch64-unknown-linux-gnu = "a1abbf69e383e37f0f5a085a23dd17cf492bcf4055805cb9c387b5e41c6c048e"
-x86_64-unknown-linux-gnu = "1f3ff03bea85180e8c354fed7fd30206430d0a2beea5e39526c2ca84b292dfe8"
-x86_64-pc-windows-msvc = "a9f97fa7fdb629ec7a1319f6b6a37ec826e41cd048997b069004e72e5d7d61eb"
+aarch64-apple-darwin = "986157383b86b360a4e6e87e293a126d4f9f4eda7bb8a7bc4515aa1b32ae425d"
+aarch64-unknown-linux-gnu = "30c2995d17a1468018bfab658cb896ea1538d79d8b93d9d652be7b4594eb1778"
+x86_64-unknown-linux-gnu = "fbb12aeb9bdace61b21f2332fca2500ee8e0f762dcd5693eb331d509153c3629"
+x86_64-pc-windows-msvc = "7e22c5e8edcbcbfbf45441b9ec5f7730b700a0d7e8bd2ce9ac56d0fdd9abb1dd"
 # No upstream Intel macOS build.

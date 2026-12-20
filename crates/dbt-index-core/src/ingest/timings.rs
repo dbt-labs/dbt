@@ -259,6 +259,7 @@ mod tests {
             return;
         }
         reset();
+        let start = Instant::now();
         time(Stage::RowBuild, || {
             // Same stage re-entered: the inner region must add nothing.
             time(Stage::RowBuild, || {
@@ -268,6 +269,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(20));
             });
         });
+        let wall = start.elapsed();
 
         let (outer, outer_calls) = read(Stage::RowBuild);
         let (inner, inner_calls) = read(Stage::StagingWrite);
@@ -276,10 +278,13 @@ mod tests {
             "the re-entered region recorded a second call"
         );
         assert_eq!(inner_calls, 1);
-        assert!(inner >= Duration::from_millis(15), "inner was {inner:?}");
+        assert!(inner >= Duration::from_millis(20), "inner was {inner:?}");
+        // Disjoint stages never sum to more than the wall time around them,
+        // however slow the machine is. Without the subtraction the sum
+        // exceeds it by the whole inner region.
         assert!(
-            outer < inner,
-            "the nested stage was not subtracted: outer {outer:?}, inner {inner:?}"
+            outer + inner <= wall,
+            "the nested stage was not subtracted: outer {outer:?} + inner {inner:?} > wall {wall:?}"
         );
         reset();
     }

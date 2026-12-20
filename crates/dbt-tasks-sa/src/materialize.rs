@@ -1460,17 +1460,9 @@ pub fn materialize_unit_test(
     context.insert("sql".to_string(), Value::from(sql));
     context.insert("compiled_code".to_string(), Value::from(sql));
 
-    // Compiled path of the unit test itself (the .sql we wrote when compiling). The
-    // helper yields target/compiled/<package>/<dir-of-yaml>/<yaml-filename>; we then
-    // swap in <unit_test_name>.sql to match the actual on-disk artifact.
-    let compiled_path = get_target_write_path(
-        &io_args.in_dir,
-        &io_args.out_dir.join(DBT_COMPILED_DIR_NAME),
-        &unit_test.__common_attr__.package_name,
-        &unit_test.__common_attr__.path,
-        &unit_test.__common_attr__.original_file_path,
-    )
-    .with_file_name(format!("{}.sql", unit_test.__common_attr__.name));
+    // Compiled path of the unit test itself (the .sql we wrote when compiling).
+    let compiled_path =
+        unit_test.get_node_path_abs(NodePathKind::Compiled, &io_args.in_dir, &io_args.out_dir);
 
     let _ = with_jinja_trace(
         &compiled_path,
@@ -1544,15 +1536,9 @@ pub fn materialize_unit_test_fast_pass(
     {% do store_result('main', response=res, agate_table=table) %}
 "#;
 
-    // Compiled path of the unit test itself; same construction as materialize_unit_test.
-    let compiled_path = get_target_write_path(
-        &io_args.in_dir,
-        &io_args.out_dir.join(DBT_COMPILED_DIR_NAME),
-        &unit_test.__common_attr__.package_name,
-        &unit_test.__common_attr__.path,
-        &unit_test.__common_attr__.original_file_path,
-    )
-    .with_file_name(format!("{}.sql", unit_test.__common_attr__.name));
+    // Compiled path of the unit test itself.
+    let compiled_path =
+        unit_test.get_node_path_abs(NodePathKind::Compiled, &io_args.in_dir, &io_args.out_dir);
 
     let _render_str = with_jinja_trace(
         &compiled_path,
