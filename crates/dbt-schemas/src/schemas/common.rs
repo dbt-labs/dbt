@@ -27,9 +27,9 @@ use dbt_schemas_core::dbt_types::RelationType;
 
 use super::relations::base::ComponentName;
 use super::serde::{
-    StringOrArrayOfStrings, bool_or_string_bool, bool_or_string_bool_default, i64_or_string_i64,
-    yaml_11_bool_default,
+    StringOrArrayOfStrings, bool_or_string_bool, bool_or_string_bool_default, yaml_11_bool_default,
 };
+use super::yaml_count::{yaml_non_whole_count, yaml_value_to_i64};
 
 /// Where the columns of a source come from, for every node that reads it.
 ///
@@ -113,17 +113,52 @@ impl SqlSchemaOrigin {
     }
 }
 
-#[derive(Default, Deserialize, Serialize, Debug, Clone, DbtSchema, PartialEq, Eq)]
+#[derive(Default, Serialize, Debug, Clone, DbtSchema, PartialEq, Eq)]
 pub struct FreshnessRules {
     // F1: an empty rule object (`error_after: {}` with no children) must
-    // deserialize successfully — the validator below treats it as
+    // deserialize successfully. The validator below treats it as
     // semantically equivalent to omitting the rule. Without `default`, the
     // custom deserializer on `count` causes serde to reject `{}` with a
     // "missing field `count`" error before the validator ever runs.
-    #[serde(default, deserialize_with = "i64_or_string_i64")]
     pub count: Option<i64>,
-    #[serde(default)]
     pub period: Option<FreshnessPeriod>,
+    /// Original YAML text when `count` was present but not a whole number.
+    /// Kept off the serialized form so manifests stay unchanged; validation
+    /// names this value instead of reporting `count: None`.
+    #[serde(skip)]
+    pub invalid_count: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for FreshnessRules {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct FreshnessRulesDe {
+            count: Option<YmlValue>,
+            period: Option<FreshnessPeriod>,
+        }
+
+        let raw = FreshnessRulesDe::deserialize(deserializer)?;
+        let (count, invalid_count) = match raw.count {
+            None => (None, None),
+            Some(value) if value.is_null() => (None, None),
+            Some(value) => {
+                if let Some(count) = yaml_value_to_i64(&value) {
+                    (Some(count), None)
+                } else {
+                    (None, yaml_non_whole_count(&value))
+                }
+            }
+        };
+        Ok(Self {
+            count,
+            period: raw.period,
+            invalid_count,
+        })
+    }
 }
 
 impl FreshnessRules {
@@ -131,6 +166,12 @@ impl FreshnessRules {
         let Some(rule) = rule else {
             return Ok(());
         };
+        if let Some(invalid) = &rule.invalid_count {
+            return Err(fs_err!(
+                ErrorCode::InvalidArgument,
+                "freshness count must be a whole number, got {invalid}. Use a smaller period instead (e.g. `count: 90, period: minute`)."
+            ));
+        }
         // F1: an empty rule object (`error_after: {}` or all children commented
         // out) is semantically equivalent to omitting the key. Mantle accepts
         // it; reject only when the rule is *partially* populated.
@@ -149,7 +190,7 @@ impl FreshnessRules {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.count.is_none() && self.period.is_none()
+        self.count.is_none() && self.period.is_none() && self.invalid_count.is_none()
     }
 }
 
@@ -3006,6 +3047,45 @@ period: hour
         assert_eq!(rules.period, Some(FreshnessPeriod::hour));
     }
 
+    #[test]
+    fn test_freshness_rules_count_whole_float() {
+        let yaml = r#"
+count: 2.0
+period: hour
+"#;
+        let rules: FreshnessRules = dbt_yaml::from_str(yaml).unwrap();
+        assert_eq!(rules.count, Some(2));
+        assert_eq!(rules.period, Some(FreshnessPeriod::hour));
+        FreshnessRules::validate(Some(&rules)).expect("whole-number float counts must be accepted");
+    }
+
+    #[test]
+    fn test_freshness_rules_count_fractional_float_names_bad_value() {
+        for (raw, period) in [("1.5", "hour"), ("2.5", "day")] {
+            let yaml = format!("count: {raw}\nperiod: {period}\n");
+            let rules: FreshnessRules = dbt_yaml::from_str(&yaml).unwrap();
+            let err = FreshnessRules::validate(Some(&rules))
+                .expect_err("fractional counts must be rejected");
+            assert!(err.to_string().contains(raw), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn test_freshness_rules_count_fractional_float_is_not_missing() {
+        let rules: FreshnessRules = dbt_yaml::from_str("count: 1.5\nperiod: hour\n").unwrap();
+        let err =
+            FreshnessRules::validate(Some(&rules)).expect_err("fractional counts must be rejected");
+        assert!(!err.to_string().contains("count: None"), "got: {err}");
+    }
+
+    #[test]
+    fn test_freshness_rules_empty_object_deserializes() {
+        let rules: FreshnessRules = dbt_yaml::from_str("{}").unwrap();
+        assert!(rules.is_empty());
+        FreshnessRules::validate(Some(&rules))
+            .expect("empty freshness rule objects must be accepted");
+    }
+
     // MVT for F1+F2: pin the validator's truth table for the three failure modes
     // reported across multiple projects. See `.agents/...` analysis: a partial
     // freshness rule must still be rejected (negative regression guards), while
@@ -3015,6 +3095,7 @@ period: hour
         let rule = FreshnessRules {
             count: None,
             period: None,
+            invalid_count: None,
         };
         assert!(rule.is_empty());
         FreshnessRules::validate(Some(&rule))
@@ -3026,6 +3107,7 @@ period: hour
         let rule = FreshnessRules {
             count: Some(25),
             period: None,
+            invalid_count: None,
         };
         let err = FreshnessRules::validate(Some(&rule))
             .expect_err("a count-only freshness rule must still be rejected (variant 1)");
@@ -3045,6 +3127,7 @@ period: hour
         let rule = FreshnessRules {
             count: None,
             period: Some(FreshnessPeriod::hour),
+            invalid_count: None,
         };
         let err = FreshnessRules::validate(Some(&rule))
             .expect_err("a period-only freshness rule must still be rejected (variant 2)");

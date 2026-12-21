@@ -1774,6 +1774,7 @@ mod tests {
         FreshnessRules {
             count: Some(count),
             period: Some(period),
+            invalid_count: None,
         }
     }
 
@@ -1792,6 +1793,7 @@ mod tests {
         let half_set = FreshnessRules {
             count: Some(2),
             period: None,
+            invalid_count: None,
         };
         assert!(
             threshold_seconds(Some(&half_set)).is_err(),
@@ -2356,6 +2358,7 @@ mod tests {
                 warn_after: Some(FreshnessRules {
                     count: Some(24),
                     period: None,
+                    invalid_count: None,
                 }),
                 ..Default::default()
             },
@@ -2369,6 +2372,7 @@ mod tests {
             error_after: Some(FreshnessRules {
                 count: None,
                 period: Some(FreshnessPeriod::hour),
+                invalid_count: None,
             }),
             ..Default::default()
         }));
@@ -2411,6 +2415,7 @@ mod tests {
             warn_after: Some(FreshnessRules {
                 count: Some(1),
                 period: None,
+                invalid_count: None,
             }),
             ..Default::default()
         };
@@ -2433,6 +2438,7 @@ mod tests {
             warn_after: Some(FreshnessRules {
                 count: Some(12),
                 period: Some(FreshnessPeriod::hour),
+                invalid_count: None,
             }),
             ..Default::default()
         }));

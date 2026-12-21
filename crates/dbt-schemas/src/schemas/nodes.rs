@@ -8243,6 +8243,7 @@ mod tests {
                 warn_after: Some(FreshnessRules {
                     count: Some(12),
                     period: Some(FreshnessPeriod::hour),
+                    invalid_count: None,
                 }),
                 filter: Some("id > 0".to_string()),
                 ..Default::default()
@@ -8469,6 +8470,7 @@ catalogs:
             warn_after: Some(FreshnessRules {
                 count: Some(24),
                 period: Some(FreshnessPeriod::hour),
+                invalid_count: None,
             }),
             ..Default::default()
         };
@@ -8481,6 +8483,7 @@ catalogs:
             error_after: Some(FreshnessRules {
                 count: Some(48),
                 period: Some(FreshnessPeriod::hour),
+                invalid_count: None,
             }),
             ..Default::default()
         };

@@ -1557,10 +1557,12 @@ my_project:
             error_after: Some(FreshnessRules {
                 count: Some(5),
                 period: Some(FreshnessPeriod::hour),
+                invalid_count: None,
             }),
             warn_after: Some(FreshnessRules {
                 count: Some(3),
                 period: Some(FreshnessPeriod::hour),
+                invalid_count: None,
             }),
             filter: Some("base_filter".to_string()),
             ..Default::default()
@@ -1569,6 +1571,7 @@ my_project:
             error_after: Some(FreshnessRules {
                 count: Some(10),
                 period: Some(FreshnessPeriod::day),
+                invalid_count: None,
             }),
             warn_after: None,
             filter: None,
@@ -1590,10 +1593,12 @@ my_project:
             error_after: Some(FreshnessRules {
                 count: Some(5),
                 period: Some(FreshnessPeriod::hour),
+                invalid_count: None,
             }),
             warn_after: Some(FreshnessRules {
                 count: Some(3),
                 period: Some(FreshnessPeriod::hour),
+                invalid_count: None,
             }),
             filter: None,
             ..Default::default()
@@ -1610,6 +1615,7 @@ my_project:
             error_after: Some(FreshnessRules {
                 count: Some(10),
                 period: Some(FreshnessPeriod::day),
+                invalid_count: None,
             }),
             warn_after: None,
             filter: None,
@@ -1634,6 +1640,7 @@ my_project:
             error_after: Some(FreshnessRules {
                 count: Some(5),
                 period: Some(FreshnessPeriod::hour),
+                invalid_count: None,
             }),
             warn_after: None,
             filter: None,
@@ -1652,6 +1659,7 @@ my_project:
             error_after: Some(FreshnessRules {
                 count: Some(5),
                 period: Some(FreshnessPeriod::hour),
+                invalid_count: None,
             }),
             warn_after: None,
             filter: None,
@@ -1662,10 +1670,12 @@ my_project:
             error_after: Some(FreshnessRules {
                 count: Some(10),
                 period: Some(FreshnessPeriod::day),
+                invalid_count: None,
             }),
             warn_after: Some(FreshnessRules {
                 count: Some(5),
                 period: Some(FreshnessPeriod::day),
+                invalid_count: None,
             }),
             filter: None,
             ..Default::default()
@@ -1683,6 +1693,7 @@ my_project:
             error_after: Some(FreshnessRules {
                 count: Some(5),
                 period: Some(FreshnessPeriod::hour),
+                invalid_count: None,
             }),
             warn_after: None,
             filter: None,
@@ -1724,6 +1735,7 @@ my_project:
             warn_after: Some(FreshnessRules {
                 count: Some(12),
                 period: Some(FreshnessPeriod::hour),
+                invalid_count: None,
             }),
             ..Default::default()
         }));
@@ -1742,10 +1754,12 @@ my_project:
             error_after: Some(FreshnessRules {
                 count: Some(5),
                 period: Some(FreshnessPeriod::hour),
+                invalid_count: None,
             }),
             warn_after: Some(FreshnessRules {
                 count: Some(3),
                 period: Some(FreshnessPeriod::hour),
+                invalid_count: None,
             }),
             filter: Some("base_filter".to_string()),
             ..Default::default()
@@ -1756,6 +1770,7 @@ my_project:
             error_after: Some(FreshnessRules {
                 count: Some(10),
                 period: Some(FreshnessPeriod::day),
+                invalid_count: None,
             }),
             warn_after: None,
             filter: None,
@@ -1783,6 +1798,7 @@ my_project:
             warn_after: Some(FreshnessRules {
                 count: Some(3),
                 period: Some(FreshnessPeriod::hour),
+                invalid_count: None,
             }),
             ..Default::default()
         };
