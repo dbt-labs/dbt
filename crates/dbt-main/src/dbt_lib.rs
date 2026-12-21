@@ -393,6 +393,17 @@ fn invocation_facts(resolved_state: &ResolverState) -> InvocationFacts {
     }
 }
 
+fn strict(arg: &EvalArgs, resolved_state: &ResolverState) -> bool {
+    use dbt_common::static_analysis::is_strict_static_analysis;
+
+    arg.static_analysis.is_some_and(is_strict_static_analysis)
+        || resolved_state
+            .nodes
+            .models
+            .values()
+            .any(|m| is_strict_static_analysis(*m.__base_attr__.static_analysis))
+}
+
 fn metadata_flags(arg: &EvalArgs) -> MetadataFlags {
     MetadataFlags {
         write_metadata: arg.write_metadata,
@@ -1798,15 +1809,7 @@ impl<'a> AllPhasesExecutor<'a> {
                     FsCommand::Compile | FsCommand::Build | FsCommand::Run
                 )
                 && self.arg.command_entrypoint != FsCommand::Docs;
-        let strict_static_analysis = self
-            .arg
-            .static_analysis
-            .is_some_and(dbt_common::static_analysis::is_strict_static_analysis)
-            || resolved_state.nodes.models.values().any(|m| {
-                dbt_common::static_analysis::is_strict_static_analysis(
-                    *m.__base_attr__.static_analysis,
-                )
-            });
+        let strict_static_analysis = strict(&self.arg, resolved_state);
         // Name the public flag when the user passed one, so the advice is actionable.
         // `--write-index` / `--write-metadata` are hidden; still name them if that is
         // what the invocation actually set.
