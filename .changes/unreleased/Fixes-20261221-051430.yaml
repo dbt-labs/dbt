@@ -1,0 +1,6 @@
+kind: Fixes
+body: Expose unit test fixture CTEs under the referenced relation name when it does not collide, so models that qualify columns with that name compile and run in unit tests
+time: 2026-12-21T05:14:30.040371+00:00
+custom:
+    Author: Shanmukh-l33t
+    Issue: "17458"

@@ -1,6 +1,7 @@
 import abc
 import csv
 import os
+import re
 from copy import deepcopy
 from typing import (
     TYPE_CHECKING,
@@ -696,6 +697,36 @@ class ParseRefResolver(BaseRefResolver):
 
 ResolveRef = Union[Disabled, ManifestNode]
 
+_CTE_NAME_RE = re.compile(
+    r"\b(?:with(?:\s+recursive)?|,)\s+[\"`\[]?([A-Za-z_][A-Za-z0-9_$]*)[\"`\]]?\s*(?:\([^)]*\))?\s+as\s*\(",
+    re.IGNORECASE,
+)
+
+
+def unit_test_fixture_name(
+    unit_test_node: UnitTestNode, input_node: Any, manifest: Manifest
+) -> Optional[str]:
+    """Return the relation name a unit test fixture can expose in its CTE.
+
+    Models that qualify columns with the referenced model name need that name
+    in the FROM clause. Fall back to the prefixed CTE name when another fixture
+    or a CTE in the tested model already uses the name.
+    """
+    name = input_node.identifier
+    folded = name.casefold()
+    for dep_id in unit_test_node.depends_on.nodes:
+        if dep_id == input_node.unique_id:
+            continue
+        other = manifest.nodes.get(dep_id)
+        if other is not None and str(getattr(other, "identifier", "")).casefold() == folded:
+            return None
+    raw_code = unit_test_node.raw_code
+    if not isinstance(raw_code, str):
+        raw_code = ""
+    if any(match.group(1).casefold() == folded for match in _CTE_NAME_RE.finditer(raw_code)):
+        return None
+    return name
+
 
 class RuntimeRefResolver(BaseRefResolver):
     def resolve(
@@ -830,6 +861,19 @@ class RuntimeUnitTestRefResolver(RuntimeRefResolver):
     ) -> RelationProxy:
         return super().resolve(target_name, target_package, target_version)
 
+    def create_relation(self, target_model: ManifestNode) -> RelationProxy:
+        if target_model.is_ephemeral_model:
+            fixture_name = unit_test_fixture_name(self.model, target_model, self.manifest)
+            if fixture_name is not None:
+                self.model.set_cte(target_model.unique_id, None)
+                return self.Relation.create(
+                    type=self.Relation.CTE,
+                    identifier=fixture_name,
+                    limit=self.resolve_limit,
+                    event_time_filter=self.resolve_event_time_filter(target_model),
+                ).quote(identifier=False)
+        return super().create_relation(target_model)
+
 
 # `source` implementations
 class ParseSourceResolver(BaseSourceResolver):
@@ -896,7 +940,12 @@ class RuntimeUnitTestSourceResolver(BaseSourceResolver):
         # the relation in the "this" property.
         self.model.set_cte(target_source.unique_id, None)
 
-        identifier = self.Relation.add_ephemeral_prefix(target_source.cte_name)
+        fixture_name = unit_test_fixture_name(self.model, target_source, self.manifest)
+        identifier = (
+            fixture_name
+            if fixture_name is not None
+            else self.Relation.add_ephemeral_prefix(target_source.cte_name)
+        )
         return self.Relation.create(
             type=self.Relation.CTE,
             identifier=identifier,
@@ -1975,6 +2024,9 @@ class UnitTestContext(ModelContext):
         if self.model.this_input_node_unique_id:
             this_node = self.manifest.expect(self.model.this_input_node_unique_id)
             self.model.set_cte(this_node.unique_id, None)  # type: ignore
+            fixture_name = unit_test_fixture_name(self.model, this_node, self.manifest)  # type: ignore
+            if fixture_name is not None:
+                return fixture_name
             return self.adapter.Relation.add_ephemeral_prefix(this_node.identifier)  # type: ignore
         return None
 

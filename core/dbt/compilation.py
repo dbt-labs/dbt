@@ -25,6 +25,7 @@ from dbt.clients import jinja
 from dbt.context.providers import (
     generate_runtime_model_context,
     generate_runtime_unit_test_context,
+    unit_test_fixture_name,
 )
 from dbt.contracts.graph.manifest import Manifest, UniqueID
 from dbt.contracts.graph.nodes import (
@@ -618,7 +619,12 @@ class Compiler:
                 if isinstance(cte_model, UnitTestSourceDefinition)
                 else cte_model.identifier
             )
-            new_cte_name = self.add_ephemeral_prefix(cte_name)
+            if isinstance(model, UnitTestNode):
+                new_cte_name = unit_test_fixture_name(model, cte_model, manifest)
+            else:
+                new_cte_name = None
+            if new_cte_name is None:
+                new_cte_name = self.add_ephemeral_prefix(cte_name)
             rendered_sql = cte_model._pre_injected_sql or cte_model.compiled_code
             sql = f" {new_cte_name} as (\n{rendered_sql}\n)"
 
