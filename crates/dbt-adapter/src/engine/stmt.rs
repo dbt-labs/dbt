@@ -97,7 +97,7 @@ impl<'a, 's, 'e, 'g> Stmt<'a, 's, 'e, 'g> {
     ) -> AdapterResult<(AdapterResponse, AgateTable)> {
         let result = self.run_statements(&token);
         if let Err(err) = &result {
-            let bridge = self.engine.get_config().use_dbt_cloud_credentials();
+            let bridge = self.engine.get_config().use_remote_credentials();
             self.conn
                 .discard_on_lost_session(self.engine.adapter_type(), bridge, err);
         }

@@ -244,6 +244,10 @@ pub struct ProfileAdapter {
     /// Several connections may be declared but only this one is reachable; profile
     /// load warns about the rest.
     pub default_connection: usize,
+    /// Authenticate this adapter with remotely supplied credentials instead of
+    /// the config's own. Never read from `profiles.yml`.
+    #[serde(default)]
+    pub use_remote_credentials: bool,
 }
 
 impl ProfileAdapter {
@@ -256,6 +260,7 @@ impl ProfileAdapter {
                 config,
             }],
             default_connection: 0,
+            use_remote_credentials: false,
         }
     }
 

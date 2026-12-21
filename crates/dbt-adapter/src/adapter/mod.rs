@@ -3835,7 +3835,7 @@ impl Adapter {
         // discarded it, so the drop and the mark find it in the slot.
         self.rollback_and_reset(adapter, node_id, overrides)
             .inspect_err(|_| crate::connection::drop_thread_local_connection())?;
-        if adapter.engine().get_config().use_dbt_cloud_credentials() {
+        if adapter.engine().get_config().use_remote_credentials() {
             crate::connection::mark_parked_connection_safe_point(adapter.adapter_type());
         }
         Ok(())

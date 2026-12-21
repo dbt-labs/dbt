@@ -11,6 +11,9 @@ pub use dbt_yaml::Value as YmlValue;
 #[derive(Clone, Debug, Default)]
 pub struct AdapterConfig {
     repr: dbt_yaml::Mapping,
+    /// Set by the caller, never read from `repr`, so a user's config can't
+    /// turn it on.
+    use_remote_credentials: bool,
 }
 
 pub(crate) fn yml_value_to_string<'a>(value: &'a YmlValue) -> Cow<'a, str> {
@@ -40,7 +43,17 @@ pub(crate) fn yml_value_to_string<'a>(value: &'a YmlValue) -> Cow<'a, str> {
 
 impl AdapterConfig {
     pub fn new(mapping: dbt_yaml::Mapping) -> Self {
-        Self { repr: mapping }
+        Self {
+            repr: mapping,
+            use_remote_credentials: false,
+        }
+    }
+
+    /// Authenticate with remotely supplied credentials (via the remote driver)
+    /// instead of adapter-specific auth.
+    pub fn with_remote_credentials(mut self, enabled: bool) -> Self {
+        self.use_remote_credentials = enabled;
+        self
     }
 
     /// Get the underlying YAML representation of the configuration.
@@ -110,13 +123,9 @@ impl AdapterConfig {
         value.as_bool()
     }
 
-    /// Whether this config indicates that authentication should be handled by
-    /// dbt Cloud credentials (via the bridge/remote driver) instead of
-    /// adapter-specific auth.
-    pub fn use_dbt_cloud_credentials(&self) -> bool {
-        self.get("use_dbt_cloud_credentials")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
+    /// See [`Self::with_remote_credentials`].
+    pub fn use_remote_credentials(&self) -> bool {
+        self.use_remote_credentials
     }
 
     pub fn build_connection_builder(
@@ -124,7 +133,7 @@ impl AdapterConfig {
         auth: &dyn Auth,
         configure_cloud_database: impl FnOnce(Backend) -> Result<database::Builder, AuthError>,
     ) -> Result<database::Builder, AuthError> {
-        if self.use_dbt_cloud_credentials() {
+        if self.use_remote_credentials() {
             configure_cloud_database(auth.backend())
         } else {
             auth.configure(self)
@@ -159,6 +168,21 @@ mod tests {
             .unwrap_or(Cow::Borrowed("false"));
         let ra3_node: bool = FromStr::from_str(&ra3_node).unwrap();
         assert!(ra3_node);
+    }
+
+    #[test]
+    fn remote_credentials_are_never_read_from_the_mapping() {
+        let mapping = dbt_yaml::Mapping::from_iter([
+            ("use_remote_credentials".into(), YmlValue::bool(true)),
+            ("use_dbt_cloud_credentials".into(), YmlValue::bool(true)),
+        ]);
+        let config = AdapterConfig::new(mapping);
+        assert!(!config.use_remote_credentials());
+        assert!(
+            config
+                .with_remote_credentials(true)
+                .use_remote_credentials()
+        );
     }
 
     #[test]

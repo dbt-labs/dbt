@@ -678,7 +678,13 @@ async fn do_execute_fs(
                 .to_string(),
         ));
 
-        return execute_clean_command(eval_arg, &clean_args.files, token).await;
+        return execute_clean_command(
+            eval_arg,
+            &clean_args.files,
+            token,
+            feature_stack.loader.managed_profile_resolver.clone(),
+        )
+        .await;
     }
     // Handle project specific commands
     let hooks_factory = Arc::clone(&feature_stack.task_runner.hooks_factory);

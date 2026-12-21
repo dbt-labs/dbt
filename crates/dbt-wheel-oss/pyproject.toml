@@ -22,7 +22,8 @@ module-name = "dbt._core"
 python-source = "python"
 
 [dependency-groups]
-test = ["pytest>=9.1"]
+# duckdb: the interpreter that runs the suite also runs the Python models of the fixtures.
+test = ["pytest>=9.1", "duckdb>=1.0"]
 lint = ["ruff>=0.16", "mypy>=2.3"]
 
 [tool.pytest.ini_options]

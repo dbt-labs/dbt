@@ -247,6 +247,23 @@ pub static SIDECAR_RETRY_OUT_OF_MEMORY: FlagDef = FlagDef {
     docs_url: None,
 };
 
+/// Whether dbt runs a project's Python on the machine that runs dbt: the Python models of
+/// an adapter with no remote Python runtime. On unless something turns it off. A host
+/// that must not run the code of a project turns it off, and a forced remote value keeps
+/// it off whatever the project or the environment says.
+pub static LOCAL_PYTHON_MODELS: FlagDef = FlagDef {
+    name: "local_python_models",
+    description: "Run Python models in a Python interpreter on the machine that runs dbt.",
+    stage: Stage::Behavior,
+    default: true,
+    remote: Remote::Force,
+    aliases: &[],
+    legacy_env: &[],
+    tracking: Some("https://github.com/dbt-labs/dbt/issues/14514"),
+    remove_by: None,
+    docs_url: None,
+};
+
 /// Every flag declared in this crate.
 pub static ALL: &[&FlagDef] = &[
     &GIT_DEPS_FAST_PATH,
@@ -265,6 +282,7 @@ pub static ALL: &[&FlagDef] = &[
     &PULL_PARTITION_FILTER_RETRY,
     &PULL_BIGQUERY_PARTITION_PSEUDO_COLUMNS,
     &SIDECAR_RETRY_OUT_OF_MEMORY,
+    &LOCAL_PYTHON_MODELS,
 ];
 
 #[cfg(test)]

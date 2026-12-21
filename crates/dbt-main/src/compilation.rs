@@ -266,6 +266,7 @@ impl<'a> CompilationPhasesExecutor<'a> {
             &self.token,
             feature_stack.loader.hooks.clone(),
             feature_stack.loader.private_package_resolver.clone(),
+            feature_stack.loader.managed_profile_resolver.clone(),
             feature_stack.jinja.factory.clone(),
         )
         .await?;
