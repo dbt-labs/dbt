@@ -14,6 +14,7 @@ dbt-common = { workspace = true }
 dbt-features = { workspace = true }
 dbt-fusion-workspace-hack = { version = "0.1" }
 dbt-main = { workspace = true }
+dbt-python-interpreter = { workspace = true }
 dbt-runtime = { workspace = true }
 dbt-schemas = { workspace = true }
 dbt-tracing = { workspace = true }

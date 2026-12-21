@@ -110,6 +110,21 @@ pub fn register(m: &Bound<'_, PyModule>, distribution: Distribution) -> PyResult
             .ok()
             .and_then(|file| find_wheel_libs_directory(&file, WHEEL_LIBS_SEARCH_DEPTH)),
     );
+    // Code that runs Python on this machine can run it in this interpreter. Best
+    // effort: `sys.executable` is empty in an embedded interpreter.
+    let executable = m
+        .py()
+        .import("sys")
+        .and_then(|sys| sys.getattr("executable"))
+        .and_then(|executable| executable.extract::<PathBuf>());
+    if let Ok(executable) = executable
+        && !executable.as_os_str().is_empty()
+    {
+        // Python imports the module once in a process, so no host is recorded yet. A
+        // second import is the error that `DISTRIBUTION` reports below.
+        dbt_python_interpreter::LocalPythonInterpreter::set_host(executable)
+            .map_err(|_| pyo3::exceptions::PyRuntimeError::new_err("`_core` initialized twice"))?;
+    }
     DISTRIBUTION
         .set(distribution)
         .map_err(|_| pyo3::exceptions::PyRuntimeError::new_err("`_core` initialized twice"))?;

@@ -1,3 +1,4 @@
+use dbt_adapter::config::AdapterConfig;
 use dbt_adapter_core::AdapterType;
 use std::process::Command;
 use std::sync::Arc;
@@ -10,6 +11,7 @@ use dbt_common::io_args::{EvalArgs, LocalExecutionBackendKind, ReplayMode};
 use dbt_common::tracing::dbt_emit::emit_info_progress_message;
 use dbt_common::{ErrorCode, FsError, FsResult, fs_err};
 use dbt_compilation::core::DbtLoadedProject;
+use dbt_python_interpreter::{LocalPythonInterpreter, Report};
 use dbt_schemas::dbt_utils::resolve_package_quoting;
 use dbt_schemas::schemas::common::ResolvedQuoting;
 use dbt_schemas::schemas::profiles::{DbConfig, Execute};
@@ -250,6 +252,8 @@ pub async fn debug(
                 first_connection_error.get_or_insert(e);
             }
         }
+
+        debug_python_models(*adapter_type, adapter_db_config, &label).await;
     }
 
     // Lake Compute (dbt-compute / MDLS) checks: only when the profile
@@ -424,10 +428,17 @@ async fn debug_adapter_connection(
         }
     }
 
+    let use_remote_credentials = loaded_project
+        .dbt_state()
+        .dbt_profile
+        .adapters
+        .get(&adapter_type)
+        .is_some_and(|adapter| adapter.use_remote_credentials);
+
     // Attempt connection using 'select 1 as id'
     let base_adapter = loaded_project.init_base_adapter(
         adapter_type,
-        config_as_mapping,
+        AdapterConfig::new(config_as_mapping).with_remote_credentials(use_remote_credentials),
         replay.cloned(),
         token.clone(),
     )?;
@@ -508,6 +519,57 @@ async fn debug_adapter_connection(
     })
     .await
     .map_err(|e| fs_err!(ErrorCode::Generic, "spawn_blocking join error: {e}"))?
+}
+
+/// Reports which Python interpreter runs the Python models of an adapter that runs them
+/// on this machine. No line for an adapter that runs them elsewhere, or not at all.
+///
+/// The line is for information: it fails no check, because a project without Python
+/// models needs no interpreter. `dbt debug` loads no models, so it cannot tell whether
+/// the project has one. A missing or unusable interpreter fails the Python models when
+/// they run, with the same reason.
+async fn debug_python_models(adapter_type: AdapterType, db_config: &DbConfig, label: &str) {
+    let Ok(profile) = db_config.to_mapping() else {
+        return;
+    };
+    let probed =
+        dbt_runtime::spawn_blocking(move || dbt_adapter::python::probe(adapter_type, &profile))
+            .await;
+    let outcome = match probed {
+        Ok(None) => return,
+        Ok(Some(Ok((interpreter, report)))) => Ok(describe_python(&interpreter, &report)),
+        Ok(Some(Err(error))) => Err(error.message().to_string()),
+        Err(error) => Err(error.to_string()),
+    };
+    emit_info_progress_message(create_progress_msg(
+        ACTION_DEBUGGING,
+        &python_models_line(label, outcome),
+    ));
+}
+
+/// `/venv/bin/python (from VIRTUAL_ENV), Python 3.12.4, duckdb 1.3.2`
+fn describe_python(interpreter: &LocalPythonInterpreter, report: &Report) -> String {
+    let mut description = format!(
+        "{} (from {}), Python {}",
+        interpreter.path.display(),
+        interpreter.source,
+        report.python_version()
+    );
+    for (name, version) in &report.packages {
+        let version = version.as_deref().unwrap_or("not installed");
+        description.push_str(&format!(", {name} {version}"));
+    }
+    description
+}
+
+fn python_models_line(label: &str, outcome: Result<String, String>) -> String {
+    match outcome {
+        Ok(description) => format!("{label}Python models: {description}"),
+        Err(reason) => format!(
+            "{label}Python models: not available\n  {}",
+            reason.replace('\n', "\n  ")
+        ),
+    }
 }
 
 /// Runs the Lake Compute checks that are specific to lake compute: declared-catalog
@@ -851,6 +913,35 @@ mod tests {
     async fn test_dependency_not_installed() {
         let result = dependency_installed("not_installed").await.unwrap();
         assert!(!result);
+    }
+
+    #[test]
+    fn python_models_line_names_the_interpreter_and_what_it_has() {
+        let interpreter = LocalPythonInterpreter {
+            path: "/venv/bin/python".into(),
+            source: dbt_python_interpreter::Source::VirtualEnv,
+        };
+        let report = Report {
+            executable: "/venv/bin/python".to_string(),
+            python: vec![3, 12, 4],
+            packages: [("duckdb".to_string(), Some("1.3.2".to_string()))].into(),
+        };
+        assert_eq!(
+            python_models_line("", Ok(describe_python(&interpreter, &report))),
+            "Python models: /venv/bin/python (from VIRTUAL_ENV), Python 3.12.4, duckdb 1.3.2"
+        );
+    }
+
+    #[test]
+    fn python_models_line_indents_the_reason_under_not_available() {
+        assert_eq!(
+            python_models_line(
+                "duckdb ",
+                Err("dbt found no Python interpreter. It looked at:\n- PATH".to_string())
+            ),
+            "duckdb Python models: not available\n  dbt found no Python interpreter. It \
+             looked at:\n  - PATH"
+        );
     }
 
     #[test]

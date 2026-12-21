@@ -1,0 +1,10 @@
+name: 'python_models'
+config-version: 2
+version: '0.1'
+
+profile: 'python_models'
+
+model-paths: ["models"]
+test-paths: ["tests"]
+clean-targets:
+  - "target"
