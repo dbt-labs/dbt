@@ -20,7 +20,7 @@ use dbt_adapter_engine::databricks;
 use dbt_adapter_engine::noop_connection::NoopConnection;
 use dbt_adbc::*;
 use dbt_agate::hashers::IdentityBuildHasher;
-use dbt_auth::{AdapterConfig, Auth, AuthError};
+use dbt_auth::{AdapterConfig, Auth, AuthError, AuthMethod};
 use dbt_common::AdapterResult;
 use dbt_common::behavior_flags::Behavior;
 use dbt_common::cancellation::CancellationToken;
@@ -33,6 +33,7 @@ use dbt_telemetry::AdapterConnectionOpen;
 
 use crate::cache::RelationCache;
 use crate::engine::adapter_engine::*;
+use crate::engine::connection::{connection_fingerprint, set_connection_fingerprint};
 use crate::engine::database::AdapterDatabase;
 use crate::engine::query_comment::QueryCommentConfig;
 use crate::engine::retry::{ConnectionRetryPolicy, QueryRetryPolicy};
@@ -346,6 +347,25 @@ impl AdbcEngine {
         self
     }
 
+    /// Returns the database builder for `config`, the [AuthMethod] its connections authenticate
+    /// with, and when the dbt platform token expires, if it does.
+    fn configured_database_builder(
+        &self,
+        config: &AdapterConfig,
+    ) -> Result<(database::Builder, AuthMethod, Option<SystemTime>), AuthError> {
+        let backend = self.auth.backend();
+        if config.use_remote_credentials() {
+            let (builder, expires_at) = self.configure_cloud_database(backend)?;
+            Ok((builder, AuthMethod::PlatformToken, expires_at))
+        } else {
+            let auth_args = self.auth.parse_auth(config)?;
+            let auth_method = auth_args.auth_method();
+            let builder = database::Builder::new(backend);
+            let builder = auth_args.apply(builder, self.auth.warning_printer())?;
+            Ok((builder, auth_method, None))
+        }
+    }
+
     fn load_driver_and_configure_database(
         &self,
         config: &AdapterConfig,
@@ -358,13 +378,8 @@ impl AdbcEngine {
         let use_cloud_credentials = config.use_remote_credentials();
         let backend = self.auth.backend();
 
-        let mut platform_token_expires_at = None;
-        let database_builder = config
-            .build_connection_builder(self.auth.as_ref(), |backend| {
-                let (builder, expires_at) = self.configure_cloud_database(backend)?;
-                platform_token_expires_at = expires_at;
-                Ok(builder)
-            })
+        let (database_builder, auth_method, platform_token_expires_at) = self
+            .configured_database_builder(config)
             .map_err(crate::errors::auth_error_to_adapter_error)?;
         let load_strategy = match (use_cloud_credentials, self.adapter_type) {
             (true, _) => LoadStrategy::Bridge,
@@ -394,7 +409,8 @@ impl AdbcEngine {
         let token = platform_token(&opts)
             .filter(|_| use_cloud_credentials)
             .map(str::to_owned);
-        let database = self.get_or_create_database(&mut driver, opts, fingerprint, config)?;
+        let database =
+            self.get_or_create_database(&mut driver, opts, auth_method, fingerprint, config)?;
         if let Some(token) = token {
             // Cached databases hold the last pushed token; push only if it rotated.
             sync_platform_token(
@@ -412,6 +428,7 @@ impl AdbcEngine {
         &self,
         driver: &mut Box<dyn Driver>,
         opts: Vec<(OptionDatabase, OptionValue)>,
+        auth_method: AuthMethod,
         fingerprint: database::Fingerprint,
         config: &AdapterConfig,
     ) -> AdapterResult<Box<dyn Database>> {
@@ -430,7 +447,7 @@ impl AdbcEngine {
                     let database = driver
                         .new_database_with_opts(opts)
                         .map_err(adbc_error_to_adapter_error)?;
-                    Box::new(AdapterDatabase::new(database)) as Box<dyn Database>
+                    Box::new(AdapterDatabase::new(database, Some(auth_method))) as Box<dyn Database>
                 };
                 match self.adapter_type {
                     AdapterType::DuckDB => self.apply_duckdb_init_sql(database.as_ref(), config)?,
@@ -792,8 +809,10 @@ impl AdapterEngine for AdbcEngine {
                 // for one. v1 falls back to the profile's http_path the same way:
                 // https://github.com/databricks/dbt-databricks/blob/f1dd323ffacaa1d58c8b2e553e52a5307a29c248/dbt/adapters/databricks/connections.py#L587
                 if let Cow::Borrowed(_) = config {
-                    self.connection_fingerprint
-                        .store(conn.fingerprint(), std::sync::atomic::Ordering::Relaxed);
+                    self.connection_fingerprint.store(
+                        connection_fingerprint(conn.as_ref()),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
                 }
                 Ok(conn)
             }
@@ -807,11 +826,8 @@ impl AdapterEngine for AdbcEngine {
             // Mock mode never connects, so mock configs don't need real auth data.
             EngineMode::Mock => Ok(self.fingerprint()),
             EngineMode::Live => {
-                let builder = config
-                    .build_connection_builder(self.auth.as_ref(), |backend| {
-                        self.configure_cloud_database(backend)
-                            .map(|(builder, _)| builder)
-                    })
+                let (builder, _, _) = self
+                    .configured_database_builder(config)
                     .map_err(crate::errors::auth_error_to_adapter_error)?;
                 let opts = builder.into_iter().collect::<Vec<_>>();
                 let database_fp = config_fingerprint(&opts).as_u64();
@@ -904,7 +920,7 @@ impl AdapterEngine for AdbcEngine {
         // Tag the connection with its config fingerprint, so the pool reuses a
         // connection only among identical connection configurations.
         let fp = session_fingerprint(self.adapter_type, fingerprint.as_u64(), config)?;
-        conn.set_fingerprint(fp);
+        set_connection_fingerprint(conn.as_mut(), fp).map_err(adbc_error_to_adapter_error)?;
         emit_trace_event(|| {
             (
                 AdapterConnectionOpen {
@@ -1052,6 +1068,7 @@ fn session_fingerprint(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::database::AUTH_METHOD_OPTION;
     use crate::sql_types::DefaultTypeOps;
     use crate::stmt_splitter::DefaultStmtSplitter;
     use arrow_array::types::Int64Type;
@@ -1186,6 +1203,44 @@ settings:
         assert_eq!(
             rows.column(2).as_primitive::<Int64Type>().values(),
             &[1, 2, 3, 4]
+        );
+    }
+
+    #[dbt_runtime::worker_test]
+    fn created_databases_keep_the_auth_method() {
+        let config = AdapterConfig::new(dbt_yaml::from_str("path: ':memory:'").unwrap());
+        let adapter_type = AdapterType::DuckDB;
+        let engine = AdbcEngine::new(
+            adapter_type,
+            dbt_auth::auth_for_backend(Backend::DuckDB).into(),
+            config.clone(),
+            dbt_schemas::schemas::relations::DEFAULT_RESOLVED_QUOTING,
+            QueryCommentConfig::from_query_comment(None, adapter_type, false, None),
+            Arc::new(DefaultTypeOps::new(adapter_type)),
+            Arc::new(DefaultStmtSplitter),
+            Arc::new(RelationCache::default()),
+            BTreeMap::new(),
+            None,
+            CloudProjectIds::default(),
+        );
+        let (database, _) = engine.load_driver_and_configure_database(&config).unwrap();
+        let auth_method = database
+            .get_option_string(OptionDatabase::Other(AUTH_METHOD_OPTION.to_owned()))
+            .unwrap();
+        assert_eq!(
+            AuthMethod::parse(&auth_method),
+            Some(AuthMethod::NoCredentials)
+        );
+
+        let connection = database.new_connection().unwrap();
+        let auth_method = connection
+            .get_option_string(adbc_core::options::OptionConnection::Other(
+                AUTH_METHOD_OPTION.to_owned(),
+            ))
+            .unwrap();
+        assert_eq!(
+            AuthMethod::parse(&auth_method),
+            Some(AuthMethod::NoCredentials)
         );
     }
 

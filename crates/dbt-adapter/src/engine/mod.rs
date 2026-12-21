@@ -26,6 +26,10 @@ pub(crate) use adbc::config_fingerprint;
 pub(crate) use adbc::resolve_connection_config;
 pub use adbc::{AdbcEngine, CloudProjectIds};
 
+mod connection;
+pub(crate) use connection::connection_fingerprint;
+#[cfg(test)]
+pub(crate) use connection::{AdapterConnection, set_connection_fingerprint};
 mod database;
 
 mod record_replay;

@@ -352,7 +352,6 @@ impl InnerAdbcDatabase {
             Ok(AdbcConnection {
                 backend: self.backend,
                 inner: conn_res?,
-                fingerprint: 0,
             })
         };
 

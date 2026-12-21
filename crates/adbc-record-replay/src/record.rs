@@ -57,22 +57,15 @@ pub struct RecordConnection {
     inner: Box<dyn Connection>,
     config: SharedConfig,
     ctx: RecordingContext,
-    generation: u64,
 }
 
 impl RecordConnection {
-    pub fn new(
-        recordings_path: PathBuf,
-        inner: Box<dyn Connection>,
-        config: SharedConfig,
-        generation: u64,
-    ) -> Self {
+    pub fn new(recordings_path: PathBuf, inner: Box<dyn Connection>, config: SharedConfig) -> Self {
         Self {
             recordings_path,
             inner,
             config,
             ctx: RecordingContext::default(),
-            generation,
         }
     }
 
@@ -109,6 +102,14 @@ impl Connection for RecordConnection {
 
     fn set_option(&mut self, key: OptionConnection, value: OptionValue) -> AdbcResult<()> {
         self.inner.set_option(key, value)
+    }
+
+    fn get_option_string(&self, key: OptionConnection) -> AdbcResult<String> {
+        self.inner.get_option_string(key)
+    }
+
+    fn get_option_bytes(&self, key: OptionConnection) -> AdbcResult<Vec<u8>> {
+        self.inner.get_option_bytes(key)
     }
 
     fn get_objects<'a>(
@@ -213,10 +214,6 @@ impl Connection for RecordConnection {
 
     fn update_node_id(&mut self, node_id: Option<String>) {
         self.ctx.node_id = node_id;
-    }
-
-    fn fingerprint(&self) -> u64 {
-        self.generation
     }
 }
 

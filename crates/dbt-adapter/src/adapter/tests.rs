@@ -1211,6 +1211,13 @@ mod stmt_txn {
     }
 
     impl Connection for ScriptedConnection {
+        fn get_option_bytes(&self, _key: OptionConnection) -> Result<Vec<u8>> {
+            Err(Error::with_message_and_status(
+                "no connection options",
+                Status::NotImplemented,
+            ))
+        }
+
         fn new_statement(&mut self) -> Result<Box<dyn Statement>> {
             self.0.lock().unwrap().statements += 1;
             Ok(Box::new(ScriptedStatement {
@@ -2160,7 +2167,7 @@ mod bigquery_missing_schemas_tests {
 
     use adbc_core::PartitionedResult;
     use adbc_core::error::{Error, Result, Status};
-    use adbc_core::options::{ObjectDepth, OptionStatement, OptionValue};
+    use adbc_core::options::{ObjectDepth, OptionConnection, OptionStatement, OptionValue};
     use arrow::buffer::OffsetBuffer;
     use arrow_array::{
         Array, ArrayRef, ListArray, RecordBatch, RecordBatchIterator, RecordBatchReader,
@@ -2232,6 +2239,13 @@ mod bigquery_missing_schemas_tests {
     }
 
     impl Connection for DatasetConnection {
+        fn get_option_bytes(&self, _key: OptionConnection) -> Result<Vec<u8>> {
+            Err(Error::with_message_and_status(
+                "no connection options",
+                Status::NotImplemented,
+            ))
+        }
+
         fn new_statement(&mut self) -> Result<Box<dyn Statement>> {
             Ok(Box::new(self.clone()))
         }
@@ -2454,6 +2468,14 @@ mod bigquery_missing_schemas_tests {
 
         fn is_sidecar(&self) -> bool {
             matches!(self.mode, Mode::Sidecar)
+        }
+
+        fn fingerprint(&self) -> u64 {
+            0
+        }
+
+        fn fingerprint_for_config(&self, _config: &AdapterConfig) -> AdapterResult<u64> {
+            Ok(self.fingerprint())
         }
 
         fn new_connection(
