@@ -72,6 +72,15 @@ enum SQLServerAuthType<'a> {
         password: &'a str,
     },
 
+    /// Auth via the Azure CLI's signed-in account (`az login`), through
+    /// [`AzureCLICredential`](https://pkg.go.dev/github.com/Azure/azure-sdk-for-go/sdk/azidentity#AzureCLICredential).
+    ///
+    /// Profile: `authentication: CLI`. No secrets in the profile.
+    ///
+    /// URI: `fedauth=ActiveDirectoryAzCli`. The driver reads no other parameters for this
+    /// workflow and gets a token from `az` for each new connection.
+    ActiveDirectoryAzCli,
+
     /// Auth via [`EnvironmentCredential`](https://pkg.go.dev/github.com/Azure/azure-sdk-for-go/sdk/azidentity#EnvironmentCredential).
     ///
     /// Profile: `authentication: environment`. No secrets in the profile; credentials come
@@ -104,6 +113,7 @@ impl<'a> AuthArgsIR for SQLServerAuthIR<'a> {
             ActiveDirectoryAccessToken { .. } => AuthMethod::AccessToken,
             ActiveDirectoryPassword { .. } => AuthMethod::Password,
             ActiveDirectoryEnvironment => AuthMethod::Ambient,
+            ActiveDirectoryAzCli => AuthMethod::Ambient,
         }
     }
 
@@ -178,6 +188,11 @@ impl<'a> AuthArgsIR for SQLServerAuthIR<'a> {
                     .append_pair("fedauth", "ActiveDirectoryEnvironment")
                     .finish();
             }
+            ActiveDirectoryAzCli => {
+                uri.query_pairs_mut()
+                    .append_pair("fedauth", "ActiveDirectoryAzCli")
+                    .finish();
+            }
         }
         builder.with_uri(uri);
         Ok(builder)
@@ -200,6 +215,12 @@ fn parse_auth_type<'a>(
     // `credentials.authentication.lower() == "activedirectoryaccesstoken"`
     if authentication.eq_ignore_ascii_case("ActiveDirectoryAccessToken") {
         authentication = "ActiveDirectoryAccessToken";
+    }
+
+    // dbt-fabric matches this method case-insensitively:
+    // `credentials.authentication.lower() == "cli"`
+    if authentication.eq_ignore_ascii_case("cli") {
+        authentication = "CLI";
     }
 
     let auth = match authentication {
@@ -226,11 +247,12 @@ fn parse_auth_type<'a>(
             client_id: config.require_str("client_id")?,
         }),
         "environment" => Ok(ActiveDirectoryEnvironment),
-        "ActiveDirectoryInteractive" | "ActiveDirectoryIntegrated" | "CLI" | "auto" => {
+        "CLI" => Ok(ActiveDirectoryAzCli),
+        "ActiveDirectoryInteractive" | "ActiveDirectoryIntegrated" | "auto" => {
             unimplemented!("authentication method {} not implemented", authentication)
         }
         _ => Err(AuthError::config(format!(
-            "Invalid authentication method: {authentication} must be one of: [ActiveDirectoryServicePrincipal, ActiveDirectoryAccessToken, ActiveDirectoryPassword, environment]"
+            "Invalid authentication method: {authentication} must be one of: [ActiveDirectoryServicePrincipal, ActiveDirectoryAccessToken, ActiveDirectoryPassword, environment, CLI]"
         ))),
     }?;
     Ok(auth)
@@ -409,6 +431,30 @@ mod tests {
         assert_contains!(&uri, "sqlserver://myserver.database.windows.net:1433");
         assert_contains!(&uri, "database=mydb");
         assert_contains!(&uri, "fedauth=ActiveDirectoryEnvironment");
+    }
+
+    #[test]
+    fn test_cli_auth() {
+        // dbt-fabric lowercases `authentication` before comparing.
+        for authentication in ["CLI", "cli"] {
+            let config = AdapterConfig::new(Mapping::from_iter([
+                ("authentication".into(), authentication.into()),
+                ("host".into(), "myserver.database.windows.net".into()),
+                ("database".into(), "mydb".into()),
+            ]));
+
+            let outcome = SQLServerAuth::new(Box::new(crate::NoopAuthWarningPrinter))
+                .configure(&config)
+                .expect("configure");
+            let uri = uri_value(&outcome);
+
+            assert_contains!(&uri, "sqlserver://myserver.database.windows.net:1433");
+            assert_contains!(&uri, "database=mydb");
+            assert_contains!(&uri, "fedauth=ActiveDirectoryAzCli");
+            // This workflow takes no identity parameters.
+            assert!(!uri.contains("user+id"), "unexpected `user id` in {uri}");
+            assert!(!uri.contains("password="), "unexpected `password` in {uri}");
+        }
     }
 
     #[test]
@@ -617,5 +663,6 @@ mod tests {
             .expect_err("invalid authentication must fail");
 
         assert_contains!(err.msg(), "ActiveDirectoryAccessToken");
+        assert_contains!(err.msg(), "CLI");
     }
 }
