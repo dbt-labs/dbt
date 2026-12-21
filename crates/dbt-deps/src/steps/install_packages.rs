@@ -1,10 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path};
 
+use dbt_common::constants::{DBT_PACKAGES_LOCK_FILE, DBT_PROJECT_YML};
 use dbt_common::tracing::dbt_emit::emit_info_log_message;
 use dbt_common::tracing::span_info::find_and_update_span_attrs;
-use dbt_common::{ErrorCode, FsResult, constants::DBT_PACKAGES_LOCK_FILE, fs_err, stdfs};
-use dbt_schemas_core::packages::{DbtPackageLock, DbtPackagesLock};
+use dbt_common::{ErrorCode, FsResult, fs_err, stdfs};
+use dbt_schemas_core::packages::{DbtPackageLock, DbtPackagesLock, HubPackageLock};
 use dbt_telemetry::DepsAllPackagesInstalled;
 use dbt_yaml::Verbatim;
 
@@ -44,9 +45,33 @@ fn scrub_package_lock_for_file(dbt_packages_lock: &mut DbtPackagesLock) {
     }
 }
 
+/// Written into an installed Hub package's dir. Records the lock entry it was installed from.
+const INSTALL_MARKER_FILE: &str = ".dbt_package_lock";
+
+/// The marker for a locked Hub package. The flag is part of it because it changes which
+/// tarball is downloaded for the same version.
+fn hub_install_marker(
+    package: &HubPackageLock,
+    use_v2_compatible_package_downloads: bool,
+) -> String {
+    format!(
+        "hub: {}@{}\nuse_v2_compatible_package_downloads: {}\n",
+        package.package, package.version, use_v2_compatible_package_downloads
+    )
+}
+
+/// True when `package_dir` holds a package installed from the lock entry behind `marker`.
+/// A Hub version never changes, so such a package needs no reinstall.
+fn is_installed(package_dir: &Path, marker: &str) -> bool {
+    package_dir.join(DBT_PROJECT_YML).is_file()
+        && std::fs::read_to_string(package_dir.join(INSTALL_MARKER_FILE))
+            .is_ok_and(|installed| installed == marker)
+}
+
 /// Installs each locked package into its own scratch dir under `packages_install_path`,
 /// then moves each package out of its scratch dir to `<packages_install_path>/<name>`.
 /// A failed download leaves the previous packages and `package-lock.yml` unchanged.
+/// A Hub package already installed at the locked version is left as it is.
 pub async fn install_packages(
     ctx: &DepsOperationContext<'_>,
     dbt_packages_lock: &DbtPackagesLock,
@@ -82,6 +107,23 @@ pub async fn install_packages(
 
     ctx.check_cancellation()?;
 
+    // Hub package id -> (dir name, install marker).
+    let hub_markers: HashMap<&str, (&str, String)> = dbt_packages_lock
+        .packages
+        .iter()
+        .filter_map(|package| match package {
+            DbtPackageLock::Hub(hub) => Some((
+                hub.package.as_str(),
+                (
+                    hub.name.as_str(),
+                    hub_install_marker(hub, ctx.use_v2_compatible_package_downloads),
+                ),
+            )),
+            _ => None,
+        })
+        .collect();
+
+    let mut installed = HashSet::new();
     let to_install: Vec<&UnpinnedPackage> = package_listing
         .packages
         .values()
@@ -94,11 +136,24 @@ pub async fn install_packages(
                     p.name.as_ref().unwrap_or(&p.private)
                 ));
                 false
+            } else if let UnpinnedPackage::Hub(p) = pkg
+                && let Some((name, marker)) = hub_markers.get(p.package.as_str())
+                && check_package_dir_name(name).is_ok()
+                && is_installed(&packages_install_path.join(name), marker)
+            {
+                installed.insert(name.to_string());
+                false
             } else {
                 true
             }
         })
         .collect();
+    if !installed.is_empty() {
+        emit_info_log_message(format!(
+            "Skipping {} package(s) already installed at the locked version",
+            installed.len()
+        ));
+    }
 
     let staged = install_packages_concurrent(ctx, packages_install_path, &to_install).await?;
 
@@ -107,8 +162,22 @@ pub async fn install_packages(
         check_package_dir_name(&package.name)?;
     }
 
-    let mut installed = HashSet::new();
+    let markers_by_name: HashMap<&str, &str> = hub_markers
+        .values()
+        .map(|(name, marker)| (*name, marker.as_str()))
+        .collect();
     for package in staged {
+        if let Some(marker) = markers_by_name.get(package.name.as_str()) {
+            std::fs::write(package.path.join(INSTALL_MARKER_FILE), marker).map_err(|e| {
+                fs_err!(
+                    ErrorCode::IoError,
+                    "Failed to write {} for package '{}': {}",
+                    INSTALL_MARKER_FILE,
+                    package.name,
+                    e,
+                )
+            })?;
+        }
         let target = packages_install_path.join(&package.name);
         remove_entry(&target)?;
         stdfs::rename(&package.path, &target)?;
@@ -185,4 +254,51 @@ async fn install_packages_concurrent(
         );
     }
     Ok(staged)
+}
+
+#[cfg(test)]
+mod tests {
+    use dbt_schemas_core::packages::PackageVersion;
+
+    use super::*;
+
+    fn hub_lock(version: &str) -> HubPackageLock {
+        HubPackageLock {
+            package: "fivetran/hubspot".to_string(),
+            name: "hubspot".to_string(),
+            version: PackageVersion::String(version.to_string()),
+        }
+    }
+
+    #[test]
+    fn a_package_is_installed_only_when_its_marker_matches_the_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("hubspot");
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = hub_install_marker(&hub_lock("1.2.0"), false);
+
+        // No project file and no marker.
+        assert!(!is_installed(&dir, &marker));
+
+        // A project file from an install that wrote no marker.
+        std::fs::write(dir.join(DBT_PROJECT_YML), "name: hubspot\n").unwrap();
+        assert!(!is_installed(&dir, &marker));
+
+        std::fs::write(dir.join(INSTALL_MARKER_FILE), &marker).unwrap();
+        assert!(is_installed(&dir, &marker));
+
+        // Another locked version, or another download kind, needs a reinstall.
+        assert!(!is_installed(
+            &dir,
+            &hub_install_marker(&hub_lock("1.3.0"), false)
+        ));
+        assert!(!is_installed(
+            &dir,
+            &hub_install_marker(&hub_lock("1.2.0"), true)
+        ));
+
+        // A marker without the package is not an install.
+        std::fs::remove_file(dir.join(DBT_PROJECT_YML)).unwrap();
+        assert!(!is_installed(&dir, &marker));
+    }
 }
