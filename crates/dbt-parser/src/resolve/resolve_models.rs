@@ -681,9 +681,10 @@ async fn build_model_nodes(
             .get(ref_name)
             .and_then(|mpe| mpe.version_info.as_ref().map(|v| v.version.clone()));
 
-        let maybe_latest_version = models_properties_sans_semantics
+        let node_versions = models_properties_sans_semantics
             .get(ref_name)
-            .and_then(|mpe| mpe.version_info.as_ref().map(|v| v.latest_version.clone()));
+            .and_then(|mpe| mpe.version_info.as_ref())
+            .map(|v| (v.node_version.clone(), v.node_latest_version.clone()));
 
         let name_span = models_properties_sans_semantics
             .get(ref_name)
@@ -1271,8 +1272,8 @@ async fn build_model_nodes(
                 } else {
                     IntrospectionKind::None
                 },
-                version: maybe_version.map(|v| v.into()),
-                latest_version: maybe_latest_version.map(|v| v.into()),
+                version: node_versions.as_ref().map(|(version, _)| version.clone()),
+                latest_version: node_versions.map(|(_, latest_version)| latest_version),
                 constraints: model_constraints,
                 deprecation_date,
                 primary_key: vec![], // applied in resolver.rs -> primary_key_inference.rs
