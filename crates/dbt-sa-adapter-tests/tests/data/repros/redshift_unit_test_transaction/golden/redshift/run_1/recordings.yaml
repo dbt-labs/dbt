@@ -149,13 +149,16 @@ unit_test.redshift_unit_test_transaction.doubled.test_doubled:
     (SELECT doubled, 'expected' AS actual_or_expected FROM ci_redshift_unit_test_transaction_doubled_expect)
     ) unit_test_diff
     ORDER BY doubled
-unit_test.redshift_unit_test_transaction.doubled.test_doubled-6ada93b4:
+unit_test.redshift_unit_test_transaction.doubled.test_doubled-8784fb54:
 - sequence: 0
   type: execute
   sql: |-
     SELECT
     column_name,
     data_type,
+    character_maximum_length,
+    numeric_precision,
+    numeric_scale,
     is_nullable,
     remarks,
     EXISTS(SELECT 1 FROM SVV_EXTERNAL_TABLES

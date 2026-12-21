@@ -1,0 +1,7 @@
+kind: Fixes
+body: Redshift get_columns_in_relation now returns real varchar lengths and numeric precision/scale instead of varchar(256) / numeric(38,10) from the schema cache.
+time: 2026-12-21T12:35:31.763946319Z
+custom:
+    author: ksaiharshavinay
+    issue: "17604"
+    project: dbt-core
