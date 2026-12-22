@@ -702,10 +702,30 @@ fn match_test_name(
 ) -> FsResult<bool> {
     if node.resource_type() == NodeType::Test {
         // For generic tests, match against test_metadata.name (the base test name)
-        // to align with dbt-core behavior
+        // to align with dbt-core behavior. Also match the namespaced form
+        // (e.g. "dbt_utils.equality") so a selector can name one package's
+        // test, as written in YAML. Bare builtins have no namespace stored,
+        // so they also match "dbt.<name>"; bare local custom tests do not.
         if let Some(test) = node.as_any().downcast_ref::<DbtTest>() {
             if let Some(ref metadata) = test.__test_attr__.test_metadata {
-                return Ok(fnmatch(pattern, &metadata.name));
+                if fnmatch(pattern, &metadata.name) {
+                    return Ok(true);
+                }
+                let namespace = match metadata.namespace.as_deref() {
+                    Some(namespace) => Some(namespace),
+                    None if matches!(
+                        metadata.name.as_str(),
+                        "unique" | "not_null" | "accepted_values" | "relationships"
+                    ) =>
+                    {
+                        Some("dbt")
+                    }
+                    None => None,
+                };
+                return Ok(match namespace {
+                    Some(namespace) => fnmatch(pattern, &format!("{namespace}.{}", metadata.name)),
+                    None => false,
+                });
             }
         }
         // Fall back to common_attr.name for singular tests (no test_metadata)
@@ -2751,6 +2771,61 @@ mod tests {
             )
             .unwrap()
         );
+    }
+
+    #[test]
+    fn test_match_test_name_namespaced() {
+        fn generic_test(name: &str, namespace: Option<&str>) -> Arc<DbtTest> {
+            Arc::new(DbtTest {
+                __common_attr__: CommonAttributes {
+                    name: format!("{name}_my_model_abc123"),
+                    unique_id: format!("test.my_project.{name}_my_model_abc123"),
+                    ..Default::default()
+                },
+                __test_attr__: DbtTestAttr {
+                    test_metadata: Some(TestMetadata {
+                        name: name.to_string(),
+                        kwargs: Default::default(),
+                        namespace: namespace.map(str::to_string),
+                    }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+        }
+        let matches = |pattern: &str, node: &Arc<DbtTest>| {
+            match_test_name(pattern, node.as_ref(), node.common()).unwrap()
+        };
+
+        // Namespaced generic test, as written in YAML: dbt_utils.equality
+        let equality = generic_test("equality", Some("dbt_utils"));
+        assert!(matches("dbt_utils.equality", &equality));
+        assert!(matches("equality", &equality));
+        assert!(matches("dbt_utils.*", &equality));
+        assert!(matches("*.equality", &equality));
+        assert!(!matches("other_package.equality", &equality));
+        assert!(!matches("dbt.equality", &equality));
+
+        // Bare name still matches across packages.
+        let other_unique = generic_test("unique", Some("some_other_package"));
+        assert!(matches("unique", &other_unique));
+        assert!(matches("some_other_package.unique", &other_unique));
+        assert!(!matches("dbt.unique", &other_unique));
+        assert!(!matches("dbt_utils.unique", &other_unique));
+
+        // Builtin written bare in YAML (namespace None) matches dbt.<name>.
+        let builtin_unique = generic_test("unique", None);
+        assert!(matches("unique", &builtin_unique));
+        assert!(matches("dbt.unique", &builtin_unique));
+        // Wildcard patterns can now match namespace text too.
+        assert!(matches("dbt*", &builtin_unique));
+        assert!(!matches("dbt_utils.unique", &builtin_unique));
+
+        // Local custom generic test (namespace None, not a builtin) is not
+        // in the dbt namespace.
+        let local_custom = generic_test("range_min_max", None);
+        assert!(matches("range_min_max", &local_custom));
+        assert!(!matches("dbt.range_min_max", &local_custom));
     }
 
     #[test]
