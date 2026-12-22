@@ -63,7 +63,7 @@ enum BigqueryAuthType<'a> {
 struct BigqueryConnArgs<'a> {
     pub project_id: Option<String>,
     pub quota_project: Option<Cow<'a, str>>,
-    pub dataset_id: String,
+    pub dataset_id: Option<String>,
     pub api_endpoint: Option<HostEndpoint>,
     pub storage_read_api_endpoint: Option<HostEndpoint>,
     pub location: Option<&'a str>,
@@ -169,7 +169,9 @@ impl<'a> AuthArgsIR for BigqueryAuthIR<'a> {
         if let Some(quota_project) = conn.quota_project {
             builder.with_named_option(bigquery::AUTH_QUOTA_PROJECT, quota_project.into_owned())?;
         }
-        builder.with_named_option(bigquery::DATASET_ID, conn.dataset_id)?;
+        if let Some(dataset_id) = conn.dataset_id {
+            builder.with_named_option(bigquery::DATASET_ID, dataset_id)?;
+        }
         if let Some(endpoint) = conn.api_endpoint {
             builder.with_named_option(bigquery::API_ENDPOINT, endpoint.url())?;
         }
@@ -345,26 +347,18 @@ fn project_id(config: &AdapterConfig) -> Result<Option<String>, AuthError> {
     Ok(project_id.map(|s| s.into_owned()))
 }
 
-/// Derive the dataset ID from the config.
-fn dataset_id(config: &AdapterConfig) -> Result<String, AuthError> {
+/// Derive the dataset ID from the config. It is optional because the driver only uses it as
+/// the default dataset for unqualified names.
+fn dataset_id(config: &AdapterConfig) -> Result<Option<String>, AuthError> {
     let dataset = config.get_string("dataset");
     let schema = config.get_string("schema");
-    let dataset_id = if let Some(d) = dataset {
-        if schema.is_some() {
-            return Err(AuthError::config(
-                "Don't specify both 'dataset' and 'schema' in BigQuery config, they are aliases",
-            ));
-        }
-        d
-    } else if let Some(s) = schema {
-        s
-    } else {
+    if dataset.is_some() && schema.is_some() {
         return Err(AuthError::config(
-            "Missing required field 'dataset' or 'schema'",
+            "Don't specify both 'dataset' and 'schema' in BigQuery config, they are aliases",
         ));
-    };
+    }
 
-    Ok(dataset_id.into_owned())
+    Ok(dataset.or(schema).map(|d| d.into_owned()))
 }
 
 fn resolve_impersonate_scopes(config: &AdapterConfig) -> String {
@@ -552,6 +546,14 @@ mod tests {
         let auth = BigqueryAuth::new(Box::new(crate::NoopAuthWarningPrinter));
         let adapter_config = AdapterConfig::new(config);
         auth.configure(&adapter_config)
+    }
+
+    #[test]
+    fn test_dataset_is_optional() {
+        let mut config = base_config_oauth();
+        config.remove("schema");
+        let builder = try_configure(config).expect("configure without a dataset");
+        assert_eq!(other_option_value(&builder, bigquery::DATASET_ID), None);
     }
 
     #[test]
