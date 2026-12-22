@@ -5,6 +5,9 @@ All adapter macros are currently maintained in:
 
 ## Changelog
 
+### [2026-12-14]
+  - dbt-postgres: `postgres__get_columns_in_relation` unions a pg_catalog branch for materialized views (relkind 'm'), which information_schema.columns excludes, mirroring that view's definition so data_type and sizes match tables and views (#17528; not yet upstream)
+
 ### [2026-11-12]
   - dbt-bigquery: new shared `get_function_javascript_options` hook (dispatched, renders nothing by default) called after `LANGUAGE js` in `default__get_aggregate_function_create_replace_signature` and `bigquery__scalar_function_create_replace_signature_javascript`; `bigquery__get_function_javascript_options` renders `OPTIONS (library=[...])` from the `external_libraries` config for JavaScript UDFs (Fusion-first; not yet upstream)
 
