@@ -37,12 +37,12 @@ use crate::engine::connection::{connection_fingerprint, set_connection_fingerpri
 use crate::engine::database::AdapterDatabase;
 use crate::engine::query_comment::QueryCommentConfig;
 use crate::engine::retry::{ConnectionRetryPolicy, QueryRetryPolicy};
-use crate::errors::{
-    AdapterError, AdapterErrorKind, adbc_error_to_adapter_error, arrow_error_to_adapter_error,
-    is_bridge_adbc_error,
-};
 use crate::sql_types::TypeOps;
 use crate::stmt_splitter::StmtSplitter;
+use dbt_adapter_engine::error::{
+    AdapterError, AdapterErrorKind, adbc_error_to_adapter_error, arrow_error_to_adapter_error,
+    enrich_connection_error,
+};
 
 /// The dbt platform project and account this engine connects on behalf of.
 #[derive(Debug, Clone, Default)]
@@ -380,7 +380,7 @@ impl AdbcEngine {
 
         let (database_builder, auth_method, platform_token_expires_at) = self
             .configured_database_builder(config)
-            .map_err(crate::errors::auth_error_to_adapter_error)?;
+            .map_err(dbt_adapter_engine::error::auth_error_to_adapter_error)?;
         let load_strategy = match (use_cloud_credentials, self.adapter_type) {
             (true, _) => LoadStrategy::Bridge,
             (false, AdapterType::DuckDB) => LoadStrategy::SystemThenCdnCache,
@@ -477,7 +477,7 @@ impl AdbcEngine {
     fn resolve_platform_token(&self) -> AdapterResult<(String, Option<SystemTime>)> {
         let (builder, expires_at) = self
             .configure_cloud_database(self.auth.backend())
-            .map_err(crate::errors::auth_error_to_adapter_error)?;
+            .map_err(dbt_adapter_engine::error::auth_error_to_adapter_error)?;
         let opts = builder.into_iter().collect::<Vec<_>>();
         let token = platform_token(&opts).ok_or_else(|| {
             AdapterError::new(
@@ -569,7 +569,7 @@ impl AdbcEngine {
         config: &AdapterConfig,
     ) -> AdapterResult<()> {
         let mut all_stmts = dbt_auth::generate_duckdb_init_sql(config)
-            .map_err(crate::errors::auth_error_to_adapter_error)?;
+            .map_err(dbt_adapter_engine::error::auth_error_to_adapter_error)?;
 
         // Append catalog-driven ATTACH statements for DuckDB REST catalogs, unless the
         // config opts out: a database that runs untrusted SQL must not see them.
@@ -828,7 +828,7 @@ impl AdapterEngine for AdbcEngine {
             EngineMode::Live => {
                 let (builder, _, _) = self
                     .configured_database_builder(config)
-                    .map_err(crate::errors::auth_error_to_adapter_error)?;
+                    .map_err(dbt_adapter_engine::error::auth_error_to_adapter_error)?;
                 let opts = builder.into_iter().collect::<Vec<_>>();
                 let database_fp = config_fingerprint(&opts).as_u64();
                 session_fingerprint(self.adapter_type, database_fp, config)
@@ -895,7 +895,8 @@ impl AdapterEngine for AdbcEngine {
         let retry_policy = ConnectionRetryPolicy::new(self.adapter_type(), config);
         let mut conn = retry_policy
             .execute(config, connect)
-            .map_err(|e| enrich_connection_error(self.adapter_type(), e, config))?;
+            .map_err(|e| enrich_connection_error(self.adapter_type(), e, database.as_ref(), config))
+            .map_err(adbc_error_to_adapter_error)?;
         match self.adapter_type {
             // Relation listing only needs table names and types. We're also not using
             // wildcards.
@@ -921,7 +922,7 @@ impl AdapterEngine for AdbcEngine {
             AdapterType::MotherDuck => {
                 dbt_auth::DuckDbSettings::from_config(config)
                     .and_then(|settings| settings.apply(conn.as_mut()))
-                    .map_err(crate::errors::auth_error_to_adapter_error)?;
+                    .map_err(dbt_adapter_engine::error::auth_error_to_adapter_error)?;
             }
             _ => {}
         }
@@ -1010,50 +1011,6 @@ fn disable_buggy_duckdb_window_optimizer(conn: &mut dyn Connection) -> AdapterRe
     Ok(())
 }
 
-/// Enrich connection errors with adapter-specific hints where possible.
-fn enrich_connection_error(
-    adapter_type: AdapterType,
-    mut err: adbc_core::error::Error,
-    config: &AdapterConfig,
-) -> AdapterError {
-    use AdapterType::*;
-    match adapter_type {
-        // If `err` looks like a Snowflake HTTP 403 connection failure, replace
-        // its message with one that hints at a misconfigured account identifier.
-        // Other errors are returned unchanged.
-        //
-        // We key off HTTP 403 in the error message because that is the specific
-        // status Snowflake returns when the account subdomain is not recognized.
-        // The Go ADBC driver does not expose a dedicated vendor code for this
-        // case (the error arrives as a raw HTTP failure, not a typed
-        // SnowflakeError), so substring matching on the status code is the most
-        // reliable signal available.
-        //
-        // A Bridge 403 comes from the gateway, not from the Snowflake account.
-        Snowflake if err.message.contains(": 403") && !is_bridge_adbc_error(&err) => {
-            let account_display = config
-                .get_string("account")
-                .map(|a| format!("'{a}'"))
-                .unwrap_or_else(|| "<unknown>".to_string());
-            err.message = format!(
-                "Could not connect to Snowflake. One possible cause is an incorrect \
-account identifier ({account_display}).\n\n\
-If the 'account' field in your profile is wrong, the value should be \
-in the format '<orgname>-<account_name>' (e.g. 'myorg-myaccount') and \
-must not include '.snowflakecomputing.com'.\n\n\
-You can find your account identifier in Snowsight under \
-Admin > Accounts, or by running:\n  \
-SELECT CURRENT_ORGANIZATION_NAME() || '-' || CURRENT_ACCOUNT_NAME()\n\n\
-See: https://docs.snowflake.com/en/user-guide/admin-account-identifier#requirements-for-account-identifiers\n\n\
-Original error: {}",
-                err.message
-            );
-            adbc_error_to_adapter_error(err)
-        }
-        _ => adbc_error_to_adapter_error(err),
-    }
-}
-
 /// Hook for adapters that need to differentiate connection settings.
 fn session_fingerprint(
     adapter_type: AdapterType,
@@ -1063,7 +1020,7 @@ fn session_fingerprint(
     match adapter_type {
         AdapterType::MotherDuck => {
             let settings = dbt_auth::DuckDbSettings::from_config(config)
-                .map_err(crate::errors::auth_error_to_adapter_error)?;
+                .map_err(dbt_adapter_engine::error::auth_error_to_adapter_error)?;
             let mut hasher = std::hash::DefaultHasher::new();
             std::hash::Hash::hash(&database_fp, &mut hasher);
             std::hash::Hash::hash(&settings, &mut hasher);
@@ -1076,10 +1033,10 @@ fn session_fingerprint(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::database::AUTH_METHOD_OPTION;
     use crate::sql_types::DefaultTypeOps;
     use crate::stmt_splitter::DefaultStmtSplitter;
     use arrow_array::types::Int64Type;
+    use dbt_adapter_engine::AUTH_METHOD_OPTION;
     use dbt_yaml::Mapping;
     use minijinja::Environment;
     use minijinja::value::Value;
@@ -1087,25 +1044,6 @@ mod tests {
 
     fn settings_config(yaml: &str) -> AdapterConfig {
         AdapterConfig::new(dbt_yaml::from_str(yaml).unwrap())
-    }
-
-    #[test]
-    fn snowflake_403_hint_keeps_sqlstate_and_vendor_code() {
-        let mut err = adbc_core::error::Error::with_message_and_status(
-            "[Snowflake] 261000 (08001): 403 Forbidden: 403",
-            adbc_core::error::Status::IO,
-        );
-        err.sqlstate = b"08001".map(|b| b as _);
-        err.vendor_code = 261000;
-        let config = settings_config("account: myorg-myaccount");
-        let err = enrich_connection_error(AdapterType::Snowflake, err, &config);
-        assert!(err.message().contains("'myorg-myaccount'"), "{err}");
-        assert!(
-            err.message().contains("Original error: [Snowflake]"),
-            "{err}"
-        );
-        assert_eq!(err.sqlstate(), "08001");
-        assert_eq!(err.vendor_code(), Some(261000));
     }
 
     #[test]
@@ -1348,7 +1286,7 @@ mod cloud_credential_tests {
         next_platform_token_refresh, refresh_platform_token, set_platform_token,
         sync_platform_token,
     };
-    use crate::errors::{AdapterError, AdapterErrorKind};
+    use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind};
     use dbt_adbc::database::DatabaseInfo;
     use dbt_adbc::{Backend, Connection, Database};
 
@@ -1643,7 +1581,7 @@ mod cloud_credential_tests {
             &mut state,
             now,
             || {
-                Err(crate::errors::auth_error_to_adapter_error(
+                Err(dbt_adapter_engine::error::auth_error_to_adapter_error(
                     dbt_auth::AuthError::config("no session"),
                 ))
             },

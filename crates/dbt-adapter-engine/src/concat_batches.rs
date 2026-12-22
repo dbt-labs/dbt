@@ -6,7 +6,7 @@ use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{ArrowError, DataType, Field, Schema};
 use dbt_common::{AdapterError, AdapterErrorKind, AdapterResult};
 
-use crate::errors::arrow_error_to_adapter_error;
+use crate::error::arrow_error_to_adapter_error;
 
 /// Cast the string/binary columns to their respective "view" versions.
 ///

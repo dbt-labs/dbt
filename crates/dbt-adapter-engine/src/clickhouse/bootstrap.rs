@@ -7,7 +7,7 @@ use dbt_adbc::Connection;
 use dbt_auth::AdapterConfig;
 use dbt_common::AdapterResult;
 
-use crate::errors::{AdapterError, AdapterErrorKind, adbc_error_to_adapter_error};
+use crate::error::{AdapterError, AdapterErrorKind, adbc_error_to_adapter_error};
 
 /// The profile `schema` (a ClickHouse database; the driver maps it to the
 /// ADBC schema).

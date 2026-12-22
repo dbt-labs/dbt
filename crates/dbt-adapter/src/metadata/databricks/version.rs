@@ -1,6 +1,6 @@
 use std::str::FromStr;
 
-use crate::errors::{AdapterError, AdapterErrorKind};
+use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind};
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EngineVersion {

@@ -4,8 +4,9 @@ use crate::connection::{AdapterConnectionFactory, ConnectionGuard};
 use crate::load_catalogs;
 use crate::relation::do_create_relation;
 use crate::sql_types::{TypeOps, make_arrow_field_v2};
-use crate::{AdapterResult, errors::AsyncAdapterResult, metadata::*};
+use crate::{AdapterResult, metadata::*};
 use arrow_schema::Schema;
+use dbt_adapter_engine::error::AsyncAdapterResult;
 use dbt_adapter_engine::record_batch::RecordBatchExt;
 
 use arrow_array::{Array, Int64Array, RecordBatch, StringArray};

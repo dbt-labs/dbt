@@ -34,12 +34,12 @@ use crate::AdapterType;
 use crate::cache::RelationCache;
 use crate::engine::query_comment::QueryCommentConfig;
 use crate::engine::retry::QueryRetryPolicy;
-use crate::errors::adbc_error_to_adapter_error;
 use crate::record_batch::{ROWS_AFFECTED_META, SchemaExt};
 use crate::sql::normalize::strip_sql_comments;
 use crate::sql_types::TypeOps;
 use crate::statement::*;
 use crate::stmt_splitter::StmtSplitter;
+use dbt_adapter_engine::error::adbc_error_to_adapter_error;
 
 /// Normalize result column names for Snowflake commands whose output schema is
 /// defined as lowercase.

@@ -5,10 +5,9 @@ use adbc_core::error::{Error, Result, Status};
 use adbc_core::options::{InfoCode, ObjectDepth, OptionConnection, OptionValue};
 use arrow_array::RecordBatchReader;
 use arrow_schema::Schema;
+use dbt_adapter_engine::AUTH_METHOD_OPTION;
 use dbt_adbc::{Connection, Statement};
 use dbt_auth::AuthMethod;
-
-use super::database::AUTH_METHOD_OPTION;
 
 /// The connection option that holds the config fingerprint of the engine that opened the
 /// connection, as the 8 little-endian bytes of a `u64`. Only [AdapterConnection] keeps it.

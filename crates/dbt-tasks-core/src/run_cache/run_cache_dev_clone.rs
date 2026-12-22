@@ -11,10 +11,10 @@ use crate::run_cache::run_cache_service::{
     legacy_freshness, run_cache_dialect, run_cache_metadata_query_options,
 };
 use crate::run_cache::run_cache_service::{record_dev_clone_decision, replay_dev_clone_decision};
-use dbt_adapter::errors::{AdapterErrorKind, Cancellable};
 use dbt_adapter::metadata::MetadataAdapter;
 use dbt_adapter::relation::create_relation_from_node;
 use dbt_adapter_core::AdapterType;
+use dbt_adapter_engine::error::{AdapterErrorKind, Cancellable};
 use dbt_common::tracing::dbt_emit::{emit_trace_log_message, emit_warn_log_message};
 use dbt_common::{ErrorCode, FsResult, fs_err};
 use dbt_schemas::materialization_resolver::MaterializationResolver;

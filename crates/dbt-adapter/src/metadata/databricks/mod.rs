@@ -33,7 +33,6 @@ use std::sync::LazyLock;
 
 use crate::adapter::adapter_impl::AdapterImpl;
 use crate::connection::{AdapterConnectionFactory, ConnectionGuard};
-use crate::errors::{AdapterError, AdapterResult, AsyncAdapterResult};
 use crate::metadata::CatalogAndSchema;
 use crate::metadata::databricks::dbr_capabilities::DbrComputeContext;
 use crate::metadata::databricks::describe_json::{
@@ -59,6 +58,7 @@ use crate::relation::databricks::is_shallow_clone_type;
 use crate::sql_types::{TypeOps, make_arrow_field_v2};
 use crate::time_machine::{args_freshness_with_overrides, with_time_machine_metadata_wrapper};
 use crate::{AdapterEngine, AdapterResponse};
+use dbt_adapter_engine::error::{AdapterError, AdapterResult, AsyncAdapterResult};
 use dbt_adapter_engine::record_batch::RecordBatchExt;
 
 pub mod dbr_capabilities;

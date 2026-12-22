@@ -1,7 +1,7 @@
-use crate::errors::{AdapterError, AdapterErrorKind, AdapterResult};
 use crate::relation::config_v2::{
     ComponentConfig, ComponentConfigLoader, SimpleComponentConfigImpl, diff, impl_loader,
 };
+use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind, AdapterResult};
 
 use crate::value::none_value;
 use arrow_schema::Schema;

@@ -1,6 +1,6 @@
 //! Util methods for creating query context.
 
-use crate::errors::AdapterResult;
+use dbt_adapter_engine::error::AdapterResult;
 
 use dbt_adapter_core::DBT_EXECUTION_PHASES;
 use dbt_adbc::QueryCtx;

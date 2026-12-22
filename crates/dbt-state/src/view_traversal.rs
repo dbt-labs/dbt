@@ -23,8 +23,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, OnceLock};
 
 use dbt_adapter::AdapterType;
-use dbt_adapter::errors::{AdapterError, AdapterErrorKind, AdapterResult};
 use dbt_adapter::metadata::{MetadataAdapter, ViewDefinition};
+use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind, AdapterResult};
 use dbt_common::cancellation::{Cancellable, CancellationToken};
 use dbt_common::collections::SccHashMap;
 use dbt_common::sources_extractor::{ExtractedUpstreams, SourcesExtractor};
@@ -600,11 +600,11 @@ fn synthetic_relation_from_parts(
 mod tests {
     use super::*;
     use dbt_adapter::AdapterType;
-    use dbt_adapter::errors::AdapterResult;
     use dbt_adapter::metadata::{
         CatalogAndSchema, MetadataAdapter, MetadataFreshness, RelationSchemaPair, RelationVec,
     };
     use dbt_adapter_core::ExecutionPhase;
+    use dbt_adapter_engine::error::AdapterResult;
     use dbt_common::AsyncAdapterResult;
     use dbt_common::cancellation::CancellationToken;
     use dbt_common::sources_extractor::ExtractedUpstreams;

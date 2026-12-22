@@ -3,17 +3,12 @@ use std::sync::Arc;
 use adbc_core::error::{Error, Result, Status};
 use adbc_core::options::{AdbcVersion, InfoCode, OptionConnection, OptionDatabase, OptionValue};
 use arrow_array::Array;
+use dbt_adapter_engine::AUTH_METHOD_OPTION;
 use dbt_adbc::database::DatabaseInfo;
 use dbt_adbc::{Connection, Database};
 use dbt_auth::AuthMethod;
 
 use super::connection::AdapterConnection;
-
-/// The database option that holds the [AuthMethod] the database's connections authenticate with.
-///
-/// [AdapterDatabase] keeps it and never passes it to the driver. Its value is
-/// [AuthMethod::as_str]; parse it back with [AuthMethod::parse].
-pub(crate) const AUTH_METHOD_OPTION: &str = "dbt.auth_method";
 
 /// The [Database] that [AdbcEngine](super::AdbcEngine) hands out. It delegates every call to the
 /// database the driver built, except [AUTH_METHOD_OPTION], which it keeps itself.

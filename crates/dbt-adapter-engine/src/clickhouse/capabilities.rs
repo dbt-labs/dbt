@@ -1,6 +1,6 @@
 //! ClickHouse server capabilities, probed once per engine.
 
-use crate::errors::{AdapterError, AdapterErrorKind, AdapterResult};
+use crate::error::{AdapterError, AdapterErrorKind, AdapterResult};
 
 /// ClickHouse server capabilities, probed once per engine and reused for every
 /// model/thread of that invocation (as the Python client does at connection

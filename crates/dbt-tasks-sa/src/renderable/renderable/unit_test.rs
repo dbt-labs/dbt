@@ -8,7 +8,6 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock, Weak};
 
-use dbt_adapter::errors::into_fs_error;
 use dbt_adapter::formatter::SqlLiteralFormatter;
 use dbt_adapter::metadata::BIGQUERY_PSEUDOCOLUMNS;
 use dbt_adapter::relation::{RelationObject, create_relation_from_node};
@@ -16,6 +15,7 @@ use dbt_adapter::sql_types::{TypeOps, make_arrow_field};
 use dbt_adapter::stmt_splitter::{DefaultStmtSplitter, StmtSplitter};
 use dbt_adapter::{Adapter, Column, ColumnBuilder};
 use dbt_adapter_core::{AdapterType, ExecutionPhase, quote_char};
+use dbt_adapter_engine::error::into_fs_error;
 use dbt_common::cancellation::Cancellable;
 use dbt_common::collections::SccHashMap;
 use dbt_common::constants::DBT_CTE_PREFIX;

@@ -13,7 +13,7 @@ mod lake_compute;
 mod redshift;
 mod snowflake;
 
-use crate::errors::is_bridge_adbc_error;
+use crate::error::is_bridge_adbc_error;
 
 #[derive(Debug)]
 pub enum BackoffStrategy {

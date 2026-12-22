@@ -4,9 +4,6 @@ use crate::config::AdapterConfig;
 use crate::connection::{ConnectionGuard, borrow_tlocal_connection, open_transaction};
 use crate::engine::stmt::Stmt;
 use crate::engine::{AdapterEngine, AdbcEngine, Options as ExecuteOptions};
-use crate::errors::{
-    AdapterError, AdapterErrorKind, adbc_error_to_adapter_error, arrow_error_to_adapter_error,
-};
 use crate::formatter::SqlLiteralFormatter;
 use crate::formatter::format_sql_with_bindings;
 use crate::macro_exec::{
@@ -49,6 +46,9 @@ use crate::sql_types::TypeOps;
 use crate::stmt_splitter::StmtSplitter;
 use crate::value::*;
 use crate::{AdapterResult, load_catalogs, python};
+use dbt_adapter_engine::error::{
+    AdapterError, AdapterErrorKind, adbc_error_to_adapter_error, arrow_error_to_adapter_error,
+};
 use dbt_adapter_engine::record_batch::RecordBatchExt;
 
 use adbc_core::options::OptionValue;
