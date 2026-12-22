@@ -17,6 +17,7 @@ use crate::value::none_value;
 use dbt_adapter_core::AdapterType;
 use dbt_adapter_sql::ident::{Ident, max_identifier_length};
 use dbt_adapter_sql::join_dotted;
+use dbt_common::tracing::dbt_emit::emit_warn_log_message;
 use dbt_common::{ErrorCode, FsResult, constants::DBT_CTE_PREFIX, fs_err};
 use dbt_frontend_common::ident::Identifier;
 use dbt_schema_store::CanonicalFqn;
@@ -682,6 +683,37 @@ fn target_lag_of(config: &RelationConfig) -> Option<&Option<String>> {
         .map(|component| &component.value)
 }
 
+fn row_timestamp_of(config: &RelationConfig) -> Option<Option<bool>> {
+    config
+        .get(components::row_timestamp::TYPE_NAME)?
+        .as_any()
+        .downcast_ref::<SimpleComponentConfigImpl<Option<bool>>>()
+        .map(|component| component.value)
+}
+
+/// The row_timestamp diff never disables ROW_TIMESTAMP, because that permanently deletes the
+/// stored row timestamps. Says so when the config asks for it, rather than ignoring it silently.
+fn warn_if_row_timestamp_disable_skipped(
+    local_config: &dyn InternalDbtNodeAttributes,
+    desired_state: &RelationConfig,
+    current_state: &RelationConfig,
+) {
+    if row_timestamp_of(desired_state) == Some(Some(false))
+        && row_timestamp_of(current_state) == Some(Some(true))
+    {
+        emit_warn_log_message(
+            ErrorCode::SnowflakeRowTimestampDisableNotApplied,
+            format!(
+                "`row_timestamp` is false for {}, but its dynamic table has ROW_TIMESTAMP \
+                 enabled. dbt does not disable it, because that permanently deletes the stored \
+                 row timestamps. Run `ALTER DYNAMIC TABLE ... SET ROW_TIMESTAMP = FALSE` to \
+                 disable it, or rebuild with --full-refresh.",
+                local_config.unique_id()
+            ),
+        );
+    }
+}
+
 /// A static interactive table is a plain `TABLE` with no warehouse attached, so it cannot be
 /// made refreshing in place: Snowflake rejects `ALTER INTERACTIVE TABLE ... SET TARGET_LAG`
 /// with `001420`. The reverse direction is equally unalterable but visible from the changeset
@@ -714,6 +746,13 @@ fn dynamic_table_config_changeset_from_local_config(
     let desired_state = loader.from_local_config(local_config)?;
 
     let mut changeset = RelationConfig::diff(&desired_state, &current_state);
+    // A full refresh rebuilds the table with the configured `row_timestamp = false`, so only
+    // warn when the table is kept.
+    if config_relation_type == SnowflakeConfigRelationType::DynamicTable
+        && !changeset.requires_full_refresh()
+    {
+        warn_if_row_timestamp_disable_skipped(local_config, &desired_state, &current_state);
+    }
     if config_relation_type == SnowflakeConfigRelationType::InteractiveTable
         && target_lag_newly_set(&desired_state, &current_state)
     {

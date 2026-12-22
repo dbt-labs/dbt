@@ -1,0 +1,7 @@
+kind: Features
+body: Support `execute_as_user` and `use_secondary_roles` for Snowflake dynamic tables, including custom incremental and dynamic Iceberg tables. A change is applied in place with ALTER DYNAMIC TABLE ... SET EXECUTE AS USER; an unset config leaves the table's user alone, except under `snowflake_dynamic_table_create_or_alter`, where CREATE OR ALTER re-declares the table and so unsets it
+time: 2026-12-15T17:52:20.600091-08:00
+custom:
+    author: newsatit
+    issue: ""
+    project: dbt-core

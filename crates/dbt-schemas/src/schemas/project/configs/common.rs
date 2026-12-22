@@ -311,6 +311,13 @@ pub struct WarehouseSpecificNodeConfig {
     pub initialize: Option<String>,
     #[warehouse(valid(materializing))]
     pub scheduler: Option<String>,
+    #[serde(default, deserialize_with = "bool_or_string_bool")]
+    #[warehouse(valid(materializing))]
+    pub row_timestamp: Option<bool>,
+    #[warehouse(valid(materializing))]
+    pub execute_as_user: Option<String>,
+    #[warehouse(valid(materializing))]
+    pub use_secondary_roles: Option<StringOrArrayOfStrings>,
     #[warehouse(valid(materializing))]
     pub tmp_relation_type: Option<String>,
     #[warehouse(valid(materializing))]
@@ -792,6 +799,9 @@ pub fn same_warehouse_config(
     let refresh_mode_eq = self_wh.refresh_mode == other_wh.refresh_mode;
     let initialize_eq = self_wh.initialize == other_wh.initialize;
     let scheduler_eq = self_wh.scheduler == other_wh.scheduler;
+    let row_timestamp_eq = self_wh.row_timestamp == other_wh.row_timestamp;
+    let execute_as_user_eq = self_wh.execute_as_user == other_wh.execute_as_user;
+    let use_secondary_roles_eq = self_wh.use_secondary_roles == other_wh.use_secondary_roles;
     let tmp_relation_type_eq = self_wh.tmp_relation_type == other_wh.tmp_relation_type;
     let query_tag_eq = self_wh.query_tag == other_wh.query_tag;
     let automatic_clustering_eq = self_wh.automatic_clustering == other_wh.automatic_clustering;
@@ -898,6 +908,9 @@ pub fn same_warehouse_config(
         && refresh_mode_eq
         && initialize_eq
         && scheduler_eq
+        && row_timestamp_eq
+        && execute_as_user_eq
+        && use_secondary_roles_eq
         && tmp_relation_type_eq
         && query_tag_eq
         && automatic_clustering_eq
@@ -1411,6 +1424,30 @@ pub fn same_warehouse_config(
                     Some((
                         format!("{:?}", &self_wh.scheduler),
                         format!("{:?}", &other_wh.scheduler),
+                    )),
+                ),
+                (
+                    "row_timestamp",
+                    row_timestamp_eq,
+                    Some((
+                        format!("{:?}", &self_wh.row_timestamp),
+                        format!("{:?}", &other_wh.row_timestamp),
+                    )),
+                ),
+                (
+                    "execute_as_user",
+                    execute_as_user_eq,
+                    Some((
+                        format!("{:?}", &self_wh.execute_as_user),
+                        format!("{:?}", &other_wh.execute_as_user),
+                    )),
+                ),
+                (
+                    "use_secondary_roles",
+                    use_secondary_roles_eq,
+                    Some((
+                        format!("{:?}", &self_wh.use_secondary_roles),
+                        format!("{:?}", &other_wh.use_secondary_roles),
                     )),
                 ),
                 (

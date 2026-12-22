@@ -60,6 +60,7 @@
         {{ optional('with tag', dynamic_table.table_tag, quote_char='(', equals_char='') }}
         {{ optional('cluster by', dynamic_table.cluster_by, quote_char='(', equals_char='') }}
         {{ optional('immutable where', dynamic_table.immutable_where, quote_char='(', equals_char='') }}
+        {{ snowflake__dynamic_table_execute_as_user_and_row_timestamp_sql(dynamic_table) }}
         {%- if custom_incremental %}
     {{ snowflake__custom_incremental_refresh_using_sql(sql, columns) }}
         {%- else %}
@@ -109,8 +110,45 @@
         {{ optional('table_tag', dynamic_table.table_tag) }}
         {{ optional('cluster by', dynamic_table.cluster_by, quote_char='(', equals_char='') }}
         {{ optional('immutable where', dynamic_table.immutable_where, quote_char='(', equals_char='') }}
+        {{ snowflake__dynamic_table_execute_as_user_sql(dynamic_table) }}
     as (
         {{ sql }}
     )
 
 {%- endmacro %}
+
+
+{% macro snowflake__dynamic_table_execute_as_user_and_row_timestamp_sql(dynamic_table) -%}
+{#-
+    Produce the EXECUTE AS USER and ROW_TIMESTAMP clauses of CREATE [OR REPLACE] DYNAMIC TABLE, in
+    the order the reference lists them. Each is emitted only when configured.
+
+    - use_secondary_roles is only valid inside EXECUTE AS USER; the config is rejected without
+      execute_as_user.
+    - row_timestamp = false is emitted here too: a new table has no stored timestamps to lose,
+      and the explicit FALSE overrides an inherited ROW_TIMESTAMP_DEFAULT.
+
+    Args:
+    - dynamic_table: SnowflakeDynamicTableConfig - contains all of the configuration for the dynamic table
+    Returns:
+        The clauses, or an empty string when none of them is configured.
+-#}
+    {{- snowflake__dynamic_table_execute_as_user_sql(dynamic_table) }}
+    {%- if dynamic_table.row_timestamp is not none %}
+        row_timestamp = {{ 'true' if dynamic_table.row_timestamp else 'false' }}
+    {%- endif %}
+{%- endmacro %}
+
+
+{% macro snowflake__dynamic_table_execute_as_user_sql(dynamic_table) -%}
+{#-
+    Produce the EXECUTE AS USER clause, with USE SECONDARY ROLES when configured, or an empty
+    string when execute_as_user is unset. CREATE, CREATE OR REPLACE and CREATE OR ALTER all take
+    it, for both dynamic tables and dynamic Iceberg tables (which have no ROW_TIMESTAMP; the
+    materialization rejects `row_timestamp: true` for them).
+-#}
+    {%- if dynamic_table.execute_as_user is not none %}
+        execute as user {{ dynamic_table.execute_as_user }}{% if dynamic_table.use_secondary_roles is not none %} use secondary roles {{ dynamic_table.use_secondary_roles }}{% endif %}
+    {%- endif %}
+{%- endmacro %}
+

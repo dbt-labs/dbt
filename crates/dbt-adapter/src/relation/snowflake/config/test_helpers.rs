@@ -6,6 +6,7 @@ use dbt_schemas::schemas::{
     AdapterAttr, CommonAttributes, DbtModel, NodeBaseAttributes,
     common::{ClusterConfig, DbtMaterialization},
     project::{LazyWarehouseSpecificNodeConfig, ModelConfig, WarehouseSpecificNodeConfig},
+    serde::StringOrArrayOfStrings,
 };
 use dbt_yaml::Spanned;
 
@@ -31,6 +32,9 @@ pub(crate) struct TestDynamicTableConfig {
     pub target_lag: Option<&'static str>,
     pub transient: Option<bool>,
     pub copy_grants: Option<bool>,
+    pub execute_as_user: Option<&'static str>,
+    pub use_secondary_roles: Option<StringOrArrayOfStrings>,
+    pub row_timestamp: Option<bool>,
 }
 
 /// Raw `SHOW ...` readback values, spelled exactly as Snowflake reports them.
@@ -50,6 +54,11 @@ pub(crate) struct TestRemoteState {
     /// `SHOW DYNAMIC TABLES` names this column `warehouse`; interactive names it
     /// `refresh_warehouse`.
     pub refresh_warehouse: Option<String>,
+    pub execute_as_user: Option<String>,
+    /// Bracketed, e.g. `[ALL]` or `[ROLE_A, ROLE_B]`.
+    pub secondary_role_names: Option<String>,
+    /// Folded in from `SHOW TABLES` by describe_dynamic_table.
+    pub row_timestamp: Option<bool>,
 }
 
 /// Readback shaped like `SHOW DYNAMIC TABLES`.
@@ -70,7 +79,10 @@ pub(crate) fn make_remote_state(state: TestRemoteState) -> SnowflakeDescribeResu
         ),
         ("immutable_where", Utf8, [state.immutable_where]),
         ("cluster_by", Utf8, [state.cluster_by]),
-        ("transient", Boolean, [state.transient])
+        ("execute_as_user", Utf8, [state.execute_as_user]),
+        ("secondary_role_names", Utf8, [state.secondary_role_names]),
+        ("transient", Boolean, [state.transient]),
+        ("row_timestamp", Boolean, [state.row_timestamp])
     )
     .unwrap();
     SnowflakeDescribeResults {
@@ -115,6 +127,12 @@ pub(crate) fn make_remote_config(cfg: TestDynamicTableConfig) -> SnowflakeDescri
         target_lag: cfg.target_lag.map(|s| s.to_owned()),
         transient: cfg.transient,
         refresh_warehouse: cfg.snowflake_warehouse.map(|s| s.to_owned()),
+        execute_as_user: cfg.execute_as_user.map(|s| s.to_owned()),
+        secondary_role_names: cfg.use_secondary_roles.map(|roles| {
+            let roles: Vec<String> = roles.into();
+            format!("[{}]", roles.join(", ").to_uppercase())
+        }),
+        row_timestamp: cfg.row_timestamp,
     })
 }
 
@@ -161,6 +179,9 @@ pub(crate) fn make_local_config(cfg: TestDynamicTableConfig) -> DbtModel {
         target_lag: cfg.target_lag.map(|s| s.to_owned()),
         transient: cfg.transient,
         copy_grants: cfg.copy_grants,
+        execute_as_user: cfg.execute_as_user.map(|s| s.to_owned()),
+        use_secondary_roles: cfg.use_secondary_roles,
+        row_timestamp: cfg.row_timestamp,
         ..Default::default()
     }
     .into();

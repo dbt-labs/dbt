@@ -1,0 +1,1 @@
+[warning] [SnowflakeRowTimestampDisableNotApplied (dbt1321)]: `row_timestamp` is false for model.test.dt_row_timestamp, but its dynamic table has ROW_TIMESTAMP enabled. dbt does not disable it, because that permanently deletes the stored row timestamps. Run `ALTER DYNAMIC TABLE ... SET ROW_TIMESTAMP = FALSE` to disable it, or rebuild with --full-refresh.

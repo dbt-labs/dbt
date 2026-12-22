@@ -50,6 +50,35 @@ pub(super) fn warehouse_names_match(a: &str, b: &str) -> bool {
     resolved_warehouse_name(a).eq_ignore_ascii_case(&resolved_warehouse_name(b))
 }
 
+/// The name Snowflake stores for an identifier written in config, as `SHOW` reports it: a quoted
+/// name exactly, with a doubled `""` unescaped, and an unquoted name uppercased. Unlike
+/// [`warehouse_names_match`], this tells `"Svc"` (stored as `Svc`) from `svc` (stored as `SVC`).
+pub(super) fn resolved_identifier(name: &str) -> String {
+    let name = name.trim();
+    match name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
+        Some(quoted) => quoted.replace("\"\"", "\""),
+        None => name.to_uppercase(),
+    }
+}
+
+/// Splits `value` on `sep` wherever it falls outside double quotes, trimming each part. A
+/// doubled `""` inside a quoted part toggles the quote state twice, so it stays in that part.
+pub(super) fn split_outside_quotes(value: &str, sep: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut in_quotes = false;
+    let mut start = 0;
+    for (i, c) in value.char_indices() {
+        if c == '"' {
+            in_quotes = !in_quotes;
+        } else if c == sep && !in_quotes {
+            parts.push(value[start..i].trim());
+            start = i + c.len_utf8();
+        }
+    }
+    parts.push(value[start..].trim());
+    parts
+}
+
 #[cfg(test)]
 mod warehouse_names_match_tests {
     use super::warehouse_names_match;
@@ -75,10 +104,38 @@ mod warehouse_names_match_tests {
     }
 }
 
+#[cfg(test)]
+mod split_outside_quotes_tests {
+    use super::split_outside_quotes;
+
+    #[test]
+    fn splits_and_trims() {
+        assert_eq!(split_outside_quotes("a. b .c", '.'), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn separator_inside_quotes_is_kept() {
+        assert_eq!(
+            split_outside_quotes(r#""my.db".t"#, '.'),
+            [r#""my.db""#, "t"]
+        );
+    }
+
+    #[test]
+    fn doubled_quote_does_not_end_the_quoted_part() {
+        assert_eq!(
+            split_outside_quotes(r#""a"",b", c"#, ','),
+            [r#""a"",b""#, "c"]
+        );
+    }
+}
+
 pub(crate) mod cluster_by;
 pub(crate) use cluster_by::ClusterByLoader;
 pub(crate) mod copy_grants;
 pub(crate) use copy_grants::CopyGrantsLoader;
+pub(crate) mod execute_as_user;
+pub(crate) use execute_as_user::ExecuteAsUserLoader;
 pub(crate) mod immutable_where;
 pub(crate) use immutable_where::ImmutableWhereLoader;
 pub(crate) mod initialize;
@@ -93,6 +150,8 @@ pub(crate) mod refresh_warehouse;
 pub(crate) use refresh_warehouse::RefreshWarehouseLoader;
 pub(crate) mod row_access_policy;
 pub(crate) use row_access_policy::RowAccessPolicyLoader;
+pub(crate) mod row_timestamp;
+pub(crate) use row_timestamp::RowTimestampLoader;
 pub(crate) mod scheduler;
 pub(crate) use scheduler::SchedulerLoader;
 pub(crate) mod snowflake_initialization_warehouse;
@@ -105,3 +164,5 @@ pub(crate) mod target_lag;
 pub(crate) use target_lag::{TargetLagLoader, TargetLagWithoutSchedulerLoader};
 pub(crate) mod transient;
 pub(crate) use transient::TransientLoader;
+pub(crate) mod use_secondary_roles;
+pub(crate) use use_secondary_roles::UseSecondaryRolesLoader;

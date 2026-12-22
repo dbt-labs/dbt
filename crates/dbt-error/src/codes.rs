@@ -256,6 +256,9 @@ pub enum ErrorCode {
     /// The Bridge service failed internally (SQLSTATE `XXR*`).
     BridgeInternal = 1319,
     BigqueryTimeoutSecondsNotEnforced = 1320,
+    /// A Snowflake table has ROW_TIMESTAMP enabled but the model sets `row_timestamp: false`;
+    /// dbt does not disable it, because that permanently deletes the stored row timestamps.
+    SnowflakeRowTimestampDisableNotApplied = 1321,
 
     // Execution/runtime [1400–1449]
     PlannerFailed = 1400,

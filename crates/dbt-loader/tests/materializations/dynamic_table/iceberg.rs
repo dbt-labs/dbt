@@ -237,3 +237,68 @@ fn create_or_alter_iceberg_honors_on_configuration_change() {
     );
     assert!(render(&failing, &iceberg_local_config(), false, "fail").is_err());
 }
+
+#[test]
+fn create_or_alter_iceberg_declares_execute_as_user() {
+    let fixture = sync(
+        RemoteState {
+            execute_as_user: Some("SVC".to_string()),
+            ..matching_remote_state()
+        },
+        iceberg_options(),
+        &LocalConfig {
+            execute_as_user: Some("svc".to_string()),
+            ..iceberg_local_config()
+        },
+    );
+
+    assert_eq!(
+        fixture.executed(),
+        vec![base_iceberg_create_or_alter_sql().replace(" as (", " execute as user svc as (")]
+    );
+}
+
+#[test]
+fn iceberg_rejects_row_timestamp_on_every_path() {
+    // Snowflake's CREATE DYNAMIC ICEBERG TABLE syntax has no ROW_TIMESTAMP. The check runs ahead
+    // of the build, so it covers create, CREATE OR ALTER and the flag-off ALTER path alike.
+    let local = LocalConfig {
+        row_timestamp: Some(true),
+        ..iceberg_local_config()
+    };
+    for create_or_alter in [true, false] {
+        for existing in [None, Some(RelationType::DynamicTable)] {
+            let options = FixtureOptions {
+                create_or_alter,
+                ..iceberg_options()
+            };
+            let fixture = fixture_with(existing, matching_remote_state(), options);
+            let err = render(&fixture, &local, false, "apply").expect_err("should be rejected");
+            assert!(
+                format!("{err:?}")
+                    .contains("`row_timestamp` is not supported on a dynamic Iceberg table"),
+                "got: {err:?}"
+            );
+            assert!(
+                fixture.executed().is_empty(),
+                "got: {:?}",
+                fixture.executed()
+            );
+        }
+    }
+}
+
+#[test]
+fn iceberg_accepts_row_timestamp_false_and_emits_nothing() {
+    // A project-wide `+row_timestamp: false` must not break dynamic Iceberg tables.
+    let fixture = sync(
+        matching_remote_state(),
+        iceberg_options(),
+        &LocalConfig {
+            row_timestamp: Some(false),
+            ..iceberg_local_config()
+        },
+    );
+
+    assert_eq!(fixture.executed(), vec![base_iceberg_create_or_alter_sql()]);
+}

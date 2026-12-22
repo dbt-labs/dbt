@@ -39,6 +39,12 @@
 
     {% set full_refresh_mode = should_full_refresh() %}
 
+    {#- CREATE DYNAMIC ICEBERG TABLE has no ROW_TIMESTAMP. Checked here, ahead of every DDL path
+        (create, replace, alter, create or alter); a false config needs nothing, so it is allowed. -#}
+    {% if config.get('row_timestamp') and adapter.build_catalog_relation(config.model).catalog_type == 'BUILT_IN' %}
+        {% do exceptions.raise_compiler_error("`row_timestamp` is not supported on a dynamic Iceberg table (`" ~ this ~ "`).") %}
+    {% endif %}
+
     -- determine the scenario we're in: create, full_refresh, create-or-alter, alter, refresh data
     {% if existing_relation is none %}
         {% set build_sql = get_create_sql(target_relation, sql) %}
@@ -112,7 +118,8 @@
 
 
 {% macro snowflake__get_dynamic_table_configuration_changes(existing_relation, new_config) -%}
-    {%- set _include_transient = new_config.get("transient") is not none -%}
+    {#- SHOW DYNAMIC TABLES has neither transient nor row_timestamp; describe_relation reads both from SHOW TABLES, which only runs when the model sets one of them. -#}
+    {%- set _include_transient = new_config.get("transient") is not none or new_config.get("row_timestamp") is not none -%}
     {# DIVERGENCE: core wraps adapter.describe_dynamic_table in a snowflake__describe_dynamic_table macro; Fusion dispatches every relation type through adapter.describe_relation in adapter_impl.rs, so there is no wrapper macro. #}
     {% set _existing_dynamic_table = adapter.describe_relation(existing_relation, include_transient=_include_transient) %}
     {% set _configuration_changes = existing_relation.dynamic_table_config_changeset(_existing_dynamic_table, new_config.model) %}

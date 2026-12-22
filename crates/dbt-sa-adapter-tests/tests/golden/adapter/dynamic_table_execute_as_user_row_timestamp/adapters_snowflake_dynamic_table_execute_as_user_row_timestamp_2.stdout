@@ -1,0 +1,35 @@
+   dbt-oss 
+   Loading profiles.yml
+   Parsing models/sources.yml
+   Parsing models/ci_execute_as_user_row_timestamp.sql
+   Parsing models/dt_execute_as_user.sql
+   Parsing models/dt_execute_as_user_role_list.sql
+   Parsing models/dt_row_timestamp.sql
+   Parsing models/dt_row_timestamp_enabled_later.sql
+   Parsing models/incremental_row_timestamp.sql
+   Parsing models/table_row_timestamp.sql
+ Rendering models/table_row_timestamp.sql
+   Running models/table_row_timestamp.sql
+ Succeeded model adapters_snowflake_dynamic_table_execute_as_user_row_timestamp.table_row_timestamp (table) [1 of 7 in duration, 2 rows]
+ Rendering models/incremental_row_timestamp.sql
+   Running models/incremental_row_timestamp.sql
+ Succeeded model adapters_snowflake_dynamic_table_execute_as_user_row_timestamp.incremental_row_timestamp (incremental) [2 of 7 in duration, 2 rows]
+ Rendering models/dt_row_timestamp_enabled_later.sql
+   Running models/dt_row_timestamp_enabled_later.sql
+    Warned model adapters_snowflake_dynamic_table_execute_as_user_row_timestamp.dt_row_timestamp_enabled_later (dynamic_table) [3 of 7 in duration]
+ Rendering models/dt_row_timestamp.sql
+   Running models/dt_row_timestamp.sql
+    Warned model adapters_snowflake_dynamic_table_execute_as_user_row_timestamp.dt_row_timestamp (dynamic_table) [4 of 7 in duration]
+ Rendering models/dt_execute_as_user_role_list.sql
+   Running models/dt_execute_as_user_role_list.sql
+    Warned model adapters_snowflake_dynamic_table_execute_as_user_row_timestamp.dt_execute_as_user_role_list (dynamic_table) [5 of 7 in duration]
+ Rendering models/dt_execute_as_user.sql
+   Running models/dt_execute_as_user.sql
+    Warned model adapters_snowflake_dynamic_table_execute_as_user_row_timestamp.dt_execute_as_user (dynamic_table) [6 of 7 in duration]
+ Rendering models/ci_execute_as_user_row_timestamp.sql
+   Running models/ci_execute_as_user_row_timestamp.sql
+    Warned model adapters_snowflake_dynamic_table_execute_as_user_row_timestamp.ci_execute_as_user_row_timestamp (dynamic_table) [7 of 7 in duration]
+==================== Execution Summary =====================
+Finished 'run' with 5 warnings for target 'snowflake' [duration]
+Processed: 7 models
+Summary: 7 total | 2 success | 5 warn

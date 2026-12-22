@@ -590,6 +590,45 @@ async fn adapters_snowflake_custom_incremental_dynamic_table_append() -> FsResul
     .await
 }
 
+/// `execute_as_user` (with `use_secondary_roles`) and `row_timestamp` on dynamic tables, a
+/// custom incremental dynamic table, a table and an incremental model: CREATE, a no-op run, the
+/// in-place ALTERs, and a CREATE OR ALTER run that re-declares them. The last turn prints what
+/// Snowflake reports, which the stdout goldie pins.
+#[dbt_runtime::test]
+async fn adapters_snowflake_dynamic_table_execute_as_user_row_timestamp() -> FsResult<()> {
+    run_fs_record_replay_task_seq(
+        env!("CARGO_MANIFEST_DIR"),
+        &FS_RUNNER,
+        current_function_name!(),
+        "tests/data/adapter/dynamic_table_execute_as_user_row_timestamp",
+        AdapterType::Snowflake.as_ref(),
+        None,
+        &[
+            AdapterRecordReplayTurn::new("run-operation set_up", &[]), // run_0: source table
+            AdapterRecordReplayTurn::new("run", &[]),                  // run_1: CREATE everything
+            AdapterRecordReplayTurn::new("run", &[]), // run_2: no change reads back as no change
+            AdapterRecordReplayTurn::new(
+                "run",
+                &[FileOverride {
+                    original: "dbt_project.yml",
+                    overriding_file: "_project_overrides/changed.yml",
+                }],
+            ), // run_3: ALTER ... SET ROW_TIMESTAMP and SET EXECUTE AS USER ... USE SECONDARY ROLES NONE
+            AdapterRecordReplayTurn::new(
+                "run",
+                &[FileOverride {
+                    original: "dbt_project.yml",
+                    overriding_file: "_project_overrides/create_or_alter.yml",
+                }],
+            ), // run_4: CREATE OR ALTER re-declares the clauses
+            AdapterRecordReplayTurn::new("run-operation verify", &[]), // run_5: print the end state
+        ],
+        None,
+        &[],
+    )
+    .await
+}
+
 #[dbt_runtime::test]
 async fn adapters_snowflake_seed_datatypes() -> FsResult<()> {
     run_fs_record_replay_task_seq(

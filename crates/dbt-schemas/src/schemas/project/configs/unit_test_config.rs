@@ -69,6 +69,16 @@ pub struct ProjectUnitTestConfig {
     pub initialize: Option<String>,
     #[serde(rename = "+scheduler")]
     pub scheduler: Option<String>,
+    #[serde(
+        default,
+        rename = "+row_timestamp",
+        deserialize_with = "bool_or_string_bool"
+    )]
+    pub row_timestamp: Option<bool>,
+    #[serde(rename = "+execute_as_user")]
+    pub execute_as_user: Option<String>,
+    #[serde(rename = "+use_secondary_roles")]
+    pub use_secondary_roles: Option<StringOrArrayOfStrings>,
     #[serde(rename = "+tmp_relation_type")]
     pub tmp_relation_type: Option<String>,
     #[serde(rename = "+query_tag")]
@@ -318,6 +328,9 @@ impl TypedRecursiveConfig for ProjectUnitTestConfig {
             || self.refresh_mode.is_some()
             || self.initialize.is_some()
             || self.scheduler.is_some()
+            || self.row_timestamp.is_some()
+            || self.execute_as_user.is_some()
+            || self.use_secondary_roles.is_some()
             || self.tmp_relation_type.is_some()
             || self.query_tag.is_some()
             || self.table_tag.is_some()
@@ -426,6 +439,9 @@ impl From<ProjectUnitTestConfig> for UnitTestConfig {
                 refresh_mode: config.refresh_mode,
                 initialize: config.initialize,
                 scheduler: config.scheduler,
+                row_timestamp: config.row_timestamp,
+                execute_as_user: config.execute_as_user,
+                use_secondary_roles: config.use_secondary_roles,
                 tmp_relation_type: config.tmp_relation_type,
                 query_tag: config.query_tag,
                 query_tags: config.query_tags,
@@ -577,6 +593,9 @@ impl From<UnitTestConfig> for ProjectUnitTestConfig {
             refresh_mode: warehouse_specific.refresh_mode,
             initialize: warehouse_specific.initialize,
             scheduler: warehouse_specific.scheduler,
+            row_timestamp: warehouse_specific.row_timestamp,
+            execute_as_user: warehouse_specific.execute_as_user,
+            use_secondary_roles: warehouse_specific.use_secondary_roles,
             tmp_relation_type: warehouse_specific.tmp_relation_type,
             query_tag: warehouse_specific.query_tag,
             query_tags: warehouse_specific.query_tags,

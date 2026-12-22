@@ -1,0 +1,48 @@
+16dbf4bb:
+- sequence: 0
+  type: execute
+  sql: show tables like 'DT_ROW_TIMESTAMP_ENABLED_LATER' in schema development.adapters_snowflake_dynamic_table_execute_as_user_row_timestamp
+53f524ff:
+- sequence: 0
+  type: execute
+  sql: show tables like 'DT_EXECUTE_AS_USER' in schema development.adapters_snowflake_dynamic_table_execute_as_user_row_timestamp
+6f9a5afd:
+- sequence: 0
+  type: execute
+  sql: show tables like 'TABLE_ROW_TIMESTAMP' in schema development.adapters_snowflake_dynamic_table_execute_as_user_row_timestamp
+86066b69:
+- sequence: 0
+  type: execute
+  sql: show dynamic tables like 'DT_EXECUTE_AS_USER_ROLE_LIST' in schema development.adapters_snowflake_dynamic_table_execute_as_user_row_timestamp
+8ad47c35:
+- sequence: 0
+  type: execute
+  sql: show tables like 'CI_EXECUTE_AS_USER_ROW_TIMESTAMP' in schema development.adapters_snowflake_dynamic_table_execute_as_user_row_timestamp
+9e3a600f:
+- sequence: 0
+  type: execute
+  sql: show dynamic tables like 'DT_EXECUTE_AS_USER' in schema development.adapters_snowflake_dynamic_table_execute_as_user_row_timestamp
+a7fe8277:
+- sequence: 0
+  type: execute
+  sql: show dynamic tables like 'DT_ROW_TIMESTAMP' in schema development.adapters_snowflake_dynamic_table_execute_as_user_row_timestamp
+ba19f191:
+- sequence: 0
+  type: execute
+  sql: show tables like 'DT_EXECUTE_AS_USER_ROLE_LIST' in schema development.adapters_snowflake_dynamic_table_execute_as_user_row_timestamp
+c636b2d7:
+- sequence: 0
+  type: execute
+  sql: show dynamic tables like 'DT_ROW_TIMESTAMP_ENABLED_LATER' in schema development.adapters_snowflake_dynamic_table_execute_as_user_row_timestamp
+f6410f1a:
+- sequence: 0
+  type: execute
+  sql: show dynamic tables like 'CI_EXECUTE_AS_USER_ROW_TIMESTAMP' in schema development.adapters_snowflake_dynamic_table_execute_as_user_row_timestamp
+f7cfad15:
+- sequence: 0
+  type: execute
+  sql: show tables like 'DT_ROW_TIMESTAMP' in schema development.adapters_snowflake_dynamic_table_execute_as_user_row_timestamp
+fae15018:
+- sequence: 0
+  type: execute
+  sql: show tables like 'INCREMENTAL_ROW_TIMESTAMP' in schema development.adapters_snowflake_dynamic_table_execute_as_user_row_timestamp

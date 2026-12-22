@@ -214,6 +214,55 @@ fn redact_secret_clauses(sql: &str) -> AdapterResult<String> {
     Ok(redacted)
 }
 
+/// The name `SHOW` reports for a relation identifier: as written when it is quoted, uppercased
+/// when it is not.
+fn show_name(identifier: &str, quoted: bool) -> String {
+    if quoted {
+        identifier.to_string()
+    } else {
+        identifier.to_uppercase()
+    }
+}
+
+/// Finds the row for `name` (as [`show_name`] resolves it) in a `SHOW ... LIKE` result. `_` in
+/// the pattern is a wildcard, so `LIKE 'MY_DT'` also returns `MY1DT`, which can sort first.
+/// Prefers an exact match, then falls back to a case-insensitive one.
+fn show_row_named(batch: &RecordBatch, name: &str) -> Option<usize> {
+    let names = batch.column_values::<StringArray>("name").ok()?;
+    let rows = || (0..names.len()).filter(|&i| names.is_valid(i));
+    rows()
+        .find(|&i| names.value(i) == name)
+        .or_else(|| rows().find(|&i| names.value(i).eq_ignore_ascii_case(name)))
+}
+
+/// Keeps only the row for `name` in a `SHOW ... LIKE` result (see [`show_row_named`]), so a
+/// wildcard match doesn't reach the readback, which expects a single row. A result without a
+/// matching row is returned as is.
+fn keep_row_named(table: AgateTable, name: &str) -> AgateTable {
+    let batch = table.to_record_batch();
+    if batch.num_rows() <= 1 {
+        return table;
+    }
+    match show_row_named(&batch, name) {
+        Some(row) => AgateTable::from_record_batch(Arc::new(batch.slice(row, 1))),
+        None => table,
+    }
+}
+
+/// Reads a table's ROW_TIMESTAMP state from its `SHOW TABLES` row: `ON` or `OFF`. Behavior
+/// change bundles before 2026_02 have no `row_timestamp` column, which reads as unknown.
+fn row_timestamp_from_show_tables(batch: &RecordBatch, row: usize) -> Option<bool> {
+    let col = batch.column_values::<StringArray>("row_timestamp").ok()?;
+    if !col.is_valid(row) {
+        return None;
+    }
+    match col.value(row).trim() {
+        v if v.eq_ignore_ascii_case("ON") => Some(true),
+        v if v.eq_ignore_ascii_case("OFF") => Some(false),
+        _ => None,
+    }
+}
+
 /// Returns true if all non-null values in a Float64 column have zero fractional parts.
 /// Equivalent to Python adapter's `convert_number_type` implementation.
 ///
@@ -1790,10 +1839,14 @@ impl AdapterImpl {
                         "initialization_warehouse".to_string(),
                         "immutable_where".to_string(),
                         "cluster_by".to_string(),
+                        "execute_as_user".to_string(),
+                        "secondary_role_names".to_string(),
                     ]);
+                let name = show_name(&relation.identifier_as_str()?, quoting.identifier);
+                let table = keep_row_named(table, &name);
 
-                // SHOW DYNAMIC TABLES does not expose transient status, so we need to run SHOW
-                // TABLES if we need to check transient
+                // SHOW DYNAMIC TABLES does not expose transient status or ROW_TIMESTAMP, so we
+                // need to run SHOW TABLES if we need to check either
                 let table = if include_transient {
                     let show_tables_sql = format!(
                         "show tables like {} in schema {database}.{schema}",
@@ -1802,27 +1855,36 @@ impl AdapterImpl {
                     let (_, tables) = self.query(&ctx, conn, &show_tables_sql, None, token)?;
                     let tables = tables.rename(Some(tables.column_names()), None, false, false)?;
                     let tables_batch = tables.to_record_batch();
-                    let is_transient = if tables_batch.num_rows() > 0 {
-                        tables_batch
-                            .column_values::<StringArray>("kind")
-                            .ok()
-                            .map(|col| col.value(0).eq_ignore_ascii_case("TRANSIENT"))
-                            .unwrap_or(false)
-                    } else {
-                        false
-                    };
+                    let row = show_row_named(&tables_batch, &name);
+                    let is_transient = row
+                        .and_then(|row| {
+                            let col = tables_batch.column_values::<StringArray>("kind").ok()?;
+                            Some(col.value(row).eq_ignore_ascii_case("TRANSIENT"))
+                        })
+                        .unwrap_or(false);
+                    let row_timestamp =
+                        row.and_then(|row| row_timestamp_from_show_tables(&tables_batch, row));
 
-                    // Fold the transient column into the SHOW DYNAMIC TABLES result
+                    // Fold the transient and row_timestamp columns into the SHOW DYNAMIC TABLES
+                    // result
                     let record_batch = table.to_record_batch();
                     let num_rows = record_batch.num_rows();
                     let transient_col: ArrayRef =
                         Arc::new(BooleanArray::from(vec![Some(is_transient); num_rows]));
+                    let row_timestamp_col: ArrayRef =
+                        Arc::new(BooleanArray::from(vec![row_timestamp; num_rows]));
                     let mut fields: Vec<Arc<Field>> =
                         record_batch.schema().fields().iter().cloned().collect();
                     fields.push(Arc::new(Field::new("transient", DataType::Boolean, true)));
+                    fields.push(Arc::new(Field::new(
+                        "row_timestamp",
+                        DataType::Boolean,
+                        true,
+                    )));
                     let new_schema = Arc::new(Schema::new(fields));
                     let mut columns = record_batch.columns().to_vec();
                     columns.push(transient_col);
+                    columns.push(row_timestamp_col);
                     let new_batch = RecordBatch::try_new(new_schema, columns).map_err(|e| {
                         minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, e.to_string())
                     })?;
@@ -6582,6 +6644,53 @@ mod tests {
     use dbt_schemas::schemas::relations::base::ComponentName;
     use dbt_schemas::schemas::relations::{DEFAULT_RESOLVED_QUOTING, SNOWFLAKE_RESOLVED_QUOTING};
     use dbt_yaml::Mapping;
+
+    #[test]
+    fn row_timestamp_from_show_tables_reads_on_and_off() {
+        let batch = |value: Option<&str>| {
+            arrow_array::record_batch!(("row_timestamp", Utf8, [value])).unwrap()
+        };
+        assert_eq!(
+            row_timestamp_from_show_tables(&batch(Some("ON")), 0),
+            Some(true)
+        );
+        assert_eq!(
+            row_timestamp_from_show_tables(&batch(Some("OFF")), 0),
+            Some(false)
+        );
+        assert_eq!(row_timestamp_from_show_tables(&batch(None), 0), None);
+        let without_column = arrow_array::record_batch!(("kind", Utf8, ["TABLE"])).unwrap();
+        assert_eq!(row_timestamp_from_show_tables(&without_column, 0), None);
+    }
+
+    #[test]
+    fn show_row_named_skips_like_wildcard_matches() {
+        let batch =
+            arrow_array::record_batch!(("name", Utf8, ["MY1DT", "my_dt", "MY_DT"])).unwrap();
+        // An unquoted `my_dt` is stored as `MY_DT`, not as its quoted twin `"my_dt"`.
+        assert_eq!(show_row_named(&batch, &show_name("my_dt", false)), Some(2));
+        assert_eq!(show_row_named(&batch, &show_name("my_dt", true)), Some(1));
+        assert_eq!(show_row_named(&batch, "My_Dt"), Some(1));
+        assert_eq!(show_row_named(&batch, "other"), None);
+    }
+
+    #[test]
+    fn keep_row_named_drops_like_wildcard_matches() {
+        let batch = arrow_array::record_batch!(
+            ("name", Utf8, ["MY1DT", "MY_DT"]),
+            ("refresh_mode", Utf8, ["FULL", "INCREMENTAL"])
+        )
+        .unwrap();
+        let kept = keep_row_named(AgateTable::from_record_batch(Arc::new(batch)), "MY_DT")
+            .to_record_batch();
+        assert_eq!(kept.num_rows(), 1);
+        assert_eq!(
+            kept.column_values::<StringArray>("refresh_mode")
+                .unwrap()
+                .value(0),
+            "INCREMENTAL"
+        );
+    }
 
     use minijinja::{Environment, State, Value};
 

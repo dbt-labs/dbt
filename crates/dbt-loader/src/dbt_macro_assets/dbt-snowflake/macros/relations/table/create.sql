@@ -142,6 +142,7 @@ create or replace {{ transient }} table {{ relation }}
     {{ get_table_columns_and_constraints() }}
     {%- endif %}
     {{ optional('change_tracking', catalog_relation.change_tracking)}}
+    {{ snowflake__table_row_timestamp_sql() }}
     {% if copy_grants -%} copy grants {%- endif %}
     {% if copy_tags -%} copy tags {%- endif %}
     {% if row_access_policy -%} with row access policy {{ row_access_policy }} {%- endif %}
@@ -242,6 +243,7 @@ create or replace iceberg table {{ relation }}
     {{ optional('data_retention_time_in_days', catalog_relation.data_retention_time_in_days)}}
     {{ optional('change_tracking', catalog_relation.change_tracking)}}
     {{ optional('iceberg_version', catalog_relation.iceberg_version)}}
+    {{ snowflake__table_row_timestamp_sql(iceberg=true) }}
     {% if copy_grants -%} copy grants {%- endif %}
     {% if row_access_policy -%} with row access policy {{ row_access_policy }} {%- endif %}
     {% if table_tag -%} with tag ({{ table_tag }}) {%- endif %}
@@ -517,3 +519,26 @@ def main(session):
     {%- endif -%}
     {{ return(partition_by_keys) }}
 {%- endmacro -%}
+
+
+{% macro snowflake__table_row_timestamp_sql(iceberg=false) -%}
+{#-
+    Produce the ROW_TIMESTAMP clause of CREATE TABLE when `row_timestamp` is configured.
+
+    Only the final relation of `table`, `incremental` and `snapshot` is built through the macros
+    that call this; their staging relations are not, and `incremental` and `snapshot` only
+    create their target on the first build or a --full-refresh. So changing `row_timestamp` on an
+    existing incremental or snapshot table takes effect on the next --full-refresh.
+
+    CREATE ICEBERG TABLE has no ROW_TIMESTAMP, so with `iceberg` a true config fails and a false
+    one emits nothing.
+-#}
+    {%- set row_timestamp = config.get('row_timestamp', default=none) -%}
+    {%- if iceberg -%}
+        {%- if row_timestamp -%}
+            {% do exceptions.raise_compiler_error("`row_timestamp` is not supported on an Iceberg table (`" ~ this ~ "`).") %}
+        {%- endif -%}
+    {%- elif row_timestamp is not none -%}
+        row_timestamp = {{ 'true' if row_timestamp else 'false' }}
+    {%- endif -%}
+{%- endmacro %}

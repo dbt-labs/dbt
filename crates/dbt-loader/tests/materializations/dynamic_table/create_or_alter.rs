@@ -457,3 +457,48 @@ fn create_or_alter_without_target_lag_declares_a_disabled_scheduler() {
         "got: {executed:?}"
     );
 }
+
+#[test]
+fn create_or_alter_re_declares_execute_as_user_and_row_timestamp() {
+    // CREATE OR ALTER unsets EXECUTE AS USER when the clause is omitted, so a sync must restate it.
+    let fixture = sync_over(
+        RemoteState {
+            execute_as_user: Some("SVC".to_string()),
+            secondary_role_names: Some("[ALL]".to_string()),
+            row_timestamp: Some(true),
+            ..matching_remote_state()
+        },
+        &LocalConfig {
+            execute_as_user: Some("svc".to_string()),
+            use_secondary_roles: Some(StringOrArrayOfStrings::String("ALL".to_string())),
+            row_timestamp: Some(true),
+            ..base_local_config()
+        },
+    );
+
+    assert_eq!(
+        fixture.executed(),
+        vec![base_create_or_alter_sql().replace(
+            " as (",
+            " execute as user svc use secondary roles ALL row_timestamp = true as ("
+        )]
+    );
+}
+
+#[test]
+fn create_or_alter_never_declares_row_timestamp_false() {
+    // CREATE OR ALTER keeps ROW_TIMESTAMP when the clause is omitted; `row_timestamp = false`
+    // would delete the stored timestamps.
+    let fixture = sync_over(
+        RemoteState {
+            row_timestamp: Some(true),
+            ..matching_remote_state()
+        },
+        &LocalConfig {
+            row_timestamp: Some(false),
+            ..base_local_config()
+        },
+    );
+
+    assert_eq!(fixture.executed(), vec![base_create_or_alter_sql()]);
+}

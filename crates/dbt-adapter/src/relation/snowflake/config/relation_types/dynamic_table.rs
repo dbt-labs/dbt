@@ -16,20 +16,23 @@ fn requires_full_refresh(components: &IndexMap<&'static str, ComponentConfigChan
 
 /// Create a `RelationConfigLoader` for Snowflake dynamic tables.
 pub(crate) fn new_loader() -> RelationConfigLoader<'static, SnowflakeDescribeResults> {
-    let loaders: [Box<dyn ComponentConfigLoader<SnowflakeDescribeResults>>; 13] = [
+    let loaders: [Box<dyn ComponentConfigLoader<SnowflakeDescribeResults>>; 16] = [
         Box::new(components::ClusterByLoader),
         Box::new(components::CopyGrantsLoader),
+        Box::new(components::ExecuteAsUserLoader),
         Box::new(components::ImmutableWhereLoader),
         Box::new(components::InitializeLoader),
         Box::new(components::RefreshModeLoader),
         Box::new(components::RefreshWarehouseLoader),
         Box::new(components::RowAccessPolicyLoader),
+        Box::new(components::RowTimestampLoader),
         Box::new(components::SchedulerLoader),
         Box::new(components::SnowflakeInitializationWarehouseLoader),
         Box::new(components::SnowflakeWarehouseLoader),
         Box::new(components::TableTagLoader),
         Box::new(components::TargetLagLoader),
         Box::new(components::TransientLoader),
+        Box::new(components::UseSecondaryRolesLoader),
     ];
 
     RelationConfigLoader::new(AdapterType::Snowflake, loaders, requires_full_refresh)
@@ -92,6 +95,18 @@ mod tests {
             ),
             (
                 components::refresh_warehouse::TYPE_NAME,
+                ComponentConfigChange::Drop,
+            ),
+            (
+                components::execute_as_user::TYPE_NAME,
+                ComponentConfigChange::Drop,
+            ),
+            (
+                components::use_secondary_roles::TYPE_NAME,
+                ComponentConfigChange::Drop,
+            ),
+            (
+                components::row_timestamp::TYPE_NAME,
                 ComponentConfigChange::Drop,
             ),
         ]);

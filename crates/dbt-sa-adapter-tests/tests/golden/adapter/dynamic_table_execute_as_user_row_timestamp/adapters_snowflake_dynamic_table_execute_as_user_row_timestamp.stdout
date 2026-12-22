@@ -1,0 +1,12 @@
+   dbt-oss 
+   Loading profiles.yml
+   Parsing models/sources.yml
+   Parsing models/ci_execute_as_user_row_timestamp.sql
+   Parsing models/dt_execute_as_user.sql
+   Parsing models/dt_execute_as_user_role_list.sql
+   Parsing models/dt_row_timestamp.sql
+   Parsing models/dt_row_timestamp_enabled_later.sql
+   Parsing models/incremental_row_timestamp.sql
+   Parsing models/table_row_timestamp.sql
+==================== Execution Summary =====================
+Finished 'run-operation' successfully for target 'snowflake' [duration]

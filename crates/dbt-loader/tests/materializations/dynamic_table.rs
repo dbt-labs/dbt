@@ -19,6 +19,7 @@ use dbt_schemas::schemas::project::{
     LazyWarehouseSpecificNodeConfig, ModelConfig, WarehouseSpecificNodeConfig,
 };
 use dbt_schemas::schemas::relations::SNOWFLAKE_RESOLVED_QUOTING;
+use dbt_schemas::schemas::serde::StringOrArrayOfStrings;
 use dbt_schemas::schemas::{
     AdapterAttr, CommonAttributes, DbtModel, DbtModelAttr, NodeBaseAttributes,
 };
@@ -49,9 +50,10 @@ const CI_COLUMNS: &[(&str, &str)] = &[
 ];
 
 /// The columns `describe_relation` returns for a dynamic table, spelled as `SHOW DYNAMIC TABLES`
-/// reports them (`adapter_impl.rs`'s `describe_dynamic_table` selects exactly these 11 columns,
-/// in this order). A column this fixture omits reads back as unset rather than erroring, so a
-/// name that drifts from the adapter's select list would phantom-diff instead of failing.
+/// reports them (`adapter_impl.rs`'s `describe_dynamic_table` selects exactly these 14 columns,
+/// in this order, then folds in `transient` and `row_timestamp` from `SHOW TABLES`). A column
+/// this fixture omits reads back as unset rather than erroring, so a name that drifts from the
+/// adapter's select list would phantom-diff instead of failing.
 #[derive(Default)]
 struct RemoteState {
     target_lag: Option<String>,
@@ -59,8 +61,13 @@ struct RemoteState {
     scheduler: Option<String>,
     refresh_mode: Option<String>,
     initialization_warehouse: Option<String>,
+    immutable_where: Option<String>,
     cluster_by: Option<String>,
     transient: Option<bool>,
+    execute_as_user: Option<String>,
+    /// Bracketed, e.g. `[ALL]` or `[ROLE_A, ROLE_B]`.
+    secondary_role_names: Option<String>,
+    row_timestamp: Option<bool>,
 }
 
 /// The `describe_relation` return value for a dynamic table, under the key the changeset reads it
@@ -80,9 +87,12 @@ fn describe_result(state: RemoteState) -> Value {
             Utf8,
             [state.initialization_warehouse]
         ),
-        ("immutable_where", Utf8, [Option::<String>::None]),
+        ("immutable_where", Utf8, [state.immutable_where]),
         ("cluster_by", Utf8, [state.cluster_by]),
-        ("transient", Boolean, [state.transient])
+        ("execute_as_user", Utf8, [state.execute_as_user]),
+        ("secondary_role_names", Utf8, [state.secondary_role_names]),
+        ("transient", Boolean, [state.transient]),
+        ("row_timestamp", Boolean, [state.row_timestamp])
     )
     .expect("readback batch should build");
 
@@ -115,6 +125,8 @@ struct LocalConfig {
     refresh_using: Option<Value>,
     merge_update_columns: Option<Value>,
     merge_exclude_columns: Option<Value>,
+    execute_as_user: Option<String>,
+    use_secondary_roles: Option<StringOrArrayOfStrings>,
     row_timestamp: Option<bool>,
 }
 
@@ -162,6 +174,9 @@ fn serialized_model(config: &LocalConfig) -> Value {
         external_volume: config.iceberg.then(|| "MY_VOLUME".to_string()),
         base_location_root: config.iceberg.then(|| "_dbt".to_string()),
         iceberg_version: config.iceberg.then_some(2),
+        execute_as_user: config.execute_as_user.clone(),
+        use_secondary_roles: config.use_secondary_roles.clone(),
+        row_timestamp: config.row_timestamp,
         ..Default::default()
     }
     .into();
@@ -214,7 +229,8 @@ fn dynamic_config(
             .and_then(|v| <Kwargs as minijinja::value::ArgType>::from_value(Some(v)).ok())
             .and_then(|kwargs| kwargs.get::<Value>("default").ok())
             .or_else(|| args.get(1).cloned())
-            .unwrap_or(Value::UNDEFINED);
+            // Like the real `config.get`, an unset key without a default is `none`.
+            .unwrap_or_else(|| Value::from(()));
         match key {
             Some("contract") => Ok(Value::from_serialize(BTreeMap::from([(
                 "enforced".to_string(),
@@ -269,6 +285,23 @@ impl Fixture {
             .observed_calls()
             .to("describe_relation")
             .count()
+    }
+
+    /// The `include_transient` keyword of each `describe_relation` call, which asks the adapter
+    /// to also run `SHOW TABLES`.
+    fn describe_include_transient(&self) -> Vec<bool> {
+        self.harness
+            .mock()
+            .observed_calls()
+            .to("describe_relation")
+            .map(|call| {
+                call.args
+                    .last()
+                    .and_then(|v| <Kwargs as minijinja::value::ArgType>::from_value(Some(v)).ok())
+                    .and_then(|kwargs| kwargs.get::<bool>("include_transient").ok())
+                    .unwrap_or(false)
+            })
+            .collect()
     }
 }
 
@@ -570,9 +603,7 @@ fn no_existing_relation_creates_the_dynamic_table() {
 }
 
 #[test]
-fn row_timestamp_is_not_rendered_on_a_regular_dynamic_table() {
-    // Snowflake accepts row_timestamp on a dynamic table, but Fusion doesn't send it: the create DDL
-    // is the same with or without it, which the CI DT suite relies on too.
+fn row_timestamp_is_rendered_before_the_query() {
     let fixture = fixture(None, RemoteState::default());
     let local = LocalConfig {
         row_timestamp: Some(true),
@@ -583,7 +614,7 @@ fn row_timestamp_is_not_rendered_on_a_regular_dynamic_table() {
     assert_eq!(
         fixture.executed(),
         vec![format!(
-            "create dynamic table {RENDERED_RELATION} target_lag = '1 minute' warehouse = WH refresh_mode = AUTO initialize = ON_CREATE scheduler = 'ENABLE' as ( {MODEL_SQL} )"
+            "create dynamic table {RENDERED_RELATION} target_lag = '1 minute' warehouse = WH refresh_mode = AUTO initialize = ON_CREATE scheduler = 'ENABLE' row_timestamp = true as ( {MODEL_SQL} )"
         )]
     );
 }
@@ -735,6 +766,271 @@ fn on_configuration_change_continue_skips_the_build() {
         fixture.executed()
     );
     assert_eq!(fixture.raw_results(), vec!["main=skip".to_string()]);
+}
+
+fn roles(roles: &[&str]) -> Option<StringOrArrayOfStrings> {
+    Some(StringOrArrayOfStrings::ArrayOfStrings(
+        roles.iter().map(|r| r.to_string()).collect(),
+    ))
+}
+
+#[test]
+fn create_emits_execute_as_user_and_row_timestamp_before_the_query() {
+    let fixture = fixture(None, RemoteState::default());
+    let local = LocalConfig {
+        execute_as_user: Some("SVC".to_string()),
+        use_secondary_roles: roles(&["R1", "R2"]),
+        row_timestamp: Some(true),
+        ..base_local_config()
+    };
+    render_ok(&fixture, &local, false, "apply");
+
+    assert_eq!(
+        fixture.executed(),
+        vec![format!(
+            "create dynamic table {RENDERED_RELATION} target_lag = '1 minute' warehouse = WH refresh_mode = AUTO initialize = ON_CREATE scheduler = 'ENABLE' execute as user SVC use secondary roles R1, R2 row_timestamp = true as ( {MODEL_SQL} )"
+        )]
+    );
+}
+
+#[test]
+fn replace_emits_execute_as_user_and_row_timestamp_false() {
+    let fixture = fixture(Some(RelationType::DynamicTable), matching_remote_state());
+    let local = LocalConfig {
+        execute_as_user: Some("SVC".to_string()),
+        use_secondary_roles: Some(StringOrArrayOfStrings::String("all".to_string())),
+        row_timestamp: Some(false),
+        ..base_local_config()
+    };
+    render_ok(&fixture, &local, true, "apply");
+
+    assert_eq!(
+        fixture.executed(),
+        vec![format!(
+            "create or replace dynamic table {RENDERED_RELATION} target_lag = '1 minute' warehouse = WH refresh_mode = AUTO initialize = ON_CREATE scheduler = 'ENABLE' execute as user SVC use secondary roles ALL row_timestamp = false as ( {MODEL_SQL} )"
+        )],
+        "a new table has no stored row timestamps to lose, so an explicit false is emitted"
+    );
+}
+
+#[test]
+fn unset_configs_emit_none_of_the_new_clauses() {
+    let fixture = fixture(None, RemoteState::default());
+    render_ok(&fixture, &base_local_config(), false, "apply");
+
+    let ddl = fixture.executed().join(" ");
+    for clause in ["execute as user", "secondary roles", "row_timestamp"] {
+        assert!(
+            !ddl.contains(clause),
+            "{clause:?} must not be emitted, got: {ddl}"
+        );
+    }
+}
+
+#[test]
+fn execute_as_user_change_is_altered_with_the_desired_roles() {
+    let fixture = fixture(
+        Some(RelationType::DynamicTable),
+        RemoteState {
+            execute_as_user: Some("OLD_USER".to_string()),
+            secondary_role_names: Some("[ALL]".to_string()),
+            ..matching_remote_state()
+        },
+    );
+    let local = LocalConfig {
+        execute_as_user: Some("svc".to_string()),
+        use_secondary_roles: Some(StringOrArrayOfStrings::String("ALL".to_string())),
+        ..base_local_config()
+    };
+    render_ok(&fixture, &local, false, "apply");
+
+    assert_eq!(
+        fixture.executed(),
+        vec![format!(
+            "alter dynamic table {RENDERED_RELATION} set execute as user svc use secondary roles ALL"
+        )]
+    );
+}
+
+#[test]
+fn secondary_roles_change_alone_re_declares_the_user() {
+    let fixture = fixture(
+        Some(RelationType::DynamicTable),
+        RemoteState {
+            execute_as_user: Some("SVC".to_string()),
+            secondary_role_names: Some("[NONE]".to_string()),
+            ..matching_remote_state()
+        },
+    );
+    let local = LocalConfig {
+        execute_as_user: Some("svc".to_string()),
+        use_secondary_roles: roles(&["analyst"]),
+        ..base_local_config()
+    };
+    render_ok(&fixture, &local, false, "apply");
+
+    assert_eq!(
+        fixture.executed(),
+        vec![format!(
+            "alter dynamic table {RENDERED_RELATION} set execute as user svc use secondary roles analyst"
+        )]
+    );
+}
+
+#[test]
+fn unset_execute_as_user_leaves_the_dynamic_table_user_alone() {
+    let fixture = fixture(
+        Some(RelationType::DynamicTable),
+        RemoteState {
+            execute_as_user: Some("SVC".to_string()),
+            secondary_role_names: Some("[ALL]".to_string()),
+            ..matching_remote_state()
+        },
+    );
+    render_ok(&fixture, &base_local_config(), false, "apply");
+
+    assert!(
+        fixture.executed().is_empty(),
+        "got: {:?}",
+        fixture.executed()
+    );
+}
+
+#[test]
+fn execute_as_user_without_roles_drops_the_roles_clause() {
+    let fixture = fixture(
+        Some(RelationType::DynamicTable),
+        RemoteState {
+            execute_as_user: Some("SVC".to_string()),
+            secondary_role_names: Some("[ALL]".to_string()),
+            ..matching_remote_state()
+        },
+    );
+    let local = LocalConfig {
+        execute_as_user: Some("svc".to_string()),
+        ..base_local_config()
+    };
+    render_ok(&fixture, &local, false, "apply");
+
+    assert_eq!(
+        fixture.executed(),
+        vec![format!(
+            "alter dynamic table {RENDERED_RELATION} set execute as user svc"
+        )]
+    );
+}
+
+#[test]
+fn every_alterable_change_is_chained_in_one_statement() {
+    let fixture = fixture(
+        Some(RelationType::DynamicTable),
+        RemoteState {
+            target_lag: Some("2 minutes".to_string()),
+            execute_as_user: Some("OLD_USER".to_string()),
+            row_timestamp: Some(false),
+            ..matching_remote_state()
+        },
+    );
+    let local = LocalConfig {
+        immutable_where: Some("id < 0".to_string()),
+        execute_as_user: Some("svc".to_string()),
+        row_timestamp: Some(true),
+        ..base_local_config()
+    };
+    render_ok(&fixture, &local, false, "apply");
+
+    assert_eq!(
+        fixture.executed(),
+        vec![format!(
+            "alter dynamic table {RENDERED_RELATION} set target_lag = '1 minute' ; \
+             alter dynamic table {RENDERED_RELATION} set immutable where (id < 0) ; \
+             alter dynamic table {RENDERED_RELATION} set execute as user svc ; \
+             alter dynamic table {RENDERED_RELATION} set row_timestamp = true"
+        )]
+    );
+}
+
+#[test]
+fn matching_execute_as_user_and_roles_are_not_a_change() {
+    let fixture = fixture(
+        Some(RelationType::DynamicTable),
+        RemoteState {
+            execute_as_user: Some("SVC".to_string()),
+            secondary_role_names: Some("[ANALYST, Reporter]".to_string()),
+            ..matching_remote_state()
+        },
+    );
+    let local = LocalConfig {
+        execute_as_user: Some("svc".to_string()),
+        use_secondary_roles: roles(&["\"Reporter\"", "analyst"]),
+        ..base_local_config()
+    };
+    render_ok(&fixture, &local, false, "apply");
+
+    assert!(
+        fixture.executed().is_empty(),
+        "got: {:?}",
+        fixture.executed()
+    );
+}
+
+#[test]
+fn row_timestamp_reads_show_tables_and_enables_it_in_place() {
+    let fixture = fixture(
+        Some(RelationType::DynamicTable),
+        RemoteState {
+            row_timestamp: Some(false),
+            target_lag: Some("2 minutes".to_string()),
+            ..matching_remote_state()
+        },
+    );
+    let local = LocalConfig {
+        row_timestamp: Some(true),
+        ..base_local_config()
+    };
+    render_ok(&fixture, &local, false, "apply");
+
+    assert_eq!(
+        fixture.describe_include_transient(),
+        vec![true],
+        "row_timestamp is only reported by SHOW TABLES"
+    );
+    assert_eq!(
+        fixture.executed(),
+        vec![format!(
+            "alter dynamic table {RENDERED_RELATION} set target_lag = '1 minute' ; alter dynamic table {RENDERED_RELATION} set row_timestamp = true"
+        )]
+    );
+}
+
+#[test]
+fn row_timestamp_false_never_disables_it() {
+    let fixture = fixture(
+        Some(RelationType::DynamicTable),
+        RemoteState {
+            row_timestamp: Some(true),
+            ..matching_remote_state()
+        },
+    );
+    let local = LocalConfig {
+        row_timestamp: Some(false),
+        ..base_local_config()
+    };
+    render_ok(&fixture, &local, false, "apply");
+
+    assert!(
+        fixture.executed().is_empty(),
+        "got: {:?}",
+        fixture.executed()
+    );
+}
+
+#[test]
+fn unset_row_timestamp_does_not_run_show_tables() {
+    let fixture = fixture(Some(RelationType::DynamicTable), matching_remote_state());
+    render_ok(&fixture, &base_local_config(), false, "apply");
+
+    assert_eq!(fixture.describe_include_transient(), vec![false]);
 }
 
 mod create_or_alter;

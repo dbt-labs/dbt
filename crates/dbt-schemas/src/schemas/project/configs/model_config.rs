@@ -339,6 +339,16 @@ pub struct ProjectModelConfig {
     pub scheduler: Option<String>,
     #[serde(
         default,
+        rename = "+row_timestamp",
+        deserialize_with = "bool_or_string_bool"
+    )]
+    pub row_timestamp: Option<bool>,
+    #[serde(rename = "+execute_as_user")]
+    pub execute_as_user: Option<String>,
+    #[serde(rename = "+use_secondary_roles")]
+    pub use_secondary_roles: Option<StringOrArrayOfStrings>,
+    #[serde(
+        default,
         rename = "+data_retention_time_in_days",
         deserialize_with = "u64_or_string_u64"
     )]
@@ -806,6 +816,9 @@ impl TypedRecursiveConfig for ProjectModelConfig {
             || self.incremental_strategy.is_some()
             || self.initialize.is_some()
             || self.scheduler.is_some()
+            || self.row_timestamp.is_some()
+            || self.execute_as_user.is_some()
+            || self.use_secondary_roles.is_some()
             || self.data_retention_time_in_days.is_some()
             || self.kms_key_name.is_some()
             || self.labels.is_some()
@@ -1136,6 +1149,9 @@ impl From<ProjectModelConfig> for ModelConfig {
                 refresh_mode: config.refresh_mode,
                 initialize: config.initialize,
                 scheduler: config.scheduler,
+                row_timestamp: config.row_timestamp,
+                execute_as_user: config.execute_as_user,
+                use_secondary_roles: config.use_secondary_roles,
                 tmp_relation_type: config.tmp_relation_type,
                 query_tag: config.query_tag,
                 query_tags: config.query_tags,
@@ -1357,6 +1373,9 @@ impl From<ModelConfig> for ProjectModelConfig {
             refresh_mode: warehouse_specific.refresh_mode,
             initialize: warehouse_specific.initialize,
             scheduler: warehouse_specific.scheduler,
+            row_timestamp: warehouse_specific.row_timestamp,
+            execute_as_user: warehouse_specific.execute_as_user,
+            use_secondary_roles: warehouse_specific.use_secondary_roles,
             tmp_relation_type: warehouse_specific.tmp_relation_type,
             query_tag: warehouse_specific.query_tag,
             query_tags: warehouse_specific.query_tags,
@@ -2174,6 +2193,30 @@ mod tests {
     use crate::schemas::properties::StatePreClone;
     use crate::schemas::serde::{AdapterTypeOrArray, RefreshableConfig, StringOrArrayOfStrings};
     use dbt_adapter_core::AdapterType;
+
+    #[test]
+    fn test_project_model_config_parses_execute_as_user_and_row_timestamp_keys() {
+        let project: ProjectModelConfig = dbt_yaml::from_str(
+            r#"
++execute_as_user: SVC
++use_secondary_roles: [A, B]
++row_timestamp: true
+__additional_properties__: {}
+"#,
+        )
+        .unwrap();
+        assert_eq!(project.execute_as_user.as_deref(), Some("SVC"));
+        assert_eq!(project.row_timestamp, Some(true));
+        assert!(matches!(
+            project.use_secondary_roles,
+            Some(StringOrArrayOfStrings::ArrayOfStrings(_))
+        ));
+
+        let model_config: ModelConfig = project.into();
+        let warehouse = &model_config.__warehouse_specific_config__;
+        assert_eq!(warehouse.execute_as_user.as_deref(), Some("SVC"));
+        assert_eq!(warehouse.row_timestamp, Some(true));
+    }
 
     /// `+propagate` rides the same project -> node -> project path `+adapter`
     /// does, in both its single-value and list forms.

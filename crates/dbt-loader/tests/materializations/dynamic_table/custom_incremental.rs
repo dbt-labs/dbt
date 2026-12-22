@@ -821,10 +821,13 @@ fn ci_rejects_immutable_where() {
 }
 
 #[test]
-fn ci_ignores_row_timestamp_as_a_regular_dynamic_table_does() {
-    // Fusion doesn't render row_timestamp for any dynamic table yet, so the CI DT body is the same.
+fn ci_renders_execute_as_user_and_row_timestamp_before_refresh_using() {
+    // Snowflake's CREATE DYNAMIC TABLE takes both clauses before either body, `AS <query>` or
+    // `REFRESH USING (<dml>)`.
     let fixture = fixture(None, RemoteState::default());
     let local = LocalConfig {
+        execute_as_user: Some("svc".to_string()),
+        use_secondary_roles: Some(StringOrArrayOfStrings::String("ALL".to_string())),
         row_timestamp: Some(true),
         ..ci_append_local_config()
     };
@@ -832,7 +835,10 @@ fn ci_ignores_row_timestamp_as_a_regular_dynamic_table_does() {
 
     assert_eq!(
         fixture.executed()[1],
-        ci_ddl("create", &ci_append_body(CI_SQL))
+        ci_ddl("create", &ci_append_body(CI_SQL)).replace(
+            " refresh using (",
+            " execute as user svc use secondary roles ALL row_timestamp = true refresh using ("
+        )
     );
 }
 

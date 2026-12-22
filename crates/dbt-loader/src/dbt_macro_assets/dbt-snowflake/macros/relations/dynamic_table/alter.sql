@@ -47,6 +47,32 @@
         alter dynamic table {{ existing_relation }} drop clustering key
         {% endif %}
 
+        {%- set has_prior_statements = has_prior_statements or cluster_by -%}
+
+        {#- Handle EXECUTE AS USER changes. Both only change while execute_as_user is configured; an
+            unset config leaves the dynamic table's user alone. SET EXECUTE AS USER without USE
+            SECONDARY ROLES clears the roles, so a SET always re-declares the whole desired clause,
+            which also gives a roles-only change the user name it needs. -#}
+        {%- set execute_as_user = configuration_changes.execute_as_user -%}
+        {%- set use_secondary_roles = configuration_changes.use_secondary_roles -%}
+        {% if execute_as_user or use_secondary_roles %}
+        {%- set dynamic_table = target_relation.from_config(config.model) -%}
+        {{- log('Applying UPDATE EXECUTE AS USER to: ' ~ existing_relation) -}}
+        {% if has_prior_statements %};{% endif %}
+        alter dynamic table {{ existing_relation }} set execute as user {{ dynamic_table.execute_as_user }}{% if dynamic_table.use_secondary_roles is not none %} use secondary roles {{ dynamic_table.use_secondary_roles }}{% endif %}
+        {% endif %}
+
+        {%- set has_prior_statements = has_prior_statements or execute_as_user or use_secondary_roles -%}
+
+        {#- Handle ROW_TIMESTAMP. The changeset only ever carries a move to TRUE: disabling it
+            permanently deletes the stored timestamps, so dbt never does. -#}
+        {%- set row_timestamp = configuration_changes.row_timestamp -%}
+        {% if row_timestamp %}
+        {{- log('Applying UPDATE ROW_TIMESTAMP to: ' ~ existing_relation) -}}
+        {% if has_prior_statements %};{% endif %}
+        alter dynamic table {{ existing_relation }} set row_timestamp = true
+        {% endif %}
+
     {%- endif -%}
 
 {%- endmacro %}

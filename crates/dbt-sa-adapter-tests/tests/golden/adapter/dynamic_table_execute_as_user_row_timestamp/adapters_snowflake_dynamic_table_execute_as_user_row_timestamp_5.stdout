@@ -1,0 +1,19 @@
+   dbt-oss 
+   Loading profiles.yml
+   Parsing models/sources.yml
+   Parsing models/ci_execute_as_user_row_timestamp.sql
+   Parsing models/dt_execute_as_user.sql
+   Parsing models/dt_execute_as_user_role_list.sql
+   Parsing models/dt_row_timestamp.sql
+   Parsing models/dt_row_timestamp_enabled_later.sql
+   Parsing models/incremental_row_timestamp.sql
+   Parsing models/table_row_timestamp.sql
+dt_row_timestamp: execute_as_user=None secondary_role_names=None row_timestamp=ON
+dt_row_timestamp_enabled_later: execute_as_user=None secondary_role_names=None row_timestamp=ON
+dt_execute_as_user: execute_as_user=ADMIN secondary_role_names=[NONE] row_timestamp=OFF
+dt_execute_as_user_role_list: execute_as_user=ADMIN secondary_role_names=[PUBLIC, SYSADMIN] row_timestamp=OFF
+ci_execute_as_user_row_timestamp: execute_as_user=ADMIN secondary_role_names=[NONE] row_timestamp=ON
+table_row_timestamp: row_timestamp=ON
+incremental_row_timestamp: row_timestamp=ON
+==================== Execution Summary =====================
+Finished 'run-operation' successfully for target 'snowflake' [duration]

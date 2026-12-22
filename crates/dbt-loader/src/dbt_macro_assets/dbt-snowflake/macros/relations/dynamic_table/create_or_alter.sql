@@ -101,7 +101,13 @@
       Emitted here (dbt config is the source of truth; omitting one resets it to its
       default/inherited value, exactly as CREATE OR REPLACE would):
         transient, target_lag, warehouse, initialization_warehouse, refresh_mode,
-        scheduler, cluster_by, immutable_where
+        scheduler, cluster_by, immutable_where, execute_as_user (+ use_secondary_roles)
+        -- so unlike the ALTER path, an unset execute_as_user here unsets the table's user.
+
+      Emitted only when enabling it:
+        row_timestamp -- CREATE OR ALTER preserves ROW_TIMESTAMP when the clause is omitted, and
+                         `row_timestamp = false` would permanently delete the stored row
+                         timestamps, so only `row_timestamp = true` is ever declared here.
 
       Never emitted, by design:
         initialize   -- create-time-only; Snowflake prohibits it on an existing table
@@ -164,6 +170,7 @@ create or alter {{ transient_keyword }}dynamic table {{ relation }}{% if custom_
     {% endif %}
     {{ optional('cluster by', dynamic_table.cluster_by, quote_char='(', equals_char='') }}
     {{ optional('immutable where', dynamic_table.immutable_where, quote_char='(', equals_char='') }}
+    {{ snowflake__create_or_alter_dynamic_table_execute_as_user_and_row_timestamp_sql(dynamic_table) }}
     {%- if custom_incremental %}
     {{ snowflake__custom_incremental_refresh_using_sql(sql, columns) }}
     {%- else %}
@@ -187,7 +194,8 @@ create or alter {{ transient_keyword }}dynamic table {{ relation }}{% if custom_
     exactly as CREATE OR REPLACE would. Editing one of them requires --full-refresh.
 
     Not emitted: transient (Iceberg targets reject it), initialize, copy grants, row access policy
-    and tag -- for the same reasons as the native macro.
+    and tag -- for the same reasons as the native macro. Dynamic Iceberg tables have no
+    ROW_TIMESTAMP; the materialization rejects `row_timestamp: true` for them.
 -#}
 create or alter dynamic iceberg table {{ relation }}
     {% if dynamic_table.target_lag is not none %}target_lag = '{{ dynamic_table.target_lag }}'{% endif %}
@@ -205,8 +213,22 @@ create or alter dynamic iceberg table {{ relation }}
     {% endif %}
     {{ optional('cluster by', dynamic_table.cluster_by, quote_char='(', equals_char='') }}
     {{ optional('immutable where', dynamic_table.immutable_where, quote_char='(', equals_char='') }}
+    {{ snowflake__dynamic_table_execute_as_user_sql(dynamic_table) }}
     as (
         {{ sql }}
     )
 
+{%- endmacro %}
+
+
+{% macro snowflake__create_or_alter_dynamic_table_execute_as_user_and_row_timestamp_sql(dynamic_table) -%}
+{#-
+    The CREATE OR ALTER form of snowflake__dynamic_table_execute_as_user_and_row_timestamp_sql: the same
+    clauses, except that row_timestamp is only declared when it is true (see the attribute
+    contract above).
+-#}
+    {{- snowflake__dynamic_table_execute_as_user_sql(dynamic_table) }}
+    {%- if dynamic_table.row_timestamp %}
+    row_timestamp = true
+    {%- endif %}
 {%- endmacro %}

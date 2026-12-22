@@ -1,0 +1,16 @@
+14be4e61:
+- sequence: 0
+  type: execute
+  sql: CREATE OR REPLACE TABLE development.adapters_snowflake_dynamic_table_execute_as_user_row_timestamp.events (event_id int, campaign_id int) CHANGE_TRACKING = TRUE
+'6332e002':
+- sequence: 0
+  type: execute
+  sql: INSERT INTO development.adapters_snowflake_dynamic_table_execute_as_user_row_timestamp.events VALUES (1, 10), (2, 20)
+84bdc9d1:
+- sequence: 0
+  type: execute
+  sql: USE DATABASE development
+fd9d25a6:
+- sequence: 0
+  type: execute
+  sql: CREATE OR ALTER SCHEMA development.adapters_snowflake_dynamic_table_execute_as_user_row_timestamp

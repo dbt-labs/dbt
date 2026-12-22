@@ -1,0 +1,7 @@
+kind: Features
+body: Support `row_timestamp` for Snowflake dynamic tables (including custom incremental ones), tables, incremental models and snapshots. Dynamic tables are enabled in place; dbt never disables it, since that deletes the stored row timestamps
+time: 2026-12-15T17:52:22.768512-08:00
+custom:
+    author: newsatit
+    issue: ""
+    project: dbt-core
