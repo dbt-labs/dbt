@@ -71,7 +71,7 @@ pub(crate) fn published_foundry_driver(backend: Backend) -> Option<(&'static str
 
 /// The Foundry driver for `backend`, if published and enabled. Callers fall
 /// back to the canonical driver on `None`.
-pub(crate) fn foundry_driver(backend: Backend) -> Option<(&'static str, &'static str)> {
+pub fn foundry_driver(backend: Backend) -> Option<(&'static str, &'static str)> {
     // Most backends have no row, so don't make them touch the cache at all.
     if !FOUNDRY_DRIVERS.iter().any(|&(b, ..)| b == backend) {
         return None;

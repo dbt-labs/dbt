@@ -909,6 +909,14 @@ impl AdapterEngine for AdbcEngine {
                         OptionValue::String("true".to_string()),
                     );
                 }
+                if foundry_driver(Backend::BigQuery).is_some() {
+                    let _ = conn.set_option(
+                        adbc_core::options::OptionConnection::Other(
+                            bigquery::GET_OBJECTS_CONCURRENCY.to_string(),
+                        ),
+                        OptionValue::Int(1),
+                    );
+                }
             }
             AdapterType::MotherDuck => {
                 dbt_auth::DuckDbSettings::from_config(config)

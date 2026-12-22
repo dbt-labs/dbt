@@ -76,7 +76,7 @@ pub const SNOWFLAKE_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.21.30";
 /// Legacy driver built from `dbt-labs/arrow-adbc` repository
 pub const BIGQUERY_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.21.29";
 /// Built from `dbt-labs/bigquery-adbc repository
-pub const BIGQUERY_FOUNDRY_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.1.16";
+pub const BIGQUERY_FOUNDRY_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.1.17";
 pub const POSTGRES_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.21.1";
 pub const DATABRICKS_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.21.16";
 pub const REDSHIFT_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.18.11";
@@ -89,5 +89,6 @@ pub const SPARK_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.1.4";
 pub const MSSQLSERVER_DRIVER_VERSION: &str = "1.7.1";
 pub const EXASOL_DRIVER_VERSION: &str = "0.9.0";
 
+pub use driver_channel::foundry_driver;
 pub use install::pre_install_all_drivers;
 pub use install::pre_install_driver;
