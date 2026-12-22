@@ -44,7 +44,7 @@
 {% macro snowflake__custom_incremental_strategies() -%}
     {#- Each strategy has a `snowflake__validate_custom_incremental_<strategy>_config` check and a
         branch in `snowflake__custom_incremental_refresh_using_sql`. -#}
-    {{ return(['merge']) }}
+    {{ return(['merge', 'append']) }}
 {%- endmacro %}
 
 
@@ -86,6 +86,8 @@
 
     {%- if strategy == 'merge' -%}
         {% do snowflake__validate_custom_incremental_merge_config(settings) %}
+    {%- elif strategy == 'append' -%}
+        {% do snowflake__validate_custom_incremental_append_config(settings) %}
     {%- endif -%}
 {%- endmacro %}
 
@@ -102,6 +104,18 @@
     {%- if delete_condition and 'dbt_internal_dest' in delete_condition | lower -%}
         {% do exceptions.raise_compiler_error(
             "Dynamic table `" ~ this ~ "`: with strategy 'merge', `snowflake.refresh_using.delete_condition` is tested against the incoming row, so it must reference DBT_INTERNAL_SOURCE, not DBT_INTERNAL_DEST."
+        ) %}
+    {%- endif -%}
+{%- endmacro %}
+
+
+-- funcsign: (dict[string, any]) -> string
+{% macro snowflake__validate_custom_incremental_append_config(settings) -%}
+    {#- `unique_key`, `merge_update_columns` and `merge_exclude_columns` are ignored, as for an
+        incremental append. -#}
+    {%- if settings.delete_condition -%}
+        {% do exceptions.raise_compiler_error(
+            "Dynamic table `" ~ this ~ "` sets `snowflake.refresh_using.delete_condition`, which strategy 'append' does not support: an append has no delete step."
         ) %}
     {%- endif -%}
 {%- endmacro %}
@@ -152,6 +166,8 @@
     {%- set strategy = settings.strategy -%}
     {%- if strategy == 'merge' -%}
         {%- set dml = snowflake__custom_incremental_merge_sql(sql, columns, settings) -%}
+    {%- elif strategy == 'append' -%}
+        {%- set dml = snowflake__custom_incremental_append_sql(sql, columns) -%}
     {%- else -%}
         {% do exceptions.raise_compiler_error("Unexpected custom incremental strategy '" ~ strategy ~ "' for " ~ this) %}
     {%- endif -%}
@@ -185,4 +201,17 @@ when matched and coalesce({{ delete_condition }}, false) then delete
 when matched then update set {% for name in update_columns %}{{ name }} = DBT_INTERNAL_SOURCE.{{ name }}{% if not loop.last %}, {% endif %}{% endfor %}
 {%- endif %}
 when not matched{% if delete_condition %} and not coalesce({{ delete_condition }}, false){% endif %} then insert ({{ column_names | join(', ') }}) values ({% for name in column_names %}DBT_INTERNAL_SOURCE.{{ name }}{% if not loop.last %}, {% endif %}{% endfor %})
+{%- endmacro %}
+
+
+-- funcsign: (string, list[base_column]) -> string
+{% macro snowflake__custom_incremental_append_sql(sql, columns) -%}
+{#-
+    The insert takes its columns from the discovered list, which comes from the same SQL, so the
+    model's SELECT maps onto them in order. The SQL follows the column list directly: unlike a
+    body starting with WITH, an insert can carry a WITH inside it.
+-#}
+    {%- set column_list = columns | map(attribute='quoted') | join(', ') -%}
+insert into SELF ({{ column_list }})
+{{ sql }}
 {%- endmacro %}
