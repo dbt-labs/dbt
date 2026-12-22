@@ -28,7 +28,7 @@ use dbt_compilation::{
     core::{AdapterConnectionMode, DbtLoadedProject},
     schema_hydration::SchemaHydrationState,
 };
-use dbt_dag::{deps_mgmt::reverse, schedule::Schedule};
+use dbt_dag::schedule::Schedule;
 use dbt_defer::DeferState;
 use dbt_features::feature_stack::FeatureStack;
 use dbt_features::index::write_metadata_parquet;
@@ -1921,24 +1921,6 @@ impl DbtProjectCompilation {
             .transpose()?;
         let adapter_store = Arc::new(adapter_store.with_run_adapter_override(run_adapter_override));
         let adapter = adapter_store.run_adapter()?;
-        token.check_cancellation()?;
-
-        if adapter.engine().has_query_cache() {
-            let reverse_deps =
-                // This is only true for the LSP currently.
-                // The reason why is because the LSP
-                // needs to have context of the entire project
-                // even when it schedules a select few nodes.
-                // This effectively gives context of the entire project.
-                if self.loaded_project().config().use_resolver_state_deps {
-                    self.resolved_state().create_reverse_deps()
-                } else {
-                    reverse(&schedule.deps)
-                };
-            adapter
-                .engine()
-                .set_query_cache_reverse_deps(reverse_deps)?;
-        }
         token.check_cancellation()?;
 
         // FEATURES: render

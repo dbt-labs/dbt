@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use adbc_core::options::{OptionStatement, OptionValue};
@@ -16,7 +16,7 @@ use dbt_adapter_engine::databricks::query_tags::QueryTags;
 use dbt_adapter_engine::record_batch::RecordBatchExt;
 use dbt_adapter_engine::sidecar_client::SidecarClient;
 use dbt_adbc::bigquery::QUERY_LABELS;
-use dbt_adbc::{Backend, Connection, QueryCtx, Statement};
+use dbt_adbc::{Backend, Connection, QueryCtx};
 use dbt_auth::AdapterConfig;
 use dbt_common::behavior_flags::Behavior;
 use dbt_common::cancellation::CancellationToken;
@@ -125,30 +125,6 @@ pub trait AdapterEngine: Send + Sync {
         &self,
         config: &AdapterConfig,
     ) -> AdapterResult<Box<dyn Connection>>;
-
-    fn has_query_cache(&self) -> bool {
-        false
-    }
-
-    fn new_query_cache_statement(
-        &self,
-        _stmt: Box<dyn Statement>,
-    ) -> AdapterResult<Box<dyn Statement>> {
-        Err(AdapterError::new(
-            AdapterErrorKind::NotSupported,
-            "Query cache not supported",
-        ))
-    }
-
-    fn set_query_cache_reverse_deps(
-        &self,
-        _deps: BTreeMap<String, BTreeSet<String>>,
-    ) -> AdapterResult<()> {
-        Err(AdapterError::new(
-            AdapterErrorKind::NotSupported,
-            "Query cache not supported",
-        ))
-    }
 
     /// Execute the given SQL query or statement with options.
     ///
@@ -345,17 +321,7 @@ pub(crate) fn adbc_execute_with_options(
         TrackedStatement,
         Cancellable<adbc_core::error::Error>,
     > {
-        let mut stmt = if engine.has_query_cache() {
-            let stmt = conn.new_statement()?;
-            engine.new_query_cache_statement(stmt).map_err(|e| {
-                Cancellable::Error(adbc_core::error::Error::with_message_and_status(
-                    e.message(),
-                    adbc_core::error::Status::Internal,
-                ))
-            })?
-        } else {
-            conn.new_statement()?
-        };
+        let mut stmt = conn.new_statement()?;
         if let Some(node_id) = ctx.node_id() {
             stmt.set_option(
                 OptionStatement::Other(DBT_NODE_ID.to_string()),
