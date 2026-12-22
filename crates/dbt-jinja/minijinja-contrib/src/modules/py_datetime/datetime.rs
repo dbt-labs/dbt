@@ -1157,6 +1157,26 @@ impl PyDateTime {
         }
     }
 
+    /// dt.astimezone() - convert to the system's local timezone (CPython accepts zero args)
+    pub fn astimezone_local(&self) -> Result<PyDateTime, Error> {
+        let offset = match &self.state {
+            DateTimeState::Naive(naive_dt) => chrono::Local
+                .from_local_datetime(naive_dt)
+                .single()
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::InvalidOperation,
+                        "ambiguous or invalid local time for naive datetime",
+                    )
+                })?
+                .offset()
+                .fix(),
+            DateTimeState::Aware(dt) => dt.with_timezone(&chrono::Local).offset().fix(),
+            DateTimeState::FixedOffset(dt) => dt.with_timezone(&chrono::Local).offset().fix(),
+        };
+        self.astimezone_fixed(&PyFixedTimezone { offset, name: None })
+    }
+
     /// dt.astimezone(fixed_tz) — convert to a fixed-offset timezone
     pub fn astimezone_fixed(&self, ftz: &PyFixedTimezone) -> Result<PyDateTime, Error> {
         match &self.state {
@@ -1226,12 +1246,10 @@ impl Object for PyDateTime {
             "strftime" => self.strftime(args),
 
             "astimezone" => {
-                let tz_val = args.first().ok_or_else(|| {
-                    Error::new(
-                        ErrorKind::MissingArgument,
-                        "astimezone() requires an argument",
-                    )
-                })?;
+                let Some(tz_val) = args.first() else {
+                    let new_dt = self.astimezone_local()?;
+                    return Ok(Value::from_object(new_dt));
+                };
                 if let Some(tz) = tz_val.downcast_object_ref::<PytzTimezone>() {
                     let new_dt = self.astimezone(tz)?;
                     Ok(Value::from_object(new_dt))

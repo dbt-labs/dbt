@@ -1,0 +1,7 @@
+kind: Fixes
+body: Allow calling `datetime.astimezone()` with no arguments in Jinja and convert to the local timezone, matching Python
+time: 2026-12-22T09:19:04.000000+00:00
+custom:
+    author: Shanmukh-l33t
+    issue: "17608"
+    project: dbt-core
