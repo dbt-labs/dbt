@@ -32,6 +32,10 @@ pub mod snowflake;
 mod spark;
 mod sqlserver;
 
+pub use duckdb::extension_repositories::{
+    DuckDbExtensionRepositories, DuckDbRepositoryAccess, DuckDbRepositoryDeclaration,
+    DuckDbRepositoryKey,
+};
 pub use duckdb::session_init::{
     Settings as DuckDbSettings, generate_duckdb_init_sql, motherduck_saas_mode_query,
 };

@@ -1,0 +1,7 @@
+kind: Features
+body: Support registering custom DuckDB 2.0 extension repositories with extension_repositories in profiles.yml, so extensions can be installed and loaded from them with signature verification.
+time: 2026-12-22T08:50:00.642180717Z
+custom:
+    author: tsanton
+    issue: "16925"
+    project: dbt-core

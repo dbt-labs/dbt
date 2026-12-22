@@ -23,12 +23,12 @@ struct Extension<'a> {
     repo: Option<&'a str>,
 }
 
-struct Extensions<'a> {
+pub(super) struct Extensions<'a> {
     items: Vec<Extension<'a>>,
 }
 
 impl<'a> Extensions<'a> {
-    fn from_config(config: &'a AdapterConfig) -> Result<Self, AuthError> {
+    pub(super) fn from_config(config: &'a AdapterConfig) -> Result<Self, AuthError> {
         match config.get("extensions") {
             Some(YmlValue::Sequence(seq, _)) => {
                 let items = seq
@@ -88,6 +88,17 @@ impl<'a> Extensions<'a> {
             })
             .filter(|(name, _)| !name.is_empty())
             .collect()
+    }
+
+    /// Whether an entry names a repository other than the built-in ones, which
+    /// [`push_install_load`] loads with `LOAD ... FROM`. This follows that rendering, not the
+    /// declaration check in `extension_repositories`, which rejects built-in names in any
+    /// letter case because DuckDB lowercases user repository names before checking them.
+    pub(super) fn uses_user_repository(&self) -> bool {
+        self.sanitized().iter().any(|(_, repo)| {
+            repo.as_deref()
+                .is_some_and(|repo| !repo.is_empty() && !BUILTIN_REPOSITORIES.contains(&repo))
+        })
     }
 
     /// `INSTALL`/`LOAD` for the configured extensions (local/memory paths).
@@ -244,7 +255,7 @@ pub struct Settings<'a> {
 }
 
 impl Settings<'_> {
-    fn settings(&self) -> impl Iterator<Item = (&String, &&YmlValue)> {
+    pub(super) fn settings(&self) -> impl Iterator<Item = (&String, &&YmlValue)> {
         self.keys.iter().zip(self.values.iter())
     }
 
