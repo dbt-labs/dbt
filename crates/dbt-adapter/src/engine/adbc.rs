@@ -227,6 +227,8 @@ pub struct AdbcEngine {
     /// (no per-node override), then the config fingerprint of that connection.
     connection_fingerprint: std::sync::atomic::AtomicU64,
     dbt_cloud: CloudProjectIds,
+    /// Sent to Bridge as the client session ID, so it can group a run's requests.
+    invocation_id: Option<String>,
     /// See [`AdapterEngine::clickhouse_capabilities`].
     clickhouse_capabilities: OnceLock<ClickHouseCapabilities>,
     /// The platform token `configured_databases` hold and when to resolve the
@@ -270,6 +272,7 @@ impl AdbcEngine {
             threads,
             connection_fingerprint: std::sync::atomic::AtomicU64::new(0),
             dbt_cloud,
+            invocation_id: dbt_common::tracing::invocation::current_invocation_id(),
             clickhouse_capabilities: OnceLock::new(),
             platform_token_state: Mutex::new(PlatformTokenState::default()),
             log_driver_downloads: false,
@@ -503,6 +506,7 @@ impl AdbcEngine {
             backend,
             chain.build(),
             self.dbt_cloud.project_id.as_deref(),
+            self.invocation_id.as_deref(),
         )
     }
 
@@ -512,6 +516,7 @@ impl AdbcEngine {
         backend: Backend,
         chain: dbt_platform_auth::AuthChain,
         project_id: Option<&str>,
+        invocation_id: Option<&str>,
     ) -> Result<(database::Builder, Option<SystemTime>), AuthError> {
         let credential: Result<dbt_platform_auth::Credential, dbt_platform_auth::AuthError> =
             dbt_common::tracing::spawn_traced_block_in_place(async move { chain.resolve().await });
@@ -519,7 +524,7 @@ impl AdbcEngine {
             Ok(dbt_platform_auth::Credential::OAuth(session)) => Some(session.expires_at),
             _ => None,
         };
-        let builder = Self::apply_cloud_credential(backend, credential, project_id)?;
+        let builder = Self::apply_cloud_credential(backend, credential, project_id, invocation_id)?;
         Ok((builder, expires_at))
     }
 
@@ -530,6 +535,7 @@ impl AdbcEngine {
         backend: Backend,
         credential: Result<dbt_platform_auth::Credential, dbt_platform_auth::AuthError>,
         project_id: Option<&str>,
+        invocation_id: Option<&str>,
     ) -> Result<database::Builder, AuthError> {
         use dbt_platform_auth::Credential;
 
@@ -557,6 +563,9 @@ impl AdbcEngine {
         builder.with_named_option("dbt_cloud.account_id", credential.account_id().to_string())?;
         if let Some(project_id) = project_id {
             builder.with_named_option("dbt_cloud.project_id", project_id)?;
+        }
+        if let Some(invocation_id) = invocation_id {
+            builder.with_named_option("adbc.bridge.client_session_id", invocation_id)?;
         }
         Ok(builder)
     }
@@ -1318,11 +1327,12 @@ mod cloud_credential_tests {
     }
 
     #[test]
-    fn oauth_credential_sets_token_host_account_id_and_project_id() {
+    fn oauth_credential_sets_token_host_account_id_project_id_and_invocation_id() {
         let builder = AdbcEngine::apply_cloud_credential(
             Backend::Snowflake,
             Ok(oauth_credential()),
             Some("proj-1"),
+            Some("inv-1"),
         )
         .expect("should succeed");
         let opts: Vec<_> = builder.into_iter().collect();
@@ -1342,23 +1352,29 @@ mod cloud_credential_tests {
             opt_string(&opts, "dbt_cloud.project_id"),
             Some("proj-1".to_string())
         );
+        assert_eq!(
+            opt_string(&opts, "adbc.bridge.client_session_id"),
+            Some("inv-1".to_string())
+        );
     }
 
     #[test]
-    fn pat_credential_sets_token_host_account_id_with_no_project_id() {
+    fn pat_credential_sets_token_host_account_id_with_no_project_or_invocation_id() {
         let credential = Credential::Pat {
             token: "dbtu_pat_token".to_string(),
             account_host: "ab123.us1.dbt.com".to_string(),
             account_id: 99,
         };
-        let builder = AdbcEngine::apply_cloud_credential(Backend::Snowflake, Ok(credential), None)
-            .expect("should succeed");
+        let builder =
+            AdbcEngine::apply_cloud_credential(Backend::Snowflake, Ok(credential), None, None)
+                .expect("should succeed");
         let opts: Vec<_> = builder.into_iter().collect();
         assert_eq!(
             opt_string(&opts, "dbt_cloud.token"),
             Some("dbtu_pat_token".to_string())
         );
         assert_eq!(opt_string(&opts, "dbt_cloud.project_id"), None);
+        assert_eq!(opt_string(&opts, "adbc.bridge.client_session_id"), None);
     }
 
     #[test]
@@ -1368,8 +1384,9 @@ mod cloud_credential_tests {
             account_host: "ab123.us1.dbt.com".to_string(),
             account_id: 99,
         };
-        let builder = AdbcEngine::apply_cloud_credential(Backend::Snowflake, Ok(credential), None)
-            .expect("should succeed");
+        let builder =
+            AdbcEngine::apply_cloud_credential(Backend::Snowflake, Ok(credential), None, None)
+                .expect("should succeed");
         let opts: Vec<_> = builder.into_iter().collect();
         assert_eq!(
             opt_string(&opts, "dbt_cloud.host"),
@@ -1384,8 +1401,9 @@ mod cloud_credential_tests {
             account_host: "ab123.us1.dbt.com".to_string(),
             account_id: 99,
         };
-        let err = AdbcEngine::apply_cloud_credential(Backend::Snowflake, Ok(credential), None)
-            .expect_err("service tokens must be rejected");
+        let err =
+            AdbcEngine::apply_cloud_credential(Backend::Snowflake, Ok(credential), None, None)
+                .expect_err("service tokens must be rejected");
         let message = err.msg();
         assert!(message.contains("service token"));
         assert!(message.contains("dbt login") || message.contains("personal access token"));
@@ -1397,6 +1415,7 @@ mod cloud_credential_tests {
             Backend::Snowflake,
             Err(AuthError::NotAuthenticated),
             None,
+            None,
         )
         .expect_err("no credentials must be a hard error, not a silent no-op");
         assert!(err.msg().contains("dbt login"));
@@ -1407,6 +1426,7 @@ mod cloud_credential_tests {
         let err = AdbcEngine::apply_cloud_credential(
             Backend::Snowflake,
             Err(AuthError::Malformed("bad yaml".to_string())),
+            None,
             None,
         )
         .expect_err("malformed config must error");
@@ -1424,7 +1444,7 @@ mod cloud_credential_tests {
                 _ => unreachable!(),
             }
         });
-        AdbcEngine::apply_cloud_credential(Backend::Snowflake, Ok(credential), None)
+        AdbcEngine::apply_cloud_credential(Backend::Snowflake, Ok(credential), None, None)
             .expect("should succeed")
             .into_iter()
             .collect()
@@ -1806,6 +1826,7 @@ mod cloud_credential_tests {
             Backend::Snowflake,
             chain,
             Some("proj-999"),
+            None,
         )
         .expect("should resolve the seeded OAuth session");
         assert!(expires_at.is_some(), "an OAuth token reports its expiry");
