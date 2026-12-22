@@ -1,9 +1,5 @@
 use std::borrow::Cow;
 
-use dbt_adbc::{Backend, database};
-
-use crate::{Auth, AuthError};
-
 pub use dbt_yaml::Value as YmlValue;
 
 // TODO(felipecrv): move this struct for generic use as it now has nothing specific to adapters
@@ -126,18 +122,6 @@ impl AdapterConfig {
     /// See [`Self::with_remote_credentials`].
     pub fn use_remote_credentials(&self) -> bool {
         self.use_remote_credentials
-    }
-
-    pub fn build_connection_builder(
-        &self,
-        auth: &dyn Auth,
-        configure_cloud_database: impl FnOnce(Backend) -> Result<database::Builder, AuthError>,
-    ) -> Result<database::Builder, AuthError> {
-        if self.use_remote_credentials() {
-            configure_cloud_database(auth.backend())
-        } else {
-            auth.configure(self)
-        }
     }
 }
 
