@@ -63,7 +63,9 @@ impl From<Option<&ResolvedCloudConfig>> for CloudProjectIds {
 
 #[derive(Default)]
 pub struct DatabaseMap {
-    inner: HashMap<database::Fingerprint, Box<dyn Database>, IdentityBuildHasher>,
+    /// Each database with the identity of the initialization it ran, if any (see
+    /// [`AdbcEngine::init_identity`]).
+    inner: HashMap<database::Fingerprint, (Box<dyn Database>, Option<u64>), IdentityBuildHasher>,
 }
 
 /// Database option the Bridge driver reads the platform token from, both when
@@ -432,16 +434,25 @@ impl AdbcEngine {
         fingerprint: database::Fingerprint,
         config: &AdapterConfig,
     ) -> AdapterResult<Box<dyn Database>> {
+        let init_identity = self.init_identity(config)?;
+        let reuse = |(database, initialized_with): &(Box<dyn Database>, Option<u64>)| {
+            if *initialized_with == init_identity {
+                Ok(database.clone())
+            } else {
+                // Only DuckDB has an init identity.
+                Err(dbt_adapter_engine::duckdb::repositories::init_identity_conflict())
+            }
+        };
         {
             let read_guard = self.configured_databases.read();
-            if let Some(database) = read_guard.inner.get(&fingerprint) {
-                return Ok(database.clone());
+            if let Some(entry) = read_guard.inner.get(&fingerprint) {
+                return reuse(entry);
             }
         }
         {
             let mut write_guard = self.configured_databases.write();
-            if let Some(database) = write_guard.inner.get(&fingerprint) {
-                Ok(database.clone())
+            if let Some(entry) = write_guard.inner.get(&fingerprint) {
+                reuse(entry)
             } else {
                 let database = {
                     let database = driver
@@ -463,14 +474,23 @@ impl AdbcEngine {
                     }
                     _ => {}
                 }
-                write_guard.inner.insert(fingerprint, database.clone());
+                write_guard
+                    .inner
+                    .insert(fingerprint, (database.clone(), init_identity));
                 Ok(database)
             }
         }
     }
 
     fn push_platform_token(&self, token: &str) -> AdapterResult<()> {
-        set_platform_token(self.configured_databases.write().inner.values_mut(), token)
+        set_platform_token(
+            self.configured_databases
+                .write()
+                .inner
+                .values_mut()
+                .map(|(database, _)| database),
+            token,
+        )
     }
 
     /// Resolves the platform credential and returns its token and expiry.
@@ -561,13 +581,27 @@ impl AdbcEngine {
         Ok(builder)
     }
 
-    /// Apply DuckDB init SQL (extensions, settings, secrets, attachments)
-    /// to a newly created database instance. Uses a temporary connection.
+    /// Validates the database initialization in `config` and identifies the part of it that the
+    /// database fingerprint does not cover, so that a cached database is neither reused for a
+    /// different initialization nor for a configuration that initialization would reject.
+    fn init_identity(&self, config: &AdapterConfig) -> AdapterResult<Option<u64>> {
+        match self.adapter_type {
+            AdapterType::DuckDB => {
+                dbt_adapter_engine::duckdb::repositories::init_identity(config).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Apply DuckDB init SQL (extension repositories, extensions, settings, secrets,
+    /// attachments) to a newly created database instance. Uses a temporary connection.
     fn apply_duckdb_init_sql(
         &self,
         database: &dyn Database,
         config: &AdapterConfig,
     ) -> AdapterResult<()> {
+        let repositories = dbt_auth::DuckDbExtensionRepositories::from_config(config)
+            .map_err(crate::errors::auth_error_to_adapter_error)?;
         let mut all_stmts = dbt_auth::generate_duckdb_init_sql(config)
             .map_err(crate::errors::auth_error_to_adapter_error)?;
 
@@ -579,12 +613,14 @@ impl AdbcEngine {
 
         let uses_native_duckdb =
             self.auth.backend() == Backend::DuckDB && !config.use_remote_credentials();
-        if all_stmts.is_empty() && !uses_native_duckdb {
+        if all_stmts.is_empty() && !uses_native_duckdb && !repositories.uses_user_repositories() {
             return Ok(());
         }
         let mut conn = database
             .new_connection()
             .map_err(adbc_error_to_adapter_error)?;
+        // Repositories are registered before extensions are installed from them.
+        dbt_adapter_engine::duckdb::repositories::register(conn.as_mut(), &repositories)?;
         for (idx, sql) in all_stmts.iter().enumerate() {
             const LOCK_CONFIGURATION: &str = "SET lock_configuration = ";
             // dbt-auth renders profile settings as `SET {key} = {literal}`. Apply

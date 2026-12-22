@@ -4,6 +4,7 @@ use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthMethod, AuthWarningP
 
 use self::target::Target;
 
+pub mod extension_repositories;
 pub mod session_init;
 pub mod target;
 
