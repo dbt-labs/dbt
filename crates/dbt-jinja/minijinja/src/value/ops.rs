@@ -98,6 +98,35 @@ fn get_offset_and_len<F: FnOnce() -> usize>(
     }
 }
 
+// A negative step counts down from `start` (inclusive) to `stop` (exclusive),
+// as in Python. Returns that range as a forward window `(offset, len)`.
+fn get_reversed_offset_and_len(
+    start: Option<i64>,
+    stop: Option<i64>,
+    end: usize,
+) -> (usize, usize) {
+    let bound = |x: i64| {
+        let x = if x < 0 { x + end as i64 } else { x };
+        (x + 1).clamp(0, end as i64) as usize
+    };
+    let hi = start.map_or(end, bound);
+    let lo = stop.map_or(0, bound);
+    (lo, hi.saturating_sub(lo))
+}
+
+fn get_window<F: FnOnce() -> usize>(
+    start: Option<i64>,
+    stop: Option<i64>,
+    is_reversed: bool,
+    end: F,
+) -> (usize, usize) {
+    if is_reversed {
+        get_reversed_offset_and_len(start, stop, end())
+    } else {
+        get_offset_and_len(start.unwrap_or(0), stop, end)
+    }
+}
+
 pub fn slice(value: Value, start: Value, stop: Value, step: Value) -> Result<Value, Error> {
     let step = if step.is_none() {
         1
@@ -110,18 +139,13 @@ pub fn slice(value: Value, start: Value, stop: Value, step: Value) -> Result<Val
             "cannot slice by step size of 0",
         ));
     }
-    let (start, stop) = if step < 0 {
-        (stop, start)
-    } else {
-        (start, stop)
-    };
     let is_reversed = step < 0;
     let step: usize = step.unsigned_abs() as usize;
 
-    let start: i64 = if start.is_none() {
-        0
+    let start = if start.is_none() {
+        None
     } else {
-        ok!(start.try_into())
+        Some(ok!(i64::try_from(start)))
     };
     let stop = if stop.is_none() {
         None
@@ -138,22 +162,17 @@ pub fn slice(value: Value, start: Value, stop: Value, step: Value) -> Result<Val
     match value.0 {
         ValueRepr::String(..) | ValueRepr::SmallStr(_) => {
             let s = value.as_str().unwrap();
-            let (start, len) = get_offset_and_len(start, stop, || s.chars().count());
-            let chars = s
-                .chars()
-                .skip(start)
-                .take(len)
-                .step_by(step)
-                .collect::<Vec<_>>();
-            let chars = if is_reversed {
-                chars.into_iter().rev().collect::<String>()
-            } else {
-                chars.into_iter().collect::<String>()
-            };
-            Ok(Value::from(chars))
+            let (start, len) = get_window(start, stop, is_reversed, || s.chars().count());
+            let mut chars = s.chars().skip(start).take(len).collect::<Vec<_>>();
+            if is_reversed {
+                chars.reverse();
+            }
+            Ok(Value::from(
+                chars.into_iter().step_by(step).collect::<String>(),
+            ))
         }
         ValueRepr::Bytes(ref b) => {
-            let (start, len) = get_offset_and_len(start, stop, || b.len());
+            let (start, len) = get_window(start, stop, is_reversed, || b.len());
             let bytes = b.get(start..start + len).unwrap_or_default().to_owned();
             let bytes = if is_reversed {
                 bytes.into_iter().rev().collect::<Vec<_>>()
@@ -165,17 +184,16 @@ pub fn slice(value: Value, start: Value, stop: Value, step: Value) -> Result<Val
         ValueRepr::Undefined(_) | ValueRepr::None => Ok(Value::from(Vec::<Value>::new())),
         ValueRepr::Object(obj) if matches!(obj.repr(), ObjectRepr::Seq | ObjectRepr::Iterable) => {
             let len = obj.enumerator_len().unwrap_or_default();
-            let (start, len) = get_offset_and_len(start, stop, || len);
+            let (start, len) = get_window(start, stop, is_reversed, || len);
 
             // The manual matching here is important so that we don't mess up the size hint
             if let Some(iter) = obj.try_iter() {
-                let sliced_iter = iter.skip(start).take(len).step_by(step).collect::<Vec<_>>();
-                let mutable_vec = if is_reversed {
-                    mutable_vec::MutableVec::from(sliced_iter.into_iter().rev().collect::<Vec<_>>())
-                } else {
-                    mutable_vec::MutableVec::from(sliced_iter)
-                };
-                Ok(Value::from_object(mutable_vec))
+                let mut sliced = iter.skip(start).take(len).collect::<Vec<_>>();
+                if is_reversed {
+                    sliced.reverse();
+                }
+                let sliced = sliced.into_iter().step_by(step).collect::<Vec<_>>();
+                Ok(Value::from_object(mutable_vec::MutableVec::from(sliced)))
             } else {
                 Ok(Value::from(Vec::<Value>::new()))
             }
