@@ -59,7 +59,8 @@
         {{ optional('with row access policy', dynamic_table.row_access_policy, equals_char='') }}
         {{ optional('with tag', dynamic_table.table_tag, quote_char='(', equals_char='') }}
         {{ optional('cluster by', dynamic_table.cluster_by, quote_char='(', equals_char='') }}
-        {{ optional('immutable where', dynamic_table.immutable_where, quote_char='(', equals_char='') }}
+        {{ optional(snowflake__dynamic_table_frozen_where_keyword(), dynamic_table.immutable_where, quote_char='(', equals_char='') }}
+        {{ snowflake__dynamic_table_backfill_from_sql(dynamic_table) }}
         {{ snowflake__dynamic_table_execute_as_user_and_row_timestamp_sql(dynamic_table) }}
         {%- if custom_incremental %}
     {{ snowflake__custom_incremental_refresh_using_sql(sql, columns) }}
@@ -136,6 +137,35 @@
     {{- snowflake__dynamic_table_execute_as_user_sql(dynamic_table) }}
     {%- if dynamic_table.row_timestamp is not none %}
         row_timestamp = {{ 'true' if dynamic_table.row_timestamp else 'false' }}
+    {%- endif %}
+{%- endmacro %}
+
+
+{% macro snowflake__dynamic_table_frozen_where_keyword() -%}
+{#-
+    The keyword of the frozen-region clause. `frozen_where` is Snowflake's newer name for
+    `immutable_where` and sets the same property, so the clause takes the name of the config the
+    model sets. Dynamic Iceberg tables keep IMMUTABLE WHERE, the keyword dbt has always sent them.
+-#}
+    {%- if config.get('frozen_where') and adapter.build_catalog_relation(config.model).catalog_type != 'BUILT_IN' -%}
+        {{- return('frozen where') -}}
+    {%- endif -%}
+    {{- return('immutable where') -}}
+{%- endmacro %}
+
+
+{% macro snowflake__dynamic_table_backfill_from_sql(dynamic_table) -%}
+{#-
+    Produce the BACKFILL FROM clause, or an empty string when backfill_from is unset. The table
+    name arrives fully qualified against the model's database and schema.
+
+    Snowflake cannot change the backfill source of an existing dynamic table, not even with CREATE
+    OR ALTER, so the dynamic table config treats a changed source as requiring a full refresh
+    (CREATE OR REPLACE), and CREATE OR ALTER restates an unchanged one. Dynamic Iceberg tables
+    have no BACKFILL FROM; the materialization rejects the config for them.
+-#}
+    {%- if dynamic_table.backfill_from is not none %}
+        backfill from {{ dynamic_table.backfill_from }}
     {%- endif %}
 {%- endmacro %}
 

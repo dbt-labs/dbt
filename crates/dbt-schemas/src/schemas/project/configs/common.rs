@@ -306,6 +306,8 @@ pub struct WarehouseSpecificNodeConfig {
     #[warehouse(valid(materializing))]
     pub immutable_where: Option<String>,
     #[warehouse(valid(materializing))]
+    pub frozen_where: Option<String>,
+    #[warehouse(valid(materializing))]
     pub refresh_mode: Option<String>,
     #[warehouse(valid(materializing))]
     pub initialize: Option<String>,
@@ -318,6 +320,8 @@ pub struct WarehouseSpecificNodeConfig {
     pub execute_as_user: Option<String>,
     #[warehouse(valid(materializing))]
     pub use_secondary_roles: Option<StringOrArrayOfStrings>,
+    #[warehouse(valid(materializing))]
+    pub backfill_from: Option<String>,
     #[warehouse(valid(materializing))]
     pub tmp_relation_type: Option<String>,
     #[warehouse(valid(materializing))]
@@ -796,12 +800,14 @@ pub fn same_warehouse_config(
         self_wh.snowflake_initialization_warehouse == other_wh.snowflake_initialization_warehouse;
     let refresh_warehouse_eq = self_wh.refresh_warehouse == other_wh.refresh_warehouse;
     let immutable_where_eq = self_wh.immutable_where == other_wh.immutable_where;
+    let frozen_where_eq = self_wh.frozen_where == other_wh.frozen_where;
     let refresh_mode_eq = self_wh.refresh_mode == other_wh.refresh_mode;
     let initialize_eq = self_wh.initialize == other_wh.initialize;
     let scheduler_eq = self_wh.scheduler == other_wh.scheduler;
     let row_timestamp_eq = self_wh.row_timestamp == other_wh.row_timestamp;
     let execute_as_user_eq = self_wh.execute_as_user == other_wh.execute_as_user;
     let use_secondary_roles_eq = self_wh.use_secondary_roles == other_wh.use_secondary_roles;
+    let backfill_from_eq = self_wh.backfill_from == other_wh.backfill_from;
     let tmp_relation_type_eq = self_wh.tmp_relation_type == other_wh.tmp_relation_type;
     let query_tag_eq = self_wh.query_tag == other_wh.query_tag;
     let automatic_clustering_eq = self_wh.automatic_clustering == other_wh.automatic_clustering;
@@ -905,12 +911,14 @@ pub fn same_warehouse_config(
         && snowflake_initialization_warehouse_eq
         && refresh_warehouse_eq
         && immutable_where_eq
+        && frozen_where_eq
         && refresh_mode_eq
         && initialize_eq
         && scheduler_eq
         && row_timestamp_eq
         && execute_as_user_eq
         && use_secondary_roles_eq
+        && backfill_from_eq
         && tmp_relation_type_eq
         && query_tag_eq
         && automatic_clustering_eq
@@ -1403,6 +1411,14 @@ pub fn same_warehouse_config(
                     )),
                 ),
                 (
+                    "frozen_where",
+                    frozen_where_eq,
+                    Some((
+                        format!("{:?}", &self_wh.frozen_where),
+                        format!("{:?}", &other_wh.frozen_where),
+                    )),
+                ),
+                (
                     "refresh_mode",
                     refresh_mode_eq,
                     Some((
@@ -1448,6 +1464,14 @@ pub fn same_warehouse_config(
                     Some((
                         format!("{:?}", &self_wh.use_secondary_roles),
                         format!("{:?}", &other_wh.use_secondary_roles),
+                    )),
+                ),
+                (
+                    "backfill_from",
+                    backfill_from_eq,
+                    Some((
+                        format!("{:?}", &self_wh.backfill_from),
+                        format!("{:?}", &other_wh.backfill_from),
                     )),
                 ),
                 (

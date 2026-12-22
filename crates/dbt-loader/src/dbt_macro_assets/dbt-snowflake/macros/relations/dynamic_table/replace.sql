@@ -72,7 +72,8 @@ create or replace {{ transient_keyword }}dynamic table {{ relation }}{% if custo
     {{ optional('with tag', dynamic_table.table_tag, quote_char='(', equals_char='') }}
     {{ optional('cluster by', dynamic_table.cluster_by, quote_char='(', equals_char='') }}
     {% if dynamic_table.copy_grants -%} copy grants {%- endif %}
-    {{ optional('immutable where', dynamic_table.immutable_where, quote_char='(', equals_char='') }}
+    {{ optional(snowflake__dynamic_table_frozen_where_keyword(), dynamic_table.immutable_where, quote_char='(', equals_char='') }}
+    {{ snowflake__dynamic_table_backfill_from_sql(dynamic_table) }}
     {{ snowflake__dynamic_table_execute_as_user_and_row_timestamp_sql(dynamic_table) }}
     {% if custom_incremental -%}
     {{ snowflake__custom_incremental_refresh_using_sql(sql, columns) }}

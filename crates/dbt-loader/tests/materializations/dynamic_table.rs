@@ -67,6 +67,7 @@ struct RemoteState {
     execute_as_user: Option<String>,
     /// Bracketed, e.g. `[ALL]` or `[ROLE_A, ROLE_B]`.
     secondary_role_names: Option<String>,
+    backfill_from: Option<String>,
     row_timestamp: Option<bool>,
 }
 
@@ -91,6 +92,7 @@ fn describe_result(state: RemoteState) -> Value {
         ("cluster_by", Utf8, [state.cluster_by]),
         ("execute_as_user", Utf8, [state.execute_as_user]),
         ("secondary_role_names", Utf8, [state.secondary_role_names]),
+        ("backfill_from", Utf8, [state.backfill_from]),
         ("transient", Boolean, [state.transient]),
         ("row_timestamp", Boolean, [state.row_timestamp])
     )
@@ -112,6 +114,7 @@ struct LocalConfig {
     transient: Option<bool>,
     scheduler: Option<String>,
     immutable_where: Option<String>,
+    frozen_where: Option<String>,
     initialize: Option<String>,
     copy_grants: Option<bool>,
     table_tag: Option<String>,
@@ -127,6 +130,7 @@ struct LocalConfig {
     merge_exclude_columns: Option<Value>,
     execute_as_user: Option<String>,
     use_secondary_roles: Option<StringOrArrayOfStrings>,
+    backfill_from: Option<String>,
     row_timestamp: Option<bool>,
 }
 
@@ -167,6 +171,7 @@ fn serialized_model(config: &LocalConfig) -> Value {
         transient: config.transient,
         scheduler: config.scheduler.clone(),
         immutable_where: config.immutable_where.clone(),
+        frozen_where: config.frozen_where.clone(),
         initialize: config.initialize.clone(),
         copy_grants: config.copy_grants,
         table_tag: config.table_tag.clone(),
@@ -176,6 +181,7 @@ fn serialized_model(config: &LocalConfig) -> Value {
         iceberg_version: config.iceberg.then_some(2),
         execute_as_user: config.execute_as_user.clone(),
         use_secondary_roles: config.use_secondary_roles.clone(),
+        backfill_from: config.backfill_from.clone(),
         row_timestamp: config.row_timestamp,
         ..Default::default()
     }
@@ -214,6 +220,8 @@ fn dynamic_config(
     let mock = default_mock_config();
     let refresh_mode = local.refresh_mode.clone();
     let immutable_where = local.immutable_where.clone();
+    let frozen_where = local.frozen_where.clone();
+    let backfill_from = local.backfill_from.clone();
     let incremental_strategy = local.incremental_strategy;
     let unique_key = local.unique_key.clone();
     let refresh_using = local.refresh_using.clone();
@@ -240,6 +248,8 @@ fn dynamic_config(
             Some("on_configuration_change") => Ok(Value::from(on_configuration_change)),
             Some("refresh_mode") => Ok(refresh_mode.clone().map_or(default, Value::from)),
             Some("immutable_where") => Ok(immutable_where.clone().map_or(default, Value::from)),
+            Some("frozen_where") => Ok(frozen_where.clone().map_or(default, Value::from)),
+            Some("backfill_from") => Ok(backfill_from.clone().map_or(default, Value::from)),
             Some("incremental_strategy") => Ok(incremental_strategy.map_or(default, Value::from)),
             Some("unique_key") => Ok(unique_key.clone().unwrap_or(default)),
             Some("snowflake") => Ok(refresh_using.clone().map_or(default, |block| {
@@ -819,7 +829,13 @@ fn unset_configs_emit_none_of_the_new_clauses() {
     render_ok(&fixture, &base_local_config(), false, "apply");
 
     let ddl = fixture.executed().join(" ");
-    for clause in ["execute as user", "secondary roles", "row_timestamp"] {
+    for clause in [
+        "execute as user",
+        "secondary roles",
+        "row_timestamp",
+        "backfill from",
+        "frozen where",
+    ] {
         assert!(
             !ddl.contains(clause),
             "{clause:?} must not be emitted, got: {ddl}"
@@ -1033,6 +1049,7 @@ fn unset_row_timestamp_does_not_run_show_tables() {
     assert_eq!(fixture.describe_include_transient(), vec![false]);
 }
 
+mod backfill_from;
 mod create_or_alter;
 mod custom_incremental;
 mod iceberg;

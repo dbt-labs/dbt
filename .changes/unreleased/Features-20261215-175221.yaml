@@ -1,0 +1,7 @@
+kind: Features
+body: Support `backfill_from` for Snowflake dynamic tables, including custom incremental dynamic tables. A partial table name is qualified with the model's database and schema, and a regular dynamic table also needs `frozen_where` (or `immutable_where`). Snowflake copies tags and policies from the backfill table, so `table_tag` and `row_access_policy` cannot be combined with it. Adding or changing the source rebuilds the dynamic table, also under `snowflake_dynamic_table_create_or_alter`; removing it is ignored, except that CREATE OR ALTER rejects it until a --full-refresh
+time: 2026-12-15T17:52:21.680617-08:00
+custom:
+    author: newsatit
+    issue: ""
+    project: dbt-core

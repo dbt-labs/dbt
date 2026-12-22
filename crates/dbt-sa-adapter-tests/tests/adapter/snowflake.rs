@@ -630,6 +630,41 @@ async fn adapters_snowflake_dynamic_table_execute_as_user_row_timestamp() -> FsR
 }
 
 #[dbt_runtime::test]
+async fn adapters_snowflake_dynamic_table_backfill_from() -> FsResult<()> {
+    run_fs_record_replay_task_seq(
+        env!("CARGO_MANIFEST_DIR"),
+        &FS_RUNNER,
+        current_function_name!(),
+        "tests/data/adapter/dynamic_table_backfill_from",
+        AdapterType::Snowflake.as_ref(),
+        None,
+        &[
+            AdapterRecordReplayTurn::new("run-operation set_up", &[]), // run_0: source tables
+            AdapterRecordReplayTurn::new("run", &[]),                  // run_1: CREATE everything
+            AdapterRecordReplayTurn::new("run", &[]), // run_2: no change reads back as no change
+            AdapterRecordReplayTurn::new(
+                "run",
+                &[FileOverride {
+                    original: "dbt_project.yml",
+                    overriding_file: "_project_overrides/changed.yml",
+                }],
+            ), // run_3: a changed source replaces, a removed one is ignored, SET FROZEN WHERE
+            AdapterRecordReplayTurn::new(
+                "run",
+                &[FileOverride {
+                    original: "dbt_project.yml",
+                    overriding_file: "_project_overrides/create_or_alter.yml",
+                }],
+            ), // run_4: CREATE OR ALTER restates the backfill, and rejects the removed one
+            AdapterRecordReplayTurn::new("run-operation verify", &[]), // run_5: print the end state
+        ],
+        None,
+        &[],
+    )
+    .await
+}
+
+#[dbt_runtime::test]
 async fn adapters_snowflake_seed_datatypes() -> FsResult<()> {
     run_fs_record_replay_task_seq(
         env!("CARGO_MANIFEST_DIR"),

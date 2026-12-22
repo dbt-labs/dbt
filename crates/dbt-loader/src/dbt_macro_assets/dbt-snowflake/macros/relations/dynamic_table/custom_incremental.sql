@@ -78,11 +78,11 @@
         ) %}
     {%- endif -%}
 
-    {%- if config.get('immutable_where') -%}
+    {%- for key in ['immutable_where', 'frozen_where'] if config.get(key) -%}
         {% do exceptions.raise_compiler_error(
-            "Dynamic table `" ~ this ~ "` sets `immutable_where`, which Snowflake does not support on a custom incremental dynamic table (REFRESH USING)."
+            "Dynamic table `" ~ this ~ "` sets `" ~ key ~ "`, which Snowflake does not support on a custom incremental dynamic table (REFRESH USING)."
         ) %}
-    {%- endif -%}
+    {%- endfor -%}
 
     {%- if strategy == 'merge' -%}
         {% do snowflake__validate_custom_incremental_merge_config(settings) %}

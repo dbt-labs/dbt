@@ -7,7 +7,8 @@ use crate::relation::snowflake::config::{SnowflakeDescribeResults, components};
 use indexmap::IndexMap;
 
 fn requires_full_refresh(components: &IndexMap<&'static str, ComponentConfigChange>) -> bool {
-    const REFRESH_ON: [&str; 2] = [
+    const REFRESH_ON: [&str; 3] = [
+        components::backfill_from::TYPE_NAME,
         components::transient::TYPE_NAME,
         components::refresh_mode::TYPE_NAME,
     ];
@@ -16,7 +17,8 @@ fn requires_full_refresh(components: &IndexMap<&'static str, ComponentConfigChan
 
 /// Create a `RelationConfigLoader` for Snowflake dynamic tables.
 pub(crate) fn new_loader() -> RelationConfigLoader<'static, SnowflakeDescribeResults> {
-    let loaders: [Box<dyn ComponentConfigLoader<SnowflakeDescribeResults>>; 16] = [
+    let loaders: [Box<dyn ComponentConfigLoader<SnowflakeDescribeResults>>; 17] = [
+        Box::new(components::BackfillFromLoader),
         Box::new(components::ClusterByLoader),
         Box::new(components::CopyGrantsLoader),
         Box::new(components::ExecuteAsUserLoader),
@@ -47,6 +49,34 @@ mod tests {
     use crate::relation::snowflake::config::{components, test_helpers};
     use dbt_schemas::schemas::common::ClusterConfig;
     use indexmap::IndexMap;
+
+    #[test]
+    fn backfill_from_change_triggers_full_refresh() {
+        let loader = super::new_loader();
+        let local = test_helpers::make_local_config(test_helpers::TestDynamicTableConfig {
+            snowflake_warehouse: Some("WH"),
+            initialize: "on_create",
+            immutable_where: Some("id < 0"),
+            backfill_from: Some("db.sch.src"),
+            ..Default::default()
+        });
+        let remote = test_helpers::make_remote_state(test_helpers::TestRemoteState {
+            refresh_warehouse: Some("WH".to_owned()),
+            immutable_where: Some("IMMUTABLE WHERE (id < 0)".to_owned()),
+            backfill_from: Some("DB.SCH.OTHER".to_owned()),
+            ..Default::default()
+        });
+
+        let desired = loader.from_local_config(&local).unwrap();
+        let existing = loader.from_remote_state(&remote).unwrap();
+        let changes = RelationConfig::diff(&desired, &existing);
+
+        assert!(matches!(
+            changes.get(components::backfill_from::TYPE_NAME),
+            ComponentConfigChange::Some(_)
+        ));
+        assert!(changes.requires_full_refresh());
+    }
 
     #[test]
     fn transient_change_triggers_full_refresh() {

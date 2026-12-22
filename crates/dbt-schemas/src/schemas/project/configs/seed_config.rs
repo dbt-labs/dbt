@@ -98,6 +98,8 @@ pub struct ProjectSeedConfig {
     pub snowflake_initialization_warehouse: Option<String>,
     #[serde(rename = "+immutable_where")]
     pub immutable_where: Option<String>,
+    #[serde(rename = "+frozen_where")]
+    pub frozen_where: Option<String>,
     #[serde(rename = "+snowflake_warehouse")]
     pub snowflake_warehouse: Option<String>,
     #[serde(rename = "+refresh_warehouse")]
@@ -146,6 +148,8 @@ pub struct ProjectSeedConfig {
     pub execute_as_user: Option<String>,
     #[serde(rename = "+use_secondary_roles")]
     pub use_secondary_roles: Option<StringOrArrayOfStrings>,
+    #[serde(rename = "+backfill_from")]
+    pub backfill_from: Option<String>,
     #[serde(rename = "+tmp_relation_type")]
     pub tmp_relation_type: Option<String>,
     #[serde(rename = "+query_tag")]
@@ -387,6 +391,7 @@ impl TypedRecursiveConfig for ProjectSeedConfig {
             || self.schema.is_some()
             || self.snowflake_initialization_warehouse.is_some()
             || self.immutable_where.is_some()
+            || self.frozen_where.is_some()
             || self.snowflake_warehouse.is_some()
             || self.refresh_warehouse.is_some()
             || self.static_analysis.is_some()
@@ -407,6 +412,7 @@ impl TypedRecursiveConfig for ProjectSeedConfig {
             || self.row_timestamp.is_some()
             || self.execute_as_user.is_some()
             || self.use_secondary_roles.is_some()
+            || self.backfill_from.is_some()
             || self.tmp_relation_type.is_some()
             || self.query_tag.is_some()
             || self.table_tag.is_some()
@@ -566,6 +572,7 @@ impl From<ProjectSeedConfig> for SeedConfig {
                 target_lag: config.target_lag,
                 snowflake_initialization_warehouse: config.snowflake_initialization_warehouse,
                 immutable_where: config.immutable_where,
+                frozen_where: config.frozen_where,
                 snowflake_warehouse: config.snowflake_warehouse,
                 refresh_warehouse: config.refresh_warehouse,
                 refresh_mode: config.refresh_mode,
@@ -574,6 +581,7 @@ impl From<ProjectSeedConfig> for SeedConfig {
                 row_timestamp: config.row_timestamp,
                 execute_as_user: config.execute_as_user,
                 use_secondary_roles: config.use_secondary_roles,
+                backfill_from: config.backfill_from,
                 tmp_relation_type: config.tmp_relation_type,
                 query_tag: config.query_tag,
                 query_tags: config.query_tags,
@@ -734,6 +742,7 @@ impl From<SeedConfig> for ProjectSeedConfig {
             snowflake_initialization_warehouse: warehouse_specific
                 .snowflake_initialization_warehouse,
             immutable_where: warehouse_specific.immutable_where,
+            frozen_where: warehouse_specific.frozen_where,
             snowflake_warehouse: warehouse_specific.snowflake_warehouse,
             refresh_warehouse: warehouse_specific.refresh_warehouse,
             transient: warehouse_specific.transient,
@@ -749,6 +758,7 @@ impl From<SeedConfig> for ProjectSeedConfig {
             row_timestamp: warehouse_specific.row_timestamp,
             execute_as_user: warehouse_specific.execute_as_user,
             use_secondary_roles: warehouse_specific.use_secondary_roles,
+            backfill_from: warehouse_specific.backfill_from,
             tmp_relation_type: warehouse_specific.tmp_relation_type,
             query_tag: warehouse_specific.query_tag,
             query_tags: warehouse_specific.query_tags,

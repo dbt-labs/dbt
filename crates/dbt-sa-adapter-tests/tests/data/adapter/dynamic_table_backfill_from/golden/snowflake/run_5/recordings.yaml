@@ -1,0 +1,32 @@
+1251ea32:
+- sequence: 0
+  type: execute
+  sql: show dynamic tables like 'DT_BACKFILL_TWO_PART' in schema development.adapters_snowflake_dynamic_table_backfill_from
+20f561f6:
+- sequence: 0
+  type: execute
+  sql: show dynamic tables like 'DT_BACKFILL_BARE' in schema development.adapters_snowflake_dynamic_table_backfill_from
+52a0b4d2:
+- sequence: 0
+  type: execute
+  sql: show dynamic tables like 'CI_BACKFILL' in schema development.adapters_snowflake_dynamic_table_backfill_from
+ad79f13e:
+- sequence: 0
+  type: execute
+  sql: select count(*) as "n" from development.adapters_snowflake_dynamic_table_backfill_from.dt_backfill_three_part
+b67821fd:
+- sequence: 0
+  type: execute
+  sql: select count(*) as "n" from development.adapters_snowflake_dynamic_table_backfill_from.dt_backfill_two_part
+bff13b7d:
+- sequence: 0
+  type: execute
+  sql: select count(*) as "n" from development.adapters_snowflake_dynamic_table_backfill_from.dt_backfill_bare
+c6a1b412:
+- sequence: 0
+  type: execute
+  sql: show dynamic tables like 'DT_BACKFILL_THREE_PART' in schema development.adapters_snowflake_dynamic_table_backfill_from
+d271941b:
+- sequence: 0
+  type: execute
+  sql: select count(*) as "n" from development.adapters_snowflake_dynamic_table_backfill_from.ci_backfill

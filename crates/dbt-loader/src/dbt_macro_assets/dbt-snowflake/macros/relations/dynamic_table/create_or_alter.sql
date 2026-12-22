@@ -31,9 +31,9 @@
     The config changeset does NOT track the query, so a `none` changeset means "query-only edit
     (or no change)" and must still emit CREATE OR ALTER -- that is the query-evolution fix. We
     consult the changeset only to:
-      1. route changes dbt flags as requiring a full rebuild (`requires_full_refresh`: transient
-         and refresh_mode) to CREATE OR REPLACE -- transient in particular cannot be converted by
-         CREATE OR ALTER; and
+      1. route changes dbt flags as requiring a full rebuild (`requires_full_refresh`: transient,
+         refresh_mode and backfill_from) to CREATE OR REPLACE -- CREATE OR ALTER can convert
+         neither transient nor the backfill source; and
       2. honor on_configuration_change (continue / fail) for other detected config changes.
 
     See the DDL macro below for the per-attribute contract. Note CREATE OR ALTER also cannot
@@ -57,7 +57,7 @@
 
     {%- elif on_configuration_change == 'apply' -%}
         {%- if configuration_changes.requires_full_refresh -%}
-            {#- transient / refresh_mode: dbt flags these as requires_full_refresh -> rebuild. -#}
+            {#- transient / refresh_mode / backfill_from: dbt flags these as requires_full_refresh -> rebuild. -#}
             {{ return(get_replace_sql(existing_relation, target_relation, sql)) }}
         {%- else -%}
             {#- CREATE OR ALTER declares the full end state, applying config changes and query together. -#}
@@ -101,8 +101,15 @@
       Emitted here (dbt config is the source of truth; omitting one resets it to its
       default/inherited value, exactly as CREATE OR REPLACE would):
         transient, target_lag, warehouse, initialization_warehouse, refresh_mode,
-        scheduler, cluster_by, immutable_where, execute_as_user (+ use_secondary_roles)
-        -- so unlike the ALTER path, an unset execute_as_user here unsets the table's user.
+        scheduler, cluster_by, immutable_where (or frozen_where), execute_as_user
+        (+ use_secondary_roles) -- so unlike the ALTER path, an unset execute_as_user here unsets
+        the table's user.
+
+      Restated, never changed:
+        backfill_from -- Snowflake rejects a CREATE OR ALTER that changes the backfill source.
+                         A changed source requires a full refresh (CREATE OR REPLACE); a removed
+                         one fails ("Cannot change backfill spec in CREATE OR ALTER"), and the
+                         --full-refresh hint applies.
 
       Emitted only when enabling it:
         row_timestamp -- CREATE OR ALTER preserves ROW_TIMESTAMP when the clause is omitted, and
@@ -169,7 +176,8 @@ create or alter {{ transient_keyword }}dynamic table {{ relation }}{% if custom_
     scheduler = 'DISABLE'
     {% endif %}
     {{ optional('cluster by', dynamic_table.cluster_by, quote_char='(', equals_char='') }}
-    {{ optional('immutable where', dynamic_table.immutable_where, quote_char='(', equals_char='') }}
+    {{ optional(snowflake__dynamic_table_frozen_where_keyword(), dynamic_table.immutable_where, quote_char='(', equals_char='') }}
+    {{ snowflake__dynamic_table_backfill_from_sql(dynamic_table) }}
     {{ snowflake__create_or_alter_dynamic_table_execute_as_user_and_row_timestamp_sql(dynamic_table) }}
     {%- if custom_incremental %}
     {{ snowflake__custom_incremental_refresh_using_sql(sql, columns) }}
@@ -195,7 +203,8 @@ create or alter {{ transient_keyword }}dynamic table {{ relation }}{% if custom_
 
     Not emitted: transient (Iceberg targets reject it), initialize, copy grants, row access policy
     and tag -- for the same reasons as the native macro. Dynamic Iceberg tables have no
-    ROW_TIMESTAMP; the materialization rejects `row_timestamp: true` for them.
+    ROW_TIMESTAMP or BACKFILL FROM; the materialization rejects `row_timestamp: true` and
+    `backfill_from` for them.
 -#}
 create or alter dynamic iceberg table {{ relation }}
     {% if dynamic_table.target_lag is not none %}target_lag = '{{ dynamic_table.target_lag }}'{% endif %}

@@ -1,0 +1,9 @@
+   dbt-oss 
+   Loading profiles.yml
+   Parsing models/sources.yml
+   Parsing models/ci_backfill.sql
+   Parsing models/dt_backfill_bare.sql
+   Parsing models/dt_backfill_three_part.sql
+   Parsing models/dt_backfill_two_part.sql
+==================== Execution Summary =====================
+Finished 'run-operation' successfully for target 'snowflake' [duration]

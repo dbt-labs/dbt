@@ -821,6 +821,41 @@ fn ci_rejects_immutable_where() {
 }
 
 #[test]
+fn ci_rejects_frozen_where() {
+    let fixture = fixture(None, RemoteState::default());
+    let local = LocalConfig {
+        frozen_where: Some("id < 100".to_string()),
+        ..ci_local_config()
+    };
+    assert_render_error(
+        render_ci(&fixture, &local, false),
+        &fixture,
+        "sets `frozen_where`, which Snowflake does not support on a custom incremental",
+    );
+}
+
+#[test]
+fn ci_backfills_without_a_frozen_region() {
+    // A custom incremental dynamic table cannot have a frozen region, and Snowflake backfills it
+    // without one.
+    let fixture = fixture(None, RemoteState::default());
+    let local = LocalConfig {
+        backfill_from: Some("src_hist".to_string()),
+        execute_as_user: Some("svc".to_string()),
+        ..ci_append_local_config()
+    };
+    render_ci(&fixture, &local, false).expect("CI DT should render");
+
+    assert_eq!(
+        fixture.executed()[1],
+        ci_ddl("create", &ci_append_body(CI_SQL)).replace(
+            " refresh using (",
+            " backfill from TEST_DB.TEST_SCHEMA.src_hist execute as user svc refresh using ("
+        )
+    );
+}
+
+#[test]
 fn ci_renders_execute_as_user_and_row_timestamp_before_refresh_using() {
     // Snowflake's CREATE DYNAMIC TABLE takes both clauses before either body, `AS <query>` or
     // `REFRESH USING (<dml>)`.

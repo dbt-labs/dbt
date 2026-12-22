@@ -1841,6 +1841,7 @@ impl AdapterImpl {
                         "cluster_by".to_string(),
                         "execute_as_user".to_string(),
                         "secondary_role_names".to_string(),
+                        "backfill_from".to_string(),
                     ]);
                 let name = show_name(&relation.identifier_as_str()?, quoting.identifier);
                 let table = keep_row_named(table, &name);

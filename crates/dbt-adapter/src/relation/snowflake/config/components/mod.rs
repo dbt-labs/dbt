@@ -130,6 +130,8 @@ mod split_outside_quotes_tests {
     }
 }
 
+pub(crate) mod backfill_from;
+pub(crate) use backfill_from::BackfillFromLoader;
 pub(crate) mod cluster_by;
 pub(crate) use cluster_by::ClusterByLoader;
 pub(crate) mod copy_grants;

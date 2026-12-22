@@ -1,0 +1,23 @@
+   dbt-oss 
+   Loading profiles.yml
+   Parsing models/sources.yml
+   Parsing models/ci_backfill.sql
+   Parsing models/dt_backfill_bare.sql
+   Parsing models/dt_backfill_three_part.sql
+   Parsing models/dt_backfill_two_part.sql
+ Rendering models/dt_backfill_two_part.sql
+   Running models/dt_backfill_two_part.sql
+    Warned model adapters_snowflake_dynamic_table_backfill_from.dt_backfill_two_part (dynamic_table) [1 of 4 in duration]
+ Rendering models/dt_backfill_three_part.sql
+   Running models/dt_backfill_three_part.sql
+    Warned model adapters_snowflake_dynamic_table_backfill_from.dt_backfill_three_part (dynamic_table) [2 of 4 in duration]
+ Rendering models/dt_backfill_bare.sql
+   Running models/dt_backfill_bare.sql
+    Warned model adapters_snowflake_dynamic_table_backfill_from.dt_backfill_bare (dynamic_table) [3 of 4 in duration]
+ Rendering models/ci_backfill.sql
+   Running models/ci_backfill.sql
+    Warned model adapters_snowflake_dynamic_table_backfill_from.ci_backfill (dynamic_table) [4 of 4 in duration]
+==================== Execution Summary =====================
+Finished 'run' with 4 warnings for target 'snowflake' [duration]
+Processed: 4 models
+Summary: 4 total | 4 warn

@@ -21,6 +21,7 @@ use crate::{AdapterType, relation::snowflake::config::SnowflakeDescribeResults};
 pub(crate) struct TestDynamicTableConfig {
     pub cluster_by: Option<ClusterConfig>,
     pub immutable_where: Option<&'static str>,
+    pub frozen_where: Option<&'static str>,
     pub initialize: &'static str,
     pub refresh_mode: Option<&'static str>,
     pub row_access_policy: Option<&'static str>,
@@ -34,6 +35,7 @@ pub(crate) struct TestDynamicTableConfig {
     pub copy_grants: Option<bool>,
     pub execute_as_user: Option<&'static str>,
     pub use_secondary_roles: Option<StringOrArrayOfStrings>,
+    pub backfill_from: Option<&'static str>,
     pub row_timestamp: Option<bool>,
 }
 
@@ -57,6 +59,7 @@ pub(crate) struct TestRemoteState {
     pub execute_as_user: Option<String>,
     /// Bracketed, e.g. `[ALL]` or `[ROLE_A, ROLE_B]`.
     pub secondary_role_names: Option<String>,
+    pub backfill_from: Option<String>,
     /// Folded in from `SHOW TABLES` by describe_dynamic_table.
     pub row_timestamp: Option<bool>,
 }
@@ -81,6 +84,7 @@ pub(crate) fn make_remote_state(state: TestRemoteState) -> SnowflakeDescribeResu
         ("cluster_by", Utf8, [state.cluster_by]),
         ("execute_as_user", Utf8, [state.execute_as_user]),
         ("secondary_role_names", Utf8, [state.secondary_role_names]),
+        ("backfill_from", Utf8, [state.backfill_from]),
         ("transient", Boolean, [state.transient]),
         ("row_timestamp", Boolean, [state.row_timestamp])
     )
@@ -132,6 +136,7 @@ pub(crate) fn make_remote_config(cfg: TestDynamicTableConfig) -> SnowflakeDescri
             let roles: Vec<String> = roles.into();
             format!("[{}]", roles.join(", ").to_uppercase())
         }),
+        backfill_from: cfg.backfill_from.map(|s| s.to_owned()),
         row_timestamp: cfg.row_timestamp,
     })
 }
@@ -166,6 +171,7 @@ pub(crate) fn make_local_config(cfg: TestDynamicTableConfig) -> DbtModel {
     let wh_config: LazyWarehouseSpecificNodeConfig = WarehouseSpecificNodeConfig {
         cluster_by: cfg.cluster_by,
         immutable_where: cfg.immutable_where.map(|s| s.to_owned()),
+        frozen_where: cfg.frozen_where.map(|s| s.to_owned()),
         initialize: Some(cfg.initialize.to_owned()),
         refresh_mode: cfg.refresh_mode.map(|s| s.to_owned()),
         row_access_policy: cfg.row_access_policy.map(|s| s.to_owned()),
@@ -181,6 +187,7 @@ pub(crate) fn make_local_config(cfg: TestDynamicTableConfig) -> DbtModel {
         copy_grants: cfg.copy_grants,
         execute_as_user: cfg.execute_as_user.map(|s| s.to_owned()),
         use_secondary_roles: cfg.use_secondary_roles,
+        backfill_from: cfg.backfill_from.map(|s| s.to_owned()),
         row_timestamp: cfg.row_timestamp,
         ..Default::default()
     }

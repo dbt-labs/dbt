@@ -39,11 +39,12 @@
 
     {% set full_refresh_mode = should_full_refresh() %}
 
-    {#- CREATE DYNAMIC ICEBERG TABLE has no ROW_TIMESTAMP. Checked here, ahead of every DDL path
-        (create, replace, alter, create or alter); a false config needs nothing, so it is allowed. -#}
-    {% if config.get('row_timestamp') and adapter.build_catalog_relation(config.model).catalog_type == 'BUILT_IN' %}
-        {% do exceptions.raise_compiler_error("`row_timestamp` is not supported on a dynamic Iceberg table (`" ~ this ~ "`).") %}
-    {% endif %}
+    {#- CREATE DYNAMIC ICEBERG TABLE has neither ROW_TIMESTAMP nor BACKFILL FROM. Checked here, ahead
+        of every DDL path (create, replace, alter, create or alter); a false row_timestamp needs
+        nothing, so it is allowed. -#}
+    {% for key in ['row_timestamp', 'backfill_from'] if config.get(key) and adapter.build_catalog_relation(config.model).catalog_type == 'BUILT_IN' %}
+        {% do exceptions.raise_compiler_error("`" ~ key ~ "` is not supported on a dynamic Iceberg table (`" ~ this ~ "`).") %}
+    {% endfor %}
 
     -- determine the scenario we're in: create, full_refresh, create-or-alter, alter, refresh data
     {% if existing_relation is none %}

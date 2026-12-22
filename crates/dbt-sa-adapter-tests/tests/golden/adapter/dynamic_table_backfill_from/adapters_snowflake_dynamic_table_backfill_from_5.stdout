@@ -1,0 +1,13 @@
+   dbt-oss 
+   Loading profiles.yml
+   Parsing models/sources.yml
+   Parsing models/ci_backfill.sql
+   Parsing models/dt_backfill_bare.sql
+   Parsing models/dt_backfill_three_part.sql
+   Parsing models/dt_backfill_two_part.sql
+dt_backfill_bare: backfill_from=DEVELOPMENT.ADAPTERS_SNOWFLAKE_DYNAMIC_TABLE_BACKFILL_FROM.SRC_HIST_2 frozen_where=FROZEN WHERE (id < 0) rows=1
+dt_backfill_two_part: backfill_from=DEVELOPMENT.ADAPTERS_SNOWFLAKE_DYNAMIC_TABLE_BACKFILL_FROM.SRC_HIST frozen_where=FROZEN WHERE (id < 1) rows=1
+dt_backfill_three_part: backfill_from=DEVELOPMENT.ADAPTERS_SNOWFLAKE_DYNAMIC_TABLE_BACKFILL_FROM.SRC_HIST frozen_where=FROZEN WHERE (id < 0) rows=1
+ci_backfill: backfill_from=DEVELOPMENT.ADAPTERS_SNOWFLAKE_DYNAMIC_TABLE_BACKFILL_FROM.SRC_HIST frozen_where=None rows=1
+==================== Execution Summary =====================
+Finished 'run-operation' successfully for target 'snowflake' [duration]

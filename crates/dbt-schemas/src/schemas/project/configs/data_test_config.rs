@@ -112,6 +112,8 @@ pub struct ProjectDataTestConfig {
     pub refresh_warehouse: Option<String>,
     #[serde(rename = "+immutable_where")]
     pub immutable_where: Option<String>,
+    #[serde(rename = "+frozen_where")]
+    pub frozen_where: Option<String>,
     #[serde(rename = "+refresh_mode")]
     pub refresh_mode: Option<String>,
     #[serde(rename = "+initialize")]
@@ -128,6 +130,8 @@ pub struct ProjectDataTestConfig {
     pub execute_as_user: Option<String>,
     #[serde(rename = "+use_secondary_roles")]
     pub use_secondary_roles: Option<StringOrArrayOfStrings>,
+    #[serde(rename = "+backfill_from")]
+    pub backfill_from: Option<String>,
     #[serde(rename = "+tmp_relation_type")]
     pub tmp_relation_type: Option<String>,
     #[serde(rename = "+query_tag")]
@@ -398,12 +402,14 @@ impl TypedRecursiveConfig for ProjectDataTestConfig {
             || self.snowflake_warehouse.is_some()
             || self.refresh_warehouse.is_some()
             || self.immutable_where.is_some()
+            || self.frozen_where.is_some()
             || self.refresh_mode.is_some()
             || self.initialize.is_some()
             || self.scheduler.is_some()
             || self.row_timestamp.is_some()
             || self.execute_as_user.is_some()
             || self.use_secondary_roles.is_some()
+            || self.backfill_from.is_some()
             || self.tmp_relation_type.is_some()
             || self.query_tag.is_some()
             || self.table_tag.is_some()
@@ -565,12 +571,14 @@ impl From<ProjectDataTestConfig> for DataTestConfig {
                 snowflake_warehouse: config.snowflake_warehouse,
                 refresh_warehouse: config.refresh_warehouse,
                 immutable_where: config.immutable_where,
+                frozen_where: config.frozen_where,
                 refresh_mode: config.refresh_mode,
                 initialize: config.initialize,
                 scheduler: config.scheduler,
                 row_timestamp: config.row_timestamp,
                 execute_as_user: config.execute_as_user,
                 use_secondary_roles: config.use_secondary_roles,
+                backfill_from: config.backfill_from,
                 tmp_relation_type: config.tmp_relation_type,
                 query_tag: config.query_tag,
                 query_tags: config.query_tags,
@@ -738,12 +746,14 @@ impl From<DataTestConfig> for ProjectDataTestConfig {
             snowflake_warehouse: warehouse_specific.snowflake_warehouse,
             refresh_warehouse: warehouse_specific.refresh_warehouse,
             immutable_where: warehouse_specific.immutable_where,
+            frozen_where: warehouse_specific.frozen_where,
             refresh_mode: warehouse_specific.refresh_mode,
             initialize: warehouse_specific.initialize,
             scheduler: warehouse_specific.scheduler,
             row_timestamp: warehouse_specific.row_timestamp,
             execute_as_user: warehouse_specific.execute_as_user,
             use_secondary_roles: warehouse_specific.use_secondary_roles,
+            backfill_from: warehouse_specific.backfill_from,
             tmp_relation_type: warehouse_specific.tmp_relation_type,
             query_tag: warehouse_specific.query_tag,
             query_tags: warehouse_specific.query_tags,

@@ -25,9 +25,9 @@
         {% if immutable_where %}
         {% if has_prior_set_changes %};{% endif %}
         {% if immutable_where.context %}
-        alter dynamic table {{ existing_relation }} set immutable where ({{ immutable_where.context }})
+        alter dynamic table {{ existing_relation }} set {{ snowflake__dynamic_table_frozen_where_keyword() }} ({{ immutable_where.context }})
         {% else %}
-        alter dynamic table {{ existing_relation }} unset immutable where
+        alter dynamic table {{ existing_relation }} unset {{ snowflake__dynamic_table_frozen_where_keyword() }}
         {% endif %}
         {% endif %}
 

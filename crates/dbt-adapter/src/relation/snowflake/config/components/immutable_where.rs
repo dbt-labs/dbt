@@ -2,6 +2,7 @@ use dbt_common::{AdapterError, AdapterResult};
 use dbt_schemas::schemas::{DbtModel, InternalDbtNodeAttributes};
 use minijinja::Value;
 
+use super::non_blank;
 use crate::relation::snowflake::config::{
     SnowflakeDescribeResults, get_string_by_name_from_record_batch,
 };
@@ -32,7 +33,8 @@ fn new_component(immutable_where: Option<String>) -> ImmutableWhere {
 
 fn from_remote_state(results: &SnowflakeDescribeResults) -> AdapterResult<ImmutableWhere> {
     let batch = &results.record_batch;
-    // Snowflake returns "IMMUTABLE WHERE (expr)" — strip prefix/suffix to get bare expression.
+    // Snowflake returns "IMMUTABLE WHERE (expr)" — strip prefix/suffix to get bare expression. The
+    // `immutable_where` column is filled whichever keyword created the table.
     let immutable_where = get_string_by_name_from_record_batch(batch, "immutable_where")
         .ok()
         .and_then(|v| {
@@ -72,7 +74,21 @@ fn from_local_config(
                 "relation config needs to be Snowflake model",
             )
         })?;
-    Ok(new_component(snowflake_config.immutable_where.clone()))
+    // `frozen_where` is Snowflake's newer name for IMMUTABLE WHERE: the two set the same
+    // property, so either config feeds this one component. Both inherit from folders, so a blank
+    // value is how a model drops the one it inherits.
+    match (
+        non_blank(snowflake_config.immutable_where.clone()),
+        non_blank(snowflake_config.frozen_where.clone()),
+    ) {
+        (Some(_), Some(_)) => Err(AdapterError::new(
+            dbt_common::AdapterErrorKind::Configuration,
+            "Invalid dynamic table config: set either `frozen_where` or `immutable_where`, not \
+             both. They are two names for the same Snowflake property; to drop one inherited \
+             from a folder, set it to ''.",
+        )),
+        (immutable_where, frozen_where) => Ok(new_component(immutable_where.or(frozen_where))),
+    }
 }
 
 impl_loader!(ImmutableWhere, SnowflakeDescribeResults);
@@ -111,6 +127,37 @@ mod tests {
         });
         let loaded = from_local_config(&local_state).unwrap();
         assert!(loaded.value.is_none());
+    }
+
+    #[test]
+    fn frozen_where_is_read_as_immutable_where() {
+        let local_state = test_helpers::make_local_config(test_helpers::TestDynamicTableConfig {
+            frozen_where: Some("id < 100"),
+            ..Default::default()
+        });
+        let loaded = from_local_config(&local_state).unwrap();
+        assert_eq!(loaded.value.as_deref(), Some("id < 100"));
+    }
+
+    #[test]
+    fn frozen_where_and_immutable_where_together_are_rejected() {
+        let local_state = test_helpers::make_local_config(test_helpers::TestDynamicTableConfig {
+            immutable_where: Some("id < 100"),
+            frozen_where: Some("id < 100"),
+            ..Default::default()
+        });
+        assert!(from_local_config(&local_state).is_err());
+    }
+
+    #[test]
+    fn a_blank_value_drops_the_inherited_name() {
+        let local_state = test_helpers::make_local_config(test_helpers::TestDynamicTableConfig {
+            immutable_where: Some(""),
+            frozen_where: Some("id < 100"),
+            ..Default::default()
+        });
+        let loaded = from_local_config(&local_state).unwrap();
+        assert_eq!(loaded.value.as_deref(), Some("id < 100"));
     }
 
     #[test]

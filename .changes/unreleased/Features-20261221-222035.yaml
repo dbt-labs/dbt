@@ -1,0 +1,7 @@
+kind: Features
+body: Support `frozen_where` for Snowflake dynamic tables, Snowflake's newer name for `immutable_where`. The DDL of a dynamic table uses the keyword of the config that is set (dynamic Iceberg tables keep IMMUTABLE WHERE); setting both is an error
+time: 2026-12-21T22:20:35.294904-07:00
+custom:
+    author: newsatit
+    issue: ""
+    project: dbt-core

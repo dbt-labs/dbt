@@ -1,0 +1,6 @@
+sources:
+  - name: raw
+    schema: "{{ target.schema }}"
+    tables:
+      - name: src_hist
+      - name: src_hist_2

@@ -289,6 +289,42 @@ fn iceberg_rejects_row_timestamp_on_every_path() {
 }
 
 #[test]
+fn iceberg_rejects_backfill_from() {
+    // Snowflake's CREATE DYNAMIC ICEBERG TABLE syntax has no BACKFILL FROM.
+    let local = LocalConfig {
+        immutable_where: Some("id < 0".to_string()),
+        backfill_from: Some("src_hist".to_string()),
+        ..iceberg_local_config()
+    };
+    for existing in [None, Some(RelationType::DynamicTable)] {
+        let fixture = fixture_with(existing, matching_remote_state(), iceberg_options());
+        let err = render(&fixture, &local, false, "apply").expect_err("should be rejected");
+        assert!(
+            format!("{err:?}")
+                .contains("`backfill_from` is not supported on a dynamic Iceberg table"),
+            "got: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn iceberg_keeps_the_immutable_where_keyword_for_frozen_where() {
+    let fixture = sync(
+        matching_remote_state(),
+        iceberg_options(),
+        &LocalConfig {
+            frozen_where: Some("id < 0".to_string()),
+            ..iceberg_local_config()
+        },
+    );
+
+    assert_eq!(
+        fixture.executed(),
+        vec![base_iceberg_create_or_alter_sql().replace(" as (", " immutable where (id < 0) as (")]
+    );
+}
+
+#[test]
 fn iceberg_accepts_row_timestamp_false_and_emits_nothing() {
     // A project-wide `+row_timestamp: false` must not break dynamic Iceberg tables.
     let fixture = sync(

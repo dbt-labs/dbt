@@ -1,0 +1,24 @@
+356979fa:
+- sequence: 0
+  type: execute
+  sql: INSERT INTO development.adapters_snowflake_dynamic_table_backfill_from.src_hist VALUES (1, '2026-01-01'::timestamp)
+50aca2cf:
+- sequence: 0
+  type: execute
+  sql: CREATE OR ALTER SCHEMA development.adapters_snowflake_dynamic_table_backfill_from
+84bdc9d1:
+- sequence: 0
+  type: execute
+  sql: USE DATABASE development
+9072502b:
+- sequence: 0
+  type: execute
+  sql: INSERT INTO development.adapters_snowflake_dynamic_table_backfill_from.src_hist_2 VALUES (1, '2026-01-01'::timestamp)
+bb79cc24:
+- sequence: 0
+  type: execute
+  sql: CREATE OR REPLACE TABLE development.adapters_snowflake_dynamic_table_backfill_from.src_hist (id int, ts timestamp) CHANGE_TRACKING = TRUE
+d4a98f94:
+- sequence: 0
+  type: execute
+  sql: CREATE OR REPLACE TABLE development.adapters_snowflake_dynamic_table_backfill_from.src_hist_2 (id int, ts timestamp) CHANGE_TRACKING = TRUE
