@@ -174,7 +174,8 @@ pub fn slice(value: Value, start: Value, stop: Value, step: Value) -> Result<Val
                     sliced.reverse();
                 }
                 // Tuples are plain `Vec<Value>` objects; slicing a tuple gives a tuple.
-                if obj.is::<Vec<Value>>() {
+                // `Vec<Value>` does not track taint, so keep `MutableVec` if any item is tainted.
+                if obj.is::<Vec<Value>>() && !sliced.iter().any(|v| v.is_introspective_stub()) {
                     Ok(Value::from_object(sliced))
                 } else {
                     Ok(Value::from_object(mutable_vec::MutableVec::from(sliced)))
