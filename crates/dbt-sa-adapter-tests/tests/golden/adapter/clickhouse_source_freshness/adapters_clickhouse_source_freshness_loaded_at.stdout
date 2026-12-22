@@ -1,0 +1,5 @@
+   dbt-oss 
+   Loading profiles.yml
+   Parsing models/schema.yml
+==================== Execution Summary =====================
+Finished 'run-operation' successfully for target 'clickhouse' [duration]
