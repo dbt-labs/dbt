@@ -409,7 +409,7 @@ where {{ incremental_predicates }}
 {% endmacro %}
 
 {% macro databricks__get_incremental_microbatch_sql(arg_dict) %}
-  {%- set incremental_predicates = [] if arg_dict.get('incremental_predicates') is none else arg_dict.get('incremental_predicates') -%}
+  {%- set incremental_predicates = [] if arg_dict.get('incremental_predicates') is none else [] + arg_dict.get('incremental_predicates') -%}
   {%- set event_time = model.config.event_time -%}
   {%- set start_time = config.get("__dbt_internal_microbatch_event_time_start") -%}
   {%- set end_time = config.get("__dbt_internal_microbatch_event_time_end") -%}

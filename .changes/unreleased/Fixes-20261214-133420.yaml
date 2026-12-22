@@ -1,0 +1,7 @@
+kind: Fixes
+body: Fix microbatch incremental predicates accumulating across batches in Snowflake, Databricks, Exasol, Fabric and ClickHouse, which caused duplicate rows
+time: 2026-12-14T13:34:20.083089889Z
+custom:
+    author: ksaiharshavinay
+    issue: "17512"
+    project: dbt-core
