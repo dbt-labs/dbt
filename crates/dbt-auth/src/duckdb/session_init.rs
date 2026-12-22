@@ -486,7 +486,7 @@ pub fn generate_duckdb_init_sql(config: &AdapterConfig) -> Result<Vec<String>, A
 // ---------------------------------------------------------------------------
 
 /// Keep only ASCII alphanumeric and underscore characters (SQL injection prevention).
-fn sanitize_identifier(name: &str) -> String {
+pub fn sanitize_identifier(name: &str) -> String {
     name.chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
         .collect()

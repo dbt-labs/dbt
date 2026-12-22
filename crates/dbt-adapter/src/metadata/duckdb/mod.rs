@@ -579,7 +579,7 @@ pub(crate) fn classify_attach_entry(item: &dbt_yaml::Value) -> Option<(String, &
     let alias = map
         .get("alias")
         .and_then(|v| v.as_str())
-        .map(ToOwned::to_owned)
+        .map(dbt_auth::sanitize_identifier)
         .unwrap_or_else(|| attach_info.database.to_owned());
     Some((alias, format))
 }
@@ -1059,6 +1059,11 @@ catalogs:
                 "path: quack:localhost:9494\nis_ducklake: true\nalias: lake"
             )),
             Some(("lake".to_string(), "ducklake"))
+        );
+        // The alias is the name `dbt-auth` renders in `ATTACH ... AS`.
+        assert_eq!(
+            classify_attach_entry(&parse("path: /data/dl\ntype: ducklake\nalias: my-lake")),
+            Some(("mylake".to_string(), "ducklake"))
         );
         // Iceberg takes precedence when an entry is tagged both ways.
         assert_eq!(

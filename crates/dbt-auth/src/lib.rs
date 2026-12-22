@@ -34,6 +34,7 @@ mod sqlserver;
 
 pub use duckdb::session_init::{
     Settings as DuckDbSettings, generate_duckdb_init_sql, motherduck_saas_mode_query,
+    sanitize_identifier,
 };
 pub use duckdb::target::Target as DuckDbTarget;
 
