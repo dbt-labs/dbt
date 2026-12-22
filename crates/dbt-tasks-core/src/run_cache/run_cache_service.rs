@@ -3423,6 +3423,14 @@ async fn prepare_write_only_execution_record(
                         .as_ref()
                         .is_some_and(|config| config.compare_unrendered_code),
                 ),
+                ignore_external_modifications: resolve_ignore_external_modifications(
+                    seed,
+                    ctx.inner
+                        .run_cache_ctx
+                        .run_cache_service_config
+                        .as_ref()
+                        .is_none_or(|config| config.ignore_external_modifications),
+                ),
                 dbt_project_info: DbtProjectInfo::from(ctx),
             },
             create_macro_resolver(ctx),
@@ -3532,6 +3540,14 @@ async fn submit_seed(
                     .run_cache_service_config
                     .as_ref()
                     .is_some_and(|config| config.compare_unrendered_code),
+            ),
+            ignore_external_modifications: resolve_ignore_external_modifications(
+                seed,
+                ctx.inner
+                    .run_cache_ctx
+                    .run_cache_service_config
+                    .as_ref()
+                    .is_none_or(|config| config.ignore_external_modifications),
             ),
             dbt_project_info: DbtProjectInfo::from(ctx),
         },
