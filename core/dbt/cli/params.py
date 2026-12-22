@@ -16,7 +16,8 @@ from dbt.cli.options import MultiOption
 from dbt.cli.resolvers import default_profiles_dir, default_project_dir
 from dbt.deprecated_version import check_deprecated_version
 from dbt.v2_announcement import announce_v2_available
-from dbt.version import get_version_information
+from dbt.v2_install_warning import warn_v2_install_on_version
+from dbt.version import get_installed_version, get_version_information
 from dbt_common.constants import ENGINE_ENV_PREFIX
 from dbt_common.exceptions import DbtInternalError
 
@@ -775,6 +776,13 @@ store_failures = _create_option_and_track_env_var(
     is_flag=True,
 )
 
+suppress_v2_install_warning = _create_option_and_track_env_var(
+    "--suppress-v2-install-warning/--no-suppress-v2-install-warning",
+    envvar="DBT_ENGINE_SUPPRESS_V2_INSTALL_WARNING",
+    help="Hide the notice that unpinned installs with dbt-snowflake, dbt-bigquery or dbt-redshift get dbt v2 from February 2, 2027. This only hides the message, it does not pin anything.",
+    default=False,
+)
+
 target = _create_option_and_track_env_var(
     "--target",
     "-t",
@@ -863,6 +871,7 @@ def _version_callback(ctx, _param, value):
         return
     click.echo(get_version_information())
     announce_v2_available()
+    warn_v2_install_on_version(get_installed_version().to_version_string(skip_matcher=True))
     check_deprecated_version(is_warn=True)
     ctx.exit()
 

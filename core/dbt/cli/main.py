@@ -145,6 +145,7 @@ def global_flags(func):
     @p.show_all_deprecations
     @p.state
     @p.static_parser
+    @p.suppress_v2_install_warning
     @p.target
     @p.use_colors
     @p.use_colors_file

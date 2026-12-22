@@ -74,11 +74,23 @@ def _get_core_msg_lines(
         latest_line[2] = yellow("Ahead of latest version!")
     elif installed < latest:
         latest_line[2] = yellow("Update available!")
-        update_info = (
-            "  Your version of dbt-core is out of date!\n"
-            "  You can find instructions for upgrading here:\n"
-            "  https://docs.getdbt.com/docs/installation"
-        )
+        if (
+            latest.major is not None
+            and installed.major is not None
+            and latest.major > installed.major
+        ):
+            update_info = (
+                f"  The latest version of dbt-core is a new major version (v{latest.major}) and is not\n"
+                "  fully compatible with the version you have installed. Review the upgrade\n"
+                "  guide before upgrading:\n"
+                "  https://docs.getdbt.com/guides/prepare-v2-upgrade"
+            )
+        else:
+            update_info = (
+                "  Your version of dbt-core is out of date!\n"
+                "  You can find instructions for upgrading here:\n"
+                "  https://docs.getdbt.com/docs/installation"
+            )
 
     return [
         installed_line,

@@ -2655,3 +2655,11 @@ class SelectExcludeIgnoredWithSelectorWarning(WarnLevel):
 
     def message(self) -> str:
         return "The --select and --exclude arguments are being ignored for node selection because --selector is provided"
+
+
+class V2InstallWarning(InfoLevel):
+    def code(self) -> str:
+        return "Z065"
+
+    def message(self) -> str:
+        return self.msg
