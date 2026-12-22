@@ -56,7 +56,7 @@ dependencies = [
     # Minor versions for these are expected to be backwards-compatible
     "dbt-common>=1.37.5,<2.0",
     "dbt-adapters>=1.24.5,<2.0",
-    "dbt-protos>=1.0.514,<2.0",
+    "dbt-protos>=1.0.658,<2.0",
     "dbt-core-experimental-parser>=2.0.11,<3",
     # Bundled plugin: installed by default but opt-in. PluginManager skips loading
     # unless the user passes `--manage-state` on the CLI, sets

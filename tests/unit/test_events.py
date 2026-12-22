@@ -543,7 +543,7 @@ sample_values = [
     core_types.ArtifactUploadError(),
     core_types.ArtifactUploadSkipped(),
     core_types.SelectExcludeIgnoredWithSelectorWarning(),
-    core_types.V2InstallWarning(msg=""),
+    core_types.V2InstallWarning(),
 ]
 
 
