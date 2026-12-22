@@ -1316,8 +1316,7 @@ impl AdapterImpl {
         if self.adapter_type() == ClickHouse
             && !self.engine().is_mock()
             && let Some(dropped_schema) = dropped_schema
-            && dbt_adapter_engine::clickhouse::bootstrap::target_schema(self.engine().get_config())
-                .as_deref()
+            && dbt_adapter_init::clickhouse::target_schema(self.engine().get_config()).as_deref()
                 == Some(dropped_schema.as_str())
         {
             let mut conn = self.borrow_tlocal_connection(Some(state), node_id_from_state(state))?;

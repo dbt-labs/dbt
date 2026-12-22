@@ -8,7 +8,6 @@ use adbc_core::options::OptionValue;
 pub mod behavior;
 pub mod capabilities;
 
-pub mod clickhouse;
 pub mod databricks;
 pub mod duckdb;
 

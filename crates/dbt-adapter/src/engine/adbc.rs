@@ -15,7 +15,6 @@ use dbt_adapter_core::AdapterType;
 use dbt_adapter_engine::Options;
 use dbt_adapter_engine::behavior::make_behavior;
 use dbt_adapter_engine::capabilities::ClickHouseCapabilities;
-use dbt_adapter_engine::capabilities::duckdb::disable_buggy_duckdb_window_optimizer;
 use dbt_adapter_engine::databricks;
 use dbt_adapter_engine::noop_connection::NoopConnection;
 use dbt_adbc::*;
@@ -458,10 +457,8 @@ impl AdbcEngine {
                         let mut conn = database
                             .new_connection()
                             .map_err(adbc_error_to_adapter_error)?;
-                        dbt_adapter_engine::clickhouse::bootstrap::ensure_database(
-                            conn.as_mut(),
-                            config,
-                        )?
+                        dbt_adapter_init::initialize(self.adapter_type, conn.as_mut(), config)
+                            .map_err(init_error_to_adapter_error)?
                     }
                     _ => {}
                 }
@@ -569,52 +566,36 @@ impl AdbcEngine {
         Ok(builder)
     }
 
-    /// Apply DuckDB init SQL (extensions, settings, secrets, attachments)
-    /// to a newly created database instance. Uses a temporary connection.
+    /// Initialize a newly created DuckDB database instance through a temporary
+    /// connection: first the profile init SQL of [`dbt_adapter_init::duckdb`], then
+    /// the catalog-driven `ATTACH` statements.
     fn apply_duckdb_init_sql(
         &self,
         database: &dyn Database,
         config: &AdapterConfig,
     ) -> AdapterResult<()> {
-        let mut all_stmts = dbt_auth::generate_duckdb_init_sql(config)
-            .map_err(dbt_adapter_engine::error::auth_error_to_adapter_error)?;
-
-        // Append catalog-driven ATTACH statements for DuckDB REST catalogs, unless the
+        // Catalog-driven ATTACH statements for DuckDB REST catalogs, unless the
         // config opts out: a database that runs untrusted SQL must not see them.
-        if config.get_bool("attach_catalogs") != Some(false) {
-            all_stmts.extend(self.generate_catalog_attach_stmts()?);
-        }
+        let catalog_stmts = if config.get_bool("attach_catalogs") != Some(false) {
+            self.generate_catalog_attach_stmts()?
+        } else {
+            Vec::new()
+        };
 
-        let uses_native_duckdb =
-            self.auth.backend() == Backend::DuckDB && !config.use_remote_credentials();
-        if all_stmts.is_empty() && !uses_native_duckdb {
-            return Ok(());
-        }
         let mut conn = database
             .new_connection()
             .map_err(adbc_error_to_adapter_error)?;
-        for (idx, sql) in all_stmts.iter().enumerate() {
-            const LOCK_CONFIGURATION: &str = "SET lock_configuration = ";
-            // dbt-auth renders profile settings as `SET {key} = {literal}`. Apply
-            // the workaround before a profile setting freezes the configuration.
-            if uses_native_duckdb
-                && sql
-                    .get(..LOCK_CONFIGURATION.len())
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(LOCK_CONFIGURATION))
-            {
-                disable_buggy_duckdb_window_optimizer(conn.as_mut())?;
-            }
+        dbt_adapter_init::initialize(self.adapter_type, conn.as_mut(), config)
+            .map_err(init_error_to_adapter_error)?;
+        for (idx, sql) in catalog_stmts.iter().enumerate() {
             let mut stmt = conn.new_statement().map_err(adbc_error_to_adapter_error)?;
             stmt.set_sql_query(sql)
                 .map_err(adbc_error_to_adapter_error)?;
             let _ = stmt.execute_update().map_err(|mut e| {
-                e.message = format!("DuckDB init SQL statement {} failed: {e}", idx + 1);
+                e.message = format!("DuckDB catalog ATTACH statement {} failed: {e}", idx + 1);
                 e.status = adbc_core::error::Status::Internal;
                 adbc_error_to_adapter_error(e)
             })?;
-        }
-        if uses_native_duckdb {
-            disable_buggy_duckdb_window_optimizer(conn.as_mut())?;
         }
         Ok(())
     }
@@ -890,8 +871,7 @@ impl AdapterEngine for AdbcEngine {
             // dbclient.py `_set_client_database` parity; ensure_database
             // guarantees it exists.
             if self.adapter_type == AdapterType::ClickHouse
-                && let Some(schema) =
-                    dbt_adapter_engine::clickhouse::bootstrap::target_schema(config)
+                && let Some(schema) = dbt_adapter_init::clickhouse::target_schema(config)
             {
                 builder.with_option(
                     adbc_core::options::OptionConnection::CurrentSchema,
@@ -979,6 +959,17 @@ impl AdapterEngine for AdbcEngine {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// Convert an error of [`dbt_adapter_init`] to [`AdapterError`]. That crate
+/// reports a configuration problem with the status `InvalidArguments`.
+fn init_error_to_adapter_error(err: adbc_core::error::Error) -> AdapterError {
+    match err.status {
+        adbc_core::error::Status::InvalidArguments => {
+            AdapterError::new(AdapterErrorKind::Configuration, err.message)
+        }
+        _ => adbc_error_to_adapter_error(err),
+    }
+}
 
 /// Hook for adapters that need to differentiate connection settings.
 fn session_fingerprint(
