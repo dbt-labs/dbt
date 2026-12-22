@@ -13,7 +13,7 @@ ffc471a5:
     table_type
     FROM 
     `dbt-test-env`.`bigquery_cross_project_incremental_preserves_existing_rows`.INFORMATION_SCHEMA.TABLES
-  error: 'NotFound: [bq] Could not complete job: notFound: Not found: Dataset dbt-test-env:bigquery_cross_project_incremental_preserves_existing_rows was not found in location US () (sqlstate: 00000, vendor_code: -2147483648)'
+  error: 'NotFound: [bq] Could not complete job: notFound: Not found: Dataset dbt-test-env:bigquery_cross_project_incremental_preserves_existing_rows was not found in location US () (Query: https://console.cloud.google.com/bigquery?project=adapters-team&j=bq:US:01a298ae-ec73-7ab9-af9c-775fa281b278&page=queryresults) (sqlstate: 00000, vendor_code: -2147483648)'
 model.bigquery_cross_project_incremental.incremental_model:
 - sequence: 0
   type: execute

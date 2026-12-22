@@ -88,6 +88,7 @@ pub const ERROR_DETAIL_JOB_ERROR_REASON: &str = "adbc.bigquery.job.error_reason"
 // returned. Depths that include columns are unaffected.
 pub const GET_OBJECTS_SKIP_TABLE_METADATA: &str = "bigquery.get_objects.skip_table_metadata"; // bool
 pub const GET_OBJECTS_DISABLE_WILDCARDS: &str = "bigquery.get_objects.disable_wildcards"; // bool
+pub const GET_OBJECTS_CONCURRENCY: &str = "bigquery.connection.get_objects.concurrency"; // i64
 
 // values
 pub const DEFAULT_QUERY_RESULT_BUFFER_SIZE: i64 = 200;

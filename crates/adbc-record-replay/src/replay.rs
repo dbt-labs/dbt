@@ -20,16 +20,14 @@ pub struct ReplayConnection {
     recordings_path: PathBuf,
     config: SharedConfig,
     ctx: RecordingContext,
-    generation: u64,
 }
 
 impl ReplayConnection {
-    pub fn new(recordings_path: PathBuf, config: SharedConfig, generation: u64) -> Self {
+    pub fn new(recordings_path: PathBuf, config: SharedConfig) -> Self {
         Self {
             recordings_path,
             config,
             ctx: RecordingContext::default(),
-            generation,
         }
     }
 
@@ -181,10 +179,6 @@ impl Connection for ReplayConnection {
 
     fn update_node_id(&mut self, node_id: Option<String>) {
         self.ctx.node_id = node_id;
-    }
-
-    fn fingerprint(&self) -> u64 {
-        self.generation
     }
 }
 

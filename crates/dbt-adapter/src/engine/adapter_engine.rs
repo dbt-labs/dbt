@@ -207,16 +207,12 @@ pub trait AdapterEngine: Send + Sync {
     /// The connection pool uses this to reuse a connection only among engines
     /// with an identical connection configuration. Override this in engines
     /// that create real connections so different configurations are not reused.
-    fn fingerprint(&self) -> u64 {
-        0
-    }
+    fn fingerprint(&self) -> u64;
 
     /// Fingerprints the connection `config` would open, without opening one.
     /// The pool reuses a connection only when this matches the connection's
     /// own fingerprint; a mismatch forces a new connection.
-    fn fingerprint_for_config(&self, _config: &AdapterConfig) -> AdapterResult<u64> {
-        Ok(self.fingerprint())
-    }
+    fn fingerprint_for_config(&self, _config: &AdapterConfig) -> AdapterResult<u64>;
 
     /// Pushes a fresh platform credential into this engine's configured
     /// databases once the current one is close to expiry. Called at every
