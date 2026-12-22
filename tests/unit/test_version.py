@@ -85,6 +85,23 @@ class TestGetVersionInformation:
 
         assert expected == actual
 
+    def test_core_behind_new_major(self, mocker):
+        mock_versions(
+            mocker,
+            installed="1.13.0",
+            latest="2.0.0",
+            plugins={
+                "foobar": ("1.0.0", "1.0.0"),
+            },
+        )
+
+        actual = dbt.version.get_version_information()
+
+        assert yellow("Update available!") in actual
+        assert "new major version (v2)" in actual
+        assert "https://docs.getdbt.com/guides/prepare-v2-upgrade" in actual
+        assert "Your version of dbt-core is out of date!" not in actual
+
     def test_core_no_latest(self, mocker):
         mock_versions(
             mocker,

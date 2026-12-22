@@ -148,6 +148,7 @@ class TestKnownEngineEnvVarsExplicit:
             "DBT_ENGINE_MANAGE_STATE",
             "DBT_ENGINE_SKIP_BROWSER_AUTH",
             "DBT_ENGINE_HINTS_ENABLED",
+            "DBT_ENGINE_SUPPRESS_V2_INSTALL_WARNING",
         }
         from dbt.env_vars import _ALLOWED_ENV_VARS
 

@@ -44,6 +44,7 @@ from dbt.profiler import profiler
 from dbt.tracking import initialize_from_flags, track_manage_state, track_run
 from dbt.utils import try_get_max_rss_kb
 from dbt.utils.artifact_upload import upload_artifacts
+from dbt.v2_install_warning import warn_v2_install
 from dbt.version import installed as installed_version
 from dbt_common.clients.system import get_env
 from dbt_common.context import get_invocation_context, set_invocation_context
@@ -131,6 +132,8 @@ def preflight(func):
 
         # Now that we have our logger, fire away!
         fire_event(MainReportVersion(version=str(installed_version), log_version=LOG_VERSION))
+        if not flags.SUPPRESS_V2_INSTALL_WARNING:
+            warn_v2_install(installed_version.to_version_string(skip_matcher=True))
         flags_dict_str = cast_dict_to_dict_of_strings(get_flag_dict())
         fire_event(MainReportArgs(args=flags_dict_str))
 

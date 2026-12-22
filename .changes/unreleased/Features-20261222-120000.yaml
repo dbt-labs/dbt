@@ -1,0 +1,6 @@
+kind: Features
+body: Print a notice, once per invocation and under `dbt --version`, when dbt-snowflake, dbt-bigquery or dbt-redshift is installed, that unpinned installs get dbt v2 from February 2, 2027. Hide it with `--suppress-v2-install-warning`, `DBT_ENGINE_SUPPRESS_V2_INSTALL_WARNING` or `suppress_v2_install_warning` in `flags:`.
+time: 2026-12-22T12:00:00.000000-07:00
+custom:
+    Author: ash2shukla
+    Issue: "17609"

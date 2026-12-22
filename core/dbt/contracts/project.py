@@ -360,6 +360,7 @@ class ProjectFlags(ExtensibleDbtClassMixin):
     send_anonymous_usage_stats: bool = DEFAULT_SEND_ANONYMOUS_USAGE_STATS
     snowflake_projects_otel: Optional[bool] = None
     static_parser: Optional[bool] = None
+    suppress_v2_install_warning: Optional[bool] = None
     use_colors: Optional[bool] = None
     use_colors_file: Optional[bool] = None
     use_experimental_parser: Optional[bool] = None
