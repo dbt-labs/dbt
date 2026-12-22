@@ -1,6 +1,9 @@
 use std::str::FromStr;
+use std::sync::LazyLock;
 
-use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind};
+use regex::Regex;
+
+use crate::error::{AdapterError, AdapterErrorKind, AdapterResult};
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EngineVersion {
@@ -90,6 +93,35 @@ impl FromStr for EngineVersion {
     }
 }
 
+static DBR_VERSION_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"([1-9][0-9]*)\.(x|0|[1-9][0-9]*)").unwrap());
+
+/// Extract DBR version from a spark version string using regex.
+///
+/// See: https://github.com/databricks/dbt-databricks/blob/822b105b15e644676d9e1f47cbfd765cd4c1541f/dbt/adapters/databricks/handle.py#L273
+pub fn extract_dbr_version(version_str: &str) -> AdapterResult<EngineVersion> {
+    let caps = DBR_VERSION_REGEX.captures(version_str).ok_or_else(|| {
+        AdapterError::new(
+            AdapterErrorKind::Internal,
+            format!("Failed to detect DBR version from: {version_str}"),
+        )
+    })?;
+
+    let major: i64 = caps[1].parse().map_err(|_| {
+        AdapterError::new(AdapterErrorKind::Internal, "Major version is not a number")
+    })?;
+
+    let minor_str = &caps[2];
+    if minor_str == "x" {
+        Ok(EngineVersion::Full(major, i64::MAX))
+    } else {
+        let minor: i64 = minor_str.parse().map_err(|_| {
+            AdapterError::new(AdapterErrorKind::Internal, "Minor version is not a number")
+        })?;
+        Ok(EngineVersion::Full(major, minor))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,5 +197,41 @@ mod tests {
 
         assert!(v16_x < v17_0, "{v16_x:?} should be less than {v17_0:?}");
         assert!(v17_0 > v16_x, "{v17_0:?} should be greater than {v16_x:?}");
+    }
+
+    #[test]
+    fn test_extract_dbr_version_with_scala() {
+        // Format: "15.4.x-scala2.12" → regex finds "15.4" first → (15, 4)
+        let result = extract_dbr_version("15.4.x-scala2.12").unwrap();
+        assert_eq!(result, EngineVersion::Full(15, 4));
+    }
+
+    #[test]
+    fn test_extract_dbr_version_with_gpu_ml() {
+        // Format: "15.4.x-gpu-ml-scala2.12" → regex finds "15.4" first → (15, 4)
+        let result = extract_dbr_version("15.4.x-gpu-ml-scala2.12").unwrap();
+        assert_eq!(result, EngineVersion::Full(15, 4));
+    }
+
+    #[test]
+    fn test_extract_dbr_version_full_version() {
+        // Format: "16.2-scala2.12" → (16, 2)
+        let result = extract_dbr_version("16.2-scala2.12").unwrap();
+        assert_eq!(result, EngineVersion::Full(16, 2));
+    }
+
+    #[test]
+    fn test_extract_dbr_version_simple() {
+        // Simple format without suffix
+        let result = extract_dbr_version("16.2").unwrap();
+        assert_eq!(result, EngineVersion::Full(16, 2));
+    }
+
+    #[test]
+    fn test_extract_dbr_version_with_x_minor() {
+        // Format: "16.x-scala2.12" → minor is "x" → (16, i64::MAX)
+        // This matches Python's (16, sys.maxsize) behavior
+        let result = extract_dbr_version("16.x-scala2.12").unwrap();
+        assert_eq!(result, EngineVersion::Full(16, i64::MAX));
     }
 }

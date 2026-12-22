@@ -11,7 +11,7 @@ use minijinja::State;
 use adbc_record_replay::{RecordConnection, RecordingContext, ReplayConnection};
 use dbt_adapter_core::AdapterType;
 use dbt_adapter_engine::Options;
-use dbt_adapter_engine::clickhouse::ClickHouseCapabilities;
+use dbt_adapter_engine::capabilities::ClickHouseCapabilities;
 use dbt_adbc::{Backend, Connection, QueryCtx};
 use dbt_auth::AdapterConfig;
 use dbt_common::behavior_flags::Behavior;

@@ -10,7 +10,7 @@ use minijinja::State;
 use tracy_client::span;
 
 use dbt_adapter_engine::Options;
-use dbt_adapter_engine::clickhouse::ClickHouseCapabilities;
+use dbt_adapter_engine::capabilities::ClickHouseCapabilities;
 use dbt_adapter_engine::concat_batches::concat_batches_safely;
 use dbt_adapter_engine::databricks::query_tags::QueryTags;
 use dbt_adapter_engine::record_batch::RecordBatchExt;

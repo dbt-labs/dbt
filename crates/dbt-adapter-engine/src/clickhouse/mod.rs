@@ -1,9 +1,6 @@
 //! ClickHouse SQL helpers shared by the engine and the metadata adapter.
 
 pub mod bootstrap;
-pub mod capabilities;
-
-pub use capabilities::ClickHouseCapabilities;
 
 use dbt_adapter_sql::ident::clickhouse::Ident;
 

@@ -17,10 +17,7 @@ use crate::metadata::bigquery::{
 };
 use crate::metadata::clickhouse::ClickHouseMetadataAdapter;
 use crate::metadata::databricks::DatabricksMetadataAdapter;
-use crate::metadata::databricks::dbr_capabilities;
-use crate::metadata::databricks::dbr_capabilities::DbrComputeContext;
 use crate::metadata::databricks::is_databricks_relation_not_found;
-use crate::metadata::databricks::version::EngineVersion;
 use crate::metadata::duckdb::DuckDBMetadataAdapter;
 use crate::metadata::duckdb::{
     classify_attach_entry, duckdb_table_format_for_database, is_lake_compute_missing_relation_error,
@@ -46,6 +43,9 @@ use crate::sql_types::TypeOps;
 use crate::stmt_splitter::StmtSplitter;
 use crate::value::*;
 use crate::{AdapterResult, load_catalogs, python};
+use dbt_adapter_engine::capabilities::databricks::{
+    DbrCapability, DbrComputeContext, EngineVersion, has_capability,
+};
 use dbt_adapter_engine::error::{
     AdapterError, AdapterErrorKind, adbc_error_to_adapter_error, arrow_error_to_adapter_error,
 };
@@ -1821,19 +1821,16 @@ impl AdapterImpl {
     ///
     /// https://github.com/databricks/dbt-databricks/blob/34642904170066825cd4f02a4c5f9b2c3d2d547c/dbt/adapters/databricks/impl.py#L306-L315
     pub(crate) fn parse_has_dbr_capability(config: &AdapterConfig, capability_name: &str) -> bool {
-        let Ok(capability) = dbr_capabilities::DbrCapability::from_str(capability_name) else {
+        let Ok(capability) = DbrCapability::from_str(capability_name) else {
             return false;
         };
         match Self::is_cluster_http_path(config) {
             // No http_path to classify, so we can't tell cluster from warehouse.
             None => false,
-            Some(true) => dbr_capabilities::has_capability(
-                capability,
-                DbrComputeContext::Cluster(EngineVersion::Unset),
-            ),
-            Some(false) => {
-                dbr_capabilities::has_capability(capability, DbrComputeContext::SqlWarehouse)
+            Some(true) => {
+                has_capability(capability, DbrComputeContext::Cluster(EngineVersion::Unset))
             }
+            Some(false) => has_capability(capability, DbrComputeContext::SqlWarehouse),
         }
     }
 
@@ -4414,7 +4411,7 @@ impl AdapterImpl {
             return Ok(recorded);
         }
 
-        let capability = dbr_capabilities::DbrCapability::from_str(capability_name)
+        let capability = DbrCapability::from_str(capability_name)
             .map_err(|e| AdapterError::new(AdapterErrorKind::Configuration, e))?;
 
         let query_ctx = query_ctx_from_state(state)?.with_desc("has_dbr_capability adapter call");
@@ -4427,7 +4424,7 @@ impl AdapterImpl {
             DbrComputeContext::SqlWarehouse
         };
 
-        Ok(dbr_capabilities::has_capability(capability, context))
+        Ok(has_capability(capability, context))
     }
 
     /// DatabricksAdapter https://github.com/databricks/dbt-databricks/blob/2f11abb306a400cde32b27891b766bf41a11fb1f/dbt/adapters/databricks/impl.py#L349

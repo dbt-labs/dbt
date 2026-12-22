@@ -15,7 +15,10 @@ use arrow_array::{Array, RecordBatch, StringArray, UInt64Array};
 
 use dbt_adapter_core::ExecutionPhase;
 use dbt_adapter_engine::MapReduce;
-use dbt_adapter_engine::clickhouse::ClickHouseCapabilities;
+use dbt_adapter_engine::capabilities::ClickHouseCapabilities;
+use dbt_adapter_engine::capabilities::clickhouse::{
+    ND_MUTATION_SETTING, engine_can_atomic_exchange, probe_capabilities, scalar_probe,
+};
 use dbt_adapter_sql::ident::clickhouse::QualifiedRelationName;
 use dbt_adbc::{Connection, QueryCtx};
 use dbt_common::cancellation::Cancellable;
@@ -40,11 +43,6 @@ use std::sync::Arc;
 /// string literals (see <https://clickhouse.com/docs/en/sql-reference/syntax#string>).
 pub(crate) fn escape_clickhouse_string_literal(value: &str) -> String {
     value.replace('\\', "\\\\").replace('\'', "\\'")
-}
-
-/// Mirrors dbt-clickhouse util.py `engine_can_atomic_exchange`.
-pub(crate) fn engine_can_atomic_exchange(engine: &str) -> bool {
-    matches!(engine, "Atomic" | "Replicated" | "Shared")
 }
 
 /// MV target `db.table` regex from the upstream `clickhouse__list_relations_without_caching`
@@ -903,8 +901,10 @@ fn cached_or_probed<'a>(
     run: impl FnMut(&str) -> Option<RecordBatch>,
 ) -> Cow<'a, ClickHouseCapabilities> {
     match engine.clickhouse_capabilities() {
-        Some(slot) => Cow::Borrowed(slot.get_or_init(|| probe_capabilities(engine, run))),
-        None => Cow::Owned(probe_capabilities(engine, run)),
+        Some(slot) => {
+            Cow::Borrowed(slot.get_or_init(|| probe_capabilities(engine.get_config(), run)))
+        }
+        None => Cow::Owned(probe_capabilities(engine.get_config(), run)),
     }
 }
 
@@ -929,27 +929,6 @@ pub fn server_capabilities_over_connection<'a>(
     cached_or_probed(engine, |sql| {
         engine.execute(None, conn, ctx, sql, token.clone()).ok()
     })
-}
-
-fn probe_capabilities(
-    engine: &dyn AdapterEngine,
-    mut run: impl FnMut(&str) -> Option<RecordBatch>,
-) -> ClickHouseCapabilities {
-    let flag = |key: &str| {
-        engine
-            .get_config()
-            .get(key)
-            .and_then(|value| value.as_bool())
-    };
-    let lw_deletes = probe_lightweight_deletes(&mut run);
-    ClickHouseCapabilities {
-        server_version: probe_server_version(&mut run).unwrap_or_default(),
-        // dbclient.py: `not check_exchange or _check_atomic_exchange()`
-        atomic_exchange: !flag("check_exchange").unwrap_or(true) || probe_atomic_exchange(&mut run),
-        has_lw_deletes: lw_deletes.has_lw_deletes,
-        use_lw_deletes: lw_deletes.has_lw_deletes && flag("use_lw_deletes").unwrap_or(false),
-        nd_mutation_override: lw_deletes.nd_mutation_override,
-    }
 }
 
 /// dbclient.py parity: after the lightweight-deletes probe finds
@@ -989,129 +968,6 @@ fn probe_query(
         .borrow_tlocal_connection(Some(state), node_id_from_state(state))
         .ok()?;
     engine.execute(None, conn.as_mut(), &ctx, sql, token).ok()
-}
-
-fn scalar_probe(run: &mut impl FnMut(&str) -> Option<RecordBatch>, sql: &str) -> Option<String> {
-    let batch = run(sql)?;
-    if batch.num_rows() == 0 {
-        return None;
-    }
-    let values = batch.column_values::<StringArray>("v").ok()?;
-    Some(values.value(0).to_string())
-}
-
-/// `SELECT version()`; None leaves the version unknown -> "assume modern server".
-fn probe_server_version(run: &mut impl FnMut(&str) -> Option<RecordBatch>) -> Option<String> {
-    scalar_probe(run, "SELECT version() AS v")
-}
-
-/// Mirrors dbclient.py `_run_exchange_test` (`Shared` = ClickHouse Cloud, exchange
-/// guaranteed without probing).
-fn probe_atomic_exchange(run: &mut impl FnMut(&str) -> Option<RecordBatch>) -> bool {
-    let db_engine = scalar_probe(
-        run,
-        "SELECT engine AS v FROM system.databases WHERE name = database()",
-    )
-    .unwrap_or_default();
-    if !engine_can_atomic_exchange(&db_engine) {
-        return false;
-    }
-    if db_engine == "Shared" {
-        return true;
-    }
-
-    let table_id = format!(
-        "{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or_default()
-    );
-    let swap_tables = [
-        format!("__dbt_exchange_test_0_{table_id}"),
-        format!("__dbt_exchange_test_1_{table_id}"),
-    ];
-    let created = swap_tables.iter().all(|table| {
-        run(&format!(
-            "CREATE TABLE IF NOT EXISTS `{table}` (test String) ENGINE MergeTree() ORDER BY tuple()"
-        ))
-        .is_some()
-    });
-    let exchanged = created
-        && run(&format!(
-            "EXCHANGE TABLES `{}` AND `{}`",
-            swap_tables[0], swap_tables[1]
-        ))
-        .is_some();
-    for table in &swap_tables {
-        let _ = run(&format!("DROP TABLE IF EXISTS `{table}`"));
-    }
-    exchanged
-}
-
-/// dbclient.py `ND_MUTATION_SETTING`.
-const ND_MUTATION_SETTING: &str = "allow_nondeterministic_mutations";
-
-/// See [`probe_lightweight_deletes`].
-struct LwDeletesProbe {
-    has_lw_deletes: bool,
-    nd_mutation_override: bool,
-}
-
-impl LwDeletesProbe {
-    const UNAVAILABLE: Self = Self {
-        has_lw_deletes: false,
-        nd_mutation_override: false,
-    };
-}
-
-/// Mirrors dbclient.py `_check_lightweight_deletes` (only
-/// `allow_nondeterministic_mutations` needs checking — lightweight deletes
-/// themselves are GA since ClickHouse 23.3). Divergence: Python raises a
-/// config error at connection time when the setting is readonly and the
-/// profile requested `use_lw_deletes` — here the probe just reports
-/// "unavailable" and `validate_incremental_strategy` errors when a
-/// lightweight-delete strategy is actually used.
-fn probe_lightweight_deletes(run: &mut impl FnMut(&str) -> Option<RecordBatch>) -> LwDeletesProbe {
-    let sql = format!(
-        "SELECT value, toString(readonly) AS readonly FROM system.settings \
-         WHERE name = '{ND_MUTATION_SETTING}'"
-    );
-    let Some(batch) = run(&sql) else {
-        return LwDeletesProbe::UNAVAILABLE;
-    };
-    if batch.num_rows() == 0 {
-        return LwDeletesProbe::UNAVAILABLE;
-    }
-    let (Ok(values), Ok(readonlys)) = (
-        batch.column_values::<StringArray>("value"),
-        batch.column_values::<StringArray>("readonly"),
-    ) else {
-        return LwDeletesProbe::UNAVAILABLE;
-    };
-    let enabled = values
-        .value(0)
-        .parse::<i64>()
-        .map(|v| v > 0)
-        .unwrap_or(false);
-    if enabled {
-        return LwDeletesProbe {
-            has_lw_deletes: true,
-            nd_mutation_override: false,
-        };
-    }
-    if readonlys.value(0) != "0" {
-        return LwDeletesProbe::UNAVAILABLE;
-    }
-    // Python's `SET {setting} = 1` try/except: verify the user may override
-    // the setting.
-    let probe = format!("SELECT 1 SETTINGS {ND_MUTATION_SETTING} = 1");
-    let may_override = run(&probe).is_some();
-    LwDeletesProbe {
-        has_lw_deletes: may_override,
-        nd_mutation_override: may_override,
-    }
 }
 
 /// Mirrors impl.py `calculate_incremental_strategy`.

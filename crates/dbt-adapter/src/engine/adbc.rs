@@ -6,8 +6,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
 use adbc_core::options::{AdbcVersion, OptionDatabase, OptionValue};
-use arrow_array::cast::AsArray;
-use arrow_array::{Array, RecordBatch};
+use arrow_array::RecordBatch;
 use arrow_schema::Schema;
 use minijinja::State;
 use parking_lot::{Mutex, RwLock};
@@ -15,7 +14,8 @@ use parking_lot::{Mutex, RwLock};
 use dbt_adapter_core::AdapterType;
 use dbt_adapter_engine::Options;
 use dbt_adapter_engine::behavior::make_behavior;
-use dbt_adapter_engine::clickhouse::ClickHouseCapabilities;
+use dbt_adapter_engine::capabilities::ClickHouseCapabilities;
+use dbt_adapter_engine::capabilities::duckdb::disable_buggy_duckdb_window_optimizer;
 use dbt_adapter_engine::databricks;
 use dbt_adapter_engine::noop_connection::NoopConnection;
 use dbt_adbc::*;
@@ -40,8 +40,7 @@ use crate::engine::retry::{ConnectionRetryPolicy, QueryRetryPolicy};
 use crate::sql_types::TypeOps;
 use crate::stmt_splitter::StmtSplitter;
 use dbt_adapter_engine::error::{
-    AdapterError, AdapterErrorKind, adbc_error_to_adapter_error, arrow_error_to_adapter_error,
-    enrich_connection_error,
+    AdapterError, AdapterErrorKind, adbc_error_to_adapter_error, enrich_connection_error,
 };
 
 /// The dbt platform project and account this engine connects on behalf of.
@@ -981,45 +980,6 @@ impl AdapterEngine for AdbcEngine {
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn disable_buggy_duckdb_window_optimizer(conn: &mut dyn Connection) -> AdapterResult<()> {
-    let mut stmt = conn.new_statement().map_err(adbc_error_to_adapter_error)?;
-    // DuckDB #28843 can produce incorrect ROW_NUMBER values. Check the loaded
-    // engine because DuckDB can come from the system instead of the pinned CDN.
-    stmt.set_sql_query(
-        "SELECT version() IN ('v2.0.0', 'v2.0.1')
-           AND NOT list_contains(string_split(current_setting('disabled_optimizers'), ','),
-                                 'top_n_window_elimination')",
-    )
-    .map_err(adbc_error_to_adapter_error)?;
-    let batch = stmt
-        .execute()
-        .map_err(adbc_error_to_adapter_error)?
-        .next()
-        .transpose()
-        .map_err(arrow_error_to_adapter_error)?;
-    let needs_workaround = batch
-        .as_ref()
-        .and_then(|batch| batch.columns().first())
-        .and_then(|column| column.as_boolean_opt())
-        .filter(|column| column.len() == 1 && !column.is_null(0))
-        .ok_or_else(|| {
-            AdapterError::new(
-                AdapterErrorKind::Internal,
-                "DuckDB optimizer version check did not return a Boolean",
-            )
-        })?
-        .value(0);
-    if needs_workaround {
-        stmt.set_sql_query(
-            "SET GLOBAL disabled_optimizers = concat_ws(',',
-                nullif(current_setting('disabled_optimizers'), ''), 'top_n_window_elimination')",
-        )
-        .map_err(adbc_error_to_adapter_error)?;
-        stmt.execute_update().map_err(adbc_error_to_adapter_error)?;
-    }
-    Ok(())
-}
-
 /// Hook for adapters that need to differentiate connection settings.
 fn session_fingerprint(
     adapter_type: AdapterType,
@@ -1044,6 +1004,7 @@ mod tests {
     use super::*;
     use crate::sql_types::DefaultTypeOps;
     use crate::stmt_splitter::DefaultStmtSplitter;
+    use arrow_array::cast::AsArray;
     use arrow_array::types::Int64Type;
     use dbt_adapter_engine::AUTH_METHOD_OPTION;
     use dbt_yaml::Mapping;
