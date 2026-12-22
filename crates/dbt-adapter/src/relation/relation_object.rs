@@ -13,8 +13,10 @@ use minijinja::value::{Enumerator, Object, ValueKind};
 use minijinja::{State, Value, listener::RenderingEventListener};
 use serde::Deserialize;
 
+use crate::adapter::Adapter;
 use crate::relation::Relation;
 use crate::relation::databricks::typed_constraint::TypedConstraint;
+use crate::relation::duckdb::is_quack_database;
 use crate::value::none_value;
 
 use std::collections::BTreeMap;
@@ -53,6 +55,23 @@ impl RelationObject {
 
     pub fn into_value(self) -> Value {
         Value::from_object(self)
+    }
+
+    /// Whether this relation lives in a database that the DuckDB profile attaches from a
+    /// Quack server.
+    fn is_quack(&self, adapter: &Adapter) -> bool {
+        match self.relation.adapter_type() {
+            AdapterType::DuckDB => self
+                .relation
+                .database()
+                .map(|database| {
+                    let engine = adapter.engine();
+                    let attach = engine.get_config().get("attach");
+                    is_quack_database(attach, database)
+                })
+                .unwrap_or(false),
+            _ => false,
+        }
     }
 
     pub fn inner(&self) -> Arc<dyn BaseRelation> {
@@ -390,6 +409,21 @@ impl Object for RelationObject {
             }
             // Below are available for Databricks
             "is_hive_metastore" => Ok(Value::from(self.is_hive_metastore())),
+            // Below are available for DuckDB
+            "is_quack" => {
+                let iter = ArgsIter::new("is_quack", &["adapter"], args);
+                let adapter = iter.next_arg::<&Value>()?;
+                iter.finish()?;
+
+                let Some(adapter) = adapter.downcast_object_ref::<Adapter>() else {
+                    return Err(minijinja::Error::new(
+                        minijinja::ErrorKind::InvalidArgument,
+                        format!("is_quack: expected the adapter, got {}", adapter.kind()),
+                    ));
+                };
+
+                Ok(Value::from(self.is_quack(adapter)))
+            }
             "enrich" => self.relation_enrich(args),
             "render_constraints_for_create" => self.relation_render_constraints_for_create(),
             // Below are available for BigQuery and Redshift

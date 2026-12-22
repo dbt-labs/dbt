@@ -40,20 +40,6 @@ pub trait Connection: Send {
     /// Record/replay connections override this to update their recording context.
     fn update_node_id(&mut self, _node_id: Option<String>) {}
 
-    /// Returns the config fingerprint of the engine that created this connection.
-    ///
-    /// Used by the connection pool to reuse a connection only among engines with
-    /// an identical connection configuration; a connection whose fingerprint does
-    /// not match the borrowing engine is discarded rather than reused.
-    fn fingerprint(&self) -> u64 {
-        0
-    }
-
-    /// Tags this connection with the config fingerprint of the engine that
-    /// created it. The default is a no-op for connection types that do not track
-    /// a fingerprint.
-    fn set_fingerprint(&mut self, _fingerprint: u64) {}
-
     /// Cancel the in-progress operation on a connection.
     fn cancel(&mut self) -> Result<()>;
 
@@ -384,28 +370,17 @@ impl fmt::Debug for dyn Connection {
 pub(crate) struct AdbcConnection {
     pub(crate) backend: Backend,
     pub(crate) inner: ManagedAdbcConnection,
-    /// Generation of the engine that created this connection (0 if untagged).
-    pub(crate) fingerprint: u64,
 }
 
 impl fmt::Debug for AdbcConnection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AdbcConnection")
             .field("backend", &self.backend)
-            .field("fingerprint", &self.fingerprint)
             .finish_non_exhaustive()
     }
 }
 
 impl Connection for AdbcConnection {
-    fn fingerprint(&self) -> u64 {
-        self.fingerprint
-    }
-
-    fn set_fingerprint(&mut self, fingerprint: u64) {
-        self.fingerprint = fingerprint;
-    }
-
     fn new_statement(&mut self) -> Result<Box<dyn Statement>> {
         let managed_adbc_stmt = self.inner.new_statement()?;
         let adbc_stmt = AdbcStatement(self.backend, managed_adbc_stmt);

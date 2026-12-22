@@ -1,0 +1,20 @@
+   dbt-oss 
+   Loading profiles.yml
+   Parsing models/a.sql
+   Parsing models/c.sql
+postgres
+None
+non-none call
+none call
+   Started downloading referenced relations
+  Finished [duration] downloading referenced relations
+ Rendering models/c.sql
+postgres
+"postgres"."adapters_postgres_assert_valid_snapshot_target_given_strategy"."a"
+non-none call
+none call
+ Rendering models/a.sql
+==================== Execution Summary =====================
+Finished 'compile' successfully for target 'postgres' [duration]
+Processed: 2 models
+Summary: 2 total | 2 success
