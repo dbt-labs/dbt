@@ -1,6 +1,7 @@
 use dbt_common::{ErrorCode, FsResult, fs_err};
 use dbt_schemas::schemas::manifest::metric::MetricTimeWindow;
 use dbt_schemas::schemas::properties::MetricsProperties;
+use dbt_schemas::schemas::properties::metrics_properties::MetricType;
 use regex::Regex;
 
 /// Validates all aspects of a metric according to the rules ported from Python dbt.
@@ -21,6 +22,52 @@ pub fn validate_metric(props: &MetricsProperties) -> FsResult<()> {
     // Validate window if present
     if let Some(window) = &props.window {
         validate_metric_window(window)?;
+    }
+
+    Ok(())
+}
+
+/// Validates that a metric sets the fields its type needs. Without them, remote
+/// semantic manifest validation fails with an error that does not name the metric.
+pub fn validate_metric_required_fields(props: &MetricsProperties) -> FsResult<()> {
+    let (type_label, required) = match props.type_.clone().unwrap_or_default() {
+        MetricType::Simple => ("Simple", vec![("agg", props.agg.is_some())]),
+        MetricType::Ratio => (
+            "Ratio",
+            vec![
+                ("numerator", props.numerator.is_some()),
+                ("denominator", props.denominator.is_some()),
+            ],
+        ),
+        MetricType::Cumulative => (
+            "Cumulative",
+            vec![("input_metric", props.input_metric.is_some())],
+        ),
+        MetricType::Conversion => (
+            "Conversion",
+            vec![
+                ("entity", props.entity.is_some()),
+                ("base_metric", props.base_metric.is_some()),
+                ("conversion_metric", props.conversion_metric.is_some()),
+            ],
+        ),
+        MetricType::Derived => ("Derived", vec![]),
+    };
+
+    let missing: Vec<String> = required
+        .into_iter()
+        .filter(|(_, is_set)| !is_set)
+        .map(|(field, _)| format!("`{field}`"))
+        .collect();
+
+    if !missing.is_empty() {
+        return Err(fs_err!(
+            ErrorCode::DbtYamlValidationError,
+            "{} metric '{}' is missing required fields: {}.",
+            type_label,
+            props.name,
+            missing.join(", ")
+        ));
     }
 
     Ok(())
@@ -263,6 +310,9 @@ mod tests {
 #[cfg(test)]
 mod integration_tests {
     use super::*;
+    use dbt_schemas::schemas::properties::metrics_properties::{
+        AggregationType, StringOrMetricPropertiesMetricInput,
+    };
     use std::collections::HashSet;
 
     /// Simulates how duplicate checking works in the resolve functions
@@ -360,5 +410,105 @@ mod integration_tests {
             ..Default::default()
         };
         assert!(validate_metric(&props).is_ok());
+    }
+
+    fn metric_input(name: &str) -> Option<StringOrMetricPropertiesMetricInput> {
+        Some(StringOrMetricPropertiesMetricInput::String(
+            name.to_string(),
+        ))
+    }
+
+    fn missing_fields_error(props: &MetricsProperties) -> String {
+        let error = validate_metric_required_fields(props).unwrap_err();
+        assert_eq!(error.code, ErrorCode::DbtYamlValidationError);
+        error.context
+    }
+
+    #[test]
+    fn test_simple_metric_requires_agg() {
+        let props = MetricsProperties {
+            name: "order_total".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            missing_fields_error(&props),
+            "Simple metric 'order_total' is missing required fields: `agg`."
+        );
+
+        let props = MetricsProperties {
+            agg: Some(AggregationType::Sum),
+            ..props
+        };
+        assert!(validate_metric_required_fields(&props).is_ok());
+    }
+
+    #[test]
+    fn test_ratio_metric_requires_numerator_and_denominator() {
+        let props = MetricsProperties {
+            name: "completion_rate".to_string(),
+            type_: Some(MetricType::Ratio),
+            ..Default::default()
+        };
+        assert_eq!(
+            missing_fields_error(&props),
+            "Ratio metric 'completion_rate' is missing required fields: `numerator`, `denominator`."
+        );
+
+        let props = MetricsProperties {
+            numerator: metric_input("completed"),
+            denominator: metric_input("started"),
+            ..props
+        };
+        assert!(validate_metric_required_fields(&props).is_ok());
+    }
+
+    #[test]
+    fn test_cumulative_metric_requires_input_metric() {
+        let props = MetricsProperties {
+            name: "running_total".to_string(),
+            type_: Some(MetricType::Cumulative),
+            ..Default::default()
+        };
+        assert_eq!(
+            missing_fields_error(&props),
+            "Cumulative metric 'running_total' is missing required fields: `input_metric`."
+        );
+
+        let props = MetricsProperties {
+            input_metric: metric_input("orders"),
+            ..props
+        };
+        assert!(validate_metric_required_fields(&props).is_ok());
+    }
+
+    #[test]
+    fn test_conversion_metric_requires_entity_and_inputs() {
+        let props = MetricsProperties {
+            name: "visit_to_buy".to_string(),
+            type_: Some(MetricType::Conversion),
+            base_metric: metric_input("visits"),
+            ..Default::default()
+        };
+        assert_eq!(
+            missing_fields_error(&props),
+            "Conversion metric 'visit_to_buy' is missing required fields: `entity`, `conversion_metric`."
+        );
+
+        let props = MetricsProperties {
+            entity: Some("user".to_string()),
+            conversion_metric: metric_input("buys"),
+            ..props
+        };
+        assert!(validate_metric_required_fields(&props).is_ok());
+    }
+
+    #[test]
+    fn test_derived_metric_has_no_required_fields() {
+        let props = MetricsProperties {
+            name: "net_revenue".to_string(),
+            type_: Some(MetricType::Derived),
+            ..Default::default()
+        };
+        assert!(validate_metric_required_fields(&props).is_ok());
     }
 }

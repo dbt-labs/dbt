@@ -57,11 +57,8 @@ fn semantic_model_properties_config(model_props: &ModelProperties) -> Option<Sem
         })
 }
 
-/// Whether `package` defines its semantic layer with the legacy YAML: one of its properties files
-/// has `semantic_models:` at the top level, and the root project doesn't disable the package's
-/// semantic models. Warns if it does.
-pub(crate) fn uses_legacy_semantic_layer_spec(
-    properties: &PackageProperties,
+/// Whether the root project disables `package`'s semantic models.
+pub(crate) fn semantic_models_disabled_by_root(
     package: &DbtPackage,
     root_package: &DbtPackage,
     root_project_configs: &RootProjectConfigs,
@@ -82,25 +79,29 @@ pub(crate) fn uses_legacy_semantic_layer_spec(
         },
         adapter_type,
     )?;
-    if !properties.has_key("semantic_models") {
-        return Ok(false);
+    Ok(semantic_model_config_resolver
+        .is_disabled_by_root_overlay(std::slice::from_ref(&package.dbt_project.name)))
+}
+
+/// Whether `package` defines its semantic layer with the legacy YAML: one of its properties files
+/// has `semantic_models:` at the top level, and the root project doesn't disable the package's
+/// semantic models. Warns if it does.
+pub(crate) fn uses_legacy_semantic_layer_spec(
+    properties: &PackageProperties,
+    package_name: &str,
+    semantic_models_disabled_by_root: bool,
+) -> bool {
+    if semantic_models_disabled_by_root || !properties.has_key("semantic_models") {
+        return false;
     }
-    // Check whether the root project has explicitly disabled this package's
-    // semantic models. If so, suppress the legacy warning and skip them.
-    let has_enabled_package_semantic_models = !semantic_model_config_resolver
-        .is_disabled_by_root_overlay(std::slice::from_ref(&package.dbt_project.name));
-    if has_enabled_package_semantic_models {
-        // Top level semantic models are not allowed anymore
-        // TODO: edit copy to encourage user to use auto-fix.
-        emit_warn_log_message(
-            ErrorCode::SemanticModelDeprecated,
-            format!(
-                "The package '{}' defines semantic models and metrics using the legacy YAML. Please migrate to the new YAML to use the semantic layer with dbt.",
-                &package.dbt_project.name,
-            ),
-        );
-    }
-    Ok(has_enabled_package_semantic_models)
+    // TODO: edit copy to encourage user to use auto-fix.
+    emit_warn_log_message(
+        ErrorCode::SemanticModelDeprecated,
+        format!(
+            "The package '{package_name}' defines semantic models and metrics using the legacy YAML. Please migrate to the new YAML to use the semantic layer with dbt.",
+        ),
+    );
+    true
 }
 
 /// How a package's semantic models resolve.
