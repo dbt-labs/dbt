@@ -48,7 +48,7 @@ class TestWarnV2Install:
             warn_v2_install("1.13.0")
         fire.assert_not_called()
 
-    @pytest.mark.parametrize("value", ["true", "1", "TRUE", "yes"])
+    @pytest.mark.parametrize("value", ["true", "1", "TRUE", "yes", "on"])
     def test_version_notice_honors_env_var(self, monkeypatch, value):
         monkeypatch.setenv("DBT_ENGINE_SUPPRESS_V2_INSTALL_WARNING", value)
         with _installed("dbt-snowflake"), mock.patch.object(

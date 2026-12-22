@@ -98,6 +98,13 @@ def warn_v2_install(core_version: str, short: bool = False) -> None:
 
 def warn_v2_install_on_version(core_version: str) -> None:
     """`--version` is an eager option, so flags are not resolved yet: honor only the env var."""
-    if os.environ.get(SUPPRESS_ENV_VAR, "").strip().lower() in ("1", "true", "t", "yes", "y"):
+    if os.environ.get(SUPPRESS_ENV_VAR, "").strip().lower() in (
+        "1",
+        "true",
+        "t",
+        "yes",
+        "y",
+        "on",
+    ):
         return
     warn_v2_install(core_version, short=True)
