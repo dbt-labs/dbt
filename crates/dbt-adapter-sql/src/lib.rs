@@ -7,6 +7,7 @@
 #![allow(clippy::should_implement_trait)]
 use std::fmt;
 
+pub mod format_ident;
 pub mod ident;
 pub mod literal;
 pub mod statements;

@@ -8,19 +8,6 @@ use super::{
     common::{FreshnessDefinition, FreshnessStatus},
 };
 
-fn serialize_internal_dbt_node<S>(
-    node: &Option<Arc<dyn InternalDbtNodeAttributes>>,
-    serializer: S,
-) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    match node {
-        Some(node) => node.serialize_keep_none().serialize(serializer),
-        None => serializer.serialize_none(),
-    }
-}
-
 /// Metadata about the dbt run invocation.
 #[skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -57,14 +44,9 @@ pub struct FreshnessResultsNode {
     pub timing: Vec<TimingInfo>,
     pub thread_id: String,
     pub execution_time: f64,
-    /// The source node that was checked for freshness.
-    /// Populated when passed to `on_run_end` hooks; `None` (and omitted) in the artifact.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        skip_deserializing,
-        serialize_with = "serialize_internal_dbt_node"
-    )]
+    /// The source node that was checked for freshness. Set for `on_run_end` hooks, which get it
+    /// as a lazy node view; `None` in the artifact. Never serialized.
+    #[serde(skip)]
     pub node: Option<Arc<dyn InternalDbtNodeAttributes>>,
 }
 

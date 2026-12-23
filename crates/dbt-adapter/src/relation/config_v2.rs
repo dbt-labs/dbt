@@ -20,8 +20,8 @@
 //!    `RelationConfig` but captures historical differences in Jinja implementations across
 //!    adapters.
 
-use crate::errors::AdapterResult;
 use crate::value::none_value;
+use dbt_adapter_engine::error::AdapterResult;
 
 use dbt_adapter_core::AdapterType;
 use dbt_schemas::schemas::InternalDbtNodeAttributes;

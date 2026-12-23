@@ -32,9 +32,9 @@ pub fn detect_unlinked_project(
     Some(project_id)
 }
 
-/// Internal: same as [`resolve_cloud_config`] but with an injectable env reader
-/// for testing.
-fn resolve_cloud_config_with_env_reader(
+/// Same as [`resolve_cloud_config`] but with an injectable env reader, so tests
+/// don't depend on the ambient environment.
+pub fn resolve_cloud_config_with_env_reader(
     dbt_cloud_yml: Option<&DbtCloudConfig>,
     project_dbt_cloud: Option<&ProjectDbtCloudConfig>,
     env_reader: impl Fn(&str) -> Option<String>,

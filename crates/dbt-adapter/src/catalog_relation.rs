@@ -17,9 +17,9 @@ use std::fmt::Formatter;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::errors::{AdapterError, AdapterErrorKind, AdapterResult};
 use crate::load_catalogs;
 use dbt_adapter_engine::duckdb::CatalogSpecDuckDbExt;
+use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind, AdapterResult};
 
 mod catalog_relation_deprecated;
 

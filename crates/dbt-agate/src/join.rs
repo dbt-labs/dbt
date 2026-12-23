@@ -309,7 +309,7 @@ impl AgateTable {
             } else {
                 field.name().clone()
             };
-            fields.push(Field::new(name, field.data_type().clone(), true));
+            fields.push(field.as_ref().clone().with_name(name).with_nullable(true));
             arrays.push(gather(right_batch.column(i), &right_row_indices)?);
         }
 
@@ -340,7 +340,7 @@ impl AgateTable {
 mod tests {
     use super::*;
     use crate::test_fixtures::*;
-    use arrow_array::{Int32Array, Int64Array, StringArray};
+    use arrow_array::{Float32Array, Float64Array, Int32Array, Int64Array, StringArray};
 
     fn rows_of(table: &AgateTable) -> Vec<String> {
         stringly_rows_of(table, "|")
@@ -1103,6 +1103,213 @@ mod tests {
         assert_eq!(
             rows_of(&joined),
             vec!["1|Sherlock Holmes|10|None", "2|Hercule Poirot|20|None"]
+        );
+    }
+
+    /// | id | n      | s      |
+    /// | 1  | `n[0]` | `s[0]` |
+    /// | 2  | `n[1]` | `s[1]` |
+    /// | 3  | `n[2]` | `s[2]` |
+    fn signed_zero_table(n: [f64; 3], s: [&str; 3]) -> AgateTable {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, true),
+            Field::new("n", DataType::Float64, true),
+            Field::new("s", DataType::Utf8, true),
+        ]));
+        let id: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
+        let n: ArrayRef = Arc::new(Float64Array::from(n.to_vec()));
+        let s: ArrayRef = Arc::new(StringArray::from(s.to_vec()));
+        AgateTable::from_record_batch(Arc::new(
+            RecordBatch::try_new(schema, vec![id, n, s]).unwrap(),
+        ))
+    }
+
+    /// | n   | s | label  |
+    /// | 0.0 | a | zero_a |
+    fn zero_label_table() -> AgateTable {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("n", DataType::Float64, true),
+            Field::new("s", DataType::Utf8, true),
+            Field::new("label", DataType::Utf8, true),
+        ]));
+        let n: ArrayRef = Arc::new(Float64Array::from(vec![0.0]));
+        let s: ArrayRef = Arc::new(StringArray::from(vec!["a"]));
+        let label: ArrayRef = Arc::new(StringArray::from(vec!["zero_a"]));
+        AgateTable::from_record_batch(Arc::new(
+            RecordBatch::try_new(schema, vec![n, s, label]).unwrap(),
+        ))
+    }
+
+    fn column_of(table: &AgateTable, name: &str) -> Vec<String> {
+        let col = table.column_names().iter().position(|c| c == name).unwrap() as isize;
+        (0..table.num_rows() as isize)
+            .map(|row| table.cell(row, col).unwrap_or_default().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn join_matches_signed_zeros() {
+        let left = signed_zero_table([-0.0, 0.0, 1.0], ["a", "a", "a"]);
+        let key = Value::from("n");
+        let joined = left
+            .join(
+                &zero_label_table(),
+                Some(&key),
+                Some(&key),
+                JoinType::LeftOuter,
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            column_of(&joined, "label"),
+            vec!["zero_a", "zero_a", "None"]
+        );
+    }
+
+    #[test]
+    fn self_join_matches_every_signed_zero() {
+        let table = signed_zero_table([-0.0, 0.0, 1.0], ["a", "a", "a"]);
+        let key = Value::from("n");
+        let joined = table
+            .join(&table, Some(&key), Some(&key), JoinType::Inner, false, None)
+            .unwrap();
+        assert_eq!(column_of(&joined, "id"), vec!["1", "1", "2", "2", "3"]);
+        assert_eq!(column_of(&joined, "id2"), vec!["1", "2", "1", "2", "3"]);
+    }
+
+    #[test]
+    fn join_on_composite_key_matches_signed_zeros_only_with_equal_other_keys() {
+        let left = signed_zero_table([-0.0, 0.0, 0.0], ["a", "a", "b"]);
+        let key = Value::from_iter(["n", "s"]);
+        let joined = left
+            .join(
+                &zero_label_table(),
+                Some(&key),
+                Some(&key),
+                JoinType::LeftOuter,
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            column_of(&joined, "label"),
+            vec!["zero_a", "zero_a", "None"]
+        );
+    }
+
+    /// A table with the key column `n` and a string column `name`.
+    fn keyed_table(n: ArrayRef, name: &str, values: &[&str]) -> AgateTable {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("n", n.data_type().clone(), true),
+            Field::new(name, DataType::Utf8, true),
+        ]));
+        let values: ArrayRef = Arc::new(StringArray::from(values.to_vec()));
+        AgateTable::from_record_batch(Arc::new(
+            RecordBatch::try_new(schema, vec![n, values]).unwrap(),
+        ))
+    }
+
+    /// The right `label` of each left row, after a left outer join on `n`.
+    fn labels_joined_on_n(left: &AgateTable, right: &AgateTable) -> Vec<String> {
+        let key = Value::from("n");
+        let joined = left
+            .join(
+                right,
+                Some(&key),
+                Some(&key),
+                JoinType::LeftOuter,
+                false,
+                None,
+            )
+            .unwrap();
+        column_of(&joined, "label")
+    }
+
+    #[test]
+    fn join_matches_float32_key_to_float64_key() {
+        let f32s: ArrayRef = Arc::new(Float32Array::from(vec![-0.0, 1.0, 0.1]));
+        let f64s: ArrayRef = Arc::new(Float64Array::from(vec![0.0, 1.0, 0.1]));
+        // f32 0.1 is 0.100000001490116..., a different number than f64 0.1
+        let left = keyed_table(f32s.clone(), "id", &["1", "2", "3"]);
+        let right = keyed_table(f64s.clone(), "label", &["zero", "one", "tenth"]);
+        assert_eq!(
+            labels_joined_on_n(&left, &right),
+            vec!["zero", "one", "None"]
+        );
+
+        let left = keyed_table(f64s, "id", &["1", "2", "3"]);
+        let right = keyed_table(f32s, "label", &["zero", "one", "tenth"]);
+        assert_eq!(
+            labels_joined_on_n(&left, &right),
+            vec!["zero", "one", "None"]
+        );
+    }
+
+    #[test]
+    fn join_never_matches_float32_nan_to_float64_nan() {
+        let left: ArrayRef = Arc::new(Float32Array::from(vec![f32::from_bits(0x7fc00001), 0.0]));
+        // the left NaN converted to f64
+        let right: ArrayRef = Arc::new(Float64Array::from(vec![
+            f64::from_bits(0x7ff8000020000000),
+            0.0,
+        ]));
+        let left = keyed_table(left, "id", &["1", "2"]);
+        let right = keyed_table(right, "label", &["nan", "zero"]);
+        assert_eq!(labels_joined_on_n(&left, &right), vec!["None", "zero"]);
+    }
+
+    #[test]
+    fn join_matches_null_float32_key_to_null_float64_key() {
+        let left: ArrayRef = Arc::new(Float32Array::from(vec![None, Some(0.0)]));
+        let right: ArrayRef = Arc::new(Float64Array::from(vec![None, Some(0.0)]));
+        let left = keyed_table(left, "id", &["1", "2"]);
+        let right = keyed_table(right, "label", &["null", "zero"]);
+        assert_eq!(labels_joined_on_n(&left, &right), vec!["null", "zero"]);
+    }
+
+    #[test]
+    fn uuid_key_does_not_match_plain_fixed_size_binary_key() {
+        use arrow_array::FixedSizeBinaryArray;
+        use arrow_schema::extension::Uuid;
+
+        let bytes = [0x55u8; 16];
+        let col: ArrayRef =
+            Arc::new(FixedSizeBinaryArray::try_from_iter([bytes].into_iter()).unwrap());
+
+        let left = AgateTable::from_record_batch(Arc::new(
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::FixedSizeBinary(16), true).with_extension_type(Uuid),
+                ])),
+                vec![Arc::clone(&col)],
+            )
+            .unwrap(),
+        ));
+        let right = AgateTable::from_record_batch(Arc::new(
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::FixedSizeBinary(16), true),
+                    Field::new("label", DataType::Utf8, true),
+                ])),
+                vec![col, Arc::new(StringArray::from(vec!["raw"]))],
+            )
+            .unwrap(),
+        ));
+
+        let joined = left
+            .join(
+                &right,
+                Some(&Value::from("id")),
+                None,
+                JoinType::LeftOuter,
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            rows_of(&joined),
+            vec!["55555555-5555-5555-5555-555555555555|None"]
         );
     }
 }

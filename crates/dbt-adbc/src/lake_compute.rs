@@ -48,6 +48,10 @@ pub const LAST_QUERY_ID: &str = "adbc.dbt.last_query_id";
 /// `adbc_driver_dbt::options::RESULT_QUERY_ID`.
 pub const RESULT_QUERY_ID: &str = "adbc.dbt.result_query_id";
 
+/// Statement option. Time zone name the statement starts in, for example
+/// `America/Los_Angeles`, passed unchanged. Unset means UTC.
+pub const TIME_ZONE: &str = "adbc.dbt.time_zone";
+
 /// Schema metadata keys used to convey per-statement, backend-reported
 /// information that isn't part of the Arrow schema proper.
 pub mod schema_metadata {

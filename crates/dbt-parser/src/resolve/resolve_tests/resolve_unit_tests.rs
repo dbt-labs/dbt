@@ -483,6 +483,8 @@ pub async fn resolve_unit_tests(
                 functions: vec![],
                 enabled,
                 extended_model: false,
+                has_cross_project_ref: false,
+                has_deferred_ref: false,
                 persist_docs: None,
                 quoting: package_quoting.try_into()?,
                 quoting_ignore_case: package_quoting.snowflake_ignore_case.unwrap_or(false),

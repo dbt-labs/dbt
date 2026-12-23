@@ -646,6 +646,8 @@ pub async fn resolve_snapshots(
                     compute: snapshot_config.compute,
                     enabled: snapshot_config.enabled,
                     extended_model: false,
+                    has_cross_project_ref: false,
+                    has_deferred_ref: false,
                     persist_docs: snapshot_config.persist_docs.clone(),
                     materialized: snapshot_config.materialized.clone(),
                     quoting: snapshot_config

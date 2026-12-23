@@ -21,9 +21,9 @@ use minijinja::Value;
 use crate::Adapter;
 use crate::AdapterEngine;
 use crate::cache::RelationCache;
-use crate::engine::AdbcEngine;
 use crate::engine::RecordReplayEngine;
 use crate::engine::query_comment::QueryCommentConfig;
+use crate::engine::{AdbcEngine, CloudProjectIds};
 use crate::relation::do_create_relation;
 use crate::sql_types::TypeOpsFactory;
 use crate::stmt_splitter::StmtSplitter;
@@ -64,7 +64,7 @@ pub trait AdapterFactory: Send + Sync {
     fn create_adapter(
         &self,
         adapter_type: AdapterType,
-        config: dbt_yaml::Mapping,
+        config: AdapterConfig,
         type_ops_factory: Arc<dyn TypeOpsFactory>,
         replay_mode: Option<ReplayMode>,
         flags: BTreeMap<String, Value>,
@@ -98,13 +98,14 @@ impl DefaultAdapterFactory {
         behavior_flag_overrides: BTreeMap<String, bool>,
         cloud_config: Option<&ResolvedCloudConfig>,
         threads: Option<usize>,
+        log_driver_downloads: bool,
     ) -> FsResult<Arc<dyn AdapterEngine>> {
         let backend = backend_of(adapter_type);
         let auth: Arc<dyn Auth> = auth_for_backend(backend).into();
         let stmt_splitter = DefaultAdapterFactory.stmt_splitter();
         let type_ops = type_ops_factory.create(adapter_type);
         let relation_cache = Arc::new(RelationCache::default());
-        let dbt_cloud_project_id = cloud_config.and_then(|c| c.project_id.clone());
+        let dbt_cloud = CloudProjectIds::from(cloud_config);
 
         let query_comment = match replay_mode {
             Some(ReplayMode::FsReplay(_) | ReplayMode::FsRecord(_)) => {
@@ -142,7 +143,7 @@ impl DefaultAdapterFactory {
                 ))
             }
             _ => {
-                let inner = Arc::new(AdbcEngine::new(
+                let inner = Box::new(AdbcEngine::new(
                     adapter_type,
                     auth,
                     adapter_config,
@@ -153,8 +154,10 @@ impl DefaultAdapterFactory {
                     relation_cache,
                     behavior_flag_overrides,
                     threads,
-                    dbt_cloud_project_id,
+                    dbt_cloud,
                 ));
+                let inner: Arc<AdbcEngine> =
+                    Arc::from(inner.with_driver_download_logging(log_driver_downloads));
                 match replay_mode {
                     Some(ReplayMode::FsRecord(path)) => {
                         Arc::new(RecordReplayEngine::record(inner, path.clone()))
@@ -171,7 +174,7 @@ impl AdapterFactory for DefaultAdapterFactory {
     fn create_adapter(
         &self,
         adapter_type: AdapterType,
-        config: dbt_yaml::Mapping,
+        config: AdapterConfig,
         type_ops_factory: Arc<dyn TypeOpsFactory>,
         replay_mode: Option<ReplayMode>,
         flags: BTreeMap<String, Value>,
@@ -182,13 +185,13 @@ impl AdapterFactory for DefaultAdapterFactory {
         cloud_config: Option<&ResolvedCloudConfig>,
         threads: Option<usize>,
     ) -> FsResult<Arc<Adapter>> {
-        let adapter_config = AdapterConfig::new(config);
-
         let behavior_flag_overrides = dbt_adapter_engine::behavior::overrides_from_flags(&flags);
 
+        // We don't log on the OSS distro that uses the DefaultAdapterFactory.
+        let log_driver_downloads = false;
         let engine = Self::create_engine(
             adapter_type,
-            AdapterConfig::new(adapter_config.repr().clone()),
+            config,
             type_ops_factory,
             replay_mode.as_ref(),
             quoting,
@@ -196,6 +199,7 @@ impl AdapterFactory for DefaultAdapterFactory {
             behavior_flag_overrides,
             cloud_config,
             threads,
+            log_driver_downloads,
         )?;
 
         let adapter_impl = Arc::new(AdapterImpl::new(engine, schema_cache));
@@ -247,6 +251,7 @@ mod tests {
             BTreeMap::new(),
             None,
             None,
+            false,
         )
         .expect("create_engine should succeed")
     }

@@ -1,11 +1,11 @@
 use crate::AdapterType;
-use crate::errors::{AdapterError, AdapterErrorKind, AdapterResult};
 use arrow::array::{
     Array, ArrayRef, AsArray, FixedSizeListArray, GenericListArray, MapArray, StringArray,
     StringBuilder, StructArray,
 };
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema};
 use arrow_json::writer::{EncoderOptions, make_encoder};
+use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind, AdapterResult};
 use dbt_adbc as adbc;
 use std::sync::Arc;
 

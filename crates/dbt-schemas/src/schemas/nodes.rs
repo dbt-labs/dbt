@@ -1,6 +1,7 @@
 use core::fmt;
 use indexmap::IndexMap;
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::LazyLock;
@@ -405,11 +406,25 @@ pub trait InternalDbtNode:
             // Mirror write_file's filename rule for other node types: alias if non-empty,
             // else name.
             let alias = &self.base().alias;
-            if alias.is_empty() {
-                common.name.clone()
+            let name = if alias.is_empty() {
+                &common.name
             } else {
-                alias.clone()
+                alias
+            };
+            if Path::new(name).file_name() == Some(OsStr::new(name)) {
+                return name.clone();
             }
+            // The name is not a single file name: as a path it can leave the directory of
+            // the node. A unit test has no file of its own, so it keeps the last component
+            // of its name. Any other node is named after its file.
+            let file_name = if self.resource_type() == NodeType::UnitTest {
+                Path::new(name)
+                    .file_name()
+                    .or_else(|| Path::new(&common.name).file_name())
+            } else {
+                common.path.file_stem()
+            };
+            file_name.unwrap_or_default().to_string_lossy().into_owned()
         };
         match path_kind {
             NodePathKind::Compiled => {
@@ -539,6 +554,7 @@ pub trait InternalDbtNode:
             .map(|model| &model.__model_attr__);
         let snapshot = any.downcast_ref::<DbtSnapshot>();
         let function = any.downcast_ref::<DbtFunction>();
+        let test = any.downcast_ref::<DbtTest>();
 
         // Use original_name for display if available (for truncated test names)
         NodeEvaluated::start(
@@ -583,6 +599,18 @@ pub trait InternalDbtNode:
                 table_format: model.and_then(|model| model.table_format.clone()),
                 catalog_name: model.and_then(|model| model.catalog_name.clone()),
                 static_analysis: Some((*base.static_analysis.as_ref()).into()),
+                // The resolved config already applies `store_failures_as` and `--store-failures`.
+                store_failures: test
+                    .map(|test| test.deprecated_config.store_failures.unwrap_or(false)),
+                has_constraints: model.map(|model| {
+                    !model.constraints.is_empty()
+                        || base
+                            .columns
+                            .iter()
+                            .any(|column| !column.constraints.is_empty())
+                }),
+                has_cross_project_ref: Some(base.has_cross_project_ref),
+                has_deferred_ref: Some(base.has_deferred_ref),
             },
         )
     }
@@ -5104,6 +5132,50 @@ impl Nodes {
         Box::new(iter)
     }
 
+    /// Sets `has_cross_project_ref` and `has_deferred_ref` on each node from its upstream nodes.
+    ///
+    /// Call it once deferral is final. `deferred_unique_ids` are the ids of the nodes that
+    /// `--defer` resolved from the state manifest. Only a node whose flags change is written,
+    /// because a write copies a node that the parsed state shares.
+    pub fn set_upstream_ref_flags<'a>(
+        &mut self,
+        deferred_unique_ids: impl IntoIterator<Item = &'a String>,
+    ) {
+        let deferred_unique_ids: std::collections::HashSet<&str> = deferred_unique_ids
+            .into_iter()
+            .map(String::as_str)
+            .collect();
+        let extended_model_ids: std::collections::HashSet<&str> = self
+            .models
+            .iter()
+            .filter(|(_, model)| model.is_extended_model())
+            .map(|(unique_id, _)| unique_id.as_str())
+            .collect();
+        let changed: Vec<(String, bool, bool)> = self
+            .iter()
+            .filter_map(|(unique_id, node)| {
+                let upstream_ids = &node.base().depends_on.nodes;
+                let has_cross_project_ref = upstream_ids
+                    .iter()
+                    .any(|upstream_id| extended_model_ids.contains(upstream_id.as_str()));
+                let has_deferred_ref = upstream_ids
+                    .iter()
+                    .any(|upstream_id| deferred_unique_ids.contains(upstream_id.as_str()));
+                let base = node.base();
+                (base.has_cross_project_ref != has_cross_project_ref
+                    || base.has_deferred_ref != has_deferred_ref)
+                    .then(|| (unique_id.clone(), has_cross_project_ref, has_deferred_ref))
+            })
+            .collect();
+        for (unique_id, has_cross_project_ref, has_deferred_ref) in changed {
+            if let Some(node) = self.get_value_mut(&unique_id) {
+                let base = node.base_mut();
+                base.has_cross_project_ref = has_cross_project_ref;
+                base.has_deferred_ref = has_deferred_ref;
+            }
+        }
+    }
+
     pub fn get_value_mut(&mut self, unique_id: &str) -> Option<&mut dyn InternalDbtNodeAttributes> {
         self.models
             .get_mut(unique_id)
@@ -5484,6 +5556,10 @@ pub struct NodeBaseAttributes {
     pub enabled: bool,
     #[serde(skip_serializing, default = "crate::schemas::common::default_false")]
     pub extended_model: bool,
+    #[serde(skip)]
+    pub has_cross_project_ref: bool,
+    #[serde(skip)]
+    pub has_deferred_ref: bool,
 
     // Documentation persistence configuration
     pub persist_docs: Option<PersistDocsConfig>,
@@ -5545,6 +5621,8 @@ impl Default for NodeBaseAttributes {
             compute: None,
             enabled: false,
             extended_model: false,
+            has_cross_project_ref: false,
+            has_deferred_ref: false,
             persist_docs: None,
             columns: Vec::new(),
             refs: Vec::new(),
@@ -5623,6 +5701,7 @@ pub struct DbtSeedAttr {
     pub delimiter: Option<String>,
     pub root_path: Option<PathBuf>,
     pub catalog_name: Option<String>,
+    pub state: Option<crate::schemas::properties::SeedState>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -7174,9 +7253,10 @@ mod tests {
 
     use super::{
         AbsorbedOverload, DbtAnalysis, DbtExposure, DbtFunction, DbtMacro, DbtModel, DbtSeed,
-        DbtSnapshot, DbtSource, DbtTest, InternalDbtNode, InternalDbtNodeAttributes, ModelConfig,
-        ModelFreshness, NodePathKind, constraint_equal, hooks_equal, model_constraint_equal,
-        normalize_description, persist_docs_configs_equal, quoting_equal, test_alias_config_equal,
+        DbtSnapshot, DbtSource, DbtTest, DbtUnitTest, InternalDbtNode, InternalDbtNodeAttributes,
+        ModelConfig, ModelFreshness, NodePathKind, constraint_equal, hooks_equal,
+        model_constraint_equal, normalize_description, persist_docs_configs_equal, quoting_equal,
+        test_alias_config_equal,
     };
     use crate::schemas::common::{
         Access, FreshnessPeriod, FreshnessRules, Hooks, ModelFreshnessRules, PersistDocsConfig,
@@ -7277,6 +7357,54 @@ mod tests {
             .join("generic_tests")
             .join("not_null_model_column_4f8cc80baaff29183132758d312c335a.sql");
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn alias_file_name_stays_in_the_node_directory() {
+        let (in_dir, out_dir) = (Path::new("/w"), Path::new("/w/target"));
+        let (run, compiled) = (NodePathKind::Executable, NodePathKind::Compiled);
+        let mut model = DbtModel::default();
+        model.__common_attr__.package_name = "pkg".to_string();
+        model.__common_attr__.path = DbtPath::from("models/m.sql");
+        model.__common_attr__.original_file_path = DbtPath::from("models/m.sql");
+        let mut unit_test = DbtUnitTest {
+            __common_attr__: model.__common_attr__.clone(),
+            ..Default::default()
+        };
+        for alias in ["../../x", "/abs/x", "a/b", ".."] {
+            model.__base_attr__.alias = alias.to_string();
+            unit_test.__base_attr__.alias = alias.to_string();
+            for (path, dir) in [
+                (model.get_node_path_abs(run, in_dir, out_dir), "run"),
+                (unit_test.get_node_path_abs(run, in_dir, out_dir), "run"),
+                (
+                    unit_test.get_node_path_abs(compiled, in_dir, out_dir),
+                    "compiled",
+                ),
+            ] {
+                let expected = out_dir.join(dir).join("pkg/models");
+                assert_eq!(path.parent(), Some(expected.as_path()), "{alias}");
+            }
+        }
+
+        // A model is named after its file, so two aliases that end in the same component
+        // do not share a file. A unit test keeps the last component of its name.
+        let file_name = |path: PathBuf| path.file_name().unwrap().to_owned();
+        model.__base_attr__.alias = "a/b".to_string();
+        unit_test.__base_attr__.alias = "a/b".to_string();
+        assert_eq!(
+            file_name(model.get_node_path_abs(run, in_dir, out_dir)),
+            "m.sql"
+        );
+        assert_eq!(
+            file_name(unit_test.get_node_path_abs(run, in_dir, out_dir)),
+            "b.sql"
+        );
+        model.__base_attr__.alias = "plain".to_string();
+        assert_eq!(
+            file_name(model.get_node_path_abs(run, in_dir, out_dir)),
+            "plain.sql"
+        );
     }
 
     #[test]
@@ -9747,6 +9875,7 @@ mod seed_has_same_content_tests {
                         evaluate_volatile_sql: Some(true),
                         compare_unrendered_code: None,
                         compare_selected_columns: None,
+                        enabled: None,
                     })
                 }),
             ),

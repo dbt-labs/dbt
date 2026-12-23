@@ -66,10 +66,11 @@ use dbt_schemas::state::{DbtAsset, DbtPackage, DbtState, ResourcePathKind};
 use crate::args::LoadArgs;
 use crate::dbt_project_yml_loader::load_project_yml;
 use crate::loader_hooks::LoaderHooks;
+use crate::managed_profile::ManagedProfileResolver;
 use crate::utils::{collect_file_info, identify_package_dependencies};
 use crate::{
-    construct_internal_packages, load_internal_packages, load_packages, load_profiles, load_vars,
-    persist_internal_packages,
+    construct_internal_packages, load_internal_packages, load_packages,
+    load_profiles_with_managed_resolver, load_vars, persist_internal_packages,
 };
 
 use dbt_jinja_utils::Var;
@@ -235,39 +236,19 @@ pub async fn load(
     token: &CancellationToken,
     loader_hooks: Arc<dyn LoaderHooks>,
     private_package_resolver: Arc<dyn PrivatePackageResolver>,
+    managed_profile_resolver: Arc<dyn ManagedProfileResolver>,
 ) -> FsResult<DbtState> {
     // Must run before any project Jinja is rendered.
     dbt_adapter::time_machine::prepare_replay(iarg.replay.as_ref())?;
 
+    let dbt_cloud_yml = load_dbt_cloud_yml();
     let (simplified_dbt_project, mut dbt_profile, vars_from_file) =
-        load_simplified_project_and_profiles(arg).await?;
-
-    // Parse dbt_cloud.yml (if it exists)
-    let dbt_cloud_yml = match dbt_cloud_config::get_cloud_project_path() {
-        Ok(path) => match dbt_cloud_config::parse_cloud_config(&path) {
-            Ok(config) => config,
-            Err(e) => {
-                emit_warn_log_message(
-                    ErrorCode::InvalidConfig,
-                    format!(
-                        "Ignoring dbt_cloud.yml: {}. Cloud credentials will not be available.",
-                        e
-                    ),
-                );
-                None
-            }
-        },
-        Err(e) => {
-            emit_warn_log_message(
-                ErrorCode::InvalidConfig,
-                format!(
-                    "Could not determine dbt_cloud.yml path: {}. Cloud credentials will not be available.",
-                    e
-                ),
-            );
-            None
-        }
-    };
+        load_simplified_project_and_profiles(
+            arg,
+            dbt_cloud_yml.as_ref(),
+            managed_profile_resolver.as_ref(),
+        )
+        .await?;
 
     // Resolve cloud config with precedence: env > dbt_project.yml > dbt_cloud.yml
     let cloud_config = resolve_cloud_config(
@@ -689,9 +670,17 @@ pub async fn load(
         _e = ?store_event_attributes(PhaseExecuted::start_general(ExecutionPhase::LoadProject)),
     )
 )]
-pub async fn load_for_clean(arg: &LoadArgs) -> FsResult<DbtState> {
+pub async fn load_for_clean(
+    arg: &LoadArgs,
+    managed_profile_resolver: Arc<dyn ManagedProfileResolver>,
+) -> FsResult<DbtState> {
     let (simplified_dbt_project, dbt_profile, vars_from_file) =
-        load_simplified_project_and_profiles(arg).await?;
+        load_simplified_project_and_profiles(
+            arg,
+            load_dbt_cloud_yml_silently().as_ref(),
+            managed_profile_resolver.as_ref(),
+        )
+        .await?;
 
     let original_cli_vars = arg.vars.clone();
     let arg = LoadArgs {
@@ -843,8 +832,46 @@ fn deep_merge_yaml(base: &mut dbt_yaml::Value, overlay: &dbt_yaml::Value) {
     }
 }
 
+/// Parses `dbt_cloud.yml`, if it exists. A malformed one is ignored with a warning.
+pub fn load_dbt_cloud_yml() -> Option<DbtCloudConfig> {
+    match dbt_cloud_config::get_cloud_project_path() {
+        Ok(path) => match dbt_cloud_config::parse_cloud_config(&path) {
+            Ok(config) => config,
+            Err(e) => {
+                emit_warn_log_message(
+                    ErrorCode::InvalidConfig,
+                    format!(
+                        "Ignoring dbt_cloud.yml: {}. Cloud credentials will not be available.",
+                        e
+                    ),
+                );
+                None
+            }
+        },
+        Err(e) => {
+            emit_warn_log_message(
+                ErrorCode::InvalidConfig,
+                format!(
+                    "Could not determine dbt_cloud.yml path: {}. Cloud credentials will not be available.",
+                    e
+                ),
+            );
+            None
+        }
+    }
+}
+
+/// Like [`load_dbt_cloud_yml`], but a missing or malformed file gives `None`
+/// without a warning.
+pub fn load_dbt_cloud_yml_silently() -> Option<DbtCloudConfig> {
+    let path = dbt_cloud_config::get_cloud_project_path().ok()?;
+    dbt_cloud_config::parse_cloud_config(&path).ok().flatten()
+}
+
 pub async fn load_simplified_project_and_profiles(
     arg: &LoadArgs,
+    dbt_cloud_yml: Option<&DbtCloudConfig>,
+    managed_profile_resolver: &dyn ManagedProfileResolver,
 ) -> FsResult<(
     DbtProjectSimplified,
     DbtProfile,
@@ -914,7 +941,13 @@ pub async fn load_simplified_project_and_profiles(
         );
     }
 
-    let dbt_profile = load_profiles(arg, &simplified_dbt_project)?;
+    let dbt_profile = load_profiles_with_managed_resolver(
+        arg,
+        &simplified_dbt_project,
+        dbt_cloud_yml,
+        managed_profile_resolver,
+    )
+    .await?;
 
     Ok((simplified_dbt_project, dbt_profile, vars_from_file))
 }

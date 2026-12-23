@@ -399,14 +399,26 @@ fn has_installed_driver(dir: &Path, backend: Backend) -> bool {
         })
 }
 
+pub enum DriverOrigin {
+    /// Loaded earlier in this process (`LOADED_ADBC_DRIVERS`).
+    AlreadyLoaded,
+    /// Downloaded from the CDN by this load.
+    Downloaded,
+    /// Found in a CDN cache directory, downloaded or bundled before.
+    CdnCache,
+    /// Found by library name (System, Bundled, bridge).
+    LibraryName,
+}
+
 /// All loaded ADBC drivers are cached in `LOADED_ADBC_DRIVERS`, no matter the loading strategy used.
 static LOADED_ADBC_DRIVERS: LazyLock<
     parking_lot::RwLock<HashMap<AdbcDriverKey, Result<ManagedAdbcDriver>>>,
 > = LazyLock::new(|| parking_lot::RwLock::new(HashMap::new()));
 
-pub(crate) struct AdbcDriver {
+pub struct AdbcDriver {
     backend: Backend,
-    driver: ManagedAdbcDriver,
+    pub origin: DriverOrigin,
+    managed_driver: ManagedAdbcDriver,
 }
 
 impl AdbcDriver {
@@ -425,40 +437,57 @@ impl AdbcDriver {
             load_strategy = LoadStrategy::System(None);
         }
         Self::try_load_driver(backend, adbc_version, load_strategy)
-            .map(|driver| Self { backend, driver })
     }
 
     fn try_load_driver(
         backend: Backend,
         adbc_version: AdbcVersion,
         load_strategy: LoadStrategy,
-    ) -> Result<ManagedAdbcDriver> {
+    ) -> Result<AdbcDriver> {
         let key = AdbcDriverKey {
             backend,
             adbc_version,
             load_strategy: mem::discriminant(&load_strategy),
         };
         let cache = LOADED_ADBC_DRIVERS.upgradable_read();
-        if let Some(driver) = cache.get(&key) {
-            return driver.clone();
+        if let Some(managed_driver) = cache.get(&key) {
+            let managed_driver = managed_driver.clone()?;
+            return Ok(AdbcDriver {
+                backend,
+                origin: DriverOrigin::AlreadyLoaded,
+                managed_driver,
+            });
         }
         // Upgrade the lock for writes before the driver is loaded. This also prevents
         // multiple threads from calling non-thread-safe OS functions used to load the driver.
         let mut cache = RwLockUpgradableReadGuard::upgrade(cache);
         // check again after exclusive lock
-        if let Some(driver) = cache.get(&key) {
-            return driver.clone();
+        if let Some(managed_driver) = cache.get(&key) {
+            let managed_driver = managed_driver.clone()?;
+            return Ok(AdbcDriver {
+                backend,
+                origin: DriverOrigin::AlreadyLoaded,
+                managed_driver,
+            });
         }
-        let driver = Self::try_load_driver_internal(backend, adbc_version, load_strategy);
-        cache.insert(key, driver.clone());
-        driver
+        match Self::try_load_driver_internal(backend, adbc_version, load_strategy) {
+            Ok(driver) => {
+                let managed_driver = driver.managed_driver.clone();
+                cache.insert(key, Ok(managed_driver));
+                Ok(driver)
+            }
+            Err(err) => {
+                cache.insert(key, Err(err.clone()));
+                Err(err)
+            }
+        }
     }
 
     fn try_load_driver_internal(
         backend: Backend,
         adbc_version: AdbcVersion,
         load_strategy: LoadStrategy,
-    ) -> Result<ManagedAdbcDriver> {
+    ) -> Result<AdbcDriver> {
         use Backend::*;
         use LoadStrategy::*;
         let final_strategy = match (load_strategy, backend) {
@@ -564,7 +593,7 @@ Second error:\n\
         name: &str,
         load_flags: u32,
         adbc_version: AdbcVersion,
-    ) -> Result<ManagedAdbcDriver> {
+    ) -> Result<AdbcDriver> {
         let entrypoint = backend.adbc_driver_entrypoint();
         let mut additional_search_paths: Vec<PathBuf> = Vec::new();
         // Climb up the directory tree and choose the first lib/dbt/ directory we can
@@ -579,21 +608,26 @@ Second error:\n\
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         additional_search_paths.push(PathBuf::from("/opt/homebrew/lib"));
 
-        ManagedAdbcDriver::load_from_name(
+        let managed_driver = ManagedAdbcDriver::load_from_name(
             backend,
             name,
             entrypoint,
             adbc_version,
             load_flags,
             Some(additional_search_paths),
-        )
+        )?;
+        Ok(AdbcDriver {
+            backend,
+            origin: DriverOrigin::LibraryName,
+            managed_driver,
+        })
     }
 
     /// Load the driver using the [LoadStrategy::CdnCache] strategy.
     fn try_load_driver_through_cdn_cache(
         backend: Backend,
         adbc_version: AdbcVersion,
-    ) -> Result<ManagedAdbcDriver> {
+    ) -> Result<AdbcDriver> {
         // OS cache directory. The only cache directory drivers are ever installed to.
         static OS_CACHE_DIR: LazyLock<Option<PathBuf>> = LazyLock::new(dirs::cache_dir);
         // Cache directories searched, in order, by [LoadStrategy::CdnCache].
@@ -616,8 +650,12 @@ Second error:\n\
 
         let cache_dirs = DRIVER_CACHE_DIRS.iter().filter_map(|dir| dir.as_deref());
         for cache_dir in cache_dirs {
-            if let Ok(driver) = load_from_cache_dir(cache_dir) {
-                return Ok(driver);
+            if let Ok(managed_driver) = load_from_cache_dir(cache_dir) {
+                return Ok(AdbcDriver {
+                    backend,
+                    origin: DriverOrigin::CdnCache,
+                    managed_driver,
+                });
             }
         }
 
@@ -628,14 +666,19 @@ Second error:\n\
         let http_agent = build_http_agent();
         install::install_driver_internal(&http_agent, backend_name, triplet, Some(os_cache_dir))
             .map_err(|e| Error::with_message_and_status(e.to_string(), Status::IO))?;
-        load_from_cache_dir(os_cache_dir)
+        let managed_driver = load_from_cache_dir(os_cache_dir)?;
+        Ok(AdbcDriver {
+            backend,
+            origin: DriverOrigin::Downloaded,
+            managed_driver,
+        })
     }
 
     /// Load the driver virtually using the [LoadStrategy::Remote] strategy.
     fn prepare_for_bridge_driver(
         backend: Backend,
         adbc_version: AdbcVersion,
-    ) -> Result<ManagedAdbcDriver> {
+    ) -> Result<AdbcDriver> {
         let mut additional_search_paths: Vec<PathBuf> = Vec::new();
         if let Some(libs_dir) = adbc_libs_directory() {
             additional_search_paths.push(libs_dir.clone());
@@ -643,14 +686,19 @@ Second error:\n\
                 | LOAD_FLAG_SEARCH_USER
                 | LOAD_FLAG_SEARCH_SYSTEM
                 | LOAD_FLAG_ALLOW_RELATIVE_PATHS;
-            return ManagedAdbcDriver::load_from_name(
+            let managed_driver = ManagedAdbcDriver::load_from_name(
                 backend,
                 "adbc_driver_bridge",
                 None, // entrypoint
                 adbc_version,
                 load_flags,
                 Some(additional_search_paths),
-            );
+            )?;
+            return Ok(AdbcDriver {
+                backend,
+                origin: DriverOrigin::LibraryName,
+                managed_driver,
+            });
         }
 
         Err(Error::with_message_and_status(
@@ -665,7 +713,7 @@ be found."
 
 impl Driver for AdbcDriver {
     fn new_database(&mut self) -> Result<Box<dyn Database>> {
-        let managed_database = self.driver.new_database()?;
+        let managed_database = self.managed_driver.new_database()?;
         let database = AdbcDatabase::new(self.backend, managed_database);
         Ok(Box::new(database))
     }
@@ -674,7 +722,7 @@ impl Driver for AdbcDriver {
         &mut self,
         opts: Vec<(OptionDatabase, OptionValue)>,
     ) -> Result<Box<dyn Database>> {
-        let managed_database = self.driver.new_database_with_opts(opts)?;
+        let managed_database = self.managed_driver.new_database_with_opts(opts)?;
         let database = AdbcDatabase::new(self.backend, managed_database);
         Ok(Box::new(database))
     }

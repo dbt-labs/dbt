@@ -51,8 +51,9 @@ members = [
   "crates/dbt-metadata",
   "crates/dbt-metadata-parquet",
   "crates/dbt-profile",
-  "crates/dbt-python-core",
-  "crates/dbt-sa-python",
+  "crates/dbt-python-interpreter",
+  "crates/dbt-wheel-core",
+  "crates/dbt-wheel-oss",
   "crates/dbt-state",
   "crates/dbt-schemas",
   "crates/dbt-schemas-core",
@@ -65,6 +66,7 @@ members = [
 
   "crates/dbt-adapter",
   "crates/dbt-adapter-engine",
+  "crates/dbt-adapter-init",
   "crates/dbt-adapter-sql",
   "crates/dbt-sql-base",
   "crates/dbt-jinja-utils",
@@ -144,10 +146,10 @@ ring = { git = "https://github.com/sdf-labs/ring.git", rev = "3c35ce0b7e1bd9fe83
 # However, note that we declare dependencies in our crates with the same version
 # numbers as crates.io / the upstream repository.
 # See https://doc.rust-lang.org/cargo/reference/overriding-dependencies.html#the-patch-section
-datafusion-common = { git = "https://github.com/sdf-labs/datafusion", rev = "78ad604c76ab205ae6c410f1f8403e853446bd13" } # @ sdf/53_1
-datafusion-expr = { git = "https://github.com/sdf-labs/datafusion", rev = "78ad604c76ab205ae6c410f1f8403e853446bd13" } # @ sdf/53_1
-datafusion = { git = "https://github.com/sdf-labs/datafusion", rev = "78ad604c76ab205ae6c410f1f8403e853446bd13" } # @ sdf/53_1
-datafusion-catalog = { git = "https://github.com/sdf-labs/datafusion", rev = "78ad604c76ab205ae6c410f1f8403e853446bd13" } # @ sdf/53_1
+datafusion-common = { git = "https://github.com/sdf-labs/datafusion", rev = "1018bbbf3d4c5d18efa3f5cd75f0aaea21f94430" } # @ out-of-line-replace-items (sdf-labs/datafusion#150)
+datafusion-expr = { git = "https://github.com/sdf-labs/datafusion", rev = "1018bbbf3d4c5d18efa3f5cd75f0aaea21f94430" } # @ out-of-line-replace-items (sdf-labs/datafusion#150)
+datafusion = { git = "https://github.com/sdf-labs/datafusion", rev = "1018bbbf3d4c5d18efa3f5cd75f0aaea21f94430" } # @ out-of-line-replace-items (sdf-labs/datafusion#150)
+datafusion-catalog = { git = "https://github.com/sdf-labs/datafusion", rev = "1018bbbf3d4c5d18efa3f5cd75f0aaea21f94430" } # @ out-of-line-replace-items (sdf-labs/datafusion#150)
 
 
 # sqlparser
@@ -248,6 +250,7 @@ z3 = { version = "0.25.0", features = ["gh-release"] }
 dbt-adapter = { path = "crates/dbt-adapter" }
 dbt-adapter-core = { path = "crates/dbt-adapter-core" }
 dbt-adapter-engine = { path = "crates/dbt-adapter-engine" }
+dbt-adapter-init = { path = "crates/dbt-adapter-init" }
 dbt-adapter-sql = { path = "crates/dbt-adapter-sql" }
 dbt-agate = { path = "crates/dbt-agate" }
 dbt-auth = { path = "crates/dbt-auth" }
@@ -301,11 +304,12 @@ dbt-proc-macros = { path = "crates/dbt-proc-macros" }
 dbt-profile = { path = "crates/dbt-profile" }
 dbt-profile-schemas = { path = "crates/dbt-profile-schemas" }
 dbt-pse = { path = "crates/dbt-pse" }
-dbt-python-core = { path = "crates/dbt-python-core" }
+dbt-python-interpreter = { path = "crates/dbt-python-interpreter" }
 dbt-runtime = { path = "crates/dbt-runtime" }
 dbt-runtime-macros = { path = "crates/dbt-runtime-macros" }
 dbt-scheduler = { path = "crates/dbt-scheduler" }
 dbt-state = { path = "crates/dbt-state" }
+dbt-wheel-core = { path = "crates/dbt-wheel-core" }
 
 dbt-metadata = { path = "crates/dbt-metadata" }
 dbt-metadata-parquet = { path = "crates/dbt-metadata-parquet" }
@@ -369,6 +373,7 @@ dbt-yaml = { version = "0.9.7", features = [
 erased-serde = "0.4.9"
 rmp-serde = "1.3.0"
 serde = { version = "1.0.147", default-features = false, features = ["derive"] }
+serde_ignored = "0.1.14"
 serde_json = "1.0.133"
 serde_repr = "0.1.20"
 serde_with = "3.12.0"
@@ -435,10 +440,12 @@ dbt-artifact-download = { path = "crates/dbt-artifact-download" }
 dbt-tracked-stmt = { path = "crates/dbt-tracked-stmt" }
 
 # antlr for frontend
-dbt-antlr4 = { version = "2.0.3", features = [
+dbt-antlr-codegen = { version = "0.18.0", default-features = false, features = [
+  "generator",
+] }
+dbt-antlr-runtime = { version = "0.18.0", features = [
   "arena-allocation-limit",
-  "recursion-limit",
-  "stacker",
+  "deep-recursion",
 ] }
 
 # datafusion

@@ -1,5 +1,4 @@
 use crate::adapter::adapter_impl::AdapterImpl;
-use crate::errors::{AdapterError, AdapterErrorKind, AdapterResult, AsyncAdapterResult};
 use crate::macro_exec::execute_macro;
 use crate::relation::{RelationObject, create_relation, do_create_relation};
 use crate::sql_types::{SdfSchema, arrow_schema_to_sdf_schema};
@@ -10,6 +9,9 @@ use crate::time_machine::{
     with_time_machine_metadata_wrapper,
 };
 use crate::{AdapterEngine, metadata::*};
+use dbt_adapter_engine::error::{
+    AdapterError, AdapterErrorKind, AdapterResult, AsyncAdapterResult,
+};
 
 use arrow::array::RecordBatch;
 use dbt_adapter_core::ExecutionPhase;
@@ -517,18 +519,18 @@ pub trait MetadataAdapter: Send + Sync {
             for relation in relations {
                 let semantic_fqn = relation.semantic_fqn();
                 let catalog_schema = CatalogAndSchema::from(relation);
-                let Some(schema_relations) = listed.get(&catalog_schema) else {
-                    result.insert(semantic_fqn, false);
-                    continue;
-                };
-
-                let schema_relations = schema_relations.as_ref().map_err(|err| {
-                    Cancellable::Error(AdapterError::new(err.kind(), err.message().to_string()))
-                })?;
-                let exists = schema_relations
-                    .iter()
-                    .any(|candidate| candidate.semantic_fqn() == semantic_fqn);
-                result.insert(semantic_fqn, exists);
+                match listed.get(&catalog_schema) {
+                    None => {
+                        result.insert(semantic_fqn, false);
+                    }
+                    Some(Ok(schema_relations)) => {
+                        let exists = schema_relations
+                            .iter()
+                            .any(|candidate| candidate.semantic_fqn() == semantic_fqn);
+                        result.insert(semantic_fqn, exists);
+                    }
+                    Some(Err(err)) => return Err(Cancellable::Error(err.clone())),
+                }
             }
 
             Ok(result)

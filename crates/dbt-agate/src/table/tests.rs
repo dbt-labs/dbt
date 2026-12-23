@@ -10,7 +10,7 @@ use arrow::csv::reader::ReaderBuilder;
 use arrow::datatypes::{DataType, Field, Int32Type, Schema};
 use arrow::record_batch::RecordBatch;
 use arrow_array::{
-    Array, FixedSizeListArray, Float32Array, ListArray, RecordBatchOptions,
+    Array, FixedSizeListArray, Float32Array, Float64Array, ListArray, RecordBatchOptions,
     builder::{FixedSizeListBuilder, Float32Builder},
 };
 use arrow_schema::Fields;
@@ -130,6 +130,89 @@ fn agate_table_keeps_fixed_size_list_as_single_column() {
     assert_eq!(table.num_columns(), 1);
     assert_eq!(table.num_rows(), 2);
     assert_eq!(table.column_name(0).unwrap(), "embedding");
+}
+
+/// `arrow.uuid` (`FixedSizeBinary(16)`) converts lazily to standard 8-4-4-4-12 UUID text
+/// while preserving the underlying Arrow type, whereas plain `FixedSizeBinary` yields bytes.
+#[test]
+fn agate_table_reads_arrow_uuid_column() {
+    use arrow::array::{FixedSizeBinaryArray, FixedSizeBinaryBuilder, ListBuilder};
+    use arrow_schema::extension::Uuid;
+    use minijinja::value::ValueKind;
+
+    let uuid_a = *uuid::Uuid::from_u128(0x550e8400_e29b_41d4_a716_446655440000).as_bytes();
+    let uuid_b = [0u8; 16];
+
+    let ids = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+        [Some(uuid_a.as_slice()), None, Some(uuid_a.as_slice())].into_iter(),
+        16,
+    )
+    .unwrap();
+    let mut list_builder = ListBuilder::new(FixedSizeBinaryBuilder::new(16)).with_field(
+        Field::new("item", DataType::FixedSizeBinary(16), true).with_extension_type(Uuid),
+    );
+    list_builder.values().append_value(uuid_a).unwrap();
+    list_builder.values().append_value(uuid_b).unwrap();
+    list_builder.append(true);
+    list_builder.append(false);
+    list_builder.values().append_value(uuid_b).unwrap();
+    list_builder.append(true);
+    let id_lists = list_builder.finish();
+
+    let blobs = FixedSizeBinaryArray::try_from_iter(
+        [[0x0au8, 0x0b], [0x00, 0xff], [0x0a, 0x0b]].into_iter(),
+    )
+    .unwrap();
+
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::FixedSizeBinary(16), true).with_extension_type(Uuid),
+        Field::new("tags", id_lists.data_type().clone(), true),
+        Field::new("blob", DataType::FixedSizeBinary(2), true),
+    ]);
+    let batch = Arc::new(
+        RecordBatch::try_new(
+            Arc::new(schema),
+            vec![Arc::new(ids), Arc::new(id_lists), Arc::new(blobs)],
+        )
+        .unwrap(),
+    );
+
+    let table = AgateTable::from_record_batch(batch);
+    assert_eq!(table.original_record_batch().num_columns(), 3);
+    assert_eq!(
+        table.to_record_batch().column(0).data_type(),
+        &DataType::FixedSizeBinary(16)
+    );
+    assert_eq!(table.column_types()[0].type_name(), "Text");
+    assert_eq!(
+        table.cell(0, 0).unwrap(),
+        Value::from("550e8400-e29b-41d4-a716-446655440000")
+    );
+    assert!(table.cell(1, 0).unwrap().is_none());
+    assert_eq!(
+        table.cell(0, 1).unwrap(),
+        Value::from("550e8400-e29b-41d4-a716-446655440000")
+    );
+    assert_eq!(
+        table.cell(0, 2).unwrap(),
+        Value::from("00000000-0000-0000-0000-000000000000")
+    );
+    assert!(table.cell(1, 1).unwrap().is_none());
+    let blob = table.cell(0, 3).unwrap();
+    assert_eq!(blob.kind(), ValueKind::Bytes);
+    assert_eq!(blob.as_bytes(), Some([0x0au8, 0x0b].as_slice()));
+
+    let out = Environment::new()
+        .render_str(
+            "{{ t.columns[0].values_distinct() | list }}|{{ t.columns[0].values_without_nulls_sorted() | list }}|{{ t.join(t, 'id', inner=true).rows[0]['tags.02'] }}",
+            context! { t => table.to_value() },
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        "['550e8400-e29b-41d4-a716-446655440000', None]|['550e8400-e29b-41d4-a716-446655440000', '550e8400-e29b-41d4-a716-446655440000']|550e8400-e29b-41d4-a716-446655440000"
+    );
 }
 
 #[test]
@@ -1394,6 +1477,101 @@ fn test_print_table_keeps_boundary_limits_and_formats_nulls() {
 "
     );
     assert!(!printed.contains("none"));
+}
+
+/// | id | n                       |
+/// | 1  | `n[0]` (a signed zero)  |
+/// | 2  | `n[1]` (the other zero) |
+/// | 3  | 1.0                     |
+fn signed_zero_table(n: ArrayRef) -> AgateTable {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, true),
+        Field::new("n", n.data_type().clone(), true),
+    ]));
+    let id: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
+    AgateTable::from_record_batch(Arc::new(RecordBatch::try_new(schema, vec![id, n]).unwrap()))
+}
+
+fn signed_zero_tables() -> Vec<(bool, AgateTable)> {
+    [(-0.0, 0.0), (0.0, -0.0)]
+        .into_iter()
+        .flat_map(|(first, second): (f64, f64)| {
+            let n64: ArrayRef = Arc::new(Float64Array::from(vec![first, second, 1.0]));
+            let n32: ArrayRef =
+                Arc::new(Float32Array::from(vec![first as f32, second as f32, 1.0]));
+            let negative_first = first.is_sign_negative();
+            [
+                (negative_first, signed_zero_table(n64)),
+                (negative_first, signed_zero_table(n32)),
+            ]
+        })
+        .collect()
+}
+
+fn ids_of(table: &AgateTable) -> Vec<i64> {
+    (0..table.num_rows() as isize)
+        .map(|row| i64::try_from(table.cell(row, 0).unwrap()).unwrap())
+        .collect()
+}
+
+fn as_f64(value: Value) -> f64 {
+    f64::try_from(value).unwrap()
+}
+
+#[test]
+fn test_distinct_treats_signed_zeros_as_one_value() {
+    let env = Environment::new();
+    let state = env.empty_state();
+    for (negative_first, table) in signed_zero_tables() {
+        let table = Value::from_object(table);
+        let distinct = table
+            .call_method(&state, "distinct", &[Value::from("n")], &[])
+            .unwrap();
+        let distinct = distinct.downcast_object::<AgateTable>().unwrap();
+        assert_eq!(ids_of(&distinct), vec![1, 3]);
+        let zero = as_f64(distinct.cell(0, 1).unwrap());
+        assert_eq!(zero.is_sign_negative(), negative_first);
+    }
+}
+
+#[test]
+fn test_values_distinct_treats_signed_zeros_as_one_value() {
+    let env = Environment::new();
+    let state = env.empty_state();
+    for (negative_first, table) in signed_zero_tables() {
+        let n = table.columns().values().get(1).unwrap().clone();
+        let values = n.call_method(&state, "values_distinct", &[], &[]).unwrap();
+        assert_eq!(values.len(), Some(2));
+        let zero = as_f64(values.get_item_by_index(0).unwrap());
+        assert_eq!(
+            zero.to_bits(),
+            if negative_first {
+                (-0.0f64).to_bits()
+            } else {
+                0
+            }
+        );
+        assert_eq!(as_f64(values.get_item_by_index(1).unwrap()), 1.0);
+    }
+}
+
+#[test]
+fn test_group_by_treats_signed_zeros_as_one_value() {
+    let env = Environment::new();
+    let state = env.empty_state();
+    for (negative_first, table) in signed_zero_tables() {
+        let table = Value::from_object(table);
+        let table_set = table
+            .call_method(&state, "group_by", &[Value::from("n")], &[])
+            .unwrap();
+        let keys = table_set.call_method(&state, "keys", &[], &[]).unwrap();
+        assert_eq!(keys.len(), Some(2));
+        let zero = as_f64(keys.get_item_by_index(0).unwrap());
+        assert_eq!(zero.is_sign_negative(), negative_first);
+        let zeros = table_set.try_iter().unwrap().next().unwrap();
+        let zeros = zeros.downcast_object::<AgateTable>().unwrap();
+        assert_eq!(ids_of(&zeros), vec![1, 2]);
+    }
 }
 
 #[test]

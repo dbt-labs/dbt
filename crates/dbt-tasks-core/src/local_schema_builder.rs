@@ -348,16 +348,22 @@ pub fn init_schema_store(
     Ok(store)
 }
 
-/// Gives a schema store that is kept from the compile before this one the YAML
-/// columns of its local nodes, as the project has them now.
+/// Gives a schema store that is kept from the compile before this one the
+/// local nodes of the project as it is now, with their YAML columns.
 ///
 /// [`init_schema_store`] reads them when it makes the store, and a kept store
-/// does not go through it again. Without this, an edit of the columns does not
-/// reach the nodes that read the node.
+/// does not go through it again. Without this, an edit of a properties file
+/// does not reach the nodes that read the node:
 ///
-/// Which nodes are local is fixed when the store is made. A node that gets or
-/// loses `schema_origin: local`, or that is no longer in the project, keeps
-/// the entries it has until the store is made again.
+/// * An edit of the YAML columns of a local node.
+/// * An edit that gives a node `schema_origin: local`, or takes it away.
+///   Without this, the readers keep the schema of the node from before the
+///   edit until the store is made again.
+///
+/// Every node of the project that has `schema_origin: local` is local in the
+/// store after this, with the exceptions that [`init_schema_store`] has: a
+/// node whose relation cannot be made, and a source that has the relation of
+/// a seed in the selection of the store.
 pub fn refresh_local_schemas(
     store: &SchemaStore,
     nodes: &Nodes,
@@ -366,22 +372,33 @@ pub fn refresh_local_schemas(
 ) -> FsResult<()> {
     let type_ops = type_ops_factory.create(adapter_type);
     let mut local_schemas = Vec::new();
-    for (cfqn, unique_id) in store.local_nodes() {
-        let Some(node) = nodes.get_node(unique_id) else {
+    for (unique_id, node) in nodes.iter() {
+        if !node.has_local_schema() {
+            continue;
+        }
+        let Some(cfqn) = create_relation_from_node(adapter_type, node, None)
+            .ok()
+            .and_then(|relation| relation.get_canonical_fqn().ok())
+        else {
             continue;
         };
-        if !node.has_local_schema() {
+        // The schema of the seed is the schema of that relation.
+        let has_relation_of_selected_seed = nodes.sources.contains_key(unique_id)
+            && store
+                .selected_node(&cfqn)
+                .is_some_and(|selected| nodes.seeds.contains_key(selected));
+        if has_relation_of_selected_seed {
             continue;
         }
         local_schemas.push(build_local_schema(
             node,
             nodes,
-            cfqn.clone(),
+            cfqn,
             unique_id,
             type_ops.as_ref(),
         )?);
     }
-    store.refresh_local_schemas(local_schemas);
+    store.set_local_nodes(local_schemas);
     Ok(())
 }
 
@@ -548,6 +565,126 @@ mod tests {
         assert!(maps.local.is_empty());
         assert!(maps.local_schemas.is_empty());
         assert_eq!(ids(&maps.remote_frontier), BTreeSet::from([source]));
+    }
+
+    fn relation_of(nodes: &Nodes, unique_id: &str) -> CanonicalFqn {
+        let node = nodes.get_node(unique_id).expect("the node is in `nodes`");
+        create_relation_from_node(AdapterType::DuckDB, node, None)
+            .unwrap()
+            .get_canonical_fqn()
+            .unwrap()
+    }
+
+    /// The schema store of a run that selects `selected` and reads
+    /// `frontier`.
+    fn store_of(
+        nodes: &Nodes,
+        selected: &[&String],
+        frontier: &[&String],
+        overlapping_sources: &[&String],
+    ) -> (tempfile::TempDir, SchemaStore) {
+        let set = |ids: &[&String]| ids.iter().map(|id| (*id).clone()).collect::<BTreeSet<_>>();
+        let schedule = Schedule {
+            selected_nodes: set(selected),
+            frontier_nodes: set(frontier),
+            overlapping_sources: set(overlapping_sources),
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = init_schema_store(
+            &schedule,
+            nodes,
+            dir.path(),
+            AdapterType::DuckDB,
+            None,
+            &dbt_adapter::sql_types::DefaultTypeOpsFactory,
+        )
+        .unwrap();
+        (dir, store)
+    }
+
+    fn refresh(store: &SchemaStore, nodes: &Nodes) {
+        refresh_local_schemas(
+            store,
+            nodes,
+            AdapterType::DuckDB,
+            &dbt_adapter::sql_types::DefaultTypeOpsFactory,
+        )
+        .unwrap();
+    }
+
+    /// A store that is kept between compiles follows the project. A node
+    /// that got `schema_origin: local` after the store was made answers with
+    /// its YAML columns. A node that lost it does not.
+    #[test]
+    fn refresh_local_schemas_follows_a_node_that_gets_or_loses_schema_origin_local() {
+        let mut nodes = Nodes::default();
+        let model = add_model(&mut nodes, "orders", SqlSchemaOrigin::Analysis);
+        let source = add_source(&mut nodes, "customers", SchemaOrigin::Local);
+        let (_dir, store) = store_of(&nodes, &[&model], &[&source], &[]);
+        let model_relation = relation_of(&nodes, &model);
+        let source_relation = relation_of(&nodes, &source);
+        assert_eq!(store.local_relation_of(&model), None);
+        assert_eq!(
+            store.local_relation_of(&source),
+            Some(source_relation.clone())
+        );
+
+        // The project now has the two origins the other way round.
+        let mut nodes = Nodes::default();
+        add_model(&mut nodes, "orders", SqlSchemaOrigin::Local);
+        add_source(&mut nodes, "customers", SchemaOrigin::Remote);
+        refresh(&store, &nodes);
+
+        assert_eq!(
+            store.local_relation_of(&model),
+            Some(model_relation.clone())
+        );
+        let declared = store.get_schema(&model_relation).expect("the YAML columns");
+        assert_eq!(declared.inner().field(0).name(), "id");
+        assert_eq!(store.local_relation_of(&source), None);
+        assert!(
+            !store.exists(&source_relation),
+            "the YAML columns of the source must be gone"
+        );
+        // The source is a node that the store fetches a schema for.
+        assert_eq!(
+            store.schema_owner(&source_relation),
+            Some(SchemaOwner::Current(source))
+        );
+    }
+
+    /// A local source that has the relation of a seed in the selection is
+    /// not local when the store is made. It is not local after a refresh.
+    #[test]
+    fn refresh_local_schemas_leaves_out_a_source_with_the_relation_of_a_selected_seed() {
+        use dbt_schemas::schemas::DbtSeed;
+        let mut nodes = Nodes::default();
+        let source = add_source(&mut nodes, "customers", SchemaOrigin::Local);
+        let seed = "seed.test.customers".to_string();
+        nodes.seeds.insert(
+            seed.clone(),
+            Arc::new(DbtSeed {
+                __common_attr__: CommonAttributes {
+                    unique_id: seed.clone(),
+                    name: "customers".to_string(),
+                    ..Default::default()
+                },
+                __base_attr__: base("customers", false),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(relation_of(&nodes, &source), relation_of(&nodes, &seed));
+        let (_dir, store) = store_of(&nodes, &[&seed], &[&source], &[&source]);
+        assert_eq!(store.local_relation_of(&source), None);
+
+        refresh(&store, &nodes);
+
+        assert_eq!(store.local_relation_of(&source), None);
+        assert_eq!(
+            store.schema_owner(&relation_of(&nodes, &source)),
+            Some(SchemaOwner::Current(seed))
+        );
     }
 
     #[test]

@@ -16,14 +16,12 @@ pub mod column;
 /// Connection management: the per-worker-thread connection and its guard.
 pub mod connection;
 pub mod engine;
-pub use dbt_adapter_engine::errors;
-pub mod format_ident;
 pub mod formatter;
 pub mod introspective_taint;
 pub use dbt_adapter_engine::load_catalogs;
 pub mod metadata;
-pub mod need_quotes;
-pub(crate) mod python;
+/// Running Python models.
+pub mod python;
 pub mod query_ctx;
 pub mod relation;
 pub mod render_constraint;
@@ -67,7 +65,8 @@ pub use adapter::AdapterImpl;
 pub use adapter::store::{AdapterBuilder, AdapterStore};
 pub use column::{Column, ColumnBuilder};
 pub use dbt_adapter_core::AdapterType;
-pub use errors::AdapterResult;
+pub use dbt_adapter_engine::error;
+pub use dbt_adapter_engine::error::AdapterResult;
 pub use macro_exec::{
     convert_macro_result_to_record_batch, execute_macro_with_package,
     execute_macro_wrapper_with_package,

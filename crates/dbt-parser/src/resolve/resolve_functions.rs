@@ -464,6 +464,8 @@ pub async fn resolve_functions(
                 quoting_ignore_case: false,
                 enabled: model_config.enabled,
                 extended_model: false,
+                has_cross_project_ref: false,
+                has_deferred_ref: false,
                 persist_docs: None,
                 columns: vec![],
                 depends_on,

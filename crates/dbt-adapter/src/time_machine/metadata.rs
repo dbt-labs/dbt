@@ -50,11 +50,11 @@ use dbt_common::cancellation::Cancellable;
 use dbt_schemas::schemas::common::ResolvedQuoting;
 use dbt_schemas::schemas::relations::base::BaseRelation;
 
-use crate::errors::{AdapterError, AdapterErrorKind, AdapterResult};
 use crate::metadata::{
     CatalogAndSchema, FreshnessOverride, MetadataFreshness, RelationSchemaPair, RelationVec, UDF,
 };
 use crate::relation::do_create_relation;
+use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind, AdapterResult};
 
 use super::event::{CatalogSchema, CatalogSchemas, MetadataCallArgs};
 use super::{global_recorder, global_replayer};

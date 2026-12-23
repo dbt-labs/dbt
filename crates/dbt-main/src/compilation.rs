@@ -28,7 +28,7 @@ use dbt_compilation::{
     core::{AdapterConnectionMode, DbtLoadedProject},
     schema_hydration::SchemaHydrationState,
 };
-use dbt_dag::{deps_mgmt::reverse, schedule::Schedule};
+use dbt_dag::schedule::Schedule;
 use dbt_defer::DeferState;
 use dbt_features::feature_stack::FeatureStack;
 use dbt_features::index::write_metadata_parquet;
@@ -266,6 +266,7 @@ impl<'a> CompilationPhasesExecutor<'a> {
             &self.token,
             feature_stack.loader.hooks.clone(),
             feature_stack.loader.private_package_resolver.clone(),
+            feature_stack.loader.managed_profile_resolver.clone(),
             feature_stack.jinja.factory.clone(),
         )
         .await?;
@@ -1645,8 +1646,8 @@ impl DbtProjectCompilation {
                 ));
             }
 
-            // The store read the YAML columns of the local nodes when it was
-            // made. Give it the ones of the project as it is now.
+            // The store read which nodes are local, and their YAML columns,
+            // when it was made. Give it the ones of the project as it is now.
             refresh_local_schemas(
                 &store,
                 &self.resolved_state.nodes,
@@ -1904,7 +1905,6 @@ impl DbtProjectCompilation {
             } else {
                 AdapterConnectionMode::AllowRemote
             },
-            arg.command.executes_node_sql(),
         )?;
         let run_adapter_override = arg
             .adapter_override
@@ -1921,24 +1921,6 @@ impl DbtProjectCompilation {
             .transpose()?;
         let adapter_store = Arc::new(adapter_store.with_run_adapter_override(run_adapter_override));
         let adapter = adapter_store.run_adapter()?;
-        token.check_cancellation()?;
-
-        if adapter.engine().has_query_cache() {
-            let reverse_deps =
-                // This is only true for the LSP currently.
-                // The reason why is because the LSP
-                // needs to have context of the entire project
-                // even when it schedules a select few nodes.
-                // This effectively gives context of the entire project.
-                if self.loaded_project().config().use_resolver_state_deps {
-                    self.resolved_state().create_reverse_deps()
-                } else {
-                    reverse(&schedule.deps)
-                };
-            adapter
-                .engine()
-                .set_query_cache_reverse_deps(reverse_deps)?;
-        }
         token.check_cancellation()?;
 
         // FEATURES: render
@@ -2053,6 +2035,12 @@ impl DbtProjectCompilation {
             )
             .await?;
 
+        // Deferral is final here, so each node can record which of its upstream nodes come from
+        // an upstream project or from the deferred state.
+        resolved_state
+            .nodes
+            .set_upstream_ref_flags(defer_state.deferred_unique_ids.values());
+
         // Step 5: Fixup resolved state to store the defer nodes. Node resolver also gets fixed-up too.
         if let Some(nodes) = defer_state.defer_nodes {
             dbt_defer::set_defer_context_on_resolver(
@@ -2129,7 +2117,7 @@ impl DbtProjectCompilation {
         // FEATURES: cmd_source_freshness on_run_hooks artifact_output
         let sources_only = arg.command.is_sources_only_freshness();
         let freshness_results = if arg.command.is_freshness_command() {
-            run_freshness_command(
+            let result = run_freshness_command(
                 arg,
                 &jinja_env,
                 &resolved_state,
@@ -2139,7 +2127,16 @@ impl DbtProjectCompilation {
                 artifacts_sink,
                 sources_only,
             )
-            .await?
+            .await;
+            // The freshness checkpoint exits even on success, before the task
+            // runner can close the client. Keep it open if execution continues.
+            if result.is_err()
+                && !token.is_cancelled()
+                && let Some(client) = &sidecar_client
+            {
+                let _ = client.shutdown();
+            }
+            result?
         } else {
             freshness_results
         };
@@ -2793,8 +2790,6 @@ async fn write_catalog(
         } else {
             AdapterConnectionMode::AllowRemote
         },
-        // No node is rendered with this adapter.
-        true,
     )?;
     let mut jinja_env = Arc::unwrap_or_clone(jinja_env.clone());
     configure_compile_and_run_jinja_environment(&mut jinja_env, adapter.clone());

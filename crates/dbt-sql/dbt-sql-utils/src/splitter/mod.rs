@@ -1,4 +1,4 @@
-use dbt_antlr4::{
+use dbt_antlr_runtime::{
     Arena, InputStream,
     char_stream::{CharStream, InputData as _},
     int_stream::{self, IntStream},
@@ -54,33 +54,13 @@ fn do_sql_find_statement_delimiters<'input, 'arena>(
 
     // Databricks SQL scripting (`BEGIN ... END`) is a single statement that
     // contains semicolons, so we must not split on those.
-    //
-    // The Databricks lexer only recognises upper-case keywords, so lower-case
-    // `begin` arrives as single characters (outside of strings and comments,
-    // every character is its own token). Rebuild words by joining adjacent
-    // word characters first.
     let block_depths: Vec<usize> = if matches!(dialect, Dialect::Databricks) {
-        let mut words: Vec<String> = vec![];
-        let mut token_word = vec![];
-        let mut prev_stop = None;
-        for token in token_stream.iter().filter(|token| token.get_channel() == 0) {
-            let text = token.get_text().to_ascii_uppercase();
-            let is_word_char = |c: char| c.is_ascii_alphanumeric() || c == '_';
-            // Token indexes are `isize`, so `start - 1` is -1 (no match) for
-            // the first token and cannot underflow.
-            let continues_word = text.chars().all(is_word_char)
-                && prev_stop == Some(token.get_start_index() - 1)
-                && words.last().is_some_and(|w| w.chars().all(is_word_char));
-            if continues_word {
-                words.last_mut().unwrap().push_str(&text);
-            } else {
-                words.push(text);
-            }
-            token_word.push(words.len() - 1);
-            prev_stop = Some(token.get_stop_index());
-        }
-        let word_depths = compound_block_depths(&words);
-        token_word.iter().map(|&w| word_depths[w]).collect()
+        let words = token_stream
+            .iter()
+            .filter(|token| token.get_channel() == 0)
+            .map(|token| token.get_text().to_ascii_uppercase())
+            .collect::<Vec<_>>();
+        compound_block_depths(&words)
     } else {
         vec![]
     };
@@ -447,15 +427,14 @@ fn do_sql_split_statements(input: &str, dialect: Option<Dialect>) -> Vec<&str> {
 ///
 /// Falls back to the Trino lexer if the dialect is not fully supported yet.
 pub fn is_empty_or_comment_only(statement: &str, dialect: Dialect) -> bool {
-    use super::CaseInsensitiveInputStream;
     use Dialect::*;
-    use dbt_antlr4::{TokenSource, int_stream::EOF};
+    use dbt_antlr_runtime::{TokenSource, int_stream::EOF};
 
     let trimmed = statement.trim();
     if trimmed.is_empty() {
         return true;
     }
-    let input_stream = CaseInsensitiveInputStream::new(trimmed);
+    let input_stream = InputStream::new(trimmed);
 
     // Use the same macro pattern as do_sql_find_statement_delimiters
     macro_rules! dialect_dispatch {

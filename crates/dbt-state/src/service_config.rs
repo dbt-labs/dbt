@@ -301,7 +301,7 @@ impl RunCacheServiceConfig {
         })
     }
 
-    fn from_env_getter_and_cloud_config<F>(
+    pub(crate) fn from_env_getter_and_cloud_config<F>(
         get_env: F,
         cloud_config: Option<&ResolvedCloudConfig>,
     ) -> Result<Self, RunCacheServiceConfigError>

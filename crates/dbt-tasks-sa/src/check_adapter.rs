@@ -32,6 +32,7 @@ use std::sync::Arc;
 use arrow::record_batch::RecordBatch;
 use dbt_adapter::adapter::Adapter;
 use dbt_adapter::adapter::adapter_factory::{AdapterFactory, DefaultAdapterFactory};
+use dbt_adapter::config::AdapterConfig;
 use dbt_adapter::sql_types::DefaultTypeOpsFactory;
 use dbt_adapter_core::AdapterType;
 use dbt_common::cancellation::CancellationToken;
@@ -63,7 +64,7 @@ pub fn in_memory_duckdb_adapter(
     let adapter = DefaultAdapterFactory
         .create_adapter(
             AdapterType::DuckDB,
-            config,
+            AdapterConfig::new(config),
             Arc::new(DefaultTypeOpsFactory),
             None,
             BTreeMap::new(),
@@ -296,6 +297,7 @@ pub fn query_index(adapter: &Adapter, sql: &str) -> Result<Vec<RecordBatch>, Str
 #[cfg(test)]
 mod tests {
     use dbt_adapter::adapter::adapter_factory::{AdapterFactory, DefaultAdapterFactory};
+    use dbt_adapter::config::AdapterConfig;
     use dbt_adapter::sql_types::DefaultTypeOpsFactory;
     use dbt_adapter_core::AdapterType;
     use dbt_common::cancellation::never_cancels;
@@ -317,7 +319,7 @@ mod tests {
         DefaultAdapterFactory
             .create_adapter(
                 AdapterType::DuckDB,
-                config,
+                AdapterConfig::new(config),
                 Arc::new(DefaultTypeOpsFactory),
                 None,
                 BTreeMap::new(),

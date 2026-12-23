@@ -967,7 +967,7 @@ fn test_check_schema_exists_tolerates_none_database() {
 
 /// A statement that fails after `BEGIN` leaves the session's transaction state unknown, so the
 /// connection must be discarded instead of being parked in the thread-local for the next node.
-mod execute_inner_txn {
+mod stmt_txn {
     use std::cell::RefCell;
     use std::collections::{BTreeMap, VecDeque};
     use std::sync::{Arc, Mutex};
@@ -979,6 +979,9 @@ mod execute_inner_txn {
     use arrow_array::{Int64Array, RecordBatch, RecordBatchIterator, RecordBatchReader};
     use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
     use dbt_adapter_core::AdapterType;
+    use dbt_adbc::bigquery::{
+        ERROR_DETAIL_JOB_CREATION_TIMEOUT_JOB_ID, QUERY_JOB_CREATION_TIMEOUT, QUERY_JOB_ID,
+    };
     use dbt_adbc::{Connection, QueryCtx, Statement};
     use dbt_auth::auth_for_backend;
     use dbt_common::cancellation::CancellationToken;
@@ -1003,7 +1006,7 @@ mod execute_inner_txn {
         open_transaction, tlocal_slot_occupied,
     };
     use crate::engine::query_comment::QueryCommentConfig;
-    use crate::engine::{AdapterEngine, AdbcEngine, execute_query_with_retry};
+    use crate::engine::{AdapterEngine, AdbcEngine, CloudProjectIds, execute_query_with_retry};
     use crate::sql_types::DefaultTypeOps;
     use crate::stmt_splitter::DefaultStmtSplitter;
     use dbt_schemas::schemas::relations::SNOWFLAKE_RESOLVED_QUOTING;
@@ -1045,6 +1048,7 @@ mod execute_inner_txn {
         FailVendorCode(i32),
         /// The statement is accepted but reading its result fails.
         StreamFail,
+        JobCreationTimeout,
         /// `execute_update` reports this many affected rows.
         Rows(i64),
     }
@@ -1053,6 +1057,7 @@ mod execute_inner_txn {
     struct Session {
         /// The SQL received and the safe points marked, in order.
         executed: Vec<String>,
+        options: Vec<Vec<(String, OptionValue)>>,
         /// How many statements the connection made.
         statements: usize,
         execute_update_calls: usize,
@@ -1111,12 +1116,14 @@ mod execute_inner_txn {
     struct ScriptedStatement {
         session: Arc<Mutex<Session>>,
         sql: String,
+        options: Vec<(String, OptionValue)>,
     }
 
     impl Statement for ScriptedStatement {
         fn execute<'a>(&'a mut self) -> Result<Box<dyn RecordBatchReader + Send + 'a>> {
             let mut session = self.session.lock().unwrap();
             session.executed.push(self.sql.clone());
+            session.options.push(std::mem::take(&mut self.options));
             if let Some(message) = failure_message(&self.sql) {
                 return Err(Error::with_message_and_status(message, Status::IO));
             }
@@ -1149,6 +1156,15 @@ mod execute_inner_txn {
                 Step::Fail(sqlstate) => Err(scripted_error(sqlstate)),
                 Step::FailVendorCode(code) => Err(vendor_code_error(code)),
                 Step::StreamFail => Ok(Box::new(FailingReader(schema))),
+                Step::JobCreationTimeout => {
+                    let mut err =
+                        Error::with_message_and_status("job creation timed out", Status::Timeout);
+                    err.details = Some(vec![(
+                        ERROR_DETAIL_JOB_CREATION_TIMEOUT_JOB_ID.to_string(),
+                        b"adbc-1".to_vec(),
+                    )]);
+                    Err(err)
+                }
             }
         }
 
@@ -1157,7 +1173,10 @@ mod execute_inner_txn {
             Ok(())
         }
 
-        fn set_option(&mut self, _key: OptionStatement, _value: OptionValue) -> Result<()> {
+        fn set_option(&mut self, key: OptionStatement, value: OptionValue) -> Result<()> {
+            if let OptionStatement::Other(key) = key {
+                self.options.push((key, value));
+            }
             Ok(())
         }
 
@@ -1211,11 +1230,19 @@ mod execute_inner_txn {
     }
 
     impl Connection for ScriptedConnection {
+        fn get_option_bytes(&self, _key: OptionConnection) -> Result<Vec<u8>> {
+            Err(Error::with_message_and_status(
+                "no connection options",
+                Status::NotImplemented,
+            ))
+        }
+
         fn new_statement(&mut self) -> Result<Box<dyn Statement>> {
             self.0.lock().unwrap().statements += 1;
             Ok(Box::new(ScriptedStatement {
                 session: Arc::clone(&self.0),
                 sql: String::new(),
+                options: Vec::new(),
             }))
         }
 
@@ -1275,7 +1302,6 @@ mod execute_inner_txn {
 
     fn snowflake_engine_with(bridge: bool) -> Arc<dyn AdapterEngine> {
         let config = Mapping::from_iter([
-            ("use_dbt_cloud_credentials".into(), bridge.into()),
             ("user".into(), "U".into()),
             ("password".into(), "P".into()),
             ("account".into(), "A".into()),
@@ -1288,7 +1314,7 @@ mod execute_inner_txn {
         Arc::new(AdbcEngine::new(
             adapter_type,
             auth_for_backend(backend_of(adapter_type)).into(),
-            AdapterConfig::new(config),
+            AdapterConfig::new(config).with_remote_credentials(bridge),
             SNOWFLAKE_RESOLVED_QUOTING,
             QueryCommentConfig::from_query_comment(None, adapter_type, false, None),
             Arc::new(DefaultTypeOps::new(adapter_type)),
@@ -1296,18 +1322,18 @@ mod execute_inner_txn {
             Arc::new(RelationCache::default()),
             BTreeMap::new(),
             None,
-            None,
+            CloudProjectIds::default(),
         ))
     }
 
-    /// Runs `sql` through `execute_inner` on a fresh [`ScriptedConnection`] and returns the result
+    /// Runs `sql` through a [`Stmt`](crate::engine::stmt::Stmt) on a fresh [`ScriptedConnection`] and returns the result
     /// together with the connection's final state.
     fn run(sql: &str) -> (AdapterResult<()>, Session) {
         let (result, session) = run_for_response(sql);
         (result.map(|_| ()), session)
     }
 
-    /// Like [`run`], but keeps the response and table `execute_inner` built.
+    /// Like [`run`], but keeps the response and table the [`Stmt`](crate::engine::stmt::Stmt) built.
     fn run_for_response(sql: &str) -> (AdapterResult<(AdapterResponse, AgateTable)>, Session) {
         run_on(snowflake_engine(), sql)
     }
@@ -1335,18 +1361,11 @@ mod execute_inner_txn {
             AdapterType::Snowflake,
             Box::new(ScriptedConnection(Arc::clone(&session))),
         );
-        let result = adapter.execute_inner(
-            engine,
-            None,
-            &mut conn,
-            &QueryCtx::new("test"),
-            sql,
-            true,
-            false,
-            None,
-            None,
-            CancellationToken::never_cancels(),
-        );
+        let ctx = QueryCtx::new("test");
+        let result = adapter
+            .stmt(Arc::clone(&engine), None, &mut conn, &ctx, sql)
+            .auto_begin(true)
+            .run(CancellationToken::never_cancels());
         drop(conn);
         let mut session = std::mem::take(&mut *session.lock().unwrap());
         session.discarded = !tlocal_slot_occupied();
@@ -1522,6 +1541,55 @@ mod execute_inner_txn {
     }
 
     #[test]
+    fn bigquery_resends_a_timed_out_job_submission_with_its_job_id_and_the_same_timeout() {
+        let engine = engine_with(AdapterType::Bigquery, false, &[]);
+        let adapter = AdapterImpl::new(Arc::clone(&engine), None);
+        let session = Arc::new(Mutex::new(Session {
+            script: [Step::JobCreationTimeout, Step::Ok].into(),
+            ..Session::default()
+        }));
+        drop_thread_local_connection();
+        let mut conn = ConnectionGuard::new(
+            AdapterType::Bigquery,
+            Box::new(ScriptedConnection(Arc::clone(&session))),
+        );
+        let timeout = 60_000;
+        let ctx = QueryCtx::new("test");
+        let result = adapter
+            .stmt(engine, None, &mut conn, &ctx, "select 1")
+            .options(vec![(
+                QUERY_JOB_CREATION_TIMEOUT.to_string(),
+                OptionValue::Int(timeout),
+            )])
+            .run(CancellationToken::never_cancels());
+        drop(conn);
+
+        assert!(
+            result.is_ok(),
+            "{:?}",
+            result.err().map(|e| e.message().to_string())
+        );
+        let session = session.lock().unwrap();
+        let job_creation_timeout = |options: &[(String, OptionValue)]| {
+            options.iter().find_map(|(key, value)| match value {
+                OptionValue::Int(timeout) if key == QUERY_JOB_CREATION_TIMEOUT => Some(*timeout),
+                _ => None,
+            })
+        };
+        let job_id = |options: &[(String, OptionValue)]| {
+            options.iter().find_map(|(key, value)| match value {
+                OptionValue::String(job_id) if key == QUERY_JOB_ID => Some(job_id.clone()),
+                _ => None,
+            })
+        };
+        assert_eq!(session.executed, ["select 1", "select 1"]);
+        assert_eq!(job_id(&session.options[0]), None);
+        assert_eq!(job_creation_timeout(&session.options[0]), Some(timeout));
+        assert_eq!(job_id(&session.options[1]).as_deref(), Some("adbc-1"));
+        assert_eq!(job_creation_timeout(&session.options[1]), Some(timeout));
+    }
+
+    #[test]
     fn clickhouse_runs_unfetched_statements_with_execute_update() {
         let engine = engine_with(AdapterType::ClickHouse, false, &[]);
         let (result, session) = run_on(engine, "select 1");
@@ -1601,7 +1669,6 @@ mod execute_inner_txn {
         flags: &[(&str, bool)],
     ) -> Arc<dyn AdapterEngine> {
         let config = Mapping::from_iter([
-            ("use_dbt_cloud_credentials".into(), bridge.into()),
             ("host".into(), "H".into()),
             ("user".into(), "U".into()),
             ("password".into(), "P".into()),
@@ -1615,7 +1682,7 @@ mod execute_inner_txn {
         Arc::new(AdbcEngine::new(
             adapter_type,
             auth_for_backend(backend_of(adapter_type)).into(),
-            AdapterConfig::new(config),
+            AdapterConfig::new(config).with_remote_credentials(bridge),
             dbt_schemas::schemas::relations::DEFAULT_RESOLVED_QUOTING,
             QueryCommentConfig::from_query_comment(None, adapter_type, false, None),
             Arc::new(DefaultTypeOps::new(adapter_type)),
@@ -1623,7 +1690,7 @@ mod execute_inner_txn {
             Arc::new(RelationCache::default()),
             overrides,
             None,
-            None,
+            CloudProjectIds::default(),
         ))
     }
 
@@ -1643,19 +1710,11 @@ mod execute_inner_txn {
             Box::new(ScriptedConnection(Arc::clone(&session))),
         );
         for (sql, auto_begin) in calls {
+            let ctx = QueryCtx::new("test");
             result = adapter
-                .execute_inner(
-                    Arc::clone(&engine),
-                    None,
-                    &mut conn,
-                    &QueryCtx::new("test"),
-                    sql,
-                    *auto_begin,
-                    false,
-                    None,
-                    None,
-                    CancellationToken::never_cancels(),
-                )
+                .stmt(Arc::clone(&engine), None, &mut conn, &ctx, sql)
+                .auto_begin(*auto_begin)
+                .run(CancellationToken::never_cancels())
                 .map(|_| ());
             if result.is_err() {
                 break;
@@ -1810,19 +1869,12 @@ mod execute_inner_txn {
             );
         }
         let state = State::new_for_env(&env);
+        let ctx = QueryCtx::new("test");
         adapter
-            .execute_inner(
-                Arc::clone(engine),
-                Some(&state),
-                conn,
-                &QueryCtx::new("test"),
-                sql,
-                true,
-                true,
-                None,
-                None,
-                CancellationToken::never_cancels(),
-            )
+            .stmt(Arc::clone(engine), Some(&state), conn, &ctx, sql)
+            .auto_begin(true)
+            .fetch(true)
+            .run(CancellationToken::never_cancels())
             .map(|_| ())
     }
 
@@ -2184,7 +2236,7 @@ mod bigquery_missing_schemas_tests {
 
     use adbc_core::PartitionedResult;
     use adbc_core::error::{Error, Result, Status};
-    use adbc_core::options::{ObjectDepth, OptionStatement, OptionValue};
+    use adbc_core::options::{ObjectDepth, OptionConnection, OptionStatement, OptionValue};
     use arrow::buffer::OffsetBuffer;
     use arrow_array::{
         Array, ArrayRef, ListArray, RecordBatch, RecordBatchIterator, RecordBatchReader,
@@ -2199,7 +2251,7 @@ mod bigquery_missing_schemas_tests {
     use dbt_schemas::schemas::relations::DEFAULT_RESOLVED_QUOTING;
     use minijinja::State;
 
-    use super::execute_inner_txn::engine_with;
+    use super::stmt_txn::engine_with;
     use crate::adapter::Adapter;
     use crate::adapter::adapter_factory::backend_of;
     use crate::adapter::adapter_impl::AdapterImpl;
@@ -2208,10 +2260,10 @@ mod bigquery_missing_schemas_tests {
     use crate::engine::AdapterEngine;
     use crate::engine::query_comment::QueryCommentConfig;
     use crate::engine::retry::QueryRetryPolicy;
-    use crate::errors::{AdapterErrorKind, AdapterResult};
     use crate::sql_types::{DefaultTypeOps, TypeOps};
     use crate::stmt_splitter::{DefaultStmtSplitter, StmtSplitter};
     use crate::time_machine::{EventRecorder, TimeMachine};
+    use dbt_adapter_engine::error::{AdapterErrorKind, AdapterResult};
     use dbt_adbc::{Backend, Connection, Statement};
     use dbt_auth::AdapterConfig;
 
@@ -2256,6 +2308,13 @@ mod bigquery_missing_schemas_tests {
     }
 
     impl Connection for DatasetConnection {
+        fn get_option_bytes(&self, _key: OptionConnection) -> Result<Vec<u8>> {
+            Err(Error::with_message_and_status(
+                "no connection options",
+                Status::NotImplemented,
+            ))
+        }
+
         fn new_statement(&mut self) -> Result<Box<dyn Statement>> {
             Ok(Box::new(self.clone()))
         }
@@ -2478,6 +2537,14 @@ mod bigquery_missing_schemas_tests {
 
         fn is_sidecar(&self) -> bool {
             matches!(self.mode, Mode::Sidecar)
+        }
+
+        fn fingerprint(&self) -> u64 {
+            0
+        }
+
+        fn fingerprint_for_config(&self, _config: &AdapterConfig) -> AdapterResult<u64> {
+            Ok(self.fingerprint())
         }
 
         fn new_connection(

@@ -25,6 +25,7 @@ use dbt_common::tracing::dbt_emit::{
     emit_debug_log_message, emit_trace_log_message, emit_warn_log_message,
 };
 use dbt_schemas::materialization_resolver::MaterializationResolver;
+use dbt_schemas::schemas::relations::base::BaseRelation;
 use dbt_schemas::schemas::{DbtModel, DbtSnapshot, InternalDbtNodeAttributes};
 use dbt_state::proto::query_cache::{
     ExtractTableReferencesRequest, ExtractTableReferencesResponse, ModelExecutionType,
@@ -60,7 +61,7 @@ pub async fn last_modified_epoch_before_hooks(
 /// Whether the post-hook epoch differs from the baseline. A heuristic baseline
 /// is "now", so only a later real epoch counts; real epochs can also decrease
 /// (e.g. after deleting the newest row).
-fn table_changed(heuristic_baseline: bool, before: i64, after: i64) -> bool {
+pub(crate) fn table_changed(heuristic_baseline: bool, before: i64, after: i64) -> bool {
     if heuristic_baseline {
         after > before
     } else {
@@ -70,13 +71,26 @@ fn table_changed(heuristic_baseline: bool, before: i64, after: i64) -> bool {
 
 /// Python's `_parts_match`: the reference's parts are a suffix of the
 /// target's parts, compared case-insensitively.
-fn parts_match(reference: &[String], target: &[String]) -> bool {
+pub(crate) fn parts_match(reference: &[String], target: &[String]) -> bool {
     !reference.is_empty()
         && reference.len() <= target.len()
         && reference
             .iter()
             .zip(&target[target.len() - reference.len()..])
             .all(|(r, t)| r.eq_ignore_ascii_case(t))
+}
+
+/// The relation's `[database, schema, identifier]`, without the missing parts.
+pub(crate) fn target_parts(relation: &dyn BaseRelation) -> Vec<String> {
+    [
+        relation.database(),
+        relation.schema(),
+        relation.identifier(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::to_string)
+    .collect()
 }
 
 /// Decides from an `ExtractTableReferences` response whether any hook may
@@ -111,15 +125,7 @@ pub(crate) async fn any_hook_references_target(
     let Ok((_, relation)) = relation_for_node(node) else {
         return true;
     };
-    let target_parts: Vec<String> = [
-        relation.database(),
-        relation.schema(),
-        relation.identifier(),
-    ]
-    .into_iter()
-    .flatten()
-    .map(str::to_string)
-    .collect();
+    let target_parts = target_parts(relation.as_ref());
     if target_parts.is_empty() {
         return true;
     }
@@ -129,6 +135,8 @@ pub(crate) async fn any_hook_references_target(
     let request = ExtractTableReferencesRequest {
         dialect: run_cache_dialect(ctx),
         sqls: rendered_sqls.to_vec(),
+        default_catalog: String::new(),
+        default_schema: None,
     };
     match client.extract_table_references(request).await {
         Ok(response) => {
@@ -245,31 +253,43 @@ pub async fn update_execution_metadata_after_skip_post_hooks(
         return;
     }
 
+    send_execution_metadata_update(ctx, unique_id, execution_id, post, "post-hook").await;
+}
+
+/// Sends the refreshed epoch to the service. Best-effort; never fails the node.
+/// `hook_kind` is `"post-hook"` or `"on-run-end"`, used in log messages.
+pub(crate) async fn send_execution_metadata_update(
+    ctx: &TaskRunnerCtx,
+    unique_id: &str,
+    execution_id: &str,
+    last_modified_epoch: i64,
+    hook_kind: &str,
+) {
     let Some(client) = ctx.inner.run_cache_ctx.run_cache_service_client.as_ref() else {
         emit_debug_log_message(format!(
-            "dbt State service post-hook metadata update skipped for '{unique_id}': no validated client"
+            "dbt State service {hook_kind} metadata update skipped for '{unique_id}': no validated client"
         ));
         return;
     };
     let request = UpdateExecutionMetadataRequest {
         execution_id: execution_id.to_string(),
-        last_modified_epoch: Some(post),
+        last_modified_epoch: Some(last_modified_epoch),
     };
     match client.update_execution_metadata(request).await {
         Ok(_) => emit_trace_log_message(|| {
             format!(
-                "dbt State service post-hook metadata updated for '{unique_id}' (execution {execution_id})"
+                "dbt State service {hook_kind} metadata updated for '{unique_id}' (execution {execution_id})"
             )
         }),
         Err(RunCacheServiceError::Disabled) => {}
         Err(err) if err.is_transient_transport_rpc() => emit_trace_log_message(|| {
             format!(
-                "dbt State service post-hook metadata update transport failed for '{unique_id}': {err}"
+                "dbt State service {hook_kind} metadata update transport failed for '{unique_id}': {err}"
             )
         }),
         Err(err) => emit_warn_log_message(
             ErrorCode::StateServiceWarn,
-            format!("Failed to update post-hook metadata for '{unique_id}': {err}"),
+            format!("Failed to update {hook_kind} metadata for '{unique_id}': {err}"),
         ),
     }
 }
@@ -306,6 +326,7 @@ mod tests {
                             fqn: String::new(),
                         })
                         .collect(),
+                    unresolved_references: vec![],
                 })
                 .collect(),
         }
@@ -424,6 +445,7 @@ mod tests {
             compare_unrendered_code: None,
             ignore_external_modifications: ignore,
             compare_selected_columns: None,
+            enabled: None,
         }
     }
 

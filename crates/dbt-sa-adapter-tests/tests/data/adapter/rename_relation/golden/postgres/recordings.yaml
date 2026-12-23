@@ -1,0 +1,47 @@
+model.test.c:
+- sequence: 0
+  type: execute
+  sql: DROP SCHEMA IF EXISTS adapters_postgres_rename_relation CASCADE
+- sequence: 1
+  type: execute
+  sql: CREATE SCHEMA adapters_postgres_rename_relation
+- sequence: 2
+  type: execute
+  sql: CREATE TABLE adapters_postgres_rename_relation.a (val int)
+- sequence: 3
+  type: execute
+  sql: |-
+    select 'table' as type
+    from pg_tables
+    where schemaname = 'adapters_postgres_rename_relation'
+    and tablename = 'b'
+    union all
+    select 'view' as type
+    from pg_views
+    where schemaname = 'adapters_postgres_rename_relation'
+    and viewname = 'b'
+    union all
+    select 'materialized_view' as type
+    from pg_matviews
+    where schemaname = 'adapters_postgres_rename_relation'
+    and matviewname = 'b'
+- sequence: 4
+  type: execute
+  sql: |-
+    select 'table' as type
+    from pg_tables
+    where schemaname = 'adapters_postgres_rename_relation'
+    and tablename = 'a'
+    union all
+    select 'view' as type
+    from pg_views
+    where schemaname = 'adapters_postgres_rename_relation'
+    and viewname = 'a'
+    union all
+    select 'materialized_view' as type
+    from pg_matviews
+    where schemaname = 'adapters_postgres_rename_relation'
+    and matviewname = 'a'
+- sequence: 5
+  type: execute
+  sql: alter table "postgres"."adapters_postgres_rename_relation"."a" rename to "b"

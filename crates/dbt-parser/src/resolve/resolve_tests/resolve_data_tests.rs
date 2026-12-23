@@ -878,6 +878,8 @@ pub async fn resolve_data_tests(
                 materialized: test_config.materialized.clone(),
                 enabled: test_config.enabled,
                 extended_model: false,
+                has_cross_project_ref: false,
+                has_deferred_ref: false,
                 persist_docs: None,
                 columns: vec![],
                 depends_on: NodeDependsOn {

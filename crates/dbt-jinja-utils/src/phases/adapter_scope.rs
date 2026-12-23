@@ -24,6 +24,9 @@ pub struct AdapterScope {
     pub database: String,
     /// The schema a node starts from, before `generate_schema_name`.
     pub schema: String,
+    /// The connection config of this scope's adapter.
+    // TODO: Should this be an Arc? Will we clone this more than once?
+    pub config: DbConfig,
     /// Context entries that shadow the env globals of the same name. Empty for the
     /// default adapter.
     overlay: BTreeMap<String, MinijinjaValue>,
@@ -75,6 +78,7 @@ impl AdapterScopes {
             adapter_type: profile.default_adapter,
             database: profile.database.clone(),
             schema: profile.schema.clone(),
+            config: profile.default_db_config().clone(),
             overlay: BTreeMap::new(),
         };
         let default_threads = default_target_threads(profile);
@@ -176,6 +180,7 @@ fn declared_scope(
         adapter_type,
         database,
         schema,
+        config: config.clone(),
         overlay,
     })
 }

@@ -16,7 +16,6 @@ use dbt_schemas_core::dbt_types::RelationType;
 use minijinja::State;
 
 use crate::adapter::adapter_impl::AdapterImpl;
-use crate::errors::adbc_error_to_adapter_error;
 use crate::formatter::SqlLiteralFormatter;
 use crate::metadata::bigquery;
 use crate::metadata::bigquery::is_bigquery_not_found_error;
@@ -26,6 +25,7 @@ use crate::metadata::{snowflake, try_canonicalize_bool_column_field};
 use crate::relation::Relation;
 use crate::relation::databricks::is_shallow_clone_type;
 use crate::relation::do_create_relation;
+use dbt_adapter_engine::error::adbc_error_to_adapter_error;
 use dbt_adapter_engine::record_batch::RecordBatchExt;
 use dbt_common::cancellation::CancellationToken;
 

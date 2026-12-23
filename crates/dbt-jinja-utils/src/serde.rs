@@ -211,6 +211,29 @@ where
     )
 }
 
+/// Variant of [`into_typed_with_jinja`] that returns its diagnostics instead of
+/// emitting them, for callers that report them only after they inspect the result.
+pub fn into_typed_with_jinja_deferred<T, S>(
+    value: Value,
+    should_render_secrets: bool,
+    env: &JinjaEnv,
+    ctx: &S,
+    listeners: &[Rc<dyn RenderingEventListener>],
+) -> FsResult<(T, JinjaDiagnostics)>
+where
+    T: DeserializeOwned,
+    S: MinijinjaContext,
+{
+    into_typed_with_jinja_error(
+        value,
+        should_render_secrets,
+        env,
+        ctx,
+        listeners,
+        into_typed_dyn::<T>,
+    )
+}
+
 /// The body of [`into_typed_with_jinja`] and
 /// [`project::into_dbt_project_with_jinja`], which differ only in the `typer`
 /// they pass.
@@ -447,13 +470,16 @@ where
     ))
 }
 
-struct JinjaDiagnostics {
+/// The diagnostics of typing a YAML value: Jinja typechecking warnings and the
+/// errors typing recovered from, such as unknown keys.
+pub struct JinjaDiagnostics {
     typechecking: Vec<FsError>,
     recovered: Vec<FsError>,
 }
 
 impl JinjaDiagnostics {
-    fn emit(self, dependency_package_name: Option<&str>) {
+    /// Emits the typechecking warnings and the recovered errors.
+    pub fn emit(self, dependency_package_name: Option<&str>) {
         for warning in self.typechecking {
             emit_warn_log_from_fs_error(warning);
         }

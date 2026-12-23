@@ -5,13 +5,13 @@ use dbt_schemas::schemas::InternalDbtNodeAttributes;
 use minijinja::Value;
 use serde::Serialize;
 
-use crate::errors::AdapterResult;
 use crate::relation::config_v2::{
     ComponentConfig, ComponentConfigLoader, SimpleComponentConfigImpl, diff, impl_loader,
 };
 use crate::relation::databricks::config::{
     DatabricksRelationMetadata, DatabricksRelationMetadataKey,
 };
+use dbt_adapter_engine::error::AdapterResult;
 
 pub(crate) const TYPE_NAME: &str = "liquid_clustering";
 

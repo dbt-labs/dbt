@@ -7,8 +7,8 @@ use std::sync::Arc;
 use arrow_schema::{DataType, Field, Fields, IntervalUnit, TimeUnit};
 use dbt_adapter_core::AdapterType;
 
-use super::ident::Ident;
-use super::tokenizer::{Token, Tokenizer};
+use super::ident::{Ident, canonical_quote, must_be_quoted};
+use super::tokenizer::{QuotingStyle, Token, Tokenizer};
 
 pub mod snowflake;
 mod snowflake_declaration;
@@ -1067,10 +1067,31 @@ impl SqlType {
                     if i > 0 {
                         write!(out, ", ")?;
                     }
+                    // A field name parsed from another dialect may carry that
+                    // dialect's quote (e.g. `"name"`, which is a string literal in
+                    // BigQuery) or be a reserved keyword in this dialect, so
+                    // quote or re-quote it in this backend's canonical style.
+                    let requoted = match name {
+                        Ident::Unquoted(
+                            quote @ (QuotingStyle::Double | QuotingStyle::Backtick),
+                            s,
+                        ) if !matches!(
+                            (quote, canonical_quote(backend)),
+                            (QuotingStyle::Double, QuotingStyle::Double)
+                                | (QuotingStyle::Backtick, QuotingStyle::Backtick)
+                        ) =>
+                        {
+                            Some(Ident::Unquoted(canonical_quote(backend), s.clone()))
+                        }
+                        Ident::Plain(s) if must_be_quoted(s, backend) => {
+                            Some(Ident::Unquoted(canonical_quote(backend), s.clone()))
+                        }
+                        _ => None,
+                    };
                     write!(
                         out,
                         "{}{}",
-                        name.display(backend),
+                        requoted.as_ref().unwrap_or(name).display(backend),
                         // Databricks allows a `:` between the name and type
                         if matches!(backend, Databricks) {
                             ": "
@@ -1105,7 +1126,7 @@ impl SqlType {
             }
             (_, Map(None)) => write!(out, "MAP"),
             (_, Map(Some((key, value)))) => {
-                let parentheses = matches!(backend, Snowflake | DuckDB | MotherDuck);
+                let parentheses = matches!(backend, Snowflake | DuckDB | LakeCompute | MotherDuck);
                 write!(out, "MAP{}", if parentheses { "(" } else { "<" })?;
                 key.write(backend, out)?;
                 write!(out, ", ")?;
@@ -2171,8 +2192,6 @@ fn _unescape_quoted_ident<'source>(
     quote: u8,
     backend: AdapterType,
 ) -> Result<String, ParseError<'source>> {
-    use AdapterType::*;
-
     debug_assert!(word.len() >= 2);
     debug_assert!(word.as_bytes()[0] == quote);
     debug_assert!(word.as_bytes()[word.len() - 1] == quote);
@@ -2180,8 +2199,8 @@ fn _unescape_quoted_ident<'source>(
     let inner = &word[1..word.len() - 1];
     // TODO: review all the ident escaping rules for different backends here
     let unescaped_string = match (backend, quote) {
-        (Postgres | Redshift, b'"') => {
-            // In PostgreSQL, double quotes are escaped by doubling them
+        (_, b'"') => {
+            // In SQL, double quotes inside double-quoted identifiers are escaped by doubling them
             inner.replace("\"\"", "\"")
         }
         (_, b'\'') => {
@@ -2671,9 +2690,19 @@ impl<'source> Parser<'source> {
         use AdapterType::*;
         let mut sql_type = self.parse_inner(backend)?;
         // Postfix array syntax also applies recursively to container members.
-        if matches!(backend, Postgres | Redshift | DuckDB | MotherDuck) {
+        if matches!(
+            backend,
+            Postgres | Redshift | DuckDB | LakeCompute | MotherDuck
+        ) {
+            let duckdb_family = matches!(backend, DuckDB | LakeCompute | MotherDuck);
             while self.match_(Token::LBracket) {
-                self.expect(Token::RBracket)?;
+                // DuckDB also has fixed-size arrays: `T[N]`
+                if duckdb_family && !self.match_(Token::RBracket) {
+                    self.next_int::<u64>()?;
+                    self.expect(Token::RBracket)?;
+                } else if !duckdb_family {
+                    self.expect(Token::RBracket)?;
+                }
                 sql_type = SqlType::Array(Some(Box::new(sql_type)));
             }
         }
@@ -2999,12 +3028,17 @@ impl<'source> Parser<'source> {
                         time_zone_spec: TimeZoneSpec::With,
                     }
                 } else if matches!(backend, DuckDB | LakeCompute | MotherDuck)
-                    && (eqi(w, "TIMESTAMP_S") || eqi(w, "TIMESTAMP_MS") || eqi(w, "TIMESTAMP_NS"))
+                    && (eqi(w, "TIMESTAMP_S")
+                        || eqi(w, "TIMESTAMP_MS")
+                        || eqi(w, "TIMESTAMP_US")
+                        || eqi(w, "TIMESTAMP_NS"))
                 {
                     let precision = if eqi(w, "TIMESTAMP_S") {
                         0
                     } else if eqi(w, "TIMESTAMP_MS") {
                         3
+                    } else if eqi(w, "TIMESTAMP_US") {
+                        6
                     } else {
                         9
                     };
@@ -3196,28 +3230,34 @@ impl<'source> Parser<'source> {
                     SqlType::Struct(None)
                 } else if eqi(w, "OBJECT") || eqi(w, "STRUCT") {
                     let (left, right) = match backend {
-                        Snowflake | DuckDB | MotherDuck => (Token::LParen, Token::RParen),
+                        Snowflake | DuckDB | LakeCompute | MotherDuck => {
+                            (Token::LParen, Token::RParen)
+                        }
                         _ => (Token::LAngle, Token::RAngle),
                     };
                     let inner_fields = if self.match_(left) {
                         let fields = self.struct_fields(backend, right)?;
                         Some(fields)
-                    } else if matches!(backend, DuckDB | MotherDuck) && self.match_(Token::LAngle) {
+                    } else if matches!(backend, DuckDB | LakeCompute | MotherDuck)
+                        && self.match_(Token::LAngle)
+                    {
                         Some(self.struct_fields(backend, Token::RAngle)?)
                     } else {
                         None
                     };
                     SqlType::Struct(inner_fields)
                 } else if eqi(w, "MAP") {
-                    let (left, right) =
-                        if matches!(backend, ClickHouse | Snowflake | DuckDB | MotherDuck) {
-                            (Token::LParen, Token::RParen)
-                        } else {
-                            (Token::LAngle, Token::RAngle)
-                        };
+                    let (left, right) = if matches!(
+                        backend,
+                        ClickHouse | Snowflake | DuckDB | LakeCompute | MotherDuck
+                    ) {
+                        (Token::LParen, Token::RParen)
+                    } else {
+                        (Token::LAngle, Token::RAngle)
+                    };
                     let closing = if self.match_(left) {
                         Some(right)
-                    } else if matches!(backend, Snowflake | DuckDB | MotherDuck)
+                    } else if matches!(backend, Snowflake | DuckDB | LakeCompute | MotherDuck)
                         && self.match_(Token::LAngle)
                     {
                         Some(Token::RAngle)

@@ -1,0 +1,10 @@
+model.test.a:
+- sequence: 0
+  type: execute
+  sql: |-
+    select
+    'hello' as text_col,
+    1 as integer_col,
+    1.0 as decimal_col,
+    true as bool_col,
+    timestamp '2021-07-01 08:43:28.123456' as datetime_col

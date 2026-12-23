@@ -6,8 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
+use crate::run_cache::run_cache_on_run_end::OnRunEndTrackedExecution;
 use crate::run_cache::run_cache_service::{
-    CachedTestExecutionResult, HeuristicClock, TelemetryDispatcher,
+    CachedTestExecutionResult, HeuristicClock, SourceFreshnessOverride, TelemetryDispatcher,
 };
 use dbt_adapter::relation::create_relation_from_node;
 use dbt_adapter::response::AdapterResponse;
@@ -39,6 +40,7 @@ use dbt_state::metadata_cache::RunCacheMetadataCache;
 use dbt_state::proto::query_cache::table_modified_info::DependencyKind;
 use dbt_state::service_client::SharedRunCacheServiceClient;
 use dbt_state::service_config::RunCacheServiceConfig;
+use dbt_state::table_function::TableFunctionResolutions;
 use dbt_state::telemetry::SharedEventOrder;
 use dbt_state::view_traversal::ViewDefinitionTraverser;
 use dbt_telemetry::NodeType;
@@ -61,13 +63,20 @@ use dbt_schemas::schemas::common::DbtMaterialization;
 pub struct RunCacheCtx {
     pub run_cache_metadata: Arc<RunCacheMetadataCache>,
     pub run_cache_dev_cloned_nodes: SccHashMap<String, StateExplainDevClone>,
+    /// Executions confirmed or reused this run, by node unique id, whose
+    /// targets on-run-end hooks may modify.
+    pub on_run_end_executions: SccHashMap<String, OnRunEndTrackedExecution>,
     pub run_cache_deferred_fqns: BTreeSet<String>,
     pub run_cache_service_requested: bool,
     pub run_cache_service_config: Option<RunCacheServiceConfig>,
     pub run_cache_service_client: Option<SharedRunCacheServiceClient>,
+    /// Runnable nodes dbt State makes no decision for, by the unique_id of the node that disabled state.
+    pub state_disabled_by: BTreeMap<String, String>,
     /// Run-scoped dbt State explain log file, when state config is available.
     pub state_explain_log_path: Option<PathBuf>,
     pub view_traverser: Option<Arc<ViewDefinitionTraverser>>,
+    /// Tables that table-valued function calls resolved to, for this run.
+    pub table_function_resolutions: TableFunctionResolutions,
     /// Run-start warehouse clock, set once in `run_cache_service_before_run`.
     /// When present, `confirm_run_cache_service_execution` uses it to stamp
     /// freshly-executed tables without an additional warehouse round-trip.
@@ -82,6 +91,9 @@ pub struct RunCacheCtx {
     pub dependency_kinds: std::sync::OnceLock<HashMap<String, DependencyKind>>,
     /// Targets of the selected models and snapshots, built once.
     pub selected_target_fqns: std::sync::OnceLock<BTreeSet<String>>,
+    /// Freshness overrides of every source by `semantic_fqn`, built once (see
+    /// `source_freshness_overrides`).
+    pub source_freshness_overrides: std::sync::OnceLock<BTreeMap<String, SourceFreshnessOverride>>,
     /// Shared telemetry event order counter for monotonic ordering across
     /// state selector (compilation phase) and task execution (run phase).
     ///

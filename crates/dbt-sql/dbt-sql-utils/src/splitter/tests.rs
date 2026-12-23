@@ -262,3 +262,15 @@ fn test_databricks_keywords_inside_comments_and_quoted_identifiers_are_ignored()
         );
     }
 }
+
+#[test]
+#[ignore = "MaskedInputStream::get_text panics when a token ends with a multi-byte character"]
+fn test_jinja_sql_find_statement_spans_non_ascii() {
+    for input in ["select café; select 1", "select 1; select ß"] {
+        assert_eq!(
+            jinja_sql_find_statement_spans(input, None),
+            sql_find_statement_spans(input, None),
+            "{input:?}"
+        );
+    }
+}

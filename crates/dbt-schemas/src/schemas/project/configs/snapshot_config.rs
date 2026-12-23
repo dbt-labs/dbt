@@ -843,6 +843,7 @@ impl From<ProjectSnapshotConfig> for SnapshotConfig {
                 intermediate_format: None,
                 storage_uri: None,
                 enable_change_history: config.enable_change_history,
+                copy_materialization: None,
 
                 file_format: config.file_format,
                 catalog_name: config.catalog_name,
@@ -1414,6 +1415,7 @@ __warehouse_specific_config__: {}
                 compare_unrendered_code: None,
                 ignore_external_modifications: None,
                 compare_selected_columns: None,
+                enabled: None,
             }),
             ..Default::default()
         };
@@ -1444,6 +1446,7 @@ __warehouse_specific_config__: {}
                 compare_unrendered_code: None,
                 ignore_external_modifications: None,
                 compare_selected_columns: Some(true),
+                enabled: None,
             }),
             ..Default::default()
         };
@@ -1457,6 +1460,7 @@ __warehouse_specific_config__: {}
                 compare_unrendered_code: None,
                 ignore_external_modifications: None,
                 compare_selected_columns: None,
+                enabled: None,
             }),
             ..Default::default()
         };
@@ -1479,6 +1483,7 @@ __warehouse_specific_config__: {}
                 compare_unrendered_code: None,
                 ignore_external_modifications: None,
                 compare_selected_columns: Some(false),
+                enabled: None,
             }),
             ..Default::default()
         };

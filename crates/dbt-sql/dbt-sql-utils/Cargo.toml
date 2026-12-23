@@ -16,7 +16,7 @@ workspace = true
 path = "src/lib.rs"
 
 [dependencies]
-dbt-antlr4 = { workspace = true }
+dbt-antlr-runtime = { workspace = true }
 minijinja = { workspace = true }
 
 dbt-frontend-common = { workspace = true }

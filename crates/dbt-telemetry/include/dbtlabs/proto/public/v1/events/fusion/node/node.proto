@@ -489,6 +489,22 @@ message NodeEvaluated {
   // Static analysis level the node runs with. It can differ from the level the
   // node configures because of its upstream nodes.
   optional NodeStaticAnalysis static_analysis = 57;
+
+  // Whether a data test stores its failing rows: its `store_failures` config,
+  // else `--store-failures`. Only set for data tests.
+  optional bool store_failures = 58;
+
+  // Whether a model has a model-level or column-level constraint. Only set for
+  // models.
+  optional bool has_constraints = 59;
+
+  // Whether the node refs a public model of an upstream project. A ref to a
+  // model in an installed package does not count.
+  optional bool has_cross_project_ref = 60;
+
+  // Whether the node depends on a node that `--defer` resolved from the state
+  // manifest.
+  optional bool has_deferred_ref = 61;
 }
 
 // Span event tracking full processing of a node across all phases.

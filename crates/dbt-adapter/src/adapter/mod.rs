@@ -2,7 +2,6 @@ use crate::cache::RelationCache;
 use crate::cast_util::downcast_value_to_dyn_base_relation;
 use crate::catalog_relation::CatalogRelation;
 use crate::engine::{AdbcEngine, Options};
-use crate::errors::into_fs_error;
 use crate::metadata::*;
 use crate::parse::adapter::ParseAdapterState;
 use crate::query_ctx::{node_id_from_state, query_ctx_from_state};
@@ -18,6 +17,7 @@ use crate::stmt_splitter::DefaultStmtSplitter;
 use crate::time_machine::TimeMachine;
 use crate::value::*;
 use crate::{AdapterResponse, AdapterResult};
+use dbt_adapter_engine::error::into_fs_error;
 
 use adbc_core::options::OptionValue;
 use dbt_adapter_core::AdapterType;
@@ -153,16 +153,6 @@ impl Adapter {
             time_machine,
             cancellation_token,
         }
-    }
-
-    /// This adapter, for an invocation that executes none of the SQL it renders. See
-    /// [`AdapterImpl::executing_no_sql`]. The parse-phase adapter is returned as it is.
-    pub fn executing_no_sql(&self) -> Adapter {
-        let mut adapter = self.clone();
-        if let Typed { adapter: typed } = &mut adapter.inner {
-            *typed = Arc::new(AdapterImpl::clone(typed).executing_no_sql());
-        }
-        adapter
     }
 
     pub fn new_parse_phase_adapter(
@@ -3138,38 +3128,41 @@ impl Adapter {
             Typed { adapter, .. } => {
                 let iter = ArgsIter::new(
                     "copy_table",
-                    &[
-                        "tmp_relation_partitioned",
-                        "target_relation_partitioned",
-                        "materialization",
-                    ],
+                    &["source", "destination", "materialization"],
                     args,
                 );
-                let tmp_relation_val = iter.next_arg::<&Value>()?;
-                let tmp_relation_partitioned =
-                    downcast_value_to_dyn_base_relation(tmp_relation_val)?;
-                let target_relation_val = iter.next_arg::<&Value>()?;
-                let target_relation_partitioned =
-                    downcast_value_to_dyn_base_relation(target_relation_val)?;
+                let source_val = iter.next_arg::<&Value>()?;
+                let sources = if source_val.kind() == ValueKind::Seq {
+                    source_val
+                        .try_iter()?
+                        .map(|v| downcast_value_to_dyn_base_relation(&v))
+                        .collect::<Result<Vec<_>, _>>()?
+                } else {
+                    vec![downcast_value_to_dyn_base_relation(source_val)?]
+                };
+                let destination_val = iter.next_arg::<&Value>()?;
+                let destination = downcast_value_to_dyn_base_relation(destination_val)?;
                 let materialization = iter.next_arg::<&str>()?;
                 iter.finish()?;
 
                 adapter
                     .engine()
                     .relation_cache()
-                    .insert_relation(target_relation_partitioned.clone(), None);
+                    .insert_relation(destination.clone(), None);
 
                 let mut conn =
                     adapter.borrow_tlocal_connection(Some(state), node_id_from_state(state))?;
                 adapter.copy_table(
                     state,
                     conn.as_mut(),
-                    &tmp_relation_partitioned,
-                    &target_relation_partitioned,
+                    &sources,
+                    &destination,
                     materialization.to_string(),
                     self.cancellation_token.clone(),
                 )?;
-                Ok(none_value())
+                Ok(Value::from(format!(
+                    "COPY TABLE with materialization: {materialization}"
+                )))
             }
             Parse(_) => Ok(none_value()),
         }
@@ -3845,7 +3838,7 @@ impl Adapter {
         // discarded it, so the drop and the mark find it in the slot.
         self.rollback_and_reset(adapter, node_id, overrides)
             .inspect_err(|_| crate::connection::drop_thread_local_connection())?;
-        if adapter.engine().get_config().use_dbt_cloud_credentials() {
+        if adapter.engine().get_config().use_remote_credentials() {
             crate::connection::mark_parked_connection_safe_point(adapter.adapter_type());
         }
         Ok(())

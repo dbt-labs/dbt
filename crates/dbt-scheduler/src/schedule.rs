@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use dbt_adapter::AdapterType;
+use dbt_adapter_core::AdapterType;
 
 use dbt_common::collections::SccHashMap;
 use dbt_common::io_args::FsCommand;

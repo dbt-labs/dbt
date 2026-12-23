@@ -67,7 +67,8 @@ use dbt_jinja_utils::{
     utils::get_catalog_by_relations,
 };
 use dbt_loader::{
-    clean::execute_clean_command, execute_deps_command, upload_artifacts_ingest_if_enabled,
+    args::LoadArgs, clean::execute_clean_command, execute_deps_command, load_cloud_config,
+    upload_artifacts_ingest_if_enabled,
 };
 use dbt_login::{execute_login, execute_login_status};
 use dbt_schema_store::{DataStoreTrait, SchemaStoreTrait};
@@ -487,29 +488,41 @@ async fn do_execute_fs(
             emit_error_log_from_fs_error(*err);
             return Err(FsError::exit_with_status(1));
         }
-        let project_dir = state_args
-            .common_args
-            .project_dir
-            .clone()
-            .map(Ok)
-            .unwrap_or_else(|| {
-                if explain_args.log_file.is_some() {
-                    std::env::current_dir().map_err(Into::into)
-                } else {
-                    determine_project_dir(&[], DBT_PROJECT_YML)
-                }
-            })?;
+        // The project is where the settings are read from. Without one, a log
+        // file can still be explained, but there is no logs/ directory to search.
+        let project_dir = match &state_args.common_args.project_dir {
+            Some(dir) => dir.clone(),
+            None => match determine_project_dir(&[], DBT_PROJECT_YML) {
+                Ok(dir) => dir,
+                Err(_) if explain_args.log_file.is_some() => std::env::current_dir()?,
+                Err(err) => return Err(err),
+            },
+        };
         let manage_state = state_args.common_args.get_manage_state(&project_dir, true);
-        let result = execute_state_explain(StateExplainOptions {
-            project_dir,
-            log_path: state_args.common_args.log_path.clone(),
-            log_file: explain_args.log_file.clone(),
-            select: state_args.common_args.select.clone(),
-            exclude: state_args.common_args.exclude.clone(),
-            manage_state,
-            verbose: explain_args.verbose > 0,
-            very_verbose: explain_args.verbose > 1,
-        })
+        // Resolve the dbt platform config as `build` does, so both use the same
+        // organization and account.
+        let mut load_args = LoadArgs::from_eval_args(eval_arg);
+        load_args.io.in_dir = project_dir.clone();
+        let cloud_config = load_cloud_config(&load_args).unwrap_or_else(|err| {
+            emit_warn_log_message(
+                ErrorCode::StateServiceWarn,
+                format!("Ignoring dbt platform project config: {err}"),
+            );
+            None
+        });
+        let result = execute_state_explain(
+            StateExplainOptions {
+                project_dir,
+                log_path: state_args.common_args.log_path.clone(),
+                log_file: explain_args.log_file.clone(),
+                select: state_args.common_args.select.clone(),
+                exclude: state_args.common_args.exclude.clone(),
+                manage_state,
+                verbose: explain_args.verbose > 0,
+                very_verbose: explain_args.verbose > 1,
+            },
+            cloud_config.as_ref(),
+        )
         .await;
         return match result {
             Ok(()) => Ok(()),
@@ -678,7 +691,13 @@ async fn do_execute_fs(
                 .to_string(),
         ));
 
-        return execute_clean_command(eval_arg, &clean_args.files, token).await;
+        return execute_clean_command(
+            eval_arg,
+            &clean_args.files,
+            token,
+            feature_stack.loader.managed_profile_resolver.clone(),
+        )
+        .await;
     }
     // Handle project specific commands
     let hooks_factory = Arc::clone(&feature_stack.task_runner.hooks_factory);

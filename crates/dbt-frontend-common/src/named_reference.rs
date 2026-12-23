@@ -137,9 +137,9 @@ where
 #[derive(Debug, Default, Clone)]
 pub struct UpstreamEntities {
     set: std::collections::HashSet<NamedReference<FullyQualifiedName>>,
-    /// Names of table-valued functions in FROM that are not pure generators
+    /// Table-valued function calls in FROM that are not pure generators
     /// (see `crate::table_functions::is_pure_generator`).
-    table_functions: std::collections::BTreeSet<String>,
+    table_functions: std::collections::BTreeSet<crate::table_functions::TableFunctionReference>,
     /// Snowflake stages read in FROM, with their location and `PATTERN`.
     /// Each one is also in the set, as a table named by its location.
     stages: std::collections::BTreeSet<crate::stage_ref::StageReference>,
@@ -157,11 +157,13 @@ impl UpstreamEntities {
         self.stages.extend(other.stages.iter().cloned());
     }
 
-    pub fn insert_table_function(&mut self, name: String) {
-        self.table_functions.insert(name);
+    pub fn insert_table_function(&mut self, r: crate::table_functions::TableFunctionReference) {
+        self.table_functions.insert(r);
     }
 
-    pub fn table_functions(&self) -> &std::collections::BTreeSet<String> {
+    pub fn table_functions(
+        &self,
+    ) -> &std::collections::BTreeSet<crate::table_functions::TableFunctionReference> {
         &self.table_functions
     }
 

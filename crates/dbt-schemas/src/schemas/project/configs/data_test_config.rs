@@ -598,6 +598,7 @@ impl From<ProjectDataTestConfig> for DataTestConfig {
                 intermediate_format: None,
                 storage_uri: None,
                 enable_change_history: None,
+                copy_materialization: None,
 
                 file_format: config.file_format,
                 catalog_name: config.catalog_name,
@@ -1024,6 +1025,7 @@ __warehouse_specific_config__: {}
                 evaluate_volatile_sql: Some(true),
                 compare_unrendered_code: None,
                 compare_selected_columns: None,
+                enabled: None,
             }),
             ..Default::default()
         };
@@ -1050,6 +1052,7 @@ __warehouse_specific_config__: {}
                 evaluate_volatile_sql: Some(true),
                 compare_unrendered_code: Some(true),
                 compare_selected_columns: Some(true),
+                enabled: Some(false),
             }),
             ..Default::default()
         };
@@ -1059,6 +1062,7 @@ __warehouse_specific_config__: {}
                 evaluate_volatile_sql: None,
                 compare_unrendered_code: None,
                 compare_selected_columns: None,
+                enabled: None,
             }),
             ..Default::default()
         };
@@ -1069,6 +1073,7 @@ __warehouse_specific_config__: {}
         assert_eq!(state.evaluate_volatile_sql, Some(true));
         assert_eq!(state.compare_unrendered_code, Some(true));
         assert_eq!(state.compare_selected_columns, Some(true));
+        assert_eq!(state.enabled, Some(false));
 
         // A child's explicit `false` overrides the parent's `true`.
         let mut child = DataTestConfig {
@@ -1077,6 +1082,7 @@ __warehouse_specific_config__: {}
                 evaluate_volatile_sql: None,
                 compare_unrendered_code: None,
                 compare_selected_columns: Some(false),
+                enabled: None,
             }),
             ..Default::default()
         };

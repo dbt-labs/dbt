@@ -241,6 +241,8 @@ pub async fn resolve_exposures(
                     compute: None,
                     enabled: true,
                     extended_model: false,
+                    has_cross_project_ref: false,
+                    has_deferred_ref: false,
                     persist_docs: None,
                     columns: vec![],
                     refs,

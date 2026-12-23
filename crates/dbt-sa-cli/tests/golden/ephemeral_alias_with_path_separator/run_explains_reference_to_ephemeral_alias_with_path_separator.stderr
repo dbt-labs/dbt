@@ -1,0 +1,2 @@
+[error] [IoError (dbt1001)]: The ephemeral model 'nested' was not found: /tmp/.tmpXXXXXX/scratch/target/ephemeral/nested.sql does not exist. dbt reads the name of an ephemeral model after `__dbt__cte__` up to the first character that is not a letter, a digit or `_`. A model cannot refer to an ephemeral model whose alias has another character, such as `/`, `.` or `-`: change that alias.
+  --> models/reads_separator_ephemeral.sql

@@ -446,6 +446,7 @@ impl From<ProjectSourceConfig> for SourceConfig {
                 intermediate_format: None,
                 storage_uri: None,
                 enable_change_history: None,
+                copy_materialization: None,
                 incremental_apply_config_changes: None,
                 persist_constraints: None,
                 use_materialization_v2: None,

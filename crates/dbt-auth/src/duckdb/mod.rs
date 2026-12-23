@@ -1,12 +1,14 @@
-pub mod init;
-
-use crate::{AdapterConfig, Auth, AuthError, AuthWarningPrinter};
-
 use dbt_adbc::{Backend, database};
+
+use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthMethod, AuthWarningPrinter};
+
+use self::target::Target;
+
+pub mod session_init;
+pub mod target;
 
 pub struct DuckDbAuth {
     backend: Backend,
-    #[allow(dead_code, reason = "unused until DuckDB auth has a warning to raise")]
     pub warning_printer: Box<dyn AuthWarningPrinter>,
 }
 
@@ -25,20 +27,62 @@ impl Auth for DuckDbAuth {
         self.backend
     }
 
-    fn configure(&self, config: &AdapterConfig) -> Result<database::Builder, AuthError> {
-        let mut builder = database::Builder::new(self.backend());
+    fn parse_auth<'a>(
+        &self,
+        config: &'a AdapterConfig,
+    ) -> Result<Box<dyn AuthArgsIR + 'a>, AuthError> {
+        let auth_args = parse_auth(config)?;
+        Ok(Box::new(auth_args))
+    }
 
-        let target = init::DuckDbTarget::from_config(config)?;
+    fn warning_printer(&self) -> &dyn AuthWarningPrinter {
+        self.warning_printer.as_ref()
+    }
+}
+
+struct DuckDbAuthIR<'a> {
+    target: Target<'a>,
+    /// Whether the profile sets `path`. The builder gets the `path` option only then.
+    set_path: bool,
+}
+
+fn parse_auth(config: &AdapterConfig) -> Result<DuckDbAuthIR<'_>, AuthError> {
+    Ok(DuckDbAuthIR {
+        target: Target::from_config(config)?,
+        set_path: config.get_string("path").is_some(),
+    })
+}
+
+impl AuthArgsIR for DuckDbAuthIR<'_> {
+    fn auth_method(&self) -> AuthMethod {
+        use Target::*;
+        match &self.target {
+            Plain { .. } => AuthMethod::NoCredentials,
+            MotherduckBrowserLogin { .. } | MotherduckSaasBrowserLogin { .. } => {
+                AuthMethod::Browser
+            }
+            MotherduckTokenAuth { .. } | MotherduckSaasTokenAuth { .. } => {
+                AuthMethod::PersonalAccessToken
+            }
+        }
+    }
+
+    fn apply(
+        self: Box<Self>,
+        mut builder: database::Builder,
+        _warning_printer: &dyn AuthWarningPrinter,
+    ) -> Result<database::Builder, AuthError> {
+        let DuckDbAuthIR { target, set_path } = *self;
 
         // DuckDB requires the database path to be specified
         // The path option from profiles.yml specifies where to store the database file
-        if config.get_string("path").is_some() {
+        if set_path {
             let path = match &target {
-                init::DuckDbTarget::Plain { path } => *path,
-                init::DuckDbTarget::MotherduckBrowserLogin { path, .. }
-                | init::DuckDbTarget::MotherduckTokenAuth { path, .. }
-                | init::DuckDbTarget::MotherduckSaasBrowserLogin { path, .. }
-                | init::DuckDbTarget::MotherduckSaasTokenAuth { path, .. } => path.as_str(),
+                Target::Plain { path } => *path,
+                Target::MotherduckBrowserLogin { path, .. }
+                | Target::MotherduckTokenAuth { path, .. }
+                | Target::MotherduckSaasBrowserLogin { path, .. }
+                | Target::MotherduckSaasTokenAuth { path, .. } => path.as_str(),
             };
             builder
                 .with_named_option("path", path)
@@ -46,20 +90,19 @@ impl Auth for DuckDbAuth {
         }
 
         match &target {
-            init::DuckDbTarget::Plain { .. }
-            | init::DuckDbTarget::MotherduckBrowserLogin { .. } => {}
-            init::DuckDbTarget::MotherduckTokenAuth { token, .. } => {
+            Target::Plain { .. } | Target::MotherduckBrowserLogin { .. } => {}
+            Target::MotherduckTokenAuth { token, .. } => {
                 builder
                     .with_named_option("motherduck_token", token.as_str())
                     .map_err(|e| AuthError::Config(e.to_string()))?;
             }
-            init::DuckDbTarget::MotherduckSaasBrowserLogin { .. } => {
+            Target::MotherduckSaasBrowserLogin { .. } => {
                 // this would normally be a SET GLOBAL
                 builder
                     .with_named_option("motherduck_saas_mode", "true")
                     .map_err(|e| AuthError::Config(e.to_string()))?;
             }
-            init::DuckDbTarget::MotherduckSaasTokenAuth { token, .. } => {
+            Target::MotherduckSaasTokenAuth { token, .. } => {
                 builder
                     .with_named_option("motherduck_token", token.as_str())
                     .map_err(|e| AuthError::Config(e.to_string()))?;

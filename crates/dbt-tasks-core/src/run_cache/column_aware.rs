@@ -4,10 +4,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow_schema::Schema;
-use dbt_adapter::errors::{AdapterError, AdapterErrorKind, AdapterResult, Cancellable};
 use dbt_adapter::relation::create_relation_from_node;
 use dbt_adapter::sql_types::TypeOps;
 use dbt_adapter_core::AdapterType;
+use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind, AdapterResult, Cancellable};
 use dbt_common::ErrorCode;
 use dbt_common::tracing::dbt_emit::{emit_debug_log_message, emit_warn_log_message};
 use dbt_schemas::schemas::common::DbtMaterialization;
@@ -32,7 +32,7 @@ use crate::run_cache::run_cache_request::{
 use crate::run_cache::run_cache_service::{
     SqlContextPurpose, effective_full_refresh, has_metadata_address,
     is_no_op_model_materialization, model_takes_full_refresh_bail, relation_for_node,
-    should_honor_service_skip,
+    should_honor_service_skip, state_decidable_set,
 };
 
 /// Whether `node` compares selected columns: its `state:` config, else the
@@ -410,10 +410,9 @@ pub(crate) async fn start_prefetch_schemas(ctx: &TaskRunnerCtx) {
         return;
     }
     let nodes = ctx.nodes();
+    let runnable_set = state_decidable_set(ctx);
     let wants = |node: &dyn InternalDbtNodeAttributes| wants_table_schemas(ctx, node);
-    if !ctx
-        .inner
-        .runnable_set
+    if !runnable_set
         .iter()
         .filter_map(|unique_id| nodes.get_node(unique_id))
         .any(wants)
@@ -425,7 +424,7 @@ pub(crate) async fn start_prefetch_schemas(ctx: &TaskRunnerCtx) {
     prefetch.mark_started();
     let relations = collect_schema_prefetch_relations(
         ctx.default_adapter_type(),
-        &ctx.inner.runnable_set,
+        &runnable_set,
         &ctx.inner.runtime_deps,
         nodes,
         wants,
@@ -720,6 +719,24 @@ mod tests {
             false,
         );
         assert_eq!(keys(&relations), fqns(&nodes, &[S, U, SD, M1]));
+
+        // A node with state disabled is dropped, with the edges only it reads.
+        let mut disabled = DbtModel::clone(&nodes.models[M1]);
+        disabled.__model_attr__.state = Some(dbt_yaml::from_str("enabled: false").unwrap());
+        let mut nodes = nodes;
+        nodes.models.insert(M1.to_string(), Arc::new(disabled));
+        let ctx = ctx_with(nodes, &[M1, M2, SD]);
+        let decidable = state_decidable_set(&ctx);
+        assert_eq!(decidable, ids(&[M2, SD]));
+        let relations = collect_schema_prefetch_relations(
+            AdapterType::Snowflake,
+            &decidable,
+            &prefetch_deps(),
+            ctx.nodes(),
+            |_| true,
+            false,
+        );
+        assert!(relations.is_empty());
     }
 
     #[test]
@@ -833,7 +850,7 @@ mod tests {
 
     #[test]
     fn schema_fetch_error_separates_cancellation_from_failure() {
-        use dbt_adapter::errors::{AdapterError, AdapterErrorKind};
+        use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind};
         assert_eq!(
             SchemaFetchError::from(Cancellable::Cancelled),
             SchemaFetchError::Cancelled
@@ -1416,6 +1433,7 @@ mod tests {
             compare_unrendered_code: None,
             ignore_external_modifications: None,
             compare_selected_columns: Some(flag),
+            enabled: None,
         }
     }
 
@@ -1611,6 +1629,7 @@ mod tests {
             evaluate_volatile_sql: None,
             compare_unrendered_code: None,
             compare_selected_columns: Some(true),
+            enabled: None,
         });
         let test = Arc::new(test);
         nodes.tests.insert("test.pkg.t".to_string(), test.clone());

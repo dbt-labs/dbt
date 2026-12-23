@@ -262,8 +262,14 @@ def materialize(df, con):
                                   })) -%}
 {% endmacro %}
 
+{# DIVERGENCE from dbt-duckdb: this returns `current_timestamp`, which is the same value as `now()` (the
+   transaction start, a TIMESTAMPTZ). On a Quack catalog a prepared statement that calls `now()` runs
+   twice, which duplicates rows and breaks the first snapshot run. This macro takes no relation, so it
+   applies to every DuckDB adapter (local, MotherDuck, LakeCompute), not only Quack targets.
+   TODO: https://github.com/duckdb/duckdb-quack/issues/374 - return `now()` again once that is fixed
+   (the revert touches all of them). #}
 {% macro duckdb__current_timestamp() -%}
-  now()
+  current_timestamp
 {%- endmacro %}
 
 {% macro duckdb__snapshot_string_as_time(timestamp) -%}

@@ -1,21 +1,20 @@
-use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
+use adbc_core::options::OptionValue;
 use dbt_adapter_core::AdapterType;
 use dbt_adbc::Connection;
-use dbt_adbc::bigquery::ERROR_DETAIL_JOB_ERROR_REASON;
 use dbt_adbc::duration::parse_duration;
 use dbt_auth::AdapterConfig;
 use dbt_common::Cancellable;
 use dbt_common::tracing::dbt_emit::emit_info_log_message;
 
+mod bigquery;
 mod databricks;
 mod lake_compute;
 mod redshift;
 mod snowflake;
 
-use crate::cow::lowercase;
-use crate::errors::is_bridge_adbc_error;
+use crate::error::is_bridge_adbc_error;
 
 #[derive(Debug)]
 pub enum BackoffStrategy {
@@ -50,55 +49,17 @@ impl BackoffStrategy {
 #[derive(Debug)]
 pub struct ConnectionRetryPolicy {
     adapter_type: AdapterType,
-    /// Retries on top of the initial attempt. `0` is effectively no-retry.
+    /// Retries on top of the initial attempt.
     pub max_retries: u32,
-    /// Per-iteration sleep between retry attempts, sourced from the profile
-    /// field `connect_timeout`. `None` means "use [`BackoffStrategy`]".
-    /// Matches the role of `retry_timeout` in Python's
-    /// `dbt-adapters/base/connections.py::retry_connection` (Snowflake and
-    /// Databricks pass `connect_timeout if not None else exponential_backoff`).
+    /// Fixed sleep between attempts, as `retry_timeout` in v1's `retry_connection`.
+    /// `None` sleeps per `backoff`.
     pub retry_sleep: Option<Duration>,
-    /// See [`BackoffStrategy`]. Used only when `retry_sleep` is `None`.
     pub backoff: BackoffStrategy,
 }
 
 impl ConnectionRetryPolicy {
-    /// Build a connection-establishment retry policy from a profile ([AdapterConfig]).
-    ///
-    /// No retries will happen if `max_retries` is zero or [ConnectionRetryPolicy::is_retryable]
-    /// always returns `false`.
-    ///
-    /// Profile fields (all optional):
-    /// - `connect_retries: int` — retries on top of the initial attempt
-    ///   (default per [`default_connect_retries`]). LakeCompute falls back to
-    ///   `retries` before the default.
-    /// - `connect_timeout: int (seconds) | duration string` — per-iteration
-    ///   sleep between attempts. When unset, [`BackoffStrategy::Quadratic`]
-    ///   provides the delay sequence (1s, 4s, 9s, …). Matches Python's
-    ///   `retry_timeout` semantics in `dbt-adapters::retry_connection`.
-    /// - `retry_all: bool = false` — catch every error class
-    /// - `retry_on_database_errors: bool = false` — broaden the retryable set
-    ///   to include database-level / unknown errors
     pub fn new(adapter_type: AdapterType, config: &AdapterConfig) -> ConnectionRetryPolicy {
-        let retries_keys: &[&str] = match adapter_type {
-            // https://github.com/dbt-labs/dbt-adapters/blob/802d40f0f0eb663c17e5be08d1e3fb2e55b9ee34/dbt-redshift/src/dbt/adapters/redshift/connections.py#L149-L150
-            AdapterType::Redshift => &["retries"],
-            AdapterType::LakeCompute => &["connect_retries", "retries"],
-            _ => &["connect_retries"],
-        };
-        let max_retries = retries_keys
-            .iter()
-            .find_map(|key| config.get_string(key))
-            .and_then(|v| v.parse::<u32>().ok())
-            .unwrap_or_else(|| Self::default_connect_retries(adapter_type));
-
-        // `connect_timeout` is typed as `Option<i64>` in the profile schema
-        // (see `dbt-schemas/src/schemas/profiles.rs`). Accept both bare
-        // integer seconds and duration strings (e.g. "30s", "2m") for
-        // symmetry with `parse_duration`. Per Python's
-        // `dbt-adapters::retry_connection` semantics, this is the
-        // per-iteration sleep between attempts — not a cumulative budget
-        // and not a per-attempt driver deadline.
+        // Integer seconds or a duration string ("30s", "2m").
         let retry_sleep = config.get_string("connect_timeout").and_then(|v| {
             let s = v.as_ref();
             s.parse::<u64>()
@@ -109,35 +70,45 @@ impl ConnectionRetryPolicy {
 
         ConnectionRetryPolicy {
             adapter_type,
-            max_retries,
+            max_retries: Self::max_retries(adapter_type, config),
             retry_sleep,
             backoff: BackoffStrategy::Quadratic,
         }
     }
 
-    /// Execute a connection attempt with retry according to the policy.
-    ///
-    /// `connect_fn` is called for each attempt. On retryable failures, the
-    /// per-iteration sleep [`retry_sleep`](Self::retry_sleep) (or the
-    /// quadratic [`backoff`](Self::backoff) when unset) is applied before
-    /// the next attempt. The final error after exhausting retries is the
-    /// error from the last attempt.
-    ///
-    /// The loop terminates when any of:
-    /// - the connect succeeds,
-    /// - `attempt >= self.max_retries`, or
-    /// - the error is not retryable per [`is_retryable`](Self::is_retryable).
+    fn max_retries(adapter_type: AdapterType, config: &AdapterConfig) -> u32 {
+        use AdapterType::*;
+        let keys: &[&str] = match adapter_type {
+            // https://github.com/dbt-labs/dbt-adapters/blob/802d40f0f0eb663c17e5be08d1e3fb2e55b9ee34/dbt-redshift/src/dbt/adapters/redshift/connections.py#L149-L150
+            Redshift => &["retries"],
+            LakeCompute => &["connect_retries", "retries"],
+            _ => &["connect_retries"],
+        };
+        let default = match adapter_type {
+            // v1 defaults to 1. The driver retries instead; see `UNCAPPED_MAX_RETRY_COUNT`.
+            Snowflake => 0,
+            LakeCompute => lake_compute::LAKE_COMPUTE_DEFAULT_RETRIES,
+            _ => 1,
+        };
+        keys.iter()
+            .find_map(|key| config.get_string(key))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    }
+
+    /// Calls `connect_fn` until it succeeds, fails with a non-retryable error, or
+    /// runs out of retries. Returns the error of the last attempt.
     pub fn execute(
         &self,
         config: &AdapterConfig,
-        connect_fn: impl FnMut() -> adbc_core::error::Result<Box<dyn Connection>>,
+        mut connect_fn: impl FnMut() -> adbc_core::error::Result<Box<dyn Connection>>,
     ) -> adbc_core::error::Result<Box<dyn Connection>> {
         let total_attempts = self.max_retries.saturating_add(1);
         retry_loop(
             self.max_retries,
             None,
-            connect_fn,
-            |err| self.is_retryable(config, err),
+            |_| connect_fn(),
+            |err| self.is_retryable(config, err).then_some(()),
             |attempt| match self.retry_sleep {
                 Some(t) => t,
                 None => self.backoff.delay_before_next_attempt(attempt),
@@ -152,20 +123,6 @@ impl ConnectionRetryPolicy {
                 ));
             },
         )
-    }
-
-    /// Per-adapter default for the `connect_retries` profile field.
-    ///
-    /// Snowflake intentionally diverges from dbt 1.X's `dbt-snowflake`
-    /// default of `1` overall, but it is more tolerant; see `UNCAPPED_MAX_RETRY_COUNT`.
-    fn default_connect_retries(adapter_type: AdapterType) -> u32 {
-        use AdapterType::*;
-        match adapter_type {
-            Snowflake => 0,
-            LakeCompute => lake_compute::LAKE_COMPUTE_DEFAULT_RETRIES,
-            // XXX: expand if customization is required
-            _ => 1,
-        }
     }
 
     fn is_retryable(&self, config: &AdapterConfig, err: &adbc_core::error::Error) -> bool {
@@ -187,39 +144,37 @@ impl ConnectionRetryPolicy {
     }
 }
 
-/// Shared retry-loop skeleton for [`ConnectionRetryPolicy`] and [`QueryRetryPolicy`].
+/// The first attempt has no state. On failure, `retry_state` returns the input
+/// for the next attempt, or `None` to stop. Stateless retries use `Some(())`.
 #[inline(always)]
-fn retry_loop<T, E>(
+fn retry_loop<T, E, S>(
     max_retries: u32,
     retry_deadline: Option<Duration>,
-    mut attempt_fn: impl FnMut() -> Result<T, E>,
-    is_retryable: impl Fn(&E) -> bool,
+    mut attempt_fn: impl FnMut(Option<S>) -> Result<T, E>,
+    retry_state: impl Fn(&E) -> Option<S>,
     delay_for: impl Fn(u32) -> Duration,
     on_retry: impl Fn(u32, Duration, &E),
 ) -> Result<T, E> {
     let started = Instant::now();
-    let mut attempt: u32 = 0;
-    loop {
-        match attempt_fn() {
-            Ok(v) => return Ok(v),
-            Err(err) => {
-                if attempt >= max_retries || !is_retryable(&err) {
-                    return Err(err);
-                }
-                let delay = delay_for(attempt + 1);
-                if retry_deadline
-                    .is_some_and(|budget| started.elapsed().saturating_add(delay) >= budget)
-                {
-                    return Err(err);
-                }
-                on_retry(attempt + 1, delay, &err);
-                if !delay.is_zero() {
-                    std::thread::sleep(delay);
-                }
-                attempt += 1;
-            }
+    let mut result = attempt_fn(None);
+    for attempt in 1..=max_retries {
+        let Err(err) = &result else {
+            break;
+        };
+        let Some(state) = retry_state(err) else {
+            break;
+        };
+        let delay = delay_for(attempt);
+        if retry_deadline.is_some_and(|budget| started.elapsed().saturating_add(delay) >= budget) {
+            break;
         }
+        on_retry(attempt, delay, err);
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+        result = attempt_fn(Some(state));
     }
+    result
 }
 
 /// Message substrings for transport-layer transient failures common to every Go-based ADBC driver
@@ -326,18 +281,26 @@ impl QueryRetryPolicy {
     /// [`is_retryable`](Self::is_retryable), up to `max_retries` times and within
     /// `retry_deadline`. The error returned is the one from the last attempt.
     ///
-    /// Cancellation is never retried.
+    /// BigQuery can resend a timed-out submission with the same job ID within each
+    /// attempt. Cancellation is never retried.
     pub fn execute<T>(
         &self,
-        query_fn: impl FnMut() -> Result<T, Cancellable<adbc_core::error::Error>>,
+        mut query_fn: impl FnMut(
+            &[(String, OptionValue)],
+        ) -> Result<T, Cancellable<adbc_core::error::Error>>,
     ) -> Result<T, Cancellable<adbc_core::error::Error>> {
         retry_loop(
             self.max_retries,
             self.retry_deadline,
-            query_fn,
+            |_| match self.adapter_type {
+                AdapterType::Bigquery => {
+                    bigquery::submit_job(&mut query_fn, bigquery::SUBMISSION_RETRY_DEADLINE)
+                }
+                _ => query_fn(&[]),
+            },
             |err| match err {
-                Cancellable::Cancelled => false,
-                Cancellable::Error(e) => self.is_retryable(e),
+                Cancellable::Cancelled => None,
+                Cancellable::Error(e) => self.is_retryable(e).then_some(()),
             },
             |attempt| BackoffStrategy::Exponential.delay_before_next_attempt(attempt),
             |_, _, _| {},
@@ -355,32 +318,9 @@ impl QueryRetryPolicy {
             // to clear, and the driver re-`Prepare`s fresh on every call -- enough to
             // recover from a stale-OID or missing-relation catalog race.
             AdapterType::Redshift => {
-                if self.retry_all {
-                    return true;
-                }
-                let msg = lowercase(Cow::Borrowed(&err.message));
-                // Catalog race after a concurrent DROP/CREATE.
-                msg.contains("could not open relation with oid")
-                    // MVCC serialization conflict.
-                    || msg.contains("conflict with concurrent transaction")
-                    // Schema catalog race (can also be a genuine permanent error).
-                    || (msg.contains("schema") && msg.contains("does not exist"))
+                redshift::is_retryable_redshift_query_error(self.retry_all, &err.message)
             }
-            AdapterType::Bigquery => err.details.as_ref().is_some_and(|details| {
-                details.iter().any(|(key, value)| {
-                    key == ERROR_DETAIL_JOB_ERROR_REASON
-                        && matches!(
-                            value.as_slice(),
-                            b"backendError"
-                                | b"internalError"
-                                | b"badGateway"
-                                | b"rateLimitExceeded"
-                                | b"jobBackendError"
-                                | b"jobInternalError"
-                                | b"jobRateLimitExceeded"
-                        )
-                })
-            }),
+            AdapterType::Bigquery => bigquery::is_retryable_bigquery_job_error(err),
             AdapterType::LakeCompute => lake_compute::is_retryable_lake_compute_error(err),
             _ => false,
         }
@@ -391,6 +331,9 @@ impl QueryRetryPolicy {
 mod tests {
     use super::*;
     use adbc_core::error::{Error as AdbcError, Status};
+    use dbt_adbc::bigquery::{
+        ERROR_DETAIL_JOB_CREATION_TIMEOUT_JOB_ID, ERROR_DETAIL_JOB_ERROR_REASON, QUERY_JOB_ID,
+    };
     use std::time::Instant;
 
     pub(crate) fn adbc_err(status: Status, msg: &str) -> AdbcError {
@@ -469,7 +412,7 @@ mod tests {
 
         let policy = QueryRetryPolicy::new(AdapterType::Redshift, &cfg_retry_all());
         let mut calls = 0;
-        let result: Result<i32, Cancellable<AdbcError>> = policy.execute(|| {
+        let result: Result<i32, Cancellable<AdbcError>> = policy.execute(|_| {
             calls += 1;
             Err(Cancellable::Error(bridge_err(
                 Status::Unauthenticated,
@@ -680,11 +623,11 @@ mod tests {
         let exhausted: Result<(), &str> = retry_loop(
             2,
             None,
-            || {
+            |_| {
                 attempts.set(attempts.get() + 1);
                 Err("boom")
             },
-            |_| true,
+            |_| Some(()),
             |_| Duration::ZERO,
             |_, _, _| retries.set(retries.get() + 1),
         );
@@ -697,11 +640,11 @@ mod tests {
         let permanent: Result<(), &str> = retry_loop(
             2,
             None,
-            || {
+            |_| {
                 attempts.set(attempts.get() + 1);
                 Err("boom")
             },
-            |_| false,
+            |_| None::<()>,
             |_| Duration::ZERO,
             |_, _, _| retries.set(retries.get() + 1),
         );
@@ -714,15 +657,17 @@ mod tests {
         let recovered: Result<u8, &str> = retry_loop(
             2,
             None,
-            || {
+            |state| {
                 attempts.set(attempts.get() + 1);
                 if attempts.get() == 1 {
+                    assert_eq!(state, None);
                     Err("boom")
                 } else {
+                    assert_eq!(state, Some(7));
                     Ok(7)
                 }
             },
-            |_| true,
+            |_| Some(7),
             |_| Duration::ZERO,
             |attempt, _, _| reported.set(attempt),
         );
@@ -871,6 +816,109 @@ mod tests {
         assert!(!policy.is_retryable(&adbc_err(Status::Internal, "backendError")));
     }
 
+    fn job_creation_timeout(job_id: &str) -> AdbcError {
+        let mut err = adbc_err(Status::Timeout, "job creation timed out");
+        err.details = Some(vec![(
+            ERROR_DETAIL_JOB_CREATION_TIMEOUT_JOB_ID.into(),
+            job_id.as_bytes().to_vec(),
+        )]);
+        err
+    }
+
+    fn resend_job_id(options: &[(String, OptionValue)]) -> Option<String> {
+        options.iter().find_map(|(key, value)| match value {
+            OptionValue::String(job_id) if key == QUERY_JOB_ID => Some(job_id.clone()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn query_retry_policy_bigquery_skips_cancellation_bridge_errors_and_missing_ids() {
+        let policy = QueryRetryPolicy::new(AdapterType::Bigquery, &cfg_default());
+        let mut bridge = job_creation_timeout("adbc-1");
+        bridge.sqlstate = b"08R07".map(|b| b as _);
+        for err in [
+            Cancellable::Cancelled,
+            Cancellable::Error(bridge),
+            Cancellable::Error(job_creation_timeout("")),
+            Cancellable::Error(adbc_err(Status::Timeout, "job creation timed out")),
+        ] {
+            let mut failure = Some(err);
+            let result = policy.execute(|_| failure.take().map_or(Ok(()), Err));
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn query_retry_policy_bigquery_stops_before_backoff_reaches_the_submission_deadline() {
+        let mut calls = 0;
+        let result: Result<(), _> = bigquery::submit_job(
+            |_| {
+                calls += 1;
+                assert_eq!(calls, 1);
+                Err(Cancellable::Error(job_creation_timeout("adbc-1")))
+            },
+            Duration::from_secs(1),
+        );
+        assert!(matches!(result, Err(Cancellable::Error(err)) if err.status == Status::Timeout));
+    }
+
+    #[test]
+    fn query_retry_policy_bigquery_retries_repeated_timeouts_with_the_same_job_id() {
+        let policy = QueryRetryPolicy::new(AdapterType::Bigquery, &cfg_default());
+        let mut calls = 0;
+        let result = policy.execute(|options| {
+            calls += 1;
+            assert_eq!(
+                resend_job_id(options).as_deref(),
+                (calls > 1).then_some("adbc-1")
+            );
+            if calls <= 2 {
+                Err(Cancellable::Error(job_creation_timeout("adbc-1")))
+            } else {
+                Ok(42)
+            }
+        });
+        assert_eq!(result.unwrap(), 42);
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn query_retry_policy_bigquery_resends_with_job_retries_disabled_but_does_not_rerun() {
+        let cfg = AdapterConfig::new(dbt_yaml::Mapping::from_iter([(
+            "job_retries".into(),
+            0.into(),
+        )]));
+        let policy = QueryRetryPolicy::new(AdapterType::Bigquery, &cfg);
+        let mut calls = 0;
+        let result: Result<(), _> = policy.execute(|options| {
+            calls += 1;
+            if calls == 1 {
+                return Err(Cancellable::Error(job_creation_timeout("adbc-1")));
+            }
+            assert_eq!(resend_job_id(options).as_deref(), Some("adbc-1"));
+            Err(Cancellable::Error(terminal_job_error("backendError")))
+        });
+        assert!(matches!(result, Err(Cancellable::Error(err)) if err.message == "job failed"));
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn query_retry_policy_bigquery_resends_a_timed_out_job_with_its_id_then_reruns_as_new() {
+        let policy = QueryRetryPolicy::new(AdapterType::Bigquery, &cfg_default());
+        let mut job_ids = Vec::new();
+        let result = policy.execute(|options| {
+            job_ids.push(resend_job_id(options));
+            match job_ids.len() {
+                1 => Err(Cancellable::Error(job_creation_timeout("adbc-1"))),
+                2 => Err(Cancellable::Error(terminal_job_error("backendError"))),
+                _ => Ok(42),
+            }
+        });
+        assert_eq!(result.unwrap(), 42);
+        assert_eq!(job_ids, [None, Some("adbc-1".to_string()), None]);
+    }
+
     #[test]
     fn query_retry_policy_bigquery_reads_job_settings() {
         let cfg = AdapterConfig::new(dbt_yaml::Mapping::from_iter([
@@ -906,7 +954,7 @@ mod tests {
         let cfg = AdapterConfig::new(dbt_yaml::Mapping::new());
         let policy = QueryRetryPolicy::new(AdapterType::Bigquery, &cfg);
         let mut calls = 0;
-        let result = policy.execute(|| {
+        let result = policy.execute(|_| {
             calls += 1;
             if calls == 1 {
                 Err(Cancellable::Error(terminal_job_error("backendError")))
@@ -942,7 +990,7 @@ mod tests {
         let cfg = AdapterConfig::new(dbt_yaml::Mapping::new());
         let policy = QueryRetryPolicy::new(AdapterType::Redshift, &cfg);
         let mut calls = 0;
-        let result: Result<i32, Cancellable<AdbcError>> = policy.execute(|| {
+        let result: Result<i32, Cancellable<AdbcError>> = policy.execute(|_| {
             calls += 1;
             if calls < 2 {
                 Err(Cancellable::Error(adbc_err(
@@ -961,7 +1009,7 @@ mod tests {
         let cfg = AdapterConfig::new(dbt_yaml::Mapping::new());
         let policy = QueryRetryPolicy::new(AdapterType::Redshift, &cfg);
         let mut calls = 0;
-        let result: Result<i32, Cancellable<AdbcError>> = policy.execute(|| {
+        let result: Result<i32, Cancellable<AdbcError>> = policy.execute(|_| {
             calls += 1;
             if calls < 2 {
                 Err(Cancellable::Error(adbc_err(
@@ -980,7 +1028,7 @@ mod tests {
         let cfg = AdapterConfig::new(dbt_yaml::Mapping::new());
         let policy = QueryRetryPolicy::new(AdapterType::Redshift, &cfg);
         let mut calls = 0;
-        let result: Result<i32, Cancellable<AdbcError>> = policy.execute(|| {
+        let result: Result<i32, Cancellable<AdbcError>> = policy.execute(|_| {
             calls += 1;
             if calls < 2 {
                 Err(Cancellable::Error(adbc_err(
@@ -999,7 +1047,7 @@ mod tests {
         let cfg = AdapterConfig::new(dbt_yaml::Mapping::new());
         let policy = QueryRetryPolicy::new(AdapterType::Redshift, &cfg);
         let mut calls = 0;
-        let result: Result<i32, Cancellable<AdbcError>> = policy.execute(|| {
+        let result: Result<i32, Cancellable<AdbcError>> = policy.execute(|_| {
             calls += 1;
             Err(Cancellable::Error(adbc_err(
                 Status::InvalidArguments,
@@ -1016,7 +1064,7 @@ mod tests {
         let cfg = AdapterConfig::new(mapping);
         let policy = QueryRetryPolicy::new(AdapterType::Redshift, &cfg);
         let mut calls = 0;
-        let result: Result<i32, Cancellable<AdbcError>> = policy.execute(|| {
+        let result: Result<i32, Cancellable<AdbcError>> = policy.execute(|_| {
             calls += 1;
             if calls < 2 {
                 Err(Cancellable::Error(adbc_err(
@@ -1036,7 +1084,7 @@ mod tests {
         let cfg = AdapterConfig::new(mapping);
         let policy = QueryRetryPolicy::new(AdapterType::Redshift, &cfg);
         let mut calls = 0;
-        let result: Result<i32, Cancellable<AdbcError>> = policy.execute(|| {
+        let result: Result<i32, Cancellable<AdbcError>> = policy.execute(|_| {
             calls += 1;
             Err(Cancellable::Error(adbc_err(
                 Status::Internal,
@@ -1053,7 +1101,7 @@ mod tests {
         let cfg = AdapterConfig::new(dbt_yaml::Mapping::new());
         let policy = QueryRetryPolicy::new(AdapterType::Redshift, &cfg);
         let mut calls = 0;
-        let result: Result<i32, Cancellable<AdbcError>> = policy.execute(|| {
+        let result: Result<i32, Cancellable<AdbcError>> = policy.execute(|_| {
             calls += 1;
             Err(Cancellable::Cancelled)
         });
@@ -1068,7 +1116,7 @@ mod tests {
         let policy = QueryRetryPolicy::new(AdapterType::Snowflake, &cfg);
         assert_eq!(policy.max_retries, 0);
         let mut calls = 0;
-        let result: Result<i32, Cancellable<AdbcError>> = policy.execute(|| {
+        let result: Result<i32, Cancellable<AdbcError>> = policy.execute(|_| {
             calls += 1;
             Err(Cancellable::Error(adbc_err(
                 Status::Internal,
@@ -1091,7 +1139,7 @@ mod tests {
         assert!(policy.retries_on_same_statement());
         assert_eq!(policy.max_retries, 5);
         let mut calls = 0;
-        let result = policy.execute(|| {
+        let result = policy.execute(|_| {
             calls += 1;
             if calls == 1 {
                 // The API was unreachable while waiting on the query.
@@ -1143,7 +1191,7 @@ mod tests {
         );
 
         let mut calls = 0;
-        let result: Result<i32, Cancellable<AdbcError>> = policy(0).execute(|| {
+        let result: Result<i32, Cancellable<AdbcError>> = policy(0).execute(|_| {
             calls += 1;
             Err(Cancellable::Error(lake_compute_err(5000)))
         });
@@ -1155,7 +1203,7 @@ mod tests {
     fn query_retry_policy_lake_compute_retries_a_driver_timeout() {
         let policy = QueryRetryPolicy::new(AdapterType::LakeCompute, &cfg_default());
         let mut calls = 0;
-        let result = policy.execute(|| {
+        let result = policy.execute(|_| {
             calls += 1;
             if calls == 1 {
                 // The driver stopped waiting. The query keeps running.
@@ -1179,7 +1227,7 @@ mod tests {
     fn query_retry_policy_skips_bridge_stream_errors_with_retry_all() {
         let policy = QueryRetryPolicy::new(AdapterType::Redshift, &cfg_retry_all());
         let mut calls = 0;
-        let result: Result<i32, Cancellable<AdbcError>> = policy.execute(|| {
+        let result: Result<i32, Cancellable<AdbcError>> = policy.execute(|_| {
             calls += 1;
             Err(Cancellable::Error(bridge_stream_err()))
         });

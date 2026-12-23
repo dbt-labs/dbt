@@ -2632,6 +2632,7 @@ mod tests {
                         compare_unrendered_code: None,
                         ignore_external_modifications: None,
                         compare_selected_columns: None,
+                        enabled: None,
                     })
                 }),
             ),
@@ -2940,6 +2941,7 @@ mod tests {
                         compare_unrendered_code: None,
                         ignore_external_modifications: None,
                         compare_selected_columns: None,
+                        enabled: None,
                     })
                 }),
             ),

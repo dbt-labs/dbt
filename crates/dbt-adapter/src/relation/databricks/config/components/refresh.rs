@@ -1,6 +1,5 @@
 //! https://github.com/databricks/dbt-databricks/blob/main/dbt/adapters/databricks/relation_configs/refresh.py
 
-use crate::errors::{AdapterError, AdapterResult};
 use crate::relation::config_v2::{
     ComponentConfig, ComponentConfigLoader, SimpleComponentConfigImpl, impl_loader,
 };
@@ -8,6 +7,7 @@ use crate::relation::databricks::config::{
     DatabricksRelationMetadata, DatabricksRelationMetadataKey,
 };
 use dbt_adapter_engine::cow::uppercase;
+use dbt_adapter_engine::error::{AdapterError, AdapterResult};
 use dbt_schemas::schemas::DbtModel;
 use dbt_schemas::schemas::InternalDbtNodeAttributes;
 use minijinja::value::Value;

@@ -18,5 +18,9 @@ serde_json = { workspace = true }
 serde_repr = { workspace = true }
 url = { workspace = true }
 
+[dev-dependencies]
+dbt-runtime = { workspace = true }
+tokio = { workspace = true }
+
 [lints]
 workspace = true

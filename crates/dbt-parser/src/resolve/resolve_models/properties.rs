@@ -11,11 +11,11 @@ use crate::resolve::resolve_utils::deep_merge_yaml;
 use dbt_common::FsResult;
 use dbt_jinja_utils::jinja_environment::JinjaEnv;
 use dbt_schemas::schemas::properties::MinimalSchemaValue;
-use dbt_schemas::schemas::serde::FloatOrString;
+use dbt_schemas::schemas::serde::{FloatOrString, StringOrInteger};
 use dbt_yaml::Verbatim;
 use minijinja::Value as MinijinjaValue;
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The names that the model `item` defines: one for each of its versions.
 pub(crate) fn index_model(
@@ -103,7 +103,12 @@ pub(crate) fn take_model_entries(
 #[derive(Debug, Clone)]
 pub struct VersionInfo {
     pub version: String,
-    pub latest_version: String,
+    /// `version` as the node stores it. A quoted `v: "0"` stays a string, as in dbt-core.
+    /// Otherwise `0` becomes an integer, which is false in Jinja's `{% if node.version %}`.
+    pub node_version: StringOrInteger,
+    /// `latest_version` as the node stores it. It has the type of the version it names, so
+    /// `node_version == node_latest_version` holds for the latest version however each is quoted.
+    pub node_latest_version: StringOrInteger,
     pub versioned_name: String,
     /// This version's raw `config:` mapping. Consumed only by
     /// [`merge_version_config_into_schema_value`]; a second merge would apply it twice.
@@ -143,6 +148,20 @@ fn merge_version_config_into_schema_value(
 // Collect and build a properites config for all versions of a model
 fn collect_model_version_info(model: &MinimalSchemaValue) -> Vec<(String, Option<VersionInfo>)> {
     if let Some(versions) = &model.versions {
+        let quoted_versions: BTreeSet<String> = versions
+            .iter()
+            .filter_map(|v| match &v.v {
+                dbt_yaml::Value::String(s, _) => Some(s.to_string()),
+                _ => None,
+            })
+            .collect();
+        let node_version = |version: &String| {
+            if quoted_versions.contains(version) {
+                StringOrInteger::String(version.clone())
+            } else {
+                version.clone().into()
+            }
+        };
         let mut version_entries = versions
             .iter()
             .map(|v| {
@@ -226,7 +245,8 @@ fn collect_model_version_info(model: &MinimalSchemaValue) -> Vec<(String, Option
                     d.clone(),
                     Some(VersionInfo {
                         version: v.clone(),
-                        latest_version: latest_version.clone(),
+                        node_version: node_version(v),
+                        node_latest_version: node_version(&latest_version),
                         versioned_name: d.clone(),
                         all_versions: version_entries
                             .iter()
@@ -348,7 +368,10 @@ mod tests {
             assert_eq!(entry.name, "customers");
             let version_info = entry.version_info.as_ref().expect("a version");
             assert_eq!(version_info.version, version);
-            assert_eq!(version_info.latest_version, "2");
+            assert_eq!(
+                version_info.node_latest_version,
+                StringOrInteger::Integer(2)
+            );
             assert_eq!(version_info.versioned_name, key);
             assert_eq!(version_info.all_versions.len(), 2);
         }
@@ -368,6 +391,63 @@ mod tests {
             schema(&entries["customers_latest"]).as_deref(),
             Some("core")
         );
+        Ok(())
+    }
+
+    /// The node version and node latest version of each entry of `customers`, by entry name.
+    async fn node_versions(
+        versions_yaml: &str,
+    ) -> FsResult<BTreeMap<String, (StringOrInteger, StringOrInteger)>> {
+        let entries = model_entries(&[(
+            "a.yml",
+            &format!("models:\n  - name: customers\n{versions_yaml}"),
+        )])
+        .await?;
+        Ok(entries
+            .into_iter()
+            .map(|(key, entry)| {
+                let info = entry.version_info.expect("a version");
+                (key, (info.node_version, info.node_latest_version))
+            })
+            .collect())
+    }
+
+    #[dbt_runtime::test]
+    async fn a_quoted_version_stays_a_string() -> FsResult<()> {
+        // dbt-core keeps `"0"` as a string. A string `0` is true in `{% if node.version %}`,
+        // so the default alias keeps its `_v0` suffix.
+        let versions = node_versions("    versions:\n      - v: \"0\"\n      - v: 1\n").await?;
+        assert_eq!(
+            versions["customers_v0"].0,
+            StringOrInteger::String("0".to_string())
+        );
+        assert_eq!(versions["customers_v1"].0, StringOrInteger::Integer(1));
+        assert_eq!(versions["customers"].0, StringOrInteger::Integer(1));
+        Ok(())
+    }
+
+    #[dbt_runtime::test]
+    async fn an_unquoted_version_stays_an_integer() -> FsResult<()> {
+        // `v: 0` is an integer, as in dbt-core.
+        let versions = node_versions("    versions:\n      - v: 0\n      - v: 1\n").await?;
+        assert_eq!(versions["customers_v0"].0, StringOrInteger::Integer(0));
+        assert_eq!(versions["customers_v1"].0, StringOrInteger::Integer(1));
+        Ok(())
+    }
+
+    #[dbt_runtime::test]
+    async fn the_latest_version_has_the_type_of_the_version_it_names() -> FsResult<()> {
+        // `latest_version: 0` is not quoted but `v: "0"` is. They must compare equal, or the
+        // unversioned `ref` and the `latest` selector stop finding the latest version.
+        let versions = node_versions(
+            "    latest_version: 0\n    versions:\n      - v: \"0\"\n      - v: \"-1\"\n",
+        )
+        .await?;
+        let (version, latest_version) = &versions["customers_v0"];
+        assert_eq!(version, latest_version);
+        assert_eq!(*latest_version, StringOrInteger::String("0".to_string()));
+        assert_eq!(versions["customers"].0, versions["customers"].1);
+        assert_ne!(versions["customers_v-1"].0, versions["customers_v-1"].1);
         Ok(())
     }
 

@@ -75,7 +75,9 @@ use crate::resolve::resolve_models::properties::take_model_entries;
 use crate::resolve::resolve_selectors::{
     resolve_final_selectors, resolve_manifest_selectors, resolve_selectors_from_yaml,
 };
-use crate::resolve::resolve_semantic_models::uses_legacy_semantic_layer_spec;
+use crate::resolve::resolve_semantic_models::{
+    semantic_models_disabled_by_root, uses_legacy_semantic_layer_spec,
+};
 use crate::resolve::resolve_utils::validate_adapter_project_configs;
 use crate::unused_config_paths::check_unused_resource_config_paths;
 
@@ -1109,13 +1111,17 @@ pub async fn resolve_inner(
         kinds.off_keys(),
     )
     .await?;
-    let semantic_layer_spec_is_legacy = uses_legacy_semantic_layer_spec(
-        &properties,
+    let semantic_models_disabled_by_root = semantic_models_disabled_by_root(
         package,
         dbt_state.root_package(),
         root_project_configs,
         adapter_type,
     )?;
+    let semantic_layer_spec_is_legacy = uses_legacy_semantic_layer_spec(
+        &properties,
+        &package.dbt_project.name,
+        semantic_models_disabled_by_root,
+    );
 
     let package_name = package.dbt_project.name.as_str();
 
@@ -1197,6 +1203,7 @@ pub async fn resolve_inner(
         package_name,
         package_quoting,
         semantic_layer_spec_is_legacy,
+        semantic_models_disabled_by_root,
         typed_models_properties,
         properties,
         model_properties,

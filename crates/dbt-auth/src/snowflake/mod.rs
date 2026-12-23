@@ -1,10 +1,11 @@
 pub mod key_format;
 
-use crate::{AdapterConfig, Auth, AuthError, AuthWarningPrinter};
+use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthMethod, AuthWarningPrinter};
 use database::Builder as DatabaseBuilder;
 use dbt_adbc::database::LogLevel;
 use dbt_adbc::{Backend, database, snowflake};
 
+use std::borrow::Cow;
 use std::fs;
 use std::sync::Once;
 
@@ -114,7 +115,7 @@ fn validate_warehouse_auth_fields(config: &AdapterConfig) -> Result<(), AuthErro
 
 fn parse_workload_identity<'a>(
     config: &'a AdapterConfig,
-) -> Result<SnowflakeAuthIR<'a>, AuthError> {
+) -> Result<SnowflakeAuthType<'a>, AuthError> {
     let provider = config.get_str("workload_identity_provider");
     let provider_valid = provider.is_some_and(|p| {
         ACCEPTED_WORKLOAD_IDENTITY_PROVIDERS
@@ -137,7 +138,7 @@ fn parse_workload_identity<'a>(
         ));
     }
 
-    Ok(SnowflakeAuthIR::WorkloadIdentity {
+    Ok(SnowflakeAuthType::WorkloadIdentity {
         provider,
         entra_resource,
         token: config.get_str("token"),
@@ -157,7 +158,7 @@ fn warn_ignored_auth_field(
 }
 
 #[derive(Debug)]
-enum SnowflakeAuthIR<'a> {
+enum SnowflakeAuthType<'a> {
     Warehouse {
         user: &'a str,
         password: &'a str,
@@ -205,14 +206,50 @@ enum SnowflakeAuthIR<'a> {
     },
 }
 
-impl<'a> SnowflakeAuthIR<'a> {
-    pub fn apply(
-        self,
+struct SnowflakeConnArgs<'a> {
+    /// Driver options and the profile values written to them, in profile-key order.
+    pub named_options: Vec<(&'static str, Cow<'a, str>)>,
+    /// The profile `application_name`, else `DBT_APPLICATION_NAME`, else [APP_NAME].
+    pub application_name: String,
+    /// `DBT_SNOWFLAKE_LOGIN_TIMEOUT`.
+    pub login_timeout: Option<String>,
+    /// The profile `request_timeout` in seconds, else [DEFAULT_REQUEST_TIMEOUT].
+    pub request_timeout: String,
+    /// `DBT_SNOWFLAKE_CLIENT_TIMEOUT`.
+    pub client_timeout: Option<String>,
+    /// `DBT_SNOWFLAKE_AUTH_CLIENT_TIMEOUT`.
+    pub auth_client_timeout: Option<String>,
+    /// The profile `driver_log_level`, checked, else fatal.
+    pub log_tracing: String,
+}
+
+struct SnowflakeAuthIR<'a> {
+    pub auth: SnowflakeAuthType<'a>,
+    pub conn: SnowflakeConnArgs<'a>,
+}
+
+impl<'a> AuthArgsIR for SnowflakeAuthIR<'a> {
+    fn auth_method(&self) -> AuthMethod {
+        use SnowflakeAuthType::*;
+        match &self.auth {
+            Warehouse { .. } => AuthMethod::Password,
+            WarehouseMFA { .. } => AuthMethod::PasswordMfa,
+            KeypairPath { .. } | KeypairInline { .. } => AuthMethod::KeyPair,
+            NativeOauth { .. } => AuthMethod::OAuthRefreshToken,
+            NativeOauthJWT { .. } => AuthMethod::AccessToken,
+            Sso { .. } => AuthMethod::Browser,
+            Pat { .. } => AuthMethod::PersonalAccessToken,
+            WorkloadIdentity { .. } => AuthMethod::WorkloadIdentityFederation,
+        }
+    }
+
+    fn apply(
+        self: Box<Self>,
         mut builder: DatabaseBuilder,
         warning_printer: &dyn AuthWarningPrinter,
     ) -> Result<DatabaseBuilder, AuthError> {
-        match self {
-            Self::NativeOauth {
+        match self.auth {
+            SnowflakeAuthType::NativeOauth {
                 client_id,
                 client_secret,
                 refresh_token,
@@ -223,7 +260,7 @@ impl<'a> SnowflakeAuthIR<'a> {
                 builder.with_named_option(snowflake::REFRESH_TOKEN, refresh_token)?;
                 builder.with_named_option(snowflake::CLIENT_STORE_TEMP_CREDS, "true")?;
             }
-            Self::NativeOauthJWT {
+            SnowflakeAuthType::NativeOauthJWT {
                 user,
                 password,
                 access_token,
@@ -238,7 +275,7 @@ impl<'a> SnowflakeAuthIR<'a> {
                 builder.with_named_option(snowflake::AUTH_TOKEN, access_token)?;
                 builder.with_named_option(snowflake::CLIENT_STORE_TEMP_CREDS, "true")?;
             }
-            Self::Sso { user } => {
+            SnowflakeAuthType::Sso { user } => {
                 builder.with_username(user);
                 builder.with_password(ADBC_STUB_PASSWORD);
                 builder.with_named_option(
@@ -247,7 +284,7 @@ impl<'a> SnowflakeAuthIR<'a> {
                 )?;
                 builder.with_named_option(snowflake::CLIENT_STORE_TEMP_CREDS, "true")?;
             }
-            Self::KeypairPath {
+            SnowflakeAuthType::KeypairPath {
                 user,
                 path,
                 passphrase,
@@ -273,7 +310,7 @@ impl<'a> SnowflakeAuthIR<'a> {
                     builder.with_named_option(snowflake::JWT_PRIVATE_KEY, path)?;
                 }
             }
-            Self::KeypairInline {
+            SnowflakeAuthType::KeypairInline {
                 user,
                 private_key,
                 passphrase,
@@ -290,7 +327,7 @@ impl<'a> SnowflakeAuthIR<'a> {
                     builder.with_named_option(snowflake::JWT_PRIVATE_KEY_PKCS8_PASSWORD, pass)?;
                 }
             }
-            Self::WarehouseMFA { user, password } => {
+            SnowflakeAuthType::WarehouseMFA { user, password } => {
                 builder.with_username(user);
                 builder.with_password(password);
                 builder.with_named_option(
@@ -299,11 +336,11 @@ impl<'a> SnowflakeAuthIR<'a> {
                 )?;
                 builder.with_named_option(snowflake::CLIENT_CACHE_MFA_TOKEN, "true")?;
             }
-            Self::Warehouse { user, password } => {
+            SnowflakeAuthType::Warehouse { user, password } => {
                 builder.with_username(user);
                 builder.with_password(password);
             }
-            Self::Pat { user, token } => {
+            SnowflakeAuthType::Pat { user, token } => {
                 // PAT auth uses User + Token only when building the auth request body
                 // https://github.com/snowflakedb/gosnowflake/blob/v1.17.1/auth.go#L53
                 builder.with_username(user);
@@ -313,7 +350,7 @@ impl<'a> SnowflakeAuthIR<'a> {
                 )?;
                 builder.with_named_option(snowflake::AUTH_TOKEN, token)?;
             }
-            Self::WorkloadIdentity {
+            SnowflakeAuthType::WorkloadIdentity {
                 provider,
                 entra_resource,
                 token,
@@ -335,6 +372,29 @@ impl<'a> SnowflakeAuthIR<'a> {
             }
         }
 
+        let conn = self.conn;
+        for (option, value) in conn.named_options {
+            builder.with_named_option(option, value.into_owned())?;
+        }
+        builder.with_named_option(snowflake::APPLICATION_NAME, conn.application_name)?;
+        if let Some(login_timeout) = conn.login_timeout {
+            builder.with_named_option(snowflake::LOGIN_TIMEOUT, login_timeout)?;
+        }
+        builder.with_named_option(snowflake::REQUEST_TIMEOUT, conn.request_timeout)?;
+        builder.with_named_option(
+            snowflake::MAX_RETRY_COUNT,
+            UNCAPPED_MAX_RETRY_COUNT.to_string(),
+        )?;
+        // Keep every fractional digit of TIME and TIMESTAMP_* values, as dbt v1 does.
+        builder.with_named_option(snowflake::LOSSLESS_TIME_UNIT, "true")?;
+        if let Some(client_timeout) = conn.client_timeout {
+            builder.with_named_option(snowflake::CLIENT_TIMEOUT, client_timeout)?;
+        }
+        if let Some(auth_client_timeout) = conn.auth_client_timeout {
+            builder.with_named_option(snowflake::AUTH_CLIENT_TIMEOUT, auth_client_timeout)?;
+        }
+        builder.with_named_option(snowflake::LOG_TRACING, conn.log_tracing)?;
+
         Ok(builder)
     }
 }
@@ -343,7 +403,7 @@ impl<'a> SnowflakeAuthIR<'a> {
 fn parse_auth<'a>(
     config: &'a AdapterConfig,
     warning_printer: &dyn AuthWarningPrinter,
-) -> Result<SnowflakeAuthIR<'a>, AuthError> {
+) -> Result<SnowflakeAuthType<'a>, AuthError> {
     // Case 1: Profile has `method`. We can do strict evaluation of their profiles.yml
     if let Some(method) = config.get_str("method") {
         if config.get_str("authenticator").is_some() {
@@ -372,12 +432,12 @@ fn parse_auth<'a>(
                     (Some(_), Some(_)) => Err(AuthError::config(
                         "Cannot specify both 'private_key' and 'private_key_path'",
                     )),
-                    (Some(path), None) => Ok(SnowflakeAuthIR::KeypairPath {
+                    (Some(path), None) => Ok(SnowflakeAuthType::KeypairPath {
                         user,
                         path,
                         passphrase: pk_pass,
                     }),
-                    (None, Some(raw)) => Ok(SnowflakeAuthIR::KeypairInline {
+                    (None, Some(raw)) => Ok(SnowflakeAuthType::KeypairInline {
                         user,
                         private_key: raw,
                         passphrase: pk_pass,
@@ -394,7 +454,7 @@ fn parse_auth<'a>(
 
                 config
                     .get_str("user")
-                    .map(|user| SnowflakeAuthIR::Sso { user })
+                    .map(|user| SnowflakeAuthType::Sso { user })
                     .ok_or_else(|| {
                         AuthError::config("Snowflake SSO authentication requires 'user'.")
                     })
@@ -420,7 +480,7 @@ fn parse_auth<'a>(
 
                 match (cid, sec, tok) {
                     (Some(client_id), Some(client_secret), Some(refresh_token)) => {
-                        Ok(SnowflakeAuthIR::NativeOauth {
+                        Ok(SnowflakeAuthType::NativeOauth {
                             client_id,
                             client_secret,
                             refresh_token,
@@ -433,7 +493,7 @@ fn parse_auth<'a>(
             }
             "snowflake_oauth_jwt" => {
                 if let Some(access_token) = config.get_str("jwt_token") {
-                    Ok(SnowflakeAuthIR::NativeOauthJWT {
+                    Ok(SnowflakeAuthType::NativeOauthJWT {
                         user: config.get_str("user"),
                         password: config.get_str("password"),
                         access_token,
@@ -446,14 +506,14 @@ fn parse_auth<'a>(
             }
             "warehouse" => {
                 validate_warehouse_auth_fields(config)?;
-                Ok(SnowflakeAuthIR::Warehouse {
+                Ok(SnowflakeAuthType::Warehouse {
                     user: config.get_str("user").expect("validated above"),
                     password: config.get_str("password").expect("validated above"),
                 })
             }
             "warehouse_mfa" => {
                 validate_warehouse_auth_fields(config)?;
-                Ok(SnowflakeAuthIR::WarehouseMFA {
+                Ok(SnowflakeAuthType::WarehouseMFA {
                     user: config.get_str("user").expect("validated above"),
                     password: config.get_str("password").expect("validated above"),
                 })
@@ -468,7 +528,7 @@ fn parse_auth<'a>(
                 if config.contains_key("password") {
                     warn_ignored_auth_field(warning_printer, "PAT", "password");
                 }
-                Ok(SnowflakeAuthIR::Pat { user, token })
+                Ok(SnowflakeAuthType::Pat { user, token })
             }
             "workload_identity" => parse_workload_identity(config),
             unsupported_method => Err(AuthError::config(format!(
@@ -504,7 +564,7 @@ fn parse_auth<'a>(
                             warn_ignored_auth_field(warning_printer, "keypair", "password");
                         }
 
-                        Ok(SnowflakeAuthIR::KeypairPath {
+                        Ok(SnowflakeAuthType::KeypairPath {
                             user: config.get_str("user").expect("validated above"),
                             path: value,
                             passphrase: config.get_str("private_key_passphrase"),
@@ -520,7 +580,7 @@ fn parse_auth<'a>(
                             warn_ignored_auth_field(warning_printer, "keypair", "password");
                         }
 
-                        Ok(SnowflakeAuthIR::KeypairInline {
+                        Ok(SnowflakeAuthType::KeypairInline {
                             user: config.get_str("user").expect("validated above"),
                             private_key: value,
                             passphrase: config.get_str("private_key_passphrase"),
@@ -541,12 +601,12 @@ fn parse_auth<'a>(
                         let raw = config.get_str("private_key");
 
                         match (path, raw) {
-                            (Some(p), _) => Ok(SnowflakeAuthIR::KeypairPath {
+                            (Some(p), _) => Ok(SnowflakeAuthType::KeypairPath {
                                 user: config.get_str("user").expect("validated above"),
                                 path: p,
                                 passphrase: Some(value),
                             }),
-                            (None, Some(r)) => Ok(SnowflakeAuthIR::KeypairInline {
+                            (None, Some(r)) => Ok(SnowflakeAuthType::KeypairInline {
                                 user: config.get_str("user").expect("validated above"),
                                 private_key: r,
                                 passphrase: Some(value),
@@ -571,7 +631,7 @@ fn parse_auth<'a>(
                         let tok = config.get_str("token");
                         match (cid, sec, tok) {
                             (Some(client_id), Some(client_secret), Some(refresh_token)) => {
-                                Ok(SnowflakeAuthIR::NativeOauth {
+                                Ok(SnowflakeAuthType::NativeOauth {
                                     // Unlike other auth methods, oauth does NOT want to be stubbed
                                     // with user/password
                                     client_id,
@@ -592,7 +652,7 @@ fn parse_auth<'a>(
 
                             config
                                 .get_str("user")
-                                .map(|user| SnowflakeAuthIR::Sso { user })
+                                .map(|user| SnowflakeAuthType::Sso { user })
                                 .ok_or_else(|| {
                                     AuthError::config(
                                         "Snowflake SSO authentication requires 'user'.",
@@ -612,7 +672,7 @@ fn parse_auth<'a>(
 
                             match (cid, sec, tok) {
                                 (Some(client_id), Some(client_secret), Some(refresh_token)) => {
-                                    Ok(SnowflakeAuthIR::NativeOauth {
+                                    Ok(SnowflakeAuthType::NativeOauth {
                                         client_id,
                                         client_secret,
                                         refresh_token,
@@ -625,7 +685,7 @@ fn parse_auth<'a>(
                         } else if value == "jwt" {
                             config
                                 .get_str("token")
-                                .map(|access_token| SnowflakeAuthIR::NativeOauthJWT {
+                                .map(|access_token| SnowflakeAuthType::NativeOauthJWT {
                                     user: config.get_str("user"),
                                     password: config.get_str("password"),
                                     access_token,
@@ -635,7 +695,7 @@ fn parse_auth<'a>(
                                 })
                         } else if value == "username_password_mfa" {
                             validate_warehouse_auth_fields(config)?;
-                            Ok(SnowflakeAuthIR::WarehouseMFA {
+                            Ok(SnowflakeAuthType::WarehouseMFA {
                                 user: config.get_str("user").expect("validated above"),
                                 password: config.get_str("password").expect("validated above"),
                             })
@@ -649,7 +709,7 @@ fn parse_auth<'a>(
                             if config.contains_key("password") {
                                 warn_ignored_auth_field(warning_printer, "PAT", "password");
                             }
-                            Ok(SnowflakeAuthIR::Pat { user, token })
+                            Ok(SnowflakeAuthType::Pat { user, token })
                         } else if value == "workload_identity" {
                             parse_workload_identity(config)
                         } else {
@@ -665,7 +725,7 @@ fn parse_auth<'a>(
 
         // Fallback to username and password when no other auth is possible
         validate_warehouse_auth_fields(config)?;
-        Ok(SnowflakeAuthIR::Warehouse {
+        Ok(SnowflakeAuthType::Warehouse {
             user: config.get_str("user").expect("validated above"),
             password: config.get_str("password").expect("validated above"),
         })
@@ -685,78 +745,56 @@ fn resolve_application_name<'a>(profile: Option<&'a str>, env: Option<&'a str>) 
         .unwrap_or(APP_NAME)
 }
 
-fn apply_connection_args(
-    config: &AdapterConfig,
-    mut builder: DatabaseBuilder,
-    _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<DatabaseBuilder, AuthError> {
+fn parse_connection_args<'a>(
+    config: &'a AdapterConfig,
+) -> Result<SnowflakeConnArgs<'a>, AuthError> {
+    // Profile keys and the driver options they are written to, in profile-key order.
+    let mut named_options: Vec<(&'static str, Cow<'a, str>)> = Vec::new();
     for key in CONNECTION_PARAMS_STR {
         if let Some(value) = config.get_str(key) {
-            match key {
-                "account" => builder.with_named_option(snowflake::ACCOUNT, value),
-                "database" => builder.with_named_option(snowflake::DATABASE, value),
-                "schema" => builder.with_named_option(snowflake::SCHEMA, value),
-                "role" => builder.with_named_option(snowflake::ROLE, value),
-                "warehouse" => builder.with_named_option(snowflake::WAREHOUSE, value),
-                "host" => builder.with_named_option(snowflake::HOST, value),
-                "protocol" => builder.with_named_option(snowflake::PROTOCOL, value),
+            let option = match key {
+                "account" => snowflake::ACCOUNT,
+                "database" => snowflake::DATABASE,
+                "schema" => snowflake::SCHEMA,
+                "role" => snowflake::ROLE,
+                "warehouse" => snowflake::WAREHOUSE,
+                "host" => snowflake::HOST,
+                "protocol" => snowflake::PROTOCOL,
                 snowflake::S3_STAGE_VPCE_DNS_NAME_PARAM_KEY => {
-                    builder.with_named_option(snowflake::S3_STAGE_VPCE_DNS_NAME_PARAM_KEY, value)
+                    snowflake::S3_STAGE_VPCE_DNS_NAME_PARAM_KEY
                 }
-                snowflake::QUERY_TAG_PARAM_KEY => {
-                    builder.with_named_option(snowflake::QUERY_TAG_PARAM_KEY, value)
-                }
+                snowflake::QUERY_TAG_PARAM_KEY => snowflake::QUERY_TAG_PARAM_KEY,
                 _ => panic!("unexpected key: {key}"),
-            }?;
+            };
+            named_options.push((option, Cow::Borrowed(value)));
         }
     }
-
     for key in CONNECTION_PARAMS {
         if let Some(value) = config.get_string(key) {
-            match key {
-                "port" => builder.with_named_option(snowflake::PORT, value.into_owned()),
-                "client_session_keep_alive" => {
-                    builder.with_named_option(snowflake::KEEP_SESSION_ALIVE, value.into_owned())
-                }
+            let option = match key {
+                "port" => snowflake::PORT,
+                "client_session_keep_alive" => snowflake::KEEP_SESSION_ALIVE,
                 _ => panic!("unexpected key: {key}"),
-            }?;
+            };
+            named_options.push((option, value));
         }
     }
     let env_application_name = std::env::var("DBT_APPLICATION_NAME").ok();
     let application_name = resolve_application_name(
         config.get_str("application_name"),
         env_application_name.as_deref(),
-    );
-    builder.with_named_option(snowflake::APPLICATION_NAME, application_name)?;
-
+    )
+    .to_owned();
     // LOGIN_TIMEOUT defaults to 300s,
     // see https://github.com/dbt-labs/gosnowflake/blob/c1d9c4ea1fde32184cbce1f728a4db2ea0cec048/dsn.go         = 300 * time.Second // Timeout for retry for login EXCLUDING clientTimeout
     // but is configurable via an env var to fail fast in certain cases
-    if let Ok(login_timeout) = std::env::var("DBT_SNOWFLAKE_LOGIN_TIMEOUT") {
-        builder.with_named_option(snowflake::LOGIN_TIMEOUT, login_timeout)?;
-    }
-
+    let login_timeout = std::env::var("DBT_SNOWFLAKE_LOGIN_TIMEOUT").ok();
     let request_timeout = config
         .get_string("request_timeout")
         .map(|v| postfix_seconds_unit(v.as_ref()))
         .unwrap_or_else(|| DEFAULT_REQUEST_TIMEOUT.to_string());
-    builder.with_named_option(snowflake::REQUEST_TIMEOUT, request_timeout)?;
-
-    builder.with_named_option(
-        snowflake::MAX_RETRY_COUNT,
-        UNCAPPED_MAX_RETRY_COUNT.to_string(),
-    )?;
-
-    // Keep every fractional digit of TIME and TIMESTAMP_* values, as dbt v1 does.
-    builder.with_named_option(snowflake::LOSSLESS_TIME_UNIT, "true")?;
-
-    if let Ok(client_timeout) = std::env::var("DBT_SNOWFLAKE_CLIENT_TIMEOUT") {
-        builder.with_named_option(snowflake::CLIENT_TIMEOUT, client_timeout)?;
-    }
-    if let Ok(auth_client_timeout) = std::env::var("DBT_SNOWFLAKE_AUTH_CLIENT_TIMEOUT") {
-        builder.with_named_option(snowflake::AUTH_CLIENT_TIMEOUT, auth_client_timeout)?;
-    }
-
+    let client_timeout = std::env::var("DBT_SNOWFLAKE_CLIENT_TIMEOUT").ok();
+    let auth_client_timeout = std::env::var("DBT_SNOWFLAKE_AUTH_CLIENT_TIMEOUT").ok();
     // disable any logging from Gosnowflake that's not a fatal/panic by default;
     // can be overridden via the `driver_log_level` profile field for debugging.
     let log_tracing = match config.get_str("driver_log_level") {
@@ -766,9 +804,16 @@ fn apply_connection_args(
             .to_string(),
         None => LogLevel::Fatal.to_string(),
     };
-    builder.with_named_option(snowflake::LOG_TRACING, log_tracing)?;
 
-    Ok(builder)
+    Ok(SnowflakeConnArgs {
+        named_options,
+        application_name,
+        login_timeout,
+        request_timeout,
+        client_timeout,
+        auth_client_timeout,
+        log_tracing,
+    })
 }
 
 pub struct SnowflakeAuth {
@@ -786,14 +831,23 @@ impl Auth for SnowflakeAuth {
         Backend::Snowflake
     }
 
-    fn configure(&self, config: &AdapterConfig) -> Result<database::Builder, AuthError> {
-        crate::auth_configure_pipeline!(self, config, parse_auth, apply_connection_args)
+    fn parse_auth<'a>(
+        &self,
+        config: &'a AdapterConfig,
+    ) -> Result<Box<dyn AuthArgsIR + 'a>, AuthError> {
+        let auth = parse_auth(config, self.warning_printer.as_ref())?;
+        let conn = parse_connection_args(config)?;
+        Ok(Box::new(SnowflakeAuthIR { auth, conn }))
+    }
+
+    fn warning_printer(&self) -> &dyn AuthWarningPrinter {
+        self.warning_printer.as_ref()
     }
 
     fn is_interactive_auth(&self, config: &AdapterConfig) -> bool {
         matches!(
             parse_auth(config, &crate::NoopAuthWarningPrinter),
-            Ok(SnowflakeAuthIR::Sso { .. })
+            Ok(SnowflakeAuthType::Sso { .. })
         )
     }
 }
