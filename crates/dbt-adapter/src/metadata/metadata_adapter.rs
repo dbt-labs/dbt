@@ -1,5 +1,4 @@
 use crate::adapter::adapter_impl::AdapterImpl;
-use crate::errors::{AdapterError, AdapterErrorKind, AdapterResult, AsyncAdapterResult};
 use crate::macro_exec::execute_macro;
 use crate::relation::{RelationObject, create_relation, do_create_relation};
 use crate::sql_types::{SdfSchema, arrow_schema_to_sdf_schema};
@@ -10,6 +9,9 @@ use crate::time_machine::{
     with_time_machine_metadata_wrapper,
 };
 use crate::{AdapterEngine, metadata::*};
+use dbt_adapter_engine::error::{
+    AdapterError, AdapterErrorKind, AdapterResult, AsyncAdapterResult,
+};
 
 use arrow::array::RecordBatch;
 use dbt_adapter_core::ExecutionPhase;

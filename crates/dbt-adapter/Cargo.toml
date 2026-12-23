@@ -16,6 +16,7 @@ workspace = true
 adbc-record-replay = { workspace = true }
 dbt-adapter-core = { workspace = true }
 dbt-adapter-engine = { workspace = true }
+dbt-adapter-init = { workspace = true }
 dbt-adapter-sql = { workspace = true }
 dbt-adbc = { workspace = true }
 dbt-agate = { workspace = true }

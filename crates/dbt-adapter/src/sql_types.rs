@@ -2,11 +2,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::AdapterResult;
-use crate::errors::{AdapterError, AdapterErrorKind};
 use crate::metadata::snowflake::ARROW_FIELD_SNOWFLAKE_FIELD_WIDTH_METADATA_KEY;
 use crate::metadata::*;
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use dbt_adapter_core::AdapterType;
+use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind};
 use dbt_adapter_sql::types::{SqlType, metadata_sql_type_key};
 
 pub use dbt_adapter_engine::sql_types::{
@@ -654,7 +654,7 @@ pub mod postgres {
     use arrow_schema::{DataType, TimeUnit};
 
     use crate::AdapterResult;
-    use crate::errors::{AdapterError, AdapterErrorKind};
+    use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind};
 
     pub fn try_format_type(
         datatype: &DataType,
@@ -803,7 +803,7 @@ pub mod fabric {
     use std::fmt::Write;
 
     use crate::AdapterResult;
-    use crate::errors::{AdapterError, AdapterErrorKind};
+    use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind};
 
     // Microsoft Fabric row size limits allow VARCHAR up to 8000 bytes.
     // We default to VARCHAR(8000) for string-like Arrow types because VARCHAR

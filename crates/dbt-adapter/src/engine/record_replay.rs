@@ -11,7 +11,7 @@ use minijinja::State;
 use adbc_record_replay::{RecordConnection, RecordingContext, ReplayConnection};
 use dbt_adapter_core::AdapterType;
 use dbt_adapter_engine::Options;
-use dbt_adapter_engine::clickhouse::ClickHouseCapabilities;
+use dbt_adapter_engine::capabilities::ClickHouseCapabilities;
 use dbt_adbc::{Backend, Connection, QueryCtx};
 use dbt_auth::AdapterConfig;
 use dbt_common::behavior_flags::Behavior;
@@ -26,9 +26,9 @@ use crate::engine::adbc::assert_connection_on_pool_worker;
 use crate::engine::connection::{AdapterConnection, set_connection_fingerprint};
 use crate::engine::query_comment::QueryCommentConfig;
 use crate::engine::retry::QueryRetryPolicy;
-use crate::errors::adbc_error_to_adapter_error;
 use crate::sql_types::TypeOps;
 use crate::stmt_splitter::StmtSplitter;
+use dbt_adapter_engine::error::adbc_error_to_adapter_error;
 
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 

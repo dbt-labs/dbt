@@ -5,9 +5,11 @@
 //!
 //! Reference: https://github.com/databricks/dbt-databricks/blob/25caa2a14ed0535f08f6fd92e29b39df1f453e4d/dbt/adapters/databricks/dbr_capabilities.py
 
-use std::str::FromStr;
+mod version;
 
-use crate::metadata::databricks::version::EngineVersion;
+pub use version::{EngineVersion, extract_dbr_version};
+
+use std::str::FromStr;
 
 /// Named capabilities that depend on DBR version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

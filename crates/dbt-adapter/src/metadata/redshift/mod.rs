@@ -1,6 +1,5 @@
 use crate::adapter::adapter_impl::{AdapterImpl, get_bool_config, quote_ident};
 use crate::connection::{AdapterConnectionFactory, ConnectionGuard};
-use crate::errors::*;
 use crate::metadata::freshness_overrides::{partition_override_relations, run_override_targets};
 use crate::metadata::*;
 use crate::relation::Relation;

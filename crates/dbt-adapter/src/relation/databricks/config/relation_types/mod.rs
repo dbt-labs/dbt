@@ -1,10 +1,10 @@
 use crate::AdapterType;
-use crate::errors::{AdapterError, AdapterErrorKind, AdapterResult};
 use crate::relation::config_v2::{
     ComponentConfig, ComponentConfigChange, RelationConfig, RequiresFullRefreshFn,
 };
 use crate::relation::databricks::config::components;
 use crate::relation::databricks::typed_constraint::TypedConstraint;
+use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind, AdapterResult};
 use dbt_schemas::schemas::dbt_column::ColumnMask;
 use dbt_schemas::schemas::properties::ModelConstraint;
 use dbt_schemas_core::dbt_types::RelationType;

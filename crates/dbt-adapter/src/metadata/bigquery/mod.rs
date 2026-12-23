@@ -1,6 +1,5 @@
 use crate::adapter::adapter_impl::AdapterImpl;
 use crate::connection::{AdapterConnectionFactory, ConnectionGuard};
-use crate::errors::*;
 use crate::metadata::CatalogAndSchema;
 use crate::metadata::freshness_overrides::{
     FreshnessTask, FreshnessTaskResult, apply_freshness_task_result, run_override_query,
@@ -14,6 +13,7 @@ use crate::time_machine::{
     with_time_machine_metadata_wrapper,
 };
 use crate::{AdapterEngine, AdapterResult};
+use dbt_adapter_engine::error::*;
 use dbt_adapter_engine::record_batch::RecordBatchExt;
 
 use arrow_array::*;

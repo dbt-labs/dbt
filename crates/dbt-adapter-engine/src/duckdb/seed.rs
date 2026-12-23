@@ -16,8 +16,8 @@ use dbt_adbc::driver::Builder as DriverBuilder;
 use dbt_adbc::{Backend, Connection, Database, LoadStrategy, QueryCtx, database};
 use dbt_common::stdfs;
 
-use crate::errors::AdapterResult;
-use crate::errors::{AdapterError, AdapterErrorKind, adbc_error_to_adapter_error};
+use crate::error::AdapterResult;
+use crate::error::{AdapterError, AdapterErrorKind, adbc_error_to_adapter_error};
 use crate::statement::DBT_NODE_ID;
 
 /// Most seeds in flight at once through the shared writer. See [`DuckDbSeedWriter`].

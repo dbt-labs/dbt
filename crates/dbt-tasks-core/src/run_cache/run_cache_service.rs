@@ -24,7 +24,6 @@ use crate::context::TaskRunnerCtx;
 use crate::task::{TaskResult, run_blocking_task_operation};
 use dbt_adapter::AdapterResult;
 use dbt_adapter::cache::hydrate_relation_cache_if_not_already_cached;
-use dbt_adapter::errors::{AdapterError, AdapterErrorKind, Cancellable, into_fs_error};
 use dbt_adapter::load_store::ResultStore;
 use dbt_adapter::metadata::{
     FreshnessOverride, MetadataAdapter, MetadataFreshness, MetadataQueryOptions,
@@ -32,6 +31,7 @@ use dbt_adapter::metadata::{
 use dbt_adapter::relation::{RelationObject, create_relation, create_relation_from_node};
 use dbt_adapter::sql_types::TypeOps;
 use dbt_adapter_core::AdapterType;
+use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind, Cancellable, into_fs_error};
 use dbt_adapter_engine::record_batch::RecordBatchExt;
 use dbt_adbc::QueryCtx;
 use dbt_common::adapter::dialect_of;
@@ -3423,6 +3423,14 @@ async fn prepare_write_only_execution_record(
                         .as_ref()
                         .is_some_and(|config| config.compare_unrendered_code),
                 ),
+                ignore_external_modifications: resolve_ignore_external_modifications(
+                    seed,
+                    ctx.inner
+                        .run_cache_ctx
+                        .run_cache_service_config
+                        .as_ref()
+                        .is_none_or(|config| config.ignore_external_modifications),
+                ),
                 dbt_project_info: DbtProjectInfo::from(ctx),
             },
             create_macro_resolver(ctx),
@@ -3532,6 +3540,14 @@ async fn submit_seed(
                     .run_cache_service_config
                     .as_ref()
                     .is_some_and(|config| config.compare_unrendered_code),
+            ),
+            ignore_external_modifications: resolve_ignore_external_modifications(
+                seed,
+                ctx.inner
+                    .run_cache_ctx
+                    .run_cache_service_config
+                    .as_ref()
+                    .is_none_or(|config| config.ignore_external_modifications),
             ),
             dbt_project_info: DbtProjectInfo::from(ctx),
         },

@@ -6,15 +6,12 @@ use std::{
 };
 
 use crate::connection::{ConnectionGuard, DynConnectionFactory};
-use crate::{
-    AdapterResult, AdapterType,
-    errors::{AdapterError, AdapterErrorKind},
-    sql_types::TypeOps,
-};
+use crate::{AdapterResult, AdapterType, sql_types::TypeOps};
 use arrow::array::RecordBatch;
 use arrow_schema::{DataType, Field, Schema};
 use chrono::{DateTime, Utc};
 use dbt_adapter_engine::MapReduce;
+use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind};
 use dbt_common::AsyncAdapterResult;
 use dbt_common::cancellation::{Cancellable, CancellationToken};
 use dbt_schemas::schemas::{dbt_catalogs::DbtCatalogsView, relations::base::BaseRelation};

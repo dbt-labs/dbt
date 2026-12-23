@@ -6,7 +6,7 @@ use dbt_adapter_core::AdapterType;
 use dbt_adapter_sql::format_ident;
 use dbt_adapter_sql::types::SqlType;
 
-use crate::errors::{AdapterError, AdapterErrorKind, AdapterResult};
+use crate::error::{AdapterError, AdapterErrorKind, AdapterResult};
 
 pub mod bigquery;
 pub mod databricks;

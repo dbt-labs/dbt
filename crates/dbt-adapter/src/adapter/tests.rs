@@ -2191,10 +2191,10 @@ mod bigquery_missing_schemas_tests {
     use crate::engine::AdapterEngine;
     use crate::engine::query_comment::QueryCommentConfig;
     use crate::engine::retry::QueryRetryPolicy;
-    use crate::errors::{AdapterErrorKind, AdapterResult};
     use crate::sql_types::{DefaultTypeOps, TypeOps};
     use crate::stmt_splitter::{DefaultStmtSplitter, StmtSplitter};
     use crate::time_machine::{EventRecorder, TimeMachine};
+    use dbt_adapter_engine::error::{AdapterErrorKind, AdapterResult};
     use dbt_adbc::{Backend, Connection, Statement};
     use dbt_auth::AdapterConfig;
 

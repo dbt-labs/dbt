@@ -3,11 +3,11 @@ use std::sync::{Arc, LazyLock};
 
 use crate::AdapterResult;
 use crate::column::{BigqueryColumnMode, Column};
-use crate::errors::{AdapterError, AdapterErrorKind};
 use crate::metadata;
 use crate::sql_types::{self, TypeOps, original_type_string};
 use arrow_schema::{DataType, FieldRef};
 use dbt_adapter_core::AdapterType;
+use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind};
 use dbt_adapter_sql::types::SqlType;
 use regex::Regex;
 

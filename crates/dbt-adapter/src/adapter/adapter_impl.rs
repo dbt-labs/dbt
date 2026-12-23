@@ -4,9 +4,6 @@ use crate::config::AdapterConfig;
 use crate::connection::{ConnectionGuard, borrow_tlocal_connection, open_transaction};
 use crate::engine::stmt::Stmt;
 use crate::engine::{AdapterEngine, AdbcEngine, Options as ExecuteOptions};
-use crate::errors::{
-    AdapterError, AdapterErrorKind, adbc_error_to_adapter_error, arrow_error_to_adapter_error,
-};
 use crate::formatter::SqlLiteralFormatter;
 use crate::formatter::format_sql_with_bindings;
 use crate::macro_exec::{
@@ -20,10 +17,7 @@ use crate::metadata::bigquery::{
 };
 use crate::metadata::clickhouse::ClickHouseMetadataAdapter;
 use crate::metadata::databricks::DatabricksMetadataAdapter;
-use crate::metadata::databricks::dbr_capabilities;
-use crate::metadata::databricks::dbr_capabilities::DbrComputeContext;
 use crate::metadata::databricks::is_databricks_relation_not_found;
-use crate::metadata::databricks::version::EngineVersion;
 use crate::metadata::duckdb::DuckDBMetadataAdapter;
 use crate::metadata::duckdb::{
     classify_attach_entry, duckdb_table_format_for_database, is_lake_compute_missing_relation_error,
@@ -49,13 +43,19 @@ use crate::sql_types::TypeOps;
 use crate::stmt_splitter::StmtSplitter;
 use crate::value::*;
 use crate::{AdapterResult, load_catalogs, python};
+use dbt_adapter_engine::capabilities::databricks::{
+    DbrCapability, DbrComputeContext, EngineVersion, has_capability,
+};
+use dbt_adapter_engine::error::{
+    AdapterError, AdapterErrorKind, adbc_error_to_adapter_error, arrow_error_to_adapter_error,
+};
 use dbt_adapter_engine::record_batch::RecordBatchExt;
 
 use adbc_core::options::OptionValue;
 use arrow::array::{BooleanArray, RecordBatch, StringArray};
 use arrow_array::{Array as _, ArrayRef, Decimal128Array};
 use arrow_ipc::writer::StreamWriter;
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use dbt_adapter_core::AdapterType;
 use dbt_adapter_engine::cow::lowercase;
 use dbt_adapter_engine::databricks::query_tags::QueryTags;
@@ -1316,8 +1316,7 @@ impl AdapterImpl {
         if self.adapter_type() == ClickHouse
             && !self.engine().is_mock()
             && let Some(dropped_schema) = dropped_schema
-            && dbt_adapter_engine::clickhouse::bootstrap::target_schema(self.engine().get_config())
-                .as_deref()
+            && dbt_adapter_init::clickhouse::target_schema(self.engine().get_config()).as_deref()
                 == Some(dropped_schema.as_str())
         {
             let mut conn = self.borrow_tlocal_connection(Some(state), node_id_from_state(state))?;
@@ -1821,19 +1820,16 @@ impl AdapterImpl {
     ///
     /// https://github.com/databricks/dbt-databricks/blob/34642904170066825cd4f02a4c5f9b2c3d2d547c/dbt/adapters/databricks/impl.py#L306-L315
     pub(crate) fn parse_has_dbr_capability(config: &AdapterConfig, capability_name: &str) -> bool {
-        let Ok(capability) = dbr_capabilities::DbrCapability::from_str(capability_name) else {
+        let Ok(capability) = DbrCapability::from_str(capability_name) else {
             return false;
         };
         match Self::is_cluster_http_path(config) {
             // No http_path to classify, so we can't tell cluster from warehouse.
             None => false,
-            Some(true) => dbr_capabilities::has_capability(
-                capability,
-                DbrComputeContext::Cluster(EngineVersion::Unset),
-            ),
-            Some(false) => {
-                dbr_capabilities::has_capability(capability, DbrComputeContext::SqlWarehouse)
+            Some(true) => {
+                has_capability(capability, DbrComputeContext::Cluster(EngineVersion::Unset))
             }
+            Some(false) => has_capability(capability, DbrComputeContext::SqlWarehouse),
         }
     }
 
@@ -2616,6 +2612,31 @@ impl AdapterImpl {
             )
         {
             return Ok("text".to_string());
+        }
+
+        if self.adapter_type() == ClickHouse {
+            // dbt-clickhouse impl.py `convert_*_type` and the inherited
+            // SQLAdapter `convert_integer_type`. `DateTime` rejects values with
+            // fractional seconds, so those keep the generic `DateTime64(6)`.
+            let has_subseconds = || {
+                batch
+                    .column(col_idx as usize)
+                    .as_any()
+                    .downcast_ref::<arrow_array::TimestampMicrosecondArray>()
+                    .is_some_and(|col| col.iter().flatten().any(|v| v % 1_000_000 != 0))
+            };
+            let v1_type = match data_type {
+                DataType::Int64 => Some("Int32"),
+                DataType::Float64 => Some("Float32"),
+                DataType::Date32 => Some("Date"),
+                DataType::Timestamp(TimeUnit::Microsecond, _) if !has_subseconds() => {
+                    Some("DateTime")
+                }
+                _ => None,
+            };
+            if let Some(v1_type) = v1_type {
+                return Ok(v1_type.to_string());
+            }
         }
 
         let mut out = String::new();
@@ -4414,7 +4435,7 @@ impl AdapterImpl {
             return Ok(recorded);
         }
 
-        let capability = dbr_capabilities::DbrCapability::from_str(capability_name)
+        let capability = DbrCapability::from_str(capability_name)
             .map_err(|e| AdapterError::new(AdapterErrorKind::Configuration, e))?;
 
         let query_ctx = query_ctx_from_state(state)?.with_desc("has_dbr_capability adapter call");
@@ -4427,7 +4448,7 @@ impl AdapterImpl {
             DbrComputeContext::SqlWarehouse
         };
 
-        Ok(dbr_capabilities::has_capability(capability, context))
+        Ok(has_capability(capability, context))
     }
 
     /// DatabricksAdapter https://github.com/databricks/dbt-databricks/blob/2f11abb306a400cde32b27891b766bf41a11fb1f/dbt/adapters/databricks/impl.py#L349
@@ -7488,9 +7509,56 @@ mod tests {
 
         assert_eq!(
             adapter.convert_type(&state, Arc::clone(&table), 0).unwrap(),
-            "Int64"
+            "Int32"
         );
-        assert_eq!(adapter.convert_type(&state, table, 1).unwrap(), "Int64");
+        assert_eq!(adapter.convert_type(&state, table, 1).unwrap(), "Int32");
+    }
+
+    #[test]
+    fn test_convert_type_clickhouse_matches_python_adapter() {
+        use arrow_array::{Date32Array, Float64Array, Int64Array, TimestampMicrosecondArray};
+
+        let timestamp = DataType::Timestamp(TimeUnit::Microsecond, None);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("int", DataType::Int64, true),
+            Field::new("frac", DataType::Float64, true),
+            Field::new("integral_float", DataType::Float64, true),
+            Field::new("date", DataType::Date32, true),
+            Field::new("datetime", timestamp.clone(), true),
+            Field::new("datetime_subseconds", timestamp, true),
+        ]));
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from(vec![1, 3_000_000_000])),
+            Arc::new(Float64Array::from(vec![1.5, 2.0])),
+            Arc::new(Float64Array::from(vec![1.0, 2.0])),
+            Arc::new(Date32Array::from(vec![Some(19_737), None])),
+            Arc::new(TimestampMicrosecondArray::from(vec![
+                Some(1_705_314_600_000_000),
+                None,
+            ])),
+            Arc::new(TimestampMicrosecondArray::from(vec![
+                1_705_314_600_000_000,
+                1_705_314_600_500_000,
+            ])),
+        ];
+        let batch = RecordBatch::try_new(schema, columns).unwrap();
+        let table = Arc::new(AgateTable::from_record_batch(Arc::new(batch)));
+
+        let adapter = clickhouse_adapter(Mapping::new());
+        let env = Environment::new();
+        let state = State::new_for_env(&env);
+
+        let convert = |idx| {
+            adapter
+                .convert_type(&state, Arc::clone(&table), idx)
+                .unwrap()
+        };
+        assert_eq!(convert(0), "Int32");
+        assert_eq!(convert(1), "Float32");
+        assert_eq!(convert(2), "Int32");
+        assert_eq!(convert(3), "Date");
+        assert_eq!(convert(4), "DateTime");
+        assert_eq!(convert(5), "DateTime64(6)");
     }
 
     #[test]

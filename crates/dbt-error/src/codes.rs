@@ -256,6 +256,8 @@ pub enum ErrorCode {
     /// The Bridge service failed internally (SQLSTATE `XXR*`).
     BridgeInternal = 1319,
     BigqueryTimeoutSecondsNotEnforced = 1320,
+    /// dbt could not read the database session time zone.
+    SessionTimeZoneUnavailable = 1321,
 
     // Execution/runtime [1400–1449]
     PlannerFailed = 1400,

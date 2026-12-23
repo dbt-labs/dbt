@@ -19,7 +19,7 @@ use minijinja::State;
 
 use crate::AdapterEngine;
 use crate::engine::connection_fingerprint;
-use crate::errors::AdapterError;
+use dbt_adapter_engine::error::AdapterError;
 
 // Thread-local connection.
 //
