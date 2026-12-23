@@ -545,20 +545,9 @@ pub fn yaml_11_bool_default<'de, D>(deserializer: D) -> Result<bool, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let value = dbt_yaml::Value::deserialize(deserializer)?;
-    if let Some(b) = value.as_bool() {
-        return Ok(b);
-    }
-    match value.as_str() {
-        // PyYAML's bool resolver: these three casings only, and no bare `y`/`n`.
-        Some("true" | "True" | "TRUE" | "yes" | "Yes" | "YES" | "on" | "On" | "ON") => Ok(true),
-        Some("false" | "False" | "FALSE" | "no" | "No" | "NO" | "off" | "Off" | "OFF") => Ok(false),
-        Some(other) => Err(de::Error::invalid_value(
-            de::Unexpected::Str(other),
-            &"a boolean",
-        )),
-        None => Err(de::Error::custom("expected a boolean")),
-    }
+    // Share the token resolver so whitespace handling cannot drift from
+    // `bool_or_string_bool`; an explicit null still errors here.
+    yaml_11_bool_token(deserializer)?.ok_or_else(|| de::Error::custom("expected a boolean"))
 }
 
 pub fn default_true() -> Option<bool> {

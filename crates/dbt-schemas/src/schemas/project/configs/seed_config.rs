@@ -55,9 +55,17 @@ pub struct ProjectSeedConfig {
         deserialize_with = "column_types_map"
     )]
     pub column_types: Option<BTreeMap<Spanned<String>, String>>,
-    #[serde(rename = "+copy_grants")]
+    #[serde(
+        default,
+        rename = "+copy_grants",
+        deserialize_with = "bool_or_string_bool"
+    )]
     pub copy_grants: Option<bool>,
-    #[serde(rename = "+copy_tags")]
+    #[serde(
+        default,
+        rename = "+copy_tags",
+        deserialize_with = "bool_or_string_bool"
+    )]
     pub copy_tags: Option<bool>,
     #[serde(rename = "+database", alias = "+project", alias = "+data_space")]
     pub database: Option<String>,
@@ -73,7 +81,11 @@ pub struct ProjectSeedConfig {
         deserialize_with = "event_time_or_map_to_string"
     )]
     pub event_time: Option<String>,
-    #[serde(rename = "+full_refresh")]
+    #[serde(
+        default,
+        rename = "+full_refresh",
+        deserialize_with = "bool_or_string_bool"
+    )]
     pub full_refresh: Option<bool>,
     #[serde(rename = "+grants")]
     pub grants: OmissibleGrantConfig,
@@ -109,7 +121,11 @@ pub struct ProjectSeedConfig {
     pub tags: Option<StringOrArrayOfStrings>,
     #[serde(rename = "+state")]
     pub state: Option<SeedState>,
-    #[serde(rename = "+transient")]
+    #[serde(
+        default,
+        rename = "+transient",
+        deserialize_with = "bool_or_string_bool"
+    )]
     pub transient: Option<bool>,
     #[serde(rename = "+quoting")]
     pub quoting: Option<DbtQuoting>,
@@ -491,9 +507,11 @@ pub struct SeedConfig {
     pub delimiter: Option<Spanned<String>>,
     #[serde(default, deserialize_with = "bool_or_string_bool")]
     pub all_varchar: Option<bool>,
+    #[serde(default, deserialize_with = "bool_or_string_bool")]
     pub fast: Option<bool>,
     #[serde(default, deserialize_with = "event_time_or_map_to_string")]
     pub event_time: Option<String>,
+    #[serde(default, deserialize_with = "bool_or_string_bool")]
     pub full_refresh: Option<bool>,
     pub group: Option<String>,
     pub meta: Option<IndexMap<String, YmlValue>>,
@@ -1089,6 +1107,24 @@ __additional_properties__: {}
             format!("{err}").contains("compute"),
             "error should name the offending value: {err}"
         );
+    }
+
+    #[test]
+    fn test_project_seed_config_bool_fields_resolve_yaml_11_tokens() {
+        let config: ProjectSeedConfig = dbt_yaml::from_str(
+            "+copy_grants: yes\n+copy_tags: on\n+full_refresh: yes\n+transient: off\n__additional_properties__: {}\n",
+        )
+        .unwrap();
+        assert_eq!(config.copy_grants, Some(true));
+        assert_eq!(config.copy_tags, Some(true));
+        assert_eq!(config.full_refresh, Some(true));
+        assert_eq!(config.transient, Some(false));
+
+        let config: SeedConfig =
+            dbt_yaml::from_str("fast: yes\nfull_refresh: on\n__warehouse_specific_config__: {}\n")
+                .unwrap();
+        assert_eq!(config.fast, Some(true));
+        assert_eq!(config.full_refresh, Some(true));
     }
 
     #[test]

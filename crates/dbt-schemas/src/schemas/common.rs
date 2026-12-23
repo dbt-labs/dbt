@@ -1424,6 +1424,7 @@ pub struct ScheduleConfig {
     pub cron: Option<String>,
     pub time_zone_value: Option<String>,
     pub every: Option<String>,
+    #[serde(default, deserialize_with = "bool_or_string_bool")]
     pub on_update: Option<bool>,
     pub at_most_every: Option<String>,
 }
@@ -1657,6 +1658,7 @@ pub fn verbatim_option_is_none<T>(value: &Verbatim<Option<T>>) -> bool {
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, DbtSchema)]
 pub struct HookConfig {
     pub sql: Option<String>,
+    #[serde(default, deserialize_with = "bool_or_string_bool")]
     pub transaction: Option<bool>,
     pub index: Option<String>,
 }
@@ -3391,5 +3393,23 @@ period: hour
 
         let result: Result<DocsConfig, _> = dbt_yaml::from_str("show: maybe\n");
         assert!(result.is_err());
+
+        let docs: DocsConfig = dbt_yaml::from_str("show: \" yes \"\n").unwrap();
+        assert!(docs.show);
+    }
+
+    #[test]
+    fn test_schedule_and_hook_bool_fields_resolve_yaml_11_tokens() {
+        let schedule: ScheduleConfig = dbt_yaml::from_str("on_update: yes\n").unwrap();
+        assert_eq!(schedule.on_update, Some(true));
+
+        let hook: HookConfig = dbt_yaml::from_str("sql: select 1\ntransaction: on\n").unwrap();
+        assert_eq!(hook.transaction, Some(true));
+
+        // The untagged enums are the path users actually author through.
+        let schedule: Schedule = dbt_yaml::from_str("on_update: yes\n").unwrap();
+        assert_eq!(schedule.to_schedule_config().on_update, Some(true));
+        let hooks: Hooks = dbt_yaml::from_str("sql: select 1\ntransaction: no\n").unwrap();
+        assert_eq!(hooks.to_hook_config_array()[0].transaction, Some(false));
     }
 }
