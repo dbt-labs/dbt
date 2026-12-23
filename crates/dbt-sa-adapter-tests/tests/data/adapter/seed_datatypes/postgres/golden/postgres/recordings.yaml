@@ -1,0 +1,82 @@
+3cccdb78:
+- sequence: 0
+  type: execute
+  sql: create schema if not exists "adapters_postgres_seed_datatypes"
+seed.test.mixed_dtypes:
+- sequence: 0
+  type: execute
+  sql: |-
+    select 'table' as type
+    from pg_tables
+    where schemaname = 'adapters_postgres_seed_datatypes'
+    and tablename = 'mixed_dtypes'
+    union all
+    select 'view' as type
+    from pg_views
+    where schemaname = 'adapters_postgres_seed_datatypes'
+    and viewname = 'mixed_dtypes'
+    union all
+    select 'materialized_view' as type
+    from pg_matviews
+    where schemaname = 'adapters_postgres_seed_datatypes'
+    and matviewname = 'mixed_dtypes'
+- sequence: 1
+  type: execute
+  sql: create table "postgres"."adapters_postgres_seed_datatypes"."mixed_dtypes" ("id" bigint,"first_name" character varying,"last_name" character varying,"created_at" timestamp without time zone,"birth_date" date,"is_cool" boolean,"net_worth" bigint,"num_employees" bigint,"revenue" double precision,"discount_pct" bigint,"score" bigint)
+- sequence: 2
+  type: execute
+  sql: |-
+    insert into "postgres"."adapters_postgres_seed_datatypes"."mixed_dtypes" ("id", "first_name", "last_name", "created_at", "birth_date", "is_cool", "net_worth", "num_employees", "revenue", "discount_pct", "score") values
+    (2,'Arthur','Aardvark','2024-01-15T10:30:00','1990-05-20',true,100.0,1.0,1000.0,10.0,9.0),(3,'Rachel','Bean','2024-01-16T14:45:30','1985-12-03',false,150.0,2.0,500.5,25.0,8.0)
+seed.test.mixed_dtypes_w_schema:
+- sequence: 0
+  type: execute
+  sql: |-
+    select 'table' as type
+    from pg_tables
+    where schemaname = 'adapters_postgres_seed_datatypes'
+    and tablename = 'mixed_dtypes_w_schema'
+    union all
+    select 'view' as type
+    from pg_views
+    where schemaname = 'adapters_postgres_seed_datatypes'
+    and viewname = 'mixed_dtypes_w_schema'
+    union all
+    select 'materialized_view' as type
+    from pg_matviews
+    where schemaname = 'adapters_postgres_seed_datatypes'
+    and matviewname = 'mixed_dtypes_w_schema'
+- sequence: 1
+  type: execute
+  sql: create table "postgres"."adapters_postgres_seed_datatypes"."mixed_dtypes_w_schema" ("id" INTEGER,"first_name" TEXT,"last_name" VARCHAR(50),"created_at" TIMESTAMP,"birth_date" DATE,"is_cool" BOOLEAN,"net_worth" NUMERIC(12,2),"num_employees" INTEGER,"revenue" FLOAT8,"discount_pct" SMALLINT,"score" REAL)
+- sequence: 2
+  type: execute
+  sql: |-
+    insert into "postgres"."adapters_postgres_seed_datatypes"."mixed_dtypes_w_schema" ("id", "first_name", "last_name", "created_at", "birth_date", "is_cool", "net_worth", "num_employees", "revenue", "discount_pct", "score") values
+    ('2','Arthur','Aardvark','2024-01-15 10:30:00','1990-05-20','true','100.00','1','1000','10','9.0'),('3','Rachel','Bean','2024-01-16 14:45:30','1985-12-03','false','150.00','2','500.50','25','8.0')
+seed.test.timestamps:
+- sequence: 0
+  type: execute
+  sql: |-
+    select 'table' as type
+    from pg_tables
+    where schemaname = 'adapters_postgres_seed_datatypes'
+    and tablename = 'timestamps'
+    union all
+    select 'view' as type
+    from pg_views
+    where schemaname = 'adapters_postgres_seed_datatypes'
+    and viewname = 'timestamps'
+    union all
+    select 'materialized_view' as type
+    from pg_matviews
+    where schemaname = 'adapters_postgres_seed_datatypes'
+    and matviewname = 'timestamps'
+- sequence: 1
+  type: execute
+  sql: create table "postgres"."adapters_postgres_seed_datatypes"."timestamps" ("timestamp_without_timezone" TIMESTAMP)
+- sequence: 2
+  type: execute
+  sql: |-
+    insert into "postgres"."adapters_postgres_seed_datatypes"."timestamps" ("timestamp_without_timezone") values
+    ('2014-05-08 04:08:00'),('2023-12-25 15:30:45'),('1999-12-31 23:59:59'),('2000-01-01 00:00:00'),('2024-02-29 12:00:00')

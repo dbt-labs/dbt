@@ -674,7 +674,7 @@ pub mod postgres {
             DataType::UInt32 => out.push_str("integer"),
             DataType::UInt64 => out.push_str("bigint"),
             DataType::Float32 => out.push_str("real"),
-            DataType::Float64 => out.push_str("double"),
+            DataType::Float64 => out.push_str("double precision"),
             DataType::Timestamp(TimeUnit::Second, _) => out.push_str("timestamp without time zone"),
             DataType::Timestamp(TimeUnit::Millisecond, _) => {
                 out.push_str("timestamp without time zone")
