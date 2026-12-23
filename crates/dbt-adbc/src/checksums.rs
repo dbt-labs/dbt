@@ -3169,6 +3169,11 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         "e98fb4cbcd5466ff92dffcfd106603d0e7da0a1ef15b6b234b9a8870ddbc1950",
     ),
     (
+        ("snowflake", "apple-darwin", "aarch64", "0.21.0.dev+dbt0.21.31"),
+        "a3793f6659cbbff7a1228e00d9baecdd1d10d44b21ee565280f6b6f2798b37eb",
+        "c3bee7ef64fcbb1f339538e87a73245479b31c4eb9741259a7bc498ff171d313",
+    ),
+    (
         ("snowflake", "apple-darwin", "x86_64", "0.21.0.dev+dbt0.21.10"),
         "2373e633158e743e3df33ec7b79816f25c252be936e834a8e49400dd51c9f19e",
         "cd9189a874cb4a664ecbe8dca7ed7b6f86e46ad163427f73a3db8cd668455680",
@@ -3257,6 +3262,11 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         ("snowflake", "apple-darwin", "x86_64", "0.21.0.dev+dbt0.21.30"),
         "4a0b20a0e6ad85a6a15df8ddaaad82a18d88f59105bef281e3d89aee5aabc663",
         "892d686b8cc1537abd8167d138c2dde4db37766c5dcafae52a105d6ebd3ae516",
+    ),
+    (
+        ("snowflake", "apple-darwin", "x86_64", "0.21.0.dev+dbt0.21.31"),
+        "0478c20571e6ef4dc69560124b564b49c5b1ba061d0be399eaf4634a27a9caec",
+        "9ff5c9cbe749b1063f9890d380486e27091c3879cb83391c7b9e98a090a602b1",
     ),
     (
         ("snowflake", "manylinux_2_17-linux-gnu", "aarch64", "0.21.0.dev+dbt0.21.10"),
@@ -3349,6 +3359,11 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         "7ed8b9f05bc35feeaba33984e1a00f414875eab25859d2398f8082162049e35a",
     ),
     (
+        ("snowflake", "manylinux_2_17-linux-gnu", "aarch64", "0.21.0.dev+dbt0.21.31"),
+        "8056ab9a95741bc4b429951cc80ccfadcaad12c4fa937f350cc063d1d5c06587",
+        "190c7287a802de73711bb8270a3fb56c698027e8810cbd1a7c505b1a0f7564dd",
+    ),
+    (
         ("snowflake", "manylinux_2_17-linux-gnu", "x86_64", "0.21.0.dev+dbt0.21.10"),
         "60212a57ec83687b8db4e5aeddda59b4f472b97518ba34322c4d3e8e64d14172",
         "a09aea43c2d241fd41dfd18573fff8964b95ac97943a3e9600957b85677a70ec",
@@ -3439,6 +3454,11 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         "70a88e0457d488841044134206efd9123f210affd6948b3261b464b16c137dee",
     ),
     (
+        ("snowflake", "manylinux_2_17-linux-gnu", "x86_64", "0.21.0.dev+dbt0.21.31"),
+        "c72e40af9649f22796a234accb5aacc82f45781e3e5a69b6b2aa09e1dd8ff953",
+        "e75da51efa45aefe25219d3be749857a422280a50bc532521cee11bfd9ea7d99",
+    ),
+    (
         ("snowflake", "pc-windows-msvc", "x86_64", "0.21.0.dev+dbt0.21.10"),
         "896042c7f2d8ffc82093a79239a1adaa938e436952088fe369b86ccfdd04a79a",
         "b117e21b093e17bc93160aa56e53749e9c2f181e963860eae4f8019fb694e326",
@@ -3527,6 +3547,11 @@ pub static SORTED_CDN_DRIVER_CHECKSUMS: &[(
         ("snowflake", "pc-windows-msvc", "x86_64", "0.21.0.dev+dbt0.21.30"),
         "e6cc6dfa4331176e460903bfd6123058ba6e264a837dada8202a221fb0aff41c",
         "636a2229b7a004404914c281216de19e63632808376f7010b52a6410c581e462",
+    ),
+    (
+        ("snowflake", "pc-windows-msvc", "x86_64", "0.21.0.dev+dbt0.21.31"),
+        "8f58459389a521a0d998d52a8cfc4dc848abc9026f8b99b1b2f2241131bb8fed",
+        "08b888d867d12ca6ef67b900909f64c259ba9b45f6b480b3f1c9f5ec84321672",
     ),
     (
         ("spark", "apple-darwin", "aarch64", "0.21.0.dev+dbt0.1.0"),
