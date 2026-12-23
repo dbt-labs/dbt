@@ -20,7 +20,8 @@ use crate::metadata::databricks::DatabricksMetadataAdapter;
 use crate::metadata::databricks::is_databricks_relation_not_found;
 use crate::metadata::duckdb::DuckDBMetadataAdapter;
 use crate::metadata::duckdb::{
-    classify_attach_entry, duckdb_table_format_for_database, is_lake_compute_missing_relation_error,
+    classify_attach_entry, duckdb_table_format_for_database, is_attach_alias,
+    is_lake_compute_missing_relation_error,
 };
 use crate::metadata::exasol::ExasolMetadataAdapter;
 use crate::metadata::fabric::FabricMetadataAdapter;
@@ -700,7 +701,14 @@ impl AdapterImpl {
             .and_then(|value| value.as_bool())
             .unwrap_or(false)
             || path_info.is_ducklake;
-        if primary_is_ducklake && primary_database.eq_ignore_ascii_case(database) {
+        // `database:` can also name an attached database by its alias. It is then not the primary
+        // DuckLake, and its entry in `attach:` decides the format below.
+        let primary_names_attach =
+            is_attach_alias(self.get_db_config_value("attach"), &primary_database);
+        if primary_is_ducklake
+            && !primary_names_attach
+            && primary_database.eq_ignore_ascii_case(database)
+        {
             return "ducklake";
         }
 
@@ -7051,6 +7059,37 @@ mod tests {
                 .expect_err("only a missing relation means no columns");
             assert!(err.to_string().contains(message), "{message:?}, got: {err}");
         }
+    }
+
+    #[test]
+    fn test_table_format_database_naming_an_attach_alias_is_not_the_primary_ducklake() {
+        let table_format = |attach: &str| {
+            let config = Mapping::from_iter([
+                ("path".into(), "ducklake:lake.ducklake".into()),
+                ("database".into(), "lake_alias".into()),
+                ("attach".into(), dbt_yaml::from_str(attach).unwrap()),
+            ]);
+            AdapterImpl::new(build_engine(DuckDB, config), None)
+                .table_format_for_database("lake_alias")
+        };
+
+        // A plain DuckDB server behind a Quack alias supports CASCADE.
+        assert_eq!(
+            table_format("[{path: 'quack:localhost:9494', alias: lake_alias}]"),
+            "default"
+        );
+        assert_eq!(
+            table_format("[{path: 'quack:localhost:9494', alias: lake_alias, is_ducklake: true}]"),
+            "ducklake"
+        );
+
+        // Without an alias, `database` is the primary DuckLake as before.
+        let primary = Mapping::from_iter([
+            ("path".into(), "ducklake:lake.ducklake".into()),
+            ("database".into(), "lake".into()),
+        ]);
+        let adapter = AdapterImpl::new(build_engine(DuckDB, primary), None);
+        assert_eq!(adapter.table_format_for_database("lake"), "ducklake");
     }
 
     #[test]
