@@ -171,3 +171,44 @@ mod bigquery {
         assert!(sql.contains("create or replace table"), "{sql}");
     }
 }
+
+/// Time Machine replay compares the snapshot schema query as exact text, so the dispatch wrapper
+/// must not add whitespace.
+#[test]
+fn get_dbt_valid_to_current_dispatch_adds_no_whitespace() {
+    for adapter_type in [
+        AdapterType::Snowflake,
+        AdapterType::Bigquery,
+        AdapterType::Redshift,
+        AdapterType::Databricks,
+    ] {
+        let harness = MacroTestHarness::for_adapter(adapter_type)
+            .load_all_macros()
+            .with_stub_functions()
+            .build()
+            .expect("harness should build");
+        let render = |macro_name: &str| {
+            let ctx = harness
+                .materialization_context("my_snapshot", SNAPSHOT_SQL)
+                .with("config", Value::from_dyn_object(snapshot_config()))
+                .with(
+                    "strategy",
+                    Value::from_serialize(BTreeMap::from([("updated_at", "updated_at")])),
+                )
+                .with(
+                    "columns",
+                    Value::from_serialize(BTreeMap::from([("dbt_valid_to", "dbt_valid_to")])),
+                )
+                .build();
+            harness
+                .render(&format!("{{{{ {macro_name}(strategy, columns) }}}}"), ctx)
+                .expect("render should succeed")
+        };
+        let direct = render("default__get_dbt_valid_to_current");
+        assert!(
+            direct.contains("nullif(updated_at, updated_at)"),
+            "{direct}"
+        );
+        assert_eq!(render("get_dbt_valid_to_current"), direct, "{adapter_type}");
+    }
+}
