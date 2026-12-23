@@ -4400,9 +4400,16 @@ fn create_select_with_union_all(
                 }
             })
             .collect::<FsResult<Vec<_>>>()?;
-        // Use WHERE FALSE to ensure 0 rows are returned while preserving the schema
+        // Ensure 0 rows are returned while preserving the schema. Redshift
+        // treats `CAST(NULL AS ...) ... WHERE FALSE` columns as constants,
+        // which breaks a window `PARTITION BY` on one of them, so use
+        // `LIMIT 0` there like dbt 1.x did.
+        let empty_suffix = match adapter_type {
+            AdapterType::Redshift => "LIMIT 0",
+            _ => "WHERE FALSE",
+        };
         return Ok(format!(
-            "SELECT {}{} WHERE FALSE",
+            "SELECT {}{} {empty_suffix}",
             null_casts.join(", "),
             constant_column
         ));
@@ -8193,6 +8200,44 @@ mod tests {
         assert_contains!(result, "WHERE FALSE"); // Empty case returns 0 rows
         assert!(!result.contains("UNION ALL")); // Empty case shouldn't have UNION ALL
         assert!(!result.contains("VALUES")); // No VALUES clause
+    }
+
+    #[test]
+    fn test_create_select_with_union_all_empty_rows_redshift() {
+        // Redshift treats `CAST(NULL AS ...) ... WHERE FALSE` columns as
+        // constants, so a window `PARTITION BY` on one fails. `LIMIT 0`
+        // keeps the same typed, empty shape without that problem.
+        let id = "id".to_string();
+        let columns = vec![(&id, &DataType::Int64, "BIGINT".to_string())];
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+
+        let result = create_select_with_union_all(
+            AdapterType::Redshift,
+            &DefaultTypeOps::new(AdapterType::Redshift),
+            vec![],
+            &schema,
+            &columns,
+            "",
+        )
+        .unwrap();
+
+        assert_eq!(result, "SELECT CAST(NULL AS BIGINT) AS id LIMIT 0");
+
+        // The constant column stays before the LIMIT.
+        let result = create_select_with_union_all(
+            AdapterType::Redshift,
+            &DefaultTypeOps::new(AdapterType::Redshift),
+            vec![],
+            &schema,
+            &columns,
+            ", 'x' AS source",
+        )
+        .unwrap();
+
+        assert_eq!(
+            result,
+            "SELECT CAST(NULL AS BIGINT) AS id, 'x' AS source LIMIT 0"
+        );
     }
 
     #[test]
