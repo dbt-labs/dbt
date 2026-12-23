@@ -1,3 +1,6 @@
+#[path = "commands/build.rs"]
+mod build;
+
 #[path = "commands/compile.rs"]
 mod compile;
 

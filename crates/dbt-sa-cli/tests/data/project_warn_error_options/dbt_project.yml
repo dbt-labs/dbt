@@ -1,0 +1,12 @@
+name: 'project_warn_error_options'
+
+config-version: 2
+version: '0.1'
+
+profile: 'project_warn_error_options'
+
+test-paths: ["tests"]
+
+flags:
+  warn_error_options:
+    error: [LogTestResult]
