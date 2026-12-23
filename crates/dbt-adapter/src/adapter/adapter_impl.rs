@@ -4,9 +4,6 @@ use crate::config::AdapterConfig;
 use crate::connection::{ConnectionGuard, borrow_tlocal_connection, open_transaction};
 use crate::engine::stmt::Stmt;
 use crate::engine::{AdapterEngine, AdbcEngine, Options as ExecuteOptions};
-use crate::errors::{
-    AdapterError, AdapterErrorKind, adbc_error_to_adapter_error, arrow_error_to_adapter_error,
-};
 use crate::formatter::SqlLiteralFormatter;
 use crate::formatter::format_sql_with_bindings;
 use crate::macro_exec::{
@@ -20,10 +17,7 @@ use crate::metadata::bigquery::{
 };
 use crate::metadata::clickhouse::ClickHouseMetadataAdapter;
 use crate::metadata::databricks::DatabricksMetadataAdapter;
-use crate::metadata::databricks::dbr_capabilities;
-use crate::metadata::databricks::dbr_capabilities::DbrComputeContext;
 use crate::metadata::databricks::is_databricks_relation_not_found;
-use crate::metadata::databricks::version::EngineVersion;
 use crate::metadata::duckdb::DuckDBMetadataAdapter;
 use crate::metadata::duckdb::{
     classify_attach_entry, duckdb_table_format_for_database, is_lake_compute_missing_relation_error,
@@ -35,7 +29,7 @@ use crate::metadata::redshift::RedshiftMetadataAdapter;
 use crate::metadata::salesforce::SalesforceMetadataAdapter;
 use crate::metadata::snowflake::SnowflakeMetadataAdapter;
 use crate::metadata::{self, CatalogAndSchema, MetadataAdapter};
-use crate::query_ctx::{node_id_from_state, query_ctx_from_state};
+use crate::query_ctx::{executes_sql_from_state, node_id_from_state, query_ctx_from_state};
 use crate::record_batch::StructArrayExt;
 use crate::relation::Relation;
 use crate::relation::RelationObject;
@@ -49,13 +43,19 @@ use crate::sql_types::TypeOps;
 use crate::stmt_splitter::StmtSplitter;
 use crate::value::*;
 use crate::{AdapterResult, load_catalogs, python};
+use dbt_adapter_engine::capabilities::databricks::{
+    DbrCapability, DbrComputeContext, EngineVersion, has_capability,
+};
+use dbt_adapter_engine::error::{
+    AdapterError, AdapterErrorKind, adbc_error_to_adapter_error, arrow_error_to_adapter_error,
+};
 use dbt_adapter_engine::record_batch::RecordBatchExt;
 
 use adbc_core::options::OptionValue;
 use arrow::array::{BooleanArray, RecordBatch, StringArray};
 use arrow_array::{Array as _, ArrayRef, Decimal128Array};
 use arrow_ipc::writer::StreamWriter;
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use dbt_adapter_core::AdapterType;
 use dbt_adapter_engine::cow::lowercase;
 use dbt_adapter_engine::databricks::query_tags::QueryTags;
@@ -1053,6 +1053,17 @@ impl AdapterImpl {
             Replay(Bigquery | Databricks, replay) => {
                 replay.replay_submit_python_job(ctx, conn.as_mut(), state, model, compiled_code)
             }
+            // https://github.com/duckdb/dbt-duckdb/blob/67b43f1f86ef6b4252b184ebeb00b750a7e9a513/dbt/adapters/duckdb/environments/local.py#L87
+            Impl(DuckDB, engine) => python::duckdb::submit_python_job(
+                self,
+                engine,
+                ctx,
+                conn,
+                state,
+                model,
+                compiled_code,
+                token,
+            ),
             Replay(
                 adapter_type @ (Postgres | Redshift | Salesforce | DuckDB | LakeCompute | Spark
                 | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
@@ -1060,9 +1071,9 @@ impl AdapterImpl {
                 _,
             )
             | Impl(
-                adapter_type @ (Postgres | Redshift | Salesforce | DuckDB | LakeCompute | Spark
-                | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
-                | Datafusion | Dremio | Oracle | MotherDuck),
+                adapter_type @ (Postgres | Redshift | Salesforce | LakeCompute | Spark | Fabric
+                | ClickHouse | Exasol | Starburst | Athena | Trino | Datafusion
+                | Dremio | Oracle | MotherDuck),
                 _,
             ) => Err(AdapterError::new(
                 AdapterErrorKind::Internal,
@@ -1305,8 +1316,7 @@ impl AdapterImpl {
         if self.adapter_type() == ClickHouse
             && !self.engine().is_mock()
             && let Some(dropped_schema) = dropped_schema
-            && dbt_adapter_engine::clickhouse::bootstrap::target_schema(self.engine().get_config())
-                .as_deref()
+            && dbt_adapter_init::clickhouse::target_schema(self.engine().get_config()).as_deref()
                 == Some(dropped_schema.as_str())
         {
             let mut conn = self.borrow_tlocal_connection(Some(state), node_id_from_state(state))?;
@@ -1810,19 +1820,16 @@ impl AdapterImpl {
     ///
     /// https://github.com/databricks/dbt-databricks/blob/34642904170066825cd4f02a4c5f9b2c3d2d547c/dbt/adapters/databricks/impl.py#L306-L315
     pub(crate) fn parse_has_dbr_capability(config: &AdapterConfig, capability_name: &str) -> bool {
-        let Ok(capability) = dbr_capabilities::DbrCapability::from_str(capability_name) else {
+        let Ok(capability) = DbrCapability::from_str(capability_name) else {
             return false;
         };
         match Self::is_cluster_http_path(config) {
             // No http_path to classify, so we can't tell cluster from warehouse.
             None => false,
-            Some(true) => dbr_capabilities::has_capability(
-                capability,
-                DbrComputeContext::Cluster(EngineVersion::Unset),
-            ),
-            Some(false) => {
-                dbr_capabilities::has_capability(capability, DbrComputeContext::SqlWarehouse)
+            Some(true) => {
+                has_capability(capability, DbrComputeContext::Cluster(EngineVersion::Unset))
             }
+            Some(false) => has_capability(capability, DbrComputeContext::SqlWarehouse),
         }
     }
 
@@ -2313,10 +2320,13 @@ impl AdapterImpl {
             // Warn and name the relation, so an unpulled source is visible
             // (fs#17227).
             // Local identifiers resolve without case sensitivity, including quoted names.
-            let exists = client
-                .get_relation_type(&ResolvedQuoting::falses(), &database, &schema, &identifier)?
-                .is_some();
-            if !exists {
+            let Some(relation_type) = client.get_relation_type(
+                &ResolvedQuoting::falses(),
+                &database,
+                &schema,
+                &identifier,
+            )?
+            else {
                 emit_warn_log_message(
                     ErrorCode::SidecarRelationNotBuilt,
                     format!(
@@ -2326,7 +2336,7 @@ impl AdapterImpl {
                     ),
                 );
                 return Ok(Vec::new());
-            }
+            };
 
             let column_infos = client.get_columns(&relation_name)?;
             let columns = column_infos
@@ -2343,11 +2353,15 @@ impl AdapterImpl {
                     Arc::new(column)
                 })
                 .collect();
-            return Ok(columns);
+            return Ok(without_pseudo_columns(
+                self.adapter_type(),
+                Some(relation_type),
+                columns,
+            ));
         }
 
         // Check local schema cache first before reaching out to the warehouse
-        let mut columns = if let Some(from_cache) =
+        let columns = if let Some(from_cache) =
             // TODO: should we gracefully fallback to the cold path if there is an error
             // fetching from the schema cache? I didn't do it now because IMO it could swallow bugs
             self.get_columns_in_relation_via_cache(state, relation)?
@@ -2359,19 +2373,11 @@ impl AdapterImpl {
 
         // Post-process columns (regardless of how they've been fetched), or whether they've
         // been cached or not
-        let columns = match self.adapter_type() {
-            Bigquery => {
-                columns.retain(|c| {
-                    !BIGQUERY_PSEUDOCOLUMNS
-                        .iter()
-                        .any(|pseudocolumn| pseudocolumn.eq_ignore_ascii_case(c.name()))
-                });
-                columns
-            }
-            _ => columns,
-        };
-
-        Ok(columns)
+        Ok(without_pseudo_columns(
+            self.adapter_type(),
+            relation.relation_type(),
+            columns,
+        ))
     }
 
     /// Try to parse columns from a `DESCRIBE TABLE EXTENDED ... AS JSON` result.
@@ -2606,6 +2612,31 @@ impl AdapterImpl {
             )
         {
             return Ok("text".to_string());
+        }
+
+        if self.adapter_type() == ClickHouse {
+            // dbt-clickhouse impl.py `convert_*_type` and the inherited
+            // SQLAdapter `convert_integer_type`. `DateTime` rejects values with
+            // fractional seconds, so those keep the generic `DateTime64(6)`.
+            let has_subseconds = || {
+                batch
+                    .column(col_idx as usize)
+                    .as_any()
+                    .downcast_ref::<arrow_array::TimestampMicrosecondArray>()
+                    .is_some_and(|col| col.iter().flatten().any(|v| v % 1_000_000 != 0))
+            };
+            let v1_type = match data_type {
+                DataType::Int64 => Some("Int32"),
+                DataType::Float64 => Some("Float32"),
+                DataType::Date32 => Some("Date"),
+                DataType::Timestamp(TimeUnit::Microsecond, _) if !has_subseconds() => {
+                    Some("DateTime")
+                }
+                _ => None,
+            };
+            if let Some(v1_type) = v1_type {
+                return Ok(v1_type.to_string());
+            }
         }
 
         let mut out = String::new();
@@ -4404,7 +4435,7 @@ impl AdapterImpl {
             return Ok(recorded);
         }
 
-        let capability = dbr_capabilities::DbrCapability::from_str(capability_name)
+        let capability = DbrCapability::from_str(capability_name)
             .map_err(|e| AdapterError::new(AdapterErrorKind::Configuration, e))?;
 
         let query_ctx = query_ctx_from_state(state)?.with_desc("has_dbr_capability adapter call");
@@ -4417,7 +4448,7 @@ impl AdapterImpl {
             DbrComputeContext::SqlWarehouse
         };
 
-        Ok(dbr_capabilities::has_capability(capability, context))
+        Ok(has_capability(capability, context))
     }
 
     /// DatabricksAdapter https://github.com/databricks/dbt-databricks/blob/2f11abb306a400cde32b27891b766bf41a11fb1f/dbt/adapters/databricks/impl.py#L349
@@ -5567,8 +5598,6 @@ fn builtin_incremental_strategies() -> Vec<DbtIncrementalStrategy> {
 pub struct AdapterImpl {
     inner: AdapterImplInner,
     schema_store: Option<Arc<dyn SchemaStoreTrait>>,
-    /// Whether the invocation executes the SQL it renders. Set when the adapter is built.
-    executes_sql: bool,
 }
 
 #[derive(Clone)]
@@ -5633,7 +5662,6 @@ impl AdapterImpl {
         Self {
             inner: AdapterImplInner::Impl(engine),
             schema_store,
-            executes_sql: true,
         }
     }
 
@@ -5644,7 +5672,6 @@ impl AdapterImpl {
         Self {
             inner: AdapterImplInner::Replay(replay),
             schema_store,
-            executes_sql: true,
         }
     }
 
@@ -5695,17 +5722,7 @@ impl AdapterImpl {
                 behavior,
             }),
             schema_store: None,
-            executes_sql: true,
         }
-    }
-
-    /// This adapter, for an invocation that executes none of the SQL it renders.
-    ///
-    /// It answers a node with `schema_origin: local` about its own relation from the YAML of
-    /// the node. An adapter answers from the warehouse unless it is built this way.
-    pub fn executing_no_sql(mut self) -> Self {
-        self.executes_sql = false;
-        self
     }
 
     /// Whether the node that is being rendered has `schema_origin: local` and
@@ -5715,7 +5732,7 @@ impl AdapterImpl {
     /// say whether the table exists, and it is not the table. An invocation
     /// that executes SQL acts on the relation as the warehouse has it.
     pub(crate) fn renders_local_node_without_sql(&self, state: &State) -> bool {
-        !self.executes_sql
+        !executes_sql_from_state(state)
             && node_id_from_state(state).is_some_and(|unique_id| {
                 self.schema_store
                     .as_ref()
@@ -6273,6 +6290,22 @@ pub trait Replayer: fmt::Debug + Send + Sync {
     -> AdapterResult<Option<serde_json::Value>>;
 }
 
+/// A BigQuery view can project an ordinary column with a reserved table name.
+fn without_pseudo_columns(
+    adapter_type: AdapterType,
+    relation_type: Option<RelationType>,
+    mut columns: Vec<Arc<Column>>,
+) -> Vec<Arc<Column>> {
+    if adapter_type == Bigquery && relation_type != Some(RelationType::View) {
+        columns.retain(|c| {
+            !BIGQUERY_PSEUDOCOLUMNS
+                .iter()
+                .any(|pseudocolumn| pseudocolumn.eq_ignore_ascii_case(c.name()))
+        });
+    }
+    columns
+}
+
 #[cfg(test)]
 mod tests {
     mod update_columns;
@@ -6298,6 +6331,53 @@ mod tests {
     use dbt_yaml::Mapping;
 
     use minijinja::{Environment, State, Value};
+
+    /// A local BigQuery table can carry `_PARTITIONTIME` / `_PARTITIONDATE` as physical columns;
+    /// `get_columns_in_relation` leaves them out, as BigQuery does, on every path.
+    #[test]
+    fn bigquery_columns_leave_out_pseudo_columns() {
+        let columns = |adapter_type: AdapterType| {
+            ["id", "_PARTITIONTIME", "_partitiondate"]
+                .into_iter()
+                .map(|name| {
+                    Arc::new(Column::new(
+                        adapter_type,
+                        name.to_string(),
+                        "INT64".to_string(),
+                        None,
+                        None,
+                        None,
+                    ))
+                })
+                .collect::<Vec<_>>()
+        };
+        let names = |columns: Vec<Arc<Column>>| {
+            columns
+                .iter()
+                .map(|c| c.name().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(without_pseudo_columns(
+                Bigquery,
+                Some(RelationType::Table),
+                columns(Bigquery)
+            )),
+            ["id"]
+        );
+        assert_eq!(
+            names(without_pseudo_columns(
+                Bigquery,
+                Some(RelationType::View),
+                columns(Bigquery)
+            )),
+            ["id", "_PARTITIONTIME", "_partitiondate"]
+        );
+        assert_eq!(
+            names(without_pseudo_columns(Snowflake, None, columns(Snowflake))),
+            ["id", "_PARTITIONTIME", "_partitiondate"]
+        );
+    }
 
     /// `is_uniform` for an iceberg Databricks model. Reads `use_catalogs_v2` from process
     /// state -- safe because nextest runs each test in its own process.
@@ -6407,8 +6487,8 @@ mod tests {
         }
     }
 
-    /// Hands `f` a Jinja state in which the node `unique_id` is being rendered.
-    fn with_rendered_node(unique_id: &str, f: impl FnOnce(&State)) {
+    /// Hands `f` a Jinja state in which the command `which` renders the node `unique_id`.
+    fn with_rendered_node(which: &str, unique_id: &str, f: impl FnOnce(&State)) {
         use dbt_schemas::jinja_node::LazyNodeContext;
         use dbt_schemas::schemas::DbtModel;
         use dbt_schemas::schemas::serialization_utils::SerializationMode;
@@ -6422,13 +6502,22 @@ mod tests {
         let env = Environment::new();
         let template = env.template_from_str("").unwrap();
         let state = template
-            .eval_to_state(BTreeMap::from([("model".to_string(), model)]), &[])
+            .eval_to_state(
+                BTreeMap::from([
+                    ("model".to_string(), model),
+                    (
+                        "flags".to_string(),
+                        Value::from(BTreeMap::from([("WHICH", which.to_string())])),
+                    ),
+                ]),
+                &[],
+            )
             .unwrap();
         f(&state);
     }
 
     #[test]
-    fn only_an_adapter_built_for_no_sql_answers_a_local_node_from_its_yaml() {
+    fn only_an_invocation_that_executes_no_sql_answers_a_local_node_from_its_yaml() {
         use crate::relation::do_create_relation;
         use dbt_schema_store::mock_store::MockSchemaStore;
 
@@ -6450,14 +6539,15 @@ mod tests {
         let store: Arc<dyn SchemaStoreTrait> = Arc::new(store);
 
         let adapter = AdapterImpl::new(engine(DuckDB), Some(store));
-        let no_sql_adapter = adapter.clone().executing_no_sql();
 
-        with_rendered_node(local_node, |state| {
+        with_rendered_node("run", local_node, |state| {
             assert!(!adapter.renders_local_node_without_sql(state));
-            assert!(no_sql_adapter.renders_local_node_without_sql(state));
         });
-        with_rendered_node("model.pkg.not_local", |state| {
-            assert!(!no_sql_adapter.renders_local_node_without_sql(state));
+        with_rendered_node("compile", local_node, |state| {
+            assert!(adapter.renders_local_node_without_sql(state));
+        });
+        with_rendered_node("compile", "model.pkg.not_local", |state| {
+            assert!(!adapter.renders_local_node_without_sql(state));
         });
     }
 
@@ -6520,7 +6610,7 @@ mod tests {
             Arc::new(RelationCache::default()),
             behavior_flag_overrides,
             None,
-            None,
+            Default::default(),
         ))
     }
 
@@ -7419,9 +7509,56 @@ mod tests {
 
         assert_eq!(
             adapter.convert_type(&state, Arc::clone(&table), 0).unwrap(),
-            "Int64"
+            "Int32"
         );
-        assert_eq!(adapter.convert_type(&state, table, 1).unwrap(), "Int64");
+        assert_eq!(adapter.convert_type(&state, table, 1).unwrap(), "Int32");
+    }
+
+    #[test]
+    fn test_convert_type_clickhouse_matches_python_adapter() {
+        use arrow_array::{Date32Array, Float64Array, Int64Array, TimestampMicrosecondArray};
+
+        let timestamp = DataType::Timestamp(TimeUnit::Microsecond, None);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("int", DataType::Int64, true),
+            Field::new("frac", DataType::Float64, true),
+            Field::new("integral_float", DataType::Float64, true),
+            Field::new("date", DataType::Date32, true),
+            Field::new("datetime", timestamp.clone(), true),
+            Field::new("datetime_subseconds", timestamp, true),
+        ]));
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from(vec![1, 3_000_000_000])),
+            Arc::new(Float64Array::from(vec![1.5, 2.0])),
+            Arc::new(Float64Array::from(vec![1.0, 2.0])),
+            Arc::new(Date32Array::from(vec![Some(19_737), None])),
+            Arc::new(TimestampMicrosecondArray::from(vec![
+                Some(1_705_314_600_000_000),
+                None,
+            ])),
+            Arc::new(TimestampMicrosecondArray::from(vec![
+                1_705_314_600_000_000,
+                1_705_314_600_500_000,
+            ])),
+        ];
+        let batch = RecordBatch::try_new(schema, columns).unwrap();
+        let table = Arc::new(AgateTable::from_record_batch(Arc::new(batch)));
+
+        let adapter = clickhouse_adapter(Mapping::new());
+        let env = Environment::new();
+        let state = State::new_for_env(&env);
+
+        let convert = |idx| {
+            adapter
+                .convert_type(&state, Arc::clone(&table), idx)
+                .unwrap()
+        };
+        assert_eq!(convert(0), "Int32");
+        assert_eq!(convert(1), "Float32");
+        assert_eq!(convert(2), "Int32");
+        assert_eq!(convert(3), "Date");
+        assert_eq!(convert(4), "DateTime");
+        assert_eq!(convert(5), "DateTime64(6)");
     }
 
     #[test]

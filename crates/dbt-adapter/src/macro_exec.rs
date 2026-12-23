@@ -1,5 +1,5 @@
-use crate::errors::{AdapterError, AdapterErrorKind};
 use crate::response::ResultObject;
+use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind};
 
 use arrow::array::RecordBatch;
 use dbt_agate::AgateTable;

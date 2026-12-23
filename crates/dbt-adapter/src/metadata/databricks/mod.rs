@@ -28,21 +28,16 @@ use dbt_schemas_core::dbt_types::RelationType;
 use indexmap::IndexMap;
 use minijinja::value::Object;
 use minijinja::{State, Value};
-use regex::Regex;
-use std::sync::LazyLock;
 
 use crate::adapter::adapter_impl::AdapterImpl;
 use crate::connection::{AdapterConnectionFactory, ConnectionGuard};
-use crate::errors::{AdapterError, AdapterResult, AsyncAdapterResult};
 use crate::metadata::CatalogAndSchema;
-use crate::metadata::databricks::dbr_capabilities::DbrComputeContext;
 use crate::metadata::databricks::describe_json::{
     ColumnMaskRow, DatabricksDescribeJsonMetadata, ForeignKeyConstraintRow, NonNullConstraintRow,
     PrimaryKeyConstraintRow, RowFilterRow, ViewDescriptionRow, fetch_json_metadata,
     is_describe_as_json_supported, parse_row_filter, parse_view_description,
 };
 use crate::metadata::databricks::describe_table::DatabricksTableMetadata;
-use crate::metadata::databricks::version::EngineVersion;
 use crate::metadata::freshness_overrides::{
     FreshnessTask, FreshnessTaskResult, apply_freshness_task_result, partition_override_relations,
     run_override_query,
@@ -59,14 +54,15 @@ use crate::relation::databricks::is_shallow_clone_type;
 use crate::sql_types::{TypeOps, make_arrow_field_v2};
 use crate::time_machine::{args_freshness_with_overrides, with_time_machine_metadata_wrapper};
 use crate::{AdapterEngine, AdapterResponse};
+use dbt_adapter_engine::capabilities::databricks::DbrComputeContext;
+use dbt_adapter_engine::capabilities::databricks::{EngineVersion, extract_dbr_version};
+use dbt_adapter_engine::error::{AdapterError, AdapterResult, AsyncAdapterResult};
 use dbt_adapter_engine::record_batch::RecordBatchExt;
 
-pub mod dbr_capabilities;
 pub mod describe_json;
 pub mod describe_table;
 mod refresh_wait;
 pub mod schemas;
-pub(crate) mod version;
 
 /// Only this Databricks driver error permits a plain DESCRIBE retry.
 pub(crate) fn is_unsupported_json_describe(error: &AdapterError) -> bool {
@@ -2171,35 +2167,6 @@ fn build_schema_from_basic_describe_table(
     Ok(Arc::new(Schema::new(fields)))
 }
 
-static DBR_VERSION_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"([1-9][0-9]*)\.(x|0|[1-9][0-9]*)").unwrap());
-
-/// Extract DBR version from a spark version string using regex.
-///
-/// See: https://github.com/databricks/dbt-databricks/blob/822b105b15e644676d9e1f47cbfd765cd4c1541f/dbt/adapters/databricks/handle.py#L273
-fn extract_dbr_version(version_str: &str) -> AdapterResult<EngineVersion> {
-    let caps = DBR_VERSION_REGEX.captures(version_str).ok_or_else(|| {
-        AdapterError::new(
-            AdapterErrorKind::Internal,
-            format!("Failed to detect DBR version from: {version_str}"),
-        )
-    })?;
-
-    let major: i64 = caps[1].parse().map_err(|_| {
-        AdapterError::new(AdapterErrorKind::Internal, "Major version is not a number")
-    })?;
-
-    let minor_str = &caps[2];
-    if minor_str == "x" {
-        Ok(EngineVersion::Full(major, i64::MAX))
-    } else {
-        let minor: i64 = minor_str.parse().map_err(|_| {
-            AdapterError::new(AdapterErrorKind::Internal, "Minor version is not a number")
-        })?;
-        Ok(EngineVersion::Full(major, minor))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2610,42 +2577,6 @@ mod tests {
                 .map(|part| part.display(AdapterType::Databricks).to_string());
             assert_eq!(actual, expected, "names: {names:?}, quote: {quote:?}");
         }
-    }
-
-    #[test]
-    fn test_extract_dbr_version_with_scala() {
-        // Format: "15.4.x-scala2.12" → regex finds "15.4" first → (15, 4)
-        let result = extract_dbr_version("15.4.x-scala2.12").unwrap();
-        assert_eq!(result, EngineVersion::Full(15, 4));
-    }
-
-    #[test]
-    fn test_extract_dbr_version_with_gpu_ml() {
-        // Format: "15.4.x-gpu-ml-scala2.12" → regex finds "15.4" first → (15, 4)
-        let result = extract_dbr_version("15.4.x-gpu-ml-scala2.12").unwrap();
-        assert_eq!(result, EngineVersion::Full(15, 4));
-    }
-
-    #[test]
-    fn test_extract_dbr_version_full_version() {
-        // Format: "16.2-scala2.12" → (16, 2)
-        let result = extract_dbr_version("16.2-scala2.12").unwrap();
-        assert_eq!(result, EngineVersion::Full(16, 2));
-    }
-
-    #[test]
-    fn test_extract_dbr_version_simple() {
-        // Simple format without suffix
-        let result = extract_dbr_version("16.2").unwrap();
-        assert_eq!(result, EngineVersion::Full(16, 2));
-    }
-
-    #[test]
-    fn test_extract_dbr_version_with_x_minor() {
-        // Format: "16.x-scala2.12" → minor is "x" → (16, i64::MAX)
-        // This matches Python's (16, sys.maxsize) behavior
-        let result = extract_dbr_version("16.x-scala2.12").unwrap();
-        assert_eq!(result, EngineVersion::Full(16, i64::MAX));
     }
 
     #[test]

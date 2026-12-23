@@ -161,6 +161,12 @@ where
     .flatten()
 }
 
+/// The invocation ID on the root span, or `None` if the root span is not an
+/// Invocation span.
+pub fn current_invocation_id() -> Option<String> {
+    with_invocation(|invocation| invocation.invocation_id.clone())
+}
+
 pub fn with_invocation_mut<F>(mut f: F)
 where
     F: FnMut(&mut Invocation),

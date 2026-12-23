@@ -4,11 +4,11 @@ use std::sync::Arc;
 
 use arrow_schema::SchemaRef;
 use dbt_adapter::adapter::quote_component;
-use dbt_adapter::errors::AdapterErrorKind;
 use dbt_adapter::sql_types::TypeOpsFactory;
 use dbt_adapter::{Adapter, AdapterResult};
 use dbt_adapter::{Column, ColumnBuilder};
 use dbt_adapter_core::AdapterType;
+use dbt_adapter_engine::error::AdapterErrorKind;
 use dbt_common::artifact_io::{ArtifactSerialization, write_artifact_to_file};
 use dbt_common::constants::DBT_MANIFEST_JSON;
 use dbt_common::io_args::IoArgs;

@@ -74,6 +74,7 @@ impl ResolvableNode for SavedQueries {
             ctx.package_name,
             ctx.jinja_env.clone(),
             &ctx.base_ctx,
+            ctx.semantic_models_disabled_by_root,
         )
         .await?;
         ctx.nodes.saved_queries.extend(saved_queries);
@@ -98,6 +99,7 @@ pub async fn resolve_saved_queries(
     package_name: &str,
     env: Arc<JinjaEnv>,
     base_ctx: &BTreeMap<String, MinijinjaValue>,
+    semantic_models_disabled_by_root: bool,
 ) -> FsResult<(
     HashMap<String, Arc<DbtSavedQuery>>,
     HashMap<String, Arc<DbtSavedQuery>>,
@@ -190,8 +192,10 @@ pub async fn resolve_saved_queries(
             )?;
 
             // Get combined config from project config and saved query config
-            let saved_query_config =
+            let mut saved_query_config =
                 config_resolver.resolve_with_properties(&fqn, saved_query_props.config.as_ref());
+            // A saved query reads its metrics, so it can't resolve without them.
+            saved_query_config.enabled &= !semantic_models_disabled_by_root;
             let is_enabled = saved_query_config.enabled;
 
             let props_query_params = &saved_query_props.query_params;
@@ -346,6 +350,8 @@ pub async fn resolve_saved_queries(
                     compute: None,
                     enabled: true,
                     extended_model: false,
+                    has_cross_project_ref: false,
+                    has_deferred_ref: false,
                     persist_docs: None,
                     columns: Default::default(),
                     refs: vec![],

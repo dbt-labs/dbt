@@ -6,8 +6,7 @@ use dbt_adapter_core::AdapterType;
 use dbt_adapter_sql::format_ident;
 use dbt_adapter_sql::types::SqlType;
 
-use crate::errors::{AdapterError, AdapterErrorKind, AdapterResult};
-use crate::need_quotes::need_quotes;
+use crate::error::{AdapterError, AdapterErrorKind, AdapterResult};
 
 pub mod bigquery;
 pub mod databricks;
@@ -136,8 +135,20 @@ pub trait TypeOps: Send + Sync {
         format_ident::format_ident(id, self.adapter_type())
     }
 
+    /// Returns true if the identifier SHOULD be quoted when formatting to
+    /// source code to preserve the casing of the provided identifier in this
+    /// backend's dialect.
     fn need_quotes_for_ident(&self, id: &str) -> bool {
-        need_quotes(self.adapter_type(), id)
+        let adapter_type = self.adapter_type();
+        dbt_adapter_sql::ident::must_be_quoted(id, adapter_type)
+            // In Snowflake, unquoted identifiers are normalized to uppercase,
+            // therefore if the identifier contains any lowercase characters, it
+            // needs to be quoted to preserve the original casing.
+            || (matches!(adapter_type, AdapterType::Snowflake) && id.chars().any(|c| c.is_ascii_lowercase()))
+            // In Redshift, unquoted identifiers are normalized to lowercase,
+            // therefore if the identifier contains any uppercase characters, it
+            // needs to be quoted to preserve the original casing.
+            || (matches!(adapter_type, AdapterType::Redshift) && id.chars().any(|c| c.is_ascii_uppercase()))
     }
 }
 

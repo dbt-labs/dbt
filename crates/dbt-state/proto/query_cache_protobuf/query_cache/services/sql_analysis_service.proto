@@ -11,6 +11,8 @@ message ExtractTableReferencesRequest {
   string dialect = 1;
   // Rendered SQL strings; each may hold several statements
   repeated string sqls = 2;
+  string default_catalog = 3;
+  optional string default_schema = 4;
 }
 
 message TableReference {
@@ -24,6 +26,7 @@ message SqlTableReferences {
   // False if the SQL could not be parsed
   bool parsed = 1;
   repeated TableReference references = 2;
+  repeated string unresolved_references = 3;
 }
 
 message ExtractTableReferencesResponse {

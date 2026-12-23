@@ -1,4 +1,4 @@
-use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthWarningPrinter};
+use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthMethod, AuthWarningPrinter};
 use database::Builder as DatabaseBuilder;
 
 use dbt_adbc::{Backend, database};
@@ -20,6 +20,13 @@ struct PostgresAuthIR<'a> {
 }
 
 impl<'a> AuthArgsIR for PostgresAuthIR<'a> {
+    fn auth_method(&self) -> AuthMethod {
+        use PostgresAuthType::*;
+        match &self.auth {
+            Database { .. } => AuthMethod::Password,
+        }
+    }
+
     fn apply(
         self: Box<Self>,
         mut builder: DatabaseBuilder,
@@ -57,14 +64,6 @@ fn parse_auth<'a>(
     })
 }
 
-fn apply_connection_args(
-    _config: &AdapterConfig,
-    builder: DatabaseBuilder,
-    _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<DatabaseBuilder, AuthError> {
-    Ok(builder)
-}
-
 pub struct PostgresAuth {
     pub warning_printer: Box<dyn AuthWarningPrinter>,
 }
@@ -90,14 +89,6 @@ impl Auth for PostgresAuth {
 
     fn warning_printer(&self) -> &dyn AuthWarningPrinter {
         self.warning_printer.as_ref()
-    }
-
-    fn apply_connection_args(
-        &self,
-        config: &AdapterConfig,
-        builder: database::Builder,
-    ) -> Result<database::Builder, AuthError> {
-        apply_connection_args(config, builder, self.warning_printer())
     }
 }
 

@@ -15,7 +15,9 @@ use dbt_common::tracing::dbt_emit::emit_warn_log_message;
 
 use crate::adapter::adapter_impl::AdapterImpl;
 use crate::connection::{AdapterConnectionFactory, ConnectionGuard};
-use crate::errors::{AdapterError, AdapterErrorKind, AdapterResult, AsyncAdapterResult};
+use dbt_adapter_engine::error::{
+    AdapterError, AdapterErrorKind, AdapterResult, AsyncAdapterResult,
+};
 
 /// A stage to list.
 #[derive(Debug, Clone, PartialEq, Eq)]

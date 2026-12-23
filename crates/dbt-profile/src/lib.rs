@@ -26,6 +26,7 @@ pub use adapters::{
 };
 pub use error::{ProfileError, Result};
 pub use resolve::{
-    ProfileEnvironment, ProfileMetadata, ResolveArgs, ResolvedProfile, find_profiles_path,
-    render_target, resolve, resolve_metadata, resolve_target, resolve_with_env,
+    ProfileEnvironment, ProfileMetadata, ResolveArgs, ResolvedProfile, explicit_target,
+    find_profiles_path, load_profiles_document, render_target, resolve, resolve_document_with_env,
+    resolve_metadata, resolve_target, resolve_with_env,
 };

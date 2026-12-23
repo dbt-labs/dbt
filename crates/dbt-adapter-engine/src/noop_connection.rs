@@ -37,6 +37,46 @@ impl Connection for NoopConnection {
         ))
     }
 
+    fn get_option_string(
+        &self,
+        _key: adbc_core::options::OptionConnection,
+    ) -> adbc_core::error::Result<String> {
+        Err(adbc_core::error::Error::with_message_and_status(
+            "NoopConnection does not support connection options",
+            adbc_core::error::Status::NotImplemented,
+        ))
+    }
+
+    fn get_option_bytes(
+        &self,
+        _key: adbc_core::options::OptionConnection,
+    ) -> adbc_core::error::Result<Vec<u8>> {
+        Err(adbc_core::error::Error::with_message_and_status(
+            "NoopConnection does not support connection options",
+            adbc_core::error::Status::NotImplemented,
+        ))
+    }
+
+    fn get_option_int(
+        &self,
+        _key: adbc_core::options::OptionConnection,
+    ) -> adbc_core::error::Result<i64> {
+        Err(adbc_core::error::Error::with_message_and_status(
+            "NoopConnection does not support connection options",
+            adbc_core::error::Status::NotImplemented,
+        ))
+    }
+
+    fn get_option_double(
+        &self,
+        _key: adbc_core::options::OptionConnection,
+    ) -> adbc_core::error::Result<f64> {
+        Err(adbc_core::error::Error::with_message_and_status(
+            "NoopConnection does not support connection options",
+            adbc_core::error::Status::NotImplemented,
+        ))
+    }
+
     fn get_table_schema(
         &self,
         _catalog: Option<&str>,

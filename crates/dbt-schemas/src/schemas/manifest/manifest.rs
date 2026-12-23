@@ -1272,6 +1272,8 @@ pub fn nodes_from_dbt_manifest(mut manifest: DbtManifest, dbt_quoting: DbtQuotin
                             compute: test.config.compute,
                             enabled: test.config.get_enabled_with_default(),
                             extended_model: false,
+                            has_cross_project_ref: false,
+                            has_deferred_ref: false,
                             quoting: test
                                 .config
                                 .quoting
@@ -1368,6 +1370,8 @@ pub fn nodes_from_dbt_manifest(mut manifest: DbtManifest, dbt_quoting: DbtQuotin
                             compute: snapshot.config.compute,
                             enabled: snapshot.config.enabled.unwrap_or(true),
                             extended_model: false,
+                            has_cross_project_ref: false,
+                            has_deferred_ref: false,
                             materialized: snapshot
                                 .config
                                 .materialized
@@ -1476,6 +1480,8 @@ pub fn nodes_from_dbt_manifest(mut manifest: DbtManifest, dbt_quoting: DbtQuotin
                             },
                             quoting_ignore_case: false,
                             extended_model: false,
+                            has_cross_project_ref: false,
+                            has_deferred_ref: false,
                             persist_docs: seed.config.persist_docs.clone(),
                             columns: seed.__base_attr__.columns,
                             depends_on: seed.__base_attr__.depends_on,
@@ -1565,6 +1571,8 @@ pub fn nodes_from_dbt_manifest(mut manifest: DbtManifest, dbt_quoting: DbtQuotin
                             static_analysis_off_reason: None,
                             compute: None,
                             extended_model: false,
+                            has_cross_project_ref: false,
+                            has_deferred_ref: false,
                             quoting: analysis
                                 .quoting
                                 .map(|mut quoting| {
@@ -1646,6 +1654,8 @@ pub fn nodes_from_dbt_manifest(mut manifest: DbtManifest, dbt_quoting: DbtQuotin
                             static_analysis_off_reason: None,
                             compute: None,
                             extended_model: false,
+                            has_cross_project_ref: false,
+                            has_deferred_ref: false,
                             quoting: dbt_quoting.try_into().expect("DbtQuoting should be set"),
                             quoting_ignore_case: false,
                             persist_docs: None,
@@ -1713,6 +1723,8 @@ pub fn nodes_from_dbt_manifest(mut manifest: DbtManifest, dbt_quoting: DbtQuotin
                     compute: None,
                     enabled: source.config.enabled.unwrap_or(true),
                     extended_model: false,
+                    has_cross_project_ref: false,
+                    has_deferred_ref: false,
                     quoting: source
                         .quoting
                         .map(|mut quoting| {
@@ -1795,6 +1807,8 @@ pub fn nodes_from_dbt_manifest(mut manifest: DbtManifest, dbt_quoting: DbtQuotin
                     compute: None,
                     enabled: true,
                     extended_model: false,
+                    has_cross_project_ref: false,
+                    has_deferred_ref: false,
                     persist_docs: None,
                     columns: vec![],
                     refs: exposure.__base_attr__.refs,
@@ -1863,6 +1877,8 @@ pub fn nodes_from_dbt_manifest(mut manifest: DbtManifest, dbt_quoting: DbtQuotin
                     quoting_ignore_case: false,
                     enabled: unit_test.config.enabled.unwrap_or(true),
                     extended_model: false,
+                    has_cross_project_ref: false,
+                    has_deferred_ref: false,
                     persist_docs: None,
                     columns: unit_test.__base_attr__.columns,
                     depends_on: unit_test.__base_attr__.depends_on,
@@ -1953,6 +1969,8 @@ pub fn nodes_from_dbt_manifest(mut manifest: DbtManifest, dbt_quoting: DbtQuotin
                     compute: None,
                     enabled: true,
                     extended_model: false,
+                    has_cross_project_ref: false,
+                    has_deferred_ref: false,
                     persist_docs: None,
                     columns: Default::default(),
                     refs: saved_query.__base_attr__.refs,
@@ -2016,6 +2034,8 @@ pub fn nodes_from_dbt_manifest(mut manifest: DbtManifest, dbt_quoting: DbtQuotin
                     compute: None,
                     enabled: true,
                     extended_model: false,
+                    has_cross_project_ref: false,
+                    has_deferred_ref: false,
                     persist_docs: None,
                     columns: vec![],
                     depends_on: NodeDependsOn::default(),
@@ -2146,6 +2166,8 @@ pub fn manifest_model_to_dbt_model(
             compute: model.config.compute,
             enabled: model.config.enabled.unwrap_or(true),
             extended_model: false,
+            has_cross_project_ref: false,
+            has_deferred_ref: false,
             quoting: {
                 let mut quoting = model.config.quoting.unwrap_or_default();
                 quoting.default_to(&dbt_quoting);
@@ -2278,6 +2300,8 @@ pub fn manifest_function_to_dbt_function(
             quoting_ignore_case: false,
             enabled: function.config.enabled.unwrap_or(true),
             extended_model: false,
+            has_cross_project_ref: false,
+            has_deferred_ref: false,
             persist_docs: None,
             columns: function.__base_attr__.columns,
             depends_on: function.__base_attr__.depends_on,

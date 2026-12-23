@@ -1,5 +1,5 @@
 use crate::config::yml_value_to_string;
-use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthWarningPrinter};
+use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthMethod, AuthWarningPrinter};
 use dbt_adbc::{Backend, database, spark};
 
 pub use dbt_yaml::Value as YmlValue;
@@ -177,6 +177,42 @@ struct SparkAuthIR<'a> {
 }
 
 impl<'a> AuthArgsIR for SparkAuthIR<'a> {
+    fn auth_method(&self) -> AuthMethod {
+        use SparkAuthType::*;
+        match &self.auth {
+            Thrift { auth, .. } => {
+                use ThriftAuthType::*;
+                match auth {
+                    Plain { .. } | Ldap => AuthMethod::Password,
+                    NoSasl => AuthMethod::NoCredentials,
+                    Kerberos { .. } => AuthMethod::Kerberos,
+                }
+            }
+            Livy { auth, .. } => {
+                use LivyAuthType::*;
+                match auth {
+                    Basic => AuthMethod::Password,
+                    AwsSigV4 => AuthMethod::Ambient,
+                }
+            }
+            Connect { auth, .. } => {
+                use SparkConnectAuthType::*;
+                match auth {
+                    Ambient => AuthMethod::NoCredentials,
+                    Token { .. } | TokenWithUser { .. } => AuthMethod::AccessToken,
+                }
+            }
+            Fabric { auth, .. } => {
+                use FabricAuthType::*;
+                match auth {
+                    Cli | Default | Environment => AuthMethod::Ambient,
+                    ManagedIdentity(_) => AuthMethod::ManagedIdentity,
+                    ClientSecret { .. } => AuthMethod::OAuthClientCredentials,
+                }
+            }
+        }
+    }
+
     fn apply(
         self: Box<Self>,
         mut builder: database::Builder,
@@ -717,14 +753,6 @@ fn parse_auth<'a>(
     Ok(ir)
 }
 
-fn apply_connection_args(
-    _config: &AdapterConfig,
-    builder: database::Builder,
-    _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<database::Builder, AuthError> {
-    Ok(builder)
-}
-
 pub struct SparkAuth {
     pub warning_printer: Box<dyn AuthWarningPrinter>,
 }
@@ -750,14 +778,6 @@ impl Auth for SparkAuth {
 
     fn warning_printer(&self) -> &dyn AuthWarningPrinter {
         self.warning_printer.as_ref()
-    }
-
-    fn apply_connection_args(
-        &self,
-        config: &AdapterConfig,
-        builder: database::Builder,
-    ) -> Result<database::Builder, AuthError> {
-        apply_connection_args(config, builder, self.warning_printer())
     }
 }
 

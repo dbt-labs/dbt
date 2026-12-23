@@ -6,6 +6,13 @@ use std::io;
 use dbt_adbc::{Backend, database};
 
 mod config;
+pub use config::AdapterConfig;
+
+mod method;
+pub use method::AuthMethod;
+
+#[cfg(test)]
+mod test_options;
 
 // Database-specific auth implementations
 mod athena;
@@ -24,13 +31,12 @@ mod salesforce;
 pub mod snowflake;
 mod spark;
 mod sqlserver;
-#[cfg(test)]
-mod test_options;
 
-pub use config::AdapterConfig;
-pub use duckdb::init::{
-    DuckDbTarget, Settings as DuckDbSettings, generate_duckdb_init_sql, motherduck_saas_mode_query,
+pub use duckdb::session_init::{
+    Settings as DuckDbSettings, generate_duckdb_init_sql, motherduck_saas_mode_query,
+    sanitize_identifier,
 };
+pub use duckdb::target::Target as DuckDbTarget;
 
 pub trait AuthWarningPrinter: Send + Sync {
     fn warn(&self, message: &str);
@@ -44,7 +50,7 @@ impl AuthWarningPrinter for NoopAuthWarningPrinter {
 
 /// Authorization trait.
 pub trait Auth: Send + Sync {
-    /// Return the XDBC backend this authenticator is for.
+    /// Return the ADBC backend this authenticator is for.
     fn backend(&self) -> Backend;
 
     /// Parse the authentication arguments of `config`.
@@ -56,19 +62,15 @@ pub trait Auth: Send + Sync {
     /// The printer for warnings about the profile.
     fn warning_printer(&self) -> &dyn AuthWarningPrinter;
 
-    /// Write the connection arguments of `config` to the database builder.
-    fn apply_connection_args(
-        &self,
-        config: &AdapterConfig,
-        builder: database::Builder,
-    ) -> Result<database::Builder, AuthError>;
-
-    /// Configure the XDBC database builder.
+    /// Configure the ADBC database builder: [Auth::parse_auth], then [AuthArgsIR::apply].
+    ///
+    /// Don't override this method. Users of [Auth], such as `AdbcEngine` in dbt-adapter, run
+    /// `parse_auth` and `apply` in their own pipeline and never call it, so an override would
+    /// not reach them. Logic a platform needs here belongs in its `parse_auth` or `apply`.
     fn configure(&self, config: &AdapterConfig) -> Result<database::Builder, AuthError> {
         let auth_args = self.parse_auth(config)?;
         let builder = database::Builder::new(self.backend());
-        let builder = auth_args.apply(builder, self.warning_printer())?;
-        self.apply_connection_args(config, builder)
+        auth_args.apply(builder, self.warning_printer())
     }
 
     /// Whether connecting with `config` waits on the user at the terminal. Defaults to `false`.
@@ -82,6 +84,9 @@ pub trait Auth: Send + Sync {
 /// The intermediate representation between the profile and the ADBC options
 /// passed to the ADBC database builder.
 pub trait AuthArgsIR {
+    /// The kind of credential these arguments authenticate with.
+    fn auth_method(&self) -> AuthMethod;
+
     /// Writes the authentication arguments to the database builder.
     fn apply(
         self: Box<Self>,

@@ -1,9 +1,10 @@
-use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthWarningPrinter};
+use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthMethod, AuthWarningPrinter};
 use database::Builder as DatabaseBuilder;
 use dbt_adbc::bigquery::auth_type;
 use dbt_adbc::{Backend, bigquery, database};
 use dbt_path::normalize;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::path::Path;
 use url::Url;
 
@@ -59,11 +60,35 @@ enum BigqueryAuthType<'a> {
     },
 }
 
+struct BigqueryConnArgs<'a> {
+    pub project_id: Option<String>,
+    pub quota_project: Option<Cow<'a, str>>,
+    pub dataset_id: Option<String>,
+    pub api_endpoint: Option<HostEndpoint>,
+    pub storage_read_api_endpoint: Option<HostEndpoint>,
+    pub location: Option<&'a str>,
+    pub impersonate_principal: Option<&'a str>,
+    /// The profile `scopes`, else the driver's default impersonation scopes, comma-separated.
+    pub scopes: String,
+}
+
 struct BigqueryAuthIR<'a> {
     pub auth: BigqueryAuthType<'a>,
+    pub conn: BigqueryConnArgs<'a>,
 }
 
 impl<'a> AuthArgsIR for BigqueryAuthIR<'a> {
+    fn auth_method(&self) -> AuthMethod {
+        use BigqueryAuthType::*;
+        match &self.auth {
+            Oauth => AuthMethod::Ambient,
+            ServiceAccount { .. } | ServiceAccountJson { .. } => AuthMethod::ServiceAccount,
+            OauthSecretsRefresh { .. } => AuthMethod::OAuthRefreshToken,
+            OauthSecretsTemporary { .. } => AuthMethod::AccessToken,
+            ExternalOauthWif { .. } => AuthMethod::WorkloadIdentityFederation,
+        }
+    }
+
     fn apply(
         self: Box<Self>,
         mut builder: DatabaseBuilder,
@@ -136,6 +161,33 @@ impl<'a> AuthArgsIR for BigqueryAuthIR<'a> {
                 }
             }
         }
+
+        let conn = self.conn;
+        if let Some(project_id) = conn.project_id {
+            builder.with_named_option(bigquery::PROJECT_ID, project_id)?;
+        }
+        if let Some(quota_project) = conn.quota_project {
+            builder.with_named_option(bigquery::AUTH_QUOTA_PROJECT, quota_project.into_owned())?;
+        }
+        if let Some(dataset_id) = conn.dataset_id {
+            builder.with_named_option(bigquery::DATASET_ID, dataset_id)?;
+        }
+        if let Some(endpoint) = conn.api_endpoint {
+            builder.with_named_option(bigquery::API_ENDPOINT, endpoint.url())?;
+        }
+        if let Some(endpoint) = conn.storage_read_api_endpoint {
+            builder.with_named_option(bigquery::STORAGE_READ_API_ENDPOINT, endpoint.host_port())?;
+        }
+        if let Some(location) = conn.location {
+            builder.with_named_option(bigquery::LOCATION, location)?;
+        }
+        if let Some(impersonate_principal) = conn.impersonate_principal {
+            builder.with_named_option(
+                bigquery::IMPERSONATE_TARGET_PRINCIPAL,
+                impersonate_principal,
+            )?;
+        }
+        builder.with_named_option(bigquery::IMPERSONATE_SCOPES, conn.scopes)?;
 
         Ok(builder)
     }
@@ -295,26 +347,18 @@ fn project_id(config: &AdapterConfig) -> Result<Option<String>, AuthError> {
     Ok(project_id.map(|s| s.into_owned()))
 }
 
-/// Derive the dataset ID from the config.
-fn dataset_id(config: &AdapterConfig) -> Result<String, AuthError> {
+/// Derive the dataset ID from the config. It is optional because the driver only uses it as
+/// the default dataset for unqualified names.
+fn dataset_id(config: &AdapterConfig) -> Result<Option<String>, AuthError> {
     let dataset = config.get_string("dataset");
     let schema = config.get_string("schema");
-    let dataset_id = if let Some(d) = dataset {
-        if schema.is_some() {
-            return Err(AuthError::config(
-                "Don't specify both 'dataset' and 'schema' in BigQuery config, they are aliases",
-            ));
-        }
-        d
-    } else if let Some(s) = schema {
-        s
-    } else {
+    if dataset.is_some() && schema.is_some() {
         return Err(AuthError::config(
-            "Missing required field 'dataset' or 'schema'",
+            "Don't specify both 'dataset' and 'schema' in BigQuery config, they are aliases",
         ));
-    };
+    }
 
-    Ok(dataset_id.into_owned())
+    Ok(dataset.or(schema).map(|d| d.into_owned()))
 }
 
 fn resolve_impersonate_scopes(config: &AdapterConfig) -> String {
@@ -336,54 +380,6 @@ fn resolve_impersonate_scopes(config: &AdapterConfig) -> String {
         scopes = impersonate_scopes.join(",");
     }
     scopes
-}
-
-fn apply_connection_args(
-    config: &AdapterConfig,
-    mut builder: DatabaseBuilder,
-    warning_printer: &dyn AuthWarningPrinter,
-) -> Result<DatabaseBuilder, AuthError> {
-    if let Some(project_id) = project_id(config)? {
-        builder.with_named_option(bigquery::PROJECT_ID, project_id)?;
-    }
-
-    if let Some(quota_project) = config.get_string("quota_project") {
-        builder.with_named_option(bigquery::AUTH_QUOTA_PROJECT, quota_project.into_owned())?;
-    }
-
-    let dataset_id = dataset_id(config)?;
-    builder.with_named_option(bigquery::DATASET_ID, dataset_id)?;
-
-    if let Some(raw) = config.get_str("api_endpoint") {
-        let endpoint = HostEndpoint::parse("api_endpoint", raw)?;
-        if !raw.ends_with('/') {
-            warning_printer.warn(&format!(
-                "'api_endpoint' is missing a trailing '/', which dbt appends automatically. We suggest setting it to '{raw}/' instead."
-            ));
-        }
-        builder.with_named_option(bigquery::API_ENDPOINT, endpoint.url())?;
-    }
-
-    if let Some(raw) = config.get_str("storage_read_api_endpoint") {
-        let endpoint = HostEndpoint::parse("storage_read_api_endpoint", raw)?;
-        builder.with_named_option(bigquery::STORAGE_READ_API_ENDPOINT, endpoint.host_port())?;
-    }
-
-    if let Some(location) = config.get_str("location") {
-        builder.with_named_option(bigquery::LOCATION, location)?;
-    }
-
-    if let Some(impersonate_principal) = config.get_str("impersonate_service_account") {
-        builder.with_named_option(
-            bigquery::IMPERSONATE_TARGET_PRINCIPAL,
-            impersonate_principal,
-        )?;
-    }
-
-    let scopes = resolve_impersonate_scopes(config);
-    builder.with_named_option(bigquery::IMPERSONATE_SCOPES, scopes)?;
-
-    Ok(builder)
 }
 
 fn keyfile_json_to_credential_string(keyfile_json: &YmlValue) -> Result<String, AuthError> {
@@ -427,6 +423,44 @@ fn keyfile_json_to_credential_string(keyfile_json: &YmlValue) -> Result<String, 
     Ok(keyfile_json_string)
 }
 
+fn parse_connection_args<'a>(
+    config: &'a AdapterConfig,
+    warning_printer: &dyn AuthWarningPrinter,
+) -> Result<BigqueryConnArgs<'a>, AuthError> {
+    let project_id = project_id(config)?;
+    let quota_project = config.get_string("quota_project");
+    let dataset_id = dataset_id(config)?;
+    let api_endpoint = if let Some(raw) = config.get_str("api_endpoint") {
+        let endpoint = HostEndpoint::parse("api_endpoint", raw)?;
+        if !raw.ends_with('/') {
+            warning_printer.warn(&format!(
+                "'api_endpoint' is missing a trailing '/', which dbt appends automatically. We suggest setting it to '{raw}/' instead."
+            ));
+        }
+        Some(endpoint)
+    } else {
+        None
+    };
+    let storage_read_api_endpoint = config
+        .get_str("storage_read_api_endpoint")
+        .map(|raw| HostEndpoint::parse("storage_read_api_endpoint", raw))
+        .transpose()?;
+    let location = config.get_str("location");
+    let impersonate_principal = config.get_str("impersonate_service_account");
+    let scopes = resolve_impersonate_scopes(config);
+
+    Ok(BigqueryConnArgs {
+        project_id,
+        quota_project,
+        dataset_id,
+        api_endpoint,
+        storage_read_api_endpoint,
+        location,
+        impersonate_principal,
+        scopes,
+    })
+}
+
 impl Auth for BigqueryAuth {
     fn backend(&self) -> Backend {
         Backend::BigQuery
@@ -437,19 +471,12 @@ impl Auth for BigqueryAuth {
         config: &'a AdapterConfig,
     ) -> Result<Box<dyn AuthArgsIR + 'a>, AuthError> {
         let auth = parse_auth(config, self.warning_printer.as_ref())?;
-        Ok(Box::new(BigqueryAuthIR { auth }))
+        let conn = parse_connection_args(config, self.warning_printer.as_ref())?;
+        Ok(Box::new(BigqueryAuthIR { auth, conn }))
     }
 
     fn warning_printer(&self) -> &dyn AuthWarningPrinter {
         self.warning_printer.as_ref()
-    }
-
-    fn apply_connection_args(
-        &self,
-        config: &AdapterConfig,
-        builder: database::Builder,
-    ) -> Result<database::Builder, AuthError> {
-        apply_connection_args(config, builder, self.warning_printer())
     }
 }
 
@@ -519,6 +546,14 @@ mod tests {
         let auth = BigqueryAuth::new(Box::new(crate::NoopAuthWarningPrinter));
         let adapter_config = AdapterConfig::new(config);
         auth.configure(&adapter_config)
+    }
+
+    #[test]
+    fn test_dataset_is_optional() {
+        let mut config = base_config_oauth();
+        config.remove("schema");
+        let builder = try_configure(config).expect("configure without a dataset");
+        assert_eq!(other_option_value(&builder, bigquery::DATASET_ID), None);
     }
 
     #[test]

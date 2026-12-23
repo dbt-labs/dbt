@@ -755,6 +755,8 @@ pub async fn resolve_sources(
                 quoting_ignore_case,
                 enabled: source_config.enabled,
                 extended_model: false,
+                has_cross_project_ref: false,
+                has_deferred_ref: false,
                 persist_docs: None,
                 materialized: DbtMaterialization::External,
                 static_analysis_off_reason: (*static_analysis == StaticAnalysisKind::Off)

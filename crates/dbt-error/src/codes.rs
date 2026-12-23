@@ -256,6 +256,8 @@ pub enum ErrorCode {
     /// The Bridge service failed internally (SQLSTATE `XXR*`).
     BridgeInternal = 1319,
     BigqueryTimeoutSecondsNotEnforced = 1320,
+    /// dbt could not read the database session time zone.
+    SessionTimeZoneUnavailable = 1321,
 
     // Execution/runtime [1400–1449]
     PlannerFailed = 1400,
@@ -301,6 +303,13 @@ pub enum ErrorCode {
     /// Redis refused the login used by the `lock_with_state` lock while a
     /// held lock was kept alive; the run continues.
     StateHeartbeatRedisAuthFailed = 1419,
+    /// Some post-hook SQL of a reused node could not be parsed, so it is
+    /// assumed to write the node's target table.
+    StatePostHookUnparsedSql = 1422,
+    /// An on-run-end hook modified the target of a reused node, but its stored
+    /// last-modified was not refreshed because the node has a lag tolerance;
+    /// the node will be rebuilt on the next run.
+    StateOnRunEndSkippedMetadataUpdate = 1420,
     /// dbt State could not list the files of a Snowflake stage that a model
     /// reads, so the stage is treated as modified.
     StateStageListFailed = 1421,
@@ -872,6 +881,14 @@ mod tests {
         assert_eq!(
             ErrorCode::StateHeartbeatRedisAuthFailed.name_and_code(),
             "StateHeartbeatRedisAuthFailed (dbt1419)"
+        );
+    }
+
+    #[test]
+    fn state_post_hook_unparsed_sql_renders_name_and_code() {
+        assert_eq!(
+            ErrorCode::StatePostHookUnparsedSql.name_and_code(),
+            "StatePostHookUnparsedSql (dbt1422)"
         );
     }
 

@@ -20,8 +20,10 @@ use dbt_common::tracing::dbt_emit::emit_warn_log_message;
 use dbt_schemas::schemas::relations::base::BaseRelation;
 
 use crate::adapter::adapter_impl::AdapterImpl;
-use crate::errors::{AdapterError, AdapterErrorKind, AdapterResult, AsyncAdapterResult};
 use crate::metadata::{FreshnessOverride, MetadataFreshness};
+use dbt_adapter_engine::error::{
+    AdapterError, AdapterErrorKind, AdapterResult, AsyncAdapterResult,
+};
 
 /// Task input for a `freshness_with_overrides` MapReduce pass.
 ///

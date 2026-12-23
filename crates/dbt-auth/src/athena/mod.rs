@@ -1,4 +1,4 @@
-use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthWarningPrinter};
+use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthMethod, AuthWarningPrinter};
 use database::Builder as DatabaseBuilder;
 use dbt_adbc::{Backend, athena, database};
 
@@ -23,11 +23,30 @@ enum AthenaAuthType<'a> {
     },
 }
 
+struct AthenaConnArgs<'a> {
+    pub region: &'a str,
+    pub s3_staging_dir: &'a str,
+    /// The profile `database`, else its alias `catalog`, else [DEFAULT_CATALOG].
+    pub catalog: &'a str,
+    pub schema: &'a str,
+    pub work_group: &'a str,
+}
+
 struct AthenaAuthIR<'a> {
     pub auth: AthenaAuthType<'a>,
+    pub conn: AthenaConnArgs<'a>,
 }
 
 impl<'a> AuthArgsIR for AthenaAuthIR<'a> {
+    fn auth_method(&self) -> AuthMethod {
+        use AthenaAuthType::*;
+        match &self.auth {
+            Iam => AuthMethod::Ambient,
+            AccessKey { .. } | TemporaryCredentials { .. } => AuthMethod::CloudAccessKey,
+            Profile { .. } => AuthMethod::CloudProfile,
+        }
+    }
+
     fn apply(
         self: Box<Self>,
         mut builder: DatabaseBuilder,
@@ -60,6 +79,14 @@ impl<'a> AuthArgsIR for AthenaAuthIR<'a> {
                 builder.with_named_option(athena::PROFILE_NAME, profile_name)?;
             }
         }
+
+        let conn = self.conn;
+        builder.with_named_option(athena::REGION, conn.region)?;
+        builder.with_named_option(athena::S3_STAGING_DIR, conn.s3_staging_dir)?;
+        builder.with_named_option(athena::CATALOG, conn.catalog)?;
+        builder.with_named_option(athena::SCHEMA, conn.schema)?;
+        builder.with_named_option(athena::WORK_GROUP, conn.work_group)?;
+
         Ok(builder)
     }
 }
@@ -168,20 +195,14 @@ fn parse_auth<'a>(
     Ok(AthenaAuthType::Iam)
 }
 
-fn apply_connection_args(
-    config: &AdapterConfig,
-    mut builder: DatabaseBuilder,
-    _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<DatabaseBuilder, AuthError> {
+fn parse_connection_args(config: &AdapterConfig) -> Result<AthenaConnArgs<'_>, AuthError> {
     let region = config
         .require_str("region_name")
         .map_err(|_| AuthError::config("Athena requires 'region_name' in profile configuration"))?;
-    builder.with_named_option(athena::REGION, region)?;
 
     let s3_staging_dir = config.require_str("s3_staging_dir").map_err(|_| {
         AuthError::config("Athena requires 's3_staging_dir' in profile configuration")
     })?;
-    builder.with_named_option(athena::S3_STAGING_DIR, s3_staging_dir)?;
 
     // dbt-athena's `database` profile field maps to the Athena/Glue catalog name
     // (not a Postgres-style database). `catalog` is accepted as an alias to match
@@ -191,17 +212,20 @@ fn apply_connection_args(
         .get_str("database")
         .or_else(|| config.get_str("catalog"))
         .unwrap_or(DEFAULT_CATALOG);
-    builder.with_named_option(athena::CATALOG, catalog)?;
 
     let schema = config
         .require_str("schema")
         .map_err(|_| AuthError::config("Athena requires 'schema' in profile configuration"))?;
-    builder.with_named_option(athena::SCHEMA, schema)?;
 
     let work_group = config.get_str("work_group").unwrap_or(DEFAULT_WORK_GROUP);
-    builder.with_named_option(athena::WORK_GROUP, work_group)?;
 
-    Ok(builder)
+    Ok(AthenaConnArgs {
+        region,
+        s3_staging_dir,
+        catalog,
+        schema,
+        work_group,
+    })
 }
 
 pub struct AthenaAuth {
@@ -224,19 +248,12 @@ impl Auth for AthenaAuth {
         config: &'a AdapterConfig,
     ) -> Result<Box<dyn AuthArgsIR + 'a>, AuthError> {
         let auth = parse_auth(config, self.warning_printer.as_ref())?;
-        Ok(Box::new(AthenaAuthIR { auth }))
+        let conn = parse_connection_args(config)?;
+        Ok(Box::new(AthenaAuthIR { auth, conn }))
     }
 
     fn warning_printer(&self) -> &dyn AuthWarningPrinter {
         self.warning_printer.as_ref()
-    }
-
-    fn apply_connection_args(
-        &self,
-        config: &AdapterConfig,
-        builder: database::Builder,
-    ) -> Result<database::Builder, AuthError> {
-        apply_connection_args(config, builder, self.warning_printer())
     }
 }
 

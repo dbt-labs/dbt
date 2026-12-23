@@ -1460,17 +1460,9 @@ pub fn materialize_unit_test(
     context.insert("sql".to_string(), Value::from(sql));
     context.insert("compiled_code".to_string(), Value::from(sql));
 
-    // Compiled path of the unit test itself (the .sql we wrote when compiling). The
-    // helper yields target/compiled/<package>/<dir-of-yaml>/<yaml-filename>; we then
-    // swap in <unit_test_name>.sql to match the actual on-disk artifact.
-    let compiled_path = get_target_write_path(
-        &io_args.in_dir,
-        &io_args.out_dir.join(DBT_COMPILED_DIR_NAME),
-        &unit_test.__common_attr__.package_name,
-        &unit_test.__common_attr__.path,
-        &unit_test.__common_attr__.original_file_path,
-    )
-    .with_file_name(format!("{}.sql", unit_test.__common_attr__.name));
+    // Compiled path of the unit test itself (the .sql we wrote when compiling).
+    let compiled_path =
+        unit_test.get_node_path_abs(NodePathKind::Compiled, &io_args.in_dir, &io_args.out_dir);
 
     let _ = with_jinja_trace(
         &compiled_path,
@@ -1544,15 +1536,9 @@ pub fn materialize_unit_test_fast_pass(
     {% do store_result('main', response=res, agate_table=table) %}
 "#;
 
-    // Compiled path of the unit test itself; same construction as materialize_unit_test.
-    let compiled_path = get_target_write_path(
-        &io_args.in_dir,
-        &io_args.out_dir.join(DBT_COMPILED_DIR_NAME),
-        &unit_test.__common_attr__.package_name,
-        &unit_test.__common_attr__.path,
-        &unit_test.__common_attr__.original_file_path,
-    )
-    .with_file_name(format!("{}.sql", unit_test.__common_attr__.name));
+    // Compiled path of the unit test itself.
+    let compiled_path =
+        unit_test.get_node_path_abs(NodePathKind::Compiled, &io_args.in_dir, &io_args.out_dir);
 
     let _render_str = with_jinja_trace(
         &compiled_path,
@@ -1912,14 +1898,65 @@ pub fn compare_record_batches(
     compare_record_batches_with_json_columns(batch, &[])
 }
 
-// Preserve scalar encodings so sorting keys cannot round high-precision numbers.
-fn canonicalize_json_object_keys(value: &RawValue) -> serde_json::Result<Box<RawValue>> {
+#[derive(Clone, Copy)]
+enum JsonComparisonPolicy {
+    Bigquery,
+    Default,
+}
+
+fn json_object_first_key_wins(raw: &str) -> serde_json::Result<BTreeMap<String, &RawValue>> {
+    use serde::de::{Deserializer, MapAccess, Visitor};
+
+    struct KeepFirst;
+
+    impl<'de> Visitor<'de> for KeepFirst {
+        type Value = BTreeMap<String, &'de RawValue>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a JSON object")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut values = BTreeMap::new();
+            while let Some((key, value)) = map.next_entry()? {
+                values.entry(key).or_insert(value);
+            }
+            Ok(values)
+        }
+    }
+
+    serde_json::Deserializer::from_str(raw).deserialize_map(KeepFirst)
+}
+
+fn canonicalize_json_object_keys(
+    value: &RawValue,
+    policy: JsonComparisonPolicy,
+) -> serde_json::Result<Box<RawValue>> {
     match value.get().as_bytes().first() {
+        // JSON strings compare by decoded value. Their contents remain opaque.
+        Some(b'"') if matches!(policy, JsonComparisonPolicy::Bigquery) => {
+            serde_json::value::to_raw_value(&serde_json::from_str::<String>(value.get())?)
+        }
+        // DuckDB preserves the spelling of JSON numbers. Compare equivalent
+        // exponents and decimal scales without rounding wide integers via f64.
+        Some(b'-' | b'0'..=b'9') if matches!(policy, JsonComparisonPolicy::Bigquery) => {
+            let Ok(number) = value.get().parse::<bigdecimal::BigDecimal>() else {
+                return Ok(value.to_owned());
+            };
+            // Leave out-of-domain exponents alone to avoid overflowing the scale.
+            if i32::try_from(number.fractional_digit_count()).is_err() {
+                return Ok(value.to_owned());
+            }
+            RawValue::from_string(number.normalized().to_string())
+        }
         Some(b'{') => {
-            let object: BTreeMap<String, &RawValue> = serde_json::from_str(value.get())?;
+            let object: BTreeMap<String, &RawValue> = match policy {
+                JsonComparisonPolicy::Bigquery => json_object_first_key_wins(value.get())?,
+                JsonComparisonPolicy::Default => serde_json::from_str(value.get())?,
+            };
             let object = object
                 .into_iter()
-                .map(|(key, value)| Ok((key, canonicalize_json_object_keys(value)?)))
+                .map(|(key, value)| Ok((key, canonicalize_json_object_keys(value, policy)?)))
                 .collect::<serde_json::Result<BTreeMap<_, _>>>()?;
             serde_json::value::to_raw_value(&object)
         }
@@ -1927,7 +1964,7 @@ fn canonicalize_json_object_keys(value: &RawValue) -> serde_json::Result<Box<Raw
             let array: Vec<&RawValue> = serde_json::from_str(value.get())?;
             let array = array
                 .into_iter()
-                .map(canonicalize_json_object_keys)
+                .map(|value| canonicalize_json_object_keys(value, policy))
                 .collect::<serde_json::Result<Vec<_>>>()?;
             serde_json::value::to_raw_value(&array)
         }
@@ -1935,13 +1972,91 @@ fn canonicalize_json_object_keys(value: &RawValue) -> serde_json::Result<Box<Raw
     }
 }
 
+fn canonical_json_text(value: &str, policy: JsonComparisonPolicy) -> serde_json::Result<String> {
+    let raw = serde_json::from_str::<&RawValue>(value)?;
+    Ok(canonicalize_json_object_keys(raw, policy)?.get().to_owned())
+}
+
+// Restored JSON and STRING fields both use Utf8. Only the source schema
+// distinguishes them, including inside ARRAY and STRUCT values.
+fn normalize_bigquery_json(column: &ArrayRef, source: &DataType) -> arrow::error::Result<ArrayRef> {
+    use crate::renderable::unit_test_typing::BigqueryTyping;
+    use arrow::array::{AsArray, ListArray, StructArray};
+
+    if source == column.data_type() {
+        return Ok(Arc::clone(column));
+    }
+    if BigqueryTyping::is_json(source) {
+        let strings = column.as_string_opt::<i32>().ok_or_else(|| {
+            arrow::error::ArrowError::SchemaError(format!(
+                "Expected Utf8 for JSON comparison, found {}",
+                column.data_type()
+            ))
+        })?;
+        let values = strings.iter().map(|value| {
+            value.map(|value| {
+                canonical_json_text(value, JsonComparisonPolicy::Bigquery)
+                    .unwrap_or_else(|_| value.to_owned())
+            })
+        });
+        return Ok(Arc::new(StringArray::from_iter(values)));
+    }
+    match (source, column.data_type()) {
+        (DataType::List(item), DataType::List(field)) => {
+            let list = column.as_list::<i32>();
+            Ok(Arc::new(ListArray::try_new(
+                Arc::clone(field),
+                list.offsets().clone(),
+                normalize_bigquery_json(list.values(), item.data_type())?,
+                list.nulls().cloned(),
+            )?))
+        }
+        (DataType::Struct(items), DataType::Struct(fields)) => {
+            let values = column.as_struct();
+            let children = values
+                .columns()
+                .iter()
+                .zip(items)
+                .map(|(child, item)| normalize_bigquery_json(child, item.data_type()))
+                .collect::<arrow::error::Result<Vec<_>>>()?;
+            Ok(Arc::new(StructArray::try_new_with_length(
+                fields.clone(),
+                children,
+                values.nulls().cloned(),
+                values.len(),
+            )?))
+        }
+        _ => Ok(Arc::clone(column)),
+    }
+}
+
+/// Compare BigQuery JSON values before rendering composite row keys.
+pub fn compare_bigquery_record_batches(
+    batch: &RecordBatch,
+    source: &Schema,
+) -> arrow::error::Result<CompareRecordBatchResult> {
+    let batch = normalize_to_utf8(batch)?;
+    let columns = batch
+        .columns()
+        .iter()
+        .zip(source.fields())
+        .map(|(column, field)| normalize_bigquery_json(column, field.data_type()))
+        .collect::<arrow::error::Result<Vec<_>>>()?;
+    compare_normalized_record_batches(&RecordBatch::try_new(batch.schema(), columns)?, &[])
+}
+
 /// Compare selected JSON columns independently of object key order.
 pub fn compare_record_batches_with_json_columns(
     batch: &RecordBatch,
     json_columns: &[usize],
 ) -> arrow::error::Result<CompareRecordBatchResult> {
-    let batch = normalize_to_utf8(batch)?;
-    let batch = &batch;
+    compare_normalized_record_batches(&normalize_to_utf8(batch)?, json_columns)
+}
+
+fn compare_normalized_record_batches(
+    batch: &RecordBatch,
+    json_columns: &[usize],
+) -> arrow::error::Result<CompareRecordBatchResult> {
     let schema = batch.schema();
 
     let label_col_index = schema
@@ -2054,10 +2169,7 @@ pub fn compare_record_batches_with_json_columns(
                         format_unit_test_value(&formatters[index], row)?
                     };
                     Ok(Some(if json_columns.contains(&index) {
-                        serde_json::from_str::<&RawValue>(&value)
-                            .and_then(canonicalize_json_object_keys)
-                            .map(|value| value.get().to_owned())
-                            .unwrap_or(value)
+                        canonical_json_text(&value, JsonComparisonPolicy::Default).unwrap_or(value)
                     } else {
                         value
                     }))
@@ -2596,7 +2708,8 @@ fn value_as_string(
 #[cfg(test)]
 mod compare_record_batches_tests {
     use super::{
-        CompareRecordBatchResult, compare_record_batches, compare_record_batches_with_json_columns,
+        CompareRecordBatchResult, compare_bigquery_record_batches, compare_record_batches,
+        compare_record_batches_with_json_columns,
     };
     use arrow::array::{
         Array, ArrayRef, BinaryArray, BinaryViewArray, Decimal128Array, DictionaryArray,
@@ -3181,6 +3294,91 @@ mod compare_record_batches_tests {
         let result = compare_record_batches_with_json_columns(&batch, &[1]).unwrap();
         assert!(!result.has_differences);
         assert_eq!((result.actual_rows, result.expected_rows), (1, 1));
+    }
+
+    fn bigquery_json_type() -> DataType {
+        DataType::FixedSizeList(Arc::new(Field::new("json", DataType::Utf8, true)), 1)
+    }
+
+    #[test]
+    fn json_comparison_bigquery_normalizes_scalars_and_keeps_first_keys() {
+        let source = Schema::new(vec![
+            Field::new("actual_or_expected", DataType::Utf8, false),
+            Field::new("value", bigquery_json_type(), true),
+        ]);
+        let duplicate = r#"[{"a":1,"\u0061":2}]"#;
+        for (expected, actual, bigquery_diff, default_diff) in [
+            (
+                r#"{"nested":[{"b":"x/y"}],"a":"a"}"#,
+                r#"{"a":"\u0061","nested":[{"b":"x\/y"}]}"#,
+                false,
+                true,
+            ),
+            (r#"[{"a":1}]"#, duplicate, false, true),
+            (r#"[{"a":2}]"#, duplicate, true, false),
+            (
+                r#"{"n":[1.2500,-0.0,10]}"#,
+                r#"{"n":[125e-2,0,1E+1]}"#,
+                false,
+                true,
+            ),
+            ("18446744073709551615", "18446744073709551614", true, true),
+            ("1.000000000000000001", "1.000000000000000002", true, true),
+            ("1e9223372036854775808", "1", true, true),
+            (r#""1.25""#, "1.25", true, true),
+            (r#""\u0061""#, r#""\\u0061""#, true, true),
+        ] {
+            let batch = json_batch(Some(expected), Some(actual));
+            let bigquery = compare_bigquery_record_batches(&batch, &source).unwrap();
+            let default = compare_record_batches_with_json_columns(&batch, &[1]).unwrap();
+            assert_eq!(
+                bigquery.has_differences, bigquery_diff,
+                "{expected} vs {actual}"
+            );
+            assert_eq!(
+                default.has_differences, default_diff,
+                "{expected} vs {actual}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_comparison_bigquery_only_normalizes_json_leaves() {
+        let json = r#"{"a":1,"b":2}"#;
+        let reordered = r#"{"b":2,"a":1,"a":9}"#;
+        let source_item = DataType::Struct(
+            vec![
+                Field::new("payload", bigquery_json_type(), true),
+                Field::new("text", DataType::Utf8, true),
+            ]
+            .into(),
+        );
+        let source = Schema::new(vec![
+            Field::new("actual_or_expected", DataType::Utf8, false),
+            Field::new("value", DataType::new_list(source_item, true), true),
+        ]);
+        for (text, differs) in [(json, false), (reordered, true)] {
+            let rows = StructArray::from(vec![
+                (
+                    Arc::new(Field::new("payload", DataType::Utf8, true)),
+                    Arc::new(StringArray::from(vec![json, reordered])) as ArrayRef,
+                ),
+                (
+                    Arc::new(Field::new("text", DataType::Utf8, true)),
+                    Arc::new(StringArray::from(vec![json, text])) as ArrayRef,
+                ),
+            ]);
+            let lists = ListArray::new(
+                Arc::new(Field::new("item", rows.data_type().clone(), true)),
+                arrow::buffer::OffsetBuffer::from_lengths([1, 1]),
+                Arc::new(rows),
+                None,
+            );
+            let batch = typed_batch(lists.data_type().clone(), Arc::new(lists));
+            assert!(compare_record_batches(&batch).unwrap().has_differences);
+            let result = compare_bigquery_record_batches(&batch, &source).unwrap();
+            assert_eq!(result.has_differences, differs);
+        }
     }
 
     #[test]

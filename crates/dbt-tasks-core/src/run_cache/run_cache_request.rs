@@ -161,6 +161,7 @@ pub struct SeedRunCacheRequestContext {
     pub is_defer_to_profile: bool,
     pub defer_enabled: bool,
     pub compare_unrendered_code: bool,
+    pub ignore_external_modifications: bool,
     pub dbt_project_info: DbtProjectInfo,
 }
 
@@ -407,6 +408,7 @@ pub fn build_seed_values_request<'a>(
         allow_clones: context.allow_clones,
         is_defer_to_profile: context.is_defer_to_profile,
         defer_enabled: context.defer_enabled,
+        ignore_external_modifications: Some(context.ignore_external_modifications),
     }
     .into_proto())
 }
@@ -1675,6 +1677,7 @@ mod tests {
                 is_defer_to_profile: false,
                 defer_enabled: true,
                 compare_unrendered_code: false,
+                ignore_external_modifications: true,
             },
             |_| None,
         )
@@ -1694,6 +1697,7 @@ mod tests {
         assert_eq!(request.default_catalog, "analytics");
         assert_eq!(request.values_hash, node_state_hashes.node_hash);
         assert_eq!(request.last_modified_epoch, Some(456));
+        assert_eq!(request.ignore_external_modifications, Some(true));
         assert_eq!(request.clone_time_travel_limit, Some(3600));
         assert_eq!(request.table_namespace(), "adapter-unique-id");
         assert_eq!(
@@ -1743,6 +1747,7 @@ mod tests {
                     is_defer_to_profile: false,
                     defer_enabled: true,
                     compare_unrendered_code: false,
+                    ignore_external_modifications: true,
                 },
                 |_| None,
             )

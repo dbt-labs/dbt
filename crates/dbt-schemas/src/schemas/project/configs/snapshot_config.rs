@@ -1414,6 +1414,7 @@ __warehouse_specific_config__: {}
                 compare_unrendered_code: None,
                 ignore_external_modifications: None,
                 compare_selected_columns: None,
+                enabled: None,
             }),
             ..Default::default()
         };
@@ -1444,6 +1445,7 @@ __warehouse_specific_config__: {}
                 compare_unrendered_code: None,
                 ignore_external_modifications: None,
                 compare_selected_columns: Some(true),
+                enabled: None,
             }),
             ..Default::default()
         };
@@ -1457,6 +1459,7 @@ __warehouse_specific_config__: {}
                 compare_unrendered_code: None,
                 ignore_external_modifications: None,
                 compare_selected_columns: None,
+                enabled: None,
             }),
             ..Default::default()
         };
@@ -1479,6 +1482,7 @@ __warehouse_specific_config__: {}
                 compare_unrendered_code: None,
                 ignore_external_modifications: None,
                 compare_selected_columns: Some(false),
+                enabled: None,
             }),
             ..Default::default()
         };

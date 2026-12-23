@@ -20,6 +20,7 @@ use dbt_schemas::schemas::common::ResolvedQuoting;
 
 use crate::cache::RelationCache;
 use crate::engine::adapter_engine::*;
+use crate::engine::connection::AdapterConnection;
 use crate::engine::query_comment::QueryCommentConfig;
 use crate::engine::retry::QueryRetryPolicy;
 use crate::sql_types::TypeOps;
@@ -124,7 +125,9 @@ impl AdapterEngine for SidecarEngine {
         state: Option<&State>,
         node_id: Option<String>,
     ) -> AdapterResult<Box<dyn Connection>> {
-        self.client.new_connection(state, node_id)
+        // The pool reads the connection's fingerprint, which only an AdapterConnection answers.
+        let conn = self.client.new_connection(state, node_id)?;
+        Ok(Box::new(AdapterConnection::new(conn, None)))
     }
 
     fn new_connection_with_config(
@@ -155,6 +158,16 @@ impl AdapterEngine for SidecarEngine {
 
     fn is_sidecar(&self) -> bool {
         true
+    }
+
+    fn fingerprint(&self) -> u64 {
+        // XXX: need to think about this
+        0
+    }
+
+    fn fingerprint_for_config(&self, _config: &AdapterConfig) -> AdapterResult<u64> {
+        // XXX: need to think about this
+        Ok(self.fingerprint())
     }
 
     fn physical_backend(&self) -> Option<Backend> {

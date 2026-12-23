@@ -1,0 +1,12 @@
+   dbt-oss 
+   Loading profiles.yml
+   Parsing models/reads_separator_ephemeral.sql
+   Parsing models/separator_ephemeral.sql
+ Rendering models/separator_ephemeral.sql
+   Running models/separator_ephemeral.sql
+ Rendering models/reads_separator_ephemeral.sql
+    Failed model main.reads_separator_ephemeral (table) [1 of 1 in duration]
+==================== Execution Summary =====================
+Finished 'run' with 1 error for target 'duckdb_mem' [duration]
+Processed: 2 models
+Summary: 2 total | 1 error | 1 no-op

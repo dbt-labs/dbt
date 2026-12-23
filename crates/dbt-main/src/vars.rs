@@ -9,6 +9,10 @@ use dbt_init::{ErrorCode, FsResult, fs_err};
 
 const ENGINE_ENV_PREFIX: &str = "DBT_ENGINE_";
 
+/// When true, the engine does not load `.env` from the working directory. For
+/// launchers that already loaded it and pass the engine a curated environment.
+pub(crate) const NO_DOTENV_ENV: &str = "DBT_ENGINE_NO_DOTENV";
+
 /// Environment variables from dbt-clap-core that can be aliased with DBT_ENGINE_ prefix.
 /// For each entry, if DBT_ENGINE_<SUFFIX> is set, we copy the value to
 /// DBT_<SUFFIX> before CLI parsing.
@@ -98,6 +102,7 @@ const KNOWN_UNUSED_ENGINE_ENV_VARS: &[&str] = &[
     "DBT_ENGINE_EMPTY",
     "DBT_ENGINE_EXCLUDE_RESOURCE_TYPES",
     "DBT_ENGINE_FAVOR_STATE_MODE",
+    "DBT_ENGINE_HINTS_ENABLED",
     "DBT_ENGINE_HOST",
     "DBT_ENGINE_INCLUDE_SAVED_QUERY",
     "DBT_ENGINE_INVOCATION_ENV",
@@ -108,12 +113,16 @@ const KNOWN_UNUSED_ENGINE_ENV_VARS: &[&str] = &[
     "DBT_ENGINE_RECORDED_FILE_PATH",
     "DBT_ENGINE_RESOURCE_TYPES",
     "DBT_ENGINE_SHOW_RESOURCE_REPORT",
+    "DBT_ENGINE_SINGLE_THREADED",
+    "DBT_ENGINE_SKIP_BROWSER_AUTH",
+    "DBT_ENGINE_SNOWFLAKE_PROJECTS_OTEL",
     "DBT_ENGINE_SQLPARSE",
     "DBT_ENGINE_TEST_STATE_MODIFIED",
     "DBT_ENGINE_UPLOAD_TO_ARTIFACTS_INGEST_API",
     "DBT_ENGINE_USE_EXPERIMENTAL_JOB_HEALTH_MONITOR",
     "DBT_ENGINE_USE_EXPERIMENTAL_SKIP_NODES_SYNCHRONOUSLY",
     "DBT_ENGINE_USE_V2_PARSER",
+    "DBT_ENGINE_V2_PARSER",
     "DBT_ENGINE_VORTEX_EVENT_FORWARDING_ENABLED",
     "DBT_ENGINE_WRITE_SQL_QUERY_DATA",
 ];
@@ -132,6 +141,7 @@ const USED_ENGINE_ENV_VARS: &[&str] = &[
     "DBT_ENGINE_INFO_SCHEMA_DIR",
     "DBT_ENGINE_MANAGE_STATE",
     "DBT_ENGINE_MANTLE_ARTIFACTS",
+    NO_DOTENV_ENV,
     "DBT_ENGINE_NO_WARN_SEMANTIC_MANIFEST_VALIDATION",
     "DBT_ENGINE_OVERRIDE_SELECTION_FROM_RECORDING",
     "DBT_ENGINE_OVERRIDE_SELECTION_FROM_RUN_RESULTS",
@@ -143,6 +153,9 @@ const USED_ENGINE_ENV_VARS: &[&str] = &[
     SKIP_REDUNDANT_TESTS_ENV,
     "DBT_ENGINE_STATE_API_URL",
     "DBT_ENGINE_STATE_AUTH_URL",
+    // Reused tests are now always reported. Kept so callers that still set it
+    // don't get an "unsupported" warning.
+    "DBT_ENGINE_STATE_EMIT_REUSED_STATUS",
     "DBT_ENGINE_STATE_HOME",
     "DBT_ENGINE_STATE_OAUTH_CLIENT_ID",
     "DBT_ENGINE_STATE_TOKEN_URL",

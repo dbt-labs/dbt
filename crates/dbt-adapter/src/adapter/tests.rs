@@ -1003,7 +1003,7 @@ mod stmt_txn {
         open_transaction, tlocal_slot_occupied,
     };
     use crate::engine::query_comment::QueryCommentConfig;
-    use crate::engine::{AdapterEngine, AdbcEngine, execute_query_with_retry};
+    use crate::engine::{AdapterEngine, AdbcEngine, CloudProjectIds, execute_query_with_retry};
     use crate::sql_types::DefaultTypeOps;
     use crate::stmt_splitter::DefaultStmtSplitter;
     use dbt_schemas::schemas::relations::SNOWFLAKE_RESOLVED_QUOTING;
@@ -1211,6 +1211,13 @@ mod stmt_txn {
     }
 
     impl Connection for ScriptedConnection {
+        fn get_option_bytes(&self, _key: OptionConnection) -> Result<Vec<u8>> {
+            Err(Error::with_message_and_status(
+                "no connection options",
+                Status::NotImplemented,
+            ))
+        }
+
         fn new_statement(&mut self) -> Result<Box<dyn Statement>> {
             self.0.lock().unwrap().statements += 1;
             Ok(Box::new(ScriptedStatement {
@@ -1275,7 +1282,6 @@ mod stmt_txn {
 
     fn snowflake_engine_with(bridge: bool) -> Arc<dyn AdapterEngine> {
         let config = Mapping::from_iter([
-            ("use_dbt_cloud_credentials".into(), bridge.into()),
             ("user".into(), "U".into()),
             ("password".into(), "P".into()),
             ("account".into(), "A".into()),
@@ -1288,7 +1294,7 @@ mod stmt_txn {
         Arc::new(AdbcEngine::new(
             adapter_type,
             auth_for_backend(backend_of(adapter_type)).into(),
-            AdapterConfig::new(config),
+            AdapterConfig::new(config).with_remote_credentials(bridge),
             SNOWFLAKE_RESOLVED_QUOTING,
             QueryCommentConfig::from_query_comment(None, adapter_type, false, None),
             Arc::new(DefaultTypeOps::new(adapter_type)),
@@ -1296,7 +1302,7 @@ mod stmt_txn {
             Arc::new(RelationCache::default()),
             BTreeMap::new(),
             None,
-            None,
+            CloudProjectIds::default(),
         ))
     }
 
@@ -1594,7 +1600,6 @@ mod stmt_txn {
         flags: &[(&str, bool)],
     ) -> Arc<dyn AdapterEngine> {
         let config = Mapping::from_iter([
-            ("use_dbt_cloud_credentials".into(), bridge.into()),
             ("host".into(), "H".into()),
             ("user".into(), "U".into()),
             ("password".into(), "P".into()),
@@ -1608,7 +1613,7 @@ mod stmt_txn {
         Arc::new(AdbcEngine::new(
             adapter_type,
             auth_for_backend(backend_of(adapter_type)).into(),
-            AdapterConfig::new(config),
+            AdapterConfig::new(config).with_remote_credentials(bridge),
             dbt_schemas::schemas::relations::DEFAULT_RESOLVED_QUOTING,
             QueryCommentConfig::from_query_comment(None, adapter_type, false, None),
             Arc::new(DefaultTypeOps::new(adapter_type)),
@@ -1616,7 +1621,7 @@ mod stmt_txn {
             Arc::new(RelationCache::default()),
             overrides,
             None,
-            None,
+            CloudProjectIds::default(),
         ))
     }
 
@@ -2162,7 +2167,7 @@ mod bigquery_missing_schemas_tests {
 
     use adbc_core::PartitionedResult;
     use adbc_core::error::{Error, Result, Status};
-    use adbc_core::options::{ObjectDepth, OptionStatement, OptionValue};
+    use adbc_core::options::{ObjectDepth, OptionConnection, OptionStatement, OptionValue};
     use arrow::buffer::OffsetBuffer;
     use arrow_array::{
         Array, ArrayRef, ListArray, RecordBatch, RecordBatchIterator, RecordBatchReader,
@@ -2186,10 +2191,10 @@ mod bigquery_missing_schemas_tests {
     use crate::engine::AdapterEngine;
     use crate::engine::query_comment::QueryCommentConfig;
     use crate::engine::retry::QueryRetryPolicy;
-    use crate::errors::{AdapterErrorKind, AdapterResult};
     use crate::sql_types::{DefaultTypeOps, TypeOps};
     use crate::stmt_splitter::{DefaultStmtSplitter, StmtSplitter};
     use crate::time_machine::{EventRecorder, TimeMachine};
+    use dbt_adapter_engine::error::{AdapterErrorKind, AdapterResult};
     use dbt_adbc::{Backend, Connection, Statement};
     use dbt_auth::AdapterConfig;
 
@@ -2234,6 +2239,13 @@ mod bigquery_missing_schemas_tests {
     }
 
     impl Connection for DatasetConnection {
+        fn get_option_bytes(&self, _key: OptionConnection) -> Result<Vec<u8>> {
+            Err(Error::with_message_and_status(
+                "no connection options",
+                Status::NotImplemented,
+            ))
+        }
+
         fn new_statement(&mut self) -> Result<Box<dyn Statement>> {
             Ok(Box::new(self.clone()))
         }
@@ -2456,6 +2468,14 @@ mod bigquery_missing_schemas_tests {
 
         fn is_sidecar(&self) -> bool {
             matches!(self.mode, Mode::Sidecar)
+        }
+
+        fn fingerprint(&self) -> u64 {
+            0
+        }
+
+        fn fingerprint_for_config(&self, _config: &AdapterConfig) -> AdapterResult<u64> {
+            Ok(self.fingerprint())
         }
 
         fn new_connection(

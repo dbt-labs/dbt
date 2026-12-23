@@ -2,10 +2,12 @@ use crate::{
     args::LoadArgs,
     dbt_project_yml_loader::{collect_protected_paths, load_project_yml},
     load_for_clean,
+    managed_profile::ManagedProfileResolver,
 };
 use std::{
     collections::{BTreeMap, HashSet},
     path::Path,
+    sync::Arc,
 };
 
 use dbt_common::{
@@ -42,9 +44,10 @@ pub async fn execute_clean_command(
     arg: &EvalArgs,
     files: &[String],
     _token: &CancellationToken,
+    managed_profile_resolver: Arc<dyn ManagedProfileResolver>,
 ) -> FsResult<()> {
     let load_args = LoadArgs::from_eval_args(arg);
-    let dbt_state = load_for_clean(&load_args).await?;
+    let dbt_state = load_for_clean(&load_args, managed_profile_resolver).await?;
     let invocation_args = InvocationArgs::from_eval_args(arg);
     let flags: BTreeMap<String, minijinja::Value> = invocation_args.to_dict();
 

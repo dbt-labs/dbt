@@ -1,5 +1,5 @@
 use crate::config::yml_value_to_string;
-use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthWarningPrinter};
+use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthMethod, AuthWarningPrinter};
 use database::Builder as DatabaseBuilder;
 
 use dbt_adbc::{Backend, clickhouse, database};
@@ -23,11 +23,24 @@ enum ClickHouseAuthType<'a> {
     },
 }
 
+struct ClickHouseConnArgs<'a> {
+    /// The `clickhouse.setting.*` options, in the order they are written.
+    pub settings: Vec<(&'a str, Cow<'a, str>)>,
+}
+
 struct ClickHouseAuthIR<'a> {
     pub auth: ClickHouseAuthType<'a>,
+    pub conn: ClickHouseConnArgs<'a>,
 }
 
 impl<'a> AuthArgsIR for ClickHouseAuthIR<'a> {
+    fn auth_method(&self) -> AuthMethod {
+        use ClickHouseAuthType::*;
+        match &self.auth {
+            UserPass { .. } => AuthMethod::Password,
+        }
+    }
+
     fn apply(
         self: Box<Self>,
         mut builder: DatabaseBuilder,
@@ -47,6 +60,15 @@ impl<'a> AuthArgsIR for ClickHouseAuthIR<'a> {
                 builder.with_password(password.as_ref());
             }
         }
+
+        let ClickHouseConnArgs { settings } = self.conn;
+        for (name, value) in settings {
+            builder.with_named_option(clickhouse::setting_key(name), value.as_ref())?;
+        }
+        builder.with_named_option(
+            clickhouse::PRODUCT_INFO,
+            format!("{APP_NAME}/{}", env!("CARGO_PKG_VERSION")),
+        )?;
 
         Ok(builder)
     }
@@ -86,12 +108,10 @@ fn parse_auth<'a>(
 /// Mirrors dbclient.py `_conn_settings` as Database-level `clickhouse.setting.*`
 /// options: profile `custom_settings` first, then setdefault-style defaults.
 /// Divergence: no `session_id` — the driver generates one per connection.
-fn apply_connection_args(
-    config: &AdapterConfig,
-    mut builder: DatabaseBuilder,
-    _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<DatabaseBuilder, AuthError> {
-    let mut settings: Vec<(String, String)> = Vec::new();
+fn parse_connection_args<'a>(
+    config: &'a AdapterConfig,
+) -> Result<ClickHouseConnArgs<'a>, AuthError> {
+    let mut settings: Vec<(&'a str, Cow<'a, str>)> = Vec::new();
     if let Some(custom) = config.get("custom_settings") {
         let YmlValue::Mapping(custom, _) = custom else {
             return Err(AuthError::config("custom_settings must be a map"));
@@ -100,12 +120,12 @@ fn apply_connection_args(
             let Some(name) = name.as_str() else {
                 return Err(AuthError::config("custom_settings keys must be strings"));
             };
-            settings.push((name.to_string(), yml_value_to_string(value).into_owned()));
+            settings.push((name, yml_value_to_string(value)));
         }
     }
-    let mut setdefault = |name: &str, value: &str| {
-        if !settings.iter().any(|(existing, _)| existing == name) {
-            settings.push((name.to_string(), value.to_string()));
+    let mut setdefault = |name: &'static str, value: &'static str| {
+        if !settings.iter().any(|(existing, _)| *existing == name) {
+            settings.push((name, Cow::Borrowed(value)));
         }
     };
     let database_engine = config.get_str("database_engine").unwrap_or("");
@@ -121,14 +141,7 @@ fn apply_connection_args(
     setdefault("lightweight_deletes_sync", "3");
     setdefault("alter_sync", "3");
     setdefault("insert_distributed_sync", "1");
-    for (name, value) in settings {
-        builder.with_named_option(clickhouse::setting_key(&name), value)?;
-    }
-    builder.with_named_option(
-        clickhouse::PRODUCT_INFO,
-        format!("{APP_NAME}/{}", env!("CARGO_PKG_VERSION")),
-    )?;
-    Ok(builder)
+    Ok(ClickHouseConnArgs { settings })
 }
 
 pub struct ClickHouseAuth {
@@ -151,19 +164,12 @@ impl Auth for ClickHouseAuth {
         config: &'a AdapterConfig,
     ) -> Result<Box<dyn AuthArgsIR + 'a>, AuthError> {
         let auth = parse_auth(config, self.warning_printer.as_ref())?;
-        Ok(Box::new(ClickHouseAuthIR { auth }))
+        let conn = parse_connection_args(config)?;
+        Ok(Box::new(ClickHouseAuthIR { auth, conn }))
     }
 
     fn warning_printer(&self) -> &dyn AuthWarningPrinter {
         self.warning_printer.as_ref()
-    }
-
-    fn apply_connection_args(
-        &self,
-        config: &AdapterConfig,
-        builder: database::Builder,
-    ) -> Result<database::Builder, AuthError> {
-        apply_connection_args(config, builder, self.warning_printer())
     }
 }
 

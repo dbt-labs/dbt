@@ -1,7 +1,7 @@
 use dbt_adbc::{Backend, database};
 use url::Url;
 
-use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthWarningPrinter};
+use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthMethod, AuthWarningPrinter};
 
 /// Seconds. "Kind of high" because a MotherDuck instance that is not running
 /// has to cold start. Once it is on, connecting is fast. 240 covers the p99
@@ -53,6 +53,13 @@ struct MotherDuckAuthIR<'a> {
 }
 
 impl AuthArgsIR for MotherDuckAuthIR<'_> {
+    fn auth_method(&self) -> AuthMethod {
+        use MotherDuckCredential::*;
+        match &self.auth {
+            Profile(_) | Env(_) => AuthMethod::PersonalAccessToken,
+        }
+    }
+
     fn apply(
         self: Box<Self>,
         mut builder: database::Builder,
@@ -268,14 +275,6 @@ fn parse_connection_args<'a>(
     })
 }
 
-fn apply_connection_args(
-    _config: &AdapterConfig,
-    builder: database::Builder,
-    _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<database::Builder, AuthError> {
-    Ok(builder)
-}
-
 pub struct MotherDuckAuth {
     pub warning_printer: Box<dyn AuthWarningPrinter>,
 }
@@ -302,14 +301,6 @@ impl Auth for MotherDuckAuth {
 
     fn warning_printer(&self) -> &dyn AuthWarningPrinter {
         self.warning_printer.as_ref()
-    }
-
-    fn apply_connection_args(
-        &self,
-        config: &AdapterConfig,
-        builder: database::Builder,
-    ) -> Result<database::Builder, AuthError> {
-        apply_connection_args(config, builder, self.warning_printer())
     }
 }
 

@@ -17,10 +17,10 @@ use crate::connection::{
     ConnectionGuard, clear_open_transaction, open_transaction, set_open_transaction,
 };
 use crate::engine::{AdapterEngine, Options, execute_query_with_retry};
-use crate::errors::{AdapterError, AdapterErrorKind};
 use crate::query_ctx::node_id_from_state;
 use crate::record_batch::jsonify_column;
 use crate::response::AdapterResponse;
+use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind};
 
 use AdapterType::*;
 
@@ -97,7 +97,7 @@ impl<'a, 's, 'e, 'g> Stmt<'a, 's, 'e, 'g> {
     ) -> AdapterResult<(AdapterResponse, AgateTable)> {
         let result = self.run_statements(&token);
         if let Err(err) = &result {
-            let bridge = self.engine.get_config().use_dbt_cloud_credentials();
+            let bridge = self.engine.get_config().use_remote_credentials();
             self.conn
                 .discard_on_lost_session(self.engine.adapter_type(), bridge, err);
         }

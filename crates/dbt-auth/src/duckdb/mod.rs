@@ -1,8 +1,11 @@
-pub mod init;
-
-use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthWarningPrinter};
-
 use dbt_adbc::{Backend, database};
+
+use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthMethod, AuthWarningPrinter};
+
+use self::target::Target;
+
+pub mod session_init;
+pub mod target;
 
 pub struct DuckDbAuth {
     backend: Backend,
@@ -35,30 +38,35 @@ impl Auth for DuckDbAuth {
     fn warning_printer(&self) -> &dyn AuthWarningPrinter {
         self.warning_printer.as_ref()
     }
-
-    fn apply_connection_args(
-        &self,
-        config: &AdapterConfig,
-        builder: database::Builder,
-    ) -> Result<database::Builder, AuthError> {
-        apply_connection_args(config, builder, self.warning_printer())
-    }
 }
 
 struct DuckDbAuthIR<'a> {
-    target: init::DuckDbTarget<'a>,
+    target: Target<'a>,
     /// Whether the profile sets `path`. The builder gets the `path` option only then.
     set_path: bool,
 }
 
 fn parse_auth(config: &AdapterConfig) -> Result<DuckDbAuthIR<'_>, AuthError> {
     Ok(DuckDbAuthIR {
-        target: init::DuckDbTarget::from_config(config)?,
+        target: Target::from_config(config)?,
         set_path: config.get_string("path").is_some(),
     })
 }
 
 impl AuthArgsIR for DuckDbAuthIR<'_> {
+    fn auth_method(&self) -> AuthMethod {
+        use Target::*;
+        match &self.target {
+            Plain { .. } => AuthMethod::NoCredentials,
+            MotherduckBrowserLogin { .. } | MotherduckSaasBrowserLogin { .. } => {
+                AuthMethod::Browser
+            }
+            MotherduckTokenAuth { .. } | MotherduckSaasTokenAuth { .. } => {
+                AuthMethod::PersonalAccessToken
+            }
+        }
+    }
+
     fn apply(
         self: Box<Self>,
         mut builder: database::Builder,
@@ -70,11 +78,11 @@ impl AuthArgsIR for DuckDbAuthIR<'_> {
         // The path option from profiles.yml specifies where to store the database file
         if set_path {
             let path = match &target {
-                init::DuckDbTarget::Plain { path } => *path,
-                init::DuckDbTarget::MotherduckBrowserLogin { path, .. }
-                | init::DuckDbTarget::MotherduckTokenAuth { path, .. }
-                | init::DuckDbTarget::MotherduckSaasBrowserLogin { path, .. }
-                | init::DuckDbTarget::MotherduckSaasTokenAuth { path, .. } => path.as_str(),
+                Target::Plain { path } => *path,
+                Target::MotherduckBrowserLogin { path, .. }
+                | Target::MotherduckTokenAuth { path, .. }
+                | Target::MotherduckSaasBrowserLogin { path, .. }
+                | Target::MotherduckSaasTokenAuth { path, .. } => path.as_str(),
             };
             builder
                 .with_named_option("path", path)
@@ -82,20 +90,19 @@ impl AuthArgsIR for DuckDbAuthIR<'_> {
         }
 
         match &target {
-            init::DuckDbTarget::Plain { .. }
-            | init::DuckDbTarget::MotherduckBrowserLogin { .. } => {}
-            init::DuckDbTarget::MotherduckTokenAuth { token, .. } => {
+            Target::Plain { .. } | Target::MotherduckBrowserLogin { .. } => {}
+            Target::MotherduckTokenAuth { token, .. } => {
                 builder
                     .with_named_option("motherduck_token", token.as_str())
                     .map_err(|e| AuthError::Config(e.to_string()))?;
             }
-            init::DuckDbTarget::MotherduckSaasBrowserLogin { .. } => {
+            Target::MotherduckSaasBrowserLogin { .. } => {
                 // this would normally be a SET GLOBAL
                 builder
                     .with_named_option("motherduck_saas_mode", "true")
                     .map_err(|e| AuthError::Config(e.to_string()))?;
             }
-            init::DuckDbTarget::MotherduckSaasTokenAuth { token, .. } => {
+            Target::MotherduckSaasTokenAuth { token, .. } => {
                 builder
                     .with_named_option("motherduck_token", token.as_str())
                     .map_err(|e| AuthError::Config(e.to_string()))?;
@@ -108,14 +115,6 @@ impl AuthArgsIR for DuckDbAuthIR<'_> {
 
         Ok(builder)
     }
-}
-
-fn apply_connection_args(
-    _config: &AdapterConfig,
-    builder: database::Builder,
-    _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<database::Builder, AuthError> {
-    Ok(builder)
 }
 
 #[cfg(test)]

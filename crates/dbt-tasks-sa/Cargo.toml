@@ -32,6 +32,7 @@ dbt-loader = { workspace = true }
 dbt-metadata-parquet = { workspace = true }
 dbt-parser = { workspace = true }
 dbt-pretty-table = { workspace = true }
+dbt-python-interpreter = { workspace = true }
 dbt-runtime = { workspace = true }
 dbt-scheduler = { workspace = true }
 dbt-schema-store = { workspace = true }
@@ -47,6 +48,7 @@ adbc-core = { workspace = true }
 arrow = { workspace = true, features = ["json", "chrono-tz"] }
 arrow-schema = { workspace = true }
 async-trait = { workspace = true }
+bigdecimal = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }
 csv = { workspace = true }

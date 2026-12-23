@@ -1,6 +1,8 @@
 use std::fs;
 
-use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthWarningPrinter, PrivateKeySource};
+use crate::{
+    AdapterConfig, Auth, AuthArgsIR, AuthError, AuthMethod, AuthWarningPrinter, PrivateKeySource,
+};
 use database::Builder as DatabaseBuilder;
 
 use dbt_adbc::salesforce::auth_type;
@@ -39,6 +41,14 @@ struct SalesforceAuthIR<'a> {
 }
 
 impl<'a> AuthArgsIR for SalesforceAuthIR<'a> {
+    fn auth_method(&self) -> AuthMethod {
+        use SalesforceAuthType::*;
+        match &self.auth {
+            JwtBearer { .. } => AuthMethod::KeyPair,
+            UsernamePassword { .. } => AuthMethod::Password,
+        }
+    }
+
     fn apply(
         self: Box<Self>,
         mut builder: DatabaseBuilder,
@@ -129,14 +139,6 @@ fn parse_connection_args<'a>(
     })
 }
 
-fn apply_connection_args(
-    _config: &AdapterConfig,
-    builder: DatabaseBuilder,
-    _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<DatabaseBuilder, AuthError> {
-    Ok(builder)
-}
-
 impl Auth for SalesforceAuth {
     fn backend(&self) -> Backend {
         Backend::Salesforce
@@ -153,14 +155,6 @@ impl Auth for SalesforceAuth {
 
     fn warning_printer(&self) -> &dyn AuthWarningPrinter {
         self.warning_printer.as_ref()
-    }
-
-    fn apply_connection_args(
-        &self,
-        config: &AdapterConfig,
-        builder: database::Builder,
-    ) -> Result<database::Builder, AuthError> {
-        apply_connection_args(config, builder, self.warning_printer())
     }
 }
 

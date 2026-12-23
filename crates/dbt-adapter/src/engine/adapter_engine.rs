@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use adbc_core::options::{OptionStatement, OptionValue};
@@ -10,13 +10,13 @@ use minijinja::State;
 use tracy_client::span;
 
 use dbt_adapter_engine::Options;
-use dbt_adapter_engine::clickhouse::ClickHouseCapabilities;
+use dbt_adapter_engine::capabilities::ClickHouseCapabilities;
 use dbt_adapter_engine::concat_batches::concat_batches_safely;
 use dbt_adapter_engine::databricks::query_tags::QueryTags;
 use dbt_adapter_engine::record_batch::RecordBatchExt;
 use dbt_adapter_engine::sidecar_client::SidecarClient;
 use dbt_adbc::bigquery::QUERY_LABELS;
-use dbt_adbc::{Backend, Connection, QueryCtx, Statement};
+use dbt_adbc::{Backend, Connection, QueryCtx};
 use dbt_auth::AdapterConfig;
 use dbt_common::behavior_flags::Behavior;
 use dbt_common::cancellation::CancellationToken;
@@ -34,12 +34,12 @@ use crate::AdapterType;
 use crate::cache::RelationCache;
 use crate::engine::query_comment::QueryCommentConfig;
 use crate::engine::retry::QueryRetryPolicy;
-use crate::errors::adbc_error_to_adapter_error;
 use crate::record_batch::{ROWS_AFFECTED_META, SchemaExt};
 use crate::sql::normalize::strip_sql_comments;
 use crate::sql_types::TypeOps;
 use crate::statement::*;
 use crate::stmt_splitter::StmtSplitter;
+use dbt_adapter_engine::error::adbc_error_to_adapter_error;
 
 /// Normalize result column names for Snowflake commands whose output schema is
 /// defined as lowercase.
@@ -126,30 +126,6 @@ pub trait AdapterEngine: Send + Sync {
         config: &AdapterConfig,
     ) -> AdapterResult<Box<dyn Connection>>;
 
-    fn has_query_cache(&self) -> bool {
-        false
-    }
-
-    fn new_query_cache_statement(
-        &self,
-        _stmt: Box<dyn Statement>,
-    ) -> AdapterResult<Box<dyn Statement>> {
-        Err(AdapterError::new(
-            AdapterErrorKind::NotSupported,
-            "Query cache not supported",
-        ))
-    }
-
-    fn set_query_cache_reverse_deps(
-        &self,
-        _deps: BTreeMap<String, BTreeSet<String>>,
-    ) -> AdapterResult<()> {
-        Err(AdapterError::new(
-            AdapterErrorKind::NotSupported,
-            "Query cache not supported",
-        ))
-    }
-
     /// Execute the given SQL query or statement with options.
     ///
     /// The default implementation uses ADBC to execute queries. Engines that
@@ -207,16 +183,12 @@ pub trait AdapterEngine: Send + Sync {
     /// The connection pool uses this to reuse a connection only among engines
     /// with an identical connection configuration. Override this in engines
     /// that create real connections so different configurations are not reused.
-    fn fingerprint(&self) -> u64 {
-        0
-    }
+    fn fingerprint(&self) -> u64;
 
     /// Fingerprints the connection `config` would open, without opening one.
     /// The pool reuses a connection only when this matches the connection's
     /// own fingerprint; a mismatch forces a new connection.
-    fn fingerprint_for_config(&self, _config: &AdapterConfig) -> AdapterResult<u64> {
-        Ok(self.fingerprint())
-    }
+    fn fingerprint_for_config(&self, _config: &AdapterConfig) -> AdapterResult<u64>;
 
     /// Pushes a fresh platform credential into this engine's configured
     /// databases once the current one is close to expiry. Called at every
@@ -349,17 +321,7 @@ pub(crate) fn adbc_execute_with_options(
         TrackedStatement,
         Cancellable<adbc_core::error::Error>,
     > {
-        let mut stmt = if engine.has_query_cache() {
-            let stmt = conn.new_statement()?;
-            engine.new_query_cache_statement(stmt).map_err(|e| {
-                Cancellable::Error(adbc_core::error::Error::with_message_and_status(
-                    e.message(),
-                    adbc_core::error::Status::Internal,
-                ))
-            })?
-        } else {
-            conn.new_statement()?
-        };
+        let mut stmt = conn.new_statement()?;
         if let Some(node_id) = ctx.node_id() {
             stmt.set_option(
                 OptionStatement::Other(DBT_NODE_ID.to_string()),

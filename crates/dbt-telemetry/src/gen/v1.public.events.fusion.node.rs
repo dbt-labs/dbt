@@ -503,6 +503,22 @@ pub struct NodeEvaluated {
         )
     )]
     pub static_analysis: ::core::option::Option<i32>,
+    /// Whether a data test stores its failing rows: its `store_failures` config,
+    /// else `--store-failures`. Only set for data tests.
+    #[prost(bool, optional, tag = "58")]
+    pub store_failures: ::core::option::Option<bool>,
+    /// Whether a model has a model-level or column-level constraint. Only set for
+    /// models.
+    #[prost(bool, optional, tag = "59")]
+    pub has_constraints: ::core::option::Option<bool>,
+    /// Whether the node refs a public model of an upstream project. A ref to a
+    /// model in an installed package does not count.
+    #[prost(bool, optional, tag = "60")]
+    pub has_cross_project_ref: ::core::option::Option<bool>,
+    /// Whether the node depends on a node that `--defer` resolved from the state
+    /// manifest.
+    #[prost(bool, optional, tag = "61")]
+    pub has_deferred_ref: ::core::option::Option<bool>,
     /// Node type specific details (e.g. test fail counts, cache use reasons).
     #[prost(oneof = "node_evaluated::NodeOutcomeDetail", tags = "30, 31, 32, 33, 34")]
     pub node_outcome_detail: ::core::option::Option<node_evaluated::NodeOutcomeDetail>,

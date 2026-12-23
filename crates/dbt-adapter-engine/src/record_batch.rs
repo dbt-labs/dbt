@@ -9,7 +9,7 @@ use arrow::record_batch::RecordBatch;
 use dbt_adapter_core::AdapterType;
 use dbt_adbc as adbc;
 
-use crate::errors::{AdapterError, AdapterErrorKind, AdapterResult};
+use crate::error::{AdapterError, AdapterErrorKind, AdapterResult};
 
 /// Information about a column that was renamed during disambiguation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

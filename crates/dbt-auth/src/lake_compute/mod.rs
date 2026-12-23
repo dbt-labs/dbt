@@ -1,7 +1,8 @@
-use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthWarningPrinter};
+use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthMethod, AuthWarningPrinter};
 use database::Builder as DatabaseBuilder;
 
 use dbt_adbc::{Backend, database, lake_compute};
+use std::borrow::Cow;
 
 #[derive(Debug)]
 enum LakeComputeAuthType<'a> {
@@ -23,11 +24,27 @@ enum LakeComputeAuthType<'a> {
     },
 }
 
+struct LakeComputeConnArgs<'a> {
+    /// From the profile, else the `DBT_COMPUTE_BASE_URL` environment variable.
+    pub base_url: Cow<'a, str>,
+    pub catalog_bundle: Option<&'a str>,
+}
+
 struct LakeComputeAuthIR<'a> {
     pub auth: LakeComputeAuthType<'a>,
+    pub conn: LakeComputeConnArgs<'a>,
 }
 
 impl<'a> AuthArgsIR for LakeComputeAuthIR<'a> {
+    fn auth_method(&self) -> AuthMethod {
+        use LakeComputeAuthType::*;
+        match &self.auth {
+            Token { .. } | Fivetran { .. } => AuthMethod::AccessToken,
+            ApiKey { .. } => AuthMethod::PersonalAccessToken,
+            OktaBrowser { .. } => AuthMethod::Browser,
+        }
+    }
+
     fn apply(
         self: Box<Self>,
         mut builder: DatabaseBuilder,
@@ -78,6 +95,16 @@ impl<'a> AuthArgsIR for LakeComputeAuthIR<'a> {
                 }
             }
         }
+
+        let LakeComputeConnArgs {
+            base_url,
+            catalog_bundle,
+        } = self.conn;
+        builder.with_named_option(lake_compute::BASE_URL, base_url)?;
+        if let Some(bundle) = catalog_bundle {
+            builder.with_named_option(lake_compute::CATALOG_BUNDLE, bundle)?;
+        }
+
         Ok(builder)
     }
 }
@@ -118,32 +145,24 @@ fn parse_auth<'a>(
     }
 }
 
-/// Production dbt Compute service, used when `base_url` is absent from both
-/// the profile and the `DBT_COMPUTE_BASE_URL` environment variable.
-const DEFAULT_BASE_URL: &str = "https://api.lake-compute.fivetran.com/";
+fn parse_connection_args<'a>(config: &'a AdapterConfig) -> LakeComputeConnArgs<'a> {
+    // Production dbt Compute service, used when `base_url` is absent from both
+    // the profile and the `DBT_COMPUTE_BASE_URL` environment variable.
+    const DEFAULT_BASE_URL: &str = "https://api.lake-compute.fivetran.com/";
 
-fn apply_connection_args(
-    config: &AdapterConfig,
-    mut builder: DatabaseBuilder,
-    _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<DatabaseBuilder, AuthError> {
-    // Each branch hands its own natively-typed value (borrowed profile
-    // string, owned env var, or `'static` default) straight to
-    // `with_named_option`, which is the actual `impl Into<String>` boundary
-    // -- avoids unifying into an owned `String` any earlier than that.
-    if let Some(base_url) = config.get_str("base_url") {
-        builder.with_named_option(lake_compute::BASE_URL, base_url)?;
+    // Only the environment variable is owned: the profile value and the default stay
+    // borrowed until `with_named_option`, the `impl Into<String>` boundary.
+    let base_url = if let Some(base_url) = config.get_str("base_url") {
+        Cow::Borrowed(base_url)
     } else if let Ok(base_url) = std::env::var("DBT_COMPUTE_BASE_URL") {
-        builder.with_named_option(lake_compute::BASE_URL, base_url)?;
+        Cow::Owned(base_url)
     } else {
-        builder.with_named_option(lake_compute::BASE_URL, DEFAULT_BASE_URL)?;
+        Cow::Borrowed(DEFAULT_BASE_URL)
+    };
+    LakeComputeConnArgs {
+        base_url,
+        catalog_bundle: config.get_str("catalog_bundle"),
     }
-
-    if let Some(bundle) = config.get_str("catalog_bundle") {
-        builder.with_named_option(lake_compute::CATALOG_BUNDLE, bundle)?;
-    }
-
-    Ok(builder)
 }
 
 pub struct LakeComputeAuth {
@@ -166,19 +185,12 @@ impl Auth for LakeComputeAuth {
         config: &'a AdapterConfig,
     ) -> Result<Box<dyn AuthArgsIR + 'a>, AuthError> {
         let auth = parse_auth(config, self.warning_printer.as_ref())?;
-        Ok(Box::new(LakeComputeAuthIR { auth }))
+        let conn = parse_connection_args(config);
+        Ok(Box::new(LakeComputeAuthIR { auth, conn }))
     }
 
     fn warning_printer(&self) -> &dyn AuthWarningPrinter {
         self.warning_printer.as_ref()
-    }
-
-    fn apply_connection_args(
-        &self,
-        config: &AdapterConfig,
-        builder: database::Builder,
-    ) -> Result<database::Builder, AuthError> {
-        apply_connection_args(config, builder, self.warning_printer())
     }
 }
 
