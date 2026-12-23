@@ -979,6 +979,9 @@ mod stmt_txn {
     use arrow_array::{Int64Array, RecordBatch, RecordBatchIterator, RecordBatchReader};
     use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
     use dbt_adapter_core::AdapterType;
+    use dbt_adbc::bigquery::{
+        ERROR_DETAIL_JOB_CREATION_TIMEOUT_JOB_ID, QUERY_JOB_CREATION_TIMEOUT, QUERY_JOB_ID,
+    };
     use dbt_adbc::{Connection, QueryCtx, Statement};
     use dbt_auth::auth_for_backend;
     use dbt_common::cancellation::CancellationToken;
@@ -1045,6 +1048,7 @@ mod stmt_txn {
         FailVendorCode(i32),
         /// The statement is accepted but reading its result fails.
         StreamFail,
+        JobCreationTimeout,
         /// `execute_update` reports this many affected rows.
         Rows(i64),
     }
@@ -1053,6 +1057,7 @@ mod stmt_txn {
     struct Session {
         /// The SQL received and the safe points marked, in order.
         executed: Vec<String>,
+        options: Vec<Vec<(String, OptionValue)>>,
         /// How many statements the connection made.
         statements: usize,
         execute_update_calls: usize,
@@ -1111,12 +1116,14 @@ mod stmt_txn {
     struct ScriptedStatement {
         session: Arc<Mutex<Session>>,
         sql: String,
+        options: Vec<(String, OptionValue)>,
     }
 
     impl Statement for ScriptedStatement {
         fn execute<'a>(&'a mut self) -> Result<Box<dyn RecordBatchReader + Send + 'a>> {
             let mut session = self.session.lock().unwrap();
             session.executed.push(self.sql.clone());
+            session.options.push(std::mem::take(&mut self.options));
             if let Some(message) = failure_message(&self.sql) {
                 return Err(Error::with_message_and_status(message, Status::IO));
             }
@@ -1149,6 +1156,15 @@ mod stmt_txn {
                 Step::Fail(sqlstate) => Err(scripted_error(sqlstate)),
                 Step::FailVendorCode(code) => Err(vendor_code_error(code)),
                 Step::StreamFail => Ok(Box::new(FailingReader(schema))),
+                Step::JobCreationTimeout => {
+                    let mut err =
+                        Error::with_message_and_status("job creation timed out", Status::Timeout);
+                    err.details = Some(vec![(
+                        ERROR_DETAIL_JOB_CREATION_TIMEOUT_JOB_ID.to_string(),
+                        b"adbc-1".to_vec(),
+                    )]);
+                    Err(err)
+                }
             }
         }
 
@@ -1157,7 +1173,10 @@ mod stmt_txn {
             Ok(())
         }
 
-        fn set_option(&mut self, _key: OptionStatement, _value: OptionValue) -> Result<()> {
+        fn set_option(&mut self, key: OptionStatement, value: OptionValue) -> Result<()> {
+            if let OptionStatement::Other(key) = key {
+                self.options.push((key, value));
+            }
             Ok(())
         }
 
@@ -1223,6 +1242,7 @@ mod stmt_txn {
             Ok(Box::new(ScriptedStatement {
                 session: Arc::clone(&self.0),
                 sql: String::new(),
+                options: Vec::new(),
             }))
         }
 
@@ -1518,6 +1538,55 @@ mod stmt_txn {
             (Duration::from_secs(1)..Duration::from_secs(2)).contains(&elapsed),
             "expected one 1s wait between the two attempts, took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn bigquery_resends_a_timed_out_job_submission_with_its_job_id_and_the_same_timeout() {
+        let engine = engine_with(AdapterType::Bigquery, false, &[]);
+        let adapter = AdapterImpl::new(Arc::clone(&engine), None);
+        let session = Arc::new(Mutex::new(Session {
+            script: [Step::JobCreationTimeout, Step::Ok].into(),
+            ..Session::default()
+        }));
+        drop_thread_local_connection();
+        let mut conn = ConnectionGuard::new(
+            AdapterType::Bigquery,
+            Box::new(ScriptedConnection(Arc::clone(&session))),
+        );
+        let timeout = 60_000;
+        let ctx = QueryCtx::new("test");
+        let result = adapter
+            .stmt(engine, None, &mut conn, &ctx, "select 1")
+            .options(vec![(
+                QUERY_JOB_CREATION_TIMEOUT.to_string(),
+                OptionValue::Int(timeout),
+            )])
+            .run(CancellationToken::never_cancels());
+        drop(conn);
+
+        assert!(
+            result.is_ok(),
+            "{:?}",
+            result.err().map(|e| e.message().to_string())
+        );
+        let session = session.lock().unwrap();
+        let job_creation_timeout = |options: &[(String, OptionValue)]| {
+            options.iter().find_map(|(key, value)| match value {
+                OptionValue::Int(timeout) if key == QUERY_JOB_CREATION_TIMEOUT => Some(*timeout),
+                _ => None,
+            })
+        };
+        let job_id = |options: &[(String, OptionValue)]| {
+            options.iter().find_map(|(key, value)| match value {
+                OptionValue::String(job_id) if key == QUERY_JOB_ID => Some(job_id.clone()),
+                _ => None,
+            })
+        };
+        assert_eq!(session.executed, ["select 1", "select 1"]);
+        assert_eq!(job_id(&session.options[0]), None);
+        assert_eq!(job_creation_timeout(&session.options[0]), Some(timeout));
+        assert_eq!(job_id(&session.options[1]).as_deref(), Some("adbc-1"));
+        assert_eq!(job_creation_timeout(&session.options[1]), Some(timeout));
     }
 
     #[test]

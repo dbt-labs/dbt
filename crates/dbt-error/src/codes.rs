@@ -258,6 +258,7 @@ pub enum ErrorCode {
     BigqueryTimeoutSecondsNotEnforced = 1320,
     /// dbt could not read the database session time zone.
     SessionTimeZoneUnavailable = 1321,
+    BigqueryJobCreationTimeoutNotEnforced = 1322,
 
     // Execution/runtime [1400–1449]
     PlannerFailed = 1400,

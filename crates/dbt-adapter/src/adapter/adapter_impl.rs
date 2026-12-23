@@ -5448,6 +5448,11 @@ impl AdapterImpl {
                     .behavior_object()
                     .get_value(&Value::from("bigquery_enforce_job_config"))
                     .is_some_and(|flag| flag.is_true());
+                let warn_job_config_not_enforced = !enforce_job_config
+                    && !self
+                        .engine()
+                        .behavior_flag_overrides()
+                        .contains_key("bigquery_enforce_job_config");
 
                 let job_execution_timeout = self
                     .get_db_config("job_execution_timeout_seconds")
@@ -5466,13 +5471,9 @@ impl AdapterImpl {
                     options.push((QUERY_JOB_TIMEOUT.to_string(), OptionValue::Int(t * 1000)));
                 }
 
-                if !enforce_job_config
+                if warn_job_config_not_enforced
                     && job_execution_timeout.is_none()
                     && legacy_timeout.is_some()
-                    && !self
-                        .engine()
-                        .behavior_flag_overrides()
-                        .contains_key("bigquery_enforce_job_config")
                 {
                     static WARN_TIMEOUT_NOT_ENFORCED: Once = Once::new();
                     WARN_TIMEOUT_NOT_ENFORCED.call_once(|| {
@@ -5484,6 +5485,30 @@ impl AdapterImpl {
                              `flags: {bigquery_enforce_job_config: true}` in \
                              dbt_project.yml, or rename it to \
                              `job_execution_timeout_seconds`.",
+                        )
+                    });
+                }
+
+                let job_creation_timeout = self
+                    .get_db_config("job_creation_timeout_seconds")
+                    .and_then(|v| v.parse::<i64>().ok());
+
+                if enforce_job_config {
+                    // v1 uses 60 seconds when unset or 0. Negative would turn the timeout off.
+                    let t = job_creation_timeout.filter(|&t| t > 0).unwrap_or(60);
+                    options.push((
+                        QUERY_JOB_CREATION_TIMEOUT.to_string(),
+                        OptionValue::Int(t.saturating_mul(1000)),
+                    ));
+                } else if warn_job_config_not_enforced && job_creation_timeout.is_some() {
+                    static WARN_JOB_CREATION_TIMEOUT_NOT_ENFORCED: Once = Once::new();
+                    WARN_JOB_CREATION_TIMEOUT_NOT_ENFORCED.call_once(|| {
+                        emit_warn_log_message(
+                            ErrorCode::BigqueryJobCreationTimeoutNotEnforced,
+                            "`job_creation_timeout_seconds` is set in your profile, but it is \
+                             not respected without the `bigquery_enforce_job_config` behavior \
+                             flag. To enforce it, set \
+                             `flags: {bigquery_enforce_job_config: true}` in dbt_project.yml.",
                         )
                     });
                 }
@@ -8247,6 +8272,41 @@ mod tests {
             bigquery_job_timeout_with_job_config_flag(config, true),
             Some(300 * 1000)
         );
+    }
+
+    #[test]
+    fn test_bigquery_job_creation_timeout_when_flag_enabled() {
+        let key = "job_creation_timeout_seconds";
+        for (config, expected_ms) in [
+            (Mapping::from_iter([(key.into(), 30_i64.into())]), 30_000),
+            (Mapping::new(), 60_000),
+            (Mapping::from_iter([(key.into(), 0_i64.into())]), 60_000),
+            (Mapping::from_iter([(key.into(), (-1_i64).into())]), 60_000),
+        ] {
+            let project_flags = BTreeMap::from([("bigquery_enforce_job_config".to_string(), true)]);
+            let adapter = AdapterImpl::new(
+                build_engine_with_behavior(Bigquery, config.clone(), project_flags),
+                None,
+            );
+            let env = Environment::new();
+            let state = State::new_for_env(&env);
+            let options = adapter.get_adbc_execute_options(&state);
+            assert!(
+                options.iter().any(|(k, v)| k == QUERY_JOB_CREATION_TIMEOUT
+                    && matches!(v, OptionValue::Int(t) if *t == expected_ms)),
+                "{config:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_bigquery_job_creation_timeout_is_not_applied_by_default() {
+        let config = Mapping::from_iter([("job_creation_timeout_seconds".into(), 30_i64.into())]);
+        let adapter = AdapterImpl::new(build_engine(Bigquery, config), None);
+        let env = Environment::new();
+        let state = State::new_for_env(&env);
+        let options = adapter.get_adbc_execute_options(&state);
+        assert!(!options.iter().any(|(k, _)| k == QUERY_JOB_CREATION_TIMEOUT));
     }
 
     #[test]
