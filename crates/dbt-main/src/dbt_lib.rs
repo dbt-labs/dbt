@@ -49,7 +49,7 @@ use dbt_common::{
         metrics::get_metric,
         span_info::record_span_status,
     },
-    warn_error_options::{SupportedLegacyWarnError, WarnErrorDecision},
+    warn_error_options::{SupportedLegacyWarnError, WarnErrorDecision, WarnErrorOptions},
 };
 use dbt_common::{FsError, io_args::FsCommand};
 use dbt_dag::schedule::Schedule;
@@ -1270,16 +1270,14 @@ impl<'a> AllPhasesExecutor<'a> {
         Ok(())
     }
 
-    fn should_exit_with_run_result_warning(&self) -> bool {
+    fn should_exit_with_run_result_warning(warn_error_options: &WarnErrorOptions) -> bool {
         let should_upgrade_warning = [
             SupportedLegacyWarnError::RunResultWarning,
             SupportedLegacyWarnError::RunResultWarningMessage,
         ]
         .into_iter()
         .any(|legacy| {
-            self.arg
-                .warn_error_options
-                .decision_for_supported_legacy(legacy)
+            warn_error_options.decision_for_supported_legacy(legacy)
                 == WarnErrorDecision::UpgradeToError
         });
 
@@ -2357,7 +2355,8 @@ impl<'a> AllPhasesExecutor<'a> {
 
         assert!(self.arg.phase == Phases::All);
 
-        let should_exit_with_warning = self.should_exit_with_run_result_warning();
+        let should_exit_with_warning =
+            Self::should_exit_with_run_result_warning(&run_task_args.warn_error_options);
 
         // Write run_results.json
         if self.arg.write_json {
