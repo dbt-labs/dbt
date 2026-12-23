@@ -1,0 +1,6 @@
+kind: Fixes
+body: Model-level `deprecation_date` is now inherited by model versions that don't set their own.
+time: 2026-12-23T22:17:13.5476298+05:30
+custom:
+    Author: Ps1220
+    Issue: "11176"

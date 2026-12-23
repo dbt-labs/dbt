@@ -1092,7 +1092,7 @@ class ModelPatchParser(NodePatchParser[UnparsedModelUpdate]):
                     version=unparsed_version.v,
                     latest_version=latest_version,
                     constraints=unparsed_version.constraints or target.constraints,
-                    deprecation_date=unparsed_version.deprecation_date,
+                    deprecation_date=unparsed_version.deprecation_date or target.deprecation_date,
                 )
                 # Node patched before config because config patching depends on model name,
                 # which may have been updated in the version patch

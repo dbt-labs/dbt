@@ -1,3 +1,4 @@
+import datetime
 import os
 import unittest
 from argparse import Namespace
@@ -438,6 +439,18 @@ models:
         - v: 0
           defined_in: arbitrary_file_name
         - v: 2
+"""
+
+
+VERSIONED_MODEL_WITH_MODEL_LEVEL_DEPRECATION_DATE = """
+models:
+    - name: my_model
+      deprecation_date: "2025-01-01"
+      versions:
+        - v: 1
+          defined_in: arbitrary_file_name
+        - v: 2
+          deprecation_date: "2025-06-01"
 """
 
 
@@ -1120,6 +1133,35 @@ class SchemaParserVersionedModels(SchemaParserTest):
         dct = yaml_from_file(block.file, validate=True)
         self.parser.parse_file(block, dct)
         self.assert_has_manifest_lengths(self.parser.manifest, nodes=2)
+
+    def _register_node_files(self):
+        """FilePath embeds OS path separators in file_id, while the nodes built
+        by the fixtures use a fixed unix-style file_id. Alias each source file
+        under its node's file_id so the version-patch flow resolves on every
+        platform."""
+        by_basename = {
+            os.path.basename(f.path.relative_path): f for f in self.manifest.files.values()
+        }
+        for node in self.manifest.nodes.values():
+            basename = os.path.basename(node.file_id or "")
+            if basename in by_basename:
+                self.manifest.files.setdefault(node.file_id, by_basename[basename])
+
+    def test__versioned_model_inherits_model_level_deprecation_date(self):
+        block = self.file_block_for(
+            VERSIONED_MODEL_WITH_MODEL_LEVEL_DEPRECATION_DATE, "test_one.yml"
+        )
+        self.parser.manifest.files[block.file.file_id] = block.file
+        self._register_node_files()
+        dct = yaml_from_file(block.file, validate=True)
+        self.parser.parse_file(block, dct)
+
+        v1 = self.parser.manifest.nodes["model.snowplow.my_model.v1"]
+        v2 = self.parser.manifest.nodes["model.snowplow.my_model.v2"]
+        # The version without its own deprecation_date inherits the model-level one...
+        self.assertEqual(v1.deprecation_date.date(), datetime.date(2025, 1, 1))
+        # ...while a version-level value still wins.
+        self.assertEqual(v2.deprecation_date.date(), datetime.date(2025, 6, 1))
 
 
 sql_model = """
