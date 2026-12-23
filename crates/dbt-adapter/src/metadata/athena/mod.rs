@@ -3,11 +3,11 @@
 use crate::AdapterEngine;
 use crate::adapter::adapter_impl::AdapterImpl;
 use crate::connection::{AdapterConnectionFactory, ConnectionGuard};
-use crate::errors::{AdapterError, AdapterErrorKind, AsyncAdapterResult, Cancellable};
 use crate::relation::Relation;
 use crate::{AdapterResult, metadata::*};
 use arrow_schema::Schema;
 use dbt_adapter_engine::MapReduce;
+use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind, AsyncAdapterResult, Cancellable};
 use dbt_adapter_engine::record_batch::RecordBatchExt;
 use dbt_adbc::{Connection, QueryCtx};
 use dbt_common::cancellation::CancellationToken;
@@ -15,11 +15,11 @@ use dbt_common::cancellation::CancellationToken;
 use arrow_array::{Array, Int64Array, RecordBatch, StringArray};
 
 use dbt_adapter_core::ExecutionPhase;
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::{
     legacy_catalog::{CatalogNodeStats, CatalogTable, ColumnMetadata, TableMetadata},
     relations::base::{BaseRelation, RelationPattern},
 };
+use dbt_schemas_core::dbt_types::RelationType;
 use indexmap::IndexMap;
 use minijinja::State;
 
