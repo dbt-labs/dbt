@@ -386,6 +386,8 @@ pub struct ProjectModelConfig {
         deserialize_with = "bool_or_string_bool"
     )]
     pub enable_change_history: Option<bool>,
+    #[serde(rename = "+copy_materialization")]
+    pub copy_materialization: Option<String>,
     #[serde(rename = "+merge_exclude_columns")]
     pub merge_exclude_columns: Option<StringOrArrayOfStrings>,
     #[serde(rename = "+merge_update_columns")]
@@ -801,6 +803,7 @@ impl TypedRecursiveConfig for ProjectModelConfig {
             || self.intermediate_format.is_some()
             || self.storage_uri.is_some()
             || self.enable_change_history.is_some()
+            || self.copy_materialization.is_some()
             || self.merge_exclude_columns.is_some()
             || self.merge_update_columns.is_some()
             || self.merge_with_schema_evolution.is_some()
@@ -1146,6 +1149,7 @@ impl From<ProjectModelConfig> for ModelConfig {
                 intermediate_format: config.intermediate_format,
                 storage_uri: config.storage_uri,
                 enable_change_history: config.enable_change_history,
+                copy_materialization: config.copy_materialization,
                 incremental_apply_config_changes: config.incremental_apply_config_changes,
                 persist_constraints: config.persist_constraints,
                 use_materialization_v2: config.use_materialization_v2,
@@ -1341,6 +1345,7 @@ impl From<ModelConfig> for ProjectModelConfig {
             intermediate_format: warehouse_specific.intermediate_format,
             storage_uri: warehouse_specific.storage_uri,
             enable_change_history: warehouse_specific.enable_change_history,
+            copy_materialization: warehouse_specific.copy_materialization,
             copy_grants: warehouse_specific.copy_grants,
             copy_tags: warehouse_specific.copy_tags,
             secure: warehouse_specific.secure,

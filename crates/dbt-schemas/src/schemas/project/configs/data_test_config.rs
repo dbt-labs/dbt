@@ -598,6 +598,7 @@ impl From<ProjectDataTestConfig> for DataTestConfig {
                 intermediate_format: None,
                 storage_uri: None,
                 enable_change_history: None,
+                copy_materialization: None,
 
                 file_format: config.file_format,
                 catalog_name: config.catalog_name,

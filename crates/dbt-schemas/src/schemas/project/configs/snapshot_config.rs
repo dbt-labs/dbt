@@ -843,6 +843,7 @@ impl From<ProjectSnapshotConfig> for SnapshotConfig {
                 intermediate_format: None,
                 storage_uri: None,
                 enable_change_history: config.enable_change_history,
+                copy_materialization: None,
 
                 file_format: config.file_format,
                 catalog_name: config.catalog_name,

@@ -5122,7 +5122,7 @@ impl AdapterImpl {
         &self,
         state: &State,
         conn: &'_ mut dyn Connection,
-        source: &Arc<dyn BaseRelation>,
+        sources: &[Arc<dyn BaseRelation>],
         dest: &Arc<dyn BaseRelation>,
         materialization: String,
         token: CancellationToken,
@@ -5130,7 +5130,7 @@ impl AdapterImpl {
         match self.adapter_type() {
             Bigquery => {
                 if let Replay(_, replay) = self.inner_adapter() {
-                    return replay.replay_copy_table(state, source, dest, &materialization);
+                    return replay.replay_copy_table(state, sources, dest, &materialization);
                 }
                 let append = materialization == "incremental";
                 let truncate = materialization == "table";
@@ -5142,12 +5142,19 @@ impl AdapterImpl {
                     ));
                 }
 
-                let source_fqn = format!(
-                    "{}.{}.{}",
-                    source.database_as_str()?,
-                    source.schema_as_str()?,
-                    source.identifier_as_str()?
-                );
+                // BigQuery table IDs cannot contain commas, so the driver splits this on ','.
+                let source_fqn = sources
+                    .iter()
+                    .map(|source| {
+                        Ok(format!(
+                            "{}.{}.{}",
+                            source.database_as_str()?,
+                            source.schema_as_str()?,
+                            source.identifier_as_str()?
+                        ))
+                    })
+                    .collect::<AdapterResult<Vec<_>>>()?
+                    .join(",");
                 let dest_fqn = format!(
                     "{}.{}.{}",
                     dest.database_as_str()?,
@@ -6206,7 +6213,7 @@ pub trait Replayer: fmt::Debug + Send + Sync {
     fn replay_copy_table(
         &self,
         state: &State,
-        source: &Arc<dyn BaseRelation>,
+        sources: &[Arc<dyn BaseRelation>],
         destination: &Arc<dyn BaseRelation>,
         materialization: &str,
     ) -> AdapterResult<()>;

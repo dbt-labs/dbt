@@ -609,6 +609,7 @@ impl From<ProjectSeedConfig> for SeedConfig {
                 intermediate_format: None,
                 storage_uri: None,
                 enable_change_history: config.enable_change_history,
+                copy_materialization: None,
                 file_format: config.file_format,
                 catalog_name: config.catalog_name,
                 location_root: config.location_root,
