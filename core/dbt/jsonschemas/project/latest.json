@@ -652,6 +652,20 @@
             }
           ]
         },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            {
+              "type": "string",
+              "pattern": "^\\{.*\\}$"
+            }
+          ]
+        },
         "evaluate_volatile_sql": {
           "anyOf": [
             {
@@ -1476,6 +1490,20 @@
             }
           ]
         },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            {
+              "type": "string",
+              "pattern": "^\\{.*\\}$"
+            }
+          ]
+        },
         "evaluate_volatile_sql": {
           "anyOf": [
             {
@@ -1568,14 +1596,7 @@
       ]
     },
     "OnSchemaChange": {
-      "type": "string",
-      "enum": [
-        "ignore",
-        "append_new_columns",
-        "fail",
-        "sync_all_columns",
-        "unknown"
-      ]
+      "type": "string"
     },
     "PartitionConfig": {
       "description": "Configuration for partition by columns.\n\ndbt-core allows either of the variants for the `partition_by` in the model config but the bigquery-adapter throws RunTime error the behaviors are tested from the latest dbt-core + bigquery-adapter as this is written we're conformant to this behavior via here and via the `into_bigquery()` method",
@@ -3562,6 +3583,12 @@
               "type": "string",
               "pattern": "^\\{.*\\}$"
             }
+          ]
+        },
+        "+copy_materialization": {
+          "type": [
+            "string",
+            "null"
           ]
         },
         "+copy_tags": {
@@ -5833,6 +5860,15 @@
             }
           ]
         },
+        "+query_settings": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "$ref": "#/definitions/AnyValue"
+          }
+        },
         "+query_tag": {
           "anyOf": [
             {
@@ -6031,6 +6067,16 @@
           "type": [
             "string",
             "null"
+          ]
+        },
+        "+state": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SeedState"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "+static_analysis": {
@@ -7375,6 +7421,12 @@
     "ProjectSourceConfig": {
       "type": "object",
       "properties": {
+        "+adapter": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "+as_columnstore": {
           "anyOf": [
             {
@@ -8994,6 +9046,55 @@
     "SchemaRefreshInterval": {
       "description": "Schema refresh interval: '30m', '2h', '1d', or 'never'",
       "type": "string"
+    },
+    "SeedState": {
+      "description": "The dbt State configs supported on seeds: `execute_hooks_on_any_reuse` and `ignore_external_modifications`.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "anyOf": [
+            {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            {
+              "type": "string",
+              "pattern": "^\\{.*\\}$"
+            }
+          ]
+        },
+        "execute_hooks_on_any_reuse": {
+          "anyOf": [
+            {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            {
+              "type": "string",
+              "pattern": "^\\{.*\\}$"
+            }
+          ]
+        },
+        "ignore_external_modifications": {
+          "anyOf": [
+            {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            {
+              "type": "string",
+              "pattern": "^\\{.*\\}$"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
     },
     "SelectionFilterOn": {
       "description": "Which output column(s) node selection scopes a check's rows by.\n\n`\"none\"` opts out of scoping entirely (the check always evaluates the whole project, which is what aggregate checks want). A single name or a list of names scopes on those output columns: a row is kept when the node id in *any* of them is selected. Unset defaults to the `unique_id` column when the check outputs one.",
