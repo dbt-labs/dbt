@@ -165,4 +165,15 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_render_struct_projection_quoted_reserved_fields() {
+        assert_eq!(
+            render_struct_projection(
+                "`select`",
+                "struct<`order` STRING, items array<struct<`group` STRING>>>",
+            ),
+            "IF(`select` IS NULL, NULL, STRUCT(`select`.`order` AS `order`, IF(`select`.items IS NULL, NULL, ARRAY(SELECT IF(elem_0 IS NULL, NULL, STRUCT(elem_0.`group` AS `group`)) FROM UNNEST(`select`.items) AS elem_0)) AS items)) AS `select`"
+        );
+    }
 }

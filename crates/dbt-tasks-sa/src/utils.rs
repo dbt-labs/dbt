@@ -472,25 +472,7 @@ pub fn update_node_columns(
         let new_column = Arc::new(DbtColumn {
             name: column_name.to_string(),
             data_type: Some(column_type.to_string()),
-            description: existing.and_then(|col| col.description.clone()),
-            constraints: existing
-                .map(|col| col.constraints.clone())
-                .unwrap_or_default(),
-            meta: existing.map(|col| col.meta.clone()).unwrap_or_default(),
-            tags: existing.map(|col| col.tags.clone()).unwrap_or_default(),
-            policy_tags: existing.and_then(|col| col.policy_tags.clone()),
-            classifiers: existing.and_then(|col| col.classifiers.clone()),
-            databricks_tags: existing.and_then(|col| col.databricks_tags.clone()),
-            column_mask: existing.and_then(|col| col.column_mask.clone()),
-            quote: existing.and_then(|col| col.quote),
-            codec: existing.and_then(|col| col.codec.clone()),
-            ttl: existing.and_then(|col| col.ttl.clone()),
-            deprecated_config: existing
-                .map(|col| col.deprecated_config.clone())
-                .unwrap_or_default(),
-            dimension: existing.and_then(|col| col.dimension.clone()),
-            entity: existing.and_then(|col| col.entity.clone()),
-            granularity: existing.and_then(|col| col.granularity.clone()),
+            ..existing.map(|col| col.as_ref().clone()).unwrap_or_default()
         });
 
         new_columns.push(new_column);

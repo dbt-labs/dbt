@@ -1,5 +1,7 @@
 {% materialization materialized_view, adapter='bigquery' -%}
 
+    {% do bigquery__validate_no_data_governance_tags_on_non_table(this.incorporate(type=this.MaterializedView), model) %}
+
     {% set relations = materialization_materialized_view_default() %}
 
     {% if config.get('grant_access_to') %}
