@@ -1,6 +1,8 @@
 mod timezones;
 
-use chrono::{DateTime, LocalResult, NaiveDateTime, TimeZone};
+use crate::modules::py_datetime::timedelta::PyTimeDelta;
+use crate::modules::py_datetime::tzinfo::PyFixedTimezone;
+use chrono::{DateTime, FixedOffset, LocalResult, NaiveDateTime, TimeZone};
 use chrono_tz::{Tz, TZ_VARIANTS};
 use minijinja::arg_utils::ArgParser;
 use minijinja::arg_utils::ArgsIter;
@@ -83,6 +85,10 @@ pub fn create_pytz_namespace() -> BTreeMap<String, Value> {
     let mut pytz_module = BTreeMap::new();
     // Register `timezone(...)`
     pytz_module.insert("timezone".to_string(), Value::from_function(timezone));
+    pytz_module.insert(
+        "FixedOffset".to_string(),
+        Value::from_function(fixed_offset),
+    );
     pytz_module.insert(
         "utc".to_string(),
         Value::from_object(PytzTimezone::new(chrono_tz::UTC)),
@@ -309,6 +315,70 @@ fn timezone(args: &[Value]) -> Result<Value, Error> {
             ErrorKind::InvalidArgument,
             format!("Invalid timezone name: {tz_name}"),
         )),
+    }
+}
+
+/// `pytz.FixedOffset(offset)`, a fixed offset from UTC in minutes.
+fn fixed_offset(args: &[Value]) -> Result<Value, Error> {
+    let mut parser = ArgParser::new(args, None);
+    let minutes: i64 = parser.get("offset")?;
+    if minutes == 0 {
+        // pytz returns `utc` for a zero offset
+        return Ok(Value::from_object(PytzTimezone::new(chrono_tz::UTC)));
+    }
+    if minutes.abs() >= 1440 {
+        return Err(Error::new(
+            ErrorKind::InvalidArgument,
+            format!("absolute offset is too large: {minutes}"),
+        ));
+    }
+    Ok(Value::from_object(PytzFixedOffset {
+        minutes,
+        tz: PyFixedTimezone {
+            offset: FixedOffset::east_opt(minutes as i32 * 60).unwrap(),
+            name: None,
+        },
+    }))
+}
+
+#[derive(Debug)]
+struct PytzFixedOffset {
+    minutes: i64,
+    tz: PyFixedTimezone,
+}
+
+impl Object for PytzFixedOffset {
+    fn call_method(
+        self: &Arc<Self>,
+        state: &minijinja::State<'_, '_>,
+        method: &str,
+        args: &[Value],
+        listeners: &[std::rc::Rc<dyn minijinja::listener::RenderingEventListener>],
+    ) -> Result<Value, Error> {
+        match method {
+            "localize" | "utcoffset" => {
+                Arc::new(self.tz.clone()).call_method(state, method, args, listeners)
+            }
+            "dst" => Ok(Value::from_object(PyTimeDelta::new(
+                chrono::Duration::zero(),
+            ))),
+            "tzname" => Ok(Value::from(())),
+            _ => Err(Error::new(
+                ErrorKind::UnknownMethod,
+                format!("FixedOffset object has no method named '{method}'"),
+            )),
+        }
+    }
+
+    fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
+        match key.as_str()? {
+            "zone" => Some(Value::from(())),
+            _ => None,
+        }
+    }
+
+    fn render(self: &Arc<Self>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "pytz.FixedOffset({})", self.minutes)
     }
 }
 
@@ -604,5 +674,37 @@ mod tests {
             other => panic!("expected aware datetime, got {other:?}"),
         }
         assert_eq!(result.tzinfo.as_ref().unwrap().tz, chrono_tz::US::Eastern);
+    }
+
+    #[test]
+    fn test_fixed_offset() {
+        let mut env = minijinja::Environment::new();
+        crate::add_to_environment(&mut env);
+        let render = |s: &str| env.render_str(s, (), &[]).unwrap();
+
+        assert_eq!(
+            render("{{ modules.pytz.FixedOffset(330) }}"),
+            "pytz.FixedOffset(330)"
+        );
+        assert_eq!(
+            render("{{ modules.pytz.FixedOffset(offset=330).utcoffset(none) }}"),
+            "5:30:00"
+        );
+        assert_eq!(
+            render("{{ modules.pytz.FixedOffset(-90).utcoffset(none) }}"),
+            "-1 day, 22:30:00"
+        );
+        assert_eq!(render("{{ modules.pytz.FixedOffset(-90).zone }}"), "None");
+        assert_eq!(
+            render(
+                "{{ modules.pytz.FixedOffset(330)\
+                 .localize(modules.datetime.datetime(2024, 1, 1)).isoformat() }}"
+            ),
+            "2024-01-01T00:00:00+05:30"
+        );
+        assert_eq!(render("{{ modules.pytz.FixedOffset(0).zone }}"), "UTC");
+        assert!(env
+            .render_str("{{ modules.pytz.FixedOffset(1440) }}", (), &[])
+            .is_err());
     }
 }
