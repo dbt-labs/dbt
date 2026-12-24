@@ -1,0 +1,7 @@
+kind: Fixes
+body: Apply a table-level `config.schema` override when resolving a source table's relation, so `source()` returns the overridden schema instead of the parent source's schema
+time: 2026-12-11T21:53:44.311555761Z
+custom:
+    author: AKKolla1988
+    issue: "16366"
+    project: dbt-core
