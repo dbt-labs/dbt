@@ -54,7 +54,7 @@ pub fn is_null_value(s: &str) -> bool {
 /// Matches Python's behavior: optional whitespace, optional sign, digits only.
 /// Does NOT match floats (no decimal point).
 static INTEGER_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\s*-?\d+\s*$").expect("Invalid integer regex"));
+    LazyLock::new(|| Regex::new(r"^\s*[+-]?\d+\s*$").expect("Invalid integer regex"));
 
 /// Regex for matching decimal numbers.
 /// Matches Python's Number type behavior - handles:
@@ -65,7 +65,8 @@ static INTEGER_REGEX: LazyLock<Regex> =
 /// - Percentage signs (stripped in Python)
 /// - Currency symbols are handled separately in Python but we'll be simpler here
 static NUMBER_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*-?(\d+\.?\d*|\d*\.?\d+)([eE][-+]?\d+)?%?\s*$").expect("Invalid number regex")
+    Regex::new(r"^\s*[+-]?(\d+\.?\d*|\d*\.?\d+)([eE][-+]?\d+)?%?\s*$")
+        .expect("Invalid number regex")
 });
 
 /// Regex for matching Date format "%Y-%m-%d" (YYYY-MM-DD).
@@ -513,7 +514,9 @@ mod tests {
     fn test_integer_valid() {
         assert!(test_integer("123"));
         assert!(test_integer("-456"));
+        assert!(test_integer("+456"));
         assert!(test_integer(" 789 "));
+        assert!(test_integer(" +789 "));
         assert!(test_integer("0"));
         assert!(test_integer("-0"));
     }
@@ -547,6 +550,10 @@ mod tests {
     fn test_number_valid() {
         assert!(test_number("12.34"));
         assert!(test_number("-56.78"));
+        assert!(test_number("+56.78"));
+        assert!(test_number("+.5"));
+        assert!(test_number("+50%"));
+        assert!(test_number("+1.5e3"));
         assert!(test_number(".5"));
         assert!(test_number("5."));
         assert!(test_number("1e10"));
@@ -688,6 +695,19 @@ mod tests {
         tester.test("456");
         tester.test("-789");
         assert_eq!(tester.get_type(), AgateType::Integer);
+    }
+
+    #[test]
+    fn test_type_tester_plus_sign() {
+        let mut tester = TypeTester::new();
+        tester.test("+123");
+        tester.test("-456");
+        assert_eq!(tester.get_type(), AgateType::Integer);
+
+        let mut tester = TypeTester::new();
+        tester.test("+1.5");
+        tester.test("-2.5");
+        assert_eq!(tester.get_type(), AgateType::Number);
     }
 
     #[test]
