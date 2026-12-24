@@ -6,7 +6,7 @@ use dbt_adapter::{AdapterType, load_store::ResultStore};
 use dbt_common::io_args::StaticAnalysisKind;
 use dbt_common::serde_utils::convert_yml_to_scc_map;
 use dbt_common::{FsResult, collections::SccHashMap};
-use dbt_schemas::schemas::InternalDbtNode;
+use dbt_schemas::schemas::{InternalDbtNode, nodes::DbtUnitTest};
 use dbt_schemas::{
     schemas::{InternalDbtNodeAttributes, common::DbtMaterialization, telemetry::NodeType},
     state::{DbtRuntimeConfig, NodeResolverTracker, ResolverState},
@@ -181,10 +181,17 @@ where
                 .cloned()
                 .map(|r| r.name)
                 .expect("Unit test must have a dependency");
+            // The ref of a unit test has no version. Without the version of the tested model,
+            // the lookup returns the latest version.
+            let version = model
+                .as_any()
+                .downcast_ref::<DbtUnitTest>()
+                .and_then(|unit_test| unit_test.__unit_test_attr__.version.as_ref())
+                .map(ToString::to_string);
             let (_, this_relation, _, _) = node_resolver.lookup_ref(
                 &Some(model.common().package_name.clone()),
                 &ref_name,
-                &None,
+                &version,
                 &None,
             )?;
             this_relation
@@ -472,6 +479,8 @@ mod tests {
     use dbt_schemas::schemas::nodes::{
         CommonAttributes, DbtModel, DbtSnapshot, NodeBaseAttributes,
     };
+    use dbt_schemas::schemas::ref_and_source::DbtRef;
+    use dbt_schemas::schemas::serde::StringOrInteger;
     use dbt_schemas::state::ModelStatus;
     use dbt_schemas_core::filter::RunFilter;
 
@@ -623,6 +632,62 @@ mod tests {
             err.to_string().contains("Found ambiguous ref('barbers')"),
             "unexpected error: {err}"
         );
+    }
+
+    /// A `barbers` model with version `version`, where version 2 is the latest version.
+    fn versioned_model(version: i64) -> DbtModel {
+        let mut model = colliding_model();
+        model.__common_attr__.unique_id = format!("model.my_new_project.barbers.v{version}");
+        model.__base_attr__.alias = format!("barbers_v{version}");
+        model.__model_attr__.version = Some(StringOrInteger::Integer(version));
+        model.__model_attr__.latest_version = Some(StringOrInteger::Integer(2));
+        model
+    }
+
+    // The `this` of a unit test is the tested version, not the latest version
+    // (dbt-labs/dbt#17376).
+    #[test]
+    fn unit_test_this_uses_the_tested_model_version() {
+        for (version, expected) in [
+            (Some(1), "barbers_v1"),
+            (Some(2), "barbers_v2"),
+            (None, "barbers_v2"),
+        ] {
+            let mut node_resolver = NodeResolver::default();
+            for model in [versioned_model(1), versioned_model(2)] {
+                node_resolver
+                    .insert_ref(&model, ModelStatus::Enabled, false)
+                    .expect("insert model ref");
+            }
+            let mut unit_test = DbtUnitTest {
+                __common_attr__: common("unit_test.my_new_project.barbers.test_barbers"),
+                ..Default::default()
+            };
+            unit_test.__base_attr__.refs = vec![DbtRef {
+                name: "barbers".to_string(),
+                package: Some("my_new_project".to_string()),
+                version: None,
+                location: None,
+            }];
+            unit_test.__unit_test_attr__.version = version.map(StringOrInteger::Integer);
+
+            let (ctx, _) = build_compile_node_context_inner(
+                Arc::new(unit_test),
+                ADAPTER_TYPE,
+                &MinijinjaValue::from(BTreeMap::<String, MinijinjaValue>::new()),
+                "my_new_project",
+                Arc::new(node_resolver),
+                Arc::new(DbtRuntimeConfig::default()),
+                DependencyValidationConfig::new_unvalidated(),
+            )
+            .expect("the unit test must resolve `this`");
+
+            let this = ctx.get("this").expect("`this` must be bound").to_string();
+            assert!(
+                this.contains(expected),
+                "expected {expected} for version {version:?}, got {this}"
+            );
+        }
     }
 
     // An unresolvable `this` must be reported, not `.expect()`ed into a panic.
