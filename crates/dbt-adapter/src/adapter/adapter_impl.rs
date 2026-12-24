@@ -1,5 +1,5 @@
 use crate::catalog_relation::CatalogRelation;
-use crate::column::{BigqueryColumnMode, Column, ColumnBuilder};
+use crate::column::{BigqueryColumnMode, Column, ColumnBuilder, ColumnStatic};
 use crate::config::AdapterConfig;
 use crate::connection::{ConnectionGuard, borrow_tlocal_connection, open_transaction};
 use crate::engine::stmt::Stmt;
@@ -3926,7 +3926,12 @@ impl AdapterImpl {
                     .fetch(true)
                     .run(token)?;
                 let schema = table.original_record_batch().schema();
-                self.schema_to_columns(None, &schema)
+                let columns = self.schema_to_columns(None, &schema)?;
+                if self.adapter_type() == Databricks {
+                    Ok(normalize_databricks_query_columns(columns))
+                } else {
+                    Ok(columns)
+                }
             }
         }
     }
@@ -6038,6 +6043,67 @@ impl AdapterImpl {
     }
 }
 
+/// Normalize the column types `get_column_schema_from_query` returns on Databricks.
+///
+/// dbt-adapters builds these columns with `Column.create`, which runs the type through
+/// `translate_type` (lowercase on Databricks), the same as the contract `data_type`. The
+/// driver's type text also marks nested struct fields and array elements `not null`, which
+/// a contract `data_type` does not carry. Without both, an enforced contract on a STRUCT
+/// or ARRAY column can never match.
+fn normalize_databricks_query_columns(columns: Vec<Arc<Column>>) -> Vec<Arc<Column>> {
+    let column_static = ColumnStatic::new(Databricks);
+    columns
+        .into_iter()
+        .map(|column| {
+            let Some(type_text) = column.original_sql_str() else {
+                return column;
+            };
+            let normalized = strip_nested_not_null(&column_static.translate_type(type_text));
+            if normalized == type_text {
+                return column;
+            }
+            Arc::new(Column::new(
+                Databricks,
+                column.name().to_string(),
+                normalized,
+                None,
+                None,
+                None,
+            ))
+        })
+        .collect()
+}
+
+/// Remove `not null` from the fields and elements inside `<...>`, keeping a top-level one.
+fn strip_nested_not_null(type_text: &str) -> String {
+    const NOT_NULL: &str = " not null";
+    let mut out = String::with_capacity(type_text.len());
+    let mut depth = 0usize;
+    let mut in_backticks = false;
+    let mut rest = type_text;
+    while let Some(c) = rest.chars().next() {
+        if !in_backticks
+            && depth > 0
+            && rest
+                .get(..NOT_NULL.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(NOT_NULL))
+            && matches!(rest[NOT_NULL.len()..].chars().next(), Some(',' | '>' | ' '))
+        {
+            rest = &rest[NOT_NULL.len()..];
+            continue;
+        }
+        match c {
+            '`' => in_backticks = !in_backticks,
+            '<' if !in_backticks => depth += 1,
+            '>' if !in_backticks => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
 impl fmt::Debug for AdapterImpl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.adapter_type())
@@ -6787,6 +6853,42 @@ mod tests {
     fn test_quote_for_bigquery() {
         let adapter = AdapterImpl::new(engine(Bigquery), None);
         assert_eq!(adapter.quote("abc"), "`abc`");
+    }
+
+    /// An enforced contract compares the query's column types with the types of the
+    /// contract's `data_type`s, which are lowercased and carry no nested `not null`.
+    #[test]
+    fn test_databricks_query_column_types_match_contract_types() {
+        let adapter = AdapterImpl::new(engine(Databricks), None);
+        let field = |name: &str, type_text: &str| {
+            Field::new(name, DataType::Utf8, true).with_metadata(HashMap::from([(
+                "DBX:type".to_string(),
+                type_text.to_string(),
+            )]))
+        };
+        let schema = Arc::new(Schema::new(vec![
+            field("size", "struct<Width:int,Height:int>"),
+            field("size_nn", "struct<width:int not null,height:int not null>"),
+            field("labels", "array<string not null>"),
+            field("boxes", "array<struct<Width:int NOT NULL>>"),
+            field("`not null`", "struct<`a not null`:int>"),
+        ]));
+
+        let columns =
+            normalize_databricks_query_columns(adapter.schema_to_columns(None, &schema).unwrap());
+
+        let contract = ColumnStatic::new(Databricks);
+        let dtypes = columns.iter().map(|c| c.dtype()).collect::<Vec<_>>();
+        assert_eq!(
+            dtypes,
+            [
+                contract.translate_type("struct<Width:int,Height:int>"),
+                contract.translate_type("struct<width:int,height:int>"),
+                contract.translate_type("array<string>"),
+                contract.translate_type("array<struct<Width:int>>"),
+                contract.translate_type("struct<`a not null`:int>"),
+            ]
+        );
     }
 
     /// `get_columns_in_select_sql` feeds CREATE TABLE column DDL, so a STRUCT must stay
