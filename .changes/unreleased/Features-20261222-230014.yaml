@@ -1,0 +1,7 @@
+kind: Features
+body: test_name selector now also matches the namespaced form, e.g. test_name:dbt_utils.equality
+time: 2026-12-22T23:00:14.602101076Z
+custom:
+    author: ksaiharshavinay
+    issue: "17631"
+    project: dbt-core
