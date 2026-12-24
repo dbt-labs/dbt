@@ -3898,9 +3898,11 @@ impl AdapterImpl {
                     })
                     .collect())
             }
-            Impl(MotherDuck, engine) => {
+            Impl(DuckDB | MotherDuck, engine) => {
                 // DESCRIBE returns the DuckDB type strings, which the endpoint's
-                // PostgreSQL wire types would lose (e.g. `STRUCT`, `HUGEINT`).
+                // PostgreSQL wire types would lose (e.g. `STRUCT`, `HUGEINT`), and
+                // which the Arrow result schema cannot carry on DuckDB itself (e.g.
+                // `ENUM`, `UNION`, `FLOAT[3]`, `UUID`, `JSON`).
                 let describe_sql = format!("DESCRIBE {}", sql.trim().trim_end_matches(';'));
                 let batch =
                     engine.execute(Some(state), conn.as_mut(), ctx, &describe_sql, token)?;
