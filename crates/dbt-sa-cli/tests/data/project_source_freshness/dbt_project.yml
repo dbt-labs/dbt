@@ -1,0 +1,14 @@
+name: 'project_source_freshness'
+
+config-version: 2
+version: '0.1'
+
+profile: 'project_source_freshness'
+
+model-paths: ["models"]
+
+sources:
+  project_source_freshness:
+    +freshness:
+      warn_after: {count: 12, period: hour}
+      error_after: {count: 24, period: hour}
