@@ -462,6 +462,7 @@ impl CommandParser {
             ("show", Value),
             ("show_all_deprecations", Value),
             ("skip_checks", Value),
+            ("skip_generic_tests", Value),
             ("skip_private_deps", Value),
             ("skip_profile_setup", Value),
             ("skip_redundant_tests", Value),

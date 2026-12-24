@@ -2461,6 +2461,11 @@ pub struct CommonArgs {
     #[arg(global = true, long, action = ArgAction::SetTrue, default_value_t=false, value_parser = BoolishValueParser::new(), hide = true)]
     pub no_write_lineage: bool,
 
+    /// Do not build nodes for generic data tests. Lowers memory for commands that
+    /// run no tests, such as `run`. The manifest then has no generic tests.
+    #[arg(global = true, long, action = ArgAction::SetTrue, default_value_t=false, value_parser = BoolishValueParser::new(), hide = true)]
+    pub skip_generic_tests: bool,
+
     // Support for query cache
     #[arg(global = true, long, env = "DBT_BETA_USE_QUERY_CACHE", hide = true)]
     pub beta_use_query_cache: bool,
@@ -3370,7 +3375,7 @@ impl CommonArgs {
             internal_package_mode: self.internal_package_mode.clone(),
             skip_post_hooks: false,
             skip_on_run_start_hooks: false,
-            skip_creating_generic_tests: false,
+            skip_creating_generic_tests: self.skip_generic_tests,
             write_lineage: self.effective_write_lineage(),
             write_lineage_implied: false,
             force_enable_linter: false,
@@ -4042,6 +4047,29 @@ mod tests {
         ] {
             assert!(!args.defaults_info_schema());
         }
+    }
+
+    #[test]
+    fn skip_generic_tests_flag_reaches_eval_args() {
+        let project_dir = tempfile::tempdir().unwrap();
+        stdfs::write(
+            project_dir.path().join(DBT_PROJECT_YML),
+            "name: p\nprofile: p\n",
+        )
+        .unwrap();
+        let dir = project_dir.path().to_str().unwrap();
+        let eval = |flags: &[&str]| {
+            let argv = ["dbt", "run", "--project-dir", dir]
+                .into_iter()
+                .chain(flags.iter().copied());
+            let cli = CliParser::new("dbt", "2.0.0", Box::new(NoopParser))
+                .try_parse_from(argv)
+                .expect("args should parse");
+            cli.to_eval_args(from_lib(&cli)).expect("eval args")
+        };
+
+        assert!(!eval(&[]).skip_creating_generic_tests);
+        assert!(eval(&["--skip-generic-tests"]).skip_creating_generic_tests);
     }
 
     #[test]
