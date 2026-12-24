@@ -5,6 +5,7 @@ mod invocation_shutdown_tests;
 mod invocation_tests;
 mod layers_file_log_tests;
 mod layers_json_compat_tests;
+mod layers_otlp_tests;
 mod metric_aggregator_tests;
 mod output;
 mod support;
