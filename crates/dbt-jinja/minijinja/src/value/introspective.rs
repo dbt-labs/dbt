@@ -880,6 +880,19 @@ select {{ boom(n) }} from t";
     }
 
     #[test]
+    fn slicing_a_tuple_keeps_taint() {
+        let env = test_env();
+        let out = env
+            .render_str(
+                "{{ is_tainted((s, 1)[0:1]) }} {{ is_tainted((s, 1)[1:]) }}",
+                context! { s => IntrospectiveValue::wrap(Value::from("x")) },
+                &[],
+            )
+            .unwrap();
+        assert_eq!(out, "True False");
+    }
+
+    #[test]
     fn binary_op_taint_short_circuit_is_gated_off_by_default() {
         // Without a listener opting in via `wants_introspective_holes`,
         // arithmetic on a tainted value falls through to the real operator

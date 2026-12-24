@@ -1,0 +1,7 @@
+kind: Fixes
+body: Slicing a tuple in Jinja returns a tuple, so `{{ t[1:] }}` renders as `(...)` like dbt v1
+time: 2026-12-10T01:22:45.517745-05:00
+custom:
+    author: geethasagarb
+    issue: "15563"
+    project: dbt-core
