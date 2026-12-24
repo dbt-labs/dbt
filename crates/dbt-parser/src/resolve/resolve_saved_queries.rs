@@ -209,8 +209,8 @@ pub async fn resolve_saved_queries(
                     .0
                     .clone()
                     .map(|where_clause| where_clause.into()),
-                order_by: vec![],
-                limit: None, // TODO? not sure where to source from
+                order_by: props_query_params.order_by.clone().unwrap_or_default(),
+                limit: props_query_params.limit,
             };
 
             let unique_ids_of_nodes_depends_on: Vec<String> = query_params
