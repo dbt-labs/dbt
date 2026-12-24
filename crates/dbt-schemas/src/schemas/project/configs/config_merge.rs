@@ -18,7 +18,6 @@ use crate::schemas::common::{
     DbtQuoting, DocsConfig, Hooks, SqlStaticAnalysisConfig, StaticAnalysisConfig, merge_meta,
     merge_tags, merge_vec,
 };
-use crate::schemas::properties::model_properties::{DataTestState, ModelState, SeedState};
 use crate::schemas::serde::{
     IndexesConfig, OmissibleGrantConfig, PrimaryKeyConfig, StringOrArrayOfStrings,
 };
@@ -158,101 +157,6 @@ impl DefaultTo for Option<SqlStaticAnalysisConfig> {
         } else {
             *self = parent.clone();
         }
-    }
-}
-
-/// Field-level merge: each `state:` key falls back to the parent layer only when
-/// this layer leaves it unset, so setting one key on a node does not drop the
-/// others configured at a less specific layer (#16135).
-impl DefaultTo for Option<ModelState> {
-    fn inherit_from(&mut self, parent: &Self) {
-        let Some(parent_state) = parent.as_ref() else {
-            return;
-        };
-        let Some(state) = self.as_mut() else {
-            *self = Some(parent_state.clone());
-            return;
-        };
-        // destructured so a new `ModelState` field fails to compile until merged here
-        let ModelState {
-            lag_tolerance,
-            require_fresh_data_from,
-            evaluate_volatile_sql,
-            pre_clone,
-            execute_hooks_on_any_reuse,
-            compare_unrendered_code,
-            ignore_external_modifications,
-            compare_selected_columns,
-            enabled,
-        } = state;
-        *lag_tolerance = lag_tolerance
-            .take()
-            .or_else(|| parent_state.lag_tolerance.clone());
-        *require_fresh_data_from = require_fresh_data_from
-            .take()
-            .or_else(|| parent_state.require_fresh_data_from.clone());
-        *evaluate_volatile_sql = evaluate_volatile_sql.or(parent_state.evaluate_volatile_sql);
-        *pre_clone = pre_clone.take().or_else(|| parent_state.pre_clone.clone());
-        *execute_hooks_on_any_reuse =
-            execute_hooks_on_any_reuse.or(parent_state.execute_hooks_on_any_reuse);
-        *compare_unrendered_code = compare_unrendered_code.or(parent_state.compare_unrendered_code);
-        *ignore_external_modifications =
-            ignore_external_modifications.or(parent_state.ignore_external_modifications);
-        *compare_selected_columns =
-            compare_selected_columns.or(parent_state.compare_selected_columns);
-        *enabled = enabled.or(parent_state.enabled);
-    }
-}
-
-/// Field-level merge, as for [`Option<ModelState>`]: the subset of `state:` keys
-/// data tests support merges key by key rather than as a whole object.
-impl DefaultTo for Option<DataTestState> {
-    fn inherit_from(&mut self, parent: &Self) {
-        let Some(parent_state) = parent.as_ref() else {
-            return;
-        };
-        let Some(state) = self.as_mut() else {
-            *self = Some(parent_state.clone());
-            return;
-        };
-        let DataTestState {
-            require_fresh_data_from,
-            evaluate_volatile_sql,
-            compare_unrendered_code,
-            compare_selected_columns,
-            enabled,
-        } = state;
-        *require_fresh_data_from = require_fresh_data_from
-            .take()
-            .or_else(|| parent_state.require_fresh_data_from.clone());
-        *evaluate_volatile_sql = evaluate_volatile_sql.or(parent_state.evaluate_volatile_sql);
-        *compare_unrendered_code = compare_unrendered_code.or(parent_state.compare_unrendered_code);
-        *compare_selected_columns =
-            compare_selected_columns.or(parent_state.compare_selected_columns);
-        *enabled = enabled.or(parent_state.enabled);
-    }
-}
-
-/// Field-level merge, as for [`Option<ModelState>`], for the `state:` keys seeds support.
-impl DefaultTo for Option<SeedState> {
-    fn inherit_from(&mut self, parent: &Self) {
-        let Some(parent_state) = parent.as_ref() else {
-            return;
-        };
-        let Some(state) = self.as_mut() else {
-            *self = Some(parent_state.clone());
-            return;
-        };
-        let SeedState {
-            execute_hooks_on_any_reuse,
-            ignore_external_modifications,
-            enabled,
-        } = state;
-        *execute_hooks_on_any_reuse =
-            execute_hooks_on_any_reuse.or(parent_state.execute_hooks_on_any_reuse);
-        *ignore_external_modifications =
-            ignore_external_modifications.or(parent_state.ignore_external_modifications);
-        *enabled = enabled.or(parent_state.enabled);
     }
 }
 
@@ -414,29 +318,6 @@ impl DefaultTo for OmissibleGrantConfig {
     }
 }
 
-/// Delegate `DefaultTo` for `WarehouseSpecificNodeConfig` to its `ResolvableConfig::default_to`.
-/// This allows `__warehouse_specific_config__` fields to participate in `default_to_fields`.
-impl DefaultTo for crate::schemas::project::configs::common::WarehouseSpecificNodeConfig {
-    fn inherit_from(&mut self, parent: &Self) {
-        use crate::schemas::project::ResolvableConfig;
-        ResolvableConfig::default_to(self, parent);
-    }
-}
-
-/// Inheriting from a default parent changes nothing, and a default child inherits a copy of the
-/// parent, so only the case where both are allocated merges field by field.
-impl DefaultTo for crate::schemas::project::configs::common::LazyWarehouseSpecificNodeConfig {
-    fn inherit_from(&mut self, parent: &Self) {
-        let Some(parent_config) = parent.get() else {
-            return;
-        };
-        match self.get_mut() {
-            Some(config) => config.inherit_from(parent_config),
-            None => *self = parent.clone(),
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // ReplaceIfNone implementations for all config field types.
 // ---------------------------------------------------------------------------
@@ -503,20 +384,3 @@ impl ReplaceIfNone for crate::schemas::serde::StringOrInteger {}
 
 // crate::schemas::manifest types
 impl ReplaceIfNone for crate::schemas::manifest::GrantAccessToTarget {}
-
-// crate::schemas::properties types
-impl ReplaceIfNone for crate::schemas::properties::FunctionKind {}
-impl ReplaceIfNone for crate::schemas::properties::Volatility {}
-
-// crate::schemas::properties::model_properties types
-impl ReplaceIfNone for crate::schemas::properties::model_properties::ModelFreshness {}
-
-// Config-internal types
-impl ReplaceIfNone for crate::schemas::project::configs::check_config::SelectionFilterOn {}
-impl ReplaceIfNone for crate::schemas::project::configs::function_config::FunctionSnowflakeConfig {}
-impl ReplaceIfNone for crate::schemas::project::configs::model_config::ModelSnowflakeConfig {}
-impl ReplaceIfNone for crate::schemas::project::configs::model_config::DataLakeObjectCategory {}
-impl ReplaceIfNone for crate::schemas::project::configs::model_config::LatestVersionPointer {}
-impl ReplaceIfNone for crate::schemas::project::configs::saved_query_config::ExportConfigExportAs {}
-impl ReplaceIfNone for crate::schemas::project::configs::saved_query_config::SavedQueryCache {}
-impl ReplaceIfNone for crate::schemas::project::configs::snapshot_config::SnapshotMetaColumnNames {}

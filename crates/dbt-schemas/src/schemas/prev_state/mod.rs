@@ -2,7 +2,7 @@ use super::{RunResultsArtifact, manifest::DbtManifest, sources::FreshnessResults
 use crate::schemas::DbtSource;
 use crate::schemas::common::{DbtQuoting, ResolvedQuoting};
 use crate::schemas::manifest::nodes_from_dbt_manifest;
-use crate::schemas::project::configs::common::{log_state_mod_diff, unrendered_value_eq};
+use crate::schemas::project::configs::config_eq::{log_state_mod_diff, unrendered_value_eq};
 use crate::schemas::serde::typed_struct_from_json_file;
 use crate::schemas::{
     InternalDbtNode, Nodes, nodes::DBTTEST_CONFIG_MODIFIERS, nodes::DbtModel, nodes::DbtTest,
@@ -2309,7 +2309,7 @@ mod tests {
         use crate::schemas::common::{Access, DbtQuoting, DocsConfig};
         use crate::schemas::nodes::DbtFunction;
         use crate::schemas::project::configs::function_config::FunctionSnowflakeConfig;
-        use crate::schemas::properties::{FunctionKind, Volatility};
+        use crate::schemas::project::{FunctionKind, Volatility};
         use crate::schemas::serde::{GrantConfig, OmissibleGrantConfig, StringOrArrayOfStrings};
         use dbt_common::io_args::StaticAnalysisKind;
         use dbt_common::serde_utils::Omissible;
@@ -2470,8 +2470,8 @@ mod tests {
             DbtMaterialization, DbtQuoting, HardDeletes, Hooks, PersistDocsConfig,
         };
         use crate::schemas::nodes::DbtSnapshot;
+        use crate::schemas::project::ModelState;
         use crate::schemas::project::configs::snapshot_config::SnapshotMetaColumnNames;
-        use crate::schemas::properties::ModelState;
         use crate::schemas::serde::{GrantConfig, OmissibleGrantConfig, StringOrArrayOfStrings};
         use dbt_common::io_args::StaticAnalysisKind;
         use dbt_common::serde_utils::Omissible;
@@ -2714,7 +2714,7 @@ mod tests {
         use crate::schemas::project::configs::model_config::{
             LatestVersionPointer, ModelSnowflakeConfig, SnowflakeRefreshUsingConfig,
         };
-        use crate::schemas::properties::{ModelFreshness, ModelState};
+        use crate::schemas::project::{ModelFreshness, ModelState};
         use crate::schemas::serde::{GrantConfig, OmissibleGrantConfig, StringOrArrayOfStrings};
         use dbt_common::serde_utils::Omissible;
         use dbt_yaml::{Spanned, Verbatim};

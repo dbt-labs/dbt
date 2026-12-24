@@ -20,14 +20,17 @@ use dbt_yaml::Verbatim;
 use crate::schemas::common::DbtBatchSize;
 use crate::schemas::common::DbtIncrementalStrategy;
 use crate::schemas::common::DbtUniqueKey;
-use crate::schemas::common::{DocsConfig, HardDeletes, OnConfigurationChange, OnError};
+use crate::schemas::common::{
+    DocsConfig, HardDeletes, ModelConstraint, OnConfigurationChange, OnError,
+};
 use crate::schemas::common::{HookConfig, Hooks, OnSchemaChange};
 use crate::schemas::dbt_column::Granularity;
-use crate::schemas::project::configs::common::{
-    LazyDefault, LazyWarehouseSpecificNodeConfig, SharedDefault, WarehouseSpecificNodeConfig,
-};
+use crate::schemas::project::configs::lazy_default::{LazyDefault, SharedDefault};
 use crate::schemas::project::configs::model_config::{LatestVersionPointer, ModelSnowflakeConfig};
-use crate::schemas::properties::{ModelFreshness, ModelState, SeedState};
+use crate::schemas::project::configs::warehouse_config::{
+    LazyWarehouseSpecificNodeConfig, WarehouseSpecificNodeConfig,
+};
+use crate::schemas::project::{ModelFreshness, ModelState, SeedState};
 
 use crate::schemas::serde::{bool_or_string_bool, string_or_number_to_string};
 
@@ -37,6 +40,7 @@ type YmlValue = dbt_yaml::Value;
 use crate::schemas::{
     AbsorbedOverload, CommonAttributes, DbtAnalysis, DbtCheck, DbtExposure, DbtFunction, DbtModel,
     DbtSeed, DbtSnapshot, DbtSource, DbtTest, DbtUnitTest, NodeBaseAttributes,
+    common::semantic_layer::SemanticLayerElementConfig,
     common::{
         Access, DbtChecksum, DbtContract, DbtMaterialization, DbtQuoting, Expect,
         FreshnessDefinition, Given, IncludeExclude, NodeDependsOn, PersistDocsConfig, SyncConfig,
@@ -54,21 +58,20 @@ use crate::schemas::{
             SemanticModelDefaults,
         },
     },
-    nodes::{ExposureType, TestMetadata},
+    nodes::TestMetadata,
     project::{
         AnalysesConfig, CheckConfig, DataTestConfig, ExposureConfig, FunctionConfig, MetricConfig,
         ModelConfig, SavedQueryConfig, SeedConfig, SemanticModelConfig, SnapshotConfig,
         SnapshotMetaColumnNames, SourceConfig, UnitTestConfig,
     },
     properties::{
-        ModelConstraint, UnitTestOverrides,
+        ExposureType, UnitTestOverrides,
         metrics_properties::{AggregationType, MetricType},
         model_properties::ModelPropertiesTimeSpine,
     },
     ref_and_source::{
         DbtRef, DbtSourceWrapper, deserialize_dbt_function_refs, serialize_dbt_function_refs,
     },
-    semantic_layer::semantic_manifest::SemanticLayerElementConfig,
     serde::{StringOrArrayOfStrings, StringOrInteger},
 };
 
@@ -515,7 +518,7 @@ pub struct ManifestSnapshotConfig {
     pub invalidate_hard_deletes: Option<bool>,
     #[serde(
         default,
-        serialize_with = "crate::schemas::serde::serialize_option_docs_with_nulls"
+        serialize_with = "crate::schemas::common::serde_utils::serialize_option_docs_with_nulls"
     )]
     pub docs: Option<DocsConfig>,
     pub sync: Option<SyncConfig>,
@@ -974,7 +977,7 @@ pub struct ManifestModelConfig {
     pub metricflow: Option<bool>,
     #[serde(
         default,
-        serialize_with = "crate::schemas::serde::serialize_option_docs_with_nulls"
+        serialize_with = "crate::schemas::common::serde_utils::serialize_option_docs_with_nulls"
     )]
     pub docs: Option<DocsConfig>,
     #[serde(
@@ -1107,7 +1110,7 @@ pub struct ManifestSeedConfig {
     pub propagate: Option<AdapterTypeOrArray>,
     #[serde(
         default,
-        serialize_with = "crate::schemas::serde::serialize_option_docs_with_nulls"
+        serialize_with = "crate::schemas::common::serde_utils::serialize_option_docs_with_nulls"
     )]
     pub docs: Option<DocsConfig>,
     #[serde(default, deserialize_with = "bool_or_string_bool")]
@@ -2155,7 +2158,7 @@ pub struct ManifestSemanticModel {
     #[serde(default)]
     pub measures: Vec<ManifestSemanticModelMeasure>,
     #[serde(default)]
-    pub dimensions: Vec<crate::schemas::common::Dimension>,
+    pub dimensions: Vec<crate::schemas::manifest::semantic_model::Dimension>,
     pub metadata: Option<SourceFileMetadata>,
     pub primary_entity: Option<String>,
     pub group: Option<String>,

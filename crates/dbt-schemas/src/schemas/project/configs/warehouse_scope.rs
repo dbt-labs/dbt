@@ -4,7 +4,7 @@ use dbt_common::ErrorCode;
 use dbt_common::fs_err;
 use dbt_common::tracing::dbt_emit::emit_warn_log_from_fs_error;
 
-use crate::schemas::project::configs::common::WarehouseSpecificNodeConfig;
+use crate::schemas::project::configs::warehouse_config::WarehouseSpecificNodeConfig;
 
 /// Status of a warehouse config key for a resource type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,7 +111,6 @@ mod tests {
         KeyStatus, WarehouseConfigResource, WarningEmission, project_surface_key_status,
         resolved_surface_key_status, warn_and_strip_deprecated_warehouse_keys,
     };
-    use crate::schemas::project::configs::common::WarehouseSpecificNodeConfig as Whc;
     use crate::schemas::project::configs::data_test_config::{
         DataTestConfig, ProjectDataTestConfig,
     };
@@ -127,6 +126,7 @@ mod tests {
     use crate::schemas::project::configs::unit_test_config::{
         ProjectUnitTestConfig, UnitTestConfig,
     };
+    use crate::schemas::project::configs::warehouse_config::WarehouseSpecificNodeConfig as Whc;
     use dbt_telemetry::NodeType;
     use std::collections::HashSet;
 

@@ -31,24 +31,27 @@ use crate::schemas::common::SyncConfig;
 use crate::schemas::common::{Access, DbtQuoting, Schedule};
 use crate::schemas::common::{DocsConfig, OnConfigurationChange, OnError};
 use crate::schemas::common::{Hooks, OnSchemaChange, hooks_equal};
+use crate::schemas::common::{ModelConstraint, serde_utils::model_constraints_or_map};
 use crate::schemas::manifest::GrantAccessToTarget;
-use crate::schemas::project::configs::common::log_state_mod_diff;
-use crate::schemas::project::configs::common::{
-    LazyWarehouseSpecificNodeConfig, TYPED_ALIAS_KEYS, WarehouseSpecificNodeConfig, access_eq,
-    docs_eq, grants_equal, meta_eq, omissible_option_eq, same_warehouse_config,
-    take_databricks_catalog_alias,
+use crate::schemas::project::ResolvableConfig;
+use crate::schemas::project::TypedRecursiveConfig;
+use crate::schemas::project::configs::config_eq::log_state_mod_diff;
+use crate::schemas::project::configs::config_eq::{
+    access_eq, docs_eq, grants_equal, meta_eq, omissible_option_eq, same_warehouse_config,
 };
-use crate::schemas::project::configs::config_merge::{Classifiers, Packages, Tags, TblProperties};
-use crate::schemas::project::dbt_project::ResolvableConfig;
-use crate::schemas::project::dbt_project::TypedRecursiveConfig;
-use crate::schemas::properties::model_properties::ModelConstraint;
-use crate::schemas::properties::{ModelFreshness, ModelState};
+use crate::schemas::project::configs::config_merge::{
+    Classifiers, Packages, ReplaceIfNone, Tags, TblProperties,
+};
+use crate::schemas::project::configs::warehouse_config::{
+    DataLakeObjectCategory, LazyWarehouseSpecificNodeConfig, TYPED_ALIAS_KEYS,
+    WarehouseSpecificNodeConfig, take_databricks_catalog_alias,
+};
+use crate::schemas::project::{ModelFreshness, ModelState};
 use crate::schemas::serde::StringOrArrayOfStrings;
 use crate::schemas::serde::{
     IndexesConfig, PrimaryKeyConfig, RefreshableConfig, StringOrInteger, bool_or_string_bool,
     column_types_map, default_type, event_time_or_map_to_string, f64_or_string_f64,
-    hours_to_expiration_or_string_omissible, model_constraints_or_map, string_or_number_to_string,
-    u64_or_string_u64,
+    hours_to_expiration_or_string_omissible, string_or_number_to_string, u64_or_string_u64,
 };
 use dbt_proc_macros::{DefaultTo, Resolvable};
 use dbt_yaml::ShouldBe;
@@ -61,6 +64,8 @@ pub struct LatestVersionPointer {
     pub alias: Option<String>,
 }
 
+impl ReplaceIfNone for LatestVersionPointer {}
+
 /// Snowflake-specific model configs, nested under the `snowflake` key inside `config:` (or
 /// `+snowflake:` under `models:` in `dbt_project.yml`). The most specific level's block replaces a
 /// parent's whole block.
@@ -71,6 +76,8 @@ pub struct ModelSnowflakeConfig {
     /// applies changes, the table's `REFRESH USING (...)` body.
     pub refresh_using: Option<SnowflakeRefreshUsingConfig>,
 }
+
+impl ReplaceIfNone for ModelSnowflakeConfig {}
 
 /// `snowflake.refresh_using`. `unique_key` and the merge column lists fall back to the model's
 /// top-level configs of the same name.
@@ -714,18 +721,6 @@ pub struct ProjectModelConfig {
 
     // Flattened field:
     pub __additional_properties__: BTreeMap<String, ShouldBe<ProjectModelConfig>>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, DbtSchema)]
-#[serde(rename_all = "PascalCase")]
-/// See `category` from https://developer.salesforce.com/docs/data/connectapi/references/spec?meta=postDataLakeObject
-pub enum DataLakeObjectCategory {
-    Profile,
-    Engagement,
-    #[serde(rename = "Directory_Table")]
-    DirectoryTable,
-    Insights,
-    Other,
 }
 
 impl TypedRecursiveConfig for ProjectModelConfig {
@@ -2169,14 +2164,14 @@ mod tests {
         ConstraintType, FreshnessPeriod, OnConfigurationChange, UpdatesOn,
     };
     use crate::schemas::manifest::ManifestModelConfig;
+    use crate::schemas::project::ResolvableConfig;
+    use crate::schemas::project::StatePreClone;
     use crate::schemas::project::WarehouseSpecificNodeConfig;
     use crate::schemas::project::configs::model_config::ProjectModelConfig;
     use crate::schemas::project::configs::warehouse_config_test_support::{
         assert_catalog_alias_frees_default_warehouse_config,
         assert_warehouse_config_allocates_only_when_set,
     };
-    use crate::schemas::project::dbt_project::ResolvableConfig;
-    use crate::schemas::properties::StatePreClone;
     use crate::schemas::serde::{AdapterTypeOrArray, RefreshableConfig, StringOrArrayOfStrings};
     use dbt_adapter_core::AdapterType;
 
@@ -2281,7 +2276,7 @@ __additional_properties__: {}
 
     #[test]
     fn test_tblproperties_default_to_clobbers_or_inherits_without_reordering() {
-        use crate::schemas::project::dbt_project::ResolvableConfig;
+        use crate::schemas::project::ResolvableConfig;
 
         let parent: ModelConfig = dbt_yaml::from_str(
             r#"
@@ -2526,8 +2521,8 @@ __additional_properties__: {}
 
     #[test]
     fn test_classifiers_merge_in_default_to() {
+        use crate::schemas::project::ResolvableConfig;
         use crate::schemas::project::configs::config_merge::Classifiers;
-        use crate::schemas::project::dbt_project::ResolvableConfig;
         use crate::schemas::serde::StringOrArrayOfStrings;
 
         let parent = ModelConfig {
@@ -2560,8 +2555,8 @@ __additional_properties__: {}
 
     #[test]
     fn test_classifiers_none_child_inherits_parent() {
+        use crate::schemas::project::ResolvableConfig;
         use crate::schemas::project::configs::config_merge::Classifiers;
-        use crate::schemas::project::dbt_project::ResolvableConfig;
         use crate::schemas::serde::StringOrArrayOfStrings;
 
         let parent = ModelConfig {
@@ -2635,7 +2630,7 @@ __warehouse_specific_config__: {}
     #[test]
     fn test_model_config_state_merges_field_by_field() {
         use crate::schemas::common::ModelFreshnessRules;
-        use crate::schemas::properties::ModelState;
+        use crate::schemas::project::ModelState;
 
         let parent = ModelConfig {
             state: Some(ModelState {
@@ -2922,8 +2917,8 @@ __additional_properties__: {}
 
     #[test]
     fn test_packages_append() {
+        use crate::schemas::project::ResolvableConfig;
         use crate::schemas::project::configs::config_merge::Packages;
-        use crate::schemas::project::dbt_project::ResolvableConfig;
         use crate::schemas::serde::StringOrArrayOfStrings;
 
         let parent = ModelConfig {
@@ -2956,8 +2951,8 @@ __additional_properties__: {}
 
     #[test]
     fn test_packages_append_with_string_variant() {
+        use crate::schemas::project::ResolvableConfig;
         use crate::schemas::project::configs::config_merge::Packages;
-        use crate::schemas::project::dbt_project::ResolvableConfig;
         use crate::schemas::serde::StringOrArrayOfStrings;
 
         let parent = ModelConfig {
@@ -2986,8 +2981,8 @@ __additional_properties__: {}
 
     #[test]
     fn test_packages_none_child_inherits_parent() {
+        use crate::schemas::project::ResolvableConfig;
         use crate::schemas::project::configs::config_merge::Packages;
-        use crate::schemas::project::dbt_project::ResolvableConfig;
         use crate::schemas::serde::StringOrArrayOfStrings;
 
         let parent = ModelConfig {
@@ -3015,8 +3010,8 @@ __additional_properties__: {}
 
     #[test]
     fn test_packages_no_deduplication() {
+        use crate::schemas::project::ResolvableConfig;
         use crate::schemas::project::configs::config_merge::Packages;
-        use crate::schemas::project::dbt_project::ResolvableConfig;
         use crate::schemas::serde::StringOrArrayOfStrings;
 
         let parent = ModelConfig {
@@ -3294,7 +3289,7 @@ __additional_properties__: {}
     mod lake_compute_defaults {
         use super::ModelConfig;
         use crate::schemas::common::DbtMaterialization;
-        use crate::schemas::project::dbt_project::ResolvableConfig;
+        use crate::schemas::project::ResolvableConfig;
         use dbt_adapter_core::AdapterType;
         use dbt_common::io_args::StaticAnalysisKind;
 

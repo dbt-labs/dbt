@@ -29,38 +29,37 @@ use crate::schemas::common::{
 use crate::schemas::dbt_catalogs::TableFormat;
 use crate::schemas::dbt_column::{DbtColumnRef, deserialize_dbt_columns, serialize_dbt_columns};
 use crate::schemas::manifest::GrantAccessToTarget;
-use crate::schemas::project::configs::common::log_state_mod_diff;
-use crate::schemas::project::configs::common::{
-    LazyWarehouseSpecificNodeConfig, grants_equal, tags_eq_vec,
-};
+use crate::schemas::project::configs::config_eq::log_state_mod_diff;
+use crate::schemas::project::configs::config_eq::{grants_equal, tags_eq_vec};
+use crate::schemas::project::configs::warehouse_config::LazyWarehouseSpecificNodeConfig;
 use crate::schemas::project::{TblProperties, WarehouseSpecificNodeConfig, same_warehouse_config};
 use crate::schemas::relations::default_dbt_quoting_for;
 use crate::schemas::serde::{PartitionsConfig, QueryTag, StringOrArrayOfStrings};
 use crate::schemas::{
     common::{
         Access, ClusterConfig, DbtChecksum, DbtContract, DbtIncrementalStrategy,
-        DbtMaterialization, Expect, FreshnessDefinition, Given, IncludeExclude, NodeDependsOn,
-        PartitionConfig, ResolvedQuoting, ScheduleConfig, SchemaOrigin, SchemaRefreshInterval,
-        SqlSchemaOrigin, SyncConfig,
+        DbtMaterialization, Expect, FreshnessDefinition, Given, IncludeExclude, ModelConstraint,
+        NodeDependsOn, PartitionConfig, ResolvedQuoting, ScheduleConfig, SchemaOrigin,
+        SchemaRefreshInterval, SqlSchemaOrigin, SyncConfig,
     },
     macros::DbtMacro,
     manifest::common::DbtOwner,
     manifest::semantic_model::NodeRelation,
     manifest::{DbtMetric, DbtSavedQuery, DbtSemanticModel},
     project::{
-        CheckConfig, DataTestConfig, ExposureConfig, FunctionConfig, ModelConfig, SeedConfig,
-        SnapshotConfig, SnapshotMetaColumnNames, SourceConfig, UnitTestConfig,
+        CheckConfig, DataTestConfig, ExposureConfig, FunctionConfig, ModelConfig, ModelFreshness,
+        SeedConfig, SnapshotConfig, SnapshotMetaColumnNames, SourceConfig, UnitTestConfig,
     },
     properties::{
-        FUNCTION_LANGUAGE_JAVASCRIPT, FUNCTION_LANGUAGE_PYTHON, FUNCTION_LANGUAGE_SQL,
-        FunctionArgument, FunctionReturnType, ModelConstraint, ModelFreshness, UnitTestOverrides,
+        ExposureType, FUNCTION_LANGUAGE_JAVASCRIPT, FUNCTION_LANGUAGE_PYTHON,
+        FUNCTION_LANGUAGE_SQL, FunctionArgument, FunctionReturnType, UnitTestOverrides,
     },
     ref_and_source::{
         DbtRef, DbtSourceWrapper, deserialize_dbt_function_refs, serialize_dbt_function_refs,
     },
     serde::StringOrInteger,
 };
-use dbt_yaml::{DbtSchema, Spanned, UntaggedEnumDeserialize};
+use dbt_yaml::{Spanned, UntaggedEnumDeserialize};
 
 #[derive(
     Default, Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize, Deserialize,
@@ -5701,7 +5700,7 @@ pub struct DbtSeedAttr {
     pub delimiter: Option<String>,
     pub root_path: Option<PathBuf>,
     pub catalog_name: Option<String>,
-    pub state: Option<crate::schemas::properties::SeedState>,
+    pub state: Option<crate::schemas::project::SeedState>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -5722,18 +5721,6 @@ pub struct DbtExposure {
     // To be deprecated
     #[serde(rename = "config")]
     pub deprecated_config: ExposureConfig,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq, DbtSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum ExposureType {
-    #[default]
-    Dashboard,
-    Notebook,
-    Analysis,
-    #[serde(rename = "ml")]
-    ML,
-    Application,
 }
 
 #[skip_serializing_none]
@@ -5972,7 +5959,7 @@ pub struct DbtTestAttr {
     pub test_metadata: Option<TestMetadata>,
     pub file_key_name: Option<String>,
     /// dbt State configs (restricted subset), read by the run-cache at run time.
-    pub state: Option<crate::schemas::properties::DataTestState>,
+    pub state: Option<crate::schemas::project::DataTestState>,
     #[serde(skip_serializing, default = "default_introspection")]
     pub introspection: IntrospectionKind,
     /// The original (untruncated) test name, if truncation occurred.
@@ -6042,7 +6029,7 @@ pub struct DbtSnapshotAttr {
     pub schema_origin: SqlSchemaOrigin,
     pub sync: Option<SyncConfig>,
     /// dbt State configs, read by the run-cache at run time.
-    pub state: Option<crate::schemas::properties::ModelState>,
+    pub state: Option<crate::schemas::project::ModelState>,
     // Exposed top-level on the node (like DbtModelAttr) so catalog resolution
     // can classify snapshot targets such as Snowflake-managed Iceberg.
     pub catalog_name: Option<String>,
@@ -7158,7 +7145,7 @@ pub struct DbtModelAttr {
     pub contract: Option<DbtContract>,
     pub incremental_strategy: Option<DbtIncrementalStrategy>,
     pub freshness: Option<ModelFreshness>,
-    pub state: Option<crate::schemas::properties::ModelState>,
+    pub state: Option<crate::schemas::project::ModelState>,
     pub version: Option<StringOrInteger>,
     pub latest_version: Option<StringOrInteger>,
     pub constraints: Vec<ModelConstraint>,
@@ -7258,6 +7245,7 @@ mod tests {
         model_constraint_equal, normalize_description, persist_docs_configs_equal, quoting_equal,
         test_alias_config_equal,
     };
+    use crate::schemas::common::ModelConstraint;
     use crate::schemas::common::{
         Access, FreshnessPeriod, FreshnessRules, Hooks, ModelFreshnessRules, PersistDocsConfig,
     };
@@ -7265,7 +7253,6 @@ mod tests {
     use crate::schemas::dbt_column::DbtColumn;
     use crate::schemas::manifest::{DbtMetric, DbtOperation, DbtSavedQuery};
     use crate::schemas::project::SnapshotMetaColumnNames;
-    use crate::schemas::properties::ModelConstraint;
     use dbt_adapter_core::AdapterType;
     use dbt_common::io_args::StaticAnalysisKind;
     use dbt_common::path::{DbtPath, path_separator_eq};
@@ -9234,7 +9221,7 @@ catalogs:
     fn adapter_attr_from_lazy_config_matches_built_config() {
         use super::AdapterAttr;
         use crate::schemas::project::WarehouseSpecificNodeConfig;
-        use crate::schemas::project::configs::common::LazyWarehouseSpecificNodeConfig;
+        use crate::schemas::project::configs::warehouse_config::LazyWarehouseSpecificNodeConfig;
         use strum::IntoEnumIterator;
 
         let set = WarehouseSpecificNodeConfig {
@@ -9792,7 +9779,7 @@ mod seed_has_same_content_tests {
         use crate::schemas::common::{
             DbtMaterialization, DbtQuoting, Severity, StoreFailuresAs, UpdatesOn,
         };
-        use crate::schemas::properties::DataTestState;
+        use crate::schemas::project::DataTestState;
         use crate::schemas::serde::StringOrArrayOfStrings;
 
         // Each case mutates exactly one config field away from its default so that Stage 2's
