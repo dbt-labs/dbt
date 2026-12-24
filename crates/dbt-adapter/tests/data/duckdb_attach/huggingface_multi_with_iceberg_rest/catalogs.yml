@@ -1,0 +1,18 @@
+# Scenario: Read HF datasets and write to a separate Iceberg REST catalog.
+# Exercises: an HF catalog (read-only source) next to a writable iceberg_rest
+#   catalog (the dbt output target) in one project.
+catalogs:
+  - name: hf_sources
+    type: huggingface
+    table_format: iceberg
+    config:
+      duckdb:
+        repo: "stanfordnlp/imdb-catalog"
+  - name: lakehouse
+    type: iceberg_rest
+    table_format: iceberg
+    config:
+      duckdb:
+        endpoint: "https://polaris.example.com/api/catalog"
+        warehouse: "analytics"
+        secret: polaris_oauth
