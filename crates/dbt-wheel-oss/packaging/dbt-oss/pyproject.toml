@@ -1,0 +1,44 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+# The `dbt-oss` wheel: the shim package and the `dbt` command, and no engine. The
+# open-source engine comes from `dbt-core`, pinned to the same version, so
+# `pip install dbt-oss` and `pip install dbt-core` run the same engine.
+#
+# Pure Python, so unlike the maturin wheels it is built once, not per platform.
+# The release job stamps `version` and the `dbt-core` pin below (both 0.0.0 here) with
+# the release version, and writes README.md (PyPI banner + the root README).
+[project]
+name = "dbt-oss"
+version = "0.0.0"
+description = "Build analytics the way engineers build applications"
+authors = [{ name = "dbt Labs", email = "info@dbtlabs.com" }]
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+dependencies = ["dbt-core==0.0.0"]
+classifiers = [
+  "Programming Language :: Rust",
+  "Development Status :: 3 - Alpha",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: MacOS :: MacOS X",
+  "Operating System :: POSIX :: Linux",
+  "Intended Audience :: Developers",
+  "Topic :: Software Development :: Build Tools",
+]
+
+[project.urls]
+Homepage = "https://getdbt.com"
+Repository = "https://github.com/dbt-labs/dbt-core"
+Issues = "https://github.com/dbt-labs/dbt-core/issues"
+Documentation = "https://docs.getdbt.com"
+
+# Same console script as the other two distributions.
+[project.scripts]
+dbt = "dbt.cli.main:cli"
+
+# The shim is owned by dbt-wheel-oss; ship it from there, not a copy. The wheel
+# must contain exactly the files `dbt-core` and `dbt` do (see check_wheel_layout.py).
+[tool.hatch.build.targets.wheel.force-include]
+"../../python/dbt" = "dbt"
