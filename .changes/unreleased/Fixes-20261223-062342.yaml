@@ -1,0 +1,7 @@
+kind: Fixes
+body: Unit tests with empty fixtures on Redshift now render LIMIT 0 instead of WHERE FALSE, matching dbt 1.x, so Redshift no longer treats the fixture columns as constants in window PARTITION BY
+time: 2026-12-23T06:23:42.944584642Z
+custom:
+    author: ksaiharshavinay
+    issue: "17636"
+    project: dbt-core
