@@ -1,0 +1,7 @@
+kind: Fixes
+body: Use the tested model version for this in the unit tests of versioned models
+time: 2026-12-24T12:16:58.5842431+01:00
+custom:
+    author: Korijn
+    issue: "17376"
+    project: dbt-core
