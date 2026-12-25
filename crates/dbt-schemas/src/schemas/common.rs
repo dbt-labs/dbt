@@ -24,8 +24,8 @@ use dbt_schemas_core::dbt_types::RelationType;
 
 use super::relations::base::ComponentName;
 use super::serde::{
-    StringOrArrayOfStrings, bool_or_string_bool, bool_or_string_bool_default, i64_or_string_i64,
-    string_or_array, yaml_11_bool_default,
+    StringOrArrayOfStrings, bool_or_string_bool, bool_or_string_bool_default, string_or_array,
+    yaml_11_bool_default,
 };
 use super::yaml_count::{yaml_non_whole_count, yaml_value_to_i64};
 
