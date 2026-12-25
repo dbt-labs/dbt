@@ -1,0 +1,7 @@
+kind: Fixes
+body: Freshness count values written as whole-number floats such as 2.0 are accepted as integers, and fractional counts now report the bad value instead of a missing count.
+time: 2026-12-20T12:20:38.826092589Z
+custom:
+    author: sreecharan-desu
+    issue: "17292"
+    project: dbt-core

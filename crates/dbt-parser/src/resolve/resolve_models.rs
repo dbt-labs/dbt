@@ -2146,6 +2146,7 @@ mod tests {
             warn_after: Some(FreshnessRules {
                 count: Some(24),
                 period: Some(FreshnessPeriod::hour),
+                invalid_count: None,
             }),
             ..Default::default()
         }
