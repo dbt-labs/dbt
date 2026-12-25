@@ -16,6 +16,7 @@ use dbt_adapter_engine::Options;
 use dbt_adapter_engine::behavior::make_behavior;
 use dbt_adapter_engine::capabilities::ClickHouseCapabilities;
 use dbt_adapter_engine::databricks;
+use dbt_adapter_engine::duckdb::motherduck_attach;
 use dbt_adapter_engine::noop_connection::NoopConnection;
 use dbt_adbc::*;
 use dbt_agate::hashers::IdentityBuildHasher;
@@ -908,6 +909,7 @@ impl AdapterEngine for AdbcEngine {
                 }
             }
             AdapterType::MotherDuck => {
+                motherduck_attach::apply_catalog_attachments(conn.as_mut())?;
                 dbt_auth::DuckDbSettings::from_config(config)
                     .and_then(|settings| settings.apply(conn.as_mut()))
                     .map_err(dbt_adapter_engine::error::auth_error_to_adapter_error)?;
@@ -981,8 +983,10 @@ fn session_fingerprint(
         AdapterType::MotherDuck => {
             let settings = dbt_auth::DuckDbSettings::from_config(config)
                 .map_err(dbt_adapter_engine::error::auth_error_to_adapter_error)?;
+            let attachments = motherduck_attach::catalog_attach_stmts()?;
             let mut hasher = std::hash::DefaultHasher::new();
             std::hash::Hash::hash(&database_fp, &mut hasher);
+            std::hash::Hash::hash(&attachments, &mut hasher);
             std::hash::Hash::hash(&settings, &mut hasher);
             Ok(std::hash::Hasher::finish(&hasher))
         }

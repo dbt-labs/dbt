@@ -10,7 +10,7 @@ use std::collections::btree_map::Iter;
 type YmlValue = dbt_yaml::Value;
 
 use crate::schemas::common::Severity;
-use crate::schemas::project::configs::config_merge::Tags;
+use crate::schemas::project::configs::config_merge::{ReplaceIfNone, Tags};
 use crate::schemas::{
     project::ResolvableConfig,
     serde::{StringOrArrayOfStrings, bool_or_string_bool},
@@ -49,6 +49,8 @@ pub enum SelectionFilterOn {
     One(String),
     Many(Vec<String>),
 }
+
+impl ReplaceIfNone for SelectionFilterOn {}
 
 // NOTE: No #[skip_serializing_none] - we handle None serialization in serialize_with_mode
 #[derive(Deserialize, Serialize, Debug, Clone, DbtSchema, PartialEq)]

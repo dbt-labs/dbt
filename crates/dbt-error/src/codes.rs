@@ -208,6 +208,9 @@ pub enum ErrorCode {
     /// A model or a snapshot has `schema_origin: local` and its YAML does not declare every
     /// column with a `data_type`.
     LocalSchemaNotDeclared = 1174,
+    /// A DuckDB view stored in a Quack database selects from a relation in another database,
+    /// which the Quack server cannot read.
+    QuackViewCrossDatabaseRef = 1175,
 
     // Network/HTTP [1200–1249]
     NetworkError = 1200,

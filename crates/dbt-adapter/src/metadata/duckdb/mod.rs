@@ -585,6 +585,21 @@ pub(crate) fn classify_attach_entry(item: &dbt_yaml::Value) -> Option<(String, &
     Some((alias, format))
 }
 
+/// Whether `database` is the alias of one of the profile's `attach:` entries, in the form
+/// `ATTACH ... AS` renders it.
+pub(crate) fn is_attach_alias(attach: Option<&dbt_yaml::Value>, database: &str) -> bool {
+    let Some(dbt_yaml::Value::Sequence(entries, _)) = attach else {
+        return false;
+    };
+    entries
+        .iter()
+        .filter_map(|entry| match entry {
+            dbt_yaml::Value::Mapping(map, _) => map.get("alias")?.as_str(),
+            _ => None,
+        })
+        .any(|alias| dbt_auth::sanitize_identifier(alias).eq_ignore_ascii_case(database))
+}
+
 /// Whether `get_relation` must skip warming the relation cache with a schema-wide
 /// listing, and use the targeted per-relation probe instead.
 ///

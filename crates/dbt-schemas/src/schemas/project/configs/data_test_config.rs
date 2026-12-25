@@ -17,12 +17,12 @@ use crate::schemas::common::{
     ClusterConfig, DbtMaterialization, DbtQuoting, Schedule, Severity, StoreFailuresAs,
 };
 use crate::schemas::manifest::GrantAccessToTarget;
-use crate::schemas::project::configs::common::{
+use crate::schemas::project::DataTestState;
+use crate::schemas::project::configs::config_merge::{Tags, TblProperties};
+use crate::schemas::project::configs::warehouse_config::{
     LazyWarehouseSpecificNodeConfig, TYPED_ALIAS_KEYS, WarehouseSpecificNodeConfig,
     take_databricks_catalog_alias,
 };
-use crate::schemas::project::configs::config_merge::{Tags, TblProperties};
-use crate::schemas::properties::DataTestState;
 use dbt_proc_macros::DefaultTo;
 use dbt_proc_macros::Resolvable;
 
@@ -1042,8 +1042,8 @@ __warehouse_specific_config__: {}
 
     #[test]
     fn test_data_test_config_state_propagates_via_default_to() {
-        use crate::schemas::project::dbt_project::ResolvableConfig;
-        use crate::schemas::properties::DataTestState;
+        use crate::schemas::project::DataTestState;
+        use crate::schemas::project::ResolvableConfig;
 
         let parent = DataTestConfig {
             state: Some(DataTestState {
@@ -1069,8 +1069,8 @@ __warehouse_specific_config__: {}
     /// the project layer set.
     #[test]
     fn test_data_test_config_state_merges_field_by_field() {
-        use crate::schemas::project::dbt_project::ResolvableConfig;
-        use crate::schemas::properties::DataTestState;
+        use crate::schemas::project::DataTestState;
+        use crate::schemas::project::ResolvableConfig;
 
         let parent = DataTestConfig {
             state: Some(DataTestState {
@@ -1119,7 +1119,7 @@ __warehouse_specific_config__: {}
 
     #[test]
     fn test_data_test_state_type_models_only_two_keys() {
-        use crate::schemas::properties::DataTestState;
+        use crate::schemas::project::DataTestState;
 
         // Verifies the `DataTestState` type shape: only `require_fresh_data_from` and
         // `evaluate_volatile_sql` bind; any other key is silently ignored by serde. This does not
@@ -1199,7 +1199,7 @@ __additional_properties__: {}
 
     #[test]
     fn test_data_test_warehouse_config_default_to() {
-        use crate::schemas::project::dbt_project::ResolvableConfig;
+        use crate::schemas::project::ResolvableConfig;
         use crate::schemas::serde::StringOrInteger;
         use dbt_common::serde_utils::Omissible;
 

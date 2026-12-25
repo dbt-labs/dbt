@@ -31,14 +31,14 @@ use crate::schemas::common::PersistDocsConfig;
 use crate::schemas::common::Schedule;
 use crate::schemas::common::SyncConfig;
 use crate::schemas::manifest::GrantAccessToTarget;
+use crate::schemas::project::ModelState;
 use crate::schemas::project::ResolvableConfig;
 use crate::schemas::project::TypedRecursiveConfig;
-use crate::schemas::project::configs::common::{
+use crate::schemas::project::configs::config_merge::{ReplaceIfNone, Tags, TblProperties};
+use crate::schemas::project::configs::warehouse_config::{
     LazyWarehouseSpecificNodeConfig, TYPED_ALIAS_KEYS, WarehouseSpecificNodeConfig,
     take_databricks_catalog_alias,
 };
-use crate::schemas::project::configs::config_merge::{Tags, TblProperties};
-use crate::schemas::properties::ModelState;
 use crate::schemas::serde::PartitionsConfig;
 use crate::schemas::serde::StringOrArrayOfStrings;
 use crate::schemas::serde::bool_or_string_bool;
@@ -637,6 +637,8 @@ pub struct SnapshotMetaColumnNames {
     pub dbt_is_deleted: Option<String>,
 }
 
+impl ReplaceIfNone for SnapshotMetaColumnNames {}
+
 impl SnapshotMetaColumnNames {
     pub fn new(
         dbt_scd_id: Option<String>,
@@ -1208,8 +1210,8 @@ mod tests {
         assert_catalog_alias_frees_default_warehouse_config,
         assert_warehouse_config_allocates_only_when_set,
     };
+    use crate::schemas::project::{ModelState, StatePreClone};
     use crate::schemas::project::{ResolvableConfig, TypedRecursiveConfig};
-    use crate::schemas::properties::{ModelState, StatePreClone};
 
     #[test]
     fn test_snapshot_query_tags_propagate_through_resolved_config() {
@@ -1429,7 +1431,7 @@ __warehouse_specific_config__: {}
 
     #[test]
     fn test_snapshot_config_state_propagates_via_default_to() {
-        use crate::schemas::project::dbt_project::ResolvableConfig;
+        use crate::schemas::project::ResolvableConfig;
 
         let parent = SnapshotConfig {
             state: Some(ModelState {
@@ -1460,7 +1462,7 @@ __warehouse_specific_config__: {}
     /// the project layer set.
     #[test]
     fn test_snapshot_config_state_merges_field_by_field() {
-        use crate::schemas::project::dbt_project::ResolvableConfig;
+        use crate::schemas::project::ResolvableConfig;
 
         let parent = SnapshotConfig {
             state: Some(ModelState {

@@ -115,9 +115,23 @@ impl<'a> Target<'a> {
                                 .to_owned(),
                         ))
                     }
+                    // Matches dbt-duckdb v1: `database:` may also name an attached
+                    // database by its alias, so a project can run entirely on a
+                    // remote (e.g. Quack) catalog. The alias is not rendered here:
+                    // `ATTACH ... AS <alias>` already registers it.
+                    Some(requested)
+                        if attachments
+                            .aliases
+                            .iter()
+                            .flatten()
+                            .any(|alias| alias.eq_ignore_ascii_case(requested)) =>
+                    {
+                        Ok(Target::Plain { path })
+                    }
                     Some(_) => Err(AuthError::config(format!(
                         "Inconsistency detected between 'path' and 'database' fields in profile; \
-                         the 'database' property must be set to '{derived}' to match the 'path'"
+                         the 'database' property must be set to '{derived}' to match the 'path', \
+                         or to the alias of one of the attached databases"
                     ))),
                 }
             }

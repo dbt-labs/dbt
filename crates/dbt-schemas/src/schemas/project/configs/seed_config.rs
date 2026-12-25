@@ -28,13 +28,13 @@ use crate::schemas::common::PersistDocsConfig;
 use crate::schemas::common::Schedule;
 use crate::schemas::manifest::GrantAccessToTarget;
 use crate::schemas::project::ResolvableConfig;
+use crate::schemas::project::SeedState;
 use crate::schemas::project::TypedRecursiveConfig;
-use crate::schemas::project::configs::common::{
+use crate::schemas::project::configs::config_merge::{Tags, TblProperties};
+use crate::schemas::project::configs::warehouse_config::{
     LazyWarehouseSpecificNodeConfig, TYPED_ALIAS_KEYS, WarehouseSpecificNodeConfig,
     take_databricks_catalog_alias,
 };
-use crate::schemas::project::configs::config_merge::{Tags, TblProperties};
-use crate::schemas::properties::SeedState;
 use crate::schemas::serde::PartitionsConfig;
 use crate::schemas::serde::StringOrArrayOfStrings;
 use crate::schemas::serde::bool_or_string_bool;
@@ -961,11 +961,11 @@ impl crate::schemas::project::configs::warehouse_scope::WarehouseConfigResource 
 #[cfg(test)]
 mod tests {
     use super::{ProjectSeedConfig, SeedConfig};
+    use crate::schemas::project::SeedState;
     use crate::schemas::project::configs::warehouse_config_test_support::{
         assert_catalog_alias_frees_default_warehouse_config,
         assert_warehouse_config_allocates_only_when_set,
     };
-    use crate::schemas::properties::SeedState;
     use dbt_adapter_core::AdapterType;
 
     #[test]
@@ -989,7 +989,7 @@ __additional_properties__: {}
 
     #[test]
     fn test_seed_config_state_merges_field_by_field() {
-        use crate::schemas::project::dbt_project::ResolvableConfig;
+        use crate::schemas::project::ResolvableConfig;
 
         let parent = SeedConfig {
             state: Some(SeedState {

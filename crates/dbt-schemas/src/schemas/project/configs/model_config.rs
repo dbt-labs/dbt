@@ -31,24 +31,27 @@ use crate::schemas::common::SyncConfig;
 use crate::schemas::common::{Access, DbtQuoting, Schedule};
 use crate::schemas::common::{DocsConfig, OnConfigurationChange, OnError};
 use crate::schemas::common::{Hooks, OnSchemaChange, hooks_equal};
+use crate::schemas::common::{ModelConstraint, serde_utils::model_constraints_or_map};
 use crate::schemas::manifest::GrantAccessToTarget;
-use crate::schemas::project::configs::common::log_state_mod_diff;
-use crate::schemas::project::configs::common::{
-    LazyWarehouseSpecificNodeConfig, TYPED_ALIAS_KEYS, WarehouseSpecificNodeConfig, access_eq,
-    docs_eq, grants_equal, meta_eq, omissible_option_eq, same_warehouse_config,
-    take_databricks_catalog_alias,
+use crate::schemas::project::ResolvableConfig;
+use crate::schemas::project::TypedRecursiveConfig;
+use crate::schemas::project::configs::config_eq::log_state_mod_diff;
+use crate::schemas::project::configs::config_eq::{
+    access_eq, docs_eq, grants_equal, meta_eq, omissible_option_eq, same_warehouse_config,
 };
-use crate::schemas::project::configs::config_merge::{Classifiers, Packages, Tags, TblProperties};
-use crate::schemas::project::dbt_project::ResolvableConfig;
-use crate::schemas::project::dbt_project::TypedRecursiveConfig;
-use crate::schemas::properties::model_properties::ModelConstraint;
-use crate::schemas::properties::{ModelFreshness, ModelState};
+use crate::schemas::project::configs::config_merge::{
+    Classifiers, Packages, ReplaceIfNone, Tags, TblProperties,
+};
+use crate::schemas::project::configs::warehouse_config::{
+    DataLakeObjectCategory, LazyWarehouseSpecificNodeConfig, TYPED_ALIAS_KEYS,
+    WarehouseSpecificNodeConfig, take_databricks_catalog_alias,
+};
+use crate::schemas::project::{ModelFreshness, ModelState};
 use crate::schemas::serde::StringOrArrayOfStrings;
 use crate::schemas::serde::{
     IndexesConfig, PrimaryKeyConfig, RefreshableConfig, StringOrInteger, bool_or_string_bool,
     column_types_map, default_type, event_time_or_map_to_string, f64_or_string_f64,
-    hours_to_expiration_or_string_omissible, model_constraints_or_map, string_or_number_to_string,
-    u64_or_string_u64,
+    hours_to_expiration_or_string_omissible, string_or_number_to_string, u64_or_string_u64,
 };
 use dbt_proc_macros::{DefaultTo, Resolvable};
 use dbt_yaml::ShouldBe;
@@ -59,6 +62,35 @@ use dbt_yaml::ShouldBe;
 pub struct LatestVersionPointer {
     pub enabled: Option<bool>,
     pub alias: Option<String>,
+}
+
+impl ReplaceIfNone for LatestVersionPointer {}
+
+/// Snowflake-specific model configs, nested under the `snowflake` key inside `config:` (or
+/// `+snowflake:` under `models:` in `dbt_project.yml`). The most specific level's block replaces a
+/// parent's whole block.
+#[serde_with::skip_serializing_none]
+#[derive(Deserialize, Serialize, Debug, Clone, Default, PartialEq, Eq, DbtSchema)]
+pub struct ModelSnowflakeConfig {
+    /// Custom incremental dynamic tables (`refresh_mode='CUSTOM_INCREMENTAL'`): how each refresh
+    /// applies changes, the table's `REFRESH USING (...)` body.
+    pub refresh_using: Option<SnowflakeRefreshUsingConfig>,
+}
+
+impl ReplaceIfNone for ModelSnowflakeConfig {}
+
+/// `snowflake.refresh_using`. `unique_key` and the merge column lists fall back to the model's
+/// top-level configs of the same name.
+#[serde_with::skip_serializing_none]
+#[derive(Deserialize, Serialize, Debug, Clone, Default, PartialEq, Eq, DbtSchema)]
+pub struct SnowflakeRefreshUsingConfig {
+    pub strategy: Option<String>,
+    pub unique_key: Option<DbtUniqueKey>,
+    pub merge_update_columns: Option<StringOrArrayOfStrings>,
+    pub merge_exclude_columns: Option<StringOrArrayOfStrings>,
+    /// With `merge`: tested against the incoming row (`DBT_INTERNAL_SOURCE`). A matched target row
+    /// it holds for is deleted, and an unmatched incoming row is not inserted.
+    pub delete_condition: Option<String>,
 }
 
 // NOTE: No #[skip_serializing_none] - we handle None serialization in serialize_with_mode
@@ -392,6 +424,8 @@ pub struct ProjectModelConfig {
     pub merge_exclude_columns: Option<StringOrArrayOfStrings>,
     #[serde(rename = "+merge_update_columns")]
     pub merge_update_columns: Option<StringOrArrayOfStrings>,
+    #[serde(rename = "+snowflake")]
+    pub snowflake: Option<ModelSnowflakeConfig>,
     #[serde(
         default,
         rename = "+merge_with_schema_evolution",
@@ -755,18 +789,6 @@ pub struct ProjectModelConfig {
     pub __additional_properties__: BTreeMap<String, ShouldBe<ProjectModelConfig>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, DbtSchema)]
-#[serde(rename_all = "PascalCase")]
-/// See `category` from https://developer.salesforce.com/docs/data/connectapi/references/spec?meta=postDataLakeObject
-pub enum DataLakeObjectCategory {
-    Profile,
-    Engagement,
-    #[serde(rename = "Directory_Table")]
-    DirectoryTable,
-    Insights,
-    Other,
-}
-
 impl TypedRecursiveConfig for ProjectModelConfig {
     fn type_name() -> &'static str {
         "model"
@@ -872,6 +894,7 @@ impl TypedRecursiveConfig for ProjectModelConfig {
             || self.copy_materialization.is_some()
             || self.merge_exclude_columns.is_some()
             || self.merge_update_columns.is_some()
+            || self.snowflake.is_some()
             || self.merge_with_schema_evolution.is_some()
             || self.meta.is_some()
             || self.not_matched_by_source_action.is_some()
@@ -1059,6 +1082,7 @@ pub struct ModelConfig {
     pub concurrent_batches: Option<bool>,
     pub merge_update_columns: Option<StringOrArrayOfStrings>,
     pub merge_exclude_columns: Option<StringOrArrayOfStrings>,
+    pub snowflake: Option<ModelSnowflakeConfig>,
     pub access: Option<Access>,
     pub table_format: Option<String>,
     #[resolved(promote, expect = "static_analysis set by apply_resolve_defaults")]
@@ -1157,6 +1181,7 @@ impl From<ProjectModelConfig> for ModelConfig {
             materialized: config.materialized,
             merge_exclude_columns: config.merge_exclude_columns,
             merge_update_columns: config.merge_update_columns,
+            snowflake: config.snowflake,
             meta: config.meta.0,
             on_configuration_change: config.on_configuration_change,
             on_error: config.on_error,
@@ -1396,6 +1421,7 @@ impl From<ModelConfig> for ProjectModelConfig {
             materialized: config.materialized,
             merge_exclude_columns: config.merge_exclude_columns,
             merge_update_columns: config.merge_update_columns,
+            snowflake: config.snowflake,
             meta: config.meta.into(),
             submission_method: config.submission_method.clone(),
             job_cluster_config: config.job_cluster_config.clone(),
@@ -1748,6 +1774,7 @@ impl ModelConfig {
         let concurrent_batches_eq = self.concurrent_batches == other.concurrent_batches;
         let merge_update_columns_eq = self.merge_update_columns == other.merge_update_columns;
         let merge_exclude_columns_eq = self.merge_exclude_columns == other.merge_exclude_columns;
+        let snowflake_eq = self.snowflake == other.snowflake;
         let access_eq_result = access_eq(&self.access, &other.access); // Custom comparison for access
         let table_format_eq = self.table_format == other.table_format;
         let freshness_eq = self.freshness == other.freshness;
@@ -1801,6 +1828,7 @@ impl ModelConfig {
             && concurrent_batches_eq
             && merge_update_columns_eq
             && merge_exclude_columns_eq
+            && snowflake_eq
             && access_eq_result
             && table_format_eq
             && freshness_eq
@@ -2015,6 +2043,14 @@ impl ModelConfig {
                         Some((
                             format!("{:?}", &self.merge_exclude_columns),
                             format!("{:?}", &other.merge_exclude_columns),
+                        )),
+                    ),
+                    (
+                        "snowflake",
+                        snowflake_eq,
+                        Some((
+                            format!("{:?}", &self.snowflake),
+                            format!("{:?}", &other.snowflake),
                         )),
                     ),
                     (
@@ -2266,19 +2302,20 @@ fn materialized_eq(a: &Option<DbtMaterialization>, b: &Option<DbtMaterialization
 
 #[cfg(test)]
 mod tests {
-    use super::ModelConfig;
+    use super::{ModelConfig, ModelSnowflakeConfig, SnowflakeRefreshUsingConfig};
+    use crate::schemas::common::DbtUniqueKey;
     use crate::schemas::common::{
         ConstraintType, FreshnessPeriod, OnConfigurationChange, UpdatesOn,
     };
     use crate::schemas::manifest::ManifestModelConfig;
+    use crate::schemas::project::ResolvableConfig;
+    use crate::schemas::project::StatePreClone;
     use crate::schemas::project::WarehouseSpecificNodeConfig;
     use crate::schemas::project::configs::model_config::ProjectModelConfig;
     use crate::schemas::project::configs::warehouse_config_test_support::{
         assert_catalog_alias_frees_default_warehouse_config,
         assert_warehouse_config_allocates_only_when_set,
     };
-    use crate::schemas::project::dbt_project::ResolvableConfig;
-    use crate::schemas::properties::StatePreClone;
     use crate::schemas::serde::{AdapterTypeOrArray, RefreshableConfig, StringOrArrayOfStrings};
     use dbt_adapter_core::AdapterType;
 
@@ -2383,7 +2420,7 @@ __additional_properties__: {}
 
     #[test]
     fn test_tblproperties_default_to_clobbers_or_inherits_without_reordering() {
-        use crate::schemas::project::dbt_project::ResolvableConfig;
+        use crate::schemas::project::ResolvableConfig;
 
         let parent: ModelConfig = dbt_yaml::from_str(
             r#"
@@ -2471,6 +2508,102 @@ __additional_properties__: {}
     }
 
     #[test]
+    fn test_project_model_snowflake_refresh_using_parses() {
+        let config: ProjectModelConfig = dbt_yaml::from_str(
+            r#"
++snowflake:
+  refresh_using:
+    strategy: merge
+    unique_key: [warehouse_id, sku]
+    merge_exclude_columns: loaded_at
+    delete_condition: DBT_INTERNAL_SOURCE.is_deleted
+__additional_properties__: {}
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.snowflake,
+            Some(ModelSnowflakeConfig {
+                refresh_using: Some(SnowflakeRefreshUsingConfig {
+                    strategy: Some("merge".to_string()),
+                    unique_key: Some(DbtUniqueKey::Multiple(vec![
+                        "warehouse_id".to_string(),
+                        "sku".to_string(),
+                    ])),
+                    merge_update_columns: None,
+                    merge_exclude_columns: Some(StringOrArrayOfStrings::String(
+                        "loaded_at".to_string()
+                    )),
+                    delete_condition: Some("DBT_INTERNAL_SOURCE.is_deleted".to_string()),
+                }),
+            })
+        );
+    }
+
+    /// The most specific `snowflake` block replaces the parent's whole block.
+    #[test]
+    fn test_snowflake_block_replaces_the_parent_block() {
+        let block = |strategy: Option<&str>, unique_key: Option<&str>| {
+            Some(ModelSnowflakeConfig {
+                refresh_using: Some(SnowflakeRefreshUsingConfig {
+                    strategy: strategy.map(str::to_string),
+                    unique_key: unique_key.map(|k| DbtUniqueKey::Single(k.to_string())),
+                    ..Default::default()
+                }),
+            })
+        };
+        let parent = ModelConfig {
+            snowflake: block(Some("merge"), None),
+            ..Default::default()
+        };
+
+        let mut inherited = ModelConfig::default();
+        inherited.default_to(&parent);
+        assert_eq!(inherited.snowflake, block(Some("merge"), None));
+
+        let mut overridden = ModelConfig {
+            snowflake: block(None, Some("id")),
+            ..Default::default()
+        };
+        overridden.default_to(&parent);
+        assert_eq!(overridden.snowflake, block(None, Some("id")));
+    }
+
+    /// `snowflake: {}` on a model drops a block inherited from a folder.
+    #[test]
+    fn test_empty_snowflake_block_drops_the_inherited_refresh_using() {
+        let parent = ModelConfig {
+            snowflake: Some(ModelSnowflakeConfig {
+                refresh_using: Some(SnowflakeRefreshUsingConfig {
+                    strategy: Some("merge".to_string()),
+                    ..Default::default()
+                }),
+            }),
+            ..Default::default()
+        };
+        let project: ProjectModelConfig =
+            dbt_yaml::from_str("+snowflake: {}\n__additional_properties__: {}\n").unwrap();
+        let mut child = ModelConfig::from(project);
+        child.default_to(&parent);
+        assert_eq!(child.snowflake, Some(ModelSnowflakeConfig::default()));
+    }
+
+    #[test]
+    fn test_snowflake_refresh_using_change_is_a_config_change() {
+        let config = |strategy: &str| ModelConfig {
+            snowflake: Some(ModelSnowflakeConfig {
+                refresh_using: Some(SnowflakeRefreshUsingConfig {
+                    strategy: Some(strategy.to_string()),
+                    ..Default::default()
+                }),
+            }),
+            ..Default::default()
+        };
+        assert!(config("merge").same_config(&config("merge")));
+        assert!(!config("merge").same_config(&config("append")));
+    }
+
+    #[test]
     fn test_skip_optimize_inherits_from_parent_model_config() {
         let parent = ModelConfig {
             __warehouse_specific_config__: WarehouseSpecificNodeConfig {
@@ -2532,8 +2665,8 @@ __additional_properties__: {}
 
     #[test]
     fn test_classifiers_merge_in_default_to() {
+        use crate::schemas::project::ResolvableConfig;
         use crate::schemas::project::configs::config_merge::Classifiers;
-        use crate::schemas::project::dbt_project::ResolvableConfig;
         use crate::schemas::serde::StringOrArrayOfStrings;
 
         let parent = ModelConfig {
@@ -2566,8 +2699,8 @@ __additional_properties__: {}
 
     #[test]
     fn test_classifiers_none_child_inherits_parent() {
+        use crate::schemas::project::ResolvableConfig;
         use crate::schemas::project::configs::config_merge::Classifiers;
-        use crate::schemas::project::dbt_project::ResolvableConfig;
         use crate::schemas::serde::StringOrArrayOfStrings;
 
         let parent = ModelConfig {
@@ -2641,7 +2774,7 @@ __warehouse_specific_config__: {}
     #[test]
     fn test_model_config_state_merges_field_by_field() {
         use crate::schemas::common::ModelFreshnessRules;
-        use crate::schemas::properties::ModelState;
+        use crate::schemas::project::ModelState;
 
         let parent = ModelConfig {
             state: Some(ModelState {
@@ -2928,8 +3061,8 @@ __additional_properties__: {}
 
     #[test]
     fn test_packages_append() {
+        use crate::schemas::project::ResolvableConfig;
         use crate::schemas::project::configs::config_merge::Packages;
-        use crate::schemas::project::dbt_project::ResolvableConfig;
         use crate::schemas::serde::StringOrArrayOfStrings;
 
         let parent = ModelConfig {
@@ -2962,8 +3095,8 @@ __additional_properties__: {}
 
     #[test]
     fn test_packages_append_with_string_variant() {
+        use crate::schemas::project::ResolvableConfig;
         use crate::schemas::project::configs::config_merge::Packages;
-        use crate::schemas::project::dbt_project::ResolvableConfig;
         use crate::schemas::serde::StringOrArrayOfStrings;
 
         let parent = ModelConfig {
@@ -2992,8 +3125,8 @@ __additional_properties__: {}
 
     #[test]
     fn test_packages_none_child_inherits_parent() {
+        use crate::schemas::project::ResolvableConfig;
         use crate::schemas::project::configs::config_merge::Packages;
-        use crate::schemas::project::dbt_project::ResolvableConfig;
         use crate::schemas::serde::StringOrArrayOfStrings;
 
         let parent = ModelConfig {
@@ -3021,8 +3154,8 @@ __additional_properties__: {}
 
     #[test]
     fn test_packages_no_deduplication() {
+        use crate::schemas::project::ResolvableConfig;
         use crate::schemas::project::configs::config_merge::Packages;
-        use crate::schemas::project::dbt_project::ResolvableConfig;
         use crate::schemas::serde::StringOrArrayOfStrings;
 
         let parent = ModelConfig {
@@ -3300,7 +3433,7 @@ __additional_properties__: {}
     mod lake_compute_defaults {
         use super::ModelConfig;
         use crate::schemas::common::DbtMaterialization;
-        use crate::schemas::project::dbt_project::ResolvableConfig;
+        use crate::schemas::project::ResolvableConfig;
         use dbt_adapter_core::AdapterType;
         use dbt_common::io_args::StaticAnalysisKind;
 

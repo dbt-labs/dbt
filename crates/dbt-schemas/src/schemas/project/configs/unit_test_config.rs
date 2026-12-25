@@ -17,9 +17,9 @@ use crate::schemas::{
     project::{
         ResolvableConfig, TypedRecursiveConfig,
         configs::{
-            common::{LazyWarehouseSpecificNodeConfig, WarehouseSpecificNodeConfig},
             config_keys::ConfigKeys,
             config_merge::{Tags, TblProperties},
+            warehouse_config::{LazyWarehouseSpecificNodeConfig, WarehouseSpecificNodeConfig},
         },
     },
     serde::{

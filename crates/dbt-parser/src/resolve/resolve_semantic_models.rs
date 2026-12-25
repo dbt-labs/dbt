@@ -17,7 +17,8 @@ use dbt_common::tracing::dbt_emit::{emit_error_log_message, emit_warn_log_messag
 use dbt_common::{ErrorCode, FsResult};
 use dbt_jinja_utils::jinja_environment::JinjaEnv;
 use dbt_jinja_utils::utils::dependency_package_name_from_ctx;
-use dbt_schemas::schemas::common::{DbtChecksum, Dimension, DimensionTypeParams, NodeDependsOn};
+use dbt_schemas::schemas::common::semantic_layer::SemanticLayerElementConfig;
+use dbt_schemas::schemas::common::{DbtChecksum, NodeDependsOn};
 use dbt_schemas::schemas::dbt_column::{
     ColumnPropertiesDimension, ColumnPropertiesDimensionConfig, Entity, EntityConfig,
 };
@@ -26,12 +27,12 @@ use dbt_schemas::schemas::manifest::semantic_model::{
     DbtSemanticModel, DbtSemanticModelAttr, NodeRelation, SemanticEntity, SemanticMeasure,
     SemanticModelDefaults,
 };
+use dbt_schemas::schemas::manifest::semantic_model::{Dimension, DimensionTypeParams};
 use dbt_schemas::schemas::project::SemanticModelConfig;
 use dbt_schemas::schemas::project::Tags;
 use dbt_schemas::schemas::properties::ModelProperties;
 use dbt_schemas::schemas::properties::metrics_properties::{AggregationType, PercentileType};
 use dbt_schemas::schemas::ref_and_source::DbtRef;
-use dbt_schemas::schemas::semantic_layer::semantic_manifest::SemanticLayerElementConfig;
 use dbt_schemas::schemas::{
     CommonAttributes, DbtModel, InternalDbtNodeAttributes, NodeBaseAttributes,
 };
