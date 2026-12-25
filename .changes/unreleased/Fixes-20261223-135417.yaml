@@ -1,0 +1,7 @@
+kind: Fixes
+body: Keep the `indirect_selection` and `exclude` of a YAML selector when it is referenced with the `selector:` method, instead of selecting the tests it leaves out
+time: 2026-12-23T13:54:17.7168+08:00
+custom:
+    author: jnhyperion
+    issue: "17637"
+    project: dbt-core
