@@ -1,0 +1,23 @@
+version: 2
+
+seeds:
+  - name: mixed_dtypes
+    description: Mixed data types test with an implicit schema
+  - name: mixed_dtypes_w_schema
+    config:
+      column_types:
+        id: INTEGER
+        first_name: TEXT
+        last_name: VARCHAR(50)
+        created_at: TIMESTAMP
+        birth_date: DATE
+        is_cool: BOOLEAN
+        net_worth: NUMERIC(12,2)
+        num_employees: INTEGER
+        revenue: FLOAT8
+        discount_pct: SMALLINT
+        score: REAL
+  - name: timestamps
+    config:
+      column_types:
+        timestamp_without_timezone: TIMESTAMP

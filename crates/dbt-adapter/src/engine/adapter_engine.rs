@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use adbc_core::options::{OptionStatement, OptionValue};
@@ -10,13 +10,13 @@ use minijinja::State;
 use tracy_client::span;
 
 use dbt_adapter_engine::Options;
-use dbt_adapter_engine::clickhouse::ClickHouseCapabilities;
+use dbt_adapter_engine::capabilities::ClickHouseCapabilities;
 use dbt_adapter_engine::concat_batches::concat_batches_safely;
 use dbt_adapter_engine::databricks::query_tags::QueryTags;
 use dbt_adapter_engine::record_batch::RecordBatchExt;
 use dbt_adapter_engine::sidecar_client::SidecarClient;
 use dbt_adbc::bigquery::QUERY_LABELS;
-use dbt_adbc::{Backend, Connection, QueryCtx, Statement};
+use dbt_adbc::{Backend, Connection, QueryCtx};
 use dbt_auth::AdapterConfig;
 use dbt_common::behavior_flags::Behavior;
 use dbt_common::cancellation::CancellationToken;
@@ -34,12 +34,12 @@ use crate::AdapterType;
 use crate::cache::RelationCache;
 use crate::engine::query_comment::QueryCommentConfig;
 use crate::engine::retry::QueryRetryPolicy;
-use crate::errors::adbc_error_to_adapter_error;
 use crate::record_batch::{ROWS_AFFECTED_META, SchemaExt};
 use crate::sql::normalize::strip_sql_comments;
 use crate::sql_types::TypeOps;
 use crate::statement::*;
 use crate::stmt_splitter::StmtSplitter;
+use dbt_adapter_engine::error::adbc_error_to_adapter_error;
 
 /// Normalize result column names for Snowflake commands whose output schema is
 /// defined as lowercase.
@@ -126,30 +126,6 @@ pub trait AdapterEngine: Send + Sync {
         config: &AdapterConfig,
     ) -> AdapterResult<Box<dyn Connection>>;
 
-    fn has_query_cache(&self) -> bool {
-        false
-    }
-
-    fn new_query_cache_statement(
-        &self,
-        _stmt: Box<dyn Statement>,
-    ) -> AdapterResult<Box<dyn Statement>> {
-        Err(AdapterError::new(
-            AdapterErrorKind::NotSupported,
-            "Query cache not supported",
-        ))
-    }
-
-    fn set_query_cache_reverse_deps(
-        &self,
-        _deps: BTreeMap<String, BTreeSet<String>>,
-    ) -> AdapterResult<()> {
-        Err(AdapterError::new(
-            AdapterErrorKind::NotSupported,
-            "Query cache not supported",
-        ))
-    }
-
     /// Execute the given SQL query or statement with options.
     ///
     /// The default implementation uses ADBC to execute queries. Engines that
@@ -207,16 +183,12 @@ pub trait AdapterEngine: Send + Sync {
     /// The connection pool uses this to reuse a connection only among engines
     /// with an identical connection configuration. Override this in engines
     /// that create real connections so different configurations are not reused.
-    fn fingerprint(&self) -> u64 {
-        0
-    }
+    fn fingerprint(&self) -> u64;
 
     /// Fingerprints the connection `config` would open, without opening one.
     /// The pool reuses a connection only when this matches the connection's
     /// own fingerprint; a mismatch forces a new connection.
-    fn fingerprint_for_config(&self, _config: &AdapterConfig) -> AdapterResult<u64> {
-        Ok(self.fingerprint())
-    }
+    fn fingerprint_for_config(&self, _config: &AdapterConfig) -> AdapterResult<u64>;
 
     /// Pushes a fresh platform credential into this engine's configured
     /// databases once the current one is close to expiry. Called at every
@@ -345,21 +317,10 @@ pub(crate) fn adbc_execute_with_options(
 
     type ExecuteOutput = (Arc<Schema>, Vec<RecordBatch>, Option<i64>);
     // Make a statement that is ready to execute.
-    let new_statement = |conn: &'_ mut dyn Connection| -> Result<
-        TrackedStatement,
-        Cancellable<adbc_core::error::Error>,
-    > {
-        let mut stmt = if engine.has_query_cache() {
-            let stmt = conn.new_statement()?;
-            engine.new_query_cache_statement(stmt).map_err(|e| {
-                Cancellable::Error(adbc_core::error::Error::with_message_and_status(
-                    e.message(),
-                    adbc_core::error::Status::Internal,
-                ))
-            })?
-        } else {
-            conn.new_statement()?
-        };
+    let new_statement = |conn: &'_ mut dyn Connection,
+                         retry_options: &[(String, OptionValue)]|
+     -> Result<TrackedStatement, Cancellable<adbc_core::error::Error>> {
+        let mut stmt = conn.new_statement()?;
         if let Some(node_id) = ctx.node_id() {
             stmt.set_option(
                 OptionStatement::Other(DBT_NODE_ID.to_string()),
@@ -412,6 +373,7 @@ pub(crate) fn adbc_execute_with_options(
         }
         options
             .iter()
+            .chain(retry_options)
             .cloned()
             .try_for_each(|(key, value)| stmt.set_option(OptionStatement::Other(key), value))?;
         stmt.set_sql_query(sql.as_ref())?;
@@ -611,20 +573,20 @@ pub(crate) fn adbc_execute_with_options(
     // (`RedshiftConnectionManager.execute`). That drops the transaction's earlier statements
     // without telling the user. Fusion fails the node instead. Decide whether to match v1, or
     // to retry the whole node.
-    let do_execute = |conn: &'_ mut dyn Connection| {
-        let mut stmt = new_statement(conn)?;
+    let do_execute = |conn: &'_ mut dyn Connection, retry_options: &[(String, OptionValue)]| {
+        let mut stmt = new_statement(conn, retry_options)?;
         execute_statement(&mut stmt)
     };
     let query_retry_policy = engine.query_retry_policy();
     let do_execute_result = if crate::connection::open_transaction().is_some() {
-        do_execute(&mut *conn)
+        do_execute(&mut *conn, &[])
     } else if query_retry_policy.retries_on_same_statement() {
         // The statement keeps the id of the query that it submitted. A retry on it
         // waits on that query. A new statement would submit the query again.
-        new_statement(conn)
-            .and_then(|mut stmt| query_retry_policy.execute(|| execute_statement(&mut stmt)))
+        new_statement(conn, &[])
+            .and_then(|mut stmt| query_retry_policy.execute(|_| execute_statement(&mut stmt)))
     } else {
-        query_retry_policy.execute(|| do_execute(conn))
+        query_retry_policy.execute(|retry_options| do_execute(conn, retry_options))
     };
     let (schema, batches, rows_affected) = match do_execute_result {
         Ok(res) => res,

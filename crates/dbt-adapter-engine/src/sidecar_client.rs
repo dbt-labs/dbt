@@ -13,7 +13,7 @@ use dbt_adbc::{Connection, QueryCtx};
 use dbt_schemas::schemas::common::ResolvedQuoting;
 use dbt_schemas_core::dbt_types::RelationType;
 
-use crate::errors::AdapterResult;
+use crate::error::AdapterResult;
 
 /// Column information returned by sidecar introspection.
 #[derive(Debug, Clone)]

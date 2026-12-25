@@ -1,6 +1,6 @@
 use crate::schemas::common::DocsConfig;
-use crate::schemas::common::Versions;
 use crate::schemas::manifest::common::DbtOwner;
+use crate::schemas::properties::model_properties::Versions;
 use crate::schemas::serde::{FloatOrString, bool_or_string_bool, string_or_array};
 use dbt_yaml::DbtSchema;
 use dbt_yaml::Spanned;

@@ -788,8 +788,8 @@ impl SqlSanitizer for GrantOrderingSanitizer {
     }
 }
 
-/// Sanitizer that removes SQL line and block comments using the same string-aware
-/// implementation as query-cache key normalization ([`crate::sql::normalize::strip_sql_comments`]).
+/// Sanitizer that removes SQL line and block comments with the string-aware
+/// [`crate::sql::normalize::strip_sql_comments`].
 ///
 /// Executed SQL often includes non-semantic `--` / `/* */` diagnostics (e.g. frozen state
 /// timestamps) that differ between recording and replay without changing executable SQL.

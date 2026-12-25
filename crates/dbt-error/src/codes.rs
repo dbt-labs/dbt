@@ -208,6 +208,9 @@ pub enum ErrorCode {
     /// A model or a snapshot has `schema_origin: local` and its YAML does not declare every
     /// column with a `data_type`.
     LocalSchemaNotDeclared = 1174,
+    /// A DuckDB view stored in a Quack database selects from a relation in another database,
+    /// which the Quack server cannot read.
+    QuackViewCrossDatabaseRef = 1175,
 
     // Network/HTTP [1200–1249]
     NetworkError = 1200,
@@ -256,6 +259,9 @@ pub enum ErrorCode {
     /// The Bridge service failed internally (SQLSTATE `XXR*`).
     BridgeInternal = 1319,
     BigqueryTimeoutSecondsNotEnforced = 1320,
+    /// dbt could not read the database session time zone.
+    SessionTimeZoneUnavailable = 1321,
+    BigqueryJobCreationTimeoutNotEnforced = 1322,
 
     // Execution/runtime [1400–1449]
     PlannerFailed = 1400,

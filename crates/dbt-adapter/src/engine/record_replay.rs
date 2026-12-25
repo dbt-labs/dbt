@@ -5,12 +5,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use arrow_array::RecordBatch;
+use dbt_common::AdapterResult;
 use minijinja::State;
 
 use adbc_record_replay::{RecordConnection, RecordingContext, ReplayConnection};
 use dbt_adapter_core::AdapterType;
 use dbt_adapter_engine::Options;
-use dbt_adapter_engine::clickhouse::ClickHouseCapabilities;
+use dbt_adapter_engine::capabilities::ClickHouseCapabilities;
 use dbt_adbc::{Backend, Connection, QueryCtx};
 use dbt_auth::AdapterConfig;
 use dbt_common::behavior_flags::Behavior;
@@ -22,10 +23,12 @@ use dbt_telemetry::AdapterConnectionOpen;
 use crate::cache::RelationCache;
 use crate::engine::adapter_engine::AdapterEngine;
 use crate::engine::adbc::assert_connection_on_pool_worker;
+use crate::engine::connection::{AdapterConnection, set_connection_fingerprint};
 use crate::engine::query_comment::QueryCommentConfig;
 use crate::engine::retry::QueryRetryPolicy;
 use crate::sql_types::TypeOps;
 use crate::stmt_splitter::StmtSplitter;
+use dbt_adapter_engine::error::adbc_error_to_adapter_error;
 
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 
@@ -87,6 +90,17 @@ impl RecordReplayEngine {
             generation,
         }
     }
+}
+
+/// Wraps a replayed connection in an [AdapterConnection] tagged with the engine's `generation`,
+/// so the pool reuses it only for this engine. A replayed connection has no auth method.
+fn replay_connection(
+    conn: ReplayConnection,
+    generation: u64,
+) -> AdapterResult<Box<dyn Connection>> {
+    let mut conn: Box<dyn Connection> = Box::new(AdapterConnection::new(Box::new(conn), None));
+    set_connection_fingerprint(conn.as_mut(), generation).map_err(adbc_error_to_adapter_error)?;
+    Ok(conn)
 }
 
 impl AdapterEngine for RecordReplayEngine {
@@ -156,6 +170,10 @@ impl AdapterEngine for RecordReplayEngine {
         self.generation
     }
 
+    fn fingerprint_for_config(&self, _config: &AdapterConfig) -> AdapterResult<u64> {
+        Ok(self.fingerprint())
+    }
+
     fn refresh_platform_credential(&self) {
         if matches!(self.mode, Mode::Record) {
             self.inner.refresh_platform_credential();
@@ -166,7 +184,7 @@ impl AdapterEngine for RecordReplayEngine {
         &self,
         state: Option<&State>,
         node_id: Option<String>,
-    ) -> dbt_common::AdapterResult<Box<dyn Connection>> {
+    ) -> AdapterResult<Box<dyn Connection>> {
         // Same contract as the live engine (`AdbcEngine::new_connection`).
         // Checked here rather than left to the `Mode::Record` delegation below,
         // so replayed runs -- which never reach an inner engine -- catch an
@@ -175,11 +193,8 @@ impl AdapterEngine for RecordReplayEngine {
 
         match self.mode {
             Mode::Replay => {
-                let mut conn = ReplayConnection::new(
-                    self.recordings_path.clone(),
-                    self.config.clone(),
-                    self.generation,
-                );
+                let mut conn =
+                    ReplayConnection::new(self.recordings_path.clone(), self.config.clone());
                 conn.set_recording_context(RecordingContext {
                     node_id,
                     metadata: false,
@@ -194,21 +209,21 @@ impl AdapterEngine for RecordReplayEngine {
                         None,
                     )
                 });
-                Ok(Box::new(conn))
+                replay_connection(conn, self.generation)
             }
             Mode::Record => {
                 let inner = self.inner.new_connection(state, node_id.clone())?;
-                let mut conn = RecordConnection::new(
-                    self.recordings_path.clone(),
-                    inner,
-                    self.config.clone(),
-                    self.generation,
-                );
+                let mut conn =
+                    RecordConnection::new(self.recordings_path.clone(), inner, self.config.clone());
                 conn.set_recording_context(RecordingContext {
                     node_id,
                     metadata: false,
                 });
-                Ok(Box::new(conn))
+                let mut conn: Box<dyn Connection> = Box::new(conn);
+                // RecordConnection passes the option on to the engine's connection.
+                set_connection_fingerprint(conn.as_mut(), self.generation)
+                    .map_err(adbc_error_to_adapter_error)?;
+                Ok(conn)
             }
         }
     }
@@ -216,14 +231,10 @@ impl AdapterEngine for RecordReplayEngine {
     fn new_connection_with_config(
         &self,
         config: &AdapterConfig,
-    ) -> dbt_common::AdapterResult<Box<dyn Connection>> {
+    ) -> AdapterResult<Box<dyn Connection>> {
         match self.mode {
             Mode::Replay => {
-                let conn = ReplayConnection::new(
-                    self.recordings_path.clone(),
-                    self.config.clone(),
-                    self.generation,
-                );
+                let conn = ReplayConnection::new(self.recordings_path.clone(), self.config.clone());
                 emit_trace_event(|| {
                     (
                         AdapterConnectionOpen {
@@ -234,7 +245,7 @@ impl AdapterEngine for RecordReplayEngine {
                         None,
                     )
                 });
-                Ok(Box::new(conn))
+                replay_connection(conn, self.generation)
             }
             Mode::Record => self.inner.new_connection_with_config(config),
         }
@@ -249,7 +260,7 @@ impl AdapterEngine for RecordReplayEngine {
         options: Options,
         fetch: bool,
         token: CancellationToken,
-    ) -> dbt_common::AdapterResult<RecordBatch> {
+    ) -> AdapterResult<RecordBatch> {
         super::adapter_engine::adbc_execute_with_options(
             self, state, ctx, conn, sql, options, fetch, token,
         )

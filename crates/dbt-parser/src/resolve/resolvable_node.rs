@@ -313,6 +313,8 @@ pub struct ResolveCtx<'a> {
     pub(crate) package_quoting: DbtQuoting,
     /// Whether the package defines its semantic layer with the legacy YAML.
     pub(crate) semantic_layer_spec_is_legacy: bool,
+    /// Whether the root project disables the package's semantic models.
+    pub(crate) semantic_models_disabled_by_root: bool,
     /// The typed properties of the models that have a `semantic_model` or `metrics`.
     pub(crate) typed_models_properties: BTreeMap<String, ModelProperties>,
 

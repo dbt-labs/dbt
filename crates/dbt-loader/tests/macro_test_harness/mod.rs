@@ -42,7 +42,9 @@
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use dbt_adapter::Adapter;
@@ -64,10 +66,12 @@ use dbt_schemas::schemas::relations::{
 };
 use dbt_schemas::state::DbtAsset;
 use dbt_schemas_core::dbt_types::RelationType;
-use minijinja::Value;
 use minijinja::dispatch_object::{DispatchObject, THREAD_LOCAL_DEPENDENCIES};
+use minijinja::listener::RenderingEventListener;
 use minijinja::machinery::Span;
 use minijinja::macro_unit::{MacroInfo, MacroUnit};
+use minijinja::value::{Enumerator, Object};
+use minijinja::{State, Value};
 use serde::Serialize;
 
 static TEST_DEPS_LOCK: Mutex<()> = Mutex::new(());
@@ -83,6 +87,67 @@ fn set_thread_local_dependencies(pkgs: impl IntoIterator<Item = impl Into<String
 // ---------------------------------------------------------------------------
 // Public helpers
 // ---------------------------------------------------------------------------
+
+/// A relation for macros that call `relation.is_quack(adapter)`.
+///
+/// `is_quack` only accepts a real [`Adapter`], but the `adapter` global of the harness is a
+/// [`MockJinjaObject`]. This object replaces the mock with the harness's real adapter for that
+/// call, so the real `is_quack` runs. Everything else goes to the relation as is.
+#[derive(Debug)]
+struct RelationWithRealAdapter {
+    relation: Arc<RelationObject>,
+    adapter: Arc<Adapter>,
+}
+
+impl Object for RelationWithRealAdapter {
+    fn is_true(self: &Arc<Self>) -> bool {
+        self.relation.is_true()
+    }
+
+    fn call_method(
+        self: &Arc<Self>,
+        state: &State,
+        name: &str,
+        args: &[Value],
+        listeners: &[Rc<dyn RenderingEventListener>],
+    ) -> Result<Value, minijinja::Error> {
+        if name == "is_quack"
+            && let [arg] = args
+            && arg.downcast_object_ref::<MockJinjaObject>().is_some()
+        {
+            let adapter = Value::from_dyn_object(self.adapter.clone());
+            return self
+                .relation
+                .call_method(state, name, &[adapter], listeners);
+        }
+        self.relation.call_method(state, name, args, listeners)
+    }
+
+    fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
+        self.relation.get_value(key)
+    }
+
+    fn enumerate(self: &Arc<Self>) -> Enumerator {
+        self.relation.enumerate()
+    }
+
+    fn render(self: &Arc<Self>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.relation.render(f)
+    }
+}
+
+/// The Jinja value of `relation`. Only DuckDB macros call `is_quack`.
+fn relation_value(relation: Arc<dyn BaseRelation>, adapter: &Arc<Adapter>) -> Value {
+    let is_duckdb = relation.adapter_type() == AdapterType::DuckDB;
+    let relation = RelationObject::new(relation);
+    if !is_duckdb {
+        return relation.into_value();
+    }
+    Value::from_object(RelationWithRealAdapter {
+        relation: Arc::new(relation),
+        adapter: adapter.clone(),
+    })
+}
 
 /// Create a [`MacroUnit`] for inline test macro definitions.
 pub fn macro_unit(name: &str, sql: &str, path: &str) -> MacroUnit {
@@ -233,6 +298,7 @@ fn load_all_macros_for(adapter_types: &[AdapterType]) -> MacroUnitsWrapper {
 pub struct MacroTestHarness {
     adapter_type: AdapterType,
     root_package: String,
+    adapter: Arc<Adapter>,
     env: JinjaEnv,
     mock: Arc<MockJinjaObject>,
     store_result_calls: Arc<Mutex<Vec<String>>>,
@@ -251,6 +317,7 @@ impl MacroTestHarness {
             stub_functions: false,
             globals: BTreeMap::new(),
             behavior_flags: BTreeMap::new(),
+            adapter_config: dbt_yaml::Mapping::default(),
         }
     }
 
@@ -313,6 +380,11 @@ impl MacroTestHarness {
         )
     }
 
+    /// The Jinja value of `relation`, for a macro that calls `relation.is_quack(adapter)`.
+    pub fn relation_value(&self, relation: Arc<dyn BaseRelation>) -> Value {
+        relation_value(relation, &self.adapter)
+    }
+
     /// Start building a standard materialization context for this adapter.
     ///
     /// Returns a [`MaterializationContextBuilder`] pre-populated with defaults
@@ -324,6 +396,7 @@ impl MacroTestHarness {
     ) -> MaterializationContextBuilder {
         MaterializationContextBuilder {
             adapter_type: self.adapter_type,
+            adapter: self.adapter.clone(),
             root_package: self.root_package.clone(),
             model_alias: model_alias.to_string(),
             database: "TEST_DB".to_string(),
@@ -364,6 +437,7 @@ impl MacroTestHarness {
 /// macro renders.
 pub struct MaterializationContextBuilder {
     adapter_type: AdapterType,
+    adapter: Arc<Adapter>,
     root_package: String,
     model_alias: String,
     database: String,
@@ -439,7 +513,7 @@ impl MaterializationContextBuilder {
             ),
             ("execute".to_string(), Value::from(true)),
             ("config".to_string(), self.config),
-            ("this".to_string(), RelationObject::new(this).into_value()),
+            ("this".to_string(), relation_value(this, &self.adapter)),
         ]);
 
         ctx.extend(self.extras);
@@ -465,9 +539,16 @@ pub struct MacroTestHarnessBuilder {
     stub_functions: bool,
     globals: BTreeMap<String, Value>,
     behavior_flags: BTreeMap<&'static str, bool>,
+    adapter_config: dbt_yaml::Mapping,
 }
 
 impl MacroTestHarnessBuilder {
+    /// Set the profile config of the real adapter, which `relation.is_quack(adapter)` reads.
+    pub fn with_adapter_config(mut self, config: dbt_yaml::Mapping) -> Self {
+        self.adapter_config = config;
+        self
+    }
+
     /// Override the root package name (default: `"test_project"`).
     pub fn with_root_package(mut self, name: impl Into<String>) -> Self {
         self.root_package = name.into();
@@ -587,14 +668,14 @@ impl MacroTestHarnessBuilder {
         let quoting = default_dbt_quoting_for(self.adapter_type);
         let adapter: Arc<Adapter> = Arc::new(Adapter::new_parse_phase_adapter(
             self.adapter_type,
-            dbt_yaml::Mapping::default(),
+            self.adapter_config,
             quoting,
             Arc::new(DefaultTypeOps::new(self.adapter_type)),
             None,
         ));
 
         let builder = JinjaEnvBuilder::new()
-            .with_adapter(adapter)
+            .with_adapter(adapter.clone())
             .with_root_package(self.root_package.clone())
             // Skip the adapter's own dialect: the builder always includes it.
             .with_extra_dialects(dialects.iter().skip(1).cloned().collect())
@@ -655,6 +736,7 @@ impl MacroTestHarnessBuilder {
         Ok(MacroTestHarness {
             adapter_type: self.adapter_type,
             root_package: self.root_package,
+            adapter,
             env,
             mock,
             store_result_calls,

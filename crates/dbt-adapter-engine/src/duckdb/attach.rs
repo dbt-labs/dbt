@@ -16,7 +16,7 @@ use dbt_schemas::schemas::dbt_catalogs::{CatalogSpecView, CatalogType, DbtCatalo
 use dbt_adapter_sql::literal::escape_string_literal;
 
 use super::{CatalogSpecDuckDbExt, DuckDbAttachKind, duckdb_attaches_via};
-use crate::errors::{AdapterError, AdapterErrorKind};
+use crate::error::{AdapterError, AdapterErrorKind};
 
 /// Pure: compose the DuckDB catalog ATTACH statements for a parsed
 /// `DbtCatalogsView`. Returns the statements in emission order, with a

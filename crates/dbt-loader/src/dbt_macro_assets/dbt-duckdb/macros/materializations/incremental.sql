@@ -1,11 +1,14 @@
 {% materialization incremental, adapter="duckdb", supported_languages=['sql', 'python'] -%}
 
   {%- set language = model['language'] -%}
-  -- only create temp tables if using local duckdb, as it is not currently supported for remote databases
-  {# DIVERGENCE: Fusion uses adapter.has_feature("motherduck"); v1 dbt-duckdb exposes
-     adapter.is_motherduck. Gate on dbt_version. #}
+  -- only create temp tables if using local duckdb (not MotherDuck or Quack), as it is not currently supported for remote databases
+  {# DIVERGENCE from dbt-duckdb v1: Fusion uses adapter.has_feature("motherduck"); v1 exposes
+     adapter.is_motherduck. Gate on dbt_version.
+     Also different from v1: a Quack relation (this.is_quack(adapter)) is staged on the
+     server too, because a client-local staging table cannot be read by the DELETE / UPDATE that the
+     strategies run on a Quack server. v1 has this bug: https://github.com/duckdb/dbt-duckdb/issues/866 #}
   {%- if dbt_version.startswith('2.') -%}
-    {%- set temporary = not adapter.has_feature("motherduck") -%}
+    {%- set temporary = not (adapter.has_feature("motherduck") or this.is_quack(adapter)) -%}
   {%- else -%}
     {%- set temporary = not adapter.is_motherduck() -%}
   {%- endif -%}
@@ -45,7 +48,15 @@
         {%- set batch_id = batch_ctx.get('event_time_start') | string | replace('-', '') | replace(':', '') | replace(' ', '_') | replace('+', '') -%}
     {%- endif -%}
     {% set temp_relation = temp_relation.incorporate(path=adapter.get_incremental_staging_path(this, batch_id)) %}
+    {# TODO: https://github.com/duckdb/duckdb-quack/issues/345
+       A Quack server stages in a real table in <alias>.dbt_temp, which needs the schema and is left
+       behind if the run fails. Once that issue is released, stage in <alias>.temp.main instead (the server session's temp catalog): no create_schema, and nothing
+       is left behind. That needs incorporate(quote_policy={'schema': false}) for the schema part and
+       a get_columns_in_relation that resolves the temp catalog. #}
     {% do run_query(create_schema(temp_relation)) %}
+    {#- The staging name is fixed per model and create table has no or replace. A run that failed
+        before the final drop leaves the table behind, so clear it before this run creates it. -#}
+    {% do drop_relation_if_exists(temp_relation) %}
     {# DIVERGENCE: Fusion uses adapter.has_feature("transactions"); v1 dbt-duckdb exposes
        adapter.disable_transactions (note inverted polarity). Gate on dbt_version. #}
     {% if (dbt_version.startswith('2.') and adapter.has_feature("transactions"))

@@ -1,0 +1,23 @@
+model.test.c:
+- sequence: 0
+  type: execute
+  sql: DROP SCHEMA IF EXISTS adapters_postgres_run_query_then_using_agate_table CASCADE
+- sequence: 1
+  type: execute
+  sql: CREATE SCHEMA adapters_postgres_run_query_then_using_agate_table
+- sequence: 2
+  type: execute
+  sql: |-
+    select 1 as col1, 'one' as col2
+    union all
+    select 2 as col1, 'two' as col2
+- sequence: 3
+  type: execute
+  sql: |-
+    select
+    1 as col1
+    
+    union all
+    
+    select
+    2 as col1

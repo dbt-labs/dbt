@@ -17,10 +17,10 @@ use crate::connection::{
     ConnectionGuard, clear_open_transaction, open_transaction, set_open_transaction,
 };
 use crate::engine::{AdapterEngine, Options, execute_query_with_retry};
-use crate::errors::{AdapterError, AdapterErrorKind};
 use crate::query_ctx::node_id_from_state;
 use crate::record_batch::jsonify_column;
 use crate::response::AdapterResponse;
+use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind};
 
 use AdapterType::*;
 

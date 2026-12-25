@@ -4,10 +4,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow_schema::Schema;
-use dbt_adapter::errors::{AdapterError, AdapterErrorKind, AdapterResult, Cancellable};
 use dbt_adapter::relation::create_relation_from_node;
 use dbt_adapter::sql_types::TypeOps;
 use dbt_adapter_core::AdapterType;
+use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind, AdapterResult, Cancellable};
 use dbt_common::ErrorCode;
 use dbt_common::tracing::dbt_emit::{emit_debug_log_message, emit_warn_log_message};
 use dbt_schemas::schemas::common::DbtMaterialization;
@@ -850,7 +850,7 @@ mod tests {
 
     #[test]
     fn schema_fetch_error_separates_cancellation_from_failure() {
-        use dbt_adapter::errors::{AdapterError, AdapterErrorKind};
+        use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind};
         assert_eq!(
             SchemaFetchError::from(Cancellable::Cancelled),
             SchemaFetchError::Cancelled

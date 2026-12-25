@@ -18,7 +18,8 @@ use dbt_tracing::emit::emit_trace_event;
 use minijinja::State;
 
 use crate::AdapterEngine;
-use crate::errors::AdapterError;
+use crate::engine::connection_fingerprint;
+use dbt_adapter_engine::error::AdapterError;
 
 // Thread-local connection.
 //
@@ -141,7 +142,7 @@ fn take_tlocal_connection(
     fingerprint: u64,
 ) -> Option<Box<dyn Connection>> {
     let mut conn = CONNECTION.with(|c| c.take(adapter_type))?;
-    if conn.fingerprint() != fingerprint {
+    if connection_fingerprint(conn.as_ref()) != fingerprint {
         clear_open_transaction_of(adapter_type);
         return None;
     }
@@ -729,32 +730,11 @@ mod tests {
     }
 
     /// A connection tagged with its config fingerprint, like a live one.
-    struct FingerprintedConnection(u64);
-
-    impl Connection for FingerprintedConnection {
-        fn fingerprint(&self) -> u64 {
-            self.0
-        }
-
-        fn set_fingerprint(&mut self, fingerprint: u64) {
-            self.0 = fingerprint;
-        }
-
-        fn new_statement(&mut self) -> adbc_core::error::Result<Box<dyn dbt_adbc::Statement>> {
-            NoopConnection.new_statement()
-        }
-
-        fn cancel(&mut self) -> adbc_core::error::Result<()> {
-            Ok(())
-        }
-
-        fn commit(&mut self) -> adbc_core::error::Result<()> {
-            Ok(())
-        }
-
-        fn rollback(&mut self) -> adbc_core::error::Result<()> {
-            Ok(())
-        }
+    fn fingerprinted_connection(fingerprint: u64) -> Box<dyn Connection> {
+        let mut conn: Box<dyn Connection> =
+            Box::new(crate::engine::AdapterConnection::new(make_conn(), None));
+        crate::engine::set_connection_fingerprint(conn.as_mut(), fingerprint).unwrap();
+        conn
     }
 
     fn platform_opts(token: &str) -> Vec<(OptionDatabase, OptionValue)> {
@@ -775,7 +755,7 @@ mod tests {
         CONNECTION.with(|c| {
             c.replace(
                 AdapterType::Snowflake,
-                Some(Box::new(FingerprintedConnection(parked))),
+                Some(fingerprinted_connection(parked)),
             )
         });
 
@@ -799,7 +779,7 @@ mod tests {
             0,
             "parked connection was dropped"
         );
-        assert_eq!(guard.fingerprint(), parked);
+        assert_eq!(connection_fingerprint(guard.as_ref()), parked);
         drop(guard);
         drop_thread_local_connection();
     }
@@ -871,11 +851,11 @@ mod tests {
                 let guard =
                     borrow_tlocal_connection_impl(adapter_type, None, None, fingerprint, |_, _| {
                         opened.borrow_mut().push(adapter_type);
-                        Ok(Box::new(FingerprintedConnection(fingerprint)))
+                        Ok(fingerprinted_connection(fingerprint))
                     })
                     .unwrap();
                 assert_eq!(
-                    guard.fingerprint(),
+                    connection_fingerprint(guard.as_ref()),
                     fingerprint,
                     "{adapter_type:?} got another adapter's connection"
                 );

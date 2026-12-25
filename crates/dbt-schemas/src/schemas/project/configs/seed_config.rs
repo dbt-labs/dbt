@@ -28,13 +28,13 @@ use crate::schemas::common::PersistDocsConfig;
 use crate::schemas::common::Schedule;
 use crate::schemas::manifest::GrantAccessToTarget;
 use crate::schemas::project::ResolvableConfig;
+use crate::schemas::project::SeedState;
 use crate::schemas::project::TypedRecursiveConfig;
-use crate::schemas::project::configs::common::{
+use crate::schemas::project::configs::config_merge::{Tags, TblProperties};
+use crate::schemas::project::configs::warehouse_config::{
     LazyWarehouseSpecificNodeConfig, TYPED_ALIAS_KEYS, WarehouseSpecificNodeConfig,
     take_databricks_catalog_alias,
 };
-use crate::schemas::project::configs::config_merge::{Tags, TblProperties};
-use crate::schemas::properties::SeedState;
 use crate::schemas::serde::PartitionsConfig;
 use crate::schemas::serde::StringOrArrayOfStrings;
 use crate::schemas::serde::bool_or_string_bool;
@@ -341,6 +341,8 @@ pub struct ProjectSeedConfig {
     pub engine: Option<String>,
     #[serde(rename = "+order_by")]
     pub order_by: Option<StringOrArrayOfStrings>,
+    #[serde(rename = "+query_settings")]
+    pub query_settings: Option<BTreeMap<String, YmlValue>>,
     #[serde(
         default,
         rename = "+disable_on_cluster",
@@ -607,6 +609,7 @@ impl From<ProjectSeedConfig> for SeedConfig {
                 intermediate_format: None,
                 storage_uri: None,
                 enable_change_history: config.enable_change_history,
+                copy_materialization: None,
                 file_format: config.file_format,
                 catalog_name: config.catalog_name,
                 location_root: config.location_root,
@@ -664,7 +667,7 @@ impl From<ProjectSeedConfig> for SeedConfig {
                 order_by: config.order_by,
                 ttl: None,
                 settings: None,
-                query_settings: None,
+                query_settings: config.query_settings,
                 projections: None,
                 sharding_key: None,
                 disable_on_cluster: config.disable_on_cluster,
@@ -802,6 +805,7 @@ impl From<SeedConfig> for ProjectSeedConfig {
             // ClickHouse fields
             engine: warehouse_specific.engine,
             order_by: warehouse_specific.order_by,
+            query_settings: warehouse_specific.query_settings,
             disable_on_cluster: warehouse_specific.disable_on_cluster,
             __additional_properties__: BTreeMap::new(),
         }
@@ -899,11 +903,11 @@ impl crate::schemas::project::configs::warehouse_scope::WarehouseConfigResource 
 #[cfg(test)]
 mod tests {
     use super::{ProjectSeedConfig, SeedConfig};
+    use crate::schemas::project::SeedState;
     use crate::schemas::project::configs::warehouse_config_test_support::{
         assert_catalog_alias_frees_default_warehouse_config,
         assert_warehouse_config_allocates_only_when_set,
     };
-    use crate::schemas::properties::SeedState;
     use dbt_adapter_core::AdapterType;
 
     #[test]
@@ -927,7 +931,7 @@ __additional_properties__: {}
 
     #[test]
     fn test_seed_config_state_merges_field_by_field() {
-        use crate::schemas::project::dbt_project::ResolvableConfig;
+        use crate::schemas::project::ResolvableConfig;
 
         let parent = SeedConfig {
             state: Some(SeedState {
@@ -979,6 +983,8 @@ __additional_properties__: {}
             r#"
 +engine: ReplacingMergeTree()
 +order_by: id
++query_settings:
+  max_insert_threads: 1
 +disable_on_cluster: "true"
 __additional_properties__: {}
 "#,
@@ -989,10 +995,12 @@ __additional_properties__: {}
         let wh = &resolved.__warehouse_specific_config__;
         assert_eq!(wh.engine.as_deref(), Some("ReplacingMergeTree()"));
         assert!(wh.order_by.is_some());
+        assert!(wh.query_settings.is_some());
         assert_eq!(wh.disable_on_cluster, Some(true));
 
         let round_trip: ProjectSeedConfig = resolved.into();
         assert_eq!(round_trip.engine.as_deref(), Some("ReplacingMergeTree()"));
+        assert!(round_trip.query_settings.is_some());
         assert_eq!(round_trip.disable_on_cluster, Some(true));
     }
 

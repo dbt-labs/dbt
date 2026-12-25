@@ -34,6 +34,7 @@ mod sqlserver;
 
 pub use duckdb::session_init::{
     Settings as DuckDbSettings, generate_duckdb_init_sql, motherduck_saas_mode_query,
+    sanitize_identifier,
 };
 pub use duckdb::target::Target as DuckDbTarget;
 
@@ -49,7 +50,7 @@ impl AuthWarningPrinter for NoopAuthWarningPrinter {
 
 /// Authorization trait.
 pub trait Auth: Send + Sync {
-    /// Return the XDBC backend this authenticator is for.
+    /// Return the ADBC backend this authenticator is for.
     fn backend(&self) -> Backend;
 
     /// Parse the authentication arguments of `config`.
@@ -61,7 +62,11 @@ pub trait Auth: Send + Sync {
     /// The printer for warnings about the profile.
     fn warning_printer(&self) -> &dyn AuthWarningPrinter;
 
-    /// Configure the XDBC database builder.
+    /// Configure the ADBC database builder: [Auth::parse_auth], then [AuthArgsIR::apply].
+    ///
+    /// Don't override this method. Users of [Auth], such as `AdbcEngine` in dbt-adapter, run
+    /// `parse_auth` and `apply` in their own pipeline and never call it, so an override would
+    /// not reach them. Logic a platform needs here belongs in its `parse_auth` or `apply`.
     fn configure(&self, config: &AdapterConfig) -> Result<database::Builder, AuthError> {
         let auth_args = self.parse_auth(config)?;
         let builder = database::Builder::new(self.backend());

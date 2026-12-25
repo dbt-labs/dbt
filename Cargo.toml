@@ -66,6 +66,7 @@ members = [
 
   "crates/dbt-adapter",
   "crates/dbt-adapter-engine",
+  "crates/dbt-adapter-init",
   "crates/dbt-adapter-sql",
   "crates/dbt-sql-base",
   "crates/dbt-jinja-utils",
@@ -249,6 +250,7 @@ z3 = { version = "0.25.0", features = ["gh-release"] }
 dbt-adapter = { path = "crates/dbt-adapter" }
 dbt-adapter-core = { path = "crates/dbt-adapter-core" }
 dbt-adapter-engine = { path = "crates/dbt-adapter-engine" }
+dbt-adapter-init = { path = "crates/dbt-adapter-init" }
 dbt-adapter-sql = { path = "crates/dbt-adapter-sql" }
 dbt-agate = { path = "crates/dbt-agate" }
 dbt-auth = { path = "crates/dbt-auth" }

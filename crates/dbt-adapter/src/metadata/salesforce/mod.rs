@@ -1,10 +1,10 @@
 use crate::AdapterEngine;
 use crate::adapter::adapter_impl::*;
-use crate::errors::{AdapterResult, AsyncAdapterResult};
 use crate::metadata::*;
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
 use dbt_adapter_core::ExecutionPhase;
+use dbt_adapter_engine::error::{AdapterResult, AsyncAdapterResult};
 use dbt_common::cancellation::CancellationToken;
 use dbt_schemas::schemas::relations::base::{BaseRelation, RelationPattern};
 use minijinja::State;

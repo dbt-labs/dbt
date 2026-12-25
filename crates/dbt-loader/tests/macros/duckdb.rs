@@ -37,6 +37,10 @@ fn build_harness(
     let mut harness = MacroTestHarness::for_adapter(AdapterType::DuckDB)
         .load_all_macros()
         .with_stub_functions()
+        .with_adapter_config(
+            dbt_yaml::from_str("attach: [{path: 'quack:localhost:9494', alias: quack_demo}]")
+                .expect("valid YAML"),
+        )
         .build()
         .expect("harness should build");
 
@@ -797,4 +801,258 @@ mod on_schema_change {
         let target = vec![column("only_target", "VARCHAR")];
         assert_eq!(render_diff(source, target).trim(), "[]");
     }
+}
+
+/// Renders the DuckDB incremental materialization for an existing target in `database`
+/// and returns the harness with the SQL it executed.
+fn render_incremental_for(database: &'static str) -> MacroTestHarness {
+    let harness = build_harness("iceberg_demo", "ducklake_demo");
+    let existing = harness.relation(database, "main", "orders", Some(RelationType::Table));
+    harness.mock().on("get_relation", move |_| {
+        Ok(RelationObject::new(existing.clone()).into_value())
+    });
+    harness.mock().on("has_feature", |_| Ok(Value::from(false)));
+    harness.mock().on("drop_relation", |_| Ok(Value::UNDEFINED));
+    harness
+        .mock()
+        .on("drop_indexes_on_relation", |_| Ok(Value::UNDEFINED));
+    harness.mock().on("get_columns_in_relation", |_| {
+        Ok(Value::from(Vec::<Value>::new()))
+    });
+    harness.mock().on("get_incremental_staging_path", |args| {
+        let database = relation_database(args.first()).unwrap_or_default();
+        Ok(Value::from_serialize(BTreeMap::from([
+            ("database", database),
+            ("schema", "dbt_temp".to_string()),
+            ("identifier", "orders__".to_string()),
+        ])))
+    });
+    harness
+        .mock()
+        .on("generate_unique_temporary_table_suffix", |_| {
+            Ok(Value::from(""))
+        });
+    harness.mock().on("get_incremental_strategy_macro", |_| {
+        Ok(Value::from_function(|_: &[Value]| "select 1 as strategy"))
+    });
+
+    let model = Value::from_serialize(BTreeMap::from([
+        ("alias", Value::from("orders")),
+        ("unique_id", Value::from("model.test_project.orders")),
+        ("language", Value::from("sql")),
+        ("compiled_code", Value::from("select 1 as id")),
+    ]));
+    let config = Arc::new(MockJinjaObject::new());
+    config.on("get", |args| {
+        let key = args.first().and_then(|v| v.as_str());
+        let default = args.get(1).cloned().unwrap_or(Value::UNDEFINED);
+        match key {
+            Some("contract") => Ok(Value::from_serialize(BTreeMap::from([(
+                "enforced".to_string(),
+                Value::from(false),
+            )]))),
+            Some("incremental_strategy") => Ok(Value::from("delete+insert")),
+            Some("unique_key") => Ok(Value::from("id")),
+            Some("on_schema_change") => Ok(Value::from("ignore")),
+            _ => Ok(default),
+        }
+    });
+    config.on("persist_column_docs", |_| Ok(Value::from(false)));
+    config.on("persist_relation_docs", |_| Ok(Value::from(false)));
+    config.set_attr("model", model.clone());
+
+    let ctx = harness
+        .materialization_context("orders", "select 1 as id")
+        .database(database)
+        .schema("main")
+        .relation_type(RelationType::Table)
+        .config(Value::from_dyn_object(config))
+        .with("model", model)
+        .with("dbt_version", Value::from("2.0.0"))
+        .build();
+
+    harness
+        .render("{{ materialization_incremental_duckdb() }}", ctx)
+        .expect("render should succeed");
+    harness
+}
+
+/// The incremental SQL the harness executed, lower-cased with whitespace collapsed.
+fn incremental_sql_for(database: &'static str) -> String {
+    let harness = render_incremental_for(database);
+    let sql = executed_sql(harness.mock()).join("\n").to_lowercase();
+    collapse_whitespace(&sql)
+}
+
+fn collapse_whitespace(sql: &str) -> String {
+    sql.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Positions, in the recorded Jinja calls, of the first `adapter.drop_relation(<staging table>)`
+/// and of the first SQL that creates a table.
+fn staging_drop_and_create_positions(harness: &MacroTestHarness) -> (Option<usize>, Option<usize>) {
+    let calls = harness.mock().observed_calls();
+    let drop = calls.iter().position(|c| {
+        c.method == "drop_relation"
+            && c.args
+                .first()
+                .and_then(|r| r.get_attr("schema").ok())
+                .and_then(|v| v.as_str().map(str::to_string))
+                .as_deref()
+                == Some("dbt_temp")
+    });
+    let create = calls.iter().position(|c| {
+        c.method == "execute"
+            && c.args.first().and_then(|v| v.as_str()).is_some_and(|sql| {
+                collapse_whitespace(&sql.to_lowercase()).contains("create table")
+            })
+    });
+    (drop, create)
+}
+
+#[test]
+fn incremental_clears_a_stale_staging_table_for_quack_targets_only() {
+    let (drop, create) = staging_drop_and_create_positions(&render_incremental_for("quack_demo"));
+    assert!(
+        matches!((drop, create), (Some(d), Some(c)) if d < c),
+        "a Quack target should drop a leftover dbt_temp table before creating it, got drop at \
+         {drop:?}, create at {create:?}"
+    );
+
+    let (drop, _) = staging_drop_and_create_positions(&render_incremental_for("local_demo"));
+    assert!(
+        drop.is_none(),
+        "a local target stages in a temporary table, which has nothing to clear"
+    );
+}
+
+#[test]
+fn incremental_stages_on_the_server_for_quack_targets_only() {
+    let quack = incremental_sql_for("quack_demo");
+    assert!(
+        quack.contains(r#"create table "quack_demo"."dbt_temp"."orders__""#),
+        "a Quack target should stage in <alias>.dbt_temp, got: {quack}"
+    );
+    assert!(
+        !quack.contains("temporary"),
+        "a Quack target must not stage in a client-local temp table, got: {quack}"
+    );
+
+    let local = incremental_sql_for("local_demo");
+    assert!(
+        local.contains("create temporary table"),
+        "a local target keeps the client-local temp table, got: {local}"
+    );
+    assert!(
+        !local.contains("dbt_temp"),
+        "a local target must not stage in dbt_temp, got: {local}"
+    );
+}
+
+fn snapshot_strategy() -> Value {
+    Value::from_serialize(BTreeMap::from([
+        ("hard_deletes", Value::from("ignore")),
+        ("unique_key", Value::from("id")),
+        ("updated_at", Value::from("updated_at")),
+        ("scd_id", Value::from("id")),
+        ("row_changed", Value::from("true")),
+    ]))
+}
+
+fn render_snapshot_staging(target_database: &'static str) -> String {
+    let mut harness = build_harness("iceberg_demo", "ducklake_demo");
+    harness
+        .env_mut()
+        .env
+        .add_global("dbt_version", Value::from("2.0.0"));
+    harness.mock().on("has_feature", |_| Ok(Value::from(false)));
+    harness
+        .mock()
+        .on("generate_unique_temporary_table_suffix", |_| {
+            Ok(Value::from("__dbt_tmp"))
+        });
+    harness.mock().on("get_temp_relation_path", |args| {
+        let database = relation_database(args.first()).unwrap_or_default();
+        Ok(Value::from_serialize(BTreeMap::from([
+            ("database", database),
+            ("schema", "dbt_temp".to_string()),
+            ("identifier", "orders__".to_string()),
+        ])))
+    });
+    harness.mock().on("get_relation", |_| Ok(Value::from(())));
+
+    let target = harness.relation(
+        target_database,
+        "main",
+        "orders_snapshot",
+        Some(RelationType::Table),
+    );
+    let ctx = harness
+        .materialization_context("orders_snapshot", "select 1 as id")
+        .database(target_database)
+        .schema("main")
+        .relation_type(RelationType::Table)
+        .with("strategy", snapshot_strategy())
+        .with("target", harness.relation_value(target))
+        .build();
+
+    harness
+        .render(
+            "{{ build_snapshot_staging_table(strategy, 'select 1 as id', target) }}",
+            ctx,
+        )
+        .expect("render should succeed");
+    let sql = executed_sql(harness.mock()).join("\n").to_lowercase();
+    sql.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn snapshot_stages_on_the_server_for_quack_targets_only() {
+    let quack = render_snapshot_staging("quack_demo");
+    assert!(
+        quack.contains(r#"create schema if not exists "quack_demo"."dbt_temp""#),
+        "a Quack target needs the dbt_temp schema on the server, got: {quack}"
+    );
+    assert!(
+        quack.contains(r#"create table "quack_demo"."dbt_temp"."orders_snapshot__dbt_tmp""#),
+        "a Quack target should stage in <alias>.dbt_temp, got: {quack}"
+    );
+
+    let local = render_snapshot_staging("local_demo");
+    assert!(
+        local.contains("create table \"orders_snapshot__dbt_tmp")
+            && !local.contains("temporary")
+            && !local.contains("dbt_temp")
+            && !local.contains("create schema"),
+        "a local target keeps its client-local staging table (not temporary, not on a server), got: {local}"
+    );
+}
+
+#[test]
+fn current_timestamp_is_not_now() {
+    let harness = build_harness("iceberg_demo", "ducklake_demo");
+    let ctx = harness.materialization_context("orders", "").build();
+    let rendered = harness
+        .render("{{ duckdb__current_timestamp() }}", ctx)
+        .expect("render should succeed");
+    assert_eq!(rendered.trim(), "current_timestamp");
+}
+
+#[test]
+fn valid_to_current_avoids_nullif() {
+    let harness = build_harness("iceberg_demo", "ducklake_demo");
+    let columns = Value::from_serialize(BTreeMap::from([("dbt_valid_to", "dbt_valid_to")]));
+    let ctx = harness
+        .materialization_context("orders", "")
+        .with("strategy", snapshot_strategy())
+        .with("columns", columns)
+        .build();
+    let rendered = harness
+        .render("{{ get_dbt_valid_to_current(strategy, columns) }}", ctx)
+        .expect("render should succeed");
+    let sql = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(
+        sql,
+        "coalesce(case when updated_at = updated_at then null else updated_at end, null) as dbt_valid_to"
+    );
 }

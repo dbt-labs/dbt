@@ -73,7 +73,7 @@ pub fn is_freshness_node(node: &dyn InternalDbtNode) -> bool {
 mod tests {
     use super::*;
     use crate::schemas::common::{FreshnessPeriod, FreshnessRules, ModelFreshnessRules};
-    use crate::schemas::properties::ModelFreshness;
+    use crate::schemas::project::ModelFreshness;
 
     fn sla_rules() -> FreshnessRules {
         FreshnessRules {

@@ -10,9 +10,10 @@
 //! `seen_fqns` deduplicates queue entries. Across calls, the long-lived
 //! `cache` deduplicates work:
 //!
-//! - A key in the cache is not fetched again. Two concurrent calls that both
-//!   miss the cache for the same key may both fetch it; the first lookup
-//!   stored wins, and the other call uses it.
+//! - A key in the cache is not fetched again. A call that misses a key
+//!   another call is fetching waits for that fetch, which may be a batch of
+//!   other keys too. A failed fetch is not cached: a call that waited for it
+//!   fetches its own keys again, and so does a later call.
 //! - Each view's DDL is parsed at most once per cached definition, however
 //!   many calls reach it.
 //! - Parsing a large view can allocate many times the size of its DDL, so at
@@ -23,11 +24,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, OnceLock};
 
 use dbt_adapter::AdapterType;
-use dbt_adapter::errors::{AdapterError, AdapterErrorKind, AdapterResult};
 use dbt_adapter::metadata::{MetadataAdapter, ViewDefinition};
+use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind, AdapterResult};
 use dbt_common::cancellation::{Cancellable, CancellationToken};
 use dbt_common::collections::SccHashMap;
 use dbt_common::sources_extractor::{ExtractedUpstreams, SourcesExtractor};
+use dbt_common::tracing::spawn_traced;
 use dbt_frontend_common::FullyQualifiedName;
 use dbt_frontend_common::table_functions::TableFunctionReference;
 use dbt_schemas::schemas::relations::base::BaseRelation;
@@ -107,8 +109,30 @@ pub struct ViewDefinitionTraverser {
     /// traverser; reused across every `traverse()` call.
     cache: Arc<SccHashMap<String, CachedViewLookup>>,
 
+    /// The running fetch of each key being fetched, so that concurrent calls
+    /// fetch a key once. A fetch removes its keys when it ends.
+    fetches: Arc<SccHashMap<String, FetchFuture>>,
+
     /// Bounds the number of concurrent view parses.
     parse_permits: Arc<Semaphore>,
+}
+
+/// A fetch of a batch of keys. It resolves once their lookups are cached.
+type FetchFuture = Shared<BoxFuture<'static, AdapterResult<()>>>;
+
+/// Removes the keys of a fetch from `fetches` when the fetch ends, however it
+/// ends, so that a later call fetches a key whose fetch failed.
+struct FetchClaims {
+    fetches: Arc<SccHashMap<String, FetchFuture>>,
+    fqns: Vec<String>,
+}
+
+impl Drop for FetchClaims {
+    fn drop(&mut self) {
+        for fqn in &self.fqns {
+            self.fetches.remove_sync(fqn);
+        }
+    }
 }
 
 /// A view definition with its upstream references, parsed on first use.
@@ -162,6 +186,8 @@ enum TaskOutcome {
     Resolved(Vec<(String, CachedViewLookup)>),
     /// The view's upstreams are parsed.
     Parsed(Arc<CachedView>),
+    /// Another call's fetch of these keys failed: fetch them again.
+    Refetch(Vec<String>),
 }
 
 impl ViewDefinitionTraverser {
@@ -174,6 +200,7 @@ impl ViewDefinitionTraverser {
             adapter,
             sources_extractor,
             cache: Arc::new(SccHashMap::default()),
+            fetches: Arc::new(SccHashMap::default()),
             parse_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_VIEW_PARSES)),
         }
     }
@@ -203,9 +230,8 @@ impl ViewDefinitionTraverser {
     /// Terminal status is per call: it is never written to the shared cache.
     ///
     /// Sequential `traverse()` calls reuse the cache, so a view fetched on one
-    /// call is not re-fetched on a later one. Two concurrent calls that race
-    /// on the same uncached key may both fetch; each cached view is parsed
-    /// once.
+    /// call is not re-fetched on a later one. Concurrent calls that miss the
+    /// same key share one fetch of it; each cached view is parsed once.
     pub async fn traverse(
         &self,
         relations: &[Arc<dyn BaseRelation>],
@@ -226,6 +252,7 @@ impl ViewDefinitionTraverser {
             stages: BTreeMap::new(),
             queue: relations.iter().cloned().collect(),
             to_fetch: Vec::new(),
+            to_refetch: Vec::new(),
             inflight: JoinSet::new(),
         };
         traversal.run().await?;
@@ -249,6 +276,8 @@ struct Traversal<'a> {
     queue: VecDeque<Arc<dyn BaseRelation>>,
     /// Cache misses not yet submitted for fetching.
     to_fetch: Vec<Arc<dyn BaseRelation>>,
+    /// Keys whose wait for another call's fetch failed, to fetch again.
+    to_refetch: Vec<Arc<dyn BaseRelation>>,
     inflight: JoinSet<AdapterResult<TaskOutcome>>,
 }
 
@@ -298,6 +327,11 @@ impl Traversal<'_> {
                     }
                 }
                 TaskOutcome::Parsed(view) => self.record_upstreams(&view)?,
+                TaskOutcome::Refetch(fqns) => {
+                    for fqn in fqns {
+                        self.to_refetch.push(Arc::clone(&self.seen_relations[&fqn]));
+                    }
+                }
             }
         }
     }
@@ -402,50 +436,157 @@ impl Traversal<'_> {
         );
     }
 
-    /// Submit one batched fetch for every cache miss.
+    /// Submit one batched fetch for every cache miss that no other call is
+    /// fetching, and wait for the fetches of the others. A key to fetch again
+    /// may wait for another fetch too, but is not fetched again if that one
+    /// fails, so it is retried once.
     fn spawn_fetch(&mut self) {
-        if self.to_fetch.is_empty() {
+        if self.to_fetch.is_empty() && self.to_refetch.is_empty() {
             return;
         }
-        let relations = std::mem::take(&mut self.to_fetch);
+        let traverser = self.traverser;
+        let (claimed_tx, claimed_rx) = tokio::sync::oneshot::channel();
+        let fetch = self.batch_fetch(claimed_rx);
+        let mut claims = FetchClaims {
+            fetches: Arc::clone(&traverser.fetches),
+            fqns: Vec::new(),
+        };
+        let mut relations = Vec::new();
+        // Keys another call is fetching, grouped by its fetch and by whether
+        // to fetch them again if it fails, so they are refetched together.
+        let mut waits: Vec<(FetchFuture, bool, Vec<String>)> = Vec::new();
+        let to_fetch = std::mem::take(&mut self.to_fetch).into_iter();
+        let to_refetch = std::mem::take(&mut self.to_refetch).into_iter();
+        for (rel, refetch_on_error) in to_fetch
+            .map(|rel| (rel, true))
+            .chain(to_refetch.map(|rel| (rel, false)))
+        {
+            let fqn = rel.semantic_fqn();
+            let mut is_new = false;
+            let key_fetch = traverser
+                .fetches
+                .entry_sync(fqn.clone())
+                .or_insert_with(|| {
+                    is_new = true;
+                    fetch.clone()
+                })
+                .get()
+                .clone();
+            if is_new {
+                claims.fqns.push(fqn);
+                relations.push(rel);
+            } else if let Some((_, _, fqns)) = waits.iter_mut().find(|(other, retry, _)| {
+                *retry == refetch_on_error && Shared::ptr_eq(other, &key_fetch)
+            }) {
+                fqns.push(fqn);
+            } else {
+                waits.push((key_fetch, refetch_on_error, vec![fqn]));
+            }
+        }
+        for (key_fetch, refetch_on_error, fqns) in waits {
+            self.spawn_wait(fqns, key_fetch, refetch_on_error);
+        }
+        let fqns = relations.iter().map(|rel| rel.semantic_fqn()).collect();
+        // The fetch waits for this list, so it only fetches these keys.
+        let _ = claimed_tx.send((relations, claims));
+        self.spawn_wait(fqns, fetch, false);
+    }
+
+    /// Fetch the relations received on `claimed`, as a detached task, and
+    /// cache their lookups. It runs to its end even if every call waiting for
+    /// it is dropped, and then releases its keys.
+    fn batch_fetch(
+        &self,
+        claimed: tokio::sync::oneshot::Receiver<(Vec<Arc<dyn BaseRelation>>, FetchClaims)>,
+    ) -> FetchFuture {
         let adapter = Arc::clone(&self.traverser.adapter);
         let cache = Arc::clone(&self.traverser.cache);
         let token = self.token.clone();
+        // In the caller's span, like the fetch before it was shared: the
+        // adapter's query spans need the invocation's root span above them.
+        // If the caller is dropped, its span stays open until the fetch ends.
+        spawn_traced(async move {
+            let Ok((relations, _claims)) = claimed.await else {
+                return Err(AdapterError::new(
+                    AdapterErrorKind::Internal,
+                    "view definition fetch was not started",
+                ));
+            };
+            // A fetch that ended after this call missed the cache may
+            // have cached some of the keys already.
+            let relations: Vec<_> = relations
+                .into_iter()
+                .filter(|rel| !cache.contains_sync(&rel.semantic_fqn()))
+                .collect();
+            if relations.is_empty() {
+                return Ok(());
+            }
+            let view_defs = adapter
+                .fetch_view_definitions(&relations, token)
+                .await
+                .map_err(|cancellable| match cancellable {
+                    Cancellable::Error(e) => e,
+                    Cancellable::Cancelled => {
+                        AdapterError::new(AdapterErrorKind::Cancelled, "fetch cancelled")
+                    }
+                })?;
+            let mut by_fqn: HashMap<String, ViewDefinition> = view_defs
+                .definitions
+                .into_iter()
+                .map(|v| (v.fqn.clone(), v))
+                .collect();
+            for rel in relations {
+                let fqn = rel.semantic_fqn();
+                let lookup = if let Some(view_def) = by_fqn.remove(&fqn) {
+                    CachedViewLookup::View(CachedView::new(view_def))
+                } else if view_defs.unresolvable.contains(&fqn) {
+                    CachedViewLookup::Unresolvable
+                } else {
+                    CachedViewLookup::NotView
+                };
+                // Keep a lookup another call stored first, such as a
+                // compiled definition inserted during the fetch, so a
+                // cached view is never replaced and parsed again.
+                cache.entry_async(fqn).await.or_insert(lookup);
+            }
+            Ok(())
+        })
+        .map(|joined| {
+            joined.unwrap_or_else(|e| {
+                Err(AdapterError::new(
+                    AdapterErrorKind::Internal,
+                    format!("view definition fetch task failed: {e}"),
+                ))
+            })
+        })
+        .boxed()
+        .shared()
+    }
+
+    /// Wait for `fetch`, then resolve `fqns` from the cache. If `fetch` is
+    /// another call's and fails, fetch `fqns` again instead of failing.
+    fn spawn_wait(&mut self, fqns: Vec<String>, fetch: FetchFuture, refetch_on_error: bool) {
+        if fqns.is_empty() {
+            return;
+        }
+        let cache = Arc::clone(&self.traverser.cache);
         self.inflight.spawn(
             async move {
-                let view_defs = adapter
-                    .fetch_view_definitions(&relations, token)
-                    .await
-                    .map_err(|cancellable| match cancellable {
-                        Cancellable::Error(e) => e,
-                        Cancellable::Cancelled => {
-                            AdapterError::new(AdapterErrorKind::Cancelled, "fetch cancelled")
-                        }
-                    })?;
-                let mut by_fqn: HashMap<String, ViewDefinition> = view_defs
-                    .definitions
-                    .into_iter()
-                    .map(|v| (v.fqn.clone(), v))
-                    .collect();
-                let mut resolved = Vec::with_capacity(relations.len());
-                for rel in relations {
-                    let fqn = rel.semantic_fqn();
-                    let lookup = if let Some(view_def) = by_fqn.remove(&fqn) {
-                        CachedViewLookup::View(CachedView::new(view_def))
-                    } else if view_defs.unresolvable.contains(&fqn) {
-                        CachedViewLookup::Unresolvable
-                    } else {
-                        CachedViewLookup::NotView
-                    };
-                    // Keep a lookup another call stored first, such as a
-                    // compiled definition inserted during the fetch, so a
-                    // cached view is never replaced and parsed again.
+                match fetch.await {
+                    Err(_) if refetch_on_error => return Ok(TaskOutcome::Refetch(fqns)),
+                    result => result?,
+                }
+                let mut resolved = Vec::with_capacity(fqns.len());
+                for fqn in fqns {
                     let lookup = cache
-                        .entry_async(fqn.clone())
+                        .read_async(&fqn, |_, lookup| lookup.clone())
                         .await
-                        .or_insert(lookup)
-                        .get()
-                        .clone();
+                        .ok_or_else(|| {
+                            AdapterError::new(
+                                AdapterErrorKind::Internal,
+                                format!("fetched view definition {fqn} is not cached"),
+                            )
+                        })?;
                     resolved.push((fqn, lookup));
                 }
                 Ok(TaskOutcome::Resolved(resolved))
@@ -600,11 +741,11 @@ fn synthetic_relation_from_parts(
 mod tests {
     use super::*;
     use dbt_adapter::AdapterType;
-    use dbt_adapter::errors::AdapterResult;
     use dbt_adapter::metadata::{
         CatalogAndSchema, MetadataAdapter, MetadataFreshness, RelationSchemaPair, RelationVec,
     };
     use dbt_adapter_core::ExecutionPhase;
+    use dbt_adapter_engine::error::AdapterResult;
     use dbt_common::AsyncAdapterResult;
     use dbt_common::cancellation::CancellationToken;
     use dbt_common::sources_extractor::ExtractedUpstreams;
@@ -623,10 +764,12 @@ mod tests {
         graph: HashMap<String, Option<String>>,
         unresolvable: BTreeSet<String>,
         call_counts: Arc<PlMutex<HashMap<String, usize>>>,
+        /// The number of `fetch_view_definitions` calls.
+        batches: Arc<AtomicUsize>,
         latency_ms: u64,
         errors: HashMap<String, String>,
-        /// Fetches of this key wait here until the barrier is full.
-        barrier: Option<(String, Arc<tokio::sync::Barrier>)>,
+        /// Fetches of this key wait until the semaphore is closed.
+        gate: Option<(String, Arc<Semaphore>)>,
     }
 
     impl MockAdapter {
@@ -635,16 +778,18 @@ mod tests {
                 graph,
                 unresolvable: BTreeSet::new(),
                 call_counts: Arc::new(PlMutex::new(HashMap::new())),
+                batches: Arc::new(AtomicUsize::new(0)),
                 latency_ms: 0,
                 errors: HashMap::new(),
-                barrier: None,
+                gate: None,
             }
         }
 
-        /// Hold each fetch of `fqn` until `n` fetches of it are running.
-        fn with_barrier(mut self, fqn: String, n: usize) -> Self {
-            self.barrier = Some((fqn, Arc::new(tokio::sync::Barrier::new(n))));
-            self
+        /// Hold each fetch of `fqn` until the returned gate is closed.
+        fn with_gate(mut self, fqn: String) -> (Self, Arc<Semaphore>) {
+            let gate = Arc::new(Semaphore::new(0));
+            self.gate = Some((fqn, Arc::clone(&gate)));
+            (self, gate)
         }
 
         #[allow(dead_code)]
@@ -736,23 +881,25 @@ mod tests {
         ) -> AsyncAdapterResult<'a, dbt_adapter::metadata::ViewDefinitionFetchResult> {
             let latency = self.latency_ms;
             let counts = Arc::clone(&self.call_counts);
+            let batches = Arc::clone(&self.batches);
             let graph = self.graph.clone();
             let errors = self.errors.clone();
             let unresolvable = self.unresolvable.clone();
             let fqns: Vec<String> = relations.iter().map(|r| r.semantic_fqn()).collect();
-            let barrier = self
-                .barrier
+            let gate = self
+                .gate
                 .as_ref()
                 .filter(|(fqn, _)| fqns.contains(fqn))
-                .map(|(_, barrier)| Arc::clone(barrier));
+                .map(|(_, gate)| Arc::clone(gate));
 
             Box::pin(async move {
-                if let Some(barrier) = barrier {
-                    barrier.wait().await;
+                if let Some(gate) = gate {
+                    let _ = gate.acquire().await;
                 }
                 if latency > 0 {
                     tokio::time::sleep(std::time::Duration::from_millis(latency)).await;
                 }
+                batches.fetch_add(1, Ordering::SeqCst);
                 {
                     let mut counts = counts.lock();
                     for fqn in &fqns {
@@ -1082,6 +1229,28 @@ mod tests {
             .expect_err("expected error");
 
         assert!(err.to_string().contains("boom"), "got: {err}");
+    }
+
+    #[dbt_runtime::test]
+    async fn failed_fetch_is_retried_by_a_later_call() {
+        let v1 = rel("V1").semantic_fqn();
+        let mut graph = HashMap::new();
+        graph.insert(v1.clone(), Some("SELECT 1".to_string()));
+        let mock = Arc::new(MockAdapter::new(graph).with_error(v1.clone(), "boom"));
+        let adapter: Arc<dyn MetadataAdapter> = mock.clone();
+        let traverser = ViewDefinitionTraverser::new(adapter, Arc::new(DefaultSourcesExtractor));
+
+        for _ in 0..2 {
+            traverser
+                .traverse(
+                    &[rel("V1")],
+                    &BTreeSet::new(),
+                    CancellationToken::never_cancels(),
+                )
+                .await
+                .expect_err("expected error");
+        }
+        assert_eq!(mock.count_for(&v1), 2, "the failed fetch was not retried");
     }
 
     #[dbt_runtime::test]
@@ -1752,11 +1921,12 @@ mod tests {
     }
 
     #[dbt_runtime::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn each_view_is_parsed_once_across_concurrent_and_later_calls() {
+    async fn each_view_is_fetched_and_parsed_once_across_concurrent_and_later_calls() {
         let (graph, fqns) = chain_graph();
-        // The barrier holds every fetch of V1 until all 8 calls fetch it, so
-        // the calls fetch V1 concurrently; they must still share one parse.
-        let mock = Arc::new(MockAdapter::new(graph).with_barrier(fqns[0].clone(), 8));
+        // The gate holds every fetch of V1 for 100 ms, so all 8 calls miss V1
+        // while it is being fetched; they must share one fetch and one parse.
+        let (mock, gate) = MockAdapter::new(graph).with_gate(fqns[0].clone());
+        let mock = Arc::new(mock);
         let adapter: Arc<dyn MetadataAdapter> = mock.clone();
         let extractor = Arc::new(CountingExtractor::default());
         let traverser = Arc::new(ViewDefinitionTraverser::new(adapter, extractor.clone()));
@@ -1773,6 +1943,9 @@ mod tests {
                     .await
             })
         });
+        let calls: Vec<_> = calls.collect();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        gate.close();
         for result in futures::future::join_all(calls).await {
             assert_eq!(
                 result
@@ -1791,7 +1964,9 @@ mod tests {
             )
             .await
             .expect("traverse");
-        assert_eq!(mock.count_for(&fqns[0]), 8, "V1 fetched by every call");
+        for fqn in &fqns {
+            assert_eq!(mock.count_for(fqn), 1, "{fqn} fetched more than once");
+        }
         assert_eq!(
             extractor.calls.load(Ordering::SeqCst),
             2,
@@ -1928,6 +2103,129 @@ mod tests {
             .expect("traverse");
         assert!(result.view_definitions.contains_key(&v1));
         assert_eq!(extractor.calls.load(Ordering::SeqCst), 1, "V1 parsed again");
+    }
+
+    #[dbt_runtime::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn waiter_fetches_its_keys_when_another_calls_batch_fails() {
+        let v1 = rel("V1").semantic_fqn();
+        let v2 = rel("V2").semantic_fqn();
+        let mut graph = HashMap::new();
+        graph.insert(v1.clone(), Some("SELECT 1".to_string()));
+        graph.insert(v2.clone(), Some("SELECT 2".to_string()));
+        // A fetches [V1, V2], held at the gate, and V1 fails.
+        let (mock, gate) = MockAdapter::new(graph)
+            .with_error(v1.clone(), "boom")
+            .with_latency(100)
+            .with_gate(v2.clone());
+        let mock = Arc::new(mock);
+        let adapter: Arc<dyn MetadataAdapter> = mock.clone();
+        let traverser = Arc::new(ViewDefinitionTraverser::new(
+            adapter,
+            Arc::new(DefaultSourcesExtractor),
+        ));
+
+        let a = spawn_traverse(
+            &traverser,
+            vec![rel("V1"), rel("V2")],
+            CancellationToken::never_cancels(),
+        );
+        // Holders of A's fetch: its map entries for V1 and V2, and each call
+        // waiting for it.
+        let holders = || {
+            traverser
+                .fetches
+                .read_sync(&v2, |_, fetch| fetch.strong_count())
+                .flatten()
+                .unwrap_or(0)
+        };
+        while holders() < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        // B and C need only V2, and wait for A's fetch of it.
+        let waiters: Vec<_> = (0..2)
+            .map(|_| {
+                spawn_traverse(
+                    &traverser,
+                    vec![rel("V2")],
+                    CancellationToken::never_cancels(),
+                )
+            })
+            .collect();
+        // A's entries and wait, plus B's and C's waits.
+        while holders() < 5 {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        gate.close();
+
+        a.await
+            .expect("join")
+            .expect_err("A fetches the failing V1");
+        for waiter in waiters {
+            let result = waiter.await.expect("join").expect("V1 is not needed");
+            assert!(result.view_definitions.contains_key(&v2));
+        }
+        assert_eq!(
+            mock.count_for(&v2),
+            2,
+            "B and C waited for A, then shared one fetch of V2"
+        );
+    }
+
+    #[dbt_runtime::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn waiter_refetches_its_keys_in_one_batch() {
+        let [v1, v2, v3] = ["V1", "V2", "V3"].map(|name| rel(name).semantic_fqn());
+        let graph = [&v1, &v2, &v3]
+            .into_iter()
+            .map(|fqn| (fqn.clone(), Some("SELECT 1".to_string())))
+            .collect();
+        // A fetches [V1, V2, V3], held at the gate, and V1 fails.
+        let (mock, gate) = MockAdapter::new(graph)
+            .with_error(v1.clone(), "boom")
+            .with_gate(v2.clone());
+        let mock = Arc::new(mock);
+        let adapter: Arc<dyn MetadataAdapter> = mock.clone();
+        let traverser = Arc::new(ViewDefinitionTraverser::new(
+            adapter,
+            Arc::new(DefaultSourcesExtractor),
+        ));
+
+        let a = spawn_traverse(
+            &traverser,
+            vec![rel("V1"), rel("V2"), rel("V3")],
+            CancellationToken::never_cancels(),
+        );
+        // Holders of A's fetch: its 3 map entries, A's wait, and B's waits.
+        let holders = || {
+            traverser
+                .fetches
+                .read_sync(&v2, |_, fetch| fetch.strong_count())
+                .flatten()
+                .unwrap_or(0)
+        };
+        // A claims V3 last, so B finds all three claimed.
+        while !traverser.fetches.contains_sync(&v3) || holders() < 4 {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        let b = spawn_traverse(
+            &traverser,
+            vec![rel("V2"), rel("V3")],
+            CancellationToken::never_cancels(),
+        );
+        while holders() < 5 {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        gate.close();
+
+        a.await
+            .expect("join")
+            .expect_err("A fetches the failing V1");
+        let b = b.await.expect("join").expect("V1 is not needed");
+        assert_eq!(b.view_definitions.len(), 2);
+        assert_eq!(
+            mock.batches.load(Ordering::SeqCst),
+            2,
+            "B refetched V2 and V3 in one batch"
+        );
     }
 
     /// Fails every parse, and counts them.

@@ -74,6 +74,8 @@ pub const QUERY_USE_LEGACY_SQL: &str = "adbc.bigquery.sql.query.use_legacy_sql";
 pub const QUERY_DRY_RUN: &str = "adbc.bigquery.sql.query.dry_run"; // bool
 pub const QUERY_CREATE_SESSION: &str = "adbc.bigquery.sql.query.create_session"; // bool
 pub const QUERY_JOB_TIMEOUT: &str = "adbc.bigquery.sql.query.job_timeout"; // i64
+pub const QUERY_JOB_CREATION_TIMEOUT: &str = "adbc.bigquery.sql.query.job_creation_timeout"; // i64
+pub const QUERY_JOB_ID: &str = "adbc.bigquery.sql.query.job_id"; // string
 pub const QUERY_RESERVATION: &str = "bigquery.query.reservation"; // string
 
 pub const QUERY_RESULT_BUFFER_SIZE: &str = "adbc.bigquery.sql.query.result_buffer_size"; // i64
@@ -82,12 +84,15 @@ pub const QUERY_PREFETCH_CONCURRENCY: &str = "adbc.bigquery.sql.query.prefetch_c
 pub const QUERY_LINK_FAILED_JOB: &str = "adbc.bigquery.sql.query.link_failed_job";
 
 pub const ERROR_DETAIL_JOB_ERROR_REASON: &str = "adbc.bigquery.job.error_reason";
+pub const ERROR_DETAIL_JOB_CREATION_TIMEOUT_JOB_ID: &str =
+    "adbc.bigquery.job.creation_timeout_job_id";
 
 // When true, GetObjects at depth Tables lists tables with tables.list only (table
 // name and type) instead of issuing one tables.get per table. Constraints are not
 // returned. Depths that include columns are unaffected.
 pub const GET_OBJECTS_SKIP_TABLE_METADATA: &str = "bigquery.get_objects.skip_table_metadata"; // bool
 pub const GET_OBJECTS_DISABLE_WILDCARDS: &str = "bigquery.get_objects.disable_wildcards"; // bool
+pub const GET_OBJECTS_CONCURRENCY: &str = "bigquery.connection.get_objects.concurrency"; // i64
 
 // values
 pub const DEFAULT_QUERY_RESULT_BUFFER_SIZE: i64 = 200;

@@ -163,7 +163,7 @@ pub fn validate_semantic_model(model_props: &ModelProperties) -> FsResult<Vec<Fs
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dbt_schemas::schemas::common::Versions;
+    use dbt_schemas::schemas::properties::Versions;
     use dbt_schemas::schemas::dbt_column::{ColumnProperties, Granularity};
     use dbt_schemas::schemas::properties::model_properties::{
         ModelPropertiesTimeSpine, TimeSpineCustomGranularity,

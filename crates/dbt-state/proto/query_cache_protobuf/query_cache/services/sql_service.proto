@@ -60,6 +60,7 @@ message SubmitValuesRequest {
   optional bool allow_clones = 23;
   bool is_defer_to_profile = 24;
   bool defer_enabled = 25;
+  optional bool ignore_external_modifications = 26;
 }
 
 message SubmitSQLResponse {

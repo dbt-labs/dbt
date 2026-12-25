@@ -24,9 +24,9 @@ use dbt_schemas_core::dbt_types::RelationType;
 use crate::AdapterEngine;
 use crate::column::Column;
 use crate::connection::ConnectionGuard;
-use crate::errors::{AdapterError, AdapterErrorKind, AdapterResult};
 use crate::metadata::CatalogAndSchema;
 use crate::relation::Relation;
+use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind, AdapterResult};
 
 /// Extracts the value of a `Key: value` line from `SHOW TABLE EXTENDED`'s
 /// `information` column.

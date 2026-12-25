@@ -4,8 +4,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use arrow_schema::Schema;
-use dbt_adapter::errors::AdapterResult;
 use dbt_adapter::sql_types::TypeOps;
+use dbt_adapter_engine::error::AdapterResult;
 
 use crate::metadata_cache::RunCacheMetadataCache;
 use crate::proto::query_cache::table_modified_info::DependencyKind;
@@ -115,8 +115,8 @@ mod tests {
     use super::*;
     use arrow_schema::{DataType, Field, UnionFields, UnionMode};
     use dbt_adapter::AdapterType;
-    use dbt_adapter::errors::{AdapterError, AdapterErrorKind};
     use dbt_adapter::sql_types::DefaultTypeOps;
+    use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind};
 
     fn ops() -> DefaultTypeOps {
         DefaultTypeOps::new(AdapterType::Snowflake)

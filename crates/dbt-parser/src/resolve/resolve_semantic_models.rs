@@ -17,7 +17,8 @@ use dbt_common::tracing::dbt_emit::{emit_error_log_message, emit_warn_log_messag
 use dbt_common::{ErrorCode, FsResult};
 use dbt_jinja_utils::jinja_environment::JinjaEnv;
 use dbt_jinja_utils::utils::dependency_package_name_from_ctx;
-use dbt_schemas::schemas::common::{DbtChecksum, Dimension, DimensionTypeParams, NodeDependsOn};
+use dbt_schemas::schemas::common::semantic_layer::SemanticLayerElementConfig;
+use dbt_schemas::schemas::common::{DbtChecksum, NodeDependsOn};
 use dbt_schemas::schemas::dbt_column::{
     ColumnPropertiesDimension, ColumnPropertiesDimensionConfig, Entity, EntityConfig,
 };
@@ -26,12 +27,12 @@ use dbt_schemas::schemas::manifest::semantic_model::{
     DbtSemanticModel, DbtSemanticModelAttr, NodeRelation, SemanticEntity, SemanticMeasure,
     SemanticModelDefaults,
 };
+use dbt_schemas::schemas::manifest::semantic_model::{Dimension, DimensionTypeParams};
 use dbt_schemas::schemas::project::SemanticModelConfig;
 use dbt_schemas::schemas::project::Tags;
 use dbt_schemas::schemas::properties::ModelProperties;
 use dbt_schemas::schemas::properties::metrics_properties::{AggregationType, PercentileType};
 use dbt_schemas::schemas::ref_and_source::DbtRef;
-use dbt_schemas::schemas::semantic_layer::semantic_manifest::SemanticLayerElementConfig;
 use dbt_schemas::schemas::{
     CommonAttributes, DbtModel, InternalDbtNodeAttributes, NodeBaseAttributes,
 };
@@ -57,11 +58,8 @@ fn semantic_model_properties_config(model_props: &ModelProperties) -> Option<Sem
         })
 }
 
-/// Whether `package` defines its semantic layer with the legacy YAML: one of its properties files
-/// has `semantic_models:` at the top level, and the root project doesn't disable the package's
-/// semantic models. Warns if it does.
-pub(crate) fn uses_legacy_semantic_layer_spec(
-    properties: &PackageProperties,
+/// Whether the root project disables `package`'s semantic models.
+pub(crate) fn semantic_models_disabled_by_root(
     package: &DbtPackage,
     root_package: &DbtPackage,
     root_project_configs: &RootProjectConfigs,
@@ -82,25 +80,29 @@ pub(crate) fn uses_legacy_semantic_layer_spec(
         },
         adapter_type,
     )?;
-    if !properties.has_key("semantic_models") {
-        return Ok(false);
+    Ok(semantic_model_config_resolver
+        .is_disabled_by_root_overlay(std::slice::from_ref(&package.dbt_project.name)))
+}
+
+/// Whether `package` defines its semantic layer with the legacy YAML: one of its properties files
+/// has `semantic_models:` at the top level, and the root project doesn't disable the package's
+/// semantic models. Warns if it does.
+pub(crate) fn uses_legacy_semantic_layer_spec(
+    properties: &PackageProperties,
+    package_name: &str,
+    semantic_models_disabled_by_root: bool,
+) -> bool {
+    if semantic_models_disabled_by_root || !properties.has_key("semantic_models") {
+        return false;
     }
-    // Check whether the root project has explicitly disabled this package's
-    // semantic models. If so, suppress the legacy warning and skip them.
-    let has_enabled_package_semantic_models = !semantic_model_config_resolver
-        .is_disabled_by_root_overlay(std::slice::from_ref(&package.dbt_project.name));
-    if has_enabled_package_semantic_models {
-        // Top level semantic models are not allowed anymore
-        // TODO: edit copy to encourage user to use auto-fix.
-        emit_warn_log_message(
-            ErrorCode::SemanticModelDeprecated,
-            format!(
-                "The package '{}' defines semantic models and metrics using the legacy YAML. Please migrate to the new YAML to use the semantic layer with dbt.",
-                &package.dbt_project.name,
-            ),
-        );
-    }
-    Ok(has_enabled_package_semantic_models)
+    // TODO: edit copy to encourage user to use auto-fix.
+    emit_warn_log_message(
+        ErrorCode::SemanticModelDeprecated,
+        format!(
+            "The package '{package_name}' defines semantic models and metrics using the legacy YAML. Please migrate to the new YAML to use the semantic layer with dbt.",
+        ),
+    );
+    true
 }
 
 /// How a package's semantic models resolve.

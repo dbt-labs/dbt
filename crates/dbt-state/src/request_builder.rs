@@ -61,6 +61,7 @@ pub const SQL_SEMANTIC_EXTRA_KEYS: &[&str] = &[
     "target_lag",
     "refresh_mode",
     "immutable_where",
+    "snowflake",
     "copy_grants",
     "tmp_relation_type",
     // Postgres attributes
@@ -298,6 +299,7 @@ pub struct SubmitValuesRequestInput {
     pub allow_clones: Option<bool>,
     pub is_defer_to_profile: bool,
     pub defer_enabled: bool,
+    pub ignore_external_modifications: Option<bool>,
 }
 
 impl SubmitValuesRequestInput {
@@ -318,6 +320,7 @@ impl SubmitValuesRequestInput {
             allow_clones: self.allow_clones,
             is_defer_to_profile: self.is_defer_to_profile,
             defer_enabled: self.defer_enabled,
+            ignore_external_modifications: self.ignore_external_modifications,
         }
     }
 }
@@ -1012,6 +1015,7 @@ mod tests {
             allow_clones: Some(true),
             is_defer_to_profile: true,
             defer_enabled: true,
+            ignore_external_modifications: Some(false),
         }
         .into_proto();
 
@@ -1123,6 +1127,7 @@ mod tests {
             allow_clones: Some(true),
             is_defer_to_profile: false,
             defer_enabled: true,
+            ignore_external_modifications: Some(false),
         }
         .into_proto();
 

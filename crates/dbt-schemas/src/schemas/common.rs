@@ -1,7 +1,7 @@
 //! Common Definitions for use in serializing and deserializing dbt nodes
 
 use indexmap::IndexMap;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::io::{BufReader, Read};
 use std::path::Path;
 use std::str::FromStr;
@@ -19,17 +19,18 @@ use serde_with::skip_serializing_none;
 use sha2::{Digest, Sha256};
 use strum::{Display, EnumIter, EnumString};
 
-use crate::schemas::dbt_column::{ColumnPropertiesDimensionType, Granularity};
 use crate::schemas::manifest::BigqueryPartitionConfig;
-use crate::schemas::manifest::common::SourceFileMetadata;
-use crate::schemas::semantic_layer::semantic_manifest::SemanticLayerElementConfig;
 use dbt_schemas_core::dbt_types::RelationType;
 
 use super::relations::base::ComponentName;
 use super::serde::{
-    StringOrArrayOfStrings, bool_or_string_bool, bool_or_string_bool_default, yaml_11_bool_default,
+    StringOrArrayOfStrings, bool_or_string_bool, bool_or_string_bool_default, i64_or_string_i64,
+    string_or_array, yaml_11_bool_default,
 };
 use super::yaml_count::{yaml_non_whole_count, yaml_value_to_i64};
+
+pub mod semantic_layer;
+pub mod serde_utils;
 
 /// Where the columns of a source come from, for every node that reads it.
 ///
@@ -1057,6 +1058,34 @@ pub struct Constraint {
     pub warn_unenforced: Option<bool>,
 }
 
+/// Model level contraint
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default, DbtSchema)]
+#[serde(rename_all = "snake_case")]
+pub struct ModelConstraint {
+    #[serde(rename = "type")]
+    pub type_: ConstraintType,
+    pub expression: Option<String>,
+    pub name: Option<String>,
+    // Only ForeignKey constraints accept: a relation input
+    // ref(), source() etc
+    pub to: Option<Spanned<String>>,
+    /// Only ForeignKey constraints accept: a list columns in that table
+    /// containing the corresponding primary or unique key.
+    #[serde(
+        default,
+        deserialize_with = "string_or_array",
+        serialize_with = "crate::schemas::serde::serialize_none_as_empty_vec"
+    )]
+    pub to_columns: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "string_or_array")]
+    pub columns: Option<Vec<String>>,
+    #[serde(default = "crate::schemas::serde::default_true")]
+    pub warn_unsupported: Option<bool>,
+    #[serde(default = "crate::schemas::serde::default_true")]
+    pub warn_unenforced: Option<bool>,
+}
+// todo: consider revising this design: warn_unsupported, warn_unenforced are adapter specific constraint. You don't want to specify them on all models!
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConstraintSupport {
     Enforced,
@@ -1702,33 +1731,12 @@ pub struct HookConfig {
     pub index: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, DbtSchema, PartialEq)]
-pub struct Dimension {
-    pub name: String,
-    #[serde(rename = "type")]
-    pub dimension_type: ColumnPropertiesDimensionType,
-    pub description: Option<String>,
-    pub label: Option<String>,
-    #[serde(default = "default_false")]
-    pub is_partition: bool,
-    pub type_params: Option<DimensionTypeParams>,
-    pub expr: Option<String>,
-    pub metadata: Option<SourceFileMetadata>,
-    pub config: Option<SemanticLayerElementConfig>,
-}
-
 pub fn default_false() -> bool {
     false
 }
 
 pub fn default_true() -> bool {
     true
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, DbtSchema, PartialEq, Eq, Default)]
-pub struct DimensionTypeParams {
-    pub time_granularity: Option<Granularity>,
-    pub validity_params: Option<DimensionValidityParams>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, DbtSchema)]
@@ -1817,42 +1825,6 @@ pub fn normalize_deprecation_date(raw: &str) -> String {
         .unwrap_or_else(|| raw.to_string())
 }
 
-#[skip_serializing_none]
-#[derive(Deserialize, Serialize, Debug, Clone, DbtSchema)]
-pub struct Versions {
-    pub v: YmlValue,
-    pub deprecation_date: Option<String>,
-    pub defined_in: Option<String>,
-    pub description: Option<String>,
-    pub access: Option<String>,
-    pub config: Verbatim<Option<dbt_yaml::Value>>,
-    pub constraints: Option<Vec<crate::schemas::properties::model_properties::ModelConstraint>>,
-    pub data_tests: Option<Vec<crate::schemas::data_tests::DataTests>>,
-    pub tests: Option<Vec<crate::schemas::data_tests::DataTests>>,
-    // NOTE: this doc comment is surfaced as the JSON Schema `description` (editor hover text), so
-    // keep it user-facing. Implementation rationale goes in the plain comment below.
-    /// Columns for this version. Each entry is either a column definition or the single optional
-    /// `include`/`exclude` directive controlling which model-level columns this version inherits.
-    /// When no directive is given, every model-level column is inherited.
-    //
-    // Deliberately a normal field -- neither `skip_deserializing` nor `Verbatim` -- so that
-    // `into_typed_with_jinja` walks it and renders `description: '{{ doc(...) }}'` on a version
-    // column exactly like it does on a model-level column (dbt-labs/fs#13334). Moving it back
-    // into `__additional_properties__` would silently reintroduce that bug.
-    #[serde(default)]
-    pub columns: Option<Vec<crate::schemas::dbt_column::VersionColumnProperties>>,
-    pub __additional_properties__: Verbatim<HashMap<String, YmlValue>>,
-}
-
-impl Versions {
-    pub fn get_version(&self) -> Option<String> {
-        match &self.v {
-            dbt_yaml::Value::String(s, _) => Some(s.to_string()),
-            dbt_yaml::Value::Number(n, _) => Some(n.to_string()),
-            _ => None,
-        }
-    }
-}
 /// Get the semantic names for database, schema, and identifier
 /// This function will parse the database, schema, and identifier
 /// according to the dialect and quoting rules.
@@ -3300,81 +3272,6 @@ period: hour
         );
     }
 
-    // Regression (dbt-labs/fs#13334): `columns:` inside a version block must deserialize into the
-    // typed `Versions::columns` field, NOT into the `Verbatim` `__additional_properties__` bag.
-    // Only the typed field is walked by `into_typed_with_jinja`, which is what renders
-    // `description: '{{ doc(...) }}'` on a version column.
-    #[test]
-    fn test_versions_columns_deserialize_into_typed_field() {
-        let yaml = "v: 2\ncolumns:\n  - name: id\n    description: primary key\n  - include: all\n    exclude:\n      - dropped\n";
-        let value: dbt_yaml::Value = dbt_yaml::from_str(yaml).unwrap();
-        // Use into_typed (the same path as into_typed_with_jinja) so dbt_yaml's
-        // dunder-flatten mechanism is active.
-        let versions: Versions = value
-            .into_typed::<Versions, _, _>(
-                |_, _, _| {},
-                |_| -> Result<
-                    Option<dbt_yaml::Value>,
-                    Box<dyn std::error::Error + 'static + Send + Sync>,
-                > { Ok(None) },
-            )
-            .unwrap();
-
-        assert!(
-            !versions.__additional_properties__.contains_key("columns"),
-            "`columns` must not fall through to the Verbatim __additional_properties__ catch-all; \
-             values there are never Jinja-rendered (fs#13334)"
-        );
-
-        let columns = versions
-            .columns
-            .as_deref()
-            .expect("`columns` must populate the typed Versions::columns field");
-        assert_eq!(columns.len(), 2, "both entries must be preserved");
-        assert_eq!(columns[0].name.as_deref(), Some("id"));
-        assert_eq!(columns[0].description.as_deref(), Some("primary key"));
-        // The include/exclude directive entry has no `name`.
-        assert!(columns[1].name.is_none());
-        assert_eq!(
-            columns[1].exclude.as_deref(),
-            Some(["dropped".to_string()].as_slice())
-        );
-    }
-
-    // Regression: the generated JSON Schema for Versions must expose `columns` as a named
-    // array property so YAML language servers do not reject `columns: [...]` with
-    // "Incorrect type. Expected 'object'".
-    #[test]
-    fn test_versions_schema_has_columns_as_array_property() {
-        use crate::man::deny_additional_properties_in_root;
-        use schemars::r#gen::SchemaSettings;
-
-        let generator = SchemaSettings::draft07().into_generator();
-        let mut root =
-            generator.into_root_schema_for::<crate::schemas::properties::DbtPropertiesFile>();
-        deny_additional_properties_in_root(&mut root);
-
-        let schema_json = serde_json::to_value(&root).unwrap();
-        let versions_def = &schema_json["definitions"]["Versions"];
-        let columns_schema = &versions_def["properties"]["columns"];
-
-        assert!(
-            !columns_schema.is_null(),
-            "`columns` must be a named property in the Versions schema definition"
-        );
-
-        let type_field = &columns_schema["type"];
-        let is_array = type_field == "array"
-            || type_field
-                .as_array()
-                .map(|arr| arr.iter().any(|v| v == "array"))
-                .unwrap_or(false);
-        assert!(
-            is_array,
-            "`columns` property must have type 'array' (got {type_field})"
-        );
-    }
-
     // ---- deprecation_date normalization (dbt-core#14563) ----
 
     #[test]
@@ -3474,5 +3371,140 @@ period: hour
 
         let result: Result<DocsConfig, _> = dbt_yaml::from_str("show: maybe\n");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_model_constraint_columns_as_string() {
+        let yaml = r#"
+type: primary_key
+columns: mart_hashkey_order
+"#;
+        let constraint: ModelConstraint = dbt_yaml::from_str(yaml).unwrap();
+        assert_eq!(
+            constraint.columns,
+            Some(vec!["mart_hashkey_order".to_string()])
+        );
+        assert_eq!(constraint.type_, ConstraintType::PrimaryKey);
+    }
+
+    #[test]
+    fn test_model_constraint_columns_as_string_array() {
+        let yaml = r#"
+type: primary_key
+columns: ["mart_hashkey_order"]
+"#;
+        let constraint: ModelConstraint = dbt_yaml::from_str(yaml).unwrap();
+        assert_eq!(
+            constraint.columns,
+            Some(vec!["mart_hashkey_order".to_string()])
+        );
+        assert_eq!(constraint.type_, ConstraintType::PrimaryKey);
+    }
+
+    #[test]
+    fn test_model_constraint_columns_as_array() {
+        let yaml = r#"
+type: primary_key
+columns:
+  - column1
+  - column2
+"#;
+        let constraint: ModelConstraint = dbt_yaml::from_str(yaml).unwrap();
+        assert_eq!(
+            constraint.columns,
+            Some(vec!["column1".to_string(), "column2".to_string()])
+        );
+        assert_eq!(constraint.type_, ConstraintType::PrimaryKey);
+    }
+
+    #[test]
+    fn test_model_constraint_columns_as_null() {
+        let yaml = r#"
+type: check
+expression: "amount > 0"
+"#;
+        let constraint: ModelConstraint = dbt_yaml::from_str(yaml).unwrap();
+        assert_eq!(constraint.columns, None);
+        assert_eq!(constraint.type_, ConstraintType::Check);
+        assert_eq!(constraint.expression, Some("amount > 0".to_string()));
+    }
+
+    #[test]
+    fn test_model_constraint_to_columns_as_string() {
+        let yaml = r#"
+type: foreign_key
+columns: order_id
+to: ref('orders')
+to_columns: id
+"#;
+        let constraint: ModelConstraint = dbt_yaml::from_str(yaml).unwrap();
+        assert_eq!(constraint.columns, Some(vec!["order_id".to_string()]));
+        assert_eq!(constraint.to_columns, Some(vec!["id".to_string()]));
+        assert_eq!(
+            constraint.to.as_ref().map(|s| s.as_str()),
+            Some("ref('orders')")
+        );
+        assert_eq!(constraint.type_, ConstraintType::ForeignKey);
+    }
+
+    #[test]
+    fn test_model_constraint_to_columns_as_array() {
+        let yaml = r#"
+type: foreign_key
+columns:
+  - user_id
+  - org_id
+to: ref('users')
+to_columns:
+  - id
+  - organization_id
+"#;
+        let constraint: ModelConstraint = dbt_yaml::from_str(yaml).unwrap();
+        assert_eq!(
+            constraint.columns,
+            Some(vec!["user_id".to_string(), "org_id".to_string()])
+        );
+        assert_eq!(
+            constraint.to_columns,
+            Some(vec!["id".to_string(), "organization_id".to_string()])
+        );
+        assert_eq!(constraint.type_, ConstraintType::ForeignKey);
+    }
+
+    #[test]
+    fn test_model_constraint_full_example() {
+        let yaml = r#"
+type: primary_key
+name: pk_orders
+columns: order_id
+warn_unsupported: true
+warn_unenforced: false
+"#;
+        let constraint: ModelConstraint = dbt_yaml::from_str(yaml).unwrap();
+        assert_eq!(constraint.type_, ConstraintType::PrimaryKey);
+        assert_eq!(constraint.name, Some("pk_orders".to_string()));
+        assert_eq!(constraint.columns, Some(vec!["order_id".to_string()]));
+        assert_eq!(constraint.warn_unsupported, Some(true));
+        assert_eq!(constraint.warn_unenforced, Some(false));
+    }
+
+    #[test]
+    fn test_model_constraint_to_span_ref_captures_line() {
+        let yaml = "type: foreign_key\nto: ref('primary_model')\nto_columns: [id]\n";
+        let constraint: ModelConstraint = dbt_yaml::from_str(yaml).unwrap();
+        let spanned = constraint.to.as_ref().expect("to should be Some");
+        assert_eq!(spanned.as_str(), "ref('primary_model')");
+        assert!(spanned.span().is_valid(), "span should be valid");
+        assert_eq!(spanned.span().start.line, 2, "to: should be on line 2");
+    }
+
+    #[test]
+    fn test_model_constraint_to_span_source_captures_line() {
+        let yaml = "type: foreign_key\nto: source('raw', 'users')\nto_columns: [id]\n";
+        let constraint: ModelConstraint = dbt_yaml::from_str(yaml).unwrap();
+        let spanned = constraint.to.as_ref().expect("to should be Some");
+        assert_eq!(spanned.as_str(), "source('raw', 'users')");
+        assert!(spanned.span().is_valid(), "span should be valid");
+        assert_eq!(spanned.span().start.line, 2, "to: should be on line 2");
     }
 }

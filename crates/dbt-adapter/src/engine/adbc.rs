@@ -6,8 +6,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
 use adbc_core::options::{AdbcVersion, OptionDatabase, OptionValue};
-use arrow_array::cast::AsArray;
-use arrow_array::{Array, RecordBatch};
+use arrow_array::RecordBatch;
 use arrow_schema::Schema;
 use minijinja::State;
 use parking_lot::{Mutex, RwLock};
@@ -15,12 +14,13 @@ use parking_lot::{Mutex, RwLock};
 use dbt_adapter_core::AdapterType;
 use dbt_adapter_engine::Options;
 use dbt_adapter_engine::behavior::make_behavior;
-use dbt_adapter_engine::clickhouse::ClickHouseCapabilities;
+use dbt_adapter_engine::capabilities::ClickHouseCapabilities;
 use dbt_adapter_engine::databricks;
+use dbt_adapter_engine::duckdb::motherduck_attach;
 use dbt_adapter_engine::noop_connection::NoopConnection;
 use dbt_adbc::*;
 use dbt_agate::hashers::IdentityBuildHasher;
-use dbt_auth::{AdapterConfig, Auth, AuthError};
+use dbt_auth::{AdapterConfig, Auth, AuthError, AuthMethod};
 use dbt_common::AdapterResult;
 use dbt_common::behavior_flags::Behavior;
 use dbt_common::cancellation::CancellationToken;
@@ -33,15 +33,15 @@ use dbt_telemetry::AdapterConnectionOpen;
 
 use crate::cache::RelationCache;
 use crate::engine::adapter_engine::*;
+use crate::engine::connection::{connection_fingerprint, set_connection_fingerprint};
 use crate::engine::database::AdapterDatabase;
 use crate::engine::query_comment::QueryCommentConfig;
 use crate::engine::retry::{ConnectionRetryPolicy, QueryRetryPolicy};
-use crate::errors::{
-    AdapterError, AdapterErrorKind, adbc_error_to_adapter_error, arrow_error_to_adapter_error,
-    is_bridge_adbc_error,
-};
 use crate::sql_types::TypeOps;
 use crate::stmt_splitter::StmtSplitter;
+use dbt_adapter_engine::error::{
+    AdapterError, AdapterErrorKind, adbc_error_to_adapter_error, enrich_connection_error,
+};
 
 /// The dbt platform project and account this engine connects on behalf of.
 #[derive(Debug, Clone, Default)]
@@ -226,6 +226,8 @@ pub struct AdbcEngine {
     /// (no per-node override), then the config fingerprint of that connection.
     connection_fingerprint: std::sync::atomic::AtomicU64,
     dbt_cloud: CloudProjectIds,
+    /// Sent to Bridge as the client session ID, so it can group a run's requests.
+    invocation_id: Option<String>,
     /// See [`AdapterEngine::clickhouse_capabilities`].
     clickhouse_capabilities: OnceLock<ClickHouseCapabilities>,
     /// The platform token `configured_databases` hold and when to resolve the
@@ -269,6 +271,7 @@ impl AdbcEngine {
             threads,
             connection_fingerprint: std::sync::atomic::AtomicU64::new(0),
             dbt_cloud,
+            invocation_id: dbt_common::tracing::invocation::current_invocation_id(),
             clickhouse_capabilities: OnceLock::new(),
             platform_token_state: Mutex::new(PlatformTokenState::default()),
             log_driver_downloads: false,
@@ -346,6 +349,25 @@ impl AdbcEngine {
         self
     }
 
+    /// Returns the database builder for `config`, the [AuthMethod] its connections authenticate
+    /// with, and when the dbt platform token expires, if it does.
+    fn configured_database_builder(
+        &self,
+        config: &AdapterConfig,
+    ) -> Result<(database::Builder, AuthMethod, Option<SystemTime>), AuthError> {
+        let backend = self.auth.backend();
+        if config.use_remote_credentials() {
+            let (builder, expires_at) = self.configure_cloud_database(backend)?;
+            Ok((builder, AuthMethod::PlatformToken, expires_at))
+        } else {
+            let auth_args = self.auth.parse_auth(config)?;
+            let auth_method = auth_args.auth_method();
+            let builder = database::Builder::new(backend);
+            let builder = auth_args.apply(builder, self.auth.warning_printer())?;
+            Ok((builder, auth_method, None))
+        }
+    }
+
     fn load_driver_and_configure_database(
         &self,
         config: &AdapterConfig,
@@ -358,14 +380,9 @@ impl AdbcEngine {
         let use_cloud_credentials = config.use_remote_credentials();
         let backend = self.auth.backend();
 
-        let mut platform_token_expires_at = None;
-        let database_builder = config
-            .build_connection_builder(self.auth.as_ref(), |backend| {
-                let (builder, expires_at) = self.configure_cloud_database(backend)?;
-                platform_token_expires_at = expires_at;
-                Ok(builder)
-            })
-            .map_err(crate::errors::auth_error_to_adapter_error)?;
+        let (database_builder, auth_method, platform_token_expires_at) = self
+            .configured_database_builder(config)
+            .map_err(dbt_adapter_engine::error::auth_error_to_adapter_error)?;
         let load_strategy = match (use_cloud_credentials, self.adapter_type) {
             (true, _) => LoadStrategy::Bridge,
             (false, AdapterType::DuckDB) => LoadStrategy::SystemThenCdnCache,
@@ -394,7 +411,8 @@ impl AdbcEngine {
         let token = platform_token(&opts)
             .filter(|_| use_cloud_credentials)
             .map(str::to_owned);
-        let database = self.get_or_create_database(&mut driver, opts, fingerprint, config)?;
+        let database =
+            self.get_or_create_database(&mut driver, opts, auth_method, fingerprint, config)?;
         if let Some(token) = token {
             // Cached databases hold the last pushed token; push only if it rotated.
             sync_platform_token(
@@ -412,6 +430,7 @@ impl AdbcEngine {
         &self,
         driver: &mut Box<dyn Driver>,
         opts: Vec<(OptionDatabase, OptionValue)>,
+        auth_method: AuthMethod,
         fingerprint: database::Fingerprint,
         config: &AdapterConfig,
     ) -> AdapterResult<Box<dyn Database>> {
@@ -430,7 +449,7 @@ impl AdbcEngine {
                     let database = driver
                         .new_database_with_opts(opts)
                         .map_err(adbc_error_to_adapter_error)?;
-                    Box::new(AdapterDatabase::new(database)) as Box<dyn Database>
+                    Box::new(AdapterDatabase::new(database, Some(auth_method))) as Box<dyn Database>
                 };
                 match self.adapter_type {
                     AdapterType::DuckDB => self.apply_duckdb_init_sql(database.as_ref(), config)?,
@@ -439,10 +458,8 @@ impl AdbcEngine {
                         let mut conn = database
                             .new_connection()
                             .map_err(adbc_error_to_adapter_error)?;
-                        dbt_adapter_engine::clickhouse::bootstrap::ensure_database(
-                            conn.as_mut(),
-                            config,
-                        )?
+                        dbt_adapter_init::initialize(self.adapter_type, conn.as_mut(), config)
+                            .map_err(init_error_to_adapter_error)?
                     }
                     _ => {}
                 }
@@ -460,7 +477,7 @@ impl AdbcEngine {
     fn resolve_platform_token(&self) -> AdapterResult<(String, Option<SystemTime>)> {
         let (builder, expires_at) = self
             .configure_cloud_database(self.auth.backend())
-            .map_err(crate::errors::auth_error_to_adapter_error)?;
+            .map_err(dbt_adapter_engine::error::auth_error_to_adapter_error)?;
         let opts = builder.into_iter().collect::<Vec<_>>();
         let token = platform_token(&opts).ok_or_else(|| {
             AdapterError::new(
@@ -486,6 +503,7 @@ impl AdbcEngine {
             backend,
             chain.build(),
             self.dbt_cloud.project_id.as_deref(),
+            self.invocation_id.as_deref(),
         )
     }
 
@@ -495,6 +513,7 @@ impl AdbcEngine {
         backend: Backend,
         chain: dbt_platform_auth::AuthChain,
         project_id: Option<&str>,
+        invocation_id: Option<&str>,
     ) -> Result<(database::Builder, Option<SystemTime>), AuthError> {
         let credential: Result<dbt_platform_auth::Credential, dbt_platform_auth::AuthError> =
             dbt_common::tracing::spawn_traced_block_in_place(async move { chain.resolve().await });
@@ -502,7 +521,7 @@ impl AdbcEngine {
             Ok(dbt_platform_auth::Credential::OAuth(session)) => Some(session.expires_at),
             _ => None,
         };
-        let builder = Self::apply_cloud_credential(backend, credential, project_id)?;
+        let builder = Self::apply_cloud_credential(backend, credential, project_id, invocation_id)?;
         Ok((builder, expires_at))
     }
 
@@ -513,6 +532,7 @@ impl AdbcEngine {
         backend: Backend,
         credential: Result<dbt_platform_auth::Credential, dbt_platform_auth::AuthError>,
         project_id: Option<&str>,
+        invocation_id: Option<&str>,
     ) -> Result<database::Builder, AuthError> {
         use dbt_platform_auth::Credential;
 
@@ -541,55 +561,42 @@ impl AdbcEngine {
         if let Some(project_id) = project_id {
             builder.with_named_option("dbt_cloud.project_id", project_id)?;
         }
+        if let Some(invocation_id) = invocation_id {
+            builder.with_named_option("adbc.bridge.client_session_id", invocation_id)?;
+        }
         Ok(builder)
     }
 
-    /// Apply DuckDB init SQL (extensions, settings, secrets, attachments)
-    /// to a newly created database instance. Uses a temporary connection.
+    /// Initialize a newly created DuckDB database instance through a temporary
+    /// connection: first the profile init SQL of [`dbt_adapter_init::duckdb`], then
+    /// the catalog-driven `ATTACH` statements.
     fn apply_duckdb_init_sql(
         &self,
         database: &dyn Database,
         config: &AdapterConfig,
     ) -> AdapterResult<()> {
-        let mut all_stmts = dbt_auth::generate_duckdb_init_sql(config)
-            .map_err(crate::errors::auth_error_to_adapter_error)?;
-
-        // Append catalog-driven ATTACH statements for DuckDB REST catalogs, unless the
+        // Catalog-driven ATTACH statements for DuckDB REST catalogs, unless the
         // config opts out: a database that runs untrusted SQL must not see them.
-        if config.get_bool("attach_catalogs") != Some(false) {
-            all_stmts.extend(self.generate_catalog_attach_stmts()?);
-        }
+        let catalog_stmts = if config.get_bool("attach_catalogs") != Some(false) {
+            self.generate_catalog_attach_stmts()?
+        } else {
+            Vec::new()
+        };
 
-        let uses_native_duckdb =
-            self.auth.backend() == Backend::DuckDB && !config.use_remote_credentials();
-        if all_stmts.is_empty() && !uses_native_duckdb {
-            return Ok(());
-        }
         let mut conn = database
             .new_connection()
             .map_err(adbc_error_to_adapter_error)?;
-        for (idx, sql) in all_stmts.iter().enumerate() {
-            const LOCK_CONFIGURATION: &str = "SET lock_configuration = ";
-            // dbt-auth renders profile settings as `SET {key} = {literal}`. Apply
-            // the workaround before a profile setting freezes the configuration.
-            if uses_native_duckdb
-                && sql
-                    .get(..LOCK_CONFIGURATION.len())
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(LOCK_CONFIGURATION))
-            {
-                disable_buggy_duckdb_window_optimizer(conn.as_mut())?;
-            }
+        dbt_adapter_init::initialize(self.adapter_type, conn.as_mut(), config)
+            .map_err(init_error_to_adapter_error)?;
+        for (idx, sql) in catalog_stmts.iter().enumerate() {
             let mut stmt = conn.new_statement().map_err(adbc_error_to_adapter_error)?;
             stmt.set_sql_query(sql)
                 .map_err(adbc_error_to_adapter_error)?;
             let _ = stmt.execute_update().map_err(|mut e| {
-                e.message = format!("DuckDB init SQL statement {} failed: {e}", idx + 1);
+                e.message = format!("DuckDB catalog ATTACH statement {} failed: {e}", idx + 1);
                 e.status = adbc_core::error::Status::Internal;
                 adbc_error_to_adapter_error(e)
             })?;
-        }
-        if uses_native_duckdb {
-            disable_buggy_duckdb_window_optimizer(conn.as_mut())?;
         }
         Ok(())
     }
@@ -792,8 +799,10 @@ impl AdapterEngine for AdbcEngine {
                 // for one. v1 falls back to the profile's http_path the same way:
                 // https://github.com/databricks/dbt-databricks/blob/f1dd323ffacaa1d58c8b2e553e52a5307a29c248/dbt/adapters/databricks/connections.py#L587
                 if let Cow::Borrowed(_) = config {
-                    self.connection_fingerprint
-                        .store(conn.fingerprint(), std::sync::atomic::Ordering::Relaxed);
+                    self.connection_fingerprint.store(
+                        connection_fingerprint(conn.as_ref()),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
                 }
                 Ok(conn)
             }
@@ -807,12 +816,9 @@ impl AdapterEngine for AdbcEngine {
             // Mock mode never connects, so mock configs don't need real auth data.
             EngineMode::Mock => Ok(self.fingerprint()),
             EngineMode::Live => {
-                let builder = config
-                    .build_connection_builder(self.auth.as_ref(), |backend| {
-                        self.configure_cloud_database(backend)
-                            .map(|(builder, _)| builder)
-                    })
-                    .map_err(crate::errors::auth_error_to_adapter_error)?;
+                let (builder, _, _) = self
+                    .configured_database_builder(config)
+                    .map_err(dbt_adapter_engine::error::auth_error_to_adapter_error)?;
                 let opts = builder.into_iter().collect::<Vec<_>>();
                 let database_fp = config_fingerprint(&opts).as_u64();
                 session_fingerprint(self.adapter_type, database_fp, config)
@@ -866,8 +872,7 @@ impl AdapterEngine for AdbcEngine {
             // dbclient.py `_set_client_database` parity; ensure_database
             // guarantees it exists.
             if self.adapter_type == AdapterType::ClickHouse
-                && let Some(schema) =
-                    dbt_adapter_engine::clickhouse::bootstrap::target_schema(config)
+                && let Some(schema) = dbt_adapter_init::clickhouse::target_schema(config)
             {
                 builder.with_option(
                     adbc_core::options::OptionConnection::CurrentSchema,
@@ -879,7 +884,8 @@ impl AdapterEngine for AdbcEngine {
         let retry_policy = ConnectionRetryPolicy::new(self.adapter_type(), config);
         let mut conn = retry_policy
             .execute(config, connect)
-            .map_err(|e| enrich_connection_error(self.adapter_type(), e, config))?;
+            .map_err(|e| enrich_connection_error(self.adapter_type(), e, database.as_ref(), config))
+            .map_err(adbc_error_to_adapter_error)?;
         match self.adapter_type {
             // Relation listing only needs table names and types. We're also not using
             // wildcards.
@@ -893,18 +899,27 @@ impl AdapterEngine for AdbcEngine {
                         OptionValue::String("true".to_string()),
                     );
                 }
+                if foundry_driver(Backend::BigQuery).is_some() {
+                    let _ = conn.set_option(
+                        adbc_core::options::OptionConnection::Other(
+                            bigquery::GET_OBJECTS_CONCURRENCY.to_string(),
+                        ),
+                        OptionValue::Int(1),
+                    );
+                }
             }
             AdapterType::MotherDuck => {
+                motherduck_attach::apply_catalog_attachments(conn.as_mut())?;
                 dbt_auth::DuckDbSettings::from_config(config)
                     .and_then(|settings| settings.apply(conn.as_mut()))
-                    .map_err(crate::errors::auth_error_to_adapter_error)?;
+                    .map_err(dbt_adapter_engine::error::auth_error_to_adapter_error)?;
             }
             _ => {}
         }
         // Tag the connection with its config fingerprint, so the pool reuses a
         // connection only among identical connection configurations.
         let fp = session_fingerprint(self.adapter_type, fingerprint.as_u64(), config)?;
-        conn.set_fingerprint(fp);
+        set_connection_fingerprint(conn.as_mut(), fp).map_err(adbc_error_to_adapter_error)?;
         emit_trace_event(|| {
             (
                 AdapterConnectionOpen {
@@ -947,84 +962,12 @@ impl AdapterEngine for AdbcEngine {
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn disable_buggy_duckdb_window_optimizer(conn: &mut dyn Connection) -> AdapterResult<()> {
-    let mut stmt = conn.new_statement().map_err(adbc_error_to_adapter_error)?;
-    // DuckDB #28843 can produce incorrect ROW_NUMBER values. Check the loaded
-    // engine because DuckDB can come from the system instead of the pinned CDN.
-    stmt.set_sql_query(
-        "SELECT version() IN ('v2.0.0', 'v2.0.1')
-           AND NOT list_contains(string_split(current_setting('disabled_optimizers'), ','),
-                                 'top_n_window_elimination')",
-    )
-    .map_err(adbc_error_to_adapter_error)?;
-    let batch = stmt
-        .execute()
-        .map_err(adbc_error_to_adapter_error)?
-        .next()
-        .transpose()
-        .map_err(arrow_error_to_adapter_error)?;
-    let needs_workaround = batch
-        .as_ref()
-        .and_then(|batch| batch.columns().first())
-        .and_then(|column| column.as_boolean_opt())
-        .filter(|column| column.len() == 1 && !column.is_null(0))
-        .ok_or_else(|| {
-            AdapterError::new(
-                AdapterErrorKind::Internal,
-                "DuckDB optimizer version check did not return a Boolean",
-            )
-        })?
-        .value(0);
-    if needs_workaround {
-        stmt.set_sql_query(
-            "SET GLOBAL disabled_optimizers = concat_ws(',',
-                nullif(current_setting('disabled_optimizers'), ''), 'top_n_window_elimination')",
-        )
-        .map_err(adbc_error_to_adapter_error)?;
-        stmt.execute_update().map_err(adbc_error_to_adapter_error)?;
-    }
-    Ok(())
-}
-
-/// Enrich connection errors with adapter-specific hints where possible.
-fn enrich_connection_error(
-    adapter_type: AdapterType,
-    mut err: adbc_core::error::Error,
-    config: &AdapterConfig,
-) -> AdapterError {
-    use AdapterType::*;
-    match adapter_type {
-        // If `err` looks like a Snowflake HTTP 403 connection failure, replace
-        // its message with one that hints at a misconfigured account identifier.
-        // Other errors are returned unchanged.
-        //
-        // We key off HTTP 403 in the error message because that is the specific
-        // status Snowflake returns when the account subdomain is not recognized.
-        // The Go ADBC driver does not expose a dedicated vendor code for this
-        // case (the error arrives as a raw HTTP failure, not a typed
-        // SnowflakeError), so substring matching on the status code is the most
-        // reliable signal available.
-        //
-        // A Bridge 403 comes from the gateway, not from the Snowflake account.
-        Snowflake if err.message.contains(": 403") && !is_bridge_adbc_error(&err) => {
-            let account_display = config
-                .get_string("account")
-                .map(|a| format!("'{a}'"))
-                .unwrap_or_else(|| "<unknown>".to_string());
-            err.message = format!(
-                "Could not connect to Snowflake. One possible cause is an incorrect \
-account identifier ({account_display}).\n\n\
-If the 'account' field in your profile is wrong, the value should be \
-in the format '<orgname>-<account_name>' (e.g. 'myorg-myaccount') and \
-must not include '.snowflakecomputing.com'.\n\n\
-You can find your account identifier in Snowsight under \
-Admin > Accounts, or by running:\n  \
-SELECT CURRENT_ORGANIZATION_NAME() || '-' || CURRENT_ACCOUNT_NAME()\n\n\
-See: https://docs.snowflake.com/en/user-guide/admin-account-identifier#requirements-for-account-identifiers\n\n\
-Original error: {}",
-                err.message
-            );
-            adbc_error_to_adapter_error(err)
+/// Convert an error of [`dbt_adapter_init`] to [`AdapterError`]. That crate
+/// reports a configuration problem with the status `InvalidArguments`.
+fn init_error_to_adapter_error(err: adbc_core::error::Error) -> AdapterError {
+    match err.status {
+        adbc_core::error::Status::InvalidArguments => {
+            AdapterError::new(AdapterErrorKind::Configuration, err.message)
         }
         _ => adbc_error_to_adapter_error(err),
     }
@@ -1039,9 +982,11 @@ fn session_fingerprint(
     match adapter_type {
         AdapterType::MotherDuck => {
             let settings = dbt_auth::DuckDbSettings::from_config(config)
-                .map_err(crate::errors::auth_error_to_adapter_error)?;
+                .map_err(dbt_adapter_engine::error::auth_error_to_adapter_error)?;
+            let attachments = motherduck_attach::catalog_attach_stmts()?;
             let mut hasher = std::hash::DefaultHasher::new();
             std::hash::Hash::hash(&database_fp, &mut hasher);
+            std::hash::Hash::hash(&attachments, &mut hasher);
             std::hash::Hash::hash(&settings, &mut hasher);
             Ok(std::hash::Hasher::finish(&hasher))
         }
@@ -1054,7 +999,9 @@ mod tests {
     use super::*;
     use crate::sql_types::DefaultTypeOps;
     use crate::stmt_splitter::DefaultStmtSplitter;
+    use arrow_array::cast::AsArray;
     use arrow_array::types::Int64Type;
+    use dbt_adapter_engine::AUTH_METHOD_OPTION;
     use dbt_yaml::Mapping;
     use minijinja::Environment;
     use minijinja::value::Value;
@@ -1062,25 +1009,6 @@ mod tests {
 
     fn settings_config(yaml: &str) -> AdapterConfig {
         AdapterConfig::new(dbt_yaml::from_str(yaml).unwrap())
-    }
-
-    #[test]
-    fn snowflake_403_hint_keeps_sqlstate_and_vendor_code() {
-        let mut err = adbc_core::error::Error::with_message_and_status(
-            "[Snowflake] 261000 (08001): 403 Forbidden: 403",
-            adbc_core::error::Status::IO,
-        );
-        err.sqlstate = b"08001".map(|b| b as _);
-        err.vendor_code = 261000;
-        let config = settings_config("account: myorg-myaccount");
-        let err = enrich_connection_error(AdapterType::Snowflake, err, &config);
-        assert!(err.message().contains("'myorg-myaccount'"), "{err}");
-        assert!(
-            err.message().contains("Original error: [Snowflake]"),
-            "{err}"
-        );
-        assert_eq!(err.sqlstate(), "08001");
-        assert_eq!(err.vendor_code(), Some(261000));
     }
 
     #[test]
@@ -1189,6 +1117,44 @@ settings:
         );
     }
 
+    #[dbt_runtime::worker_test]
+    fn created_databases_keep_the_auth_method() {
+        let config = AdapterConfig::new(dbt_yaml::from_str("path: ':memory:'").unwrap());
+        let adapter_type = AdapterType::DuckDB;
+        let engine = AdbcEngine::new(
+            adapter_type,
+            dbt_auth::auth_for_backend(Backend::DuckDB).into(),
+            config.clone(),
+            dbt_schemas::schemas::relations::DEFAULT_RESOLVED_QUOTING,
+            QueryCommentConfig::from_query_comment(None, adapter_type, false, None),
+            Arc::new(DefaultTypeOps::new(adapter_type)),
+            Arc::new(DefaultStmtSplitter),
+            Arc::new(RelationCache::default()),
+            BTreeMap::new(),
+            None,
+            CloudProjectIds::default(),
+        );
+        let (database, _) = engine.load_driver_and_configure_database(&config).unwrap();
+        let auth_method = database
+            .get_option_string(OptionDatabase::Other(AUTH_METHOD_OPTION.to_owned()))
+            .unwrap();
+        assert_eq!(
+            AuthMethod::parse(&auth_method),
+            Some(AuthMethod::NoCredentials)
+        );
+
+        let connection = database.new_connection().unwrap();
+        let auth_method = connection
+            .get_option_string(adbc_core::options::OptionConnection::Other(
+                AUTH_METHOD_OPTION.to_owned(),
+            ))
+            .unwrap();
+        assert_eq!(
+            AuthMethod::parse(&auth_method),
+            Some(AuthMethod::NoCredentials)
+        );
+    }
+
     fn config_with_compute_block() -> AdapterConfig {
         AdapterConfig::new(Mapping::from_iter([("compute".into(), true.into())]))
     }
@@ -1285,7 +1251,7 @@ mod cloud_credential_tests {
         next_platform_token_refresh, refresh_platform_token, set_platform_token,
         sync_platform_token,
     };
-    use crate::errors::{AdapterError, AdapterErrorKind};
+    use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind};
     use dbt_adbc::database::DatabaseInfo;
     use dbt_adbc::{Backend, Connection, Database};
 
@@ -1317,11 +1283,12 @@ mod cloud_credential_tests {
     }
 
     #[test]
-    fn oauth_credential_sets_token_host_account_id_and_project_id() {
+    fn oauth_credential_sets_token_host_account_id_project_id_and_invocation_id() {
         let builder = AdbcEngine::apply_cloud_credential(
             Backend::Snowflake,
             Ok(oauth_credential()),
             Some("proj-1"),
+            Some("inv-1"),
         )
         .expect("should succeed");
         let opts: Vec<_> = builder.into_iter().collect();
@@ -1341,23 +1308,29 @@ mod cloud_credential_tests {
             opt_string(&opts, "dbt_cloud.project_id"),
             Some("proj-1".to_string())
         );
+        assert_eq!(
+            opt_string(&opts, "adbc.bridge.client_session_id"),
+            Some("inv-1".to_string())
+        );
     }
 
     #[test]
-    fn pat_credential_sets_token_host_account_id_with_no_project_id() {
+    fn pat_credential_sets_token_host_account_id_with_no_project_or_invocation_id() {
         let credential = Credential::Pat {
             token: "dbtu_pat_token".to_string(),
             account_host: "ab123.us1.dbt.com".to_string(),
             account_id: 99,
         };
-        let builder = AdbcEngine::apply_cloud_credential(Backend::Snowflake, Ok(credential), None)
-            .expect("should succeed");
+        let builder =
+            AdbcEngine::apply_cloud_credential(Backend::Snowflake, Ok(credential), None, None)
+                .expect("should succeed");
         let opts: Vec<_> = builder.into_iter().collect();
         assert_eq!(
             opt_string(&opts, "dbt_cloud.token"),
             Some("dbtu_pat_token".to_string())
         );
         assert_eq!(opt_string(&opts, "dbt_cloud.project_id"), None);
+        assert_eq!(opt_string(&opts, "adbc.bridge.client_session_id"), None);
     }
 
     #[test]
@@ -1367,8 +1340,9 @@ mod cloud_credential_tests {
             account_host: "ab123.us1.dbt.com".to_string(),
             account_id: 99,
         };
-        let builder = AdbcEngine::apply_cloud_credential(Backend::Snowflake, Ok(credential), None)
-            .expect("should succeed");
+        let builder =
+            AdbcEngine::apply_cloud_credential(Backend::Snowflake, Ok(credential), None, None)
+                .expect("should succeed");
         let opts: Vec<_> = builder.into_iter().collect();
         assert_eq!(
             opt_string(&opts, "dbt_cloud.host"),
@@ -1383,8 +1357,9 @@ mod cloud_credential_tests {
             account_host: "ab123.us1.dbt.com".to_string(),
             account_id: 99,
         };
-        let err = AdbcEngine::apply_cloud_credential(Backend::Snowflake, Ok(credential), None)
-            .expect_err("service tokens must be rejected");
+        let err =
+            AdbcEngine::apply_cloud_credential(Backend::Snowflake, Ok(credential), None, None)
+                .expect_err("service tokens must be rejected");
         let message = err.msg();
         assert!(message.contains("service token"));
         assert!(message.contains("dbt login") || message.contains("personal access token"));
@@ -1396,6 +1371,7 @@ mod cloud_credential_tests {
             Backend::Snowflake,
             Err(AuthError::NotAuthenticated),
             None,
+            None,
         )
         .expect_err("no credentials must be a hard error, not a silent no-op");
         assert!(err.msg().contains("dbt login"));
@@ -1406,6 +1382,7 @@ mod cloud_credential_tests {
         let err = AdbcEngine::apply_cloud_credential(
             Backend::Snowflake,
             Err(AuthError::Malformed("bad yaml".to_string())),
+            None,
             None,
         )
         .expect_err("malformed config must error");
@@ -1423,7 +1400,7 @@ mod cloud_credential_tests {
                 _ => unreachable!(),
             }
         });
-        AdbcEngine::apply_cloud_credential(Backend::Snowflake, Ok(credential), None)
+        AdbcEngine::apply_cloud_credential(Backend::Snowflake, Ok(credential), None, None)
             .expect("should succeed")
             .into_iter()
             .collect()
@@ -1580,7 +1557,7 @@ mod cloud_credential_tests {
             &mut state,
             now,
             || {
-                Err(crate::errors::auth_error_to_adapter_error(
+                Err(dbt_adapter_engine::error::auth_error_to_adapter_error(
                     dbt_auth::AuthError::config("no session"),
                 ))
             },
@@ -1805,6 +1782,7 @@ mod cloud_credential_tests {
             Backend::Snowflake,
             chain,
             Some("proj-999"),
+            None,
         )
         .expect("should resolve the seeded OAuth session");
         assert!(expires_at.is_some(), "an OAuth token reports its expiry");

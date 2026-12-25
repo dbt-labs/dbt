@@ -19,7 +19,7 @@ use dbt_common::ErrorCode;
 use dbt_common::cancellation::CancellationToken;
 use dbt_common::tracing::dbt_emit::{emit_debug_log_message, emit_warn_log_message};
 
-use crate::errors::{AdapterError, AdapterErrorKind, AdapterResult};
+use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind, AdapterResult};
 use dbt_adapter_engine::record_batch::RecordBatchExt;
 
 const STATUS_ROW: &str = "Latest Refresh Status";

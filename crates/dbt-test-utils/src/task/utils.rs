@@ -19,7 +19,8 @@ use std::{
     sync::Arc,
 };
 
-use regex::Regex;
+use itertools::Itertools as _;
+use regex::{Captures, Regex};
 use std::sync::LazyLock;
 
 use dbt_common::{
@@ -94,6 +95,9 @@ static REPLAY_PATH_PATTERN: LazyLock<Regex> =
 // Matches the platform-specific text `std::io::Error`'s `Display` embeds
 static OS_ERROR_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[A-Za-z][A-Za-z0-9 .,'/-]*\(os error \d+\)").unwrap());
+// Matches the schemas that a Databricks "not found" error lists
+static DATABRICKS_SEARCH_PATH_PATTERN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"Search path: \[([^\]\n]*)\]\.").unwrap());
 
 /// Copies a directory and its contents, excluding .gitignored files.
 pub fn copy_dir_non_ignored(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> FsResult<()> {
@@ -354,6 +358,20 @@ pub fn normalize_replay_paths(output: String) -> String {
 pub fn normalize_os_error_messages(output: String) -> String {
     OS_ERROR_PATTERN
         .replace_all(&output, "<os error>")
+        .to_string()
+}
+
+/// Sorts the schemas in the `Search path: [...]` line of a Databricks error.
+///
+/// The server decides the order, and it has changed the order without a change in dbt.
+pub fn normalize_databricks_search_path(output: String) -> String {
+    DATABRICKS_SEARCH_PATH_PATTERN
+        .replace_all(&output, |caps: &Captures<'_>| {
+            format!(
+                "Search path: [{}].",
+                caps[1].split(", ").sorted().join(", ")
+            )
+        })
         .to_string()
 }
 

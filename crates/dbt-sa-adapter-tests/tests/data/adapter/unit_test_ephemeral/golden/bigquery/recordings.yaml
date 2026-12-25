@@ -15,7 +15,7 @@ unit_test.test.ephemeral_macro_under_test.test_ephemeral_macro_under_test:
 - sequence: 0
   type: execute
   sql: |-
-    WITH `dbt-test-env_adapters_bigquery_unit_test_ephemeral_stg_input` as (SELECT *  FROM UNNEST([STRUCT(CAST(10 AS INT64) AS company_id, CAST(50 AS INT64) AS revenue), STRUCT(CAST(20 AS INT64) AS company_id, CAST(75 AS INT64) AS revenue)])) select * from (
+    WITH \t`dbt-test-env_adapters_bigquery_unit_test_ephemeral_stg_input` as (SELECT *  FROM UNNEST([STRUCT(CAST(10 AS INT64) AS company_id, CAST(50 AS INT64) AS revenue), STRUCT(CAST(20 AS INT64) AS company_id, CAST(75 AS INT64) AS revenue)])) select * from (
     SELECT
     company_id,
     revenue * 2 AS doubled_revenue

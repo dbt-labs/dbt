@@ -342,7 +342,7 @@ const ATTACHMENT_FIELDS: &[&str] = &["path", "alias", "type", "read_only", "is_d
 /// path was not intended to be MotherDuck.
 pub(super) struct Attachments<'a> {
     pub(super) paths: Vec<&'a str>,
-    aliases: Vec<Option<String>>,
+    pub(super) aliases: Vec<Option<String>>,
     db_types: Vec<Option<String>>,
     read_onlys: Vec<bool>,
 }
@@ -486,7 +486,7 @@ pub fn generate_duckdb_init_sql(config: &AdapterConfig) -> Result<Vec<String>, A
 // ---------------------------------------------------------------------------
 
 /// Keep only ASCII alphanumeric and underscore characters (SQL injection prevention).
-fn sanitize_identifier(name: &str) -> String {
+pub fn sanitize_identifier(name: &str) -> String {
     name.chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
         .collect()
@@ -1280,7 +1280,58 @@ database: "totally_different_name"
         );
         let err = generate_duckdb_init_sql(&config).unwrap_err();
         assert!(
-            matches!(&err, AuthError::Config(msg) if msg == "Inconsistency detected between 'path' and 'database' fields in profile; the 'database' property must be set to 'scratch_file' to match the 'path'"),
+            matches!(&err, AuthError::Config(msg) if msg == "Inconsistency detected between 'path' and 'database' fields in profile; the 'database' property must be set to 'scratch_file' to match the 'path', or to the alias of one of the attached databases"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn test_database_naming_an_attach_alias_succeeds_case_insensitively() {
+        let config = config_from_yaml(
+            r#"
+path: "/tmp/scratch_file.duckdb"
+database: "LAKE"
+attach:
+  - {path: "quack:localhost:9494", alias: lake}
+"#,
+        );
+        let stmts = generate_duckdb_init_sql(&config).unwrap();
+        assert_eq!(
+            stmts,
+            vec!["ATTACH IF NOT EXISTS 'quack:localhost:9494' AS lake"]
+        );
+    }
+
+    #[test]
+    fn test_database_naming_an_unknown_alias_still_fails() {
+        let config = config_from_yaml(
+            r#"
+path: "/tmp/scratch_file.duckdb"
+database: "other"
+attach:
+  - {path: "quack:localhost:9494", alias: lake}
+"#,
+        );
+        let err = generate_duckdb_init_sql(&config).unwrap_err();
+        assert!(
+            matches!(&err, AuthError::Config(msg) if msg.contains("'scratch_file'")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn test_database_main_is_rejected_even_when_attached_as_main() {
+        let config = config_from_yaml(
+            r#"
+path: "/tmp/scratch_file.duckdb"
+database: "main"
+attach:
+  - {path: "quack:localhost:9494", alias: main}
+"#,
+        );
+        let err = generate_duckdb_init_sql(&config).unwrap_err();
+        assert!(
+            matches!(&err, AuthError::Config(msg) if msg.contains("reserved default")),
             "{err:?}"
         );
     }
@@ -1294,7 +1345,7 @@ database: "my_catalog"
         );
         let err = generate_duckdb_init_sql(&config).unwrap_err();
         assert!(
-            matches!(&err, AuthError::Config(msg) if msg == "Inconsistency detected between 'path' and 'database' fields in profile; the 'database' property must be set to 'memory' to match the 'path'"),
+            matches!(&err, AuthError::Config(msg) if msg == "Inconsistency detected between 'path' and 'database' fields in profile; the 'database' property must be set to 'memory' to match the 'path', or to the alias of one of the attached databases"),
             "{err:?}"
         );
     }
@@ -1368,7 +1419,7 @@ database: "weird name!"
         );
         let err = generate_duckdb_init_sql(&config).unwrap_err();
         assert!(
-            matches!(&err, AuthError::Config(msg) if msg == "Inconsistency detected between 'path' and 'database' fields in profile; the 'database' property must be set to 'scratch_file' to match the 'path'"),
+            matches!(&err, AuthError::Config(msg) if msg == "Inconsistency detected between 'path' and 'database' fields in profile; the 'database' property must be set to 'scratch_file' to match the 'path', or to the alias of one of the attached databases"),
             "{err:?}"
         );
     }

@@ -3,11 +3,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use dbt_adapter::cache::hydrate_relation_cache_if_not_already_cached;
-use dbt_adapter::errors::into_fs_error;
 use dbt_adapter::metadata::CatalogAndSchema;
 use dbt_adapter::relation::{create_relation, create_relation_from_node};
 use dbt_adapter::{Adapter, AdapterStore};
 use dbt_adapter_core::AdapterType;
+use dbt_adapter_engine::error::into_fs_error;
 use dbt_common::create_info_span;
 use dbt_common::io_args::EvalArgs;
 use dbt_common::io_args::FsCommand;

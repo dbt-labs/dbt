@@ -1,0 +1,18 @@
+   dbt-oss 
+   Loading profiles.yml
+   Parsing models/a.sql
+ Rendering models/a.sql
+column: text_col
+character varying
+column: integer_col
+integer
+column: decimal_col
+character varying
+column: bool_col
+boolean
+column: datetime_col
+timestamp without time zone
+==================== Execution Summary =====================
+Finished 'compile' successfully for target 'postgres' [duration]
+Processed: 1 model | 1 seed
+Summary: 2 total | 2 success

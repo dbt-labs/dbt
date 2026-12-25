@@ -2,10 +2,10 @@ use arrow::datatypes::DataType;
 use chrono::{DateTime, Utc};
 use dbt_adapter::{
     Adapter,
-    errors::into_fs_error,
     relation::{RelationObject, create_relation_from_node, do_create_relation},
 };
 use dbt_adapter_core::AdapterType;
+use dbt_adapter_engine::error::into_fs_error;
 use dbt_agate::AgateTable;
 use dbt_common::constants::{DBT_FRESHNESS_JSON, DBT_SOURCES_JSON, default_metadata_dir};
 use dbt_common::io_args::{ClapResourceType, IoArgs, ShowOptions};

@@ -6,7 +6,6 @@ use dbt_common::cancellation::CancellationToken;
 use dbt_common::constants::DBT_PROJECT_YML;
 use dbt_common::io_args::EvalArgs;
 use dbt_common::tracing::TracingConfigProvider;
-use dbt_common::tracing::dbt_emit::emit_warn_log_message;
 use dbt_common::tracing::dbt_metrics::error_count_checkpoint;
 use dbt_common::warn_error_options::WarnErrorOptions;
 use dbt_common::{ErrorCode, FsResult, fs_err};
@@ -15,12 +14,13 @@ use dbt_jinja_utils::phases::load::init::initialize_load_profile_jinja_environme
 use dbt_jinja_utils::phases::load::secret_renderer::secret_context_env_var;
 use dbt_jinja_utils::serde::{into_typed_with_jinja, value_from_file};
 use dbt_schemas::schemas::project::DbtProjectSimplified;
+use dbt_schemas_core::dbt_cloud::ResolvedCloudConfig;
 use fs_deps::get_or_install_packages;
 use fs_deps::private_package::PrivatePackageResolver;
 
 use crate::args::LoadArgs;
 use crate::loader::{
-    get_packages_install_path, merge_vars, resolve_and_reload_weo_from_project,
+    get_packages_install_path, load_dbt_cloud_yml, merge_vars, resolve_and_reload_weo_from_project,
     resolve_bool_project_flag, validate_vars_not_in_both, vars_data_from_root,
 };
 
@@ -50,38 +50,7 @@ pub async fn execute_deps_command(
         tracing_features,
     )?;
 
-    // Parse dbt_cloud.yml (if it exists)
-    let dbt_cloud_yml = match dbt_cloud_config::get_cloud_project_path() {
-        Ok(path) => match dbt_cloud_config::parse_cloud_config(&path) {
-            Ok(config) => config,
-            Err(e) => {
-                emit_warn_log_message(
-                    ErrorCode::InvalidConfig,
-                    format!(
-                        "Ignoring dbt_cloud.yml: {}. Cloud credentials will not be available.",
-                        e
-                    ),
-                );
-                None
-            }
-        },
-        Err(e) => {
-            emit_warn_log_message(
-                ErrorCode::InvalidConfig,
-                format!(
-                    "Could not determine dbt_cloud.yml path: {}. Cloud credentials will not be available.",
-                    e
-                ),
-            );
-            None
-        }
-    };
-
-    // Resolve cloud config with precedence: env > dbt_project.yml > dbt_cloud.yml
-    let cloud_config = resolve_cloud_config(
-        dbt_cloud_yml.as_ref(),
-        simplified_dbt_project.dbt_cloud.as_ref(),
-    );
+    let cloud_config = resolve_project_cloud_config(Some(&simplified_dbt_project));
 
     let (packages_install_path, _internal_packages_install_path) = get_packages_install_path(
         &load_args.io.in_dir,
@@ -131,6 +100,27 @@ pub async fn execute_deps_command(
     error_count_checkpoint()
 }
 
+/// Resolve the dbt platform config of the project, as a full load does, without
+/// loading a profile. A directory without `dbt_project.yml` has no project settings.
+pub fn load_cloud_config(arg: &LoadArgs) -> FsResult<Option<ResolvedCloudConfig>> {
+    let project = if arg.io.in_dir.join(DBT_PROJECT_YML).exists() {
+        Some(load_simplified_project_only(arg)?)
+    } else {
+        None
+    };
+    Ok(resolve_project_cloud_config(project.as_ref()))
+}
+
+/// Resolve cloud config with precedence: env > dbt_project.yml > dbt_cloud.yml.
+fn resolve_project_cloud_config(
+    project: Option<&DbtProjectSimplified>,
+) -> Option<ResolvedCloudConfig> {
+    resolve_cloud_config(
+        load_dbt_cloud_yml().as_ref(),
+        project.and_then(|p| p.dbt_cloud.as_ref()),
+    )
+}
+
 /// Parse `dbt_project.yml` without touching `profiles.yml`.
 ///
 /// This is the first half of `load_simplified_project_and_profiles`, stopping
@@ -155,6 +145,10 @@ fn load_simplified_project_only(arg: &LoadArgs) -> FsResult<DbtProjectSimplified
         (
             "var".to_owned(),
             minijinja::Value::from_object(Var::new(merged_vars)),
+        ),
+        (
+            "target".to_owned(),
+            minijinja::Value::from_serialize(BTreeMap::<String, minijinja::Value>::new()),
         ),
         (
             // Empty context object — mirrors dbt-core's BaseContext.to_dict()
@@ -194,4 +188,32 @@ fn load_simplified_project_only(arg: &LoadArgs) -> FsResult<DbtProjectSimplified
     }
 
     Ok(simplified_dbt_project)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dbt_cloud_config::resolve_cloud_config_with_env_reader;
+
+    #[test]
+    fn project_cloud_settings_load_without_a_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(DBT_PROJECT_YML),
+            "name: p\nprofile: \"{{ target.name | default('p') }}\"\n\
+             dbt-cloud:\n  state-org-id: org-1\n  account_id: 123\n",
+        )
+        .unwrap();
+        let mut arg = LoadArgs::from_eval_args(&EvalArgs::default());
+        arg.io.in_dir = dir.path().to_path_buf();
+
+        let project = load_simplified_project_only(&arg).unwrap();
+        // No env reader, so ambient DBT_CLOUD_* variables cannot override the project.
+        let config =
+            resolve_cloud_config_with_env_reader(None, project.dbt_cloud.as_ref(), |_| None)
+                .unwrap();
+
+        assert_eq!(config.state_org_id.as_deref(), Some("org-1"));
+        assert_eq!(config.account_id.as_deref(), Some("123"));
+    }
 }

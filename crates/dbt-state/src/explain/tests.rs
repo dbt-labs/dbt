@@ -19,6 +19,7 @@ use crate::proto::query_cache::{
 };
 use crate::service_client::{RunCacheServiceClient, RunCacheServiceError};
 use crate::service_config::{DEFAULT_LOG_PREFIX, RunCacheServiceConfig};
+use dbt_schemas_core::dbt_cloud::ResolvedCloudConfig;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1068,12 +1069,30 @@ fn state_explain_service_path_respects_manage_state_gate() {
 
 #[test]
 fn state_explain_service_path_ignores_invalid_service_config() {
-    let service_config = run_cache_service_config_for_state_explain(|name| match name {
-        "RUN_CACHE_API_CLIENT_TIMEOUT" => Some("not-a-duration".to_string()),
-        _ => None,
-    });
+    let service_config = run_cache_service_config_for_state_explain(
+        |name| match name {
+            "RUN_CACHE_API_CLIENT_TIMEOUT" => Some("not-a-duration".to_string()),
+            _ => None,
+        },
+        None,
+    );
 
     assert!(service_config.is_none());
+}
+
+#[test]
+fn state_explain_service_config_uses_cloud_config_org_and_account() {
+    let cloud_config = ResolvedCloudConfig {
+        state_org_id: Some("org-from-project".to_string()),
+        account_id: Some("123".to_string()),
+        ..Default::default()
+    };
+
+    let service_config =
+        run_cache_service_config_for_state_explain(|_| None, Some(&cloud_config)).unwrap();
+
+    assert_eq!(service_config.org_id.as_deref(), Some("org-from-project"));
+    assert_eq!(service_config.platform_account_id.as_deref(), Some("123"));
 }
 
 #[dbt_runtime::test]

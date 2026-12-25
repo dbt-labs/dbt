@@ -5,12 +5,12 @@
 //!
 //! Reference: https://github.com/databricks/dbt-databricks/blob/e7099a2c75a92fa5240989b19d246a0ca8a313ef/dbt/adapters/databricks/relation_configs/constraints.py
 
-use crate::errors::AdapterResult;
 use crate::relation::config_v2::{ComponentConfig, ComponentConfigLoader, impl_loader};
 use crate::relation::databricks::config::{
     DatabricksRelationMetadata, DatabricksRelationMetadataKey,
 };
 use crate::relation::databricks::typed_constraint::TypedConstraint;
+use dbt_adapter_engine::error::AdapterResult;
 
 use dbt_schemas::schemas::InternalDbtNodeAttributes;
 use indexmap::{IndexMap, IndexSet};
