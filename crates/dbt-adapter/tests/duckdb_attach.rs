@@ -20,6 +20,7 @@ const SCENARIOS: &[&str] = &[
     "horizon_duckdb_user_overrides",
     "iceberg_rest_endpoint_type_glue",
     "iceberg_rest_full_options",
+    "iceberg_rest_glue_default_table_location_from_namespace",
     "iceberg_rest_minimal",
     "iceberg_rest_string_bool_options",
     "iceberg_rest_table_resolution",
