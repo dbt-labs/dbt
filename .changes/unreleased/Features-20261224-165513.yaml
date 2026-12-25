@@ -1,0 +1,7 @@
+kind: Features
+body: Allow default_table_location_from_namespace in DuckDB Iceberg catalog config, so models can be created in AWS Glue databases that have a location.
+time: 2026-12-24T16:55:13.739054+09:00
+custom:
+    author: tom-kita
+    issue: "15268"
+    project: dbt-core

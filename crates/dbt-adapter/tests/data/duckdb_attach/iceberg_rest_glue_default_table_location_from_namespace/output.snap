@@ -1,0 +1,5 @@
+---
+source: fs/sa/crates/dbt-adapter/tests/duckdb_attach.rs
+---
+ATTACH IF NOT EXISTS '123456789012' AS glue_namespace_location (TYPE ICEBERG, SECRET glue_s3, ENDPOINT 'https://glue.us-east-1.amazonaws.com/iceberg', AUTHORIZATION_TYPE 'SIGV4', DEFAULT_TABLE_LOCATION_FROM_NAMESPACE true, READ_ONLY false)
+ATTACH IF NOT EXISTS 'warehouse_name' AS rest_no_namespace_location (TYPE ICEBERG, ENDPOINT 'https://rest.example.com', DEFAULT_TABLE_LOCATION_FROM_NAMESPACE false, READ_ONLY false)

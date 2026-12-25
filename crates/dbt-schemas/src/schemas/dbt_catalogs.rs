@@ -261,6 +261,9 @@ const DUCKDB_ICEBERG_FIELDS: &[FieldSpec] = &[
     FieldSpec::boolean("support_nested_namespaces"),
     FieldSpec::boolean("support_stage_create"),
     FieldSpec::boolean("purge_requested"),
+    FieldSpec::boolean("default_table_location_from_namespace").doc(
+        "Derive a new table's location as '<namespace location>/<table name>' when none is given (AWS Glue needs this). Requires DuckDB 2.0+.",
+    ),
     FieldSpec::boolean("encode_entire_prefix"),
     FieldSpec::boolean("read_only")
         .doc("Attach the catalog read-only. Read-write (read_only: false) on Horizon/Unity requires DuckDB 1.5.4 / duckdb-iceberg#1017."),
@@ -3087,6 +3090,7 @@ catalogs:
         support_nested_namespaces: true
         support_stage_create: false
         purge_requested: true
+        default_table_location_from_namespace: true
         encode_entire_prefix: true
 "#;
         parse_and_validate(yaml).expect("full config should validate");
