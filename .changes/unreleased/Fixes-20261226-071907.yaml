@@ -1,0 +1,7 @@
+kind: Fixes
+body: var() now returns a dict default containing a 'default' key as-is instead of unwrapping it; typo'd keyword and extra positional arguments to var() now error
+time: 2026-12-26T07:19:07.543866655Z
+custom:
+    author: ksaiharshavinay
+    issue: "17661"
+    project: dbt-core
