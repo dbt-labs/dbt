@@ -17,3 +17,14 @@
 {{ intrange[2:10:2] }}
 {{ intrange[2:10][0] }}
 {{ intrange[2:10][2:][0] }}
+{{ hello[::-1] }}
+{{ hello[::-2] }}
+{{ hello[4:1:-1] }}
+{{ intrange[::-1] }}
+{{ intrange[::-3] }}
+{{ intrange[7:2:-2] }}
+{{ intrange[-1:-4:-1] }}
+{{ intrange[2::-1] }}
+{{ intrange[:6:-1] }}
+{{ intrange[20:-20:-4] }}
+{{ ['a', 'b', 'c', 'd'][2:0:-1] }}
