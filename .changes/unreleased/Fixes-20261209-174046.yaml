@@ -1,0 +1,7 @@
+kind: Fixes
+body: 'Write inferred column types to the information schema for models configured with `static_analysis: strict`, not only when `--static-analysis strict` is passed.'
+time: 2026-12-09T17:40:46.373766-08:00
+custom:
+    author: wumphlett
+    issue: "17467"
+    project: dbt-core

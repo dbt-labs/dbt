@@ -15,6 +15,7 @@ use dbt_index_core::column_impact::UnavailableColumnImpact;
 use dbt_index_core::column_lineage::UnavailableColumnLineage;
 use dbt_lineage_core::{CllEdge, PlanGrainInfo};
 use dbt_schema_store::SchemaStoreTrait;
+use dbt_schemas::schemas::InternalDbtNodeAttributes;
 use dbt_schemas::schemas::manifest::{DbtManifest, DbtNode, ManifestDataTest};
 use dbt_schemas::state::ResolverState;
 use dbt_tasks_core::RunTaskResults;
@@ -236,6 +237,19 @@ fn node_declared_classifiers(node: &DbtNode) -> &[String] {
     }
 }
 
+/// compile/nodes requires --write-metadata with strict static analysis, from
+/// `--static-analysis strict` or the node's own config (or baseline + --write-lineage, i.e.
+/// `--infer-schemas`). Without either, there is no grain_infos from LP and no schema
+/// inference; compile/nodes would only duplicate what parse/nodes already contains.
+fn writes_compile_nodes(arg: &EvalArgs, node: Option<&dyn InternalDbtNodeAttributes>) -> bool {
+    use dbt_common::static_analysis::is_strict_static_analysis;
+
+    arg.write_metadata
+        && (arg.static_analysis.is_some_and(is_strict_static_analysis)
+            || node.is_some_and(|n| is_strict_static_analysis(**n.static_analysis()))
+            || arg.infer_schemas_and_typeless)
+}
+
 #[allow(clippy::cognitive_complexity)]
 fn write_metadata_parquet_impl(
     arg: &EvalArgs,
@@ -326,13 +340,8 @@ fn write_metadata_parquet_impl(
             DbtNode::Check(x) => &x.__base_attr__,
         };
 
-        // compile/nodes requires --write-metadata --static-analysis strict (or
-        // baseline + --write-lineage, i.e. `--infer-schemas`). Without either,
-        // there is no grain_infos from LP and no schema inference; compile/nodes
-        // would only duplicate what parse/nodes already contains.
-        let write_compile_nodes = arg.write_metadata
-            && (arg.static_analysis.is_some_and(is_strict_static_analysis)
-                || arg.infer_schemas_and_typeless);
+        let write_compile_nodes =
+            writes_compile_nodes(arg, resolved_state.and_then(|rs| rs.nodes.get_node(uid)));
         if write_compile_nodes {
             let grain_declared: Vec<String> = match node {
                 DbtNode::Model(m) => m.primary_key.as_ref().cloned().unwrap_or_default(),
@@ -690,4 +699,37 @@ fn write_metadata_parquet_impl(
     }
 
     errors
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dbt_common::io_args::StaticAnalysisKind;
+    use dbt_schemas::schemas::DbtModel;
+
+    fn model(kind: StaticAnalysisKind) -> DbtModel {
+        let mut m = DbtModel::default();
+        m.__base_attr__.static_analysis = kind.into();
+        m
+    }
+
+    #[test]
+    fn writes_compile_nodes_for_strict_from_cli_or_config() {
+        let arg = EvalArgs {
+            write_metadata: true,
+            ..Default::default()
+        };
+        let strict = model(StaticAnalysisKind::Strict);
+        let baseline = model(StaticAnalysisKind::Baseline);
+        assert!(writes_compile_nodes(&arg, Some(&strict)));
+        assert!(!writes_compile_nodes(&arg, Some(&baseline)));
+        assert!(!writes_compile_nodes(&arg, None));
+
+        let cli = EvalArgs {
+            write_metadata: true,
+            static_analysis: Some(StaticAnalysisKind::Strict),
+            ..Default::default()
+        };
+        assert!(writes_compile_nodes(&cli, Some(&baseline)));
+    }
 }
