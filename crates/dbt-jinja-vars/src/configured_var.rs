@@ -248,6 +248,76 @@ mod tests {
     }
 
     #[test]
+    fn var_default_positional_map_with_default_key_is_used_as_map() {
+        let env = make_env_with_var();
+        let template = env
+            .template_from_str("{{ var('thresholds', {'default': 10, 'prod': 100}).prod }}")
+            .unwrap();
+
+        let rendered = template.render(minijinja::context!(), &[]).unwrap();
+        assert_eq!(rendered, "100");
+    }
+
+    #[test]
+    fn var_unknown_keyword_argument_errors() {
+        let env = make_env_with_var();
+        let template = env
+            .template_from_str("{{ var('x', default='abc', defualt=5) }}")
+            .unwrap();
+
+        assert!(template.render(minijinja::context!(), &[]).is_err());
+    }
+
+    #[test]
+    fn var_extra_positional_argument_errors() {
+        let env = make_env_with_var();
+        let template = env
+            .template_from_str("{{ var('x', 'abc', 'extra') }}")
+            .unwrap();
+
+        let err = template.render(minijinja::context!(), &[]).unwrap_err();
+        assert!(
+            err.to_string().contains("positional arguments"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn var_default_keyword_undefined_is_used_when_var_missing() {
+        let env = make_env_with_var();
+        let template = env
+            .template_from_str(
+                "{% set x = var('x', default=missing_thing) %}{% if x is undefined %}UNDEFINED{% else %}DEFINED{% endif %}",
+            )
+            .unwrap();
+
+        let rendered = template.render(minijinja::context!(), &[]).unwrap();
+        assert_eq!(rendered, "UNDEFINED");
+    }
+
+    #[test]
+    fn var_default_positional_map_with_none_default_key_is_used_as_map() {
+        let env = make_env_with_var();
+        let template = env
+            .template_from_str("{% set x = var('x', {'default': None, 'prod': 100}) %}{{ x.prod }}")
+            .unwrap();
+
+        let rendered = template.render(minijinja::context!(), &[]).unwrap();
+        assert_eq!(rendered, "100");
+    }
+
+    #[test]
+    fn var_name_and_default_keyword_arguments() {
+        let env = make_env_with_var();
+        let template = env
+            .template_from_str("{{ var(name='x', default='abc') }}")
+            .unwrap();
+
+        let rendered = template.render(minijinja::context!(), &[]).unwrap();
+        assert_eq!(rendered, "abc");
+    }
+
+    #[test]
     fn cli_var_unquoted_date_scalar_supports_strftime() {
         let env = make_env_with_var();
         let cli_vars: BTreeMap<String, dbt_yaml::Value> =
