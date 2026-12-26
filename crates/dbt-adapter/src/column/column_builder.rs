@@ -962,4 +962,52 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_redshift_static_schema_keeps_numeric_precision() {
+        // Static analysis compares declared types against columns built
+        // from the downloaded (SDF) schema, not get_columns_in_relation.
+        // The sized type composed from SVV_ALL_COLUMNS (covered by
+        // test_redshift_sized_data_type) must survive SDF conversion and
+        // column building, or dbt1058 fires on a declared numeric(25,1)
+        // (issue 17604).
+        use crate::sql_types::{arrow_schema_to_sdf_schema, make_arrow_field_v2};
+        use arrow_schema::Schema;
+
+        let type_ops = DefaultTypeOps::new(AdapterType::Redshift);
+        let field = make_arrow_field_v2(
+            &type_ops,
+            "uptime_pct".to_string(),
+            "numeric(25,1)",
+            Some(true),
+            None,
+        )
+        .unwrap();
+        let sdf =
+            arrow_schema_to_sdf_schema(Arc::new(Schema::new(vec![field])), &type_ops).unwrap();
+        let column = ColumnBuilder::new(AdapterType::Redshift)
+            .build(&sdf.inner().fields()[0], &type_ops)
+            .unwrap();
+        assert_eq!(column.data_type(), "NUMERIC(25,1)");
+        assert_eq!(column.numeric_precision(), Some(25));
+        assert_eq!(column.numeric_scale(), Some(1));
+
+        // Varchar length lives only in field metadata, so this also
+        // proves SDF conversion preserves it on the same path.
+        let field = make_arrow_field_v2(
+            &type_ops,
+            "notes".to_string(),
+            "character varying(1024)",
+            Some(true),
+            None,
+        )
+        .unwrap();
+        let sdf =
+            arrow_schema_to_sdf_schema(Arc::new(Schema::new(vec![field])), &type_ops).unwrap();
+        let column = ColumnBuilder::new(AdapterType::Redshift)
+            .build(&sdf.inner().fields()[0], &type_ops)
+            .unwrap();
+        assert_eq!(column.data_type(), "character varying(1024)");
+        assert_eq!(column.char_size(), Some(1024));
+    }
 }
