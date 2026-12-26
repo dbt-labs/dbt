@@ -480,6 +480,39 @@ pub(crate) fn join_show_tables_and_svv_columns(
     })
 }
 
+/// Rebuild the sized Redshift type from SVV_ALL_COLUMNS parts.
+///
+/// `data_type` there is bare (`character varying`, `numeric`); the real
+/// length / precision / scale live in `character_maximum_length`,
+/// `numeric_precision` and `numeric_scale`. Dropping them made cached
+/// schemas report varchar(256) / numeric(38,10) for every sized column
+/// (issue 17604).
+fn redshift_sized_data_type(
+    data_type: &str,
+    character_maximum_length: Option<i32>,
+    numeric_precision: Option<i32>,
+    numeric_scale: Option<i32>,
+) -> String {
+    let trimmed = data_type.trim();
+    if trimmed.contains('(') {
+        return trimmed.to_string();
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "character" | "character varying" | "char" | "varchar" | "nchar" | "nvarchar"
+        | "varbinary" | "binary" | "binary varying" | "varbyte" => match character_maximum_length {
+            Some(length) if length > 0 => format!("{trimmed}({length})"),
+            _ => trimmed.to_string(),
+        },
+        "numeric" | "decimal" => match numeric_precision {
+            Some(precision) if precision > 0 => {
+                format!("{trimmed}({precision},{})", numeric_scale.unwrap_or(0))
+            }
+            _ => trimmed.to_string(),
+        },
+        _ => trimmed.to_string(),
+    }
+}
+
 pub(crate) struct RedshiftListRelationsSchemasStrategy {
     adapter: AdapterImpl,
 }
@@ -522,6 +555,9 @@ impl ListRelationsSchemasStrategy for RedshiftListRelationsSchemasStrategy {
                 "SELECT
     column_name,
     data_type,
+    character_maximum_length,
+    numeric_precision,
+    numeric_scale,
     is_nullable,
     remarks,
     EXISTS(SELECT 1 FROM SVV_EXTERNAL_TABLES
@@ -547,6 +583,10 @@ AND table_name = '{identifier_literal}'"
             let mut fields = Vec::new();
             let column_names = batch.column_values::<StringArray>("column_name")?;
             let data_types = batch.column_values::<StringArray>("data_type")?;
+            let character_maximum_lengths =
+                batch.column_values::<Int32Array>("character_maximum_length")?;
+            let numeric_precisions = batch.column_values::<Int32Array>("numeric_precision")?;
+            let numeric_scales = batch.column_values::<Int32Array>("numeric_scale")?;
             let is_nullables = batch.column_values::<StringArray>("is_nullable")?;
             let comments = batch.column_values::<StringArray>("remarks")?;
             let is_external_flags = batch.column_values::<BooleanArray>("is_external")?;
@@ -559,7 +599,13 @@ AND table_name = '{identifier_literal}'"
 
             for i in 0..batch.num_rows() {
                 let name = column_names.value(i);
-                let data_type = data_types.value(i);
+                let data_type = redshift_sized_data_type(
+                    data_types.value(i),
+                    (!character_maximum_lengths.is_null(i))
+                        .then(|| character_maximum_lengths.value(i)),
+                    (!numeric_precisions.is_null(i)).then(|| numeric_precisions.value(i)),
+                    (!numeric_scales.is_null(i)).then(|| numeric_scales.value(i)),
+                );
                 let is_nullable = is_nullables.value(i) == "YES";
                 let comment = match comments.value(i) {
                     "" => None,
@@ -569,7 +615,7 @@ AND table_name = '{identifier_literal}'"
                 let field = make_arrow_field_v2(
                     adapter.engine().type_ops().as_ref(),
                     String::from(name),
-                    data_type,
+                    &data_type,
                     Some(is_nullable),
                     comment,
                 )?;
@@ -2083,5 +2129,52 @@ mod tests {
         assert_eq!(batch.num_rows(), 0);
         // Schema stays well-formed so the downstream parsers short-circuit on 0 rows.
         assert_eq!(batch.schema().fields().len(), 10);
+    }
+
+    #[test]
+    fn test_redshift_sized_data_type() {
+        // SVV_ALL_COLUMNS data_type is bare; sizes are separate columns
+        // (issue 17604).
+        assert_eq!(
+            redshift_sized_data_type("character varying", Some(1024), None, None),
+            "character varying(1024)"
+        );
+        assert_eq!(
+            redshift_sized_data_type("character", Some(10), None, None),
+            "character(10)"
+        );
+        assert_eq!(
+            redshift_sized_data_type("numeric", None, Some(20), Some(5)),
+            "numeric(20,5)"
+        );
+        assert_eq!(
+            redshift_sized_data_type("decimal", None, Some(18), None),
+            "decimal(18,0)"
+        );
+        assert_eq!(
+            redshift_sized_data_type("varbinary", Some(512), None, None),
+            "varbinary(512)"
+        );
+        assert_eq!(
+            redshift_sized_data_type("binary varying", Some(512), None, None),
+            "binary varying(512)"
+        );
+        // Already sized, unsized, and non-sized types pass through.
+        assert_eq!(
+            redshift_sized_data_type("character varying(50)", Some(1024), None, None),
+            "character varying(50)"
+        );
+        assert_eq!(
+            redshift_sized_data_type("character varying", None, None, None),
+            "character varying"
+        );
+        assert_eq!(
+            redshift_sized_data_type("integer", None, Some(32), Some(0)),
+            "integer"
+        );
+        assert_eq!(
+            redshift_sized_data_type("array<varchar(10)>", Some(10), None, None),
+            "array<varchar(10)>"
+        );
     }
 }

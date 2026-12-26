@@ -1,5 +1,7 @@
 use crate::catalog_relation::CatalogRelation;
-use crate::column::{BigqueryColumnMode, Column, ColumnBuilder};
+use crate::column::{
+    BigqueryColumnMode, Column, ColumnBuilder, redshift_cached_field_needs_catalog,
+};
 use crate::config::AdapterConfig;
 use crate::connection::{ConnectionGuard, borrow_tlocal_connection, open_transaction};
 use crate::engine::stmt::Stmt;
@@ -2269,6 +2271,35 @@ impl AdapterImpl {
             return Ok(None);
         };
 
+        // A cached Redshift schema fetched from the warehouse can lose
+        // varchar lengths and numeric precision/scale (Arrow has nowhere
+        // to put them). When a sized field cannot prove its real type from
+        // warehouse metadata, fall back to the catalog macro rather than
+        // reporting the defaults varchar(256) / numeric(38,10), which
+        // silently truncate casts built from these columns (issue 17604).
+        // Entries that did not come from the warehouse (local YAML, seeds,
+        // compiled schemas: no original warehouse schema) keep answering
+        // from cache, since the relation may not exist in the warehouse yet.
+        if self.adapter_type() == Redshift
+            && from_cache.original().is_some()
+            && from_cache
+                .inner()
+                .metadata()
+                .get("DBT:schema_origin")
+                .is_none_or(|origin| origin != "local")
+            && from_cache.inner().fields().iter().any(|field| {
+                redshift_cached_field_needs_catalog(field)
+                    && from_cache
+                        .original()
+                        .and_then(|original| original.field_with_name(field.name()).ok())
+                        .is_none_or(|original_field| {
+                            redshift_cached_field_needs_catalog(original_field)
+                        })
+            })
+        {
+            return Ok(None);
+        }
+
         let cached_columns = self.schema_to_columns(from_cache.original(), from_cache.inner())?;
         #[cfg(debug_assertions)]
         debug_compare_column_types(state, relation, self, cached_columns.clone());
@@ -3823,7 +3854,7 @@ impl AdapterImpl {
     /// driver-generated schemas versus canonicalized sdf frontend schemas
     pub fn schema_to_columns(
         &self,
-        _original: Option<&Arc<Schema>>,
+        original: Option<&Arc<Schema>>,
         schema: &Arc<Schema>,
     ) -> AdapterResult<Vec<Arc<Column>>> {
         let type_formatter = self.engine().type_ops();
@@ -3832,8 +3863,31 @@ impl AdapterImpl {
         let fields = schema.fields();
         let mut columns = Vec::<Arc<Column>>::with_capacity(fields.len());
         for field in fields {
+            // The original warehouse schema can carry the sized type
+            // (varchar(1024), numeric(20,5)) in field metadata where the
+            // canonical schema dropped it; recover it for Redshift so the
+            // column does not report the defaults (issue 17604).
+            let field = if self.adapter_type() == Redshift
+                && crate::sql_types::original_type_string(Redshift, field).is_none()
+            {
+                match original
+                    .and_then(|original| original.field_with_name(field.name()).ok())
+                    .and_then(|original_field| {
+                        crate::sql_types::original_type_string(Redshift, original_field)
+                            .map(|text| text.into_owned())
+                    }) {
+                    Some(type_text) => {
+                        let mut metadata = field.metadata().clone();
+                        metadata.insert("type_text".to_string(), type_text);
+                        Arc::new(field.as_ref().clone().with_metadata(metadata))
+                    }
+                    None => Arc::clone(field),
+                }
+            } else {
+                Arc::clone(field)
+            };
             // XXX: consider changing build() to return a Box<Column>
-            let column = builder.build(field, type_formatter.as_ref())?;
+            let column = builder.build(&field, type_formatter.as_ref())?;
             columns.push(Arc::from(column));
         }
         Ok(columns)
