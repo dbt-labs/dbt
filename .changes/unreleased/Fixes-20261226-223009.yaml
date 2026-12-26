@@ -1,0 +1,7 @@
+kind: Fixes
+body: Unknown method in a YAML selector now errors instead of silently becoming an fqn/path/file selector for the value
+time: 2026-12-26T22:30:09.032953463Z
+custom:
+    author: ksaiharshavinay
+    issue: "17665"
+    project: dbt-core

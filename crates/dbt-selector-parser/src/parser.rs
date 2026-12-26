@@ -19,13 +19,20 @@ use dbt_schemas::schemas::selectors::{
 };
 
 /// Splits a `tag` / `config.materialized`-style method string into its name and
-/// sub-arguments, inferring the name from the value when unrecognised.
-fn split_method(method: &str, value: &SelectorMethodValue) -> (MethodName, Vec<String>) {
+/// sub-arguments. An unrecognised method is an error, matching the CLI
+/// selector parser. Unsupported (non-scalar) values for a known method are
+/// still deferred and error at resolve time.
+fn split_method(method: &str) -> FsResult<(MethodName, Vec<String>)> {
     let mut parts = method.split('.').map(|s| s.to_string());
     let head = parts.next().unwrap();
-    let name = MethodName::from_str(&head)
-        .unwrap_or_else(|_| MethodName::default_for(value.scalar().map_or("", |v| v.as_str())));
-    (name, parts.collect())
+    let name = MethodName::from_str(&head).map_err(|_| {
+        fs_err!(
+            ErrorCode::SelectorError,
+            "Invalid node selector method: `{}`",
+            head
+        )
+    })?;
+    Ok((name, parts.collect()))
 }
 
 /// Crosses the crate boundary between the YAML-side and resolver-side value types.
@@ -224,7 +231,7 @@ impl SelectorParser {
                 let indirect_selection = expr.indirect_selection;
                 let exclude = expr.exclude;
                 // ── 1️⃣  resolve method / args ────────────────────────────────
-                let (name, args) = split_method(&expr.method, &value);
+                let (name, args) = split_method(&expr.method)?;
 
                 // ── 2️⃣  normalise depth flags ────────────────────────────────
                 let pd = if parents && parents_depth.is_none() {
@@ -269,7 +276,7 @@ impl SelectorParser {
             }
             AtomExpr::MethodKey(method_value) => {
                 let (m, v) = method_value.into_iter().next().unwrap();
-                let (name, args) = split_method(&m, &v);
+                let (name, args) = split_method(&m)?;
                 Ok(criteria_for_value(&v, |value| {
                     SelectionCriteria::new(
                         name,
@@ -384,6 +391,70 @@ mod tests {
     }
 
     #[test]
+    fn test_unknown_method_errors() {
+        let parser = SelectorParser::new(BTreeMap::new());
+        let expr = SelectorExpr::Atom(AtomExpr::Method(MethodAtomExpr {
+            method: "tga".to_string(),
+            value: SelectorValue::from("nightly").into(),
+            childrens_parents: false,
+            parents: false,
+            children: false,
+            parents_depth: None,
+            children_depth: None,
+            indirect_selection: Some(IndirectSelection::default()),
+            exclude: None,
+        }));
+        let result = parser.parse_definition(&SelectorDefinitionValue::Full(expr));
+        assert!(
+            result.is_err(),
+            "unknown method should error, got {result:?}"
+        );
+        if let Err(e) = result {
+            assert_eq!(e.code, ErrorCode::SelectorError);
+            assert_contains!(e.to_string(), "Invalid node selector method: `tga`");
+        }
+    }
+
+    #[test]
+    fn test_unknown_method_key_errors() {
+        let parser = SelectorParser::new(BTreeMap::new());
+        let mut method_value = BTreeMap::new();
+        method_value.insert("tga".to_string(), SelectorValue::from("nightly").into());
+        let result = parser.parse_atom(&AtomExpr::MethodKey(method_value));
+        assert!(
+            result.is_err(),
+            "unknown method key should error, got {result:?}"
+        );
+        if let Err(e) = result {
+            assert_eq!(e.code, ErrorCode::SelectorError);
+            assert_contains!(e.to_string(), "Invalid node selector method: `tga`");
+        }
+    }
+
+    #[test]
+    fn test_unknown_method_with_sequence_value_errors() {
+        let parser = SelectorParser::new(BTreeMap::new());
+        let expr = SelectorExpr::Atom(AtomExpr::Method(MethodAtomExpr {
+            method: "tga".to_string(),
+            value: SelectorMethodValue::Unsupported(Box::new(dbt_yaml::Value::from(vec![
+                dbt_yaml::Value::from("a"),
+            ]))),
+            childrens_parents: false,
+            parents: false,
+            children: false,
+            parents_depth: None,
+            children_depth: None,
+            indirect_selection: Some(IndirectSelection::default()),
+            exclude: None,
+        }));
+        let result = parser.parse_definition(&SelectorDefinitionValue::Full(expr));
+        assert!(
+            result.is_err(),
+            "unknown method should error, got {result:?}"
+        );
+    }
+
+    #[test]
     /// Test that MethodKey with multiple pairs fails validation.
     /// Expects an error indicating exactly one key-value pair is required.
     fn test_method_key_multiple_pairs() {
@@ -448,7 +519,7 @@ mod tests {
         let parser = SelectorParser::new(BTreeMap::new());
 
         let expr = SelectorExpr::Atom(AtomExpr::Method(MethodAtomExpr {
-            method: "not_a_known_method".to_string(),
+            method: "path".to_string(),
             value: SelectorMethodValue::Unsupported(Box::new(dbt_yaml::Value::from(Vec::<
                 dbt_yaml::Value,
             >::new(
