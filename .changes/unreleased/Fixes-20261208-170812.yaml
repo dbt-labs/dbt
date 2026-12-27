@@ -1,0 +1,7 @@
+kind: Fixes
+body: 'Databricks: `adapter.get_columns_in_relation()` no longer returns the partition columns of a partitioned table twice when columns are read with plain `DESCRIBE TABLE`, for example on all-purpose clusters.'
+time: 2026-12-08T17:08:12.997565496-05:00
+custom:
+    author: shashankkongara
+    issue: "17357"
+    project: dbt-core
