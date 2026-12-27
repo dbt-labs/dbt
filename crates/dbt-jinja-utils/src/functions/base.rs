@@ -827,18 +827,18 @@ pub fn try_or_compiler_error_fn()
 }
 
 /// Return an iterator of tuples where each tuple contains the i-th element from each of the input iterables.
-/// dbt's zip also supports a custom kwarg `fillvalue` (default=None) to match the longest iterable.
+/// If any argument is not iterable, return the `default` kwarg (none when not given), matching dbt-core.
 ///
 /// Args:
-///     *iterables: Two or more iterables
-///     fillvalue: (optional) Value to fill in shorter iterables, default=None
+///     *iterables: Any number of iterables
+///     default: (optional) Value to return if an argument is not iterable
 ///
 /// Example:
 /// ```jinja
 /// {% set list1 = [1, 2] %}
-/// {% set list2 = ['a', 'b', 'c'] %}
-/// {% set pairs = zip(list1, list2, fillvalue='N/A') %}
-/// -- Returns [(1, 'a'), (2, 'b'), ('N/A', 'c')]
+/// {% set list2 = ['a', 'b'] %}
+/// {% set pairs = zip(list1, list2) %}
+/// -- Returns [(1, 'a'), (2, 'b')]
 /// ```
 pub fn zip_fn() -> impl Fn(&[Value], Kwargs) -> Result<Value, Error> {
     move |args: &[Value], kwargs: Kwargs| -> Result<Value, Error> {
@@ -849,11 +849,8 @@ pub fn zip_fn() -> impl Fn(&[Value], Kwargs) -> Result<Value, Error> {
             ));
         }
 
-        let default = match (kwargs.get::<Value>("default"), args.get(1)) {
-            (Ok(value), _) => Some(value),
-            (_, Some(value)) => Some(value.clone()),
-            _ => None,
-        };
+        let default = kwargs.get::<Value>("default").ok();
+        kwargs.assert_all_used()?;
 
         // Try to convert each argument to an internal Vec<Value>
         let mut iterators: Vec<Vec<Value>> = Vec::new();
@@ -2173,5 +2170,34 @@ UPDATE=MONTECARLO
 ";
 
         assert_eq!(rendered, expected);
+    }
+
+    #[test]
+    fn test_zip_default_is_keyword_only() {
+        let mut env = Environment::new();
+        env.add_function("zip", zip_fn());
+
+        // A non-iterable argument returns the `default` kwarg, or none
+        // when it is not given. The second iterable is not the default.
+        for (template, expected) in [
+            ("{{ zip(12, ['alice', 'bob']) }}", "None"),
+            ("{{ zip(['alice', 'bob'], 12) }}", "None"),
+            ("{{ zip(12, ['alice', 'bob'], default=[]) }}", "[]"),
+            ("{{ zip([1, 2], ['alice', 'bob']) | list | length }}", "2"),
+        ] {
+            let tmpl = env.template_from_str(template).unwrap();
+            assert_eq!(
+                tmpl.render(Value::UNDEFINED, &[]).unwrap(),
+                expected,
+                "{template}"
+            );
+        }
+
+        // Unknown kwargs (e.g. fillvalue, which dbt-core does not have)
+        // must error instead of being silently ignored.
+        let tmpl = env
+            .template_from_str("{{ zip([1, 2], ['a', 'b', 'c'], fillvalue='N/A') | list }}")
+            .unwrap();
+        assert!(tmpl.render(Value::UNDEFINED, &[]).is_err());
     }
 }
