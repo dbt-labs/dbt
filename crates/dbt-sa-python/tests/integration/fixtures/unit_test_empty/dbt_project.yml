@@ -1,0 +1,9 @@
+name: 'unit_test_empty'
+config-version: 2
+version: '0.1'
+
+profile: 'unit_test_empty'
+
+model-paths: ["models"]
+clean-targets:
+  - "target"
