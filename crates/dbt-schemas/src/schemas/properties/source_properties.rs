@@ -72,4 +72,7 @@ pub struct TablesConfig {
     pub static_analysis_config: Option<StaticAnalysisConfig>,
     pub external_location: Option<String>,
     pub formatter: Option<String>,
+    /// Table-level schema override (dbt-core#16366): when set, the source
+    /// table resolves to this schema instead of the parent source's schema.
+    pub schema: Option<String>,
 }

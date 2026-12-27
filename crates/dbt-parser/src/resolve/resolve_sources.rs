@@ -622,6 +622,7 @@ pub async fn resolve_sources(
             &table_name,
             default_database,
             routed_database,
+            source_config.schema.as_deref(),
         );
         let (database, schema, identifier, quoting) = normalize_quoting(
             &table_quoting.try_into()?,
@@ -977,6 +978,9 @@ fn merge_table_into_schema_config(
         sync: table_config.sync.clone(),
         external_location: table_config.external_location.clone(),
         formatter: table_config.formatter.clone(),
+        // Table-level schema override (dbt-core#16366); `default_to` below
+        // fills it from source-level config when the table sets none.
+        schema: table_config.schema.clone(),
         static_analysis: None,
         static_analysis_config: table_config.static_analysis_config.clone(),
         __warehouse_specific_config__: Default::default(),
@@ -1023,15 +1027,19 @@ fn resolve_relation_parts(
     table_name: &str,
     default_database: &str,
     catalog_database: Option<&str>,
+    // Merged (table wins over source) `config.schema` override, if any
+    // (dbt-core#16366). Sources bypass the `generate_schema_name` macro, so
+    // the override is used literally, as in dbt-core v1.
+    config_schema: Option<&str>,
 ) -> (String, String, String) {
     let database: String = catalog_database
         .map(ToOwned::to_owned)
         .or_else(|| source.database.clone())
         .unwrap_or_else(|| default_database.to_owned());
-    let schema = source
-        .schema
-        .clone()
+    let schema = config_schema
         .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| source.schema.clone().filter(|s| !s.is_empty()))
         .unwrap_or_else(|| source.name.clone());
 
     // Preserve the raw user-provided identifier (including any embedded quote
@@ -1423,11 +1431,33 @@ my_project:
         }
     }
 
+    /// Regression test for dbt-core#16366: a table-level `config.schema`
+    /// must survive deserialization instead of being silently dropped.
+    #[test]
+    fn table_config_schema_is_retained_from_yaml() {
+        let table: Tables = dbt_jinja_utils::serde::from_yaml_raw(
+            r#"
+name: STUDENT_ACADEMIC_UNIT
+config:
+  schema: sa_das_sadb_ingest_mi
+"#,
+            None,
+            false,
+            None,
+        )
+        .expect("a valid table block");
+        assert_eq!(
+            table.config.as_ref().and_then(|c| c.schema.as_deref()),
+            Some("sa_das_sadb_ingest_mi")
+        );
+    }
+
     #[test]
     fn test_resolve_relation_parts_schema_omitted_defaults_to_source_name() {
         let source = source_with("dummy_src", None);
         let table = table_with("src", None);
-        let (_, schema, _) = resolve_relation_parts(&source, &table, "src", "default_db", None);
+        let (_, schema, _) =
+            resolve_relation_parts(&source, &table, "src", "default_db", None, None);
         assert_eq!(schema, "dummy_src");
     }
 
@@ -1435,7 +1465,8 @@ my_project:
     fn test_resolve_relation_parts_schema_explicit_empty_defaults_to_source_name() {
         let source = source_with("dummy_src", Some(""));
         let table = table_with("src", None);
-        let (_, schema, _) = resolve_relation_parts(&source, &table, "src", "default_db", None);
+        let (_, schema, _) =
+            resolve_relation_parts(&source, &table, "src", "default_db", None, None);
         assert_eq!(schema, "dummy_src");
     }
 
@@ -1443,15 +1474,65 @@ my_project:
     fn test_resolve_relation_parts_schema_explicit_non_empty_is_kept() {
         let source = source_with("dummy_src", Some("custom_schema"));
         let table = table_with("src", None);
-        let (_, schema, _) = resolve_relation_parts(&source, &table, "src", "default_db", None);
+        let (_, schema, _) =
+            resolve_relation_parts(&source, &table, "src", "default_db", None, None);
         assert_eq!(schema, "custom_schema");
+    }
+
+    /// dbt-core#16366: a table-level `config.schema` override wins over the
+    /// parent source's schema, and over the source name when the source
+    /// schema is omitted.
+    #[test]
+    fn test_resolve_relation_parts_config_schema_overrides_source_schema() {
+        let source = source_with("sadb", Some("sa_das_sadb_ingest"));
+        let table = table_with("STUDENT_ACADEMIC_UNIT", None);
+        let (_, schema, _) = resolve_relation_parts(
+            &source,
+            &table,
+            "STUDENT_ACADEMIC_UNIT",
+            "compile_db",
+            None,
+            Some("sa_das_sadb_ingest_mi"),
+        );
+        assert_eq!(schema, "sa_das_sadb_ingest_mi");
+    }
+
+    #[test]
+    fn test_resolve_relation_parts_config_schema_overrides_source_name() {
+        let source = source_with("sadb", None);
+        let table = table_with("STUDENT_ACADEMIC_UNIT", None);
+        let (_, schema, _) = resolve_relation_parts(
+            &source,
+            &table,
+            "STUDENT_ACADEMIC_UNIT",
+            "compile_db",
+            None,
+            Some("sa_das_sadb_ingest_mi"),
+        );
+        assert_eq!(schema, "sa_das_sadb_ingest_mi");
+    }
+
+    #[test]
+    fn test_resolve_relation_parts_config_schema_explicit_empty_falls_back() {
+        let source = source_with("sadb", Some("sa_das_sadb_ingest"));
+        let table = table_with("STUDENT_ACADEMIC_UNIT", None);
+        let (_, schema, _) = resolve_relation_parts(
+            &source,
+            &table,
+            "STUDENT_ACADEMIC_UNIT",
+            "compile_db",
+            None,
+            Some(""),
+        );
+        assert_eq!(schema, "sa_das_sadb_ingest");
     }
 
     #[test]
     fn test_resolve_relation_parts_identifier_omitted_defaults_to_table_name() {
         let source = source_with("dummy_src", None);
         let table = table_with("src", None);
-        let (_, _, identifier) = resolve_relation_parts(&source, &table, "src", "default_db", None);
+        let (_, _, identifier) =
+            resolve_relation_parts(&source, &table, "src", "default_db", None, None);
         assert_eq!(identifier, "src");
     }
 
@@ -1459,7 +1540,8 @@ my_project:
     fn test_resolve_relation_parts_identifier_explicit_empty_defaults_to_table_name() {
         let source = source_with("dummy_src", None);
         let table = table_with("src", Some(""));
-        let (_, _, identifier) = resolve_relation_parts(&source, &table, "src", "default_db", None);
+        let (_, _, identifier) =
+            resolve_relation_parts(&source, &table, "src", "default_db", None, None);
         assert_eq!(identifier, "src");
     }
 
@@ -1467,7 +1549,8 @@ my_project:
     fn test_resolve_relation_parts_identifier_explicit_non_empty_is_kept() {
         let source = source_with("dummy_src", None);
         let table = table_with("src", Some("custom_identifier"));
-        let (_, _, identifier) = resolve_relation_parts(&source, &table, "src", "default_db", None);
+        let (_, _, identifier) =
+            resolve_relation_parts(&source, &table, "src", "default_db", None, None);
         assert_eq!(identifier, "custom_identifier");
     }
 
@@ -1475,7 +1558,8 @@ my_project:
     fn test_resolve_relation_parts_database_omitted_defaults_to_default_database() {
         let source = source_with("dummy_src", None);
         let table = table_with("src", None);
-        let (database, _, _) = resolve_relation_parts(&source, &table, "src", "default_db", None);
+        let (database, _, _) =
+            resolve_relation_parts(&source, &table, "src", "default_db", None, None);
         assert_eq!(database, "default_db");
     }
 
@@ -1483,8 +1567,14 @@ my_project:
     fn test_resolve_relation_parts_database_from_catalog_when_source_omits_it() {
         let source = source_with("dummy_src", None);
         let table = table_with("src", None);
-        let (database, _, _) =
-            resolve_relation_parts(&source, &table, "src", "default_db", Some("rest_attached"));
+        let (database, _, _) = resolve_relation_parts(
+            &source,
+            &table,
+            "src",
+            "default_db",
+            Some("rest_attached"),
+            None,
+        );
         assert_eq!(database, "rest_attached");
     }
 
@@ -1496,8 +1586,14 @@ my_project:
         let mut source = source_with("dummy_src", None);
         source.database = Some("explicit_db".to_string());
         let table = table_with("src", None);
-        let (database, _, _) =
-            resolve_relation_parts(&source, &table, "src", "default_db", Some("rest_attached"));
+        let (database, _, _) = resolve_relation_parts(
+            &source,
+            &table,
+            "src",
+            "default_db",
+            Some("rest_attached"),
+            None,
+        );
         assert_eq!(database, "rest_attached");
     }
 
@@ -1506,8 +1602,14 @@ my_project:
         let mut source = source_with("dummy_src", None);
         source.database = Some(String::new());
         let table = table_with("src", None);
-        let (database, _, _) =
-            resolve_relation_parts(&source, &table, "src", "default_db", Some("rest_attached"));
+        let (database, _, _) = resolve_relation_parts(
+            &source,
+            &table,
+            "src",
+            "default_db",
+            Some("rest_attached"),
+            None,
+        );
         assert_eq!(database, "rest_attached");
     }
 
@@ -1517,8 +1619,14 @@ my_project:
         // matching dbt v1, which never derives a source's schema from a catalog.
         let source = source_with("dummy_src", None);
         let table = table_with("src", None);
-        let (_, schema, _) =
-            resolve_relation_parts(&source, &table, "src", "default_db", Some("rest_attached"));
+        let (_, schema, _) = resolve_relation_parts(
+            &source,
+            &table,
+            "src",
+            "default_db",
+            Some("rest_attached"),
+            None,
+        );
         assert_eq!(schema, "dummy_src");
     }
 
@@ -1527,7 +1635,8 @@ my_project:
         let mut source = source_with("dummy_src", None);
         source.database = Some(String::new());
         let table = table_with("src", None);
-        let (database, _, _) = resolve_relation_parts(&source, &table, "src", "default_db", None);
+        let (database, _, _) =
+            resolve_relation_parts(&source, &table, "src", "default_db", None, None);
         assert_eq!(database, "");
     }
 
@@ -1548,6 +1657,31 @@ my_project:
         };
         let overridden = merge_table_into_schema_config(Some(&source), &table, "src", "t").unwrap();
         assert_eq!(overridden.adapter, Some(AdapterType::Databricks));
+    }
+
+    /// dbt-core#16366: a table-level `config.schema` is carried into the
+    /// merged config, wins over a source-level one, and a table without one
+    /// inherits the source-level value.
+    #[test]
+    fn table_schema_overrides_source_config_schema() {
+        let source = SourceConfig {
+            schema: Some("sa_das_sadb_ingest".to_string()),
+            ..Default::default()
+        };
+        let inherited =
+            merge_table_into_schema_config(Some(&source), &TablesConfig::default(), "src", "t")
+                .unwrap();
+        assert_eq!(inherited.schema.as_deref(), Some("sa_das_sadb_ingest"));
+
+        let table = TablesConfig {
+            schema: Some("sa_das_sadb_ingest_mi".to_string()),
+            ..Default::default()
+        };
+        let overridden = merge_table_into_schema_config(Some(&source), &table, "src", "t").unwrap();
+        assert_eq!(overridden.schema.as_deref(), Some("sa_das_sadb_ingest_mi"));
+
+        let table_only = merge_table_into_schema_config(None, &table, "src", "t").unwrap();
+        assert_eq!(table_only.schema.as_deref(), Some("sa_das_sadb_ingest_mi"));
     }
 
     #[test]
