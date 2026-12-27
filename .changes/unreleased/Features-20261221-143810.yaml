@@ -1,0 +1,7 @@
+kind: Features
+body: dbt deps skips Hub packages that are already installed at the locked version, so a repeat run downloads nothing.
+time: 2026-12-21T14:38:10.06788-08:00
+custom:
+    author: fivetran-jamie
+    issue: ""
+    project: dbt-core
