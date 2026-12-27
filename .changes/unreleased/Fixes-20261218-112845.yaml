@@ -1,0 +1,7 @@
+kind: Fixes
+body: Leave model.batch as None on models that are not microbatch, so a {% if model.batch %} guard no longer filters out every row.
+time: 2026-12-18T11:28:45.000000-07:00
+custom:
+    author: neo-bumblebee-ai
+    issue: "17044"
+    project: dbt-core
