@@ -1,0 +1,7 @@
+kind: Fixes
+body: zip() now returns the default kwarg (none when not given) when an argument is not iterable, instead of returning its second argument; unknown kwargs such as fillvalue now error instead of being silently ignored
+time: 2026-12-27T19:54:45.000000000Z
+custom:
+    author: ksaiharshavinay
+    issue: "17671"
+    project: dbt-core
