@@ -1,0 +1,7 @@
+kind: Fixes
+body: 'Invalid state: selector values now error instead of silently selecting nothing'
+time: 2026-12-25T03:54:34.697324336Z
+custom:
+    author: ksaiharshavinay
+    issue: "17658"
+    project: dbt-core

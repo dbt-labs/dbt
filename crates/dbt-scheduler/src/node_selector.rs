@@ -384,10 +384,26 @@ fn match_state(
     current_nodes: Option<&Nodes>,
     adapter_type: AdapterType,
 ) -> FsResult<bool> {
-    let parts: Vec<&str> = pattern.split('.').collect();
-    if parts.is_empty() {
-        return Ok(false);
+    // Reject values outside the set dbt v1 accepts, instead of silently
+    // selecting nothing (or ignoring trailing segments) on a typo.
+    // Validating here, rather than in the caller that reuses externally
+    // computed state selections, keeps that extension point working for
+    // values an external implementation evaluated itself.
+    let is_valid = matches!(pattern, "new" | "old" | "modified" | "unmodified")
+        || pattern
+            .strip_prefix("modified.")
+            .is_some_and(|sub_type| StateModifiedSubType::from_str(sub_type).is_some());
+    if !is_valid {
+        return err!(
+            ErrorCode::SelectorError,
+            "Got an invalid selector \"state:{pattern}\", expected one of \
+             \"new\", \"old\", \"modified\", \"unmodified\", \"modified.body\", \
+             \"modified.configs\", \"modified.persisted_descriptions\", \
+             \"modified.relation\", \"modified.macros\", \"modified.contract\""
+        );
     }
+
+    let parts: Vec<&str> = pattern.split('.').collect();
 
     // For state selectors, we need a node with a unique_id
     if common_attr.unique_id.is_empty() {
@@ -1414,6 +1430,58 @@ mod tests {
             selected,
             BTreeSet::from(["model.project.selected".to_string()])
         );
+    }
+
+    #[test]
+    fn invalid_state_selector_values_error_instead_of_selecting_nothing() {
+        let mut nodes = Nodes::default();
+        nodes.models.insert(
+            "model.project.selected".to_string(),
+            create_test_node("model.project.selected", vec![]),
+        );
+
+        for value in [
+            "modifed",
+            "modified.bogus",
+            "modified.body.extra",
+            "modified.",
+            "new.extra",
+            "old.extra",
+            "unmodified.extra",
+        ] {
+            let select = parse_model_specifiers(&[format!("state:{value}")]).unwrap();
+            let SelectExpression::Atom(criteria) = select else {
+                panic!("expected a single selection criterion");
+            };
+            let result = filter_select_criteria(&nodes, &criteria, None, AdapterType::Bigquery);
+            let err = result.expect_err(&format!("state:{value} should error"));
+            assert!(
+                err.to_string().contains("invalid selector"),
+                "state:{value} error should name the invalid selector, got {err}"
+            );
+        }
+
+        for value in [
+            "new",
+            "old",
+            "modified",
+            "unmodified",
+            "modified.body",
+            "modified.configs",
+            "modified.relation",
+            "modified.persisted_descriptions",
+            "modified.macros",
+            "modified.contract",
+        ] {
+            let select = parse_model_specifiers(&[format!("state:{value}")]).unwrap();
+            let SelectExpression::Atom(criteria) = select else {
+                panic!("expected a single selection criterion");
+            };
+            assert!(
+                filter_select_criteria(&nodes, &criteria, None, AdapterType::Bigquery).is_ok(),
+                "state:{value} should stay valid"
+            );
+        }
     }
 
     #[test]
