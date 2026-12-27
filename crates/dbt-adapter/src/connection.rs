@@ -39,9 +39,9 @@ use dbt_adapter_engine::error::AdapterError;
 // once, so there is no separate connection-admission gate.
 thread_local! {
     static CONNECTION: pri::TlsConnectionContainer = pri::TlsConnectionContainer::new();
-    // The node that left a transaction open on this thread's Redshift connection, if any. Only
-    // Redshift manages transactions (see `AdapterImpl::manages_transactions`), so one marker per
-    // thread is enough. A transaction spans several `execute` calls, so it cannot live in the
+    // The node that left a transaction open on this thread's Redshift or MotherDuck connection, if
+    // any. Only those manage transactions (see `AdapterImpl::manages_transactions`), so one marker
+    // per thread is enough. A transaction spans several `execute` calls, so it cannot live in the
     // per-call guard. Whoever retires that connection must clear it, otherwise a new session
     // would be treated as inside a transaction.
     static OPEN_TRANSACTION: RefCell<Option<Option<String>>> = const { RefCell::new(None) };
@@ -100,7 +100,10 @@ fn slot_of(adapter_type: AdapterType) -> Option<AdapterType> {
 }
 
 fn clear_open_transaction_of(adapter_type: AdapterType) {
-    if matches!(slot_of(adapter_type), None | Some(AdapterType::Redshift)) {
+    if matches!(
+        slot_of(adapter_type),
+        None | Some(AdapterType::Redshift | AdapterType::MotherDuck)
+    ) {
         clear_open_transaction();
     }
 }

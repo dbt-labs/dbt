@@ -1637,27 +1637,27 @@ mod stmt_txn {
         let (result, session) = run_on(engine, script);
 
         assert!(result.is_ok());
-        assert_eq!(session.executed, [script]);
-        assert_eq!(session.execute_update_calls, 1);
+        assert_eq!(session.executed, ["begin", script]);
+        assert_eq!(session.execute_update_calls, 2);
     }
 
     #[test]
     fn motherduck_reports_rows_affected_from_execute_update() {
         let engine = engine_with(AdapterType::MotherDuck, false, &[]);
-        let (result, session) =
-            run_scripted(engine, "delete from t where id < 3", &[Step::Rows(2)]);
+        let (result, session) = run_scripted(
+            engine,
+            "delete from t where id < 3",
+            &[Step::Ok, Step::Rows(2)],
+        );
 
         let (response, _) = result.expect("delete should succeed");
-        assert_eq!(session.execute_update_calls, 1);
+        // The first call is the transaction's `begin`.
+        assert_eq!(session.execute_update_calls, 2);
         assert_eq!(response.known_rows_affected(), Some(2));
     }
 
     const USE_TRANSACTIONS: &str = "redshift_use_transactions";
     const SKIP_TRANSACTIONS: &str = "redshift_skip_autocommit_transaction_statements";
-
-    fn redshift_engine(flags: &[(&str, bool)]) -> Arc<dyn AdapterEngine> {
-        redshift_engine_with(false, flags)
-    }
 
     fn redshift_engine_with(bridge: bool, flags: &[(&str, bool)]) -> Arc<dyn AdapterEngine> {
         engine_with(AdapterType::Redshift, bridge, flags)
@@ -1700,13 +1700,22 @@ mod stmt_txn {
         flags: &[(&str, bool)],
         calls: &[(&str, bool)],
     ) -> (AdapterResult<()>, Session) {
-        let engine = redshift_engine(flags);
+        run_calls(AdapterType::Redshift, flags, calls)
+    }
+
+    /// [`run_redshift`] for any adapter type.
+    fn run_calls(
+        adapter_type: AdapterType,
+        flags: &[(&str, bool)],
+        calls: &[(&str, bool)],
+    ) -> (AdapterResult<()>, Session) {
+        let engine = engine_with(adapter_type, false, flags);
         let adapter = AdapterImpl::new(Arc::clone(&engine), None);
         let session = Arc::new(Mutex::new(Session::default()));
         drop_thread_local_connection();
         let mut result = Ok(());
         let mut conn = ConnectionGuard::new(
-            AdapterType::Redshift,
+            adapter_type,
             Box::new(ScriptedConnection(Arc::clone(&session))),
         );
         for (sql, auto_begin) in calls {
@@ -1837,6 +1846,50 @@ mod stmt_txn {
         assert!(result.is_err());
         assert_eq!(session.executed, [RETRYABLE_SQL, RETRYABLE_SQL]);
         assert_eq!(session.statements, 2, "each attempt makes a new statement");
+    }
+
+    fn run_motherduck(calls: &[(&str, bool)]) -> (AdapterResult<()>, Session) {
+        run_calls(AdapterType::MotherDuck, &[], calls)
+    }
+
+    #[test]
+    fn motherduck_opens_one_transaction_for_auto_begin_statements() {
+        let (result, session) = run_motherduck(&[
+            ("delete from t", true),
+            ("insert into t select 1", true),
+            ("commit", false),
+            ("select 1", false),
+        ]);
+
+        assert!(result.is_ok());
+        assert_eq!(
+            session.executed,
+            [
+                "begin",
+                "delete from t",
+                "insert into t select 1",
+                "commit",
+                "select 1"
+            ]
+        );
+        assert!(open_transaction().is_none());
+    }
+
+    #[test]
+    fn motherduck_statement_without_auto_begin_does_not_open_a_transaction() {
+        let (_, session) = run_motherduck(&[("select 1", false)]);
+
+        assert_eq!(session.executed, ["select 1"]);
+        assert!(open_transaction().is_none());
+    }
+
+    #[test]
+    fn motherduck_failure_inside_the_transaction_is_not_retried() {
+        let (result, session) = run_motherduck(&[(RETRYABLE_SQL, true)]);
+
+        assert!(result.is_err());
+        assert_eq!(session.executed, ["begin", RETRYABLE_SQL]);
+        assert!(open_transaction().is_none());
     }
 
     /// What [`run_then_reborrow`] observed.

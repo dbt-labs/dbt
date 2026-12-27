@@ -1912,10 +1912,7 @@ impl AdapterImpl {
             ("motherduck", _) => Ok(Some(false)),
 
             // -- "transactions"
-            ("transactions", MotherDuck) => {
-                // MotherDuck doesn't support transactions (as an adapter and as a DuckDB variant).
-                Ok(Some(false))
-            }
+            ("transactions", MotherDuck) => Ok(Some(true)),
             ("transactions", DuckDB) => {
                 let transactions = !duckdb_is_motherduck();
                 Ok(Some(transactions))
@@ -5670,16 +5667,21 @@ enum AdapterImplInner {
 impl AdapterImpl {
     /// Whether this adapter wraps a node's statements in a server transaction, like dbt-redshift.
     /// Opt-in through `redshift_use_transactions`; `redshift_skip_autocommit_transaction_statements`
-    /// still turns it off, as it does in dbt-redshift.
+    /// still turns it off, as it does in dbt-redshift. Always on for MotherDuck.
     pub(crate) fn manages_transactions(&self) -> bool {
         let flag = |name: &str| {
             self.behavior_object()
                 .get_value(&Value::from(name))
                 .is_some_and(|flag| flag.is_true())
         };
-        self.adapter_type() == Redshift
-            && flag("redshift_use_transactions")
-            && !flag("redshift_skip_autocommit_transaction_statements")
+        match self.adapter_type() {
+            Redshift => {
+                flag("redshift_use_transactions")
+                    && !flag("redshift_skip_autocommit_transaction_statements")
+            }
+            MotherDuck => true,
+            _ => false,
+        }
     }
 
     /// Commits the transaction a macro opened on this thread, if transactions are managed and one
