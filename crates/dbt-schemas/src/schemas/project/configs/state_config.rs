@@ -525,6 +525,7 @@ warn_after: {}
             warn_after: Some(FreshnessRules {
                 count: Some(12),
                 period: Some(FreshnessPeriod::hour),
+                invalid_count: None,
             }),
             loaded_at_field: Some("updated_at".to_string()),
             ..Default::default()

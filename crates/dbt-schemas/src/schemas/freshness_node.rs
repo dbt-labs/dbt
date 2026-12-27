@@ -79,6 +79,7 @@ mod tests {
         FreshnessRules {
             count: Some(12),
             period: Some(FreshnessPeriod::hour),
+            invalid_count: None,
         }
     }
 

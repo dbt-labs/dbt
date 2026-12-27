@@ -1,3 +1,4 @@
+use crate::schemas::yaml_count::yaml_value_to_i64;
 use dbt_adapter_core::AdapterType;
 use dbt_common::serde_utils::Omissible;
 use dbt_common::{CodeLocationWithFile, ErrorCode, FsError, FsResult, stdfs};
@@ -361,9 +362,7 @@ where
     D: Deserializer<'de>,
 {
     let value = dbt_yaml::Value::deserialize(deserializer)?;
-    Ok(value
-        .as_i64()
-        .or_else(|| value.as_str().and_then(|s| s.parse::<i64>().ok())))
+    Ok(yaml_value_to_i64(&value))
 }
 
 pub fn f64_or_string_f64<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>

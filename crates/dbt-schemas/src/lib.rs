@@ -40,6 +40,7 @@ pub mod schemas {
     pub mod selectors;
     pub mod serde;
     mod sources;
+    mod yaml_count;
     pub use prev_state::{
         ModificationType, OnManifestLoadFailure, StateArtifacts, config_excluded_keys,
     };
