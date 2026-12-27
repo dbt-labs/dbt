@@ -1,0 +1,7 @@
+kind: Fixes
+body: Fix unit tests on a non-latest model version checking the `this` fixture against the latest version's columns
+time: 2026-12-08T17:40:17.697097671-05:00
+custom:
+    author: shashankkongara
+    issue: "17376"
+    project: dbt-core
