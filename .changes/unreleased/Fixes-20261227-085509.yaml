@@ -1,0 +1,7 @@
+kind: Fixes
+body: set_strict() now preserves element types like set() and dbt-core, instead of stringifying elements so 1 and '1' collided; the result is a real set, so indexing it no longer works
+time: 2026-12-27T08:55:09.464577467Z
+custom:
+    author: ksaiharshavinay
+    issue: "17667"
+    project: dbt-core
