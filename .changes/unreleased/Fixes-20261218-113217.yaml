@@ -1,0 +1,7 @@
+kind: Fixes
+body: Make dbt docs serve read the target directory of the project named by --project-dir, instead of ./target in the working directory.
+time: 2026-12-18T11:32:17.000000-07:00
+custom:
+    author: neo-bumblebee-ai
+    issue: "16912"
+    project: dbt-core
