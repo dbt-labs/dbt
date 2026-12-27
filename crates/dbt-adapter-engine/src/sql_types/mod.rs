@@ -170,7 +170,8 @@ pub const fn get_field_sql_type_metadata_key(adapter_type: AdapterType) -> &'sta
         AdapterType::ClickHouse => CLICKHOUSE_METADATA_SQL_TYPE_KEY,
         AdapterType::Exasol => "DATA_TYPE",
         AdapterType::Starburst => todo!(),
-        AdapterType::Athena => todo!(),
+        // Emitted by adbc_driver_athena (dbt-labs/athena#6).
+        AdapterType::Athena => "ATHENA:type",
         AdapterType::Trino => todo!(),
         AdapterType::Dremio => todo!(),
         AdapterType::Oracle => todo!(),
