@@ -1,0 +1,25 @@
+# Scenario: catalogs configuring default_table_location_from_namespace, which
+# AWS Glue needs because it does not assign a table location server-side.
+# The Glue catalog uses the iceberg_rest type with an explicit endpoint, the
+# form DuckDB models can target.
+# Exercises: DEFAULT_TABLE_LOCATION_FROM_NAMESPACE emission for true on Glue
+# and for an explicit false on another Iceberg REST catalog.
+catalogs:
+  - name: glue_namespace_location
+    type: iceberg_rest
+    table_format: iceberg
+    config:
+      duckdb:
+        endpoint: "https://glue.us-east-1.amazonaws.com/iceberg"
+        warehouse: "123456789012"
+        authorization_type: SIGV4
+        secret: glue_s3
+        default_table_location_from_namespace: true
+  - name: rest_no_namespace_location
+    type: iceberg_rest
+    table_format: iceberg
+    config:
+      duckdb:
+        endpoint: "https://rest.example.com"
+        warehouse: "warehouse_name"
+        default_table_location_from_namespace: false

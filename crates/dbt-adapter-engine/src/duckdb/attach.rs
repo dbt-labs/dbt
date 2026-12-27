@@ -232,6 +232,10 @@ fn build_duckdb_iceberg_rest_attach_stmt(
         ),
         ("remove_files_on_delete", "REMOVE_FILES_ON_DELETE"),
         ("purge_requested", "PURGE_REQUESTED"),
+        (
+            "default_table_location_from_namespace",
+            "DEFAULT_TABLE_LOCATION_FROM_NAMESPACE",
+        ),
     ] {
         if let Some(val) = duckdb_get_bool(duckdb, key)? {
             opts.push(format!("{sql_key} {val}"));
