@@ -1,0 +1,7 @@
+kind: Features
+body: Add hidden --skip-generic-tests flag to skip building generic test nodes and lower memory on dbt run
+time: 2026-12-18T15:53:32.504709544Z
+custom:
+    author: aborgatin
+    issue: "17582"
+    project: dbt-core
