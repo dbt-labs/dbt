@@ -1,0 +1,7 @@
+kind: Fixes
+body: Select a function with state:modified when its arguments or return type change in its properties YAML.
+time: 2026-12-18T10:25:43.970793-07:00
+custom:
+    author: neo-bumblebee-ai
+    issue: "17533"
+    project: dbt-core
