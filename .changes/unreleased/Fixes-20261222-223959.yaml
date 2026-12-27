@@ -1,0 +1,7 @@
+kind: Fixes
+body: Seed columns with values like +123 or +1.5 are now inferred as integer/number instead of text, matching dbt v1
+time: 2026-12-22T22:39:59.064240105Z
+custom:
+    author: ksaiharshavinay
+    issue: "17629"
+    project: dbt-core
