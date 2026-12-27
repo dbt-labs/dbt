@@ -1,0 +1,4 @@
+---
+source: fs/sa/crates/dbt-adapter/tests/duckdb_attach.rs
+---
+ATTACH IF NOT EXISTS 'hf_private' AS evals (TYPE ICEBERG, SECRET hf_catalog, ENDPOINT 'https://acme-internal-evals.hf.space', DEFAULT_SCHEMA 'default', READ_ONLY true)

@@ -1,0 +1,4 @@
+---
+source: fs/sa/crates/dbt-adapter/tests/duckdb_attach.rs
+---
+ATTACH IF NOT EXISTS 'hf_public' AS hf_public (TYPE ICEBERG, AUTHORIZATION_TYPE 'none', ENDPOINT 'https://my-org-open-datasets.hf.space', READ_ONLY true)

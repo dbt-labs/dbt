@@ -1,0 +1,10 @@
+# Scenario: Public faceberg catalog on the Hugging Face Hub.
+# Exercises: endpoint derived from `repo` (org/name -> https://org-name.hf.space);
+#   no secret -> AUTHORIZATION_TYPE 'none'; always READ_ONLY.
+catalogs:
+  - name: hf_public
+    type: huggingface
+    table_format: iceberg
+    config:
+      duckdb:
+        repo: "my-org/open_datasets"

@@ -1,0 +1,22 @@
+# Scenario: Private faceberg catalog (private Space) on the Hugging Face Hub.
+# Exercises: `secret` names a profiles.yml `type: iceberg` secret holding the HF
+#   token (sent as a bearer token); catalog_database renames the attach alias;
+#   default_schema maps to the faceberg namespace.
+#
+# The token itself lives in profiles.yml, never here:
+#   secrets:
+#     - type: iceberg            # bearer token for the catalog Space REST API
+#       name: hf_catalog
+#       token: "{{ env_var('HF_TOKEN') }}"
+#     - type: huggingface        # parquet reads from hf://datasets/...
+#       provider: credential_chain
+catalogs:
+  - name: hf_private
+    type: huggingface
+    table_format: iceberg
+    config:
+      duckdb:
+        repo: "acme/internal-evals"
+        secret: hf_catalog
+        catalog_database: evals
+        default_schema: default

@@ -1,0 +1,10 @@
+# Scenario: A faceberg catalog served locally with `faceberg ./mycatalog serve`.
+# Exercises: explicit `endpoint` instead of `repo` (dev/CI with no Hub access).
+catalogs:
+  - name: hf_local
+    type: huggingface
+    table_format: iceberg
+    config:
+      duckdb:
+        endpoint: "http://localhost:8181"
+        max_table_staleness: "10 minutes"
