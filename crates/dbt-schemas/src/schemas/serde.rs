@@ -230,25 +230,23 @@ where
     }
 }
 
+/// Bool config fields (`+enabled`, `+full_refresh`, quoting, ...) resolve the same YAML 1.1
+/// token set as the selector and contract fields: PyYAML reads `yes`/`on` as `true` for
+/// dbt-core, so they must not silently become `false` here. An explicit `null` stays `None`
+/// so it can still clear a value inherited from a higher config level, and a value outside
+/// the token set errors instead of silently becoming `false`.
 pub fn bool_or_string_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let value = dbt_yaml::Value::deserialize(deserializer)?;
-    Ok(value
-        .as_bool()
-        .or_else(|| value.as_str().map(|s| s.to_lowercase() == "true")))
+    yaml_11_bool_token(deserializer)
 }
 
 pub fn bool_or_string_bool_default<'de, D>(deserializer: D) -> Result<bool, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let value = dbt_yaml::Value::deserialize(deserializer)?;
-    Ok(value
-        .as_bool()
-        .or_else(|| value.as_str().map(|s| s.to_lowercase() == "true"))
-        .unwrap_or_default())
+    Ok(yaml_11_bool_token(deserializer)?.unwrap_or_default())
 }
 
 /// Resolver (private) of the YAML 1.1 boolean token set accepted by dbt-core (via PyYAML).
@@ -490,28 +488,17 @@ where
 }
 
 /// Resolves the YAML 1.1 boolean token set PyYAML (and so dbt-core) accepts. Fusion's YAML 1.2
-/// reader resolves only `true`/`false`, so an unquoted `no` arrives here as a string. Unlike
-/// `bool_or_string_bool`, a token outside the set errors instead of silently becoming `false`.
+/// reader resolves only `true`/`false`, so an unquoted `no` arrives here as a string. A token
+/// outside the set errors instead of silently becoming `false`.
 /// Over-accepts a quoted `"no"` that dbt-core rejects: `dbt_yaml::Value` carries no scalar style,
 /// so quoting is already lost by the time this runs.
 pub fn yaml_11_bool_default<'de, D>(deserializer: D) -> Result<bool, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let value = dbt_yaml::Value::deserialize(deserializer)?;
-    if let Some(b) = value.as_bool() {
-        return Ok(b);
-    }
-    match value.as_str() {
-        // PyYAML's bool resolver: these three casings only, and no bare `y`/`n`.
-        Some("true" | "True" | "TRUE" | "yes" | "Yes" | "YES" | "on" | "On" | "ON") => Ok(true),
-        Some("false" | "False" | "FALSE" | "no" | "No" | "NO" | "off" | "Off" | "OFF") => Ok(false),
-        Some(other) => Err(de::Error::invalid_value(
-            de::Unexpected::Str(other),
-            &"a boolean",
-        )),
-        None => Err(de::Error::custom("expected a boolean")),
-    }
+    // Share the token resolver so whitespace handling cannot drift from
+    // `bool_or_string_bool`; an explicit null still errors here.
+    yaml_11_bool_token(deserializer)?.ok_or_else(|| de::Error::custom("expected a boolean"))
 }
 
 pub fn default_true() -> Option<bool> {
@@ -1852,5 +1839,66 @@ mod tests {
             value.get("untouched").unwrap().as_str(),
             Some("declared_source\n")
         );
+    }
+
+    /// `+enabled: yes` must not silently disable a model. PyYAML (and so dbt-core) resolves
+    /// the YAML 1.1 tokens `yes`/`on` to `true`; Fusion's YAML 1.2 reader hands them to serde
+    /// as strings, so the shared bool deserializer has to resolve the same token set that
+    /// `yaml_11_bool_token` already implements for selectors and contract/docs fields.
+    /// A value outside the set errors instead of silently becoming `false`, and an explicit
+    /// `null` stays `None` so it can still clear an inherited value.
+    #[test]
+    fn bool_or_string_bool_resolves_yaml_11_boolean_tokens() {
+        #[derive(Deserialize)]
+        struct W {
+            #[serde(default, deserialize_with = "bool_or_string_bool")]
+            enabled: Option<bool>,
+        }
+        let parse = |yaml: &str| dbt_yaml::from_str::<W>(yaml).map(|w| w.enabled);
+
+        for token in ["true", "True", "yes", "Yes", "YES", "on", "On", "ON"] {
+            assert_eq!(
+                parse(&format!("enabled: {token}\n")).unwrap(),
+                Some(true),
+                "{token}"
+            );
+        }
+        for token in ["false", "False", "no", "No", "NO", "off", "Off", "OFF"] {
+            assert_eq!(
+                parse(&format!("enabled: {token}\n")).unwrap(),
+                Some(false),
+                "{token}"
+            );
+        }
+        // Quoted/Jinja-rendered strings, with the whitespace rendered text often carries.
+        assert_eq!(parse("enabled: \" true \"\n").unwrap(), Some(true));
+        assert_eq!(parse("enabled: \"yes\"\n").unwrap(), Some(true));
+        assert_eq!(parse("enabled: \"no\"\n").unwrap(), Some(false));
+
+        // Explicit null stays None; an absent key is also None.
+        assert_eq!(parse("enabled:\n").unwrap(), None);
+        assert_eq!(parse("enabled: null\n").unwrap(), None);
+        assert_eq!(parse("{}\n").unwrap(), None);
+
+        // Outside the token set: an error, not a silent false (or a silent default).
+        for token in ["maybe", "tru", "\"1\"", "\"0\"", "1", "0", "\"tRue\""] {
+            assert!(parse(&format!("enabled: {token}\n")).is_err(), "{token}");
+        }
+    }
+
+    #[test]
+    fn bool_or_string_bool_default_resolves_yaml_11_boolean_tokens() {
+        #[derive(Deserialize)]
+        struct W {
+            #[serde(default, deserialize_with = "bool_or_string_bool_default")]
+            flag: bool,
+        }
+        let parse = |yaml: &str| dbt_yaml::from_str::<W>(yaml).map(|w| w.flag);
+
+        assert!(parse("flag: yes\n").unwrap());
+        assert!(parse("flag: on\n").unwrap());
+        assert!(!parse("flag: no\n").unwrap());
+        assert!(!parse("flag:\n").unwrap());
+        assert!(parse("flag: maybe\n").is_err());
     }
 }

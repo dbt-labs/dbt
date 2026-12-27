@@ -1,0 +1,7 @@
+kind: Fixes
+body: YAML 1.1 boolean tokens like yes/on in bool config fields (e.g. +enabled) now resolve as true instead of silently becoming false
+time: 2026-12-22T23:05:28.167699311Z
+custom:
+    author: ksaiharshavinay
+    issue: "17633"
+    project: dbt-core
