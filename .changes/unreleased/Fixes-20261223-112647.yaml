@@ -1,0 +1,7 @@
+kind: Fixes
+body: Apply warn_error_options from dbt_project.yml flags to data test results and the run result exit code
+time: 2026-12-23T11:26:47.392919-05:00
+custom:
+    author: geethasagarb
+    issue: "17635"
+    project: dbt-core

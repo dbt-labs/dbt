@@ -1952,6 +1952,8 @@ impl DbtProjectCompilation {
             run_task_args.optimize_tests = optimize_tests;
             run_task_args.sample_renaming = BTreeMap::new();
             run_task_args.previous_batch_results = previous_batch_results;
+            // `EvalArgs` holds only the CLI/env value; use the one resolved with project flags.
+            run_task_args.warn_error_options = self.dbt_state().warn_error_options.clone();
             run_task_args.into()
         };
 

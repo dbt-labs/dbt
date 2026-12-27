@@ -1,0 +1,12 @@
+   dbt-oss 
+   Loading profiles.yml
+   Parsing tests/returns_a_row.sql
+ Rendering tests/returns_a_row.sql
+   Running ../scratch/target/run/project_warn_error_options/tests/returns_a_row.sql
+    Failed test  returns_a_row (tests/returns_a_row.sql) [1 of 1 in duration]
+====================== Test Failures =======================
+Test failed (1 failed row(s)): returns_a_row
+==================== Execution Summary =====================
+Finished 'build' with 1 error for target 'duckdb_mem' [duration]
+Processed: 1 test
+Summary: 1 total | 1 error
