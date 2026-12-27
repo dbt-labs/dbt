@@ -1,0 +1,7 @@
+kind: Fixes
+body: Read DuckDB's own column types in get_column_schema_from_query on DuckDB, so incremental models with ENUM, fixed-size array, UNION, UUID, JSON or HUGEINT columns no longer fail or look changed on their second run.
+time: 2026-12-19T12:00:00.000000-08:00
+custom:
+    author: neo-bumblebee-ai
+    issue: "17581"
+    project: dbt-core

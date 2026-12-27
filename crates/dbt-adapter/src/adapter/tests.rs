@@ -965,6 +965,74 @@ fn test_check_schema_exists_tolerates_none_database() {
     );
 }
 
+/// On DuckDB, `get_column_schema_from_query` must report DuckDB's own type names. The
+/// incremental materialization compares them with the existing table's types, so a type that
+/// Arrow cannot carry (ENUM, fixed-size array, UNION) or carries lossily (UUID, JSON, HUGEINT)
+/// made an unchanged model fail, or look changed, on its second run (#17581).
+#[dbt_runtime::worker_test]
+fn duckdb_get_column_schema_from_query_reports_duckdb_types() {
+    use crate::adapter::adapter_factory::{AdapterFactory, DefaultAdapterFactory};
+    use crate::config::AdapterConfig;
+    use crate::sql_types::DefaultTypeOpsFactory;
+    use dbt_schemas::schemas::project::QueryComment;
+
+    let mut config = dbt_yaml::Mapping::new();
+    config.insert("type".into(), "duckdb".into());
+    config.insert("path".into(), ":memory:".into());
+    let adapter = DefaultAdapterFactory
+        .create_adapter(
+            AdapterType::DuckDB,
+            AdapterConfig::new(config),
+            Arc::new(DefaultTypeOpsFactory),
+            None,
+            BTreeMap::new(),
+            None,
+            DEFAULT_RESOLVED_QUOTING,
+            // The default query comment needs `target`, which this test has no context for.
+            Some(QueryComment::String(String::new())),
+            never_cancels(),
+            None,
+            None,
+        )
+        .expect("in-memory duckdb adapter");
+
+    let sql = "select 1 as id, \
+        [0.1, 0.2, 0.3]::float[3] as embedding, \
+        'open'::enum('open', 'closed') as status, \
+        union_value(num := 2) as payload, \
+        sum(n) as total, \
+        uuid() as event_id, \
+        '{\"k\": 1}'::json as doc \
+        from (select 1 as n)";
+    let columns = dispatch_test(
+        &adapter,
+        "get_column_schema_from_query",
+        &[Value::from(sql)],
+    )
+    .expect("get_column_schema_from_query");
+
+    let actual: Vec<(String, String)> = columns
+        .try_iter()
+        .unwrap()
+        .map(|column| {
+            let name = column.get_attr("name").unwrap().to_string();
+            let dtype = column.get_attr("dtype").unwrap().to_string();
+            (name, dtype)
+        })
+        .collect();
+    let expected = [
+        ("id", "INTEGER"),
+        ("embedding", "FLOAT[3]"),
+        ("status", "ENUM('open', 'closed')"),
+        ("payload", "UNION(num INTEGER)"),
+        ("total", "HUGEINT"),
+        ("event_id", "UUID"),
+        ("doc", "JSON"),
+    ]
+    .map(|(name, dtype)| (name.to_string(), dtype.to_string()));
+    assert_eq!(actual, expected);
+}
+
 /// A statement that fails after `BEGIN` leaves the session's transaction state unknown, so the
 /// connection must be discarded instead of being parked in the thread-local for the next node.
 mod stmt_txn {
