@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use minijinja::arg_utils::ArgsIter;
 use minijinja::listener::RenderingEventListener;
-use minijinja::value::{Object, ValueKind};
+use minijinja::value::Object;
 use minijinja::{Error, ErrorKind, State, Value};
 use serde::Serialize;
 
@@ -49,46 +49,38 @@ pub trait VarFunction: Object {
             ));
         };
 
-        // IMPORTANT: ArgsIter's `next_kwarg::<Option<&Value>>` cannot distinguish between:
-        // - kwarg missing
-        // - kwarg present with value `none`
-        //
-        // dbt projects commonly do `var("x", default=None)`, so we need to preserve an
-        // explicit `none` default.
-        //
-        // We therefore parse the kwargs map ourselves (if present), and fall back to
-        // a true positional default only when the 2nd argument is not that kwargs map.
-        let mut default_value: Option<Value> = None;
+        // `next_kwarg` also consumes a positional default, and `finish`
+        // rejects extra positional arguments and unknown keyword arguments
+        // (e.g. a typo'd `defualt=`), matching dbt-core. A plain dict passed
+        // positionally is the default value itself, even if it has a
+        // "default" key: only a real kwargs map is treated as keywords.
+        let default_value = iter.next_kwarg::<Option<&Value>>("default")?.cloned();
+        iter.finish()?;
 
-        // there are two ways for the second argument to be a map:
-        // 1. var("x", {"a": 1})
-        // 2. var("x", {"default": 1})
-        // The first use provides a default map-typed value for x
-        // The second use provides a default int-typed value for x
-
-        // Handling the default value
-        if args.len() == 2 {
-            let second = args.get(1).expect("second must be present");
-            let default_key = Value::from("default");
-            let keyword_default_value = if second.kind() == ValueKind::Map {
-                // NOTE: `get_item` can succeed and still return `undefined` when the key
-                // does not exist. Treat that as "not present".
-                match second.get_item(&default_key) {
-                    Ok(v) if !v.is_undefined() => Some(v),
-                    _ => None,
+        // `Option<&Value>` cannot distinguish a missing default from an
+        // explicit `none`/`undefined` one, and dbt projects commonly write
+        // `var("x", default=None)`, so restore the explicit value if present.
+        let default_value = match default_value {
+            Some(value) => Some(value),
+            None => match args.last() {
+                // Key presence, not value definedness: an explicit
+                // `default=<undefined>` must be honoured like the
+                // positional form, and `get_item` returns undefined for
+                // both absent and present-but-undefined.
+                Some(last) if last.is_kwargs() => {
+                    let has_default = last
+                        .as_object()
+                        .and_then(|obj| obj.try_iter())
+                        .is_some_and(|mut keys| keys.any(|key| key.as_str() == Some("default")));
+                    if has_default {
+                        last.get_item(&Value::from("default")).ok()
+                    } else {
+                        None
+                    }
                 }
-            } else {
-                None
-            };
-
-            if let Some(v) = keyword_default_value {
-                // Keyword default: var("x", default=...)
-                default_value = Some(v);
-            } else {
-                // Positional default: var("x", "abc")
-                default_value = Some(second.clone());
-            }
-        }
+                _ => args.get(1).cloned(),
+            },
+        };
 
         Ok((var_name, default_value))
     }
