@@ -1,0 +1,7 @@
+kind: Fixes
+body: Slicing with a negative step and explicit bounds (for example `x[2:0:-1]` or `x[::-2]`) now returns the same items as Python
+time: 2026-12-22T13:35:41.455801-05:00
+custom:
+    author: geethasagarb
+    issue: ""
+    project: dbt-core
