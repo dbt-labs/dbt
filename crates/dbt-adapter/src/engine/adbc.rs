@@ -446,9 +446,14 @@ impl AdbcEngine {
                 Ok(database.clone())
             } else {
                 let database = {
-                    let database = driver
-                        .new_database_with_opts(opts)
-                        .map_err(adbc_error_to_adapter_error)?;
+                    let database = driver.new_database_with_opts(opts).map_err(|e| {
+                        match self.adapter_type {
+                            AdapterType::DuckDB => {
+                                dbt_adapter_engine::duckdb::database_init_error(e, config)
+                            }
+                            _ => adbc_error_to_adapter_error(e),
+                        }
+                    })?;
                     Box::new(AdapterDatabase::new(database, Some(auth_method))) as Box<dyn Database>
                 };
                 match self.adapter_type {

@@ -1,0 +1,7 @@
+kind: Features
+body: Support config_options in DuckDB profiles, which are passed to DuckDB before it opens the database, so options such as allow_unsigned_extensions can be set.
+time: 2026-12-22T09:40:12.323841126Z
+custom:
+    author: tsanton
+    issue: "16926"
+    project: dbt-core

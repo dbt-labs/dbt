@@ -2,8 +2,10 @@ use dbt_adbc::{Backend, database};
 
 use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthMethod, AuthWarningPrinter};
 
+use self::config_options::ConfigOptions;
 use self::target::Target;
 
+mod config_options;
 pub mod session_init;
 pub mod target;
 
@@ -44,10 +46,13 @@ struct DuckDbAuthIR<'a> {
     target: Target<'a>,
     /// Whether the profile sets `path`. The builder gets the `path` option only then.
     set_path: bool,
+    /// `config_options`, passed to DuckDB before it opens the database.
+    options: ConfigOptions<'a>,
 }
 
 fn parse_auth(config: &AdapterConfig) -> Result<DuckDbAuthIR<'_>, AuthError> {
     Ok(DuckDbAuthIR {
+        options: ConfigOptions::from_config(config)?,
         target: Target::from_config(config)?,
         set_path: config.get_string("path").is_some(),
     })
@@ -72,7 +77,11 @@ impl AuthArgsIR for DuckDbAuthIR<'_> {
         mut builder: database::Builder,
         _warning_printer: &dyn AuthWarningPrinter,
     ) -> Result<database::Builder, AuthError> {
-        let DuckDbAuthIR { target, set_path } = *self;
+        let DuckDbAuthIR {
+            target,
+            set_path,
+            options,
+        } = *self;
 
         // DuckDB requires the database path to be specified
         // The path option from profiles.yml specifies where to store the database file
@@ -113,6 +122,7 @@ impl AuthArgsIR for DuckDbAuthIR<'_> {
             }
         }
 
+        options.apply(&mut builder)?;
         Ok(builder)
     }
 }
