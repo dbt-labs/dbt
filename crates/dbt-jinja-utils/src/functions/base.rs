@@ -1,7 +1,7 @@
 //! Core functions that are shared across all contexts
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     rc::Rc,
     sync::Arc,
 };
@@ -767,7 +767,7 @@ pub fn render_fn() -> impl Fn(&State, &[Value], Kwargs) -> Result<Value, Error> 
 /// ```jinja
 /// {% set my_list = [1, 2, 2, 3] %}
 /// {% set unique_values = set_strict(my_list) %}
-/// -- Returns [1, 2, 3] or fails if my_list is not iterable
+/// -- Returns a set of unique values, or fails if my_list is not iterable
 /// ```
 pub fn set_strict_fn() -> impl Fn(&[Value], Kwargs) -> Result<Value, Error> {
     move |args: &[Value], _kwargs: Kwargs| -> Result<Value, Error> {
@@ -780,10 +780,7 @@ pub fn set_strict_fn() -> impl Fn(&[Value], Kwargs) -> Result<Value, Error> {
 
         let value = &args[0];
         match value.try_iter() {
-            Ok(iter) => {
-                let set: BTreeSet<_> = iter.map(|v| v.to_string()).collect();
-                Ok(Value::from_iter(set))
-            }
+            Ok(iter) => Ok(Value::from_object(iter.collect::<MutableSet>())),
             Err(_) => Err(Error::new(
                 ErrorKind::InvalidOperation,
                 "set_strict requires an iterable value",
@@ -1638,6 +1635,29 @@ mod tests {
 
         // Should remove duplicates: 1,2,3,4,5
         assert_eq!(output.trim(), "1,2,3,4,5");
+    }
+
+    #[test]
+    fn test_set_strict_preserves_element_types() {
+        let mut env = Environment::new();
+        env.add_function("set_strict", set_strict_fn());
+
+        // 1 and '1' are distinct elements, as in dbt-core's Python set.
+        let tmpl = env
+            .template_from_str("{{ set_strict([1, '1', 2, 10]) | length }}")
+            .unwrap();
+        assert_eq!(tmpl.render(Value::UNDEFINED, &[]).unwrap().trim(), "4");
+
+        let tmpl = env
+            .template_from_str("{{ 2 in set_strict([1, 2]) }}")
+            .unwrap();
+        assert_eq!(tmpl.render(Value::UNDEFINED, &[]).unwrap().trim(), "True");
+
+        // Iteration is in value order, not lexicographic string order.
+        let tmpl = env
+            .template_from_str("{{ set_strict([1, 2, 10]) | join(',') }}")
+            .unwrap();
+        assert_eq!(tmpl.render(Value::UNDEFINED, &[]).unwrap().trim(), "1,2,10");
     }
 
     #[test]
