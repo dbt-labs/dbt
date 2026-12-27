@@ -5,11 +5,48 @@ use crate::AdapterResult;
 use crate::column::{BigqueryColumnMode, Column};
 use crate::metadata;
 use crate::sql_types::{self, TypeOps, original_type_string};
-use arrow_schema::{DataType, FieldRef};
+use arrow_schema::{DataType, Field, FieldRef};
 use dbt_adapter_core::AdapterType;
 use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind};
 use dbt_adapter_sql::types::SqlType;
 use regex::Regex;
+
+/// Whether a cached Redshift field cannot prove its real sized type.
+///
+/// Arrow strings/binaries carry no length and a cached Arrow decimal can
+/// carry a default precision/scale, so `get_columns_in_relation` must fall
+/// back to the catalog macro for these fields instead of reporting the
+/// Redshift defaults (varchar(256), numeric(38,10)) -- see issue 17604.
+/// A field whose warehouse type metadata names a non-sized type (for
+/// example `super`) is served from cache as before.
+pub(crate) fn redshift_cached_field_needs_catalog(field: &Field) -> bool {
+    use AdapterType::Redshift;
+    // Spectrum pseudo-columns have no sized type to prove.
+    if matches!(field.name().as_str(), "$path" | "$size") {
+        return false;
+    }
+    let sql_type = original_type_string(Redshift, field)
+        .and_then(|text| SqlType::parse(Redshift, &text).ok())
+        .map(|(sql_type, _)| sql_type);
+    match field.data_type() {
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => match sql_type {
+            Some(SqlType::Varchar(Some(_), _) | SqlType::Char(Some(_)) | SqlType::Text) => false,
+            Some(SqlType::Varchar(None, _) | SqlType::Char(None)) | None => true,
+            Some(_) => false,
+        },
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => match sql_type {
+            Some(SqlType::Binary(Some(_))) => false,
+            Some(SqlType::Binary(None)) | None => true,
+            Some(_) => false,
+        },
+        DataType::Decimal128(_, _) | DataType::Decimal256(_, _) => match sql_type {
+            Some(SqlType::Numeric(Some(_)) | SqlType::BigNumeric(Some(_))) => false,
+            Some(SqlType::Numeric(None) | SqlType::BigNumeric(None)) | None => true,
+            Some(_) => false,
+        },
+        _ => false,
+    }
+}
 
 pub struct ColumnBuilder {
     adapter_type: AdapterType,
@@ -601,16 +638,35 @@ impl ColumnBuilder {
     fn build_redshift(field: &FieldRef, type_ops: &dyn TypeOps) -> Box<Column> {
         use AdapterType::Redshift;
         let data_type = field.data_type();
-        let char_size = sql_types::var_size(Redshift, data_type);
+        // The warehouse type in field metadata carries the real length /
+        // precision / scale that Arrow drops (issue 17604); only fall back
+        // to the Arrow-derived defaults when it does not.
+        let sql_type = original_type_string(Redshift, field)
+            .and_then(|text| SqlType::parse(Redshift, &text).ok())
+            .map(|(sql_type, _)| sql_type);
+        let char_size = match &sql_type {
+            Some(
+                SqlType::Varchar(Some(size), _)
+                | SqlType::Char(Some(size))
+                | SqlType::Binary(Some(size)),
+            ) => Some(*size),
+            _ => sql_types::var_size(Redshift, data_type),
+        };
         // XXX: errors are ignored
-        let (numeric_precision, numeric_scale) = {
-            let precision_scale = sql_types::numeric_precision_scale(Redshift, data_type)
-                .ok()
-                .flatten();
-            match precision_scale {
-                Some((p, Some(s))) => (Some(p), Some(s)),
-                Some((p, None)) => (Some(p), None),
-                None => (None, None),
+        let (numeric_precision, numeric_scale) = match &sql_type {
+            Some(SqlType::Numeric(Some((precision, scale))))
+            | Some(SqlType::BigNumeric(Some((precision, scale)))) => {
+                (Some(*precision), Some(scale.unwrap_or(0)))
+            }
+            _ => {
+                let precision_scale = sql_types::numeric_precision_scale(Redshift, data_type)
+                    .ok()
+                    .flatten();
+                match precision_scale {
+                    Some((p, Some(s))) => (Some(p), Some(s)),
+                    Some((p, None)) => (Some(p), None),
+                    None => (None, None),
+                }
             }
         };
 
@@ -623,13 +679,21 @@ impl ColumnBuilder {
             type_name_or_formatted = data_type.to_string();
         }
 
-        let base_type_name = if matches!(
-            data_type,
-            DataType::Decimal128(_, _) | DataType::Decimal256(_, _)
-        ) {
-            "NUMERIC".to_string()
-        } else {
-            type_name_or_formatted
+        // Name sized types from the warehouse metadata: the Arrow-derived
+        // name for a string is `text`, whose string_size is forced to 256
+        // and would undo the real length above (issue 17604).
+        let base_type_name = match &sql_type {
+            Some(SqlType::Varchar(_, _)) => "character varying".to_string(),
+            Some(SqlType::Char(_)) => "character".to_string(),
+            Some(SqlType::Binary(_)) => "varbinary".to_string(),
+            _ if matches!(
+                data_type,
+                DataType::Decimal128(_, _) | DataType::Decimal256(_, _)
+            ) =>
+            {
+                "NUMERIC".to_string()
+            }
+            _ => type_name_or_formatted,
         };
 
         Column::new_boxed(
@@ -797,5 +861,153 @@ mod tests {
             None
         );
         assert_eq!(ColumnBuilder::parse_decimal_precision_scale("Int32"), None);
+    }
+
+    fn redshift_field(name: &str, data_type: DataType, type_text: Option<&str>) -> FieldRef {
+        let field = Field::new(name, data_type, true);
+        let field = match type_text {
+            Some(type_text) => field.with_metadata(HashMap::from([(
+                "type_text".to_string(),
+                type_text.to_string(),
+            )])),
+            None => field,
+        };
+        Arc::new(field)
+    }
+
+    #[test]
+    fn test_build_redshift_uses_sized_type_metadata() {
+        // https://github.com/dbt-labs/dbt/issues/17604
+        // A cached Arrow Utf8 has no length; the warehouse type in field
+        // metadata is the real one and must not become varchar(256).
+        let builder = ColumnBuilder::new(AdapterType::Redshift);
+        let type_ops = DefaultTypeOps::new(AdapterType::Redshift);
+
+        let notes = builder
+            .build(
+                &redshift_field("notes", DataType::Utf8, Some("character varying(1024)")),
+                &type_ops,
+            )
+            .unwrap();
+        assert_eq!(notes.char_size(), Some(1024));
+        assert_eq!(notes.data_type(), "character varying(1024)");
+
+        let code = builder
+            .build(
+                &redshift_field("code", DataType::Utf8, Some("character(10)")),
+                &type_ops,
+            )
+            .unwrap();
+        assert_eq!(code.char_size(), Some(10));
+
+        // The Arrow decimal can carry a default precision/scale; metadata wins.
+        let total = builder
+            .build(
+                &redshift_field(
+                    "totalhours",
+                    DataType::Decimal128(38, 10),
+                    Some("numeric(20,5)"),
+                ),
+                &type_ops,
+            )
+            .unwrap();
+        assert_eq!(total.numeric_precision(), Some(20));
+        assert_eq!(total.numeric_scale(), Some(5));
+        assert_eq!(total.data_type(), "NUMERIC(20,5)");
+
+        let blob = builder
+            .build(
+                &redshift_field("blob", DataType::Binary, Some("varbinary(512)")),
+                &type_ops,
+            )
+            .unwrap();
+        assert_eq!(blob.char_size(), Some(512));
+    }
+
+    #[test]
+    fn test_redshift_cached_field_needs_catalog_without_sized_metadata() {
+        // Sized Redshift types whose cached field cannot prove the real
+        // length/precision must fall back to the catalog macro instead of
+        // reporting a default (issue 17604).
+        for (data_type, type_text) in [
+            (DataType::Utf8, None),
+            (DataType::Utf8, Some("character varying")),
+            (DataType::Utf8, Some("character")),
+            (DataType::Binary, Some("varbinary")),
+            (DataType::Decimal128(38, 10), None),
+            (DataType::Decimal128(38, 10), Some("numeric")),
+        ] {
+            assert!(
+                redshift_cached_field_needs_catalog(&redshift_field("c", data_type, type_text)),
+                "{type_text:?} should need the catalog"
+            );
+        }
+        assert!(!redshift_cached_field_needs_catalog(&redshift_field(
+            "$path",
+            DataType::Utf8,
+            None
+        )));
+        for (data_type, type_text) in [
+            (DataType::Utf8, Some("character varying(1024)")),
+            (DataType::Utf8, Some("character(10)")),
+            (DataType::Utf8, Some("super")),
+            (DataType::Binary, Some("varbinary(512)")),
+            (DataType::Decimal128(20, 5), Some("numeric(20,5)")),
+            (DataType::Int32, None),
+            (DataType::Boolean, None),
+        ] {
+            assert!(
+                !redshift_cached_field_needs_catalog(&redshift_field("c", data_type, type_text)),
+                "{type_text:?} should be served from cache"
+            );
+        }
+    }
+
+    #[test]
+    fn test_redshift_static_schema_keeps_numeric_precision() {
+        // Static analysis compares declared types against columns built
+        // from the downloaded (SDF) schema, not get_columns_in_relation.
+        // The sized type composed from SVV_ALL_COLUMNS (covered by
+        // test_redshift_sized_data_type) must survive SDF conversion and
+        // column building, or dbt1058 fires on a declared numeric(25,1)
+        // (issue 17604).
+        use crate::sql_types::{arrow_schema_to_sdf_schema, make_arrow_field_v2};
+        use arrow_schema::Schema;
+
+        let type_ops = DefaultTypeOps::new(AdapterType::Redshift);
+        let field = make_arrow_field_v2(
+            &type_ops,
+            "uptime_pct".to_string(),
+            "numeric(25,1)",
+            Some(true),
+            None,
+        )
+        .unwrap();
+        let sdf =
+            arrow_schema_to_sdf_schema(Arc::new(Schema::new(vec![field])), &type_ops).unwrap();
+        let column = ColumnBuilder::new(AdapterType::Redshift)
+            .build(&sdf.inner().fields()[0], &type_ops)
+            .unwrap();
+        assert_eq!(column.data_type(), "NUMERIC(25,1)");
+        assert_eq!(column.numeric_precision(), Some(25));
+        assert_eq!(column.numeric_scale(), Some(1));
+
+        // Varchar length lives only in field metadata, so this also
+        // proves SDF conversion preserves it on the same path.
+        let field = make_arrow_field_v2(
+            &type_ops,
+            "notes".to_string(),
+            "character varying(1024)",
+            Some(true),
+            None,
+        )
+        .unwrap();
+        let sdf =
+            arrow_schema_to_sdf_schema(Arc::new(Schema::new(vec![field])), &type_ops).unwrap();
+        let column = ColumnBuilder::new(AdapterType::Redshift)
+            .build(&sdf.inner().fields()[0], &type_ops)
+            .unwrap();
+        assert_eq!(column.data_type(), "character varying(1024)");
+        assert_eq!(column.char_size(), Some(1024));
     }
 }
