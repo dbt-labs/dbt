@@ -285,3 +285,48 @@ fn test_timeformat() {
         .unwrap();
     assert_eq!(expr.eval((), &[]).unwrap().to_string(), "19:37");
 }
+
+#[test]
+fn test_astimezone_without_argument_uses_local_timezone() {
+    use chrono::TimeZone;
+
+    let mut env = minijinja::Environment::new();
+    minijinja_contrib::add_to_environment(&mut env);
+
+    let naive = chrono::NaiveDate::from_ymd_opt(2026, 6, 15)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap();
+    let local = chrono::Local.from_local_datetime(&naive).single().unwrap();
+    let expected = format!("2026-06-15T12:00:00{}", local.format("%:z"));
+
+    // CPython's datetime.astimezone() accepts zero arguments and converts to
+    // the system local timezone.
+    let rendered = env
+        .render_str(
+            "{{ modules.datetime.datetime(2026, 6, 15, 12, 0, 0).astimezone().isoformat() }}",
+            minijinja::context! {},
+            &[],
+        )
+        .unwrap();
+    assert_eq!(rendered, expected);
+
+    let tzinfo = env
+        .render_str(
+            "{{ modules.datetime.datetime.now().astimezone().tzinfo }}",
+            minijinja::context! {},
+            &[],
+        )
+        .unwrap();
+    assert_ne!(tzinfo, "None");
+
+    // The explicit timezone form is unchanged.
+    let rendered = env
+        .render_str(
+            "{{ modules.datetime.datetime(2026, 6, 15, 12, 0, 0, tzinfo=modules.pytz.timezone('UTC')).astimezone(modules.pytz.timezone('US/Eastern')).isoformat() }}",
+            minijinja::context! {},
+            &[],
+        )
+        .unwrap();
+    assert_eq!(rendered, "2026-06-15T08:00:00-04:00");
+}
