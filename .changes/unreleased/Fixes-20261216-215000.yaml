@@ -1,0 +1,7 @@
+kind: Fixes
+body: Saved queries accept order_by and limit under query_params
+time: 2026-12-16T21:50:00.000000+00:00
+custom:
+    author: Shanmukh-l33t
+    issue: "17437"
+    project: dbt-core
