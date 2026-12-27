@@ -812,7 +812,8 @@ fn eval_selector_method(
         combined = combined.merge_or(result);
     }
 
-    let mut selected = combined.into_final();
+    let resolved = combined.into_final();
+    let mut selected = resolved.clone();
 
     // Apply graph operators on the combined result
     if criteria.parents_depth.is_some() || criteria.children_depth.is_some() {
@@ -829,10 +830,19 @@ fn eval_selector_method(
         selected = collect_childrens_parents(deps, nodes, &selected);
     }
 
-    // Indirect selection
-    let mode = criteria.indirect.unwrap_or(IndirectSelection::Eager);
-    let (expanded, indirect) = expand_selection(&selected, mode, deps, nodes);
-    let mut selected = incorporate_indirect_nodes(expanded, indirect, deps, nodes, mode);
+    // Indirect selection. The referenced selector already applied its own `indirect_selection` and
+    // `exclude`, so expanding its result again would bring back the tests it leaves out. Only the
+    // nodes that a graph operator added still need their tests.
+    let added: BTreeSet<String> = selected.difference(&resolved).cloned().collect();
+    if !added.is_empty() {
+        let mode = criteria.indirect.unwrap_or(IndirectSelection::Eager);
+        let (expanded, indirect) = expand_selection(&selected, mode, deps, nodes);
+        let expanded = incorporate_indirect_nodes(expanded, indirect, deps, nodes, mode);
+        selected.extend(expanded.into_iter().filter(|id| {
+            deps.get(id)
+                .is_some_and(|parents| !parents.is_disjoint(&added))
+        }));
+    }
 
     // Nested exclude
     if let Some(ex) = &criteria.exclude {
@@ -4642,12 +4652,13 @@ mod cycle_detection_tests {
 mod selector_method_tests {
     use super::*;
     use dbt_common::{
+        CodeLocationWithFile,
         io_args::StaticAnalysisKind,
         node_selector::{MethodName, SelectionCriteria},
     };
     use dbt_schemas::schemas::{
-        CommonAttributes, DbtModel, DbtModelAttr, IntrospectionKind, NodeBaseAttributes,
-        common::{Access, DbtMaterialization, ResolvedQuoting},
+        CommonAttributes, DbtModel, DbtModelAttr, DbtTest, IntrospectionKind, NodeBaseAttributes,
+        common::{Access, DbtMaterialization, NodeDependsOn, ResolvedQuoting},
         nodes::AdapterAttr,
         project::ModelConfig,
         selectors::{SelectorDefinitionValue, SelectorEntry},
@@ -4946,6 +4957,127 @@ mod selector_method_tests {
         assert!(selected.contains("model.a"));
         assert!(selected.contains("model.b"));
         assert!(!selected.contains("model.c"));
+    }
+
+    /// `model.up -> model.a`, `model.b` on its own, and these tests:
+    /// `test.up` reads `model.up`, `test.a` reads `model.a`, `test.a_b` reads `model.a` and `model.b`.
+    fn nodes_and_deps_with_tests() -> (Nodes, BTreeMap<String, BTreeSet<String>>) {
+        let mut nodes = Nodes::default();
+        let mut deps = BTreeMap::new();
+        for (id, parents) in [
+            ("model.up", vec![]),
+            ("model.a", vec!["model.up"]),
+            ("model.b", vec![]),
+        ] {
+            let (id, model) = make_tagged_model(id, vec![id]);
+            nodes.models.insert(id.clone(), model);
+            deps.insert(id, parents.into_iter().map(String::from).collect());
+        }
+        for (id, parents) in [
+            ("test.up", vec!["model.up"]),
+            ("test.a", vec!["model.a"]),
+            ("test.a_b", vec!["model.a", "model.b"]),
+        ] {
+            let test = DbtTest {
+                __common_attr__: CommonAttributes {
+                    unique_id: id.to_string(),
+                    name: id.to_string(),
+                    package_name: "package".to_string(),
+                    tags: vec![id.to_string()],
+                    ..Default::default()
+                },
+                __base_attr__: NodeBaseAttributes {
+                    depends_on: NodeDependsOn {
+                        nodes_with_ref_location: parents
+                            .iter()
+                            .map(|p| (p.to_string(), CodeLocationWithFile::default()))
+                            .collect(),
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            nodes.tests.insert(id.to_string(), Arc::new(test));
+            deps.insert(
+                id.to_string(),
+                parents.into_iter().map(String::from).collect(),
+            );
+        }
+        (nodes, deps)
+    }
+
+    fn tag_selector_with_mode(tag: &str, mode: IndirectSelection) -> SelectExpression {
+        with_indirect_selection(tag_selector(tag), mode)
+    }
+
+    fn select_with_tests(
+        select: &SelectExpression,
+        sel_defs: &HashMap<String, SelectorEntry>,
+    ) -> Vec<String> {
+        let (nodes, deps) = nodes_and_deps_with_tests();
+        expand_selector(select, &deps, &nodes, None, AdapterType::Bigquery, sel_defs)
+            .unwrap()
+            .into_iter()
+            .collect()
+    }
+
+    #[test]
+    fn test_selector_method_keeps_indirect_selection_of_referenced_selector() {
+        for (mode, expected) in [
+            (
+                IndirectSelection::Eager,
+                vec!["model.a", "test.a", "test.a_b"],
+            ),
+            (IndirectSelection::Cautious, vec!["model.a", "test.a"]),
+            (IndirectSelection::Empty, vec!["model.a"]),
+        ] {
+            let sel_defs = HashMap::from([
+                (
+                    "base".to_string(),
+                    selector_entry(tag_selector_with_mode("model.a", mode)),
+                ),
+                ("derived".to_string(), selector_entry(selector_atom("base"))),
+            ]);
+
+            // Directly, and through a selector that references another one.
+            for name in ["base", "derived"] {
+                assert_eq!(
+                    select_with_tests(&selector_atom(name), &sel_defs),
+                    expected,
+                    "selector:{name} with {mode}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_selector_method_keeps_exclude_of_referenced_selector() {
+        let without_test_a = SelectExpression::And(vec![
+            tag_selector("model.a"),
+            SelectExpression::Exclude(Box::new(tag_selector("test.a"))),
+        ]);
+        let sel_defs = HashMap::from([("base".to_string(), selector_entry(without_test_a))]);
+
+        assert_eq!(
+            select_with_tests(&selector_atom("base"), &sel_defs),
+            vec!["model.a", "test.a_b"]
+        );
+    }
+
+    #[test]
+    fn test_selector_method_graph_operator_selects_tests_of_added_nodes_only() {
+        let sel_defs = HashMap::from([(
+            "base".to_string(),
+            selector_entry(tag_selector_with_mode("model.a", IndirectSelection::Empty)),
+        )]);
+
+        // `+selector:base` adds `model.up` and its test, but not the tests `base` leaves out.
+        assert_eq!(
+            select_with_tests(&selector_atom_with_parents("base", 1), &sel_defs),
+            vec!["model.a", "model.up", "test.up"]
+        );
     }
 }
 
