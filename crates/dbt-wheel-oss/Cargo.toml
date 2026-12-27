@@ -6,8 +6,8 @@ name = "dbt-wheel-oss"
 version.workspace = true
 
 [lib]
-# maturin turns this into dbt/_core.abi3.so (stable ABI, see abi3-py310 below)
-# so `from dbt._core import dbtRunner` works alongside python/dbt/runner.py
+# maturin turns this into dbt_oss_engine/_core.abi3.so (stable ABI, see abi3-py310
+# below). The `dbt` shim picks it up through the `dbt.engines` entry point.
 name = "dbt_wheel_oss"
 crate-type = ["cdylib"]
 

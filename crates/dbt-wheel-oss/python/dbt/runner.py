@@ -2,7 +2,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 import msgpack
 
-from dbt._core import DbtRunner as _DbtRunner
+from dbt._engine import load_engine
 from dbt.artifacts.schemas.catalog import CatalogArtifact
 from dbt.artifacts.schemas.manifest import Manifest
 from dbt.artifacts.schemas.run import RunResultsArtifact
@@ -115,7 +115,7 @@ class dbtRunner:
             )
         if callbacks is not None:
             raise NotImplementedError("callbacks= (EventManager hooks) are not yet supported.")
-        self._runner = _DbtRunner()
+        self._runner = load_engine().DbtRunner()
 
     def invoke(self, args: List[str], **kwargs) -> dbtRunnerResult:
         argv = list(args) + _kwargs_to_cli(kwargs)

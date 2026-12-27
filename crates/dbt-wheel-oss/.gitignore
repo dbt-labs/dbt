@@ -1,3 +1,5 @@
 .venv/
 .pytest_cache/
 dist/
+__pycache__/
+*.pyc
