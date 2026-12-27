@@ -3,27 +3,19 @@ ARG py_version=3.11.16
 FROM python:$py_version-slim-bookworm AS base
 
 RUN apt-get update \
-  # Install version-pinned packages for reproducible builds
+  # Unpinned: Debian mirrors drop old versions, breaking exact pins (#12808)
   && apt-get install -y --no-install-recommends \
-    build-essential=12.9 \
-    ca-certificates=20250419~deb12u1 \
-    libpq-dev=15.19-0+deb12u1 \
-    make=4.3-4.1 \
-    openssh-client=1:9.2p1-2+deb12u10 \
-    software-properties-common=0.99.30-4.1~deb12u1 \
-  # Prevent dist-upgrade from changing pinned package versions
-  && apt-mark hold \
     build-essential \
     ca-certificates \
     libpq-dev \
     make \
     openssh-client \
     software-properties-common \
-  # Apply security updates to non-pinned base image packages
+  # Apply security updates to base image packages
   && apt-get dist-upgrade -y \
   # Install temporary dependencies for building git from source (removed later).
-  # libssl-dev is intentionally excluded from removal below: libpq-dev (held,
-  # above) has a hard Depends on it in bookworm, so removing it would leave
+  # libssl-dev is intentionally excluded from removal below: libpq-dev
+  # has a hard Depends on it in bookworm, so removing it would leave
   # libpq-dev's dependency unsatisfied and break dpkg's resolver.
   && apt-get install -y --no-install-recommends \
     wget \
