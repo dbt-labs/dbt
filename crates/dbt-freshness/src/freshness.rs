@@ -559,7 +559,9 @@ fn validate_and_extract_datetime(
     io_args: &IoArgs,
     warnings: &mut Vec<FsError>,
 ) -> FsResult<DateTime<Utc>> {
-    validate_and_extract_timestamp_column(
+    use arrow::array::Array as _;
+
+    let column = validate_and_extract_timestamp_column(
         &table.original_record_batch(),
         column_index,
         node,
@@ -567,6 +569,11 @@ fn validate_and_extract_datetime(
         io_args,
         warnings,
     )?;
+    // A NULL timestamp (e.g. a `loaded_at_field` over no rows) reads as the Unix epoch,
+    // so the source is reported stale rather than failing.
+    if column.is_null(0) {
+        return Ok(DateTime::UNIX_EPOCH);
+    }
     table.timestamp(0, column_index as isize).ok_or_else(|| fs_err!(
         code => ErrorCode::ColumnTypeMismatch,
         loc => node.get_node_path(NodePathKind::Definition, io_args.in_dir.as_path(), io_args.out_dir.as_path()).into_owned(),
@@ -1768,6 +1775,46 @@ mod tests {
         assert_eq!(result.max_loaded_at, loaded);
         assert_eq!(result.snapshotted_at, snapshot);
         assert_eq!(result.age, 236_645_539_200);
+    }
+
+    #[test]
+    fn freshness_null_max_loaded_at_is_epoch() {
+        use arrow::array::{ArrayRef, RecordBatch, TimestampMicrosecondArray};
+        use chrono::NaiveDate;
+
+        let snapshot = NaiveDate::from_ymd_opt(2026, 12, 10)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc();
+        let table = AgateTable::from_record_batch(Arc::new(
+            RecordBatch::try_from_iter([
+                (
+                    "max_loaded_at",
+                    Arc::new(TimestampMicrosecondArray::from(vec![None]).with_timezone("UTC"))
+                        as ArrayRef,
+                ),
+                (
+                    "snapshotted_at",
+                    Arc::new(
+                        TimestampMicrosecondArray::from(vec![snapshot.timestamp_micros()])
+                            .with_timezone("UTC"),
+                    ) as ArrayRef,
+                ),
+            ])
+            .unwrap(),
+        ));
+        let result = freshness_from_table(
+            &table,
+            &source_with_freshness(None),
+            "loaded_at",
+            &IoArgs::default(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(result.max_loaded_at, DateTime::UNIX_EPOCH);
+        assert_eq!(result.snapshotted_at, snapshot);
+        assert_eq!(result.age, snapshot.timestamp());
     }
 
     fn rules(count: i64, period: FreshnessPeriod) -> FreshnessRules {
