@@ -1,0 +1,7 @@
+kind: Fixes
+body: 'Support authenticator: oauth_authorization_code for Snowflake (OAuth for local applications), as in v1'
+time: 2026-12-16T11:52:18.4417-05:00
+custom:
+    author: tyleraclark
+    issue: "17348"
+    project: dbt-core
