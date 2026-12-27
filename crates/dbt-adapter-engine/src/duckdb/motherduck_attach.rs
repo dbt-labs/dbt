@@ -12,14 +12,10 @@ use dbt_adbc::Connection;
 use dbt_common::AdapterResult;
 use dbt_schemas::schemas::dbt_catalogs::CatalogSpecView;
 
-use crate::error::{AdapterError, AdapterErrorKind, adbc_error_to_adapter_error};
+use crate::error::{AdapterError, adbc_error_to_adapter_error};
 use crate::load_catalogs;
 
 pub type AttachStmt = (String, String);
-
-fn config_error(message: String) -> AdapterError {
-    AdapterError::new(AdapterErrorKind::Configuration, message)
-}
 
 /// `(database, alias)` from a catalog's `motherduck` block: the MotherDuck
 /// database to attach, and the sanitized alias that models are built under.
@@ -27,7 +23,7 @@ pub type AttachNames<'a> = (&'a str, String);
 
 pub fn attach_names<'a>(catalog: &CatalogSpecView<'a>) -> AdapterResult<AttachNames<'a>> {
     let block = catalog.config_block("motherduck").ok_or_else(|| {
-        config_error(format!(
+        AdapterError::from_config(format!(
             "Catalog '{}' requires a 'motherduck' config block",
             catalog.name
         ))
@@ -42,7 +38,7 @@ pub fn attach_names<'a>(catalog: &CatalogSpecView<'a>) -> AdapterResult<AttachNa
         .map(|alias| sanitize_identifier(alias, AdapterType::MotherDuck))
         .filter(|alias| !alias.is_empty())
         .ok_or_else(|| {
-            config_error(format!(
+            AdapterError::from_config(format!(
                 "Catalog '{}' motherduck requires a non-empty catalog_database",
                 catalog.name
             ))
@@ -54,7 +50,9 @@ pub fn catalog_attach_stmts() -> AdapterResult<Vec<AttachStmt>> {
     let Some(catalogs) = load_catalogs::fetch_catalogs() else {
         return Ok(Vec::new());
     };
-    let view = catalogs.view().map_err(|e| config_error(e.to_string()))?;
+    let view = catalogs
+        .view()
+        .map_err(|e| AdapterError::from_config(e.to_string()))?;
 
     let mut stmts = Vec::new();
     let mut seen_aliases: HashMap<String, &str> = HashMap::new();
@@ -67,7 +65,7 @@ pub fn catalog_attach_stmts() -> AdapterResult<Vec<AttachStmt>> {
         let (database, alias) = attach_names(catalog)?;
 
         if let Some(prior) = seen_aliases.insert(alias.to_ascii_lowercase(), catalog.name) {
-            return Err(config_error(format!(
+            return Err(AdapterError::from_config(format!(
                 "Catalog '{}' motherduck attach alias '{alias}' collides case-insensitively with catalog '{prior}'",
                 catalog.name
             )));
@@ -105,6 +103,8 @@ pub fn apply_catalog_attachments(conn: &mut dyn Connection) -> AdapterResult<()>
 mod tests {
     use std::path::Path;
     use std::sync::Mutex;
+
+    use crate::error::AdapterErrorKind;
 
     use super::*;
 

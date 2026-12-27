@@ -279,7 +279,8 @@ impl<'a> Settings<'a> {
         }
     }
 
-    fn render(&self) -> Vec<String> {
+    /// The settings as `SET` statements.
+    pub fn render(&self) -> Vec<String> {
         self.statements().map(|(_, sql)| sql).collect()
     }
 

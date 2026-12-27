@@ -1073,6 +1073,8 @@ pub struct ManifestModelRarePythonConfig {
     pub environment_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub environment_dependencies: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_type: Option<String>,
     /// Schema synchronization configuration
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sync: Option<SyncConfig>,
@@ -1321,6 +1323,7 @@ impl From<ModelConfig> for ManifestModelConfig {
                 user_folder_for_python: config.user_folder_for_python,
                 environment_key: config.environment_key.clone(),
                 environment_dependencies: config.environment_dependencies.clone(),
+                instance_type: config.instance_type.clone(),
                 sync: config.sync,
             }
             .into(),
@@ -1412,6 +1415,7 @@ impl From<ManifestModelConfig> for ModelConfig {
             user_folder_for_python: rare_python.user_folder_for_python,
             environment_key: rare_python.environment_key,
             environment_dependencies: rare_python.environment_dependencies,
+            instance_type: rare_python.instance_type,
             sync: rare_python.sync,
             __warehouse_specific_config__: config.__warehouse_specific_config__,
             // config_keys_used and config_keys_defaults are not in ManifestModelConfig
@@ -2579,6 +2583,7 @@ additional_libs: [lib]
 user_folder_for_python: true
 environment_key: env
 environment_dependencies: [dep]
+instance_type: F4
 sync:
   schema_refresh_interval: 1h
 ";
@@ -2600,7 +2605,7 @@ sync:
                 .keys()
                 .filter_map(|key| key.as_str())
                 .skip_while(|key| *key != "static_analysis")
-                .take(21)
+                .take(22)
                 .collect();
             assert_eq!(
                 keys,
@@ -2625,6 +2630,7 @@ sync:
                     "user_folder_for_python",
                     "environment_key",
                     "environment_dependencies",
+                    "instance_type",
                     "sync",
                 ]
             );

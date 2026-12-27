@@ -1074,6 +1074,17 @@ impl AdapterImpl {
                 compiled_code,
                 token,
             ),
+            // https://github.com/duckdb/dbt-duckdb/blob/1439c99156/dbt/adapters/duckdb/environments/motherduck.py
+            Impl(MotherDuck, engine) => python::motherduck::submit_python_job(
+                self,
+                engine,
+                ctx,
+                conn,
+                state,
+                model,
+                compiled_code,
+                token,
+            ),
             Replay(
                 adapter_type @ (Postgres | Redshift | Salesforce | DuckDB | LakeCompute | Spark
                 | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
@@ -1083,7 +1094,7 @@ impl AdapterImpl {
             | Impl(
                 adapter_type @ (Postgres | Redshift | Salesforce | LakeCompute | Spark | Fabric
                 | ClickHouse | Exasol | Starburst | Athena | Trino | Datafusion
-                | Dremio | Oracle | MotherDuck),
+                | Dremio | Oracle),
                 _,
             ) => Err(AdapterError::new(
                 AdapterErrorKind::Internal,

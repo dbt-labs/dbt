@@ -226,6 +226,9 @@ pub struct ProjectModelConfig {
     pub environment_key: Option<String>,
     #[serde(rename = "+environment_dependencies")]
     pub environment_dependencies: Option<Vec<String>>,
+    /// MotherDuck Python model config: the size of the machine that runs the Flight
+    #[serde(rename = "+instance_type")]
+    pub instance_type: Option<String>,
     #[serde(
         default,
         rename = "+incremental_apply_config_changes",
@@ -775,6 +778,7 @@ impl TypedRecursiveConfig for ProjectModelConfig {
             || self.user_folder_for_python.is_some()
             || self.environment_key.is_some()
             || self.environment_dependencies.is_some()
+            || self.instance_type.is_some()
             || self.incremental_apply_config_changes.is_some()
             || self.persist_constraints.is_some()
             || self.use_materialization_v2.is_some()
@@ -1022,6 +1026,7 @@ pub struct ModelConfig {
     pub user_folder_for_python: Option<bool>,
     pub environment_key: Option<String>,
     pub environment_dependencies: Option<Vec<String>>,
+    pub instance_type: Option<String>,
     /// Config keys accessed via dbt.config.get() in Python models
     /// Used to populate config_dict at runtime
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1062,6 +1067,7 @@ impl From<ProjectModelConfig> for ModelConfig {
             user_folder_for_python: config.user_folder_for_python,
             environment_key: config.environment_key.clone(),
             environment_dependencies: config.environment_dependencies.clone(),
+            instance_type: config.instance_type.clone(),
             catalog_name: config.catalog_name.clone(),
             adapter: config.adapter,
             propagate: config.propagate,
@@ -1316,6 +1322,7 @@ impl From<ModelConfig> for ProjectModelConfig {
             user_folder_for_python: config.user_folder_for_python,
             environment_key: config.environment_key.clone(),
             environment_dependencies: config.environment_dependencies.clone(),
+            instance_type: config.instance_type.clone(),
             on_configuration_change: config.on_configuration_change,
             on_error: config.on_error,
             on_schema_change: config.on_schema_change,

@@ -1,4 +1,4 @@
-{% materialization table, adapter="motherduck", supported_languages=['sql'] %}
+{% materialization table, adapter="motherduck", supported_languages=['sql', 'python'] %}
 
   {%- set language = model['language'] -%}
 
