@@ -10,49 +10,61 @@ use dbt_adapter_sql::ident::sanitize_identifier;
 use dbt_adapter_sql::literal::quote_string_literal;
 use dbt_adbc::Connection;
 use dbt_common::AdapterResult;
-use dbt_schemas::schemas::dbt_catalogs::CatalogType;
+use dbt_schemas::schemas::dbt_catalogs::CatalogSpecView;
 
 use crate::error::{AdapterError, AdapterErrorKind, adbc_error_to_adapter_error};
 use crate::load_catalogs;
 
 pub type AttachStmt = (String, String);
 
+fn config_error(message: String) -> AdapterError {
+    AdapterError::new(AdapterErrorKind::Configuration, message)
+}
+
+/// `(database, alias)` from a catalog's `motherduck` block: the MotherDuck
+/// database to attach, and the sanitized alias that models are built under.
+pub type AttachNames<'a> = (&'a str, String);
+
+pub fn attach_names<'a>(catalog: &CatalogSpecView<'a>) -> AdapterResult<AttachNames<'a>> {
+    let block = catalog.config_block("motherduck").ok_or_else(|| {
+        config_error(format!(
+            "Catalog '{}' requires a 'motherduck' config block",
+            catalog.name
+        ))
+    })?;
+    let field = |key: &str| {
+        block
+            .get(dbt_yaml::Value::from(key))
+            .and_then(|value| value.as_str())
+    };
+    let database = field("attach_database").unwrap_or(catalog.name);
+    let alias = field("catalog_database")
+        .map(|alias| sanitize_identifier(alias, AdapterType::MotherDuck))
+        .filter(|alias| !alias.is_empty())
+        .ok_or_else(|| {
+            config_error(format!(
+                "Catalog '{}' motherduck requires a non-empty catalog_database",
+                catalog.name
+            ))
+        })?;
+    Ok((database, alias))
+}
+
 pub fn catalog_attach_stmts() -> AdapterResult<Vec<AttachStmt>> {
     let Some(catalogs) = load_catalogs::fetch_catalogs() else {
         return Ok(Vec::new());
     };
-    let config_error =
-        |message: String| AdapterError::new(AdapterErrorKind::Configuration, message);
     let view = catalogs.view().map_err(|e| config_error(e.to_string()))?;
 
     let mut stmts = Vec::new();
     let mut seen_aliases: HashMap<String, &str> = HashMap::new();
+    // DuckLake catalogs can be configured for other platforms only.
     for catalog in view
         .catalogs
         .iter()
-        .filter(|catalog| catalog.catalog_type == CatalogType::MotherDuck)
+        .filter(|catalog| catalog.config_block("motherduck").is_some())
     {
-        let block = catalog.config_block("motherduck").ok_or_else(|| {
-            config_error(format!(
-                "Catalog '{}' requires a 'motherduck' config block",
-                catalog.name
-            ))
-        })?;
-        let field = |key: &str| {
-            block
-                .get(dbt_yaml::Value::from(key))
-                .and_then(|value| value.as_str())
-        };
-        let database = field("attach_database").unwrap_or(catalog.name);
-        let alias = field("catalog_database")
-            .map(|alias| sanitize_identifier(alias, AdapterType::MotherDuck))
-            .filter(|alias| !alias.is_empty())
-            .ok_or_else(|| {
-                config_error(format!(
-                    "Catalog '{}' motherduck requires a non-empty catalog_database",
-                    catalog.name
-                ))
-            })?;
+        let (database, alias) = attach_names(catalog)?;
 
         if let Some(prior) = seen_aliases.insert(alias.to_ascii_lowercase(), catalog.name) {
             return Err(config_error(format!(
@@ -139,6 +151,32 @@ catalogs:
                     "ATTACH IF NOT EXISTS 'md:source_db' AS routed_db".to_string()
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn motherduck_attach_includes_ducklake_with_a_motherduck_block() {
+        let stmts = attach(
+            r#"
+catalogs:
+  - name: hot_dog_lake
+    type: ducklake
+    table_format: default
+    config:
+      duckdb:
+        metadata_path: local.ducklake
+      motherduck:
+        attach_database: hot_dog_lake_db
+        catalog_database: routed_lake
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            stmts,
+            vec![(
+                "hot_dog_lake".to_string(),
+                "ATTACH IF NOT EXISTS 'md:hot_dog_lake_db' AS routed_lake".to_string()
+            )]
         );
     }
 

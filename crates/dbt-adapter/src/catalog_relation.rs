@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use crate::load_catalogs;
 use dbt_adapter_engine::duckdb::CatalogSpecDuckDbExt;
+use dbt_adapter_engine::duckdb::motherduck_attach::attach_names;
 use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind, AdapterResult};
 
 mod catalog_relation_deprecated;
@@ -1251,7 +1252,7 @@ fn from_model_config_and_catalogs_default(
         (AdapterType::Bigquery, CatalogType::BiglakeMetastore) => {
             CatalogRelation::build_bigquery_biglake_with_catalogs(model, catalog, &catalog_name)
         }
-        (AdapterType::MotherDuck, CatalogType::MotherDuck) => {
+        (AdapterType::MotherDuck, CatalogType::DuckLake | CatalogType::MotherDuck) => {
             CatalogRelation::build_motherduck_with_catalogs(catalog, &catalog_name)
         }
         // Horizon/Unity are Iceberg REST under the hood; with duckdb 1.5.4's
@@ -1337,7 +1338,7 @@ fn from_model_config_and_catalogs_default(
         (AdapterType::MotherDuck, other) => Err(AdapterError::new(
             AdapterErrorKind::Configuration,
             format!(
-                "Catalog '{catalog_name}' has type '{}'; MotherDuck v2 mapping supports only 'motherduck'",
+                "Catalog '{catalog_name}' has type '{}'; MotherDuck v2 mapping supports only 'ducklake' and 'motherduck'",
                 other.as_str()
             ),
         )),
@@ -1520,22 +1521,13 @@ impl CatalogRelation {
         catalog: &CatalogSpecView<'_>,
         catalog_name: &str,
     ) -> AdapterResult<CatalogRelation> {
-        let motherduck = require_platform_block(catalog, catalog_name, "motherduck")?;
-        // The ATTACH alias models route to.
-        let catalog_database = get_yaml_str(motherduck, FIELD_CATALOG_DATABASE)
-            .map(|db| dbt_adapter_sql::ident::sanitize_identifier(db, AdapterType::MotherDuck))
-            .ok_or_else(|| {
-                AdapterError::new(
-                    AdapterErrorKind::Configuration,
-                    format!("Catalog '{catalog_name}' motherduck requires catalog_database"),
-                )
-            })?;
+        let (_, catalog_database) = attach_names(catalog)?;
 
         Ok(CatalogRelation {
             adapter_type: AdapterType::MotherDuck,
             catalog_name: Some(catalog_name.to_string()),
             integration_name: None,
-            catalog_type: CatalogType::MotherDuck,
+            catalog_type: catalog.catalog_type,
             table_format: catalog.table_format,
             file_format: None,
             external_volume: None,
@@ -3777,7 +3769,65 @@ catalogs:
         assert!(
             error
                 .to_string()
-                .contains("MotherDuck v2 mapping supports only 'motherduck'"),
+                .contains("MotherDuck v2 mapping supports only 'ducklake' and 'motherduck'"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn motherduck_ducklake_catalog_builds_relation_in_catalog_database() {
+        let catalogs = load_catalogs_yaml(
+            r#"
+catalogs:
+  - name: hot_dog_lake
+    type: ducklake
+    table_format: default
+    config:
+      motherduck:
+        attach_database: hot_dog_lake_db
+        catalog_database: routed_lake
+"#,
+        );
+        let m = model(
+            AdapterType::MotherDuck,
+            json!({ "catalog_name": "hot_dog_lake" }),
+        );
+
+        let relation =
+            from_model_config_and_catalogs_default(AdapterType::MotherDuck, &m, Arc::new(catalogs))
+                .unwrap();
+
+        assert_eq!(relation.adapter_type, AdapterType::MotherDuck);
+        assert_eq!(relation.catalog_type, CatalogType::DuckLake);
+        assert_eq!(relation.catalog_database.as_deref(), Some("routed_lake"));
+    }
+
+    #[test]
+    fn motherduck_rejects_ducklake_catalog_without_a_motherduck_block() {
+        let catalogs = load_catalogs_yaml(
+            r#"
+catalogs:
+  - name: local_lake
+    type: ducklake
+    table_format: default
+    config:
+      duckdb:
+        metadata_path: local.ducklake
+"#,
+        );
+        let m = model(
+            AdapterType::MotherDuck,
+            json!({ "catalog_name": "local_lake" }),
+        );
+
+        let error =
+            from_model_config_and_catalogs_default(AdapterType::MotherDuck, &m, Arc::new(catalogs))
+                .unwrap_err();
+        assert_eq!(error.kind(), AdapterErrorKind::Configuration);
+        assert!(
+            error
+                .to_string()
+                .contains("Catalog 'local_lake' requires a 'motherduck' config block"),
             "unexpected error: {error}"
         );
     }

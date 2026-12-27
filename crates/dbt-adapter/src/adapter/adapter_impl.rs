@@ -21,7 +21,7 @@ use crate::metadata::databricks::is_databricks_relation_not_found;
 use crate::metadata::duckdb::DuckDBMetadataAdapter;
 use crate::metadata::duckdb::{
     classify_attach_entry, duckdb_table_format_for_database, is_attach_alias,
-    is_lake_compute_missing_relation_error,
+    is_lake_compute_missing_relation_error, motherduck_table_format_for_database,
 };
 use crate::metadata::exasol::ExasolMetadataAdapter;
 use crate::metadata::fabric::FabricMetadataAdapter;
@@ -676,18 +676,20 @@ impl AdapterImpl {
     /// Mirrors the Python reference implementation in dbt-duckdb:
     /// https://github.com/duckdb/dbt-duckdb/blob/main/dbt/adapters/duckdb/credentials.py
     pub fn table_format_for_database(&self, database: &str) -> &'static str {
-        // DIVERGENCE: the lake compute arm has no Python counterpart -- lake compute
-        // is Fusion-only, and it shares the DuckDB macros this feeds.
-        //
-        // Lake compute reads and writes open Iceberg tables, and it attaches the
-        // catalogs holding them server-side -- so there is no profile `attach:`
-        // entry and, in the Lake Compute + MDLS setup, no catalogs.yml entry for
-        // the DuckDB lookups below to find.
-        if self.adapter_type() == LakeCompute {
-            return duckdb_table_format_for_database(database).unwrap_or("iceberg");
-        }
-        if self.adapter_type() != DuckDB {
-            return "default";
+        match self.adapter_type() {
+            DuckDB => {}
+            // DIVERGENCE: the lake compute arm has no Python counterpart -- lake compute
+            // is Fusion-only, and it shares the DuckDB macros this feeds.
+            //
+            // Lake compute reads and writes open Iceberg tables, and it attaches the
+            // catalogs holding them server-side -- so there is no profile `attach:`
+            // entry and, in the Lake Compute + MDLS setup, no catalogs.yml entry for
+            // the DuckDB lookups below to find.
+            LakeCompute => return duckdb_table_format_for_database(database).unwrap_or("iceberg"),
+            MotherDuck => {
+                return motherduck_table_format_for_database(database).unwrap_or("default");
+            }
+            _ => return "default",
         }
 
         let path_config = self.get_db_config("path");
@@ -6973,6 +6975,31 @@ mod tests {
 
         assert_eq!(adapter.table_format_for_database("my_db"), "ducklake");
         assert_eq!(adapter.table_format_for_database("other"), "default");
+    }
+
+    /// Loads the process-global `catalogs.yml` -- safe because nextest runs each
+    /// test in its own process.
+    #[test]
+    fn test_table_format_motherduck_reads_catalogs_yml() {
+        let adapter = AdapterImpl::new(build_engine(MotherDuck, Mapping::new()), None);
+        assert_eq!(adapter.table_format_for_database("routed_lake"), "default");
+
+        let catalogs = dbt_yaml::from_str(
+            r#"
+catalogs:
+  - name: hot_dog_lake
+    type: ducklake
+    table_format: default
+    config:
+      motherduck:
+        attach_database: hot_dog_lake_db
+        catalog_database: routed_lake
+"#,
+        )
+        .unwrap();
+        load_catalogs::load_catalogs(catalogs, std::path::Path::new("catalogs.yml"), None).unwrap();
+        assert_eq!(adapter.table_format_for_database("routed_lake"), "ducklake");
+        assert_eq!(adapter.table_format_for_database("my_db"), "default");
     }
 
     /// Lake compute attaches its catalogs server-side, so no `attach:` entry or

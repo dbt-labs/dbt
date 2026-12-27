@@ -307,3 +307,64 @@ fn drop_incremental_staging_names_the_microbatch_batch() {
     assert_eq!(batch_ids, ["20250101"]);
     assert_eq!(dropped.len(), 1, "{dropped:?}");
 }
+
+#[test]
+fn drop_relation_cascades_except_on_ducklake() {
+    for (is_ducklake, cascades) in [(true, false), (false, true)] {
+        let harness = harness();
+        harness
+            .mock()
+            .on("is_ducklake", move |_| Ok(Value::from(is_ducklake)));
+        let ctx = harness
+            .materialization_context("orders", "")
+            .relation_type(RelationType::Table)
+            .build();
+        harness
+            .render("{{ motherduck__drop_relation(this) }}", ctx)
+            .expect("drop_relation should render");
+        let sql = executed_sql(harness.mock()).join("\n");
+        assert!(sql.contains("drop table if exists"), "{sql}");
+        assert_eq!(sql.contains("cascade"), cascades, "{sql}");
+    }
+}
+
+#[test]
+fn partitioned_by_and_sorted_by_apply_only_to_ducklake() {
+    for (is_ducklake, partitioned_by, sorted_by) in [
+        (true, "day(sold_at), cart", "\"sold_at\", \"sale_id\""),
+        (false, "None", "None"),
+    ] {
+        let harness = harness();
+        harness
+            .mock()
+            .on("is_ducklake", move |_| Ok(Value::from(is_ducklake)));
+        harness.mock().on("quote", |args| {
+            Ok(Value::from(format!("\"{}\"", args[0].as_str().unwrap())))
+        });
+        let config = default_mock_config();
+        config.on("get", |args| {
+            let default = args.get(1).cloned().unwrap_or(Value::UNDEFINED);
+            Ok(match args.first().and_then(Value::as_str) {
+                Some("meta") => Value::from_serialize(BTreeMap::from([
+                    ("partitioned_by", vec!["day(sold_at)", "cart"]),
+                    ("sorted_by", vec!["sold_at", "sale_id"]),
+                ])),
+                _ => default,
+            })
+        });
+        let ctx = harness
+            .materialization_context("orders", "")
+            .relation_type(RelationType::Table)
+            .config(Value::from_dyn_object(config))
+            .build();
+        let render = |macro_name: &str| {
+            harness
+                .render(&format!("{{{{ {macro_name}(this, false) }}}}"), ctx.clone())
+                .expect("layout config should render")
+                .trim()
+                .to_string()
+        };
+        assert_eq!(render("motherduck__get_partitioned_by"), partitioned_by);
+        assert_eq!(render("motherduck__get_sorted_by"), sorted_by);
+    }
+}
