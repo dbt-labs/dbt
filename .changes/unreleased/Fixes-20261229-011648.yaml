@@ -1,0 +1,7 @@
+kind: Fixes
+body: Select unit tests with state:modified when given or expect rows change
+time: 2026-12-29T01:16:48.078862+05:00
+custom:
+    author: Hashim1999164
+    issue: "17674"
+    project: dbt-core
