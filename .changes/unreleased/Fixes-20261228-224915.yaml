@@ -1,0 +1,7 @@
+kind: Fixes
+body: Unknown resource_type selector values now error instead of silently selecting nothing
+time: 2026-12-28T22:49:15.670459375Z
+custom:
+    author: ksaiharshavinay
+    issue: "17687"
+    project: dbt-core
