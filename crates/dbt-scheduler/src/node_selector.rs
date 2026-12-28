@@ -162,6 +162,49 @@ pub fn filter_select_criteria_with_state_selector_results(
         return Ok(selected);
     }
 
+    if criteria.method == MethodName::ResourceType {
+        // A typo here (`resource_type:models`) would otherwise match no node and
+        // silently select nothing, where dbt Core raises. Validate once, at the
+        // same user-authored point as the `state:` check above. Experimental
+        // kinds are only known from the nodes present, so accept any injected
+        // kind this project actually has.
+        let value = criteria.value.resolve(MethodName::ResourceType)?;
+        // Every `NodeType::as_static_ref()` value except `unspecified`
+        // (a telemetry sentinel no node carries, and invalid in dbt
+        // Core), plus the Fusion-only `relation`. Keep in sync with
+        // `as_static_ref` when a node type is added.
+        const VALID: &[&str] = &[
+            "relation",
+            "model",
+            "seed",
+            "snapshot",
+            "source",
+            "test",
+            "unit_test",
+            "macro",
+            "docs_macro",
+            "analysis",
+            "operation",
+            "exposure",
+            "metric",
+            "saved_query",
+            "semantic_model",
+            "function",
+            "check",
+            "experimental",
+        ];
+        if !VALID.contains(&value)
+            && !nodes
+                .iter()
+                .any(|(_, node)| node.injected_kind() == Some(value))
+        {
+            return err!(
+                ErrorCode::SelectorError,
+                "Invalid resource_type selector \"{value}\"",
+            );
+        }
+    }
+
     filter_select_criteria(nodes, criteria, previous_state, adapter_type)
 }
 
@@ -1414,6 +1457,82 @@ mod tests {
             selected,
             BTreeSet::from(["model.project.selected".to_string()])
         );
+    }
+
+    #[test]
+    fn filter_select_criteria_rejects_unknown_resource_type() {
+        let mut nodes = Nodes::default();
+        nodes.models.insert(
+            "model.project.selected".to_string(),
+            create_test_node("model.project.selected", vec![]),
+        );
+
+        let select = |spec: &str| {
+            let select = parse_model_specifiers(&[spec.to_string()]).unwrap();
+            let SelectExpression::Atom(criteria) = select else {
+                panic!("expected a single selection criterion");
+            };
+            filter_select_criteria_with_state_selector_results(
+                &nodes,
+                &criteria,
+                None,
+                None,
+                AdapterType::Bigquery,
+            )
+        };
+
+        // A typo must error instead of silently selecting nothing.
+        for spec in [
+            "resource_type:models",
+            "resource_type:modle",
+            "resource_type:Model",
+            // No node carries this; dbt Core rejects it too.
+            "resource_type:unspecified",
+            // An experimental kind this project does not have.
+            "resource_type:widget",
+        ] {
+            let err = select(spec).unwrap_err();
+            assert!(
+                err.to_string().contains("Invalid resource_type selector"),
+                "{spec}: {err}"
+            );
+        }
+
+        // Known values still select, including ones with no matching node here.
+        assert_eq!(
+            select("resource_type:model").unwrap(),
+            BTreeSet::from(["model.project.selected".to_string()])
+        );
+        assert_eq!(
+            select("resource_type:relation").unwrap(),
+            BTreeSet::from(["model.project.selected".to_string()])
+        );
+        assert!(select("resource_type:seed").unwrap().is_empty());
+        assert!(select("resource_type:snapshot").unwrap().is_empty());
+
+        // Every known value is accepted, matching or not.
+        for value in [
+            "relation",
+            "model",
+            "seed",
+            "snapshot",
+            "source",
+            "test",
+            "unit_test",
+            "macro",
+            "docs_macro",
+            "analysis",
+            "operation",
+            "exposure",
+            "metric",
+            "saved_query",
+            "semantic_model",
+            "function",
+            "check",
+            "experimental",
+        ] {
+            assert!(select(&format!("resource_type:{value}")).is_ok(), "{value}");
+        }
     }
 
     #[test]
