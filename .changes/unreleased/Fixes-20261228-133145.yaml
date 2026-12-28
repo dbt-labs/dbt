@@ -1,0 +1,7 @@
+kind: Fixes
+body: zip_strict now fails on unequal iterable lengths and unknown kwargs instead of silently truncating to the shortest iterable
+time: 2026-12-28T13:31:45.787364124Z
+custom:
+    author: ksaiharshavinay
+    issue: "17683"
+    project: dbt-core

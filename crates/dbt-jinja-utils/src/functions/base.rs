@@ -890,7 +890,8 @@ pub fn zip_fn() -> impl Fn(&[Value], Kwargs) -> Result<Value, Error> {
 /// -- Returns [(1, 'a'), (2, 'b'), (3, 'c')] or fails if inputs aren't iterable or lengths differ
 /// ```
 pub fn zip_strict_fn() -> impl Fn(&[Value], Kwargs) -> Result<Value, Error> {
-    move |args: &[Value], _kwargs: Kwargs| -> Result<Value, Error> {
+    move |args: &[Value], kwargs: Kwargs| -> Result<Value, Error> {
+        kwargs.assert_all_used()?;
         if args.len() < 2 {
             return Err(Error::new(
                 ErrorKind::InvalidOperation,
@@ -911,11 +912,16 @@ pub fn zip_strict_fn() -> impl Fn(&[Value], Kwargs) -> Result<Value, Error> {
             }
         }
 
-        // Find shortest length (Python's zip behavior)
-        let min_len = iterators.iter().map(|v| v.len()).min().unwrap_or(0);
+        let len = iterators.first().map(|v| v.len()).unwrap_or(0);
+        if iterators.iter().any(|v| v.len() != len) {
+            return Err(Error::new(
+                ErrorKind::InvalidOperation,
+                "zip_strict requires iterables of equal length",
+            ));
+        }
 
         let mut zipped = Vec::new();
-        for i in 0..min_len {
+        for i in 0..len {
             let tuple: Vec<Value> = iterators.iter().map(|iter| iter[i].clone()).collect();
             zipped.push(Value::from(tuple));
         }
@@ -1638,6 +1644,29 @@ mod tests {
 
         // Should remove duplicates: 1,2,3,4,5
         assert_eq!(output.trim(), "1,2,3,4,5");
+    }
+
+    #[test]
+    fn test_zip_strict_rejects_unequal_lengths_and_unknown_kwargs() {
+        let mut env = Environment::new();
+        env.add_function("zip_strict", zip_strict_fn());
+
+        let tmpl = env
+            .template_from_str("{{ zip_strict([1, 2], ['a', 'b']) | list | length }}")
+            .unwrap();
+        assert_eq!(tmpl.render(Value::UNDEFINED, &[]).unwrap().trim(), "2");
+
+        for source in [
+            "{{ zip_strict([1, 2], ['a']) | list }}",
+            "{{ zip_strict([1], ['a', 'b']) | list }}",
+            "{{ zip_strict([1], [2], bogus=1) | list }}",
+        ] {
+            let tmpl = env.template_from_str(source).unwrap();
+            assert!(
+                tmpl.render(Value::UNDEFINED, &[]).is_err(),
+                "expected error for {source}"
+            );
+        }
     }
 
     #[test]
