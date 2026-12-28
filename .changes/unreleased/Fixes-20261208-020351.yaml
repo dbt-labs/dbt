@@ -1,0 +1,7 @@
+kind: Fixes
+body: fail_fast set under flags in dbt_project.yml is now honored, so a run stops after the first failing model instead of continuing.
+time: 2026-12-08T02:03:51Z
+custom:
+    author: Shahzeb-DataEngineer
+    issue: "17361"
+    project: dbt-core
