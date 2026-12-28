@@ -6,6 +6,7 @@ pub use config::{BaseRelationChangeSet, BaseRelationConfig, ComponentConfig, Rel
 pub mod bigquery;
 pub mod databricks;
 pub(crate) mod duckdb;
+pub mod postgres;
 pub mod redshift;
 pub mod snowflake;
 pub mod spark;
