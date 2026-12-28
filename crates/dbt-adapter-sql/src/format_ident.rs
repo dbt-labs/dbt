@@ -597,14 +597,13 @@ mod tests {
 
     #[test]
     fn test_format_ident_agrees_with_need_quotes_for_ident() {
-        // `TypeOps` exposes both, so they must answer the same question the
-        // same way for the same identifier.
+        // Quoting must happen exactly when need_quotes says it is needed.
         for adapter in [AdapterType::Redshift, AdapterType::Snowflake] {
             for id in ["MyTable", "mytable", "MYTABLE"] {
                 let quoted = format_ident(id, adapter) != id;
                 assert_eq!(
                     quoted,
-                    crate::need_quotes::need_quotes(adapter, id),
+                    need_quotes(id, adapter),
                     "format_ident and need_quotes disagree for {id:?} on {adapter:?}"
                 );
             }
