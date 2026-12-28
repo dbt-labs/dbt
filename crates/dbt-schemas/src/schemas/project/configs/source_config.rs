@@ -17,10 +17,10 @@ use crate::schemas::common::{
     ClusterConfig, FreshnessDefinition, Schedule, SchemaOrigin, SyncConfig,
 };
 use crate::schemas::manifest::GrantAccessToTarget;
-use crate::schemas::project::configs::common::{
+use crate::schemas::project::configs::config_merge::{Tags, TblProperties};
+use crate::schemas::project::configs::warehouse_config::{
     LazyWarehouseSpecificNodeConfig, WarehouseSpecificNodeConfig,
 };
-use crate::schemas::project::configs::config_merge::{Tags, TblProperties};
 use crate::schemas::project::{ResolvableConfig, TypedRecursiveConfig};
 use crate::schemas::serde::{
     IndexesConfig, PartitionsConfig, PrimaryKeyConfig, StringOrArrayOfStrings, StringOrInteger,
@@ -446,6 +446,7 @@ impl From<ProjectSourceConfig> for SourceConfig {
                 intermediate_format: None,
                 storage_uri: None,
                 enable_change_history: None,
+                copy_materialization: None,
                 incremental_apply_config_changes: None,
                 persist_constraints: None,
                 use_materialization_v2: None,
@@ -968,7 +969,7 @@ __additional_properties__: {}
     #[test]
     fn test_source_warehouse_config_default_to() {
         use super::ProjectSourceConfig;
-        use crate::schemas::project::dbt_project::ResolvableConfig;
+        use crate::schemas::project::ResolvableConfig;
         use crate::schemas::serde::StringOrInteger;
 
         let (parent, _) =

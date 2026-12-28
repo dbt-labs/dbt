@@ -452,11 +452,12 @@ const CATALOG_SCHEMAS: &[CatalogTypeSchema] = &[
     CatalogTypeSchema {
         catalog_type: CatalogType::DuckLake,
         table_format: "default",
-        description: "DuckLake metadata store catalog. Supports duckdb and/or lakecompute connection blocks.",
+        description: "DuckLake metadata store catalog. Supports duckdb, lakecompute, and/or motherduck connection blocks.",
         presence: ConfigPresence::AtLeastOne,
         platforms: &[
             PlatformBlock::new("duckdb", DUCKLAKE_DUCKDB_FIELDS),
             PlatformBlock::new("lakecompute", DUCKLAKE_DUCKDB_FIELDS),
+            PlatformBlock::new("motherduck", MOTHERDUCK_FIELDS),
         ],
     },
     CatalogTypeSchema {
@@ -3321,6 +3322,21 @@ catalogs:
             msg.contains("requires table_format='default'"),
             "unexpected error: {msg}"
         );
+    }
+
+    #[test]
+    fn motherduck_ducklake_catalog_validates() {
+        let yaml = r#"
+catalogs:
+  - name: hot_dog_lake
+    type: ducklake
+    table_format: default
+    config:
+      motherduck:
+        attach_database: hot_dog_lake_db
+        catalog_database: hot_dog_lake
+"#;
+        parse_and_validate(yaml).expect("MotherDuck DuckLake catalog should validate");
     }
 
     #[test]

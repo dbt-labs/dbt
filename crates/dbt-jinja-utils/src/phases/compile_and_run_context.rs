@@ -461,11 +461,13 @@ impl RefFunction {
         }
         let mut parser = ArgParser::new(args, None);
         // If there are two positional args, the first is the package name and the second is the model name
-        let arg0 = parser.get::<String>("")?;
+        let arg0 = parser.get::<MinijinjaValue>("")?;
         let arg1 = parser.get_optional::<String>("");
-        let (namespace, model_name) = match (arg0, arg1) {
-            (namespace, Some(model_name)) => (Some(namespace), model_name),
-            (model_name, None) => (None, model_name),
+        let (namespace, model_name) = match arg1 {
+            // v1 treats a `none` package as no package.
+            Some(model_name) if arg0.is_none() => (None, model_name),
+            Some(model_name) => (Some(arg0.to_string()), model_name),
+            None => (None, arg0.to_string()),
         };
         let version = parser.consume_optional_either_from_kwargs::<String>("version", "v");
 
@@ -1234,6 +1236,33 @@ mod tests {
             map.get("FOO").and_then(|v| v.as_str()),
             Some("bar"),
             "Expected dbt_metadata_envs['FOO']='bar'"
+        );
+    }
+
+    #[test]
+    fn ref_resolve_args_treats_none_package_as_no_package() {
+        let ref_function = RefFunction::new_unvalidated(
+            Arc::new(DummyNodeResolverTracker),
+            "test_pkg".to_string(),
+            Arc::new(DbtRuntimeConfig::default()),
+        );
+
+        let args = [MinijinjaValue::from(()), MinijinjaValue::from("orders")];
+        assert_eq!(
+            ref_function.resolve_args(&args).unwrap(),
+            (None, "orders".to_string(), None)
+        );
+
+        let args = [MinijinjaValue::from("pkg"), MinijinjaValue::from("orders")];
+        assert_eq!(
+            ref_function.resolve_args(&args).unwrap(),
+            (Some("pkg".to_string()), "orders".to_string(), None)
+        );
+
+        let args = [MinijinjaValue::from("orders")];
+        assert_eq!(
+            ref_function.resolve_args(&args).unwrap(),
+            (None, "orders".to_string(), None)
         );
     }
 

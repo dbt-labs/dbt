@@ -6,7 +6,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::schemas::project::ResolvableConfig;
-use crate::schemas::project::configs::common::LazyWarehouseSpecificNodeConfig;
+use crate::schemas::project::configs::warehouse_config::LazyWarehouseSpecificNodeConfig;
 
 /// Deserializes `yaml` through the owned (`into_typed`) or borrowed (`to_typed`) `dbt_yaml`
 /// path, and returns the config with the keys reported as unused.

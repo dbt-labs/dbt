@@ -86,7 +86,7 @@ pub fn include_frontend_error_codes(
 /// Generates alongside the annotated struct:
 /// - `pub struct Resolved{Name} { ... }` with `#[derive(Clone, Debug)]`
 /// - `impl From<Resolved{Name}> for {Name}` (back-conversion, promoted fields wrapped in `Some`)
-/// - `impl crate::schemas::project::dbt_project::ResolvedConfig for Resolved{Name}`
+/// - `impl crate::schemas::project::ResolvedConfig for Resolved{Name}`
 ///   - Always includes `enabled()` via the `enabled` field
 ///   - If the struct has a `pre_hook` field: generates `get_pre_hook()`
 ///   - If the struct has a `post_hook` field: generates `get_post_hook()`
@@ -155,7 +155,7 @@ pub fn resolvable_derive(item: proc_macro::TokenStream) -> proc_macro::TokenStre
         has_static_analysis_promoted,
     } = collector;
 
-    let resolved_config_trait = quote! { crate::schemas::project::dbt_project::ResolvedConfig };
+    let resolved_config_trait = quote! { crate::schemas::project::ResolvedConfig };
 
     let pre_hook_method = if has_pre_hook {
         quote! {

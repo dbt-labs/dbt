@@ -487,6 +487,15 @@ pub async fn resolve(
     // JS UDF language support, JS-aggregate restrictions, default arguments.
     validate_function_config(&nodes, adapter_type);
 
+    if adapter_type == AdapterType::DuckDB {
+        for warning in quack_view_cross_database_ref_warnings(
+            &nodes,
+            &dbt_adapter::metadata::duckdb_quack_aliases(dbt_state.dbt_profile.default_db_config()),
+        ) {
+            emit_warn_log_from_fs_error(warning);
+        }
+    }
+
     // `metricflow` is a config of models only while `metricflow_v2` is on. While it is off, it
     // is a config that nothing reads, on whichever of a model's config sources it is set.
     if !dbt_flags::METRICFLOW_V2
@@ -1597,6 +1606,73 @@ pub fn check_compute_platform_upstreams(
     Ok(())
 }
 
+/// A view is stored on the server that holds its database. For a view in a Quack database that
+/// server cannot read relations that live in another database (usually the local DuckDB file),
+/// so the view is created but fails when it is queried.
+///
+/// An ephemeral upstream is inlined into the view's SQL, so the view reads the relations behind
+/// it: they are checked in its place.
+fn quack_view_cross_database_ref_warnings(nodes: &Nodes, quack_aliases: &[String]) -> Vec<FsError> {
+    let mut warnings = Vec::new();
+    if quack_aliases.is_empty() {
+        return warnings;
+    }
+    let is_quack = |database: &str| {
+        quack_aliases
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(database))
+    };
+    for model in nodes.models.values() {
+        if model.node_adapter() != AdapterType::DuckDB
+            || model.__base_attr__.materialized != DbtMaterialization::View
+            || !is_quack(model.database())
+        {
+            continue;
+        }
+        let mut other_database_upstreams = Vec::new();
+        let mut visited = HashSet::new();
+        let mut pending: Vec<&String> = model.__base_attr__.depends_on.nodes.iter().collect();
+        while let Some(id) = pending.pop() {
+            let Some(up) = nodes.get_node(id) else {
+                continue;
+            };
+            if !matches!(
+                up.resource_type(),
+                NodeType::Model | NodeType::Seed | NodeType::Snapshot | NodeType::Source
+            ) || !visited.insert(id)
+            {
+                continue;
+            }
+            if up.base().materialized == DbtMaterialization::Ephemeral {
+                pending.extend(up.base().depends_on.nodes.iter());
+            } else if !up.database().eq_ignore_ascii_case(model.database()) {
+                other_database_upstreams.push(format!(
+                    "'{}' (database '{}')",
+                    up.name(),
+                    up.database()
+                ));
+            }
+        }
+        // `pending` is a stack: sort so the message does not depend on the walk order.
+        other_database_upstreams.sort();
+        if other_database_upstreams.is_empty() {
+            continue;
+        }
+        warnings.push(*fs_err!(
+            code => ErrorCode::QuackViewCrossDatabaseRef,
+            loc => model.__common_attr__.original_file_path.to_path_buf(),
+            "View '{}' is stored in the Quack database '{}' but selects from {} in another \
+             database. The Quack server cannot read it, so the view will fail when it is \
+             queried. Set `materialized: table` on the model, or move the upstream into '{}'.",
+            model.name(),
+            model.database(),
+            other_database_upstreams.join(", "),
+            model.database(),
+        ));
+    }
+    warnings
+}
+
 /// Function to check models, seeds, and snapshots for relation uniqueness
 pub fn check_relation_uniqueness(nodes: &Nodes) -> FsResult<()> {
     let mut alias_resources: HashMap<String, &dyn InternalDbtNode> = HashMap::new();
@@ -2420,6 +2496,162 @@ mod tests {
         assert!(catalog_is_lake_compute_reachable(&declared, "dbx_raw").unwrap());
         assert!(!catalog_is_lake_compute_reachable(&blockless, "dbx_raw").unwrap());
         assert!(catalog_is_lake_compute_reachable(&declared, "unknown").unwrap());
+    }
+
+    #[test]
+    fn quack_views_reading_other_databases_are_warned_about() {
+        use super::quack_view_cross_database_ref_warnings;
+        use dbt_adapter_core::AdapterType;
+        use dbt_schemas::schemas::{
+            DbtModel, DbtSeed, DbtSource, Nodes, common::DbtMaterialization,
+        };
+        use std::sync::Arc;
+
+        let model = |database: &str, materialized: DbtMaterialization, deps: &[&str]| {
+            let mut m = DbtModel::default();
+            m.__base_attr__.adapter = AdapterType::DuckDB;
+            m.__base_attr__.database = database.to_string();
+            m.__base_attr__.materialized = materialized;
+            m.__common_attr__.name = "child".to_string();
+            m.__base_attr__.depends_on.nodes = deps.iter().map(|d| d.to_string()).collect();
+            Arc::new(m)
+        };
+        let nodes_with = |child: Arc<DbtModel>| {
+            let mut nodes = Nodes::default();
+            let mut local = DbtModel::default();
+            local.__base_attr__.adapter = AdapterType::DuckDB;
+            local.__base_attr__.database = "local".to_string();
+            local.__base_attr__.materialized = DbtMaterialization::Table;
+            local.__common_attr__.name = "local_orders".to_string();
+            nodes
+                .models
+                .insert("model.t.local_orders".into(), Arc::new(local));
+            let mut remote = DbtModel::default();
+            remote.__base_attr__.adapter = AdapterType::DuckDB;
+            remote.__base_attr__.database = "LAKE".to_string();
+            remote.__base_attr__.materialized = DbtMaterialization::Table;
+            remote.__common_attr__.name = "remote_orders".to_string();
+            nodes
+                .models
+                .insert("model.t.remote_orders".into(), Arc::new(remote));
+            let mut ephemeral = DbtModel::default();
+            ephemeral.__base_attr__.adapter = AdapterType::DuckDB;
+            ephemeral.__base_attr__.database = "local".to_string();
+            ephemeral.__base_attr__.materialized = DbtMaterialization::Ephemeral;
+            ephemeral.__common_attr__.name = "eph".to_string();
+            ephemeral.__base_attr__.depends_on.nodes = vec!["model.t.local_orders".to_string()];
+            nodes
+                .models
+                .insert("model.t.eph".into(), Arc::new(ephemeral));
+            let mut seed = DbtSeed::default();
+            seed.__base_attr__.database = "local".to_string();
+            seed.__common_attr__.name = "countries".to_string();
+            nodes
+                .seeds
+                .insert("seed.t.countries".into(), Arc::new(seed));
+            let mut source = DbtSource::default();
+            source.__base_attr__.database = "local".to_string();
+            source.__common_attr__.name = "raw".to_string();
+            nodes
+                .sources
+                .insert("source.t.src.raw".into(), Arc::new(source));
+            nodes.models.insert("model.t.child".into(), child);
+            nodes
+        };
+        let aliases = vec!["lake".to_string()];
+
+        // View in Quack alias (case-insensitive) reading a model, a seed and a source in the
+        // local database: one warning that names all three, and no ephemeral model.
+        let nodes = nodes_with(model(
+            "lake",
+            DbtMaterialization::View,
+            &[
+                "model.t.local_orders",
+                "model.t.eph",
+                "seed.t.countries",
+                "source.t.src.raw",
+            ],
+        ));
+        let warnings = quack_view_cross_database_ref_warnings(&nodes, &aliases);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let message = &warnings[0].context;
+        for expected in [
+            "'child'",
+            "'local_orders'",
+            "'countries'",
+            "'raw'",
+            "materialized: table",
+        ] {
+            assert!(message.contains(expected), "{expected}: {message}");
+        }
+        assert!(!message.contains("'eph'"), "{message}");
+
+        // An ephemeral upstream is inlined into the view: the local relation behind it is what the
+        // view reads, and it is named in place of the ephemeral model. Reaching it twice (directly
+        // and through `eph`) names it once.
+        let nodes = nodes_with(model(
+            "lake",
+            DbtMaterialization::View,
+            &["model.t.eph", "model.t.local_orders"],
+        ));
+        let warnings = quack_view_cross_database_ref_warnings(&nodes, &aliases);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let message = &warnings[0].context;
+        assert_eq!(message.matches("'local_orders'").count(), 1, "{message}");
+        assert!(!message.contains("'eph'"), "{message}");
+        let nodes = nodes_with(model("lake", DbtMaterialization::View, &["model.t.eph"]));
+        let warnings = quack_view_cross_database_ref_warnings(&nodes, &aliases);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].context.contains("'local_orders'"),
+            "{warnings:?}"
+        );
+
+        // An ephemeral model that only reads the view's own database, or that depends on itself,
+        // is not a cross-database read, and the walk ends.
+        let mut nodes = nodes_with(model("lake", DbtMaterialization::View, &["model.t.eph"]));
+        let mut ephemeral = DbtModel::default();
+        ephemeral.__base_attr__.adapter = AdapterType::DuckDB;
+        ephemeral.__base_attr__.database = "lake".to_string();
+        ephemeral.__base_attr__.materialized = DbtMaterialization::Ephemeral;
+        ephemeral.__common_attr__.name = "eph".to_string();
+        ephemeral.__base_attr__.depends_on.nodes = vec![
+            "model.t.eph".to_string(),
+            "model.t.remote_orders".to_string(),
+        ];
+        nodes
+            .models
+            .insert("model.t.eph".into(), Arc::new(ephemeral));
+        assert!(quack_view_cross_database_ref_warnings(&nodes, &aliases).is_empty());
+
+        // Same Quack database (different case): nothing to warn about.
+        let nodes = nodes_with(model(
+            "lake",
+            DbtMaterialization::View,
+            &["model.t.remote_orders"],
+        ));
+        assert!(quack_view_cross_database_ref_warnings(&nodes, &aliases).is_empty());
+        // A table can read the local database: the client builds it and sends the rows.
+        let nodes = nodes_with(model(
+            "lake",
+            DbtMaterialization::Table,
+            &["model.t.local_orders"],
+        ));
+        assert!(quack_view_cross_database_ref_warnings(&nodes, &aliases).is_empty());
+        // A local view is unchanged.
+        let nodes = nodes_with(model(
+            "local",
+            DbtMaterialization::View,
+            &["model.t.remote_orders"],
+        ));
+        assert!(quack_view_cross_database_ref_warnings(&nodes, &aliases).is_empty());
+        // Without a Quack attach nothing is checked.
+        let nodes = nodes_with(model(
+            "lake",
+            DbtMaterialization::View,
+            &["model.t.local_orders"],
+        ));
+        assert!(quack_view_cross_database_ref_warnings(&nodes, &[]).is_empty());
     }
 
     #[test]

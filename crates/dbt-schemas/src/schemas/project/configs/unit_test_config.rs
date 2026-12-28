@@ -17,9 +17,9 @@ use crate::schemas::{
     project::{
         ResolvableConfig, TypedRecursiveConfig,
         configs::{
-            common::{LazyWarehouseSpecificNodeConfig, WarehouseSpecificNodeConfig},
             config_keys::ConfigKeys,
             config_merge::{Tags, TblProperties},
+            warehouse_config::{LazyWarehouseSpecificNodeConfig, WarehouseSpecificNodeConfig},
         },
     },
     serde::{
@@ -469,6 +469,7 @@ impl From<ProjectUnitTestConfig> for UnitTestConfig {
                 intermediate_format: None,
                 storage_uri: None,
                 enable_change_history: None,
+                copy_materialization: None,
 
                 file_format: config.file_format,
                 catalog_name: config.catalog_name,

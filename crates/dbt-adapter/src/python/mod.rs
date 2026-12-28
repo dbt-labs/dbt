@@ -16,6 +16,7 @@ use dbt_python_interpreter::{LocalPythonInterpreter, PROFILE_KEY, Package, Repor
 pub(crate) mod bigquery;
 pub(crate) mod databricks;
 pub(crate) mod duckdb;
+pub(crate) mod motherduck;
 pub(crate) mod snowflake;
 
 /// What an interpreter runs to describe itself: a [`Report`] on the packages named in
@@ -62,7 +63,10 @@ pub fn probe(
     let packages = match adapter_type {
         AdapterType::DuckDB => duckdb::PACKAGES,
         // These run a Python model in the warehouse.
-        AdapterType::Snowflake | AdapterType::Bigquery | AdapterType::Databricks => return None,
+        AdapterType::Snowflake
+        | AdapterType::Bigquery
+        | AdapterType::Databricks
+        | AdapterType::MotherDuck => return None,
         // These have no Python models.
         AdapterType::Postgres
         | AdapterType::Redshift
@@ -77,8 +81,7 @@ pub fn probe(
         | AdapterType::Trino
         | AdapterType::Datafusion
         | AdapterType::Dremio
-        | AdapterType::Oracle
-        | AdapterType::MotherDuck => return None,
+        | AdapterType::Oracle => return None,
     };
     let python_executable = profile
         .get(PROFILE_KEY)

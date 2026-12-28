@@ -263,8 +263,15 @@
 {% endmacro %}
 
 
+{# DIVERGENCE from dbt-adapters: dispatched, so that an adapter can override it (duckdb stages the snapshot
+   on a Quack server). `default__build_snapshot_staging_table` keeps the upstream body. #}
 -- funcsign: (strategy, string, relation) -> relation
 {% macro build_snapshot_staging_table(strategy, sql, target_relation) %}
+    {{ return(adapter.dispatch('build_snapshot_staging_table', 'dbt')(strategy, sql, target_relation)) }}
+{% endmacro %}
+
+-- funcsign: (strategy, string, relation) -> relation
+{% macro default__build_snapshot_staging_table(strategy, sql, target_relation) %}
     {% set temp_relation = make_temp_relation(target_relation) %}
 
     {% set select = snapshot_staging_table(strategy, sql, target_relation) %}
@@ -307,8 +314,16 @@
 {% endmacro %}
 
 
+{# DIVERGENCE from dbt-adapters: dispatched, so that an adapter can override it (duckdb avoids `nullif`, which
+   fails on a Quack remote scan). `default__get_dbt_valid_to_current` keeps the upstream body. `return`
+   adds no whitespace, so the SQL of the other adapters stays the same. #}
 -- funcsign: (strategy, list[base_column]) -> string
 {% macro get_dbt_valid_to_current(strategy, columns) %}
+  {{ return(adapter.dispatch('get_dbt_valid_to_current', 'dbt')(strategy, columns)) }}
+{% endmacro %}
+
+-- funcsign: (strategy, list[base_column]) -> string
+{% macro default__get_dbt_valid_to_current(strategy, columns) %}
   {% set dbt_valid_to_current = config.get('dbt_valid_to_current') or "null" %}
   coalesce(nullif({{ strategy.updated_at }}, {{ strategy.updated_at }}), {{dbt_valid_to_current}})
   as {{ columns.dbt_valid_to }}

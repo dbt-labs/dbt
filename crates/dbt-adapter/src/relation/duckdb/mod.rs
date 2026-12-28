@@ -2,7 +2,7 @@
 /// or `type: quack` as in https://github.com/duckdb/dbt-duckdb/issues/866) under `alias`.
 /// Only an explicit alias identifies the database: DuckDB derives no usable name from a
 /// `quack:host:port` path. The alias is returned as `ATTACH ... AS` renders it.
-fn quack_attach_alias(item: &dbt_yaml::Value) -> Option<String> {
+pub(crate) fn quack_attach_alias(item: &dbt_yaml::Value) -> Option<String> {
     let dbt_yaml::Value::Mapping(map, _) = item else {
         return None;
     };

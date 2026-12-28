@@ -213,3 +213,35 @@ async fn adapters_postgres_assert_valid_snapshot_target_given_strategy() -> FsRe
     )
     .await
 }
+
+#[dbt_runtime::test]
+async fn adapters_postgres_seed_datatypes() -> FsResult<()> {
+    run_fs_record_replay_task_seq(
+        env!("CARGO_MANIFEST_DIR"),
+        &FS_RUNNER,
+        current_function_name!(),
+        "tests/data/adapter/seed_datatypes/postgres",
+        AdapterType::Postgres.as_ref(),
+        None,
+        &["seed"],
+        None,
+        &[],
+    )
+    .await
+}
+
+#[dbt_runtime::test]
+async fn adapters_postgres_seed_empty() -> FsResult<()> {
+    run_fs_record_replay_task_seq(
+        env!("CARGO_MANIFEST_DIR"),
+        &FS_RUNNER,
+        current_function_name!(),
+        "tests/data/adapter/seed_empty",
+        AdapterType::Postgres.as_ref(),
+        None,
+        &["seed"],
+        Some("--empty".to_string()),
+        &[],
+    )
+    .await
+}

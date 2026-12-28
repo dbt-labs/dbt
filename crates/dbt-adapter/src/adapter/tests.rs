@@ -979,6 +979,9 @@ mod stmt_txn {
     use arrow_array::{Int64Array, RecordBatch, RecordBatchIterator, RecordBatchReader};
     use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
     use dbt_adapter_core::AdapterType;
+    use dbt_adbc::bigquery::{
+        ERROR_DETAIL_JOB_CREATION_TIMEOUT_JOB_ID, QUERY_JOB_CREATION_TIMEOUT, QUERY_JOB_ID,
+    };
     use dbt_adbc::{Connection, QueryCtx, Statement};
     use dbt_auth::auth_for_backend;
     use dbt_common::cancellation::CancellationToken;
@@ -1045,6 +1048,7 @@ mod stmt_txn {
         FailVendorCode(i32),
         /// The statement is accepted but reading its result fails.
         StreamFail,
+        JobCreationTimeout,
         /// `execute_update` reports this many affected rows.
         Rows(i64),
     }
@@ -1053,6 +1057,7 @@ mod stmt_txn {
     struct Session {
         /// The SQL received and the safe points marked, in order.
         executed: Vec<String>,
+        options: Vec<Vec<(String, OptionValue)>>,
         /// How many statements the connection made.
         statements: usize,
         execute_update_calls: usize,
@@ -1111,12 +1116,14 @@ mod stmt_txn {
     struct ScriptedStatement {
         session: Arc<Mutex<Session>>,
         sql: String,
+        options: Vec<(String, OptionValue)>,
     }
 
     impl Statement for ScriptedStatement {
         fn execute<'a>(&'a mut self) -> Result<Box<dyn RecordBatchReader + Send + 'a>> {
             let mut session = self.session.lock().unwrap();
             session.executed.push(self.sql.clone());
+            session.options.push(std::mem::take(&mut self.options));
             if let Some(message) = failure_message(&self.sql) {
                 return Err(Error::with_message_and_status(message, Status::IO));
             }
@@ -1149,6 +1156,15 @@ mod stmt_txn {
                 Step::Fail(sqlstate) => Err(scripted_error(sqlstate)),
                 Step::FailVendorCode(code) => Err(vendor_code_error(code)),
                 Step::StreamFail => Ok(Box::new(FailingReader(schema))),
+                Step::JobCreationTimeout => {
+                    let mut err =
+                        Error::with_message_and_status("job creation timed out", Status::Timeout);
+                    err.details = Some(vec![(
+                        ERROR_DETAIL_JOB_CREATION_TIMEOUT_JOB_ID.to_string(),
+                        b"adbc-1".to_vec(),
+                    )]);
+                    Err(err)
+                }
             }
         }
 
@@ -1157,7 +1173,10 @@ mod stmt_txn {
             Ok(())
         }
 
-        fn set_option(&mut self, _key: OptionStatement, _value: OptionValue) -> Result<()> {
+        fn set_option(&mut self, key: OptionStatement, value: OptionValue) -> Result<()> {
+            if let OptionStatement::Other(key) = key {
+                self.options.push((key, value));
+            }
             Ok(())
         }
 
@@ -1223,6 +1242,7 @@ mod stmt_txn {
             Ok(Box::new(ScriptedStatement {
                 session: Arc::clone(&self.0),
                 sql: String::new(),
+                options: Vec::new(),
             }))
         }
 
@@ -1521,6 +1541,55 @@ mod stmt_txn {
     }
 
     #[test]
+    fn bigquery_resends_a_timed_out_job_submission_with_its_job_id_and_the_same_timeout() {
+        let engine = engine_with(AdapterType::Bigquery, false, &[]);
+        let adapter = AdapterImpl::new(Arc::clone(&engine), None);
+        let session = Arc::new(Mutex::new(Session {
+            script: [Step::JobCreationTimeout, Step::Ok].into(),
+            ..Session::default()
+        }));
+        drop_thread_local_connection();
+        let mut conn = ConnectionGuard::new(
+            AdapterType::Bigquery,
+            Box::new(ScriptedConnection(Arc::clone(&session))),
+        );
+        let timeout = 60_000;
+        let ctx = QueryCtx::new("test");
+        let result = adapter
+            .stmt(engine, None, &mut conn, &ctx, "select 1")
+            .options(vec![(
+                QUERY_JOB_CREATION_TIMEOUT.to_string(),
+                OptionValue::Int(timeout),
+            )])
+            .run(CancellationToken::never_cancels());
+        drop(conn);
+
+        assert!(
+            result.is_ok(),
+            "{:?}",
+            result.err().map(|e| e.message().to_string())
+        );
+        let session = session.lock().unwrap();
+        let job_creation_timeout = |options: &[(String, OptionValue)]| {
+            options.iter().find_map(|(key, value)| match value {
+                OptionValue::Int(timeout) if key == QUERY_JOB_CREATION_TIMEOUT => Some(*timeout),
+                _ => None,
+            })
+        };
+        let job_id = |options: &[(String, OptionValue)]| {
+            options.iter().find_map(|(key, value)| match value {
+                OptionValue::String(job_id) if key == QUERY_JOB_ID => Some(job_id.clone()),
+                _ => None,
+            })
+        };
+        assert_eq!(session.executed, ["select 1", "select 1"]);
+        assert_eq!(job_id(&session.options[0]), None);
+        assert_eq!(job_creation_timeout(&session.options[0]), Some(timeout));
+        assert_eq!(job_id(&session.options[1]).as_deref(), Some("adbc-1"));
+        assert_eq!(job_creation_timeout(&session.options[1]), Some(timeout));
+    }
+
+    #[test]
     fn clickhouse_runs_unfetched_statements_with_execute_update() {
         let engine = engine_with(AdapterType::ClickHouse, false, &[]);
         let (result, session) = run_on(engine, "select 1");
@@ -1568,27 +1637,27 @@ mod stmt_txn {
         let (result, session) = run_on(engine, script);
 
         assert!(result.is_ok());
-        assert_eq!(session.executed, [script]);
-        assert_eq!(session.execute_update_calls, 1);
+        assert_eq!(session.executed, ["begin", script]);
+        assert_eq!(session.execute_update_calls, 2);
     }
 
     #[test]
     fn motherduck_reports_rows_affected_from_execute_update() {
         let engine = engine_with(AdapterType::MotherDuck, false, &[]);
-        let (result, session) =
-            run_scripted(engine, "delete from t where id < 3", &[Step::Rows(2)]);
+        let (result, session) = run_scripted(
+            engine,
+            "delete from t where id < 3",
+            &[Step::Ok, Step::Rows(2)],
+        );
 
         let (response, _) = result.expect("delete should succeed");
-        assert_eq!(session.execute_update_calls, 1);
+        // The first call is the transaction's `begin`.
+        assert_eq!(session.execute_update_calls, 2);
         assert_eq!(response.known_rows_affected(), Some(2));
     }
 
     const USE_TRANSACTIONS: &str = "redshift_use_transactions";
     const SKIP_TRANSACTIONS: &str = "redshift_skip_autocommit_transaction_statements";
-
-    fn redshift_engine(flags: &[(&str, bool)]) -> Arc<dyn AdapterEngine> {
-        redshift_engine_with(false, flags)
-    }
 
     fn redshift_engine_with(bridge: bool, flags: &[(&str, bool)]) -> Arc<dyn AdapterEngine> {
         engine_with(AdapterType::Redshift, bridge, flags)
@@ -1631,13 +1700,22 @@ mod stmt_txn {
         flags: &[(&str, bool)],
         calls: &[(&str, bool)],
     ) -> (AdapterResult<()>, Session) {
-        let engine = redshift_engine(flags);
+        run_calls(AdapterType::Redshift, flags, calls)
+    }
+
+    /// [`run_redshift`] for any adapter type.
+    fn run_calls(
+        adapter_type: AdapterType,
+        flags: &[(&str, bool)],
+        calls: &[(&str, bool)],
+    ) -> (AdapterResult<()>, Session) {
+        let engine = engine_with(adapter_type, false, flags);
         let adapter = AdapterImpl::new(Arc::clone(&engine), None);
         let session = Arc::new(Mutex::new(Session::default()));
         drop_thread_local_connection();
         let mut result = Ok(());
         let mut conn = ConnectionGuard::new(
-            AdapterType::Redshift,
+            adapter_type,
             Box::new(ScriptedConnection(Arc::clone(&session))),
         );
         for (sql, auto_begin) in calls {
@@ -1768,6 +1846,50 @@ mod stmt_txn {
         assert!(result.is_err());
         assert_eq!(session.executed, [RETRYABLE_SQL, RETRYABLE_SQL]);
         assert_eq!(session.statements, 2, "each attempt makes a new statement");
+    }
+
+    fn run_motherduck(calls: &[(&str, bool)]) -> (AdapterResult<()>, Session) {
+        run_calls(AdapterType::MotherDuck, &[], calls)
+    }
+
+    #[test]
+    fn motherduck_opens_one_transaction_for_auto_begin_statements() {
+        let (result, session) = run_motherduck(&[
+            ("delete from t", true),
+            ("insert into t select 1", true),
+            ("commit", false),
+            ("select 1", false),
+        ]);
+
+        assert!(result.is_ok());
+        assert_eq!(
+            session.executed,
+            [
+                "begin",
+                "delete from t",
+                "insert into t select 1",
+                "commit",
+                "select 1"
+            ]
+        );
+        assert!(open_transaction().is_none());
+    }
+
+    #[test]
+    fn motherduck_statement_without_auto_begin_does_not_open_a_transaction() {
+        let (_, session) = run_motherduck(&[("select 1", false)]);
+
+        assert_eq!(session.executed, ["select 1"]);
+        assert!(open_transaction().is_none());
+    }
+
+    #[test]
+    fn motherduck_failure_inside_the_transaction_is_not_retried() {
+        let (result, session) = run_motherduck(&[(RETRYABLE_SQL, true)]);
+
+        assert!(result.is_err());
+        assert_eq!(session.executed, ["begin", RETRYABLE_SQL]);
+        assert!(open_transaction().is_none());
     }
 
     /// What [`run_then_reborrow`] observed.

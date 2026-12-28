@@ -1,4 +1,5 @@
 pub mod attach;
+pub mod motherduck_attach;
 pub mod seed;
 
 use dbt_adapter_core::AdapterType;

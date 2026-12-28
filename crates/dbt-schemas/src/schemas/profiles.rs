@@ -1846,6 +1846,43 @@ pub struct MotherDuckDbConfig {
     /// Passed to the driver as `adbc.motherduck.session_name`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_name: Option<String>,
+    /// Options for Python models, which run as MotherDuck Flights.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flights: Option<MotherDuckFlightConfig>,
+}
+
+/// The `flights:` block of a MotherDuck profile. A model's `packages` and
+/// `instance_type` configs override this block.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default, DbtSchema)]
+#[serde(rename_all = "snake_case")]
+pub struct MotherDuckFlightConfig {
+    /// Name of the MotherDuck access token that the Flight connects with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access_token_name: Option<String>,
+    /// How long MotherDuck lets a run go on before it stops the run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_runtime_sec: Option<i64>,
+    /// How long dbt waits for a run before it cancels the run. Default 3600.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_sec: Option<u64>,
+    /// Seconds between two checks of the run's status. Default 2.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poll_interval_sec: Option<f64>,
+    /// How many lines of the run's log an error quotes. Default 0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_lines: Option<u64>,
+    /// Link to the run's log in an error, with `{flight_id}` and `{run_number}`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_url_template: Option<String>,
+    /// Packages to install for every Python model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requirements: Option<Vec<String>>,
+    /// Version of the `duckdb` package in the Flight.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duckdb_version: Option<String>,
+    /// Size of the machine that runs the Flight: `F4`, `F8`, `F16` or `F32`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_type: Option<String>,
 }
 
 fn default_clickhouse_schema() -> Option<String> {

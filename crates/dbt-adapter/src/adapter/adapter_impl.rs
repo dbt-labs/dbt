@@ -20,7 +20,8 @@ use crate::metadata::databricks::DatabricksMetadataAdapter;
 use crate::metadata::databricks::is_databricks_relation_not_found;
 use crate::metadata::duckdb::DuckDBMetadataAdapter;
 use crate::metadata::duckdb::{
-    classify_attach_entry, duckdb_table_format_for_database, is_lake_compute_missing_relation_error,
+    classify_attach_entry, duckdb_table_format_for_database, is_attach_alias,
+    is_lake_compute_missing_relation_error, motherduck_table_format_for_database,
 };
 use crate::metadata::exasol::ExasolMetadataAdapter;
 use crate::metadata::fabric::FabricMetadataAdapter;
@@ -675,18 +676,20 @@ impl AdapterImpl {
     /// Mirrors the Python reference implementation in dbt-duckdb:
     /// https://github.com/duckdb/dbt-duckdb/blob/main/dbt/adapters/duckdb/credentials.py
     pub fn table_format_for_database(&self, database: &str) -> &'static str {
-        // DIVERGENCE: the lake compute arm has no Python counterpart -- lake compute
-        // is Fusion-only, and it shares the DuckDB macros this feeds.
-        //
-        // Lake compute reads and writes open Iceberg tables, and it attaches the
-        // catalogs holding them server-side -- so there is no profile `attach:`
-        // entry and, in the Lake Compute + MDLS setup, no catalogs.yml entry for
-        // the DuckDB lookups below to find.
-        if self.adapter_type() == LakeCompute {
-            return duckdb_table_format_for_database(database).unwrap_or("iceberg");
-        }
-        if self.adapter_type() != DuckDB {
-            return "default";
+        match self.adapter_type() {
+            DuckDB => {}
+            // DIVERGENCE: the lake compute arm has no Python counterpart -- lake compute
+            // is Fusion-only, and it shares the DuckDB macros this feeds.
+            //
+            // Lake compute reads and writes open Iceberg tables, and it attaches the
+            // catalogs holding them server-side -- so there is no profile `attach:`
+            // entry and, in the Lake Compute + MDLS setup, no catalogs.yml entry for
+            // the DuckDB lookups below to find.
+            LakeCompute => return duckdb_table_format_for_database(database).unwrap_or("iceberg"),
+            MotherDuck => {
+                return motherduck_table_format_for_database(database).unwrap_or("default");
+            }
+            _ => return "default",
         }
 
         let path_config = self.get_db_config("path");
@@ -700,7 +703,14 @@ impl AdapterImpl {
             .and_then(|value| value.as_bool())
             .unwrap_or(false)
             || path_info.is_ducklake;
-        if primary_is_ducklake && primary_database.eq_ignore_ascii_case(database) {
+        // `database:` can also name an attached database by its alias. It is then not the primary
+        // DuckLake, and its entry in `attach:` decides the format below.
+        let primary_names_attach =
+            is_attach_alias(self.get_db_config_value("attach"), &primary_database);
+        if primary_is_ducklake
+            && !primary_names_attach
+            && primary_database.eq_ignore_ascii_case(database)
+        {
             return "ducklake";
         }
 
@@ -1064,6 +1074,17 @@ impl AdapterImpl {
                 compiled_code,
                 token,
             ),
+            // https://github.com/duckdb/dbt-duckdb/blob/1439c99156/dbt/adapters/duckdb/environments/motherduck.py
+            Impl(MotherDuck, engine) => python::motherduck::submit_python_job(
+                self,
+                engine,
+                ctx,
+                conn,
+                state,
+                model,
+                compiled_code,
+                token,
+            ),
             Replay(
                 adapter_type @ (Postgres | Redshift | Salesforce | DuckDB | LakeCompute | Spark
                 | Fabric | ClickHouse | Exasol | Starburst | Athena | Trino
@@ -1073,7 +1094,7 @@ impl AdapterImpl {
             | Impl(
                 adapter_type @ (Postgres | Redshift | Salesforce | LakeCompute | Spark | Fabric
                 | ClickHouse | Exasol | Starburst | Athena | Trino | Datafusion
-                | Dremio | Oracle | MotherDuck),
+                | Dremio | Oracle),
                 _,
             ) => Err(AdapterError::new(
                 AdapterErrorKind::Internal,
@@ -1891,10 +1912,7 @@ impl AdapterImpl {
             ("motherduck", _) => Ok(Some(false)),
 
             // -- "transactions"
-            ("transactions", MotherDuck) => {
-                // MotherDuck doesn't support transactions (as an adapter and as a DuckDB variant).
-                Ok(Some(false))
-            }
+            ("transactions", MotherDuck) => Ok(Some(true)),
             ("transactions", DuckDB) => {
                 let transactions = !duckdb_is_motherduck();
                 Ok(Some(transactions))
@@ -5122,7 +5140,7 @@ impl AdapterImpl {
         &self,
         state: &State,
         conn: &'_ mut dyn Connection,
-        source: &Arc<dyn BaseRelation>,
+        sources: &[Arc<dyn BaseRelation>],
         dest: &Arc<dyn BaseRelation>,
         materialization: String,
         token: CancellationToken,
@@ -5130,7 +5148,7 @@ impl AdapterImpl {
         match self.adapter_type() {
             Bigquery => {
                 if let Replay(_, replay) = self.inner_adapter() {
-                    return replay.replay_copy_table(state, source, dest, &materialization);
+                    return replay.replay_copy_table(state, sources, dest, &materialization);
                 }
                 let append = materialization == "incremental";
                 let truncate = materialization == "table";
@@ -5142,12 +5160,19 @@ impl AdapterImpl {
                     ));
                 }
 
-                let source_fqn = format!(
-                    "{}.{}.{}",
-                    source.database_as_str()?,
-                    source.schema_as_str()?,
-                    source.identifier_as_str()?
-                );
+                // BigQuery table IDs cannot contain commas, so the driver splits this on ','.
+                let source_fqn = sources
+                    .iter()
+                    .map(|source| {
+                        Ok(format!(
+                            "{}.{}.{}",
+                            source.database_as_str()?,
+                            source.schema_as_str()?,
+                            source.identifier_as_str()?
+                        ))
+                    })
+                    .collect::<AdapterResult<Vec<_>>>()?
+                    .join(",");
                 let dest_fqn = format!(
                     "{}.{}.{}",
                     dest.database_as_str()?,
@@ -5441,6 +5466,11 @@ impl AdapterImpl {
                     .behavior_object()
                     .get_value(&Value::from("bigquery_enforce_job_config"))
                     .is_some_and(|flag| flag.is_true());
+                let warn_job_config_not_enforced = !enforce_job_config
+                    && !self
+                        .engine()
+                        .behavior_flag_overrides()
+                        .contains_key("bigquery_enforce_job_config");
 
                 let job_execution_timeout = self
                     .get_db_config("job_execution_timeout_seconds")
@@ -5459,13 +5489,9 @@ impl AdapterImpl {
                     options.push((QUERY_JOB_TIMEOUT.to_string(), OptionValue::Int(t * 1000)));
                 }
 
-                if !enforce_job_config
+                if warn_job_config_not_enforced
                     && job_execution_timeout.is_none()
                     && legacy_timeout.is_some()
-                    && !self
-                        .engine()
-                        .behavior_flag_overrides()
-                        .contains_key("bigquery_enforce_job_config")
                 {
                     static WARN_TIMEOUT_NOT_ENFORCED: Once = Once::new();
                     WARN_TIMEOUT_NOT_ENFORCED.call_once(|| {
@@ -5477,6 +5503,30 @@ impl AdapterImpl {
                              `flags: {bigquery_enforce_job_config: true}` in \
                              dbt_project.yml, or rename it to \
                              `job_execution_timeout_seconds`.",
+                        )
+                    });
+                }
+
+                let job_creation_timeout = self
+                    .get_db_config("job_creation_timeout_seconds")
+                    .and_then(|v| v.parse::<i64>().ok());
+
+                if enforce_job_config {
+                    // v1 uses 60 seconds when unset or 0. Negative would turn the timeout off.
+                    let t = job_creation_timeout.filter(|&t| t > 0).unwrap_or(60);
+                    options.push((
+                        QUERY_JOB_CREATION_TIMEOUT.to_string(),
+                        OptionValue::Int(t.saturating_mul(1000)),
+                    ));
+                } else if warn_job_config_not_enforced && job_creation_timeout.is_some() {
+                    static WARN_JOB_CREATION_TIMEOUT_NOT_ENFORCED: Once = Once::new();
+                    WARN_JOB_CREATION_TIMEOUT_NOT_ENFORCED.call_once(|| {
+                        emit_warn_log_message(
+                            ErrorCode::BigqueryJobCreationTimeoutNotEnforced,
+                            "`job_creation_timeout_seconds` is set in your profile, but it is \
+                             not respected without the `bigquery_enforce_job_config` behavior \
+                             flag. To enforce it, set \
+                             `flags: {bigquery_enforce_job_config: true}` in dbt_project.yml.",
                         )
                     });
                 }
@@ -5617,16 +5667,21 @@ enum AdapterImplInner {
 impl AdapterImpl {
     /// Whether this adapter wraps a node's statements in a server transaction, like dbt-redshift.
     /// Opt-in through `redshift_use_transactions`; `redshift_skip_autocommit_transaction_statements`
-    /// still turns it off, as it does in dbt-redshift.
+    /// still turns it off, as it does in dbt-redshift. Always on for MotherDuck.
     pub(crate) fn manages_transactions(&self) -> bool {
         let flag = |name: &str| {
             self.behavior_object()
                 .get_value(&Value::from(name))
                 .is_some_and(|flag| flag.is_true())
         };
-        self.adapter_type() == Redshift
-            && flag("redshift_use_transactions")
-            && !flag("redshift_skip_autocommit_transaction_statements")
+        match self.adapter_type() {
+            Redshift => {
+                flag("redshift_use_transactions")
+                    && !flag("redshift_skip_autocommit_transaction_statements")
+            }
+            MotherDuck => true,
+            _ => false,
+        }
     }
 
     /// Commits the transaction a macro opened on this thread, if transactions are managed and one
@@ -6206,7 +6261,7 @@ pub trait Replayer: fmt::Debug + Send + Sync {
     fn replay_copy_table(
         &self,
         state: &State,
-        source: &Arc<dyn BaseRelation>,
+        sources: &[Arc<dyn BaseRelation>],
         destination: &Arc<dyn BaseRelation>,
         materialization: &str,
     ) -> AdapterResult<()>;
@@ -6935,6 +6990,31 @@ mod tests {
         assert_eq!(adapter.table_format_for_database("other"), "default");
     }
 
+    /// Loads the process-global `catalogs.yml` -- safe because nextest runs each
+    /// test in its own process.
+    #[test]
+    fn test_table_format_motherduck_reads_catalogs_yml() {
+        let adapter = AdapterImpl::new(build_engine(MotherDuck, Mapping::new()), None);
+        assert_eq!(adapter.table_format_for_database("routed_lake"), "default");
+
+        let catalogs = dbt_yaml::from_str(
+            r#"
+catalogs:
+  - name: hot_dog_lake
+    type: ducklake
+    table_format: default
+    config:
+      motherduck:
+        attach_database: hot_dog_lake_db
+        catalog_database: routed_lake
+"#,
+        )
+        .unwrap();
+        load_catalogs::load_catalogs(catalogs, std::path::Path::new("catalogs.yml"), None).unwrap();
+        assert_eq!(adapter.table_format_for_database("routed_lake"), "ducklake");
+        assert_eq!(adapter.table_format_for_database("my_db"), "default");
+    }
+
     /// Lake compute attaches its catalogs server-side, so no `attach:` entry or
     /// catalogs.yml entry names them -- but every relation it can see is still an
     /// Iceberg table, and the DuckDB macros branch on this to avoid
@@ -7019,6 +7099,37 @@ mod tests {
                 .expect_err("only a missing relation means no columns");
             assert!(err.to_string().contains(message), "{message:?}, got: {err}");
         }
+    }
+
+    #[test]
+    fn test_table_format_database_naming_an_attach_alias_is_not_the_primary_ducklake() {
+        let table_format = |attach: &str| {
+            let config = Mapping::from_iter([
+                ("path".into(), "ducklake:lake.ducklake".into()),
+                ("database".into(), "lake_alias".into()),
+                ("attach".into(), dbt_yaml::from_str(attach).unwrap()),
+            ]);
+            AdapterImpl::new(build_engine(DuckDB, config), None)
+                .table_format_for_database("lake_alias")
+        };
+
+        // A plain DuckDB server behind a Quack alias supports CASCADE.
+        assert_eq!(
+            table_format("[{path: 'quack:localhost:9494', alias: lake_alias}]"),
+            "default"
+        );
+        assert_eq!(
+            table_format("[{path: 'quack:localhost:9494', alias: lake_alias, is_ducklake: true}]"),
+            "ducklake"
+        );
+
+        // Without an alias, `database` is the primary DuckLake as before.
+        let primary = Mapping::from_iter([
+            ("path".into(), "ducklake:lake.ducklake".into()),
+            ("database".into(), "lake".into()),
+        ]);
+        let adapter = AdapterImpl::new(build_engine(DuckDB, primary), None);
+        assert_eq!(adapter.table_format_for_database("lake"), "ducklake");
     }
 
     #[test]
@@ -8240,6 +8351,41 @@ mod tests {
             bigquery_job_timeout_with_job_config_flag(config, true),
             Some(300 * 1000)
         );
+    }
+
+    #[test]
+    fn test_bigquery_job_creation_timeout_when_flag_enabled() {
+        let key = "job_creation_timeout_seconds";
+        for (config, expected_ms) in [
+            (Mapping::from_iter([(key.into(), 30_i64.into())]), 30_000),
+            (Mapping::new(), 60_000),
+            (Mapping::from_iter([(key.into(), 0_i64.into())]), 60_000),
+            (Mapping::from_iter([(key.into(), (-1_i64).into())]), 60_000),
+        ] {
+            let project_flags = BTreeMap::from([("bigquery_enforce_job_config".to_string(), true)]);
+            let adapter = AdapterImpl::new(
+                build_engine_with_behavior(Bigquery, config.clone(), project_flags),
+                None,
+            );
+            let env = Environment::new();
+            let state = State::new_for_env(&env);
+            let options = adapter.get_adbc_execute_options(&state);
+            assert!(
+                options.iter().any(|(k, v)| k == QUERY_JOB_CREATION_TIMEOUT
+                    && matches!(v, OptionValue::Int(t) if *t == expected_ms)),
+                "{config:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_bigquery_job_creation_timeout_is_not_applied_by_default() {
+        let config = Mapping::from_iter([("job_creation_timeout_seconds".into(), 30_i64.into())]);
+        let adapter = AdapterImpl::new(build_engine(Bigquery, config), None);
+        let env = Environment::new();
+        let state = State::new_for_env(&env);
+        let options = adapter.get_adbc_execute_options(&state);
+        assert!(!options.iter().any(|(k, _)| k == QUERY_JOB_CREATION_TIMEOUT));
     }
 
     #[test]

@@ -78,14 +78,206 @@ fn dispatch_uses_motherduck_macros_without_duckdb() {
 }
 
 #[test]
-fn create_table_as_rejects_python_models() {
-    let err = harness()
-        .render(
-            "{{ motherduck__create_table_as(false, none, 'pass', 'python') }}",
-            BTreeMap::<String, Value>::new(),
-        )
-        .expect_err("Python models must be rejected");
-    assert!(err.to_string().contains("Python models are not supported"));
+fn python_create_table_as_writes_the_table_from_python() {
+    let harness = harness();
+    harness.mock().on("quote", |args| {
+        Ok(Value::from(format!("\"{}\"", args[0].as_str().unwrap())))
+    });
+    let mut ctx = harness
+        .materialization_context("orders", "def model(dbt, session): pass")
+        .relation_type(RelationType::Table)
+        .build();
+    let relation = harness.relation("my_db", "team's", "orders", Some(RelationType::Table));
+    ctx.insert(
+        "relation".to_string(),
+        RelationObject::new(relation).into_value(),
+    );
+    let render = |args: &str| {
+        let call = format!(
+            "{{{{ motherduck__create_table_as(false, relation, compiled_code, 'python'{args}) }}}}"
+        );
+        harness.render(&call, ctx.clone())
+    };
+
+    let code = render("").expect("Python create_table_as should render");
+    assert!(
+        code.trim_start()
+            .starts_with("def model(dbt, session): pass\n\ndef materialize(df, con):"),
+        "{code}"
+    );
+    let sql = code
+        .split_once("con.execute(")
+        .and_then(|(_, rest)| rest.split_once(")\n"))
+        .map(|(literal, _)| serde_json::from_str::<String>(literal).expect("a quoted string"));
+    assert_eq!(
+        sql.as_deref(),
+        Some(
+            "create or replace table \"my_db\".\"team's\".\"orders\" \
+             as select * from \"__dbt_python_model_df_orders\""
+        ),
+        "{code}"
+    );
+
+    let err = render(", partitioned_by='cart'").expect_err("a layout must be rejected");
+    assert!(err.to_string().contains("partitioned_by"), "{err}");
+}
+
+#[test]
+fn flight_name_has_the_place_of_the_model() {
+    let model = BTreeMap::from([
+        ("package_name", "shop"),
+        ("database", "my_db"),
+        ("schema", "main"),
+        ("name", "orders"),
+        ("alias", "orders_v2"),
+    ]);
+    let ctx = BTreeMap::from([("model".to_string(), Value::from_serialize(model))]);
+    let name = harness()
+        .render("{{ motherduck__flight_name(model) }}", ctx)
+        .expect("flight_name should render");
+    assert_eq!(name.trim(), "dbt-shop-my_db-main-orders_v2");
+}
+
+/// Renders the incremental materialization of a Python model. Returns the Python code that
+/// it submits and the SQL that it executes.
+fn render_python_incremental(
+    exists: bool,
+    full_refresh: bool,
+    strategy: &'static str,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    use std::sync::{Arc, Mutex};
+
+    let harness = harness();
+    let existing = RelationObject::new(harness.relation(
+        "TEST_DB",
+        "TEST_SCHEMA",
+        "orders",
+        Some(RelationType::Table),
+    ))
+    .into_value();
+    harness.mock().on("quote", |args| {
+        Ok(Value::from(format!("\"{}\"", args[0].as_str().unwrap())))
+    });
+    let mock = harness.mock();
+    mock.on("get_relation", move |args| {
+        let is_target = args.iter().any(|arg| {
+            arg.as_str() == Some("orders")
+                || arg
+                    .get_attr("identifier")
+                    .is_ok_and(|id| id.as_str() == Some("orders"))
+        });
+        Ok(if exists && is_target {
+            existing.clone()
+        } else {
+            Value::NONE
+        })
+    });
+    for method in [
+        "commit",
+        "drop_relation",
+        "rename_relation",
+        "expand_target_column_types",
+    ] {
+        mock.on(method, |_| Ok(Value::UNDEFINED));
+    }
+    mock.on("get_columns_in_relation", |_| {
+        Ok(Value::from(Vec::<Value>::new()))
+    });
+    mock.on("standardize_grants_dict", |_| {
+        Ok(Value::from_serialize(BTreeMap::<String, Value>::new()))
+    });
+    mock.on("get_incremental_staging_path", |_| {
+        Ok(Value::from_serialize(BTreeMap::from([
+            ("database", "TEST_DB"),
+            ("schema", "TEST_SCHEMA"),
+            ("identifier", "orders__dbt_tmp"),
+        ])))
+    });
+    mock.on("get_incremental_strategy_macro", |_| {
+        Ok(Value::from_function(|_: &[Value]| {
+            Ok(Value::from("merge the staging table"))
+        }))
+    });
+
+    let submitted = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&submitted);
+    let submit_python_job = Value::from_function(move |args: &[Value]| {
+        seen.lock().unwrap().push(args[1].to_string());
+        Ok(Value::UNDEFINED)
+    });
+    let config = default_mock_config();
+    config.on("get", move |args| {
+        let default = args.get(1).cloned().unwrap_or(Value::UNDEFINED);
+        Ok(match args.first().and_then(Value::as_str) {
+            Some("full_refresh") => Value::from(full_refresh),
+            Some("on_schema_change") => Value::from("ignore"),
+            Some("incremental_strategy") => Value::from(strategy),
+            Some("indexes") => Value::from(Vec::<Value>::new()),
+            Some("contract") => Value::from_serialize(BTreeMap::from([("enforced", false)])),
+            Some("meta") => Value::from_serialize(BTreeMap::<String, Value>::new()),
+            _ => default,
+        })
+    });
+    let model = BTreeMap::from([
+        ("language", "python"),
+        ("alias", "orders"),
+        ("name", "orders"),
+        ("schema", "TEST_SCHEMA"),
+        ("database", "TEST_DB"),
+    ]);
+    let ctx = harness
+        .materialization_context("orders", "def model(dbt, session): pass")
+        .relation_type(RelationType::Table)
+        .config(Value::from_dyn_object(config))
+        .with("model", Value::from_serialize(model))
+        .with("submit_python_job", submit_python_job)
+        .with("dbt_version", Value::from("2.0.0"))
+        .build();
+    harness
+        .render("{{ materialization_incremental_motherduck() }}", ctx)
+        .map_err(|err| err.to_string())?;
+    let submitted = submitted.lock().unwrap().clone();
+    Ok((submitted, executed_sql(harness.mock())))
+}
+
+#[test]
+fn a_python_incremental_builds_the_table_or_merges_a_staging_table() {
+    for (exists, full_refresh, table, merges) in [
+        (false, false, "orders", false),
+        (false, true, "orders", false),
+        (true, true, "orders__dbt_tmp", false),
+        (true, false, "orders__dbt_tmp", true),
+    ] {
+        let case = format!("exists: {exists}, full_refresh: {full_refresh}");
+        let (submitted, executed) =
+            render_python_incremental(exists, full_refresh, "merge").expect(&case);
+        assert_eq!(submitted.len(), 1, "{case}: {submitted:?}");
+        // The table name ends in an escaped quote, and a temp name can have a suffix.
+        assert!(
+            submitted[0].contains(&format!("{table}\\\"")),
+            "{case}: {submitted:?}"
+        );
+        assert_eq!(
+            executed
+                .iter()
+                .any(|sql| sql.contains("merge the staging table")),
+            merges,
+            "{case}: {executed:?}"
+        );
+        assert!(
+            !executed.iter().any(|sql| sql.contains("def model")),
+            "{case}: {executed:?}"
+        );
+    }
+}
+
+#[test]
+fn a_python_microbatch_model_is_rejected() {
+    let err = render_python_incremental(true, false, "microbatch").expect_err("must be rejected");
+    assert!(
+        err.contains("do not support the microbatch strategy"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -306,4 +498,65 @@ fn drop_incremental_staging_names_the_microbatch_batch() {
     let (batch_ids, dropped) = render_drop_staging(model);
     assert_eq!(batch_ids, ["20250101"]);
     assert_eq!(dropped.len(), 1, "{dropped:?}");
+}
+
+#[test]
+fn drop_relation_cascades_except_on_ducklake() {
+    for (is_ducklake, cascades) in [(true, false), (false, true)] {
+        let harness = harness();
+        harness
+            .mock()
+            .on("is_ducklake", move |_| Ok(Value::from(is_ducklake)));
+        let ctx = harness
+            .materialization_context("orders", "")
+            .relation_type(RelationType::Table)
+            .build();
+        harness
+            .render("{{ motherduck__drop_relation(this) }}", ctx)
+            .expect("drop_relation should render");
+        let sql = executed_sql(harness.mock()).join("\n");
+        assert!(sql.contains("drop table if exists"), "{sql}");
+        assert_eq!(sql.contains("cascade"), cascades, "{sql}");
+    }
+}
+
+#[test]
+fn partitioned_by_and_sorted_by_apply_only_to_ducklake() {
+    for (is_ducklake, partitioned_by, sorted_by) in [
+        (true, "day(sold_at), cart", "\"sold_at\", \"sale_id\""),
+        (false, "None", "None"),
+    ] {
+        let harness = harness();
+        harness
+            .mock()
+            .on("is_ducklake", move |_| Ok(Value::from(is_ducklake)));
+        harness.mock().on("quote", |args| {
+            Ok(Value::from(format!("\"{}\"", args[0].as_str().unwrap())))
+        });
+        let config = default_mock_config();
+        config.on("get", |args| {
+            let default = args.get(1).cloned().unwrap_or(Value::UNDEFINED);
+            Ok(match args.first().and_then(Value::as_str) {
+                Some("meta") => Value::from_serialize(BTreeMap::from([
+                    ("partitioned_by", vec!["day(sold_at)", "cart"]),
+                    ("sorted_by", vec!["sold_at", "sale_id"]),
+                ])),
+                _ => default,
+            })
+        });
+        let ctx = harness
+            .materialization_context("orders", "")
+            .relation_type(RelationType::Table)
+            .config(Value::from_dyn_object(config))
+            .build();
+        let render = |macro_name: &str| {
+            harness
+                .render(&format!("{{{{ {macro_name}(this, false) }}}}"), ctx.clone())
+                .expect("layout config should render")
+                .trim()
+                .to_string()
+        };
+        assert_eq!(render("motherduck__get_partitioned_by"), partitioned_by);
+        assert_eq!(render("motherduck__get_sorted_by"), sorted_by);
+    }
 }

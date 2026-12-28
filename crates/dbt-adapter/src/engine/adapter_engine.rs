@@ -317,10 +317,9 @@ pub(crate) fn adbc_execute_with_options(
 
     type ExecuteOutput = (Arc<Schema>, Vec<RecordBatch>, Option<i64>);
     // Make a statement that is ready to execute.
-    let new_statement = |conn: &'_ mut dyn Connection| -> Result<
-        TrackedStatement,
-        Cancellable<adbc_core::error::Error>,
-    > {
+    let new_statement = |conn: &'_ mut dyn Connection,
+                         retry_options: &[(String, OptionValue)]|
+     -> Result<TrackedStatement, Cancellable<adbc_core::error::Error>> {
         let mut stmt = conn.new_statement()?;
         if let Some(node_id) = ctx.node_id() {
             stmt.set_option(
@@ -374,6 +373,7 @@ pub(crate) fn adbc_execute_with_options(
         }
         options
             .iter()
+            .chain(retry_options)
             .cloned()
             .try_for_each(|(key, value)| stmt.set_option(OptionStatement::Other(key), value))?;
         stmt.set_sql_query(sql.as_ref())?;
@@ -573,20 +573,20 @@ pub(crate) fn adbc_execute_with_options(
     // (`RedshiftConnectionManager.execute`). That drops the transaction's earlier statements
     // without telling the user. Fusion fails the node instead. Decide whether to match v1, or
     // to retry the whole node.
-    let do_execute = |conn: &'_ mut dyn Connection| {
-        let mut stmt = new_statement(conn)?;
+    let do_execute = |conn: &'_ mut dyn Connection, retry_options: &[(String, OptionValue)]| {
+        let mut stmt = new_statement(conn, retry_options)?;
         execute_statement(&mut stmt)
     };
     let query_retry_policy = engine.query_retry_policy();
     let do_execute_result = if crate::connection::open_transaction().is_some() {
-        do_execute(&mut *conn)
+        do_execute(&mut *conn, &[])
     } else if query_retry_policy.retries_on_same_statement() {
         // The statement keeps the id of the query that it submitted. A retry on it
         // waits on that query. A new statement would submit the query again.
-        new_statement(conn)
-            .and_then(|mut stmt| query_retry_policy.execute(|| execute_statement(&mut stmt)))
+        new_statement(conn, &[])
+            .and_then(|mut stmt| query_retry_policy.execute(|_| execute_statement(&mut stmt)))
     } else {
-        query_retry_policy.execute(|| do_execute(conn))
+        query_retry_policy.execute(|retry_options| do_execute(conn, retry_options))
     };
     let (schema, batches, rows_affected) = match do_execute_result {
         Ok(res) => res,

@@ -438,9 +438,10 @@ impl<T: ResolvableConfig<T>> Object for ResolveRefFunction<T> {
         if parser.positional_len() == 1 {
             name = parser.get::<String>("")?;
         } else if parser.positional_len() == 2 {
-            let package_arg = parser.get::<String>("")?;
+            let package_arg = parser.get::<MinijinjaValue>("")?;
             let name_arg = parser.get::<String>("")?;
-            package = Some(package_arg);
+            // v1 treats a `none` package as no package.
+            package = (!package_arg.is_none()).then(|| package_arg.to_string());
             name = name_arg;
         } else {
             return Err(MinijinjaError::new(
@@ -1230,6 +1231,46 @@ mod test {
         assert_contains!(result, "test_db");
         assert_contains!(result, "test_schema");
         assert_contains!(result, "my_table");
+    }
+
+    #[test]
+    fn test_resolve_ref_function_treats_none_package_as_no_package() {
+        let sql_resources = Arc::new(Mutex::new(Vec::new()));
+        let mut env = minijinja::Environment::new();
+        let ref_function: ResolveRefFunction<ModelConfig> = ResolveRefFunction {
+            database: "test_db".to_string(),
+            schema: "test_schema".to_string(),
+            sql_resources: sql_resources.clone(),
+            root_runtime_config: Arc::new(DbtRuntimeConfig::default()),
+            adapter_type: AdapterType::Bigquery,
+            package_quoting: DEFAULT_DBT_QUOTING,
+        };
+        env.add_global("ref", MinijinjaValue::from_object(ref_function));
+
+        let template = env
+            .template_from_str(
+                "{{ ref(none, 'orders') }} {{ ref('pkg', 'orders') }} {{ ref('orders') }}",
+            )
+            .unwrap();
+        template.render(minijinja::context!(), &[]).unwrap();
+
+        let refs: Vec<(String, Option<String>)> = sql_resources
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|resource| match resource {
+                SqlResource::Ref((name, package, ..)) => Some((name.clone(), package.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            refs,
+            vec![
+                ("orders".to_string(), None),
+                ("orders".to_string(), Some("pkg".to_string())),
+                ("orders".to_string(), None),
+            ]
+        );
     }
 
     /// Creates a ParseConfig for use in unit tests.

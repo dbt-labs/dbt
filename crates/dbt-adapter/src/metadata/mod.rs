@@ -151,6 +151,21 @@ pub use view_definition::{ViewDefinition, ViewDefinitionFetchResult};
 /// `INFORMATION_SCHEMA`). Re-exported so other crates can share the source of truth.
 pub use bigquery::BIGQUERY_PSEUDOCOLUMNS;
 
+/// Aliases of the profile's DuckDB `attach:` entries that point at a Quack server
+/// (`path: quack:...`). Empty for any other adapter.
+pub fn duckdb_quack_aliases(config: &dbt_schemas::schemas::profiles::DbConfig) -> Vec<String> {
+    let Ok(dbt_yaml::Value::Mapping(map, _)) = config.to_yaml_value() else {
+        return Vec::new();
+    };
+    let Some(dbt_yaml::Value::Sequence(entries, _)) = map.get("attach") else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(crate::relation::duckdb::quack_attach_alias)
+        .collect()
+}
+
 pub fn routed_source_databases(
     adapter_type: AdapterType,
     catalogs: &DbtCatalogsView<'_>,

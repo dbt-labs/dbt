@@ -14,6 +14,7 @@ use arrow_array::{Array, Int64Array, RecordBatch, StringArray};
 use dbt_adapter_core::{AdapterType, ExecutionPhase};
 use dbt_adapter_engine::MapReduce;
 use dbt_adapter_engine::cow::uppercase;
+use dbt_adapter_engine::duckdb::motherduck_attach::attach_names;
 use dbt_adapter_engine::duckdb::{
     CatalogSpecDuckDbExt, ExternalIcebergAttach, duckdb_attaches_via,
 };
@@ -547,6 +548,29 @@ pub(crate) fn duckdb_table_format_for_database(database: &str) -> Option<&'stati
     with_duckdb_catalogs_view(|view| view.table_format_for_database(database))
 }
 
+/// The table format string for a MotherDuck database from catalogs.yml. Reads
+/// only `motherduck` blocks: a `duckdb` block names a database that MotherDuck
+/// does not have.
+pub(crate) fn motherduck_table_format_for_database(database: &str) -> Option<&'static str> {
+    with_duckdb_catalogs_view(|view| {
+        let catalogs: Vec<_> = view
+            .catalogs
+            .iter()
+            .filter_map(|catalog| Some((attach_names(catalog).ok()?, catalog)))
+            .collect();
+        // An alias hides an account database of the same name, so aliases go first.
+        catalogs
+            .iter()
+            .find(|((_, alias), _)| alias.eq_ignore_ascii_case(database))
+            .or_else(|| {
+                catalogs
+                    .iter()
+                    .find(|((attached, _), _)| attached.eq_ignore_ascii_case(database))
+            })
+            .map(|(_, catalog)| catalog.physical_table_format().as_str())
+    })
+}
+
 /// Resolve one profile-level `attach:` entry to its `(alias, format_str)`, or
 /// `None` when the entry is not an Iceberg/DuckLake attachment we route on.
 /// Each entry yields a single outcome — no cross-entry sentinel state.
@@ -583,6 +607,21 @@ pub(crate) fn classify_attach_entry(item: &dbt_yaml::Value) -> Option<(String, &
         .map(dbt_auth::sanitize_identifier)
         .unwrap_or_else(|| attach_info.database.to_owned());
     Some((alias, format))
+}
+
+/// Whether `database` is the alias of one of the profile's `attach:` entries, in the form
+/// `ATTACH ... AS` renders it.
+pub(crate) fn is_attach_alias(attach: Option<&dbt_yaml::Value>, database: &str) -> bool {
+    let Some(dbt_yaml::Value::Sequence(entries, _)) = attach else {
+        return false;
+    };
+    entries
+        .iter()
+        .filter_map(|entry| match entry {
+            dbt_yaml::Value::Mapping(map, _) => map.get("alias")?.as_str(),
+            _ => None,
+        })
+        .any(|alias| dbt_auth::sanitize_identifier(alias).eq_ignore_ascii_case(database))
 }
 
 /// Whether `get_relation` must skip warming the relation cache with a schema-wide
@@ -1033,6 +1072,77 @@ catalogs:
                 assert_eq!(view.table_format_for_database("remote_db"), Some("default"));
                 assert_eq!(view.table_format_for_database("missing"), None);
             },
+        );
+    }
+
+    /// Loads the process-global `catalogs.yml`. Safe because nextest runs each
+    /// test in its own process.
+    fn load_catalogs_yml(yaml: &str) {
+        let value = dbt_yaml::from_str(yaml).expect("valid YAML");
+        load_catalogs::load_catalogs(value, std::path::Path::new("catalogs.yml"), None)
+            .expect("valid catalogs.yml");
+    }
+
+    #[test]
+    fn motherduck_table_format_reads_only_motherduck_blocks() {
+        load_catalogs_yml(
+            r#"
+catalogs:
+  - name: lake
+    type: ducklake
+    table_format: default
+    config:
+      duckdb:
+        metadata_path: meta.ducklake
+        catalog_database: local_lake
+      motherduck:
+        attach_database: lake_db
+        catalog_database: routed_lake
+  - name: native
+    type: motherduck
+    table_format: default
+    config:
+      motherduck:
+        catalog_database: analytics
+"#,
+        );
+        let motherduck = motherduck_table_format_for_database;
+        assert_eq!(motherduck("ROUTED_LAKE"), Some("ducklake"));
+        assert_eq!(motherduck("lake_db"), Some("ducklake"));
+        assert_eq!(motherduck("analytics"), Some("default"));
+        assert_eq!(motherduck("local_lake"), None);
+        assert_eq!(motherduck(""), None);
+
+        let duckdb = duckdb_table_format_for_database;
+        assert_eq!(duckdb("local_lake"), Some("ducklake"));
+        assert_eq!(duckdb("routed_lake"), None);
+        assert_eq!(duckdb("lake_db"), None);
+    }
+
+    #[test]
+    fn motherduck_table_format_prefers_an_alias_over_an_account_database() {
+        load_catalogs_yml(
+            r#"
+catalogs:
+  - name: lake
+    type: ducklake
+    table_format: default
+    config:
+      motherduck:
+        attach_database: sales
+        catalog_database: sales_lake
+  - name: native
+    type: motherduck
+    table_format: default
+    config:
+      motherduck:
+        attach_database: warehouse
+        catalog_database: sales
+"#,
+        );
+        assert_eq!(
+            motherduck_table_format_for_database("sales"),
+            Some("default")
         );
     }
 

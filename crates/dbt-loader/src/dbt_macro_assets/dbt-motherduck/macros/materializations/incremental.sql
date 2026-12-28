@@ -1,6 +1,7 @@
 {# MotherDuck uses regular tables in a staging schema, with post-commit cleanup
    and a post-model hook for failures. #}
-{% materialization incremental, adapter='motherduck' %}
+{% materialization incremental, adapter='motherduck', supported_languages=['sql', 'python'] %}
+  {% set language = model['language'] %}
   {% set existing_relation = load_cached_relation(this) %}
   {% set target_relation = this.incorporate(type='table') %}
   {% set intermediate_relation = make_intermediate_relation(target_relation) %}
@@ -15,6 +16,10 @@
     {% set sorted_by = motherduck__get_sorted_by(target_relation, false) %}
   {% endif %}
   {% set strategy = config.get('incremental_strategy') or 'default' %}
+  {% if language == 'python' and strategy == 'microbatch' %}
+    {# All batches of a model share one Flight, so a batch could run the code of another batch. #}
+    {% do exceptions.raise_compiler_error("Python models on MotherDuck do not support the microbatch strategy") %}
+  {% endif %}
   {% set strategy_macro = adapter.get_incremental_strategy_macro(context, strategy) %}
   {% set grant_config = config.get('grants') %}
   {% set to_drop = [] %}
@@ -28,11 +33,18 @@
   {{ run_hooks(pre_hooks, inside_transaction=True) }}
 
   {% if existing_relation is none %}
-    {% set build_sql = create_table_as(false, target_relation, sql, partitioned_by=partitioned_by, sorted_by=sorted_by) %}
+    {% set build_sql = create_table_as(false, target_relation, compiled_code, language, partitioned_by=partitioned_by, sorted_by=sorted_by) %}
   {% elif full_refresh_mode %}
-    {% set build_sql = create_table_as(false, intermediate_relation, sql, partitioned_by=partitioned_by, sorted_by=sorted_by) %}
+    {% set build_sql = create_table_as(false, intermediate_relation, compiled_code, language, partitioned_by=partitioned_by, sorted_by=sorted_by) %}
   {% else %}
-    {% do run_query(get_create_table_as_sql(false, temp_relation, sql)) %}
+    {% if language == 'python' %}
+      {% call statement('python', language=language) %}
+        {{- create_table_as(false, temp_relation, compiled_code, language) }}
+      {% endcall %}
+      {% set language = 'sql' %}
+    {% else %}
+      {% do run_query(get_create_table_as_sql(false, temp_relation, sql)) %}
+    {% endif %}
     {% do to_drop.append(temp_relation) %}
     {% do adapter.expand_target_column_types(from_relation=temp_relation, to_relation=target_relation) %}
     {% set dest_columns = process_schema_changes(on_schema_change, temp_relation, existing_relation) %}
@@ -48,8 +60,8 @@
     }) %}
   {% endif %}
 
-  {% call statement('main') %}
-    {{ build_sql }}
+  {% call statement('main', language=language) %}
+    {{- build_sql }}
   {% endcall %}
   {% if existing_relation and full_refresh_mode %}
     {% do drop_indexes_on_relation(target_relation) %}

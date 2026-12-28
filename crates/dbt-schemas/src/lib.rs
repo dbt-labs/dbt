@@ -54,12 +54,13 @@ pub mod schemas {
         AbsorbedOverload, AdapterAttr, CommonAttributes, DbtAnalysis, DbtAnalysisAttr, DbtCheck,
         DbtCheckAttr, DbtExposure, DbtExposureAttr, DbtFunction, DbtFunctionAttr, DbtModel,
         DbtModelAttr, DbtSeed, DbtSeedAttr, DbtSnapshot, DbtSnapshotAttr, DbtSource, DbtSourceAttr,
-        DbtTest, DbtTestAttr, DbtUnitTest, DbtUnitTestAttr, ExposureType, InjectedNode,
-        InjectedNodeType, InternalDbtNode, InternalDbtNodeAttributes, InternalDbtNodeWrapper,
-        IntrospectionKind, NodeBaseAttributes, NodePathKind, Nodes, TestMetadata, TimeSpine,
-        TimeSpinePrimaryColumn, deserialize_empty_string_as_none, serialize_none_as_empty_string,
+        DbtTest, DbtTestAttr, DbtUnitTest, DbtUnitTestAttr, InjectedNode, InjectedNodeType,
+        InternalDbtNode, InternalDbtNodeAttributes, InternalDbtNodeWrapper, IntrospectionKind,
+        NodeBaseAttributes, NodePathKind, Nodes, TestMetadata, TimeSpine, TimeSpinePrimaryColumn,
+        deserialize_empty_string_as_none, serialize_none_as_empty_string,
     };
 
+    pub use properties::ExposureType;
     pub use sources::{FreshnessResultsArtifact, FreshnessResultsMetadata, FreshnessResultsNode};
 
     pub mod freshness_node;
@@ -132,14 +133,16 @@ pub mod schemas {
         pub(crate) mod configs {
             pub mod analysis_config;
             pub mod check_config;
-            pub mod common;
+            pub mod config_eq;
             pub mod config_keys;
             pub mod config_merge;
             pub mod config_merge_tests;
+            pub mod config_traits;
             pub mod data_test_config;
             pub mod experimental_node_config;
             pub mod exposure_config;
             pub mod function_config;
+            pub mod lazy_default;
             pub mod metric_config;
             pub mod model_config;
             pub mod saved_query_config;
@@ -148,7 +151,9 @@ pub mod schemas {
             pub mod skill_config;
             pub mod snapshot_config;
             pub mod source_config;
+            pub mod state_config;
             pub mod unit_test_config;
+            pub mod warehouse_config;
             #[cfg(test)]
             pub mod warehouse_config_test_support;
             pub mod warehouse_scope;
@@ -167,11 +172,10 @@ pub mod schemas {
             CheckConfig, DEFAULT_CHECK_SEVERITY, InfoSchemaConfig, ProjectCheckConfig,
             ResolvedCheckConfig, SUPPORTED_INFO_SCHEMA_VERSIONS, SelectionFilterOn,
         };
-        pub use configs::common::{
-            LazyWarehouseSpecificNodeConfig, WarehouseSpecificNodeConfig, same_warehouse_config,
-        };
+        pub use configs::config_eq::same_warehouse_config;
         pub use configs::config_keys::ConfigKeys;
         pub use configs::config_merge::{DefaultTo, Packages, Tags, TblProperties};
+        pub use configs::config_traits::{ResolvableConfig, ResolvedConfig, TypedRecursiveConfig};
         pub use configs::data_test_config::{
             DEFAULT_DATA_TEST_ERROR_IF, DEFAULT_DATA_TEST_FAIL_CALC, DEFAULT_DATA_TEST_SEVERITY,
             DEFAULT_DATA_TEST_WARN_IF, DataTestConfig, ProjectDataTestConfig,
@@ -184,7 +188,7 @@ pub mod schemas {
             ExposureConfig, ProjectExposureConfig, ResolvedExposureConfig,
         };
         pub use configs::function_config::{
-            FunctionConfig, ProjectFunctionConfig, ResolvedFunctionConfig,
+            FunctionConfig, FunctionKind, ProjectFunctionConfig, ResolvedFunctionConfig, Volatility,
         };
         pub use configs::metric_config::{
             MetricConfig, ProjectMetricConfigs, ResolvedMetricConfig,
@@ -204,8 +208,14 @@ pub mod schemas {
             ProjectSnapshotConfig, ResolvedSnapshotConfig, SnapshotConfig, SnapshotMetaColumnNames,
         };
         pub use configs::source_config::{ProjectSourceConfig, ResolvedSourceConfig, SourceConfig};
+        pub use configs::state_config::{
+            DataTestState, ModelFreshness, ModelState, SeedState, StatePreClone,
+        };
         pub use configs::unit_test_config::{
             ProjectUnitTestConfig, ResolvedUnitTestConfig, UnitTestConfig,
+        };
+        pub use configs::warehouse_config::{
+            LazyWarehouseSpecificNodeConfig, WarehouseSpecificNodeConfig,
         };
         pub use configs::warehouse_scope::{
             KeyStatus, WarningEmission, project_surface_key_status, resolved_surface_key_status,
@@ -213,8 +223,7 @@ pub mod schemas {
         };
         pub use dbt_project::{
             AdapterProjectConfig, DEFAULT_SKILL_PATH, DbtProject, DbtProjectNameOnly,
-            DbtProjectSimplified, ProjectDbtCloudConfig, QueryComment, ResolvableConfig,
-            ResolvedConfig, TypedRecursiveConfig,
+            DbtProjectSimplified, ProjectDbtCloudConfig, QueryComment,
         };
     }
 
@@ -234,23 +243,23 @@ pub mod schemas {
         mod source_properties;
         mod unit_test_properties;
 
+        pub use crate::schemas::common::ModelConstraint;
+        pub use crate::schemas::project::{
+            DataTestState, FunctionKind, ModelFreshness, ModelState, SeedState, StatePreClone,
+            Volatility,
+        };
         pub use analysis_properties::AnalysesProperties;
         pub use check_properties::CheckProperties;
         pub use data_test_properties::DataTestProperties;
-        pub use exposure_properties::ExposureProperties;
+        pub use exposure_properties::{ExposureProperties, ExposureType};
         pub use function_properties::{
             FUNCTION_LANGUAGE_JAVASCRIPT, FUNCTION_LANGUAGE_PYTHON, FUNCTION_LANGUAGE_SQL,
-            FunctionArgument, FunctionKind, FunctionOverload, FunctionProperties,
-            FunctionReturnType, Volatility, is_any_type,
+            FunctionArgument, FunctionOverload, FunctionProperties, FunctionReturnType,
+            is_any_type,
         };
         pub use metrics_properties::MetricsProperties;
-        pub use model_properties::DataTestState;
-        pub use model_properties::ModelConstraint;
-        pub use model_properties::ModelFreshness;
         pub use model_properties::ModelProperties;
-        pub use model_properties::ModelState;
-        pub use model_properties::SeedState;
-        pub use model_properties::StatePreClone;
+        pub use model_properties::Versions;
         pub use properties::GroupConfig;
         pub use properties::GroupProperties;
         pub use properties::MacrosProperties;

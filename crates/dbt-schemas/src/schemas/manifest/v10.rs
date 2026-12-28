@@ -6,9 +6,12 @@ type YmlValue = dbt_yaml::Value;
 
 use super::ManifestGroup;
 use crate::schemas::{
-    common::{Dimension, SemanticModelDependsOn},
+    common::SemanticModelDependsOn,
     macros::{DbtDocsMacro, DbtMacro},
-    manifest::{DbtNode, ManifestExposure, ManifestMetadata, manifest_nodes::ManifestSource},
+    manifest::{
+        DbtNode, ManifestExposure, ManifestMetadata, manifest_nodes::ManifestSource,
+        semantic_model::Dimension,
+    },
     project::SemanticModelConfig,
     ref_and_source::DbtRef,
 };

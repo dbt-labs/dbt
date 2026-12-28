@@ -21,20 +21,19 @@ use dbt_proc_macros::{DefaultTo, Resolvable};
 
 use crate::schemas::common::DocsConfig;
 use crate::schemas::common::{Access, DbtQuoting, Hooks, hooks_equal, serialize_hooks_as_list};
-use crate::schemas::project::configs::common::log_state_mod_diff;
-// Import comparison helpers from common
-use super::common::{
-    TYPED_ALIAS_KEYS, access_eq, array_of_strings_eq, docs_eq, grants_equal, meta_eq,
-    omissible_option_eq, same_warehouse_config, take_databricks_catalog_alias,
+use crate::schemas::project::configs::config_eq::log_state_mod_diff;
+use crate::schemas::project::configs::config_eq::{
+    access_eq, array_of_strings_eq, docs_eq, grants_equal, meta_eq, omissible_option_eq,
+    same_warehouse_config,
 };
-use crate::schemas::project::configs::common::{
+use crate::schemas::project::configs::config_merge::{Packages, ReplaceIfNone, Tags};
+use crate::schemas::project::configs::warehouse_config::{
     LazyWarehouseSpecificNodeConfig, WarehouseSpecificNodeConfig,
 };
-use crate::schemas::project::configs::config_merge::{Packages, Tags};
-use crate::schemas::project::dbt_project::{
-    ResolvableConfig, ResolvedConfig, TypedRecursiveConfig,
+use crate::schemas::project::configs::warehouse_config::{
+    TYPED_ALIAS_KEYS, take_databricks_catalog_alias,
 };
-use crate::schemas::properties::{FunctionKind, Volatility};
+use crate::schemas::project::{ResolvableConfig, ResolvedConfig, TypedRecursiveConfig};
 use crate::schemas::serde::{StringOrArrayOfStrings, bool_or_string_bool, default_type};
 
 fn default_function_kind() -> Option<FunctionKind> {
@@ -65,6 +64,8 @@ pub struct FunctionSnowflakeConfig {
     #[serde(default, deserialize_with = "bool_or_string_bool")]
     pub quote_args: Option<bool>,
 }
+
+impl ReplaceIfNone for FunctionSnowflakeConfig {}
 
 #[skip_serializing_none]
 #[derive(DefaultTo, Deserialize, Serialize, Debug, Clone, DbtSchema)]
@@ -229,6 +230,39 @@ impl TypedRecursiveConfig for ProjectFunctionConfig {
             || self.snowflake.is_some()
     }
 }
+
+/// Function kind enum with same values as UDFKind
+#[derive(Deserialize, Serialize, Debug, Clone, DbtSchema, PartialEq, Eq, Hash, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum FunctionKind {
+    #[serde(rename = "scalar")]
+    #[default]
+    Scalar,
+    #[serde(rename = "aggregate")]
+    Aggregate,
+    #[serde(rename = "table")]
+    Table,
+}
+
+impl ReplaceIfNone for FunctionKind {}
+
+/// Function volatility enum - defines the function's eligibility for certain optimizations
+/// Matches the Python Volatility enum from dbt-core
+#[derive(Deserialize, Serialize, Debug, Clone, DbtSchema, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum Volatility {
+    /// Deterministic - An deterministic function will always return the same output when given the same input.
+    #[serde(rename = "deterministic")]
+    Deterministic,
+    /// NonDeterministic - A non-deterministic function may change the return value from evaluation to evaluation.
+    /// Multiple invocations of a non-deterministic function may return different results when used in the same query.
+    #[serde(rename = "non-deterministic")]
+    NonDeterministic,
+    #[serde(rename = "stable")]
+    Stable,
+}
+
+impl ReplaceIfNone for Volatility {}
 
 #[skip_serializing_none]
 #[derive(
@@ -615,12 +649,12 @@ impl crate::schemas::project::configs::warehouse_scope::WarehouseConfigResource 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schemas::project::ResolvableConfig;
     use crate::schemas::project::configs::config_merge::Packages;
     use crate::schemas::project::configs::warehouse_config_test_support::{
         assert_catalog_alias_frees_default_warehouse_config,
         assert_warehouse_config_allocates_only_when_set,
     };
-    use crate::schemas::project::dbt_project::ResolvableConfig;
     use crate::schemas::serde::StringOrArrayOfStrings;
 
     #[test]
