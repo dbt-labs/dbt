@@ -39,7 +39,7 @@ use crate::schemas::{
     common::{
         Access, ClusterConfig, DbtChecksum, DbtContract, DbtIncrementalStrategy,
         DbtMaterialization, Expect, FreshnessDefinition, Given, IncludeExclude, ModelConstraint,
-        NodeDependsOn, PartitionConfig, ResolvedQuoting, ScheduleConfig, SchemaOrigin,
+        NodeDependsOn, PartitionConfig, ResolvedQuoting, Rows, ScheduleConfig, SchemaOrigin,
         SchemaRefreshInterval, SqlSchemaOrigin, SyncConfig,
     },
     macros::DbtMacro,
@@ -2435,7 +2435,6 @@ impl InternalDbtNode for DbtUnitTest {
     fn has_same_content(&self, other: &dyn InternalDbtNode, _adapter_type: AdapterType) -> bool {
         if let Some(other_unit_test) = other.as_any().downcast_ref::<DbtUnitTest>() {
             let same_fqn_result = self.common().fqn == other_unit_test.common().fqn;
-            // TODO: replace the dummy implementation of same_unit_test_definition with a real comparison
             let same_definition_result = same_unit_test_definition(self, other_unit_test);
 
             let result = same_fqn_result && same_definition_result;
@@ -2444,14 +2443,24 @@ impl InternalDbtNode for DbtUnitTest {
                 log_state_mod_diff(
                     &self.__common_attr__.unique_id,
                     "unit_test",
-                    [(
-                        "same_fqn",
-                        same_fqn_result,
-                        Some((
-                            format!("{:?}", &self.common().fqn),
-                            format!("{:?}", &other_unit_test.common().fqn),
-                        )),
-                    )],
+                    [
+                        (
+                            "same_fqn",
+                            same_fqn_result,
+                            Some((
+                                format!("{:?}", &self.common().fqn),
+                                format!("{:?}", &other_unit_test.common().fqn),
+                            )),
+                        ),
+                        (
+                            "same_definition",
+                            same_definition_result,
+                            Some((
+                                format!("{:?}", &self.__unit_test_attr__),
+                                format!("{:?}", &other_unit_test.__unit_test_attr__),
+                            )),
+                        ),
+                    ],
                 );
             }
 
@@ -2465,16 +2474,95 @@ impl InternalDbtNode for DbtUnitTest {
     }
 }
 
-fn same_unit_test_definition(_self_ut: &DbtUnitTest, _other_ut: &DbtUnitTest) -> bool {
-    // This dummy implementation makes explicit Fusion's current unit-test content under-selection:
-    true
-    // TODO: Implement parity with dbt-core's flagging a unit test on a checksum over
-    // model/versions/given/expect/overrides (+ fixture rows) — build_unit_test_checksum,
-    // dbt-mantle core/dbt/contracts/graph/nodes.py:1226.
-    // HAZARD when fixing: do NOT naively compare `checksum`. dbt-core manifests carry a real
-    // unit-test checksum while Fusion emits DbtChecksum::default(); comparing them directly would
-    // over-select every unit test against a dbt-core state manifest. The fix must populate Fusion's
-    // unit-test checksum consistently first, then compare.
+fn same_unit_test_definition(self_ut: &DbtUnitTest, other_ut: &DbtUnitTest) -> bool {
+    // Compare the authored unit test definition, matching dbt-core's checksum over
+    // model/versions/given/expect/overrides plus resolved fixture rows
+    // (`build_unit_test_checksum`). Do not compare `checksum`: dbt-core manifests carry a real
+    // unit-test checksum while Fusion currently emits `DbtChecksum::default()`.
+    let current = &self_ut.__unit_test_attr__;
+    let previous = &other_ut.__unit_test_attr__;
+
+    current.model == previous.model
+        && current.version == previous.version
+        && same_unit_test_versions(&current.versions, &previous.versions)
+        && same_unit_test_given(&current.given, &previous.given)
+        && same_unit_test_expect(&current.expect, &previous.expect)
+        && same_unit_test_overrides(&current.overrides, &previous.overrides)
+}
+
+fn same_unit_test_versions(
+    current: &Option<IncludeExclude>,
+    previous: &Option<IncludeExclude>,
+) -> bool {
+    match (current, previous) {
+        (None, None) => true,
+        (Some(current), Some(previous)) => {
+            same_string_or_array_of_strings(&current.include, &previous.include)
+                && same_string_or_array_of_strings(&current.exclude, &previous.exclude)
+        }
+        _ => false,
+    }
+}
+
+fn same_string_or_array_of_strings(
+    current: &Option<StringOrArrayOfStrings>,
+    previous: &Option<StringOrArrayOfStrings>,
+) -> bool {
+    match (current, previous) {
+        (None, None) => true,
+        (
+            Some(StringOrArrayOfStrings::String(current)),
+            Some(StringOrArrayOfStrings::String(previous)),
+        ) => current == previous,
+        (
+            Some(StringOrArrayOfStrings::ArrayOfStrings(current)),
+            Some(StringOrArrayOfStrings::ArrayOfStrings(previous)),
+        ) => current == previous,
+        _ => false,
+    }
+}
+
+fn same_unit_test_given(current: &[Given], previous: &[Given]) -> bool {
+    current.len() == previous.len()
+        && current
+            .iter()
+            .zip(previous.iter())
+            .all(|(current, previous)| {
+                current.input.as_ref() == previous.input.as_ref()
+                    && current.format == previous.format
+                    && current.fixture == previous.fixture
+                    && same_unit_test_rows(&current.rows, &previous.rows)
+            })
+}
+
+fn same_unit_test_expect(current: &Expect, previous: &Expect) -> bool {
+    current.format == previous.format
+        && current.fixture == previous.fixture
+        && same_unit_test_rows(&current.rows, &previous.rows)
+}
+
+fn same_unit_test_rows(current: &Option<Rows>, previous: &Option<Rows>) -> bool {
+    match (current, previous) {
+        (None, None) => true,
+        (Some(Rows::String(current)), Some(Rows::String(previous))) => current == previous,
+        (Some(Rows::List(current)), Some(Rows::List(previous))) => current == previous,
+        _ => false,
+    }
+}
+
+fn same_unit_test_overrides(
+    current: &Option<UnitTestOverrides>,
+    previous: &Option<UnitTestOverrides>,
+) -> bool {
+    match (current, previous) {
+        (None, None) => true,
+        (Some(current), Some(previous)) => {
+            current.env_vars == previous.env_vars
+                && current.vars == previous.vars
+                && current.macros.as_ref() == previous.macros.as_ref()
+        }
+        _ => false,
+    }
 }
 
 impl InternalDbtNodeAttributes for DbtUnitTest {
@@ -7234,6 +7322,7 @@ fn default_introspection() -> IntrospectionKind {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
 
     use serde::Deserialize;
@@ -7247,7 +7336,8 @@ mod tests {
     };
     use crate::schemas::common::ModelConstraint;
     use crate::schemas::common::{
-        Access, FreshnessPeriod, FreshnessRules, Hooks, ModelFreshnessRules, PersistDocsConfig,
+        Access, Expect, Formats, FreshnessPeriod, FreshnessRules, Given, Hooks,
+        ModelFreshnessRules, PersistDocsConfig, Rows,
     };
     use crate::schemas::common::{Constraint, ConstraintType, DbtContract, DbtMaterialization};
     use crate::schemas::dbt_column::DbtColumn;
@@ -7257,7 +7347,7 @@ mod tests {
     use dbt_common::io_args::StaticAnalysisKind;
     use dbt_common::path::{DbtPath, path_separator_eq};
     use dbt_telemetry::{ExecutionPhase, NodeAccess, NodeLanguage, NodeStaticAnalysis};
-    use dbt_yaml::Verbatim;
+    use dbt_yaml::{Spanned, Verbatim};
     use std::sync::Arc;
 
     type YmlValue = dbt_yaml::Value;
@@ -9261,6 +9351,51 @@ catalogs:
             };
             assert_eq!(ptrs(&unset()), ptrs(&unset()), "{adapter_type}");
         }
+    }
+
+    fn unit_test_with_row_ids(given_id: i64, expect_id: i64) -> DbtUnitTest {
+        let mut given_row = BTreeMap::new();
+        given_row.insert("id".to_string(), YmlValue::from(given_id));
+        let mut expect_row = BTreeMap::new();
+        expect_row.insert("id".to_string(), YmlValue::from(expect_id));
+
+        let mut unit_test = DbtUnitTest::default();
+        unit_test.__common_attr__.unique_id = "unit_test.pkg.changed_input".to_string();
+        unit_test.__common_attr__.fqn = vec!["pkg".to_string(), "changed_input".to_string()];
+        unit_test.__unit_test_attr__.model = "tested".to_string();
+        unit_test.__unit_test_attr__.given = vec![Given {
+            input: Spanned::new("ref('input_data')".to_string()),
+            rows: Some(Rows::List(vec![given_row])),
+            format: Formats::Dict,
+            fixture: None,
+        }];
+        unit_test.__unit_test_attr__.expect = Expect {
+            rows: Some(Rows::List(vec![expect_row])),
+            format: Formats::Dict,
+            fixture: None,
+        };
+        unit_test
+    }
+
+    #[test]
+    fn unit_test_has_same_content_when_definition_is_unchanged() {
+        let current = unit_test_with_row_ids(1, 1);
+        let previous = unit_test_with_row_ids(1, 1);
+        assert!(current.has_same_content(&previous, AdapterType::DuckDB));
+    }
+
+    #[test]
+    fn unit_test_given_row_change_is_state_modified() {
+        let current = unit_test_with_row_ids(2, 1);
+        let previous = unit_test_with_row_ids(1, 1);
+        assert!(!current.has_same_content(&previous, AdapterType::DuckDB));
+    }
+
+    #[test]
+    fn unit_test_expect_row_change_is_state_modified() {
+        let current = unit_test_with_row_ids(1, 2);
+        let previous = unit_test_with_row_ids(1, 1);
+        assert!(!current.has_same_content(&previous, AdapterType::DuckDB));
     }
 }
 
