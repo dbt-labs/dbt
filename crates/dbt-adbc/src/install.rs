@@ -779,6 +779,56 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    /// A proxy URL carries reserved characters in its password percent-encoded.
+    /// The proxy must receive them decoded, as curl sends them.
+    #[test]
+    fn proxy_credentials_are_percent_decoded() {
+        use base64::Engine;
+        use std::io::{BufRead, BufReader, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let proxy = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut auth = None;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("proxy-authorization")
+                {
+                    auth = Some(value.trim().trim_start_matches("Basic ").to_string());
+                }
+            }
+            let mut stream = stream;
+            let _ = stream.write_all(
+                b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n",
+            );
+            auth
+        });
+
+        let proxy_url = format!("http://testuser:a%40b%3Ac@127.0.0.1:{port}");
+        let agent = ureq::Agent::new_with_config(
+            ureq::Agent::config_builder()
+                .tls_config(build_tls_config())
+                .proxy(Some(ureq::Proxy::new(&proxy_url).unwrap()))
+                .build(),
+        );
+        let _ = agent.get("https://public.cdn.getdbt.com/").call();
+
+        let auth = proxy
+            .join()
+            .unwrap()
+            .expect("no Proxy-Authorization header");
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(auth)
+            .unwrap();
+        assert_eq!(String::from_utf8(decoded).unwrap(), "testuser:a@b:c");
+    }
+
     #[test]
     fn finalize_install_tolerates_concurrent_install() {
         let dir = env::temp_dir().join(tmpname("finalize-install-", 12, "").unwrap());
