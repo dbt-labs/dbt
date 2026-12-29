@@ -1,0 +1,7 @@
+kind: Fixes
+body: tojson and toyaml now keep dict insertion order by default and only sort keys when sort_keys=true, matching dbt Core v1
+time: 2026-12-29T04:46:19.021934467Z
+custom:
+    author: ksaiharshavinay
+    issue: "17689"
+    project: dbt-core
