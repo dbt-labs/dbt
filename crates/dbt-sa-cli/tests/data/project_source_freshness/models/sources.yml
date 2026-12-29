@@ -1,0 +1,11 @@
+sources:
+  - name: raw
+    tables:
+      - name: inherits_all
+        config:
+          loaded_at_field: ts
+      - name: sets_warn_after
+        config:
+          loaded_at_field: ts
+          freshness:
+            warn_after: {count: 1, period: day}

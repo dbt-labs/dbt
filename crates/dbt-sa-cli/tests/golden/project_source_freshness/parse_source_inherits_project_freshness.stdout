@@ -1,0 +1,5 @@
+   dbt-oss 
+   Loading profiles.yml
+   Parsing models/sources.yml
+==================== Execution Summary =====================
+Finished 'parse' successfully for target 'duckdb_mem' [duration]

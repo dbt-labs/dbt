@@ -1,0 +1,7 @@
+kind: Fixes
+body: Apply the +freshness set for sources in dbt_project.yml to source tables, merged field by field with the freshness set in schema.yml.
+time: 2026-12-18T11:38:41.000000-07:00
+custom:
+    author: neo-bumblebee-ai
+    issue: "16746"
+    project: dbt-core

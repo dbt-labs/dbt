@@ -485,12 +485,15 @@ pub async fn resolve_sources(
         // AFTER both schema.yml layers are folded together — matching dbt-core's order where
         // project/root config always wins over schema.yml config.
         // See: https://github.com/dbt-labs/dbt-fusion/issues/767
-        let merged_schema_config = merge_table_into_schema_config(
-            source.config.as_ref(),
-            &table_config,
-            &source_name,
-            &table_name,
-        )?;
+        let merged_schema_config = with_project_freshness(
+            merge_table_into_schema_config(
+                source.config.as_ref(),
+                &table_config,
+                &source_name,
+                &table_name,
+            )?,
+            &config_resolver.with_configs(&fqn, &[]).freshness,
+        );
 
         let ResolvedNode {
             config: source_config,
@@ -989,9 +992,14 @@ fn merge_table_into_schema_config(
 
     // Re-merge freshness at the field level: table may only set one sub-field (e.g.
     // `error_after`) and should inherit the other (e.g. `warn_after`) from source-level.
+    // Left omitted when neither level sets it, so the project-level value still applies.
     let source_freshness = &source.freshness;
-    table_as_source.freshness =
-        Omissible::Present(merge_freshness(source_freshness, &table_config.freshness));
+    table_as_source.freshness = match (source_freshness, &table_config.freshness) {
+        (Omissible::Omitted, Omissible::Omitted) => Omissible::Omitted,
+        (source_freshness, table_freshness) => {
+            Omissible::Present(merge_freshness(source_freshness, table_freshness))
+        }
+    };
 
     // Merge loaded_at_field / loaded_at_query with mutual-exclusion peer-clearing.
     let merged_loaded_at = merge_loaded_at_pair(
@@ -1106,6 +1114,17 @@ fn merge_loaded_at_pair(
         field: merged_field,
         query: merged_query,
     })
+}
+
+/// Use the project's `+freshness` as the base the schema.yml freshness merges into field by
+/// field; the resolver's own merge would replace it whole.
+fn with_project_freshness(
+    mut schema_config: SourceConfig,
+    project_freshness: &Omissible<Option<FreshnessDefinition>>,
+) -> SourceConfig {
+    schema_config.freshness =
+        Omissible::Present(merge_freshness(project_freshness, &schema_config.freshness));
+    schema_config
 }
 
 fn merge_freshness(
