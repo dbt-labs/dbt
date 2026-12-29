@@ -49,7 +49,7 @@ pub fn as_bool(value: Value) -> Result<Value, MinijinjaError> {
     Ok(value)
 }
 
-/// Convert a value to a number (i32).
+/// Convert a value to a number (i64).
 pub fn as_number(value: Value) -> Result<Value, MinijinjaError> {
     match value.kind() {
         ValueKind::Undefined => Ok(Value::UNDEFINED),
@@ -57,7 +57,7 @@ pub fn as_number(value: Value) -> Result<Value, MinijinjaError> {
         ValueKind::Bool | ValueKind::Number => Ok(value),
         ValueKind::String => {
             let str_ref = value.as_str().unwrap();
-            match str_ref.parse::<i32>() {
+            match str_ref.parse::<i64>() {
                 Ok(num) => Ok(Value::from(num)),
                 Err(_) => Ok(value),
             }
@@ -70,7 +70,7 @@ pub fn as_number(value: Value) -> Result<Value, MinijinjaError> {
                     "Failed applying 'as_number' filter to bytes",
                 )
             })?;
-            let num = string_from_bytes.parse::<i32>().map_err(|_| {
+            let num = string_from_bytes.parse::<i64>().map_err(|_| {
                 MinijinjaError::new(
                     MinijinjaErrorKind::InvalidOperation,
                     format!(
@@ -234,6 +234,19 @@ mod tests {
     #[test]
     fn as_number_string_int() {
         assert_eq!(render(r#"{{ "42" | as_number }}"#), "42");
+    }
+
+    #[test]
+    fn as_number_string_large_int() {
+        assert_eq!(render(r#"{{ "5000000000" | as_number }}"#), "5000000000");
+        assert_eq!(
+            render(r#"{{ ("5000000000" | as_number) + 1 }}"#),
+            "5000000001"
+        );
+        assert_eq!(
+            render(r#"{{ ("5000000000" | as_number) == 5000000000 }}"#),
+            "True"
+        );
     }
 
     #[test]
