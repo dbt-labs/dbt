@@ -1,0 +1,7 @@
+kind: Fixes
+body: Reject unknown keys in a static --sample window instead of silently dropping the bound
+time: 2026-12-29T16:07:31.20207249Z
+custom:
+    author: ksaiharshavinay
+    issue: "17695"
+    project: dbt-core
