@@ -161,18 +161,30 @@ impl VersionSpecifier {
         let b = b.as_deref().unwrap_or_default();
         let a_parts = a.split('.').collect::<Vec<&str>>();
         let b_parts = b.split('.').collect::<Vec<&str>>();
+        // Semver 11.4: numeric identifiers compare numerically and sort
+        // before alphanumeric ones, which compare lexically. Compare
+        // numeric identifiers by length then lexically so identifiers
+        // larger than u32 still order correctly.
+        let is_numeric = |part: &str| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit());
         for (a_part, b_part) in a_parts.iter().zip(b_parts.iter()) {
-            let cmp = match (a_part.parse::<u32>(), b_part.parse::<u32>()) {
-                (Ok(a_part), Ok(b_part)) => a_part.cmp(&b_part),
-                (Ok(_), Err(_)) => std::cmp::Ordering::Less,
-                (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
-                (Err(_), Err(_)) => _cmp(a_part, b_part),
+            let cmp = match (is_numeric(a_part), is_numeric(b_part)) {
+                (true, true) => {
+                    let a_num = a_part.trim_start_matches('0');
+                    let b_num = b_part.trim_start_matches('0');
+                    a_num
+                        .len()
+                        .cmp(&b_num.len())
+                        .then_with(|| _cmp(a_num, b_num))
+                }
+                (true, false) => std::cmp::Ordering::Less,
+                (false, true) => std::cmp::Ordering::Greater,
+                (false, false) => _cmp(a_part, b_part),
             };
             if cmp != std::cmp::Ordering::Equal {
                 return cmp;
             }
         }
-        _cmp(a.len().to_string().as_str(), b.len().to_string().as_str())
+        a_parts.len().cmp(&b_parts.len())
     }
 }
 
@@ -678,6 +690,33 @@ mod tests {
         let actual = filter_installable(installable, false).unwrap();
         let expected = vec!["1.0.0", "1.1.0", "2.1.0", "2.2.0"];
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn test_prerelease_ordering_long_identifiers() {
+        // Semver 11.4: a larger set of prerelease fields wins when all
+        // preceding identifiers are equal, and numeric identifiers compare
+        // numerically and sort before alphanumeric ones.
+        let ordered = [
+            "1.0.0-123456789",
+            "1.0.0-123456789.1",
+            "1.0.0-9999999999",
+            "1.0.0-10000000000",
+            "1.0.0--a",
+            "1.0.0-alpha",
+        ];
+        for pair in ordered.windows(2) {
+            let a = VersionSpecifier::from_str(pair[0]).unwrap();
+            let b = VersionSpecifier::from_str(pair[1]).unwrap();
+            assert_eq!(
+                a.cmp(&b),
+                std::cmp::Ordering::Less,
+                "{} < {}",
+                pair[0],
+                pair[1]
+            );
+            assert_eq!(b.cmp(&a), std::cmp::Ordering::Greater);
+        }
     }
 
     #[test]

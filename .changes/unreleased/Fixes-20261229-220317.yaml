@@ -1,0 +1,7 @@
+kind: Fixes
+body: Order prerelease versions correctly for long numeric identifiers
+time: 2026-12-29T22:03:17Z
+custom:
+    author: ksaiharshavinay
+    issue: "17699"
+    project: dbt-core
