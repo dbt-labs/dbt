@@ -30,7 +30,7 @@ use minijinja::{
     Environment, Error, ErrorKind, State, Value,
     arg_utils::ArgParser,
     listener::RenderingEventListener,
-    value::{Kwargs, Object},
+    value::{Kwargs, Object, ValueKind},
 };
 type YmlValue = dbt_yaml::Value;
 use crate::utils::{ENV_VARS, node_metadata_from_state};
@@ -423,6 +423,107 @@ pub fn fromjson(_state: &State, args: &[Value]) -> Result<Value, Error> {
     }
 }
 
+/// A value with map entries kept in Jinja insertion order.
+///
+/// `serde_json::Value` maps are BTree-backed in this build, so converting a
+/// dict through it alphabetizes every level even when `sort_keys` is false.
+/// dbt Core v1 keeps insertion order unless `sort_keys` is true, and then
+/// sorts at every level. This mirrors that: entries stay in order, or are
+/// sorted recursively when `sort_keys` is set. Leaves keep the existing
+/// `serde_json` conversion. Returns `None` for maps with non-string keys,
+/// where callers fall back to the plain `serde_json` conversion.
+enum OrderedValue {
+    Leaf(serde_json::Value),
+    Seq(Vec<OrderedValue>),
+    Map(Vec<(String, OrderedValue)>),
+}
+
+impl Serialize for OrderedValue {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeSeq};
+        match self {
+            OrderedValue::Leaf(value) => value.serialize(serializer),
+            OrderedValue::Seq(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(item)?;
+                }
+                seq.end()
+            }
+            OrderedValue::Map(entries) => {
+                let mut map = serializer.serialize_map(Some(entries.len()))?;
+                for (key, value) in entries {
+                    map.serialize_entry(key, value)?;
+                }
+                map.end()
+            }
+        }
+    }
+}
+
+fn ordered_value(
+    value: &Value,
+    sort_keys: bool,
+) -> Result<Option<OrderedValue>, serde_json::Error> {
+    match value.kind() {
+        ValueKind::Map => {
+            let Ok(keys) = value.try_iter() else {
+                return Ok(None);
+            };
+            let mut entries = Vec::new();
+            for key in keys {
+                let Some(key_str) = key.as_str() else {
+                    return Ok(None);
+                };
+                let Ok(item) = value.get_item(&key) else {
+                    return Ok(None);
+                };
+                let Some(item) = ordered_value(&item, sort_keys)? else {
+                    return Ok(None);
+                };
+                entries.push((key_str.to_string(), item));
+            }
+            if sort_keys {
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+            }
+            Ok(Some(OrderedValue::Map(entries)))
+        }
+        ValueKind::Seq | ValueKind::Iterable => {
+            let Ok(items) = value.try_iter() else {
+                return Ok(None);
+            };
+            let mut ordered = Vec::new();
+            for item in items {
+                let Some(item) = ordered_value(&item, sort_keys)? else {
+                    return Ok(None);
+                };
+                ordered.push(item);
+            }
+            Ok(Some(OrderedValue::Seq(ordered)))
+        }
+        _ => Ok(Some(OrderedValue::Leaf(serde_json::to_value(value)?))),
+    }
+}
+
+fn ordered_to_yaml(value: &OrderedValue) -> Result<YmlValue, dbt_yaml::Error> {
+    match value {
+        OrderedValue::Leaf(leaf) => dbt_yaml::to_value(leaf),
+        OrderedValue::Seq(items) => Ok(YmlValue::from(
+            items
+                .iter()
+                .map(ordered_to_yaml)
+                .collect::<Result<Vec<_>, _>>()?,
+        )),
+        OrderedValue::Map(entries) => {
+            let mut mapping = dbt_yaml::Mapping::new();
+            for (key, item) in entries {
+                mapping.insert(YmlValue::string(key.clone()), ordered_to_yaml(item)?);
+            }
+            Ok(YmlValue::from(mapping))
+        }
+    }
+}
+
 /// Serialize a Python object primitive (e.g., a dict or list) to a JSON string.
 ///
 /// NOTE: Not all dbt kwargs like separators/indent are fully implemented here.
@@ -462,24 +563,28 @@ pub fn tojson(_state: &State, args: &[Value]) -> Result<Value, Error> {
         };
     }
 
-    // First convert to serde_json::Value for consistent serialization
-    match serde_json::to_value(value) {
-        Ok(mut json_value) => {
-            if sort_keys && let Some(obj) = json_value.as_object_mut() {
-                // Sort the keys using BTreeMap
-                let sorted: serde_json::Map<String, serde_json::Value> = obj
-                    .iter()
-                    .collect::<BTreeMap<_, _>>()
-                    .into_iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
-                json_value = serde_json::Value::Object(sorted);
-            }
+    // Keep dict insertion order unless sort_keys is set, like v1.
+    match ordered_value(value, sort_keys) {
+        Ok(Some(ordered)) => {
             // Use Python-style formatting (space after colon)
             let json_str =
-                to_json_string_python_style(&json_value).unwrap_or_else(|_| "{}".to_string());
+                to_json_string_python_style(&ordered).unwrap_or_else(|_| "{}".to_string());
             Ok(Value::from_safe_string(json_str))
         }
+        Ok(None) => match serde_json::to_value(value) {
+            Ok(json_value) => {
+                let json_str =
+                    to_json_string_python_style(&json_value).unwrap_or_else(|_| "{}".to_string());
+                Ok(Value::from_safe_string(json_str))
+            }
+            Err(err) => match default {
+                Some(default_value) => Ok(default_value.clone()),
+                None => Err(Error::new(
+                    ErrorKind::InvalidOperation,
+                    format!("Failed to convert value to JSON: {err}"),
+                )),
+            },
+        },
         Err(err) => match default {
             Some(default_value) => Ok(default_value.clone()),
             None => Err(Error::new(
@@ -577,10 +682,34 @@ pub fn toyaml(_state: &State, args: &[Value]) -> Result<Value, Error> {
         };
     }
 
-    // Convert the Minijinja Value to a serde_json::Value
-    // Should this say YAML or JSON cause this is toyaml function, not sure
-    let mut json_value = match serde_json::to_value(value) {
-        Ok(val) => val,
+    // Keep dict insertion order unless sort_keys is set, like v1.
+    let yaml_value = match ordered_value(value, sort_keys) {
+        Ok(Some(ordered)) => match ordered_to_yaml(&ordered) {
+            Ok(val) => val,
+            Err(err) => {
+                return Err(Error::new(
+                    ErrorKind::InvalidOperation,
+                    format!("Failed to convert value to YAML: {err}"),
+                ));
+            }
+        },
+        Ok(None) => match serde_json::to_value(value) {
+            Ok(json_value) => match dbt_yaml::to_value(&json_value) {
+                Ok(val) => val,
+                Err(err) => {
+                    return Err(Error::new(
+                        ErrorKind::InvalidOperation,
+                        format!("Failed to convert value to YAML: {err}"),
+                    ));
+                }
+            },
+            Err(err) => {
+                return Err(Error::new(
+                    ErrorKind::InvalidOperation,
+                    format!("Failed to convert value to YAML: {err}"),
+                ));
+            }
+        },
         Err(err) => {
             return Err(Error::new(
                 ErrorKind::InvalidOperation,
@@ -589,13 +718,7 @@ pub fn toyaml(_state: &State, args: &[Value]) -> Result<Value, Error> {
         }
     };
 
-    // Sort keys if requested
-    if sort_keys && let Some(obj) = json_value.as_object_mut() {
-        let sorted_map: BTreeMap<_, _> = obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        *obj = sorted_map.into_iter().collect();
-    }
-
-    match dbt_yaml::to_string(&json_value) {
+    match dbt_yaml::to_string(&yaml_value) {
         Ok(yaml_str) => Ok(Value::from(yaml_str)),
         Err(err) => Err(Error::new(
             ErrorKind::InvalidOperation,
@@ -1688,6 +1811,47 @@ mod tests {
     }
 
     #[test]
+    fn test_tojson_with_sort_keys_sorts_nested() {
+        let mut env = Environment::new();
+        env.add_function("tojson", tojson);
+
+        let template_source =
+            r#"{{ tojson({'b': {'d': 4, 'c': 3}, 'a': [{'f': 6, 'e': 5}]}, sort_keys=True) }}"#;
+        let tmpl = env.template_from_str(template_source).unwrap();
+        let output = tmpl.render(Value::UNDEFINED, &[]).unwrap();
+        assert_eq!(
+            output.trim(),
+            r#"{"a": [{"e": 5, "f": 6}], "b": {"c": 3, "d": 4}}"#
+        );
+    }
+
+    #[test]
+    fn test_tojson_preserves_key_order_by_default() {
+        let mut env = Environment::new();
+        env.add_function("tojson", tojson);
+
+        let template_source = r#"{{ tojson({'b': {'d': 4, 'c': 3}, 'a': [{'f': 6, 'e': 5}]}) }}"#;
+        let tmpl = env.template_from_str(template_source).unwrap();
+        let output = tmpl.render(Value::UNDEFINED, &[]).unwrap();
+        assert_eq!(
+            output.trim(),
+            r#"{"b": {"d": 4, "c": 3}, "a": [{"f": 6, "e": 5}]}"#
+        );
+    }
+
+    #[test]
+    fn test_tojson_non_string_key_falls_back() {
+        let mut env = Environment::new();
+        env.add_function("tojson", tojson);
+
+        let tmpl = env
+            .template_from_str(r#"{{ tojson({1: 'a', 'b': 2}) }}"#)
+            .unwrap();
+        let output = tmpl.render(Value::UNDEFINED, &[]).unwrap();
+        assert_eq!(output.trim(), r#"{"1": "a", "b": 2}"#);
+    }
+
+    #[test]
     fn test_toyaml_simple_dict() {
         let mut env = Environment::new();
         env.add_function("toyaml", toyaml);
@@ -1718,6 +1882,41 @@ mod tests {
         let tmpl = env.template_from_str(template_source).unwrap();
         let output = tmpl.render(Value::UNDEFINED, &[]).unwrap();
         assert_eq!(output.trim(), "a: 1\nb: 2");
+    }
+
+    #[test]
+    fn test_toyaml_with_sort_keys_sorts_nested() {
+        let mut env = Environment::new();
+        env.add_function("toyaml", toyaml);
+
+        let template_source =
+            r#"{{ toyaml({'b': {'d': 4, 'c': 3}, 'a': [{'f': 6, 'e': 5}]}, sort_keys=True) }}"#;
+        let tmpl = env.template_from_str(template_source).unwrap();
+        let output = tmpl.render(Value::UNDEFINED, &[]).unwrap();
+        assert_eq!(output.trim(), "a:\n- e: 5\n  f: 6\nb:\n  c: 3\n  d: 4");
+    }
+
+    #[test]
+    fn test_toyaml_preserves_key_order_by_default() {
+        let mut env = Environment::new();
+        env.add_function("toyaml", toyaml);
+
+        let template_source = r#"{{ toyaml({'b': {'d': 4, 'c': 3}, 'a': [{'f': 6, 'e': 5}]}) }}"#;
+        let tmpl = env.template_from_str(template_source).unwrap();
+        let output = tmpl.render(Value::UNDEFINED, &[]).unwrap();
+        assert_eq!(output.trim(), "b:\n  d: 4\n  c: 3\na:\n- f: 6\n  e: 5");
+    }
+
+    #[test]
+    fn test_toyaml_quotes_ambiguous_strings_in_order() {
+        let mut env = Environment::new();
+        env.add_function("toyaml", toyaml);
+
+        let tmpl = env
+            .template_from_str(r#"{{ toyaml({'b': 'yes', 'a': '1'}) }}"#)
+            .unwrap();
+        let output = tmpl.render(Value::UNDEFINED, &[]).unwrap();
+        assert_eq!(output.trim(), "b: yes\na: '1'");
     }
 
     #[test]
