@@ -1,0 +1,7 @@
+kind: Fixes
+body: Decode percent-encoded proxy credentials so ADBC driver downloads work behind an authenticating proxy
+time: 2026-12-29T09:00:00.000000-07:00
+custom:
+    author: neo-bumblebee-ai
+    issue: "17691"
+    project: dbt

@@ -526,7 +526,8 @@ token-source = "1.0.0"
 # OS certificate store via RootCerts::PlatformVerifier, and an agent left on
 # ureq's default RootCerts::WebPki panics instead of trusting bundled roots.
 # `_ring` is the crypto provider that the `rustls` feature would enable.
-ureq = { version = "3.0.11", default-features = false, features = [
+# 3.5.0 percent-decodes proxy credentials. 3.6 drops the `_ring` feature.
+ureq = { version = "3.5.0", default-features = false, features = [
   "gzip",
   "json",
   "rustls-no-provider",
