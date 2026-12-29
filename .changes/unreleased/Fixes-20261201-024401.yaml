@@ -1,0 +1,7 @@
+kind: Fixes
+body: Select models whose indirectly referenced macros changed with state:modified and state:modified.macros.
+time: 2026-12-01T02:44:01.055784-08:00
+custom:
+    author: yucheng-du
+    issue: "17350"
+    project: dbt-core
