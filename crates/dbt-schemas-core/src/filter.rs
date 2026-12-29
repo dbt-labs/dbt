@@ -70,8 +70,10 @@ impl RunFilter {
     ///
     /// reference: https://docs.getdbt.com/docs/build/sample-flag#examples
     fn parse_sample(sample_str: &str) -> FsResult<Sample> {
-        if let Ok(sample) = Self::try_parse_abs_range(sample_str) {
-            Ok(sample)
+        // A `{...}` value is a static window; report its parse error
+        // directly instead of masking it as a duration error.
+        if sample_str.trim_start().starts_with('{') {
+            Self::try_parse_abs_range(sample_str)
         } else {
             Self::try_parse_relative_range(sample_str)
         }
@@ -81,11 +83,26 @@ impl RunFilter {
         let normalized = sample_str.replace('\'', "\"");
 
         #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct SampleJson {
             start: Option<String>,
             end: Option<String>,
         }
-        let sample_json: SampleJson = serde_json::from_str(&normalized)?;
+        let sample_json: SampleJson = serde_json::from_str(&normalized).map_err(|e| {
+            fs_err!(
+                ErrorCode::InvalidArgument,
+                "Invalid --sample window {}: {}",
+                sample_str,
+                e
+            )
+        })?;
+        if sample_json.start.is_none() && sample_json.end.is_none() {
+            return Err(fs_err!(
+                ErrorCode::InvalidArgument,
+                "Sample window must set at least one of 'start' or 'end': {}",
+                sample_str
+            ));
+        }
 
         // Parse the datetime strings
         let start = if let Some(start_str) = sample_json.start {
@@ -239,6 +256,38 @@ mod tests {
         let invalid_sample = "invalid format";
         let result = RunFilter::try_from(true, Some(invalid_sample.to_string()));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_sample_unknown_key_errors() {
+        for sample in [
+            "{'strat': '2024-07-01', 'end': '2024-07-08'}",
+            "{'start': '2024-07-01', 'endd': '2024-07-08'}",
+            "{}",
+            "{'start': null, 'end': null}",
+        ] {
+            let result = RunFilter::try_from(false, Some(sample.to_string()));
+            assert!(result.is_err(), "expected error for {sample}");
+        }
+        let err = RunFilter::try_from(
+            false,
+            Some("{'strat': '2024-07-01', 'end': '2024-07-08'}".to_string()),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("unknown field"),
+            "error should name the unknown field, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_sample_one_bound_ok() {
+        for sample in ["{'start': '2024-07-01'}", "{'end': '2024-07-08'}"] {
+            assert!(
+                RunFilter::try_from(false, Some(sample.to_string())).is_ok(),
+                "expected ok for {sample}"
+            );
+        }
     }
 
     #[test]
