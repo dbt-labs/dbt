@@ -1,0 +1,7 @@
+kind: Fixes
+body: as_number now parses integer strings as i64 instead of i32, so values above 2147483647 no longer silently stay strings
+time: 2026-12-29T09:31:58.373456154Z
+custom:
+    author: ksaiharshavinay
+    issue: "17692"
+    project: dbt-core
