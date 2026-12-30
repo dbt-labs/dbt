@@ -1,0 +1,6 @@
+kind: Fixes
+body: Keep successful batches when dbt retry resumes a microbatch model from a --full-refresh run
+time: 2026-12-10T16:55:16.000000-06:00
+custom:
+    Author: amishas157
+    Issue: "17482"
