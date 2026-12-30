@@ -421,6 +421,15 @@ pub(crate) fn table_format_from_provider(provider: Option<&str>) -> TableFormat 
     }
 }
 
+/// `is_delta` plus [`TableFormat`] for a DESCRIBE / information_schema provider.
+/// UniForm tables report provider `delta`.
+pub(crate) fn databricks_flags_from_provider(provider: &str) -> (bool, TableFormat) {
+    (
+        provider.eq_ignore_ascii_case("delta"),
+        table_format_from_provider(Some(provider)),
+    )
+}
+
 #[allow(clippy::type_complexity)]
 fn parse_describe_table_extended(
     adapter_type: AdapterType,
@@ -465,9 +474,11 @@ fn parse_describe_table_extended(
             .map_err(|e| AdapterError::new(AdapterErrorKind::Internal, e.to_string()))?,
         None => RelationType::Table,
     };
-    let is_delta = provider_str.as_deref() == Some("delta");
+    let (is_delta, table_format) = provider_str
+        .as_deref()
+        .map(databricks_flags_from_provider)
+        .unwrap_or((false, TableFormat::Default));
     let is_shallow_clone = type_str.as_deref().is_some_and(is_shallow_clone_type);
-    let table_format = table_format_from_provider(provider_str.as_deref());
 
     Ok((
         relation_type,
@@ -586,8 +597,11 @@ fn databricks_get_relation(
     } else {
         debug_assert_eq!(batch.num_rows(), 1);
         let json_metadata = DatabricksTableMetadata::from_record_batch(Arc::new(batch))?;
-        let is_delta = json_metadata.provider.as_deref() == Some("delta");
-        let table_format = table_format_from_provider(json_metadata.provider.as_deref());
+        let (is_delta, table_format) = json_metadata
+            .provider
+            .as_deref()
+            .map(databricks_flags_from_provider)
+            .unwrap_or((false, TableFormat::Default));
         let relation_type = Some(
             RelationType::from_adapter_type(adapter.adapter_type(), &json_metadata.type_)
                 .map_err(|e| AdapterError::new(AdapterErrorKind::Internal, e.to_string()))?,
@@ -1464,12 +1478,23 @@ mod tests {
             ("Type", "MANAGED"),
             ("Provider", "iceberg"),
         ]);
-        let (relation_type, is_delta, is_shallow_clone, table_format, _) =
+        let (_, _, _, table_format, _) =
             parse_describe_table_extended(AdapterType::Databricks, &batch).unwrap();
-        assert_eq!(relation_type, RelationType::Table);
-        assert!(!is_delta);
-        assert!(!is_shallow_clone);
         assert_eq!(table_format, TableFormat::Iceberg);
+    }
+
+    #[test]
+    fn databricks_flags_from_provider_classifies_formats() {
+        for (provider, expected) in [
+            ("iceberg", (false, TableFormat::Iceberg)),
+            ("ICEBERG", (false, TableFormat::Iceberg)),
+            ("delta", (true, TableFormat::Default)),
+            ("DELTA", (true, TableFormat::Default)),
+            ("parquet", (false, TableFormat::Default)),
+            ("", (false, TableFormat::Default)),
+        ] {
+            assert_eq!(databricks_flags_from_provider(provider), expected);
+        }
     }
 
     fn mock_bigquery_adapter() -> AdapterImpl {

@@ -8,7 +8,7 @@
     {%- set columns = config.get("snapshot_table_column_names") or get_snapshot_table_column_names() -%}
 
     merge into {{ target }} as DBT_INTERNAL_DEST
-    {%- if target.is_iceberg %}
+    {%- if target.is_iceberg_format %}
         {# create view only supports a name (no catalog, or schema) #}
         using {{ source.identifier }} as DBT_INTERNAL_SOURCE
     {%- else %}

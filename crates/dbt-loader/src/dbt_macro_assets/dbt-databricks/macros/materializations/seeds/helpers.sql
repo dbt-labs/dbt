@@ -56,11 +56,12 @@
 
 {% macro databricks__reset_csv_table(model, full_refresh, old_relation, agate_table) %}
     {% if old_relation %}
-      {% if old_relation.can_be_replaced and adapter.resolve_file_format(config) in ('delta', 'iceberg') %}
-        {% set sql = create_or_replace_csv_table(model, agate_table, True) %}
-      {% else %}
+      {# CREATE OR REPLACE across iceberg/delta providers is MANAGED_ICEBERG_OPERATION_NOT_SUPPORTED. #}
+      {% if databricks_should_drop_before_replace(old_relation) %}
         {{ adapter.drop_relation(old_relation) }}
         {% set sql = create_csv_table(model, agate_table) %}
+      {% else %}
+        {% set sql = create_or_replace_csv_table(model, agate_table, True) %}
       {% endif %}
     {% else %}
       {% set sql = create_csv_table(model, agate_table) %}
