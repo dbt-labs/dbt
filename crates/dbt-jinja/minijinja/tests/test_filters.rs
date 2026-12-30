@@ -219,3 +219,33 @@ fn test_last_bool_errors_like_python() {
         "'bool' object is not reversible"
     );
 }
+
+#[test]
+fn test_join_keeps_separator_after_leading_empty_items() {
+    let env = Environment::new();
+    assert_eq!(
+        env.render_str("{{ ['', 'b'] | join(',') }}", (), &[])
+            .unwrap(),
+        ",b"
+    );
+    assert_eq!(
+        env.render_str("{{ ['', '', 'b'] | join(',') }}", (), &[])
+            .unwrap(),
+        ",,b"
+    );
+    assert_eq!(
+        env.render_str("{{ ['a', '', 'b'] | join(',') }}", (), &[])
+            .unwrap(),
+        "a,,b"
+    );
+    assert_eq!(
+        env.render_str("{{ ['', ''] | join(',') }}", (), &[])
+            .unwrap(),
+        ","
+    );
+    assert_eq!(
+        env.render_str("{{ [{}, {'x': 'b'}] | join(',', attribute='x') }}", (), &[])
+            .unwrap(),
+        ",b"
+    );
+}
