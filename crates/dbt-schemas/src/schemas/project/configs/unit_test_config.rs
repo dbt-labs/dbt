@@ -18,7 +18,7 @@ use crate::schemas::{
         ResolvableConfig, TypedRecursiveConfig,
         configs::{
             config_keys::ConfigKeys,
-            config_merge::{Tags, TblProperties},
+            config_merge::Tags,
             warehouse_config::{LazyWarehouseSpecificNodeConfig, WarehouseSpecificNodeConfig},
         },
     },
@@ -174,7 +174,7 @@ pub struct ProjectUnitTestConfig {
     #[serde(rename = "+location_root")]
     pub location_root: Option<String>,
     #[serde(rename = "+tblproperties")]
-    pub tblproperties: Option<TblProperties>,
+    pub tblproperties: Option<IndexMap<String, YmlValue>>,
     #[serde(
         default,
         rename = "+include_full_name_in_path",

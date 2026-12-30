@@ -34,7 +34,7 @@ use crate::schemas::manifest::GrantAccessToTarget;
 use crate::schemas::project::ModelState;
 use crate::schemas::project::ResolvableConfig;
 use crate::schemas::project::TypedRecursiveConfig;
-use crate::schemas::project::configs::config_merge::{ReplaceIfNone, Tags, TblProperties};
+use crate::schemas::project::configs::config_merge::{ReplaceIfNone, Tags};
 use crate::schemas::project::configs::warehouse_config::{
     LazyWarehouseSpecificNodeConfig, TYPED_ALIAS_KEYS, WarehouseSpecificNodeConfig,
     take_databricks_catalog_alias,
@@ -361,7 +361,7 @@ pub struct ProjectSnapshotConfig {
     #[serde(rename = "+target_alias")]
     pub target_alias: Option<String>,
     #[serde(rename = "+tblproperties")]
-    pub tblproperties: Option<TblProperties>,
+    pub tblproperties: Option<IndexMap<String, YmlValue>>,
     #[serde(rename = "+zorder")]
     pub zorder: Option<StringOrArrayOfStrings>,
     #[serde(

@@ -16,7 +16,7 @@ use dbt_common::tracing::dbt_emit::emit_error_log_message;
 use crate::schemas::common::{ClusterConfig, Schedule};
 use crate::schemas::common::{PartitionConfig, RowFilterConfig};
 use crate::schemas::manifest::GrantAccessToTarget;
-use crate::schemas::project::configs::config_merge::{DefaultTo, ReplaceIfNone, TblProperties};
+use crate::schemas::project::configs::config_merge::{DefaultTo, ReplaceIfNone};
 use crate::schemas::project::configs::lazy_default::{LazyDefault, SharedDefault};
 use crate::schemas::project::{ResolvableConfig, ResolvedConfig};
 use crate::schemas::serde::PartitionsConfig;
@@ -128,7 +128,7 @@ pub struct WarehouseSpecificNodeConfig {
     #[warehouse(valid(Model))]
     pub use_uniform: Option<bool>,
     #[warehouse(valid(all_nodes))]
-    pub tblproperties: Option<TblProperties>,
+    pub tblproperties: Option<IndexMap<String, YmlValue>>,
     // this config is introduced here https://github.com/databricks/dbt-databricks/pull/823
     #[serde(default, deserialize_with = "bool_or_string_bool")]
     #[warehouse(valid(all_nodes))]
