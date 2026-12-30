@@ -1,0 +1,7 @@
+kind: Fixes
+body: Forward use_ssl to the driver for Spark Connect
+time: 2026-12-30T12:57:41.332181167Z
+custom:
+    author: yalindogusahin
+    issue: "17703"
+    project: dbt-core
