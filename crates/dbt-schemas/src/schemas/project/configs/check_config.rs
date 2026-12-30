@@ -1,6 +1,6 @@
 use crate::schemas::project::TypedRecursiveConfig;
 use dbt_proc_macros::Resolvable;
-use dbt_yaml::{DbtSchema, ShouldBe, UntaggedEnumDeserialize};
+use dbt_yaml::{DbtSchema, ShouldBe};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -10,7 +10,7 @@ use std::collections::btree_map::Iter;
 type YmlValue = dbt_yaml::Value;
 
 use crate::schemas::common::Severity;
-use crate::schemas::project::configs::config_merge::Tags;
+use crate::schemas::project::configs::config_merge::{ReplaceIfNone, Tags};
 use crate::schemas::{
     project::ResolvableConfig,
     serde::{StringOrArrayOfStrings, bool_or_string_bool},
@@ -43,12 +43,14 @@ pub struct InfoSchemaConfig {
 /// what aggregate checks want). A single name or a list of names scopes on those output columns:
 /// a row is kept when the node id in *any* of them is selected. Unset defaults to the `unique_id`
 /// column when the check outputs one.
-#[derive(Debug, Serialize, UntaggedEnumDeserialize, Clone, PartialEq, Eq, DbtSchema)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, DbtSchema)]
 #[serde(untagged)]
 pub enum SelectionFilterOn {
     One(String),
     Many(Vec<String>),
 }
+
+impl ReplaceIfNone for SelectionFilterOn {}
 
 // NOTE: No #[skip_serializing_none] - we handle None serialization in serialize_with_mode
 #[derive(Deserialize, Serialize, Debug, Clone, DbtSchema, PartialEq)]

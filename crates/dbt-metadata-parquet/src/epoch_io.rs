@@ -15,7 +15,7 @@ use std::{
 };
 
 use arrow::datatypes::{Field, Schema};
-use dbt_common::{ErrorCode, FsError, FsResult, stdfs};
+use dbt_error::{ErrorCode, FsError, FsResult, stdfs};
 use parquet::{
     arrow::ArrowWriter,
     basic::{Compression, ZstdLevel},
@@ -61,7 +61,7 @@ pub fn write_rows<T: Serialize>(path: &Path, fields: &[Field], rows: &[T]) -> Fs
     if let Some(parent) = path.parent() {
         stdfs::create_dir_all(parent)?;
     }
-    let file = stdfs::File::create(path)?;
+    let file = stdfs::create_file(path)?;
     let arrow_schema = Arc::new(Schema::new(fields.to_vec()));
     let field_refs: Vec<_> = arrow_schema.fields().iter().map(Arc::clone).collect();
     let props = WriterProperties::builder()

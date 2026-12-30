@@ -16,7 +16,12 @@ doctest = false
 workspace = true
 
 [dependencies]
+arrow-array = { workspace = true }
+arrow-data = { workspace = true }
 arrow-schema = { workspace = true }
 dbt-adapter-core = { workspace = true }
 dbt-fusion-workspace-hack = { version = "0.1" }
 dbt-sql-keywords = { workspace = true }
+
+[dev-dependencies]
+strum = { workspace = true }

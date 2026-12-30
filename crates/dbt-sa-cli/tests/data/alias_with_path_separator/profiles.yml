@@ -1,0 +1,8 @@
+alias_with_path_separator:
+  target: duckdb_mem
+  outputs:
+    duckdb_mem:
+      type: duckdb
+      path: ":memory:"
+      schema: main
+      threads: 1

@@ -1,12 +1,12 @@
 // https://github.com/databricks/dbt-databricks/blob/main/dbt/adapters/databricks/relation_configs/partitioning.py
 
-use crate::errors::AdapterResult;
 use crate::relation::config_v2::{
     ComponentConfig, ComponentConfigLoader, SimpleComponentConfigImpl, diff, impl_loader,
 };
 use crate::relation::databricks::config::{
     DatabricksRelationMetadata, DatabricksRelationMetadataKey,
 };
+use dbt_adapter_engine::error::AdapterResult;
 use dbt_schemas::schemas::DbtModel;
 use dbt_schemas::schemas::InternalDbtNodeAttributes;
 use dbt_schemas::schemas::common::PartitionConfig;

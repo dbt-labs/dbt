@@ -1,15 +1,15 @@
 use crate::schemas::{
     CommonAttributes, NodeBaseAttributes,
-    common::Dimension,
-    dbt_column::ColumnPropertiesEntityType,
+    common::{DimensionValidityParams, default_false, semantic_layer::SemanticLayerElementConfig},
+    dbt_column::{ColumnPropertiesDimensionType, ColumnPropertiesEntityType, Granularity},
     manifest::{
         common::SourceFileMetadata,
         metric::{MeasureAggregationParameters, NonAdditiveDimension},
     },
     project::SemanticModelConfig,
     properties::metrics_properties::AggregationType,
-    semantic_layer::semantic_manifest::SemanticLayerElementConfig,
 };
+use dbt_yaml::DbtSchema;
 use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
 use std::collections::BTreeMap;
@@ -104,4 +104,25 @@ pub struct SemanticMeasure {
     pub non_additive_dimension: Option<NonAdditiveDimension>,
     pub agg_time_dimension: Option<String>,
     pub config: Option<SemanticLayerElementConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, DbtSchema, PartialEq)]
+pub struct Dimension {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub dimension_type: ColumnPropertiesDimensionType,
+    pub description: Option<String>,
+    pub label: Option<String>,
+    #[serde(default = "default_false")]
+    pub is_partition: bool,
+    pub type_params: Option<DimensionTypeParams>,
+    pub expr: Option<String>,
+    pub metadata: Option<SourceFileMetadata>,
+    pub config: Option<SemanticLayerElementConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, DbtSchema, PartialEq, Eq, Default)]
+pub struct DimensionTypeParams {
+    pub time_granularity: Option<Granularity>,
+    pub validity_params: Option<DimensionValidityParams>,
 }

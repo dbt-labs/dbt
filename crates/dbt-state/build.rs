@@ -7,6 +7,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         proto_root.join("query_cache_protobuf/query_cache/struct.proto"),
         proto_root.join("query_cache_protobuf/query_cache/services/clone_service.proto"),
         proto_root.join("query_cache_protobuf/query_cache/services/sql_service.proto"),
+        proto_root.join("query_cache_protobuf/query_cache/services/sql_analysis_service.proto"),
         proto_root.join("query_cache_protobuf/query_cache/services/execution_service.proto"),
         proto_root
             .join("query_cache_protobuf/query_cache/services/client_validation_service.proto"),

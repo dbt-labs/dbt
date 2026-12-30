@@ -12,8 +12,8 @@ also verify that full refresh replaces existing clones.
 Run the single test `adapters_databricks_clone_governed_views` using the
 record/replay commands in the crate README. Recording requires a Unity Catalog
 warehouse that supports materialized views and streaming tables, plus
-permission to create functions and policies in the test schema. The harness
-drops that schema after recording.
+permission to create functions and policies in a test schema in the `main`
+catalog. The harness drops that schema after recording.
 
 Local debug runs need the same parser/Jinja stack size as CI:
 

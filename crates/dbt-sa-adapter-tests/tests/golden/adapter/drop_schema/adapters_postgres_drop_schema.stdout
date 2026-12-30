@@ -1,0 +1,20 @@
+   dbt-oss 
+   Loading profiles.yml
+   Parsing models/c.sql
+postgres
+relation before drop_schema
+None
+drop_schema result
+None
+   Started downloading referenced relations
+  Finished [duration] downloading referenced relations
+ Rendering models/c.sql
+postgres
+relation before drop_schema
+"postgres"."adapters_postgres_drop_schema"."a"
+drop_schema result
+None
+==================== Execution Summary =====================
+Finished 'compile' successfully for target 'postgres' [duration]
+Processed: 1 model
+Summary: 1 total | 1 success

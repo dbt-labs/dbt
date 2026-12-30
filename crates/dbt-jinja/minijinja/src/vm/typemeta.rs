@@ -7,7 +7,8 @@ use crate::constants::{
     DBT_AND_ADAPTERS_NAMESPACE, DIALECT, ROOT_PACKAGE_NAME, TARGET_PACKAGE_NAME,
 };
 use crate::dispatch_object::dbt_and_adapters_namespace_for;
-use crate::types::builtins::TypeRegistry;
+use crate::types::adapter::AdapterDispatchFunction;
+use crate::types::builtins::{Reference, TypeRegistry};
 use crate::types::function::{LambdaType, UserDefinedFunctionType};
 use crate::types::list::ListType;
 use crate::types::struct_::StructType;
@@ -533,10 +534,60 @@ pub struct TypeChecker<'src> {
     in_states: Vec<TypecheckState>,
     function_registry: Arc<FunctionRegistry>,
     builtins: Arc<TypeRegistry>,
+    macro_declarations: BTreeSet<(&'src str, Span)>,
 }
 
 /// Typecheck logic implementation
 impl<'src> TypeChecker<'src> {
+    fn bind_dispatch(
+        &self,
+        mut function: TypeWithConstraint,
+        context: &BTreeMap<String, Value>,
+    ) -> TypeWithConstraint {
+        let resolved = match &function.inner {
+            Type::Object(object) => object
+                .downcast_ref::<Reference>()
+                .and_then(|reference| reference.get_type().ok())
+                .unwrap_or_else(|| function.inner.clone()),
+            _ => function.inner.clone(),
+        };
+        if let Type::Object(object) = &resolved {
+            if object.downcast_ref::<AdapterDispatchFunction>().is_some() {
+                // Builtins are shared. Dispatch state belongs to this template.
+                function.inner = Type::Object(DynObject::new(Arc::new(
+                    AdapterDispatchFunction::new(context.clone(), self.function_registry.clone()),
+                )));
+            }
+        }
+        function
+    }
+
+    /// Returns true if a `StoreLocal` binds a macro declared in this template.
+    /// The macro declaration emits `BuildMacro` and `StoreLocal` with the same
+    /// name and span.
+    fn is_macro_declaration_store(&self, name: &'src str, span: &Span) -> bool {
+        self.macro_declarations.contains(&(name, *span))
+    }
+
+    /// Collects the name and span of each `BuildMacro` in `instr`.
+    fn collect_macro_declarations(instr: &'src [Instruction<'src>]) -> BTreeSet<(&'src str, Span)> {
+        #[cfg(feature = "macros")]
+        {
+            instr
+                .iter()
+                .filter_map(|inst| match inst {
+                    Instruction::BuildMacro(name, _, _, span) => Some((*name, *span)),
+                    _ => None,
+                })
+                .collect()
+        }
+        #[cfg(not(feature = "macros"))]
+        {
+            let _ = instr;
+            BTreeSet::new()
+        }
+    }
+
     pub fn new(
         instr: &'src [Instruction<'src>],
         cfg: CFG,
@@ -550,6 +601,7 @@ impl<'src> TypeChecker<'src> {
             in_states,
             function_registry: funcsigns,
             builtins,
+            macro_declarations: Self::collect_macro_declarations(instr),
         }
     }
 
@@ -729,14 +781,11 @@ impl<'src> TypeChecker<'src> {
                         }
                     };
                     let block = self.cfg.get_block(bb_id).unwrap();
-                    let span_location = if let Some(macro_name) = &block.current_macro {
-                        if *name == macro_name {
-                            None
-                        } else {
-                            Some(*span)
-                        }
-                    } else {
-                        None
+                    let span_location = match &block.current_macro {
+                        Some(macro_name) if *name == macro_name => None,
+                        Some(_) => Some(*span),
+                        None if self.is_macro_declaration_store(name, span) => None,
+                        None => Some(*span),
                     };
                     typestate.locals.insert(
                         (*name).to_string(),
@@ -801,9 +850,10 @@ impl<'src> TypeChecker<'src> {
                             ))
                         }
                     };
+                    let attribute = value_type.get_attribute(name, listener.clone())?;
                     typestate
                         .stack
-                        .push(value_type.get_attribute(name, listener.clone())?);
+                        .push(self.bind_dispatch(attribute, &typecheck_resolved_context));
                 }
 
                 Instruction::SetAttr(_name, _span) => {
@@ -1791,6 +1841,7 @@ impl<'src> TypeChecker<'src> {
                         }
 
                         let function = self_type.get_attribute(name, listener.clone())?;
+                        let function = self.bind_dispatch(function, &typecheck_resolved_context);
 
                         if function.is_any() {
                             typestate.stack.push(function);
@@ -2012,15 +2063,12 @@ impl<'src> TypeChecker<'src> {
                     // TYPECHECK: NO
                     // Nothing to do with the stack
                 }
-                Instruction::JinjaLayoutEvent(_kind, span) => {
-                    // TYPECHECK: NO
-                    listener.set_span(span);
-                }
-                Instruction::JinjaLayoutEventIfLoopDidNotIterate(_kind, span) => {
-                    // TYPECHECK: NO
-                    listener.set_span(span);
-                }
-                Instruction::JinjaLayoutLoopIterationStart(span) => {
+                Instruction::JinjaLayoutEvent(_, span)
+                | Instruction::JinjaLayoutEventIfLoopDidNotIterate(_, span)
+                | Instruction::JinjaLayoutLoopIterationStart(span)
+                | Instruction::JinjaLayoutLoopElseStart(_, span)
+                | Instruction::JinjaLayoutLoopRecursionStart(span)
+                | Instruction::JinjaLayoutLoopRecursionSkippedEnd(span) => {
                     // TYPECHECK: NO
                     listener.set_span(span);
                 }

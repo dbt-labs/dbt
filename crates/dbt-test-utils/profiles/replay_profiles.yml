@@ -30,7 +30,15 @@ fusion_tests:
       host: 'dummy_hostname'
       http_path: 'dummy_path'
       token: 'dummy_token'
-      database: 'main'
+      database: 'e2e'
+      schema: "fusion_tests_schema"
+    postgres:
+      type: postgres
+      host: 'dummy_hostname'
+      port: 5432
+      user: 'dummy_username'
+      password: 'dummy_password'
+      database: 'postgres'
       schema: "fusion_tests_schema"
     redshift:
       type: redshift

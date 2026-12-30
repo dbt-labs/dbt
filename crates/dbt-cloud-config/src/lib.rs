@@ -5,9 +5,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub use dbt_schemas::schemas::{DbtCloudConfig, DbtCloudContext, DbtCloudProject};
+use dbt_schemas_core::dbt_cloud::{DbtCloudConfig, DbtCloudProject};
 pub use resolve::{
-    CloudCredentials, ResolvedCloudConfig, detect_unlinked_project, resolve_cloud_config,
+    detect_unlinked_project, resolve_cloud_config, resolve_cloud_config_with_env_reader,
 };
 
 /// Test-only env var honored by [`get_cloud_project_path`] in debug builds.

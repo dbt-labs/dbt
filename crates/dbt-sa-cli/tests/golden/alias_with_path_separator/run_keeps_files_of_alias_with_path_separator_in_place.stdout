@@ -1,0 +1,31 @@
+   dbt-oss 
+   Loading profiles.yml
+   Parsing models/a_separator_ephemeral.sql
+   Parsing models/other_separator_table.sql
+   Parsing models/plain_ephemeral.sql
+   Parsing models/reads_plain_ephemeral.sql
+   Parsing models/reads_separator_table.sql
+   Parsing models/separator_table.sql
+   Parsing models/z_separator_ephemeral.sql
+ Rendering models/z_separator_ephemeral.sql
+   Running models/z_separator_ephemeral.sql
+ Rendering models/separator_table.sql
+   Running models/separator_table.sql
+ Succeeded model main.nested/renamed_table (table) [1 of 4 in duration, 1 row]
+ Rendering models/reads_separator_table.sql
+   Running models/reads_separator_table.sql
+ Succeeded model main.reads_separator_table (table) [2 of 4 in duration, 1 row]
+ Rendering models/plain_ephemeral.sql
+   Running models/plain_ephemeral.sql
+ Rendering models/reads_plain_ephemeral.sql
+   Running models/reads_plain_ephemeral.sql
+ Succeeded model main.reads_plain_ephemeral (table) [3 of 4 in duration, 1 row]
+ Rendering models/other_separator_table.sql
+   Running models/other_separator_table.sql
+ Succeeded model main.other/renamed_table (table) [4 of 4 in duration, 1 row]
+ Rendering models/a_separator_ephemeral.sql
+   Running models/a_separator_ephemeral.sql
+==================== Execution Summary =====================
+Finished 'run' successfully for target 'duckdb_mem' [duration]
+Processed: 7 models
+Summary: 7 total | 4 success | 3 no-op

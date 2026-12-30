@@ -1,53 +1,10 @@
-use std::fmt::Debug;
-
 use dbt_frontend_common::Dialect;
 use dbt_sql_utils::{is_empty_or_comment_only, sql_split_statements};
 
 use crate::AdapterType;
+pub use dbt_adapter_engine::stmt_splitter::StmtSplitter;
 
-/// Trait for SQL statement splitting functionality
-pub trait StmtSplitter: Send + Sync + Debug {
-    /// Split a SQL string into individual statements
-    ///
-    /// The implementation should:
-    /// - Split the SQL into individual statements based on delimiters
-    /// - Handle dialect-specific syntax correctly
-    /// - Return subslices of `sql` with the delimiters and the surrounding
-    ///   whitespace of the input removed.
-    fn split<'i>(&self, sql: &'i str, adapter_type: AdapterType) -> Vec<&'i str>;
-
-    /// Determine if a SQL string is either empty or only contains a comment
-    fn is_empty(&self, sql: &str, adapter_type: AdapterType) -> bool;
-
-    /// Drop the trailing statement terminator from a rendered node body so it
-    /// can be spliced into a wrapping query.
-    ///
-    /// `sql` is returned untouched unless it holds exactly one non-empty
-    /// statement: multi-statement bodies keep their terminators, and so do
-    /// bodies that are entirely empty or comment-only.
-    fn strip_trailing_statement_terminator<'i>(
-        &self,
-        sql: &'i str,
-        adapter_type: AdapterType,
-    ) -> &'i str {
-        // Skip splitting, which dominates the cost of this call.
-        if !sql.contains(';') {
-            return sql;
-        }
-
-        let mut statements = self
-            .split(sql, adapter_type)
-            .into_iter()
-            .filter(|stmt| !self.is_empty(stmt, adapter_type));
-
-        match (statements.next(), statements.next()) {
-            // Rewrite only when a terminator was actually dropped, so a body
-            // without one keeps its original whitespace byte for byte.
-            (Some(only), None) if only != sql.trim() => only,
-            _ => sql,
-        }
-    }
-}
+mod clickhouse;
 
 #[derive(Debug)]
 pub struct DefaultStmtSplitter;
@@ -67,14 +24,8 @@ impl StmtSplitter for DefaultStmtSplitter {
             // falls back to Postgresql at the moment
             Salesforce => Dialect::Postgresql,
             // `LakeCompute` defines no dialect of its own, so it falls back to DuckDB's
-            DuckDB | LakeCompute => Dialect::Duckdb,
-            // ClickHouse string literals use backslash escapes (\', \\, \xNN),
-            // which the Trino fallback lexer cannot tokenize — everything from
-            // the escape on is then passed through unsplit. The Databricks
-            // (Hive-style) lexer shares ClickHouse's string and backtick lexis.
-            // Local to splitting on purpose: dialect_of() also feeds SQL
-            // analysis, where ClickHouse stays unsupported.
-            ClickHouse => Dialect::Databricks,
+            DuckDB | LakeCompute | MotherDuck => Dialect::Duckdb,
+            ClickHouse => return clickhouse::split_statements(sql),
             Trino => Dialect::Trino,
             _ => Dialect::Trino,
         };
@@ -92,8 +43,7 @@ impl StmtSplitter for DefaultStmtSplitter {
             Bigquery => by_dialect(Dialect::Bigquery),
             Databricks | Spark => by_dialect(Dialect::Databricks),
             Redshift => by_dialect(Dialect::Redshift),
-            // ClickHouse routes to Databricks for the same reason as split()
-            ClickHouse => by_dialect(Dialect::Databricks),
+            ClickHouse => clickhouse::is_empty_or_comment_only(sql),
             // fallback to the Trino lexer for unsupported lexer dialects
             _ => by_dialect(Dialect::Trino),
         }
@@ -201,6 +151,35 @@ mod tests {
         );
     }
 
+    /// A `;` must not split a statement, and a `'` must not merge the next one,
+    /// when both sit inside a DuckDB dollar quote.
+    #[test]
+    fn test_split_duckdb_dollar_quoted_strings() {
+        let sql = "comment on column t.c is $dbt_comment_literal_block$it's a; test$dbt_comment_literal_block$; select 2";
+        let expected = vec![
+            "comment on column t.c is $dbt_comment_literal_block$it's a; test$dbt_comment_literal_block$",
+            " select 2",
+        ];
+        // LakeCompute uses the DuckDB dialect. Postgres and Salesforce use
+        // Dialect::Postgresql, which splits with the Redshift lexer.
+        for adapter in [
+            AdapterType::DuckDB,
+            AdapterType::LakeCompute,
+            AdapterType::Postgres,
+            AdapterType::Salesforce,
+        ] {
+            assert_eq!(split(sql, adapter), expected, "{adapter:?}");
+        }
+        assert_eq!(
+            split("select $$it's a; test$$; select 2", AdapterType::DuckDB),
+            vec!["select $$it's a; test$$", " select 2"]
+        );
+        assert_eq!(
+            split("select '$a$x$a$'; select 2", AdapterType::DuckDB),
+            vec!["select '$a$x$a$'", " select 2"]
+        );
+    }
+
     #[test]
     fn test_split_semicolon_in_line_comment() {
         for d in REPRESENTATIVE_DIALECTS {
@@ -288,7 +267,6 @@ mod tests {
 
     #[test]
     fn test_split_clickhouse_backslash_escaped_strings() {
-        // the Trino fallback lexer cannot split these correctly
         assert_eq!(
             split(
                 r#"select 'don\'t; drop'; select '\x3F', 'a\\'; select 2"#,
@@ -301,6 +279,14 @@ mod tests {
             ]
         );
         assert!(!is_empty(r#"select 'don\'t'"#, AdapterType::ClickHouse));
+    }
+
+    #[test]
+    fn test_split_clickhouse_dollar_quoted_strings() {
+        assert_eq!(
+            split("select $tag$a;b$tag$; select 2", AdapterType::ClickHouse),
+            vec!["select $tag$a;b$tag$", " select 2"]
+        );
     }
 
     #[test]

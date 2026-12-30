@@ -1,0 +1,25 @@
+'25986642':
+- sequence: 0
+  type: execute
+  sql: create schema if not exists "adapters_postgres_seed_empty"
+seed.seed_empty.users:
+- sequence: 0
+  type: execute
+  sql: |-
+    select 'table' as type
+    from pg_tables
+    where schemaname = 'adapters_postgres_seed_empty'
+    and tablename = 'users'
+    union all
+    select 'view' as type
+    from pg_views
+    where schemaname = 'adapters_postgres_seed_empty'
+    and viewname = 'users'
+    union all
+    select 'materialized_view' as type
+    from pg_matviews
+    where schemaname = 'adapters_postgres_seed_empty'
+    and matviewname = 'users'
+- sequence: 1
+  type: execute
+  sql: create table "postgres"."adapters_postgres_seed_empty"."users" ("id" bigint,"first_name" character varying,"last_name" character varying,"salary" double precision,"is_teacher" boolean)

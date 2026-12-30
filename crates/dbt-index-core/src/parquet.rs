@@ -1108,6 +1108,12 @@ impl IndexWriter {
                     &mut changed,
                 );
                 set_if_changed(r, "grain_tested", str_array(&c.grain_tested), &mut changed);
+                set_if_changed(
+                    r,
+                    "grain_inferred",
+                    str_array(&c.grain_inferred),
+                    &mut changed,
+                );
                 set_if_changed(r, "classifiers", str_array(&c.classifiers), &mut changed);
                 set_if_changed(r, "table_role", opt_str(&c.table_role), &mut changed);
                 if changed {
@@ -2361,6 +2367,7 @@ define_row! {
 /// Get schema for a given table name.
 pub fn schema_for(table: &str) -> SchemaRef {
     match table {
+        "render_traces" => Arc::new(Schema::new(dbt_metadata_parquet::render_traces::fields())),
         "generation" => schema_generation(),
         "project" => schema_project(),
         "packages" => schema_packages(),

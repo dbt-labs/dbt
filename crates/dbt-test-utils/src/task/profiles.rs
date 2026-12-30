@@ -56,12 +56,16 @@ fn override_with(original: &mut DbConfig, override_: DbConfig) {
         (DbConfig::Bigquery(self_bigquery), DbConfig::Bigquery(other_bigquery)) => {
             self_bigquery.merge(*other_bigquery);
         }
+        (DbConfig::Databricks(self_databricks), DbConfig::Databricks(other_databricks)) => {
+            // Apply the fixture catalog while retaining the base connection settings.
+            self_databricks.database = other_databricks.database;
+        }
         (DbConfig::DuckDB(self_duckdb), DbConfig::DuckDB(other_duckdb)) => {
             *self_duckdb = other_duckdb;
         }
         (DbConfig::Redshift(self_redshift), DbConfig::Redshift(other_redshift)) => {
             self_redshift.merge(*other_redshift);
         }
-        _ => unimplemented!("database config override for non-BigQuery/DuckDB/Redshift adapters"),
+        _ => unimplemented!("database config override for this adapter"),
     }
 }

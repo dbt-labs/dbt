@@ -13,8 +13,11 @@ version.workspace = true
 workspace = true
 
 [dependencies]
-dbt-antlr4 = { workspace = true }
+dbt-antlr-runtime = { workspace = true }
 dbt-fusion-workspace-hack = { version = "0.1" }
+
+[build-dependencies]
+dbt-antlr-codegen = { workspace = true }
 
 [lib]
 doctest = false

@@ -5,14 +5,15 @@ use super::{
     task_seq::CommandFn,
     utils::{
         maybe_normalize_schema_name, maybe_normalize_slashes, maybe_normalize_time,
-        normalize_inline_sql_files, normalize_node_index, normalize_os_error_messages,
-        normalize_replay_paths, normalize_thread_ids, normalize_version,
+        normalize_databricks_search_path, normalize_inline_sql_files, normalize_node_index,
+        normalize_os_error_messages, normalize_replay_paths, normalize_thread_ids,
+        normalize_version,
     },
 };
 use futures::FutureExt as _;
 use itertools::Itertools;
-use once_cell::sync::Lazy;
 use regex::Regex;
+use std::sync::LazyLock;
 use std::{
     env,
     fs::File,
@@ -34,8 +35,8 @@ pub(super) type TextualPatch = String;
 pub type OutputNormalizer = fn(String) -> String;
 
 // Snowflake prompt for our REPL
-static SNOWFLAKE_PROMPT: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^\d+\(snowflake\[local\].*").unwrap());
+static SNOWFLAKE_PROMPT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\d+\(snowflake\[local\].*").unwrap());
 
 fn postprocess_actual(content: String, sort_output: bool) -> String {
     let res = [
@@ -48,6 +49,7 @@ fn postprocess_actual(content: String, sort_output: bool) -> String {
         normalize_thread_ids,
         normalize_replay_paths,
         normalize_os_error_messages,
+        normalize_databricks_search_path,
     ]
     .iter()
     .fold(content, |acc, transform| transform(acc));
@@ -74,6 +76,7 @@ fn postprocess_golden(content: String, sort_output: bool) -> String {
         normalize_thread_ids,
         normalize_replay_paths,
         normalize_os_error_messages,
+        normalize_databricks_search_path,
     ]
     .iter()
     .fold(content, |acc, transform| transform(acc));
@@ -140,12 +143,12 @@ pub fn diff_goldie<P: Fn(String) -> String>(
         .to_string_lossy()
         .to_string();
 
-    let patch = diffy::DiffOptions::new()
-        .set_original_filename(original_filename)
-        .set_modified_filename(modified_filename)
-        .create_patch(&golden, &actual);
+    let patch = similar::TextDiff::from_lines(golden.as_str(), actual.as_str())
+        .unified_diff()
+        .header(&original_filename, &modified_filename)
+        .to_string();
 
-    Some(patch.to_string())
+    Some(patch)
 }
 
 pub struct CompareEnv {
@@ -432,6 +435,22 @@ mod tests {
     fn test_filter_repl_prompt() {
         let lines = filter_lines_internal("abc \n0(snowflake[local])> \n 123".to_string(), true);
         assert_eq!("abc\n\n 123", lines);
+    }
+
+    #[test]
+    fn test_databricks_search_path_order_is_not_compared() {
+        let error = |schemas: &str| format!("cannot be found.\nSearch path: [{schemas}].\nnext");
+        let golden = error("`system`.`session`, `system`.`builtin`, `e2e`.`s`");
+        let reordered = error("`system`.`builtin`, `system`.`session`, `e2e`.`s`");
+        let other_schema = error("`system`.`session`, `system`.`builtin`, `e2e`.`other`");
+
+        let golden = postprocess_golden(golden, false);
+        assert_eq!(
+            golden,
+            error("`e2e`.`s`, `system`.`builtin`, `system`.`session`")
+        );
+        assert_eq!(postprocess_actual(reordered, false), golden);
+        assert_ne!(postprocess_actual(other_schema, false), golden);
     }
 
     #[test]

@@ -3,6 +3,7 @@ use dbt_adapter_core::AdapterType;
 use dbt_adbc as adbc;
 use dbt_agate::AgateTable;
 use dbt_common::stats::ExecutionMetrics;
+use dbt_telemetry::{AdapterResponseValue, NodeAdapterResponse, adapter_response_value};
 use minijinja::listener::RenderingEventListener;
 use minijinja::value::{Enumerator, Object, ValueMap};
 use minijinja::{State, Value};
@@ -13,8 +14,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::engine::AdapterEngine;
-use crate::record_batch::{RecordBatchExt, SNOWFLAKE_DML_COLUMNS, SchemaExt};
+use crate::record_batch::{
+    SNOWFLAKE_DML_STATS, SNOWFLAKE_ROWS_DELETED, SNOWFLAKE_ROWS_DUPLICATES,
+    SNOWFLAKE_ROWS_INSERTED, SNOWFLAKE_ROWS_UPDATED,
+};
 use crate::value::none_value;
+use dbt_adapter_engine::record_batch::RecordBatchExt;
 
 const KEY_MESSAGE: &str = "message";
 const KEY_MESSAGE_ALIAS: &str = "_message";
@@ -32,6 +37,15 @@ const KEY_JOB_ID: &str = "job_id";
 /// a status/row-count summary) so callers can detect "was there a warning"
 /// without parsing prose.
 const KEY_WARNING: &str = "warning";
+
+/// Keys of the response that telemetry sends in `NodeAdapterResponse.extra`, for internal
+/// metrics. Every other key stays in the response but is not sent.
+const TELEMETRY_EXTRA_KEYS: &[&str] = &[
+    SNOWFLAKE_ROWS_INSERTED.key,
+    SNOWFLAKE_ROWS_UPDATED.key,
+    SNOWFLAKE_ROWS_DELETED.key,
+    SNOWFLAKE_ROWS_DUPLICATES.key,
+];
 
 const KNOWN_KEYS: &[&str] = &[KEY_MESSAGE, KEY_CODE, KEY_ROWS_AFFECTED, KEY_QUERY_ID];
 
@@ -139,17 +153,71 @@ impl AdapterResponse {
         }
     }
 
+    /// The response with its execution metrics replaced, e.g. by totals over microbatch batches.
+    pub fn with_execution_metrics(mut self, metrics: &ExecutionMetrics) -> Self {
+        for (key, value) in [
+            (KEY_ROWS_AFFECTED, metrics.rows_affected),
+            (KEY_BYTES_PROCESSED, metrics.bytes_processed),
+            (KEY_BYTES_BILLED, metrics.bytes_billed),
+            (KEY_SLOT_MS, metrics.slot_ms),
+        ] {
+            match value {
+                Some(value) => {
+                    self.0.insert(Value::from(key), Value::from(value));
+                }
+                None => {
+                    self.0.shift_remove(&Value::from(key));
+                }
+            }
+        }
+        self
+    }
+
+    /// The response in its telemetry form.
+    ///
+    /// `query_id` and `code` become typed fields when they are strings; an empty `code` is
+    /// left unset. BigQuery's job metrics become typed fields too. `extra` gets only the keys
+    /// in `TELEMETRY_EXTRA_KEYS`. Everything else, including the row count and the free-text
+    /// messages, is left out.
+    pub fn to_telemetry(&self) -> NodeAdapterResponse {
+        let mut telemetry = NodeAdapterResponse::default();
+        for (key, value) in &self.0 {
+            let Some(key) = key.as_str() else {
+                continue;
+            };
+            match key {
+                KEY_QUERY_ID => telemetry.query_id = value.as_str().map(str::to_string),
+                KEY_BYTES_PROCESSED => telemetry.bytes_processed = value.as_i64(),
+                KEY_BYTES_BILLED => telemetry.bytes_billed = value.as_i64(),
+                KEY_SLOT_MS => telemetry.slot_ms = value.as_i64(),
+                // The default response carries an empty `code`: no code was reported.
+                KEY_CODE => {
+                    telemetry.code = value
+                        .as_str()
+                        .filter(|code| !code.is_empty())
+                        .map(str::to_string)
+                }
+                _ if TELEMETRY_EXTRA_KEYS.contains(&key) => {
+                    if let Some(value) = telemetry_extra_value(value) {
+                        telemetry.extra.insert(key.to_string(), value);
+                    }
+                }
+                _ => {}
+            }
+        }
+        telemetry
+    }
+
     /// Build the response for an executed statement from its result batch.
     ///
     /// Uses schema metadata to build adapter-specific fields.
     pub fn from_record_batch(batch: &RecordBatch, adapter_type: AdapterType) -> Self {
         let (code, known_rows) = code_and_rows(adapter_type, batch);
-        // Messages render an unreported count as 0, as dbt Core's do.
-        let rows = known_rows.unwrap_or(0);
 
         let message = match adapter_type {
             AdapterType::Bigquery => {
                 use adbc::bigquery::schema_metadata::*;
+                let rows = known_rows.unwrap_or(0);
                 let bytes_processed = batch
                     .meta_i64(QUERY_TOTAL_BYTES_PROCESSED)
                     .or_else(|| batch.meta_i64(JOB_TOTAL_BYTES_PROCESSED));
@@ -168,7 +236,10 @@ impl AdapterResponse {
                     })
                     .unwrap_or_else(|| format!("{code} ({} rows)", format_rows_number(rows),))
             }
-            _ => format!("{code} {rows}"),
+            _ => match known_rows {
+                Some(rows) => format!("{code} {rows}"),
+                None => code.clone(),
+            },
         };
 
         let mut response = Self::new().with_message(message).with_code(code);
@@ -176,7 +247,7 @@ impl AdapterResponse {
             response = response.with_rows_affected(rows);
         }
 
-        let query_id = query_id_from_record_batch(batch, adapter_type);
+        let query_id = batch.query_id(adapter_type);
         if let Some(query_id) = query_id {
             response = response.with_query_id(query_id);
         }
@@ -190,8 +261,14 @@ impl AdapterResponse {
         }
 
         // Add adapter-specific fields to the AdapterResponse
-        #[expect(clippy::single_match)]
         match adapter_type {
+            AdapterType::Snowflake => {
+                if let Some(counts) = snowflake_dml_counts(batch) {
+                    for (stat, count) in SNOWFLAKE_DML_STATS.iter().zip(counts) {
+                        response = response.with(stat.key, count);
+                    }
+                }
+            }
             AdapterType::Bigquery => {
                 use adbc::bigquery::schema_metadata::*;
 
@@ -244,35 +321,30 @@ impl AdapterResponse {
     }
 }
 
-pub(crate) fn query_id_from_record_batch(
-    batch: &RecordBatch,
-    adapter_type: AdapterType,
-) -> Option<String> {
-    match adapter_type {
-        AdapterType::Snowflake => batch.meta_string(adbc::snowflake::schema_metadata::QUERY_ID),
-        AdapterType::Bigquery => batch.meta_string(adbc::bigquery::schema_metadata::QUERY_ID),
-        AdapterType::Databricks => batch.meta_string(adbc::databricks::schema_metadata::QUERY_ID),
-        AdapterType::LakeCompute => {
-            batch.meta_string(adbc::lake_compute::schema_metadata::QUERY_ID)
-        }
-        _ => None,
+/// Rows the statement touched. An empty result without DML columns (CTAS, views) reports no
+/// count, so the count stays unknown instead of becoming a made-up 0.
+fn rows_affected(batch: &RecordBatch, adapter_type: AdapterType) -> Option<i64> {
+    if let Some(rows) = batch.meta_i64(crate::record_batch::ROWS_AFFECTED_META) {
+        return Some(rows);
     }
+    if adapter_type == AdapterType::Snowflake
+        && let Some([inserted, updated, deleted, _]) = snowflake_dml_counts(batch)
+    {
+        return Some(inserted + updated + deleted);
+    }
+    (batch.num_rows() > 0).then(|| batch.num_rows() as i64)
 }
 
-fn rows_affected(batch: &RecordBatch, adapter_type: AdapterType) -> i64 {
-    if let Some(rows) = batch.meta_i64(crate::record_batch::ROWS_AFFECTED_META) {
-        return rows;
-    }
-    if batch.num_rows() == 0 {
-        return 0;
-    }
-    if batch.schema().has_dml_columns(adapter_type) {
-        return SNOWFLAKE_DML_COLUMNS
-            .iter()
-            .filter_map(|col| batch.named_value_as_i64(col))
-            .sum();
-    }
-    batch.num_rows() as i64
+fn snowflake_dml_counts(batch: &RecordBatch) -> Option<[i64; 4]> {
+    let counts = SNOWFLAKE_DML_STATS.each_ref().map(|stat| {
+        batch
+            .named_value_as_i64(stat.column)
+            .or_else(|| batch.meta_i64(stat.metadata_key))
+    });
+    counts
+        .iter()
+        .any(Option::is_some)
+        .then(|| counts.map(|count| count.unwrap_or(0)))
 }
 
 /// How to describe the statement the warehouse ran, and how many rows it touched.
@@ -285,12 +357,7 @@ fn code_and_rows(adapter_type: AdapterType, batch: &RecordBatch) -> (String, Opt
     let schema = batch.schema();
     let metadata = schema.metadata();
     let batch_rows = batch.num_rows() as i64;
-    let fallback = || {
-        (
-            "SUCCESS".to_string(),
-            Some(rows_affected(batch, adapter_type)),
-        )
-    };
+    let fallback = || ("SUCCESS".to_string(), rows_affected(batch, adapter_type));
 
     match adapter_type {
         AdapterType::Bigquery => {
@@ -332,6 +399,18 @@ fn format_bytes(num_bytes: i64) -> String {
         num_bytes /= 1024.0;
     }
     format!("{num_bytes:.1} PiB")
+}
+
+/// Typed form of an allowlisted value, which adapters report as an integer. Any other
+/// value is skipped rather than sent in a shape consumers do not expect.
+fn telemetry_extra_value(value: &Value) -> Option<AdapterResponseValue> {
+    if !value.is_integer() {
+        return None;
+    }
+    let int = i64::try_from(value.clone()).ok()?;
+    Some(AdapterResponseValue {
+        value: Some(adapter_response_value::Value::Int(int)),
+    })
 }
 
 fn format_rows_number(rows_number: i64) -> String {
@@ -530,6 +609,70 @@ mod from_record_batch_tests {
     }
 
     #[test]
+    fn test_snowflake_dml_reports_per_kind_counts() {
+        let response =
+            AdapterResponse::from_record_batch(&dml_batch(100, 50, 10), AdapterType::Snowflake);
+        let json = json(&response);
+        assert_eq!(json["rows_inserted"], 100);
+        assert_eq!(json["rows_updated"], 50);
+        assert_eq!(json["rows_deleted"], 10);
+        assert_eq!(json["rows_duplicates"], 0);
+    }
+
+    #[test]
+    fn test_snowflake_update_reports_multi_joined_rows_as_duplicates() {
+        let batch = batch(
+            vec![
+                int_column("number of rows updated", vec![Some(7)]),
+                int_column("number of multi-joined rows updated", vec![Some(2)]),
+            ],
+            &[],
+        );
+        let response = AdapterResponse::from_record_batch(&batch, AdapterType::Snowflake);
+        let json = json(&response);
+        assert_eq!(json["rows_inserted"], 0);
+        assert_eq!(json["rows_updated"], 7);
+        assert_eq!(json["rows_duplicates"], 2);
+    }
+
+    #[test]
+    fn test_snowflake_ctas_reads_counts_from_driver_metadata() {
+        use adbc::snowflake::schema_metadata::NUM_ROWS_INSERTED;
+        let status = batch(
+            vec![(
+                "status",
+                Arc::new(arrow::array::StringArray::from(vec![
+                    "Table T successfully created.",
+                ])) as ArrayRef,
+            )],
+            &[(NUM_ROWS_INSERTED, "42")],
+        );
+        let response = AdapterResponse::from_record_batch(&status, AdapterType::Snowflake);
+        assert_eq!(response.known_rows_affected(), Some(42));
+        let json = json(&response);
+        assert_eq!(json["rows_inserted"], 42);
+        assert_eq!(json["rows_updated"], 0);
+    }
+
+    #[test]
+    fn test_snowflake_result_columns_win_over_driver_metadata() {
+        use adbc::snowflake::schema_metadata::NUM_ROWS_INSERTED;
+        let columns = batch(
+            vec![int_column("number of rows inserted", vec![Some(5)])],
+            &[(NUM_ROWS_INSERTED, "999")],
+        );
+        let response = AdapterResponse::from_record_batch(&columns, AdapterType::Snowflake);
+        assert_eq!(response.known_rows_affected(), Some(5));
+    }
+
+    #[test]
+    fn test_snowflake_non_dml_has_no_per_kind_counts() {
+        let response =
+            AdapterResponse::from_record_batch(&select_batch(3, &[]), AdapterType::Snowflake);
+        assert!(json(&response).get("rows_inserted").is_none());
+    }
+
+    #[test]
     fn test_snowflake_merge_decimal128_high_precision() {
         let decimal = |value: i128| {
             Arc::new(
@@ -575,11 +718,21 @@ mod from_record_batch_tests {
     }
 
     #[test]
+    fn test_empty_result_without_dml_columns_has_unknown_rows() {
+        let batch = RecordBatch::new_empty(Arc::new(Schema::empty()));
+        for adapter_type in [AdapterType::Snowflake, AdapterType::DuckDB] {
+            let response = AdapterResponse::from_record_batch(&batch, adapter_type);
+            assert_eq!(response.known_rows_affected(), None);
+            assert_eq!(response.message(), "SUCCESS");
+        }
+    }
+
+    #[test]
     fn test_empty_batch_reports_no_rows() {
         let batch = RecordBatch::new_empty(dml_batch(1, 1, 1).schema());
         let response = AdapterResponse::from_record_batch(&batch, AdapterType::Snowflake);
-        assert_eq!(response.known_rows_affected(), Some(0));
-        assert_eq!(response.message(), "SUCCESS 0");
+        assert_eq!(response.known_rows_affected(), None);
+        assert_eq!(response.message(), "SUCCESS");
     }
 
     #[test]
@@ -627,12 +780,16 @@ mod from_record_batch_tests {
             ("SNOWFLAKE_QUERY_ID", "snowflake-id"),
             ("BIGQUERY:query_id", "bigquery-id"),
             ("DATABRICKS_QUERY_ID", "databricks-id"),
+            ("LAKE_COMPUTE_QUERY_ID", "lake-compute-id"),
+            ("CLICKHOUSE_QUERY_ID", "clickhouse-id"),
         ];
         let batch = select_batch(1, &metadata);
         for (adapter_type, expected) in [
             (AdapterType::Snowflake, Some("snowflake-id")),
             (AdapterType::Bigquery, Some("bigquery-id")),
             (AdapterType::Databricks, Some("databricks-id")),
+            (AdapterType::LakeCompute, Some("lake-compute-id")),
+            (AdapterType::ClickHouse, Some("clickhouse-id")),
             (AdapterType::Postgres, None),
         ] {
             let response = AdapterResponse::from_record_batch(&batch, adapter_type);
@@ -793,6 +950,100 @@ mod from_record_batch_tests {
         assert_eq!(format_bytes(2048 * 1024_i64.pow(5)), "2048.0 PiB");
     }
 
+    fn telemetry_extra_keys(response: &AdapterResponse) -> Vec<String> {
+        response.to_telemetry().extra.into_keys().collect()
+    }
+
+    #[test]
+    fn test_bigquery_telemetry_has_typed_job_metrics_and_no_extra() {
+        let response = bigquery(
+            2,
+            &[
+                ("BIGQUERY:query_id", "job-abc"),
+                ("BIGQUERY:Statistics:Query:StatementType", "SELECT"),
+                ("BIGQUERY:Statistics:Query:TotalBytesProcessed", "1536"),
+                ("BIGQUERY:Statistics:Query:TotalBytesBilled", "10485760"),
+                ("BIGQUERY:Statistics:Query:SlotMillis", "7167"),
+            ],
+        );
+
+        // `job_id` is in the response, and is not sent.
+        assert_eq!(json(&response)["job_id"], "job-abc");
+        assert_eq!(
+            response.to_telemetry(),
+            NodeAdapterResponse {
+                query_id: Some("job-abc".to_string()),
+                code: Some("SELECT".to_string()),
+                bytes_processed: Some(1536),
+                bytes_billed: Some(10485760),
+                slot_ms: Some(7167),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn test_with_execution_metrics_replaces_the_telemetry_metrics() {
+        let response = bigquery(
+            2,
+            &[
+                ("BIGQUERY:Statistics:Query:StatementType", "SELECT"),
+                ("BIGQUERY:Statistics:Query:TotalBytesProcessed", "1536"),
+                ("BIGQUERY:Statistics:Query:TotalBytesBilled", "10485760"),
+                ("BIGQUERY:Statistics:Query:SlotMillis", "7167"),
+            ],
+        );
+        let totals = ExecutionMetrics {
+            rows_affected: Some(5),
+            bytes_processed: Some(3072),
+            bytes_billed: None,
+            slot_ms: Some(9000),
+        };
+
+        let response = response.with_execution_metrics(&totals);
+
+        assert_eq!(response.execution_metrics(), totals);
+        let telemetry = response.to_telemetry();
+        assert_eq!(telemetry.code.as_deref(), Some("SELECT"));
+        assert_eq!(
+            (
+                telemetry.bytes_processed,
+                telemetry.bytes_billed,
+                telemetry.slot_ms
+            ),
+            (Some(3072), None, Some(9000))
+        );
+    }
+
+    #[test]
+    fn test_snowflake_telemetry_extra_is_empty() {
+        let batch = select_batch(1, &[("SNOWFLAKE_QUERY_ID", "snowflake-id")]);
+        let response = AdapterResponse::from_record_batch(&batch, AdapterType::Snowflake);
+        assert_eq!(telemetry_extra_keys(&response), Vec::<String>::new());
+    }
+
+    #[test]
+    fn test_databricks_telemetry_extra_is_empty() {
+        let batch = select_batch(1, &[("DATABRICKS_QUERY_ID", "databricks-id")]);
+        let response = AdapterResponse::from_record_batch(&batch, AdapterType::Databricks);
+        assert_eq!(telemetry_extra_keys(&response), Vec::<String>::new());
+    }
+
+    #[test]
+    fn test_lake_compute_telemetry_extra_is_empty() {
+        let batch = select_batch(
+            1,
+            &[(
+                adbc::lake_compute::schema_metadata::WARNINGS,
+                "export limit exceeded",
+            )],
+        );
+        let response = AdapterResponse::from_record_batch(&batch, AdapterType::LakeCompute);
+        // The warning is in the response, and is not sent.
+        assert!(response.warning().is_some());
+        assert_eq!(telemetry_extra_keys(&response), Vec::<String>::new());
+    }
+
     #[test]
     fn test_format_rows_number() {
         assert_eq!(format_rows_number(0), "0.0");
@@ -925,6 +1176,63 @@ mod tests {
             sample_response(),
             "{{ obj | tojson }}",
             r#"{"_message": "SUCCESS 42", "code": "SUCCESS", "foo": "bar", "message": "SUCCESS 42", "query_id": "01c2f954-abc", "rows_affected": 42}"#,
+        );
+    }
+}
+
+#[cfg(test)]
+mod to_telemetry_tests {
+    use super::*;
+
+    #[test]
+    fn query_id_and_code_are_typed_and_the_row_count_and_messages_are_left_out() {
+        let telemetry = AdapterResponse::new()
+            .with_message("SUCCESS 5")
+            .with_code("SUCCESS")
+            .with_rows_affected(5)
+            .with_query_id("01-abc")
+            .to_telemetry();
+
+        assert_eq!(
+            telemetry,
+            NodeAdapterResponse {
+                query_id: Some("01-abc".to_string()),
+                code: Some("SUCCESS".to_string()),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn snowflake_dml_counts_are_sent_as_integers() {
+        let mut telemetry = AdapterResponse::new()
+            .with("rows_inserted", 3_i64)
+            .with("rows_updated", 2_i64)
+            .with("rows_deleted", 0_i64)
+            .with("rows_duplicates", 1_i64)
+            .to_telemetry()
+            .extra;
+
+        for (key, expected) in [
+            ("rows_inserted", 3),
+            ("rows_updated", 2),
+            ("rows_deleted", 0),
+            ("rows_duplicates", 1),
+        ] {
+            assert_eq!(
+                telemetry.remove(key).and_then(|value| value.value),
+                Some(adapter_response_value::Value::Int(expected)),
+                "{key}"
+            );
+        }
+        assert!(telemetry.is_empty(), "{telemetry:?}");
+    }
+
+    #[test]
+    fn default_response_reports_no_code_or_query_id() {
+        assert_eq!(
+            AdapterResponse::new().to_telemetry(),
+            NodeAdapterResponse::default()
         );
     }
 }
