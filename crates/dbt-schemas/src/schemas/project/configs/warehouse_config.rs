@@ -143,6 +143,9 @@ pub struct WarehouseSpecificNodeConfig {
     #[serde(default, deserialize_with = "bool_or_string_bool")]
     #[warehouse(valid(Model, Snapshot))]
     pub skip_optimize: Option<bool>,
+    #[serde(default, deserialize_with = "bool_or_string_bool")]
+    #[warehouse(valid(Model))]
+    pub skip_merge_on_empty_source: Option<bool>,
     #[warehouse(valid(all_nodes))]
     pub clustered_by: Option<StringOrArrayOfStrings>,
     #[warehouse(valid(all_nodes))]

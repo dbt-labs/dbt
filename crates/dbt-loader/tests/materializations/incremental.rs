@@ -264,6 +264,138 @@ mod databricks {
     }
 
     #[test]
+    fn test_skip_empty_source_boundaries() {
+        let mut render_failures = Vec::new();
+        for (strategy, schema_change, merge_config, language, enabled, should_skip) in [
+            ("merge", "ignore", None, "sql", true, true),
+            (
+                "merge",
+                "ignore",
+                Some(("merge_with_schema_evolution", "TRUE")),
+                "sql",
+                true,
+                false,
+            ),
+            (
+                "merge",
+                "ignore",
+                Some(("merge_with_schema_evolution", "false")),
+                "sql",
+                true,
+                true,
+            ),
+            ("append", "ignore", None, "sql", true, true),
+            (
+                "append",
+                "ignore",
+                Some(("merge_with_schema_evolution", "TRUE")),
+                "sql",
+                true,
+                true,
+            ),
+            ("delete+insert", "ignore", None, "sql", true, true),
+            (
+                "merge",
+                "ignore",
+                Some(("not_matched_by_source_action", "delete")),
+                "sql",
+                true,
+                false,
+            ),
+            (
+                "merge",
+                "ignore",
+                Some(("merge_actions_explicit", " \n\t ")),
+                "sql",
+                true,
+                true,
+            ),
+            (
+                "merge",
+                "ignore",
+                Some((
+                    "merge_actions_explicit",
+                    "when not matched by source then delete",
+                )),
+                "sql",
+                true,
+                false,
+            ),
+            ("insert_overwrite", "ignore", None, "sql", true, false),
+            ("replace_where", "ignore", None, "sql", true, false),
+            ("microbatch", "ignore", None, "sql", true, false),
+            ("merge", "fail", None, "sql", true, false),
+            ("merge", "append_new_columns", None, "sql", true, false),
+            ("merge", "sync_all_columns", None, "sql", true, false),
+            ("merge", "ignore", None, "python", true, false),
+            ("merge", "ignore", None, "sql", false, false),
+        ] {
+            let mut harness = build_harness();
+            harness
+                .env_mut()
+                .env
+                .add_function("log", |_msg: Value, _kwargs: minijinja::value::Kwargs| {
+                    Ok(Value::UNDEFINED)
+                });
+            let config = default_mock_config();
+            config.on("get", move |args| {
+                let default = args.get(1).cloned().unwrap_or(Value::UNDEFINED);
+                Ok(match args.first().and_then(Value::as_str) {
+                    Some("skip_merge_on_empty_source") => Value::from(enabled),
+                    Some(key) => merge_config
+                        .filter(|(config_key, _)| *config_key == key)
+                        .map_or(default, |(_, value)| Value::from(value)),
+                    _ => default,
+                })
+            });
+            let relation = RelationObject::new(harness.relation(
+                "TEST_DB",
+                "TEST_SCHEMA",
+                "my_incr",
+                Some(RelationType::Table),
+            ))
+            .into_value();
+            let ctx = harness
+                .materialization_context("my_incr", "select 1 -- trailing comment")
+                .config(Value::from_dyn_object(config))
+                .with(
+                    "model",
+                    Value::from_serialize(BTreeMap::from([("language", language)])),
+                )
+                .with("strategy", Value::from(strategy))
+                .with("schema_change", Value::from(schema_change))
+                .with("target_relation", relation.clone())
+                .with("existing_relation", relation)
+                .build();
+            if let Err(error) = harness.render(
+                "{% do skip_merge_on_empty_source(strategy, schema_change, 'select 1 -- trailing comment', target_relation, existing_relation) %}",
+                ctx,
+            ) {
+                render_failures.push(format!(
+                    "{strategy}/{schema_change}/{language}/enabled={enabled}/merge_config={merge_config:?}: {error:?}"
+                ));
+                continue;
+            }
+            let sqls = executed_sql(harness.mock());
+            if should_skip {
+                assert_eq!(sqls.len(), 2, "probe followed by no-op: {sqls:?}");
+                assert!(sqls[0].contains("-- trailing comment\n"), "{sqls:?}");
+                assert!(sqls[0].contains("limit 1"), "{sqls:?}");
+                assert_eq!(sqls[1].trim(), "select 1 where false");
+            } else {
+                assert!(
+                    sqls.is_empty(),
+                    "ineligible source must not be probed or skipped ({merge_config:?}): {sqls:?}"
+                );
+            }
+        }
+        assert!(
+            render_failures.is_empty(),
+            "skip helper failed to render: {render_failures:#?}"
+        );
+    }
+
+    #[test]
     fn no_existing_relation_creates_table() {
         let harness = build_harness();
         harness.mock().on("get_relation", |_| Ok(Value::from(())));
