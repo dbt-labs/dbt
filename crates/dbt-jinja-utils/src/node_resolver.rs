@@ -5,6 +5,7 @@ use std::{
     sync::Arc,
 };
 
+use chrono::Utc;
 use dbt_adapter::relation::{
     RelationObject, canonical_relation_parts, create_relation, create_relation_from_node,
     create_relation_from_source,
@@ -18,17 +19,17 @@ use dbt_common::{
         emit_warn_log_message,
     },
 };
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::{
-    filter::RunFilter,
     schemas::{
         DbtFunction, DbtSource, InternalDbtNodeAttributes, IntrospectionKind, Nodes,
-        common::{DbtMaterialization, DbtQuoting, ResolvedQuoting},
+        common::{DbtMaterialization, DbtQuoting, ResolvedQuoting, parse_deprecation_date},
         ref_and_source::{DbtRef, DbtSourceWrapper},
         telemetry::NodeType,
     },
     state::{ModelStatus, NodeResolverTracker},
 };
+use dbt_schemas_core::dbt_types::RelationType;
+use dbt_schemas_core::filter::RunFilter;
 use minijinja::{Value as MinijinjaValue, value::function_object::FunctionObject};
 
 type RefRecord = (String, MinijinjaValue, ModelStatus, Option<MinijinjaValue>);
@@ -41,9 +42,9 @@ fn create_ref_relation(
     if node.base().effective_propagation_target == Some(AdapterType::Databricks) {
         let (database, schema, identifier) = canonical_relation_parts(
             Some(AdapterType::Databricks),
-            &node.database(),
-            &node.schema(),
-            &node.alias(),
+            node.database(),
+            node.schema(),
+            node.alias(),
         );
         create_relation(
             node.node_adapter(),
@@ -145,7 +146,6 @@ impl NodeResolver {
     /// Create a new NodeResolver from a DbtManifest
     pub fn from_dbt_nodes(
         nodes: &Nodes,
-        adapter_type: AdapterType,
         root_package_name: String,
         mantle_quoting: Option<DbtQuoting>,
         run_filter: RunFilter,
@@ -163,23 +163,17 @@ impl NodeResolver {
             ..Default::default()
         };
         for (_, node) in nodes.iter() {
-            // A node's relation is rendered with *its own* adapter, not the
-            // target's default. `ref('x')` returns x's relation, and x lives in
-            // x's adapter's warehouse; `RefFunction` respells it for a caller on
-            // another adapter. Both inputs are per-node: the node carries its own
-            // quoting (resolved against its `+adapter` during resolve) and the
-            // adapter type decides `include_policy` -- DuckDB suppresses the
+            // A node's quoting resolves against the adapter that owns its relation.
+            // `ref('x')` keeps x's quote policy and takes the caller's quote character.
+            // The node's own adapter decides `include_policy`: DuckDB suppresses the
             // database component for `main`/`memory` while others do not.
-            //
-            // Each relation stays cached one-per-node; only the adapter type used
-            // to build it changes.
+            // Each relation stays cached one-per-node.
             if let Some(source) = node.as_any().downcast_ref::<DbtSource>() {
-                // Sources have no `+adapter`: they are external data, so they take
-                // the target's default.
+                // A source's relation is built with its own adapter.
                 node_resolver.insert_source(
                     &node.common().package_name,
                     source,
-                    adapter_type,
+                    source.node_adapter(),
                     ModelStatus::Enabled,
                 )?;
             } else if let Some(function) = node.as_any().downcast_ref::<DbtFunction>() {
@@ -388,14 +382,8 @@ impl NodeResolverTracker for NodeResolver {
 
         if maybe_version == maybe_latest_version {
             // Lookup by ref name
-            let ref_entry = self.refs.entry(model_name.clone()).or_default();
-            Self::push_or_replace_entry(
-                ref_entry,
-                &unique_id,
-                &relation,
-                status,
-                override_existing,
-            );
+            let ref_entry = self.refs.entry(model_name.to_string()).or_default();
+            Self::push_or_replace_entry(ref_entry, unique_id, &relation, status, override_existing);
 
             // Lookup by package and ref name
             let package_ref_entry = self
@@ -404,7 +392,7 @@ impl NodeResolverTracker for NodeResolver {
                 .or_default();
             Self::push_or_replace_entry(
                 package_ref_entry,
-                &unique_id,
+                unique_id,
                 &relation,
                 status,
                 override_existing,
@@ -422,7 +410,7 @@ impl NodeResolverTracker for NodeResolver {
                 .or_default();
             Self::push_or_replace_entry(
                 versioned_ref_entry,
-                &unique_id,
+                unique_id,
                 &relation,
                 status,
                 override_existing,
@@ -435,14 +423,14 @@ impl NodeResolverTracker for NodeResolver {
             if override_existing {
                 Self::push_or_replace_entry(
                     package_versioned_ref_entry,
-                    &unique_id,
+                    unique_id,
                     &relation,
                     status,
                     true,
                 );
             } else if !package_versioned_ref_entry
                 .iter()
-                .any(|(id, _, _, _)| id == &unique_id)
+                .any(|(id, _, _, _)| id == unique_id)
             {
                 package_versioned_ref_entry.push((
                     unique_id.to_string(),
@@ -470,10 +458,10 @@ impl NodeResolverTracker for NodeResolver {
             create_function_object_from_node(node.node_adapter(), node)?.into_value();
 
         // Lookup by function name
-        let function_entry = self.functions.entry(function_name.clone()).or_default();
+        let function_entry = self.functions.entry(function_name.to_string()).or_default();
         Self::push_or_replace_function_entry(
             function_entry,
-            &unique_id,
+            unique_id,
             &function_object,
             status,
             true,
@@ -486,7 +474,7 @@ impl NodeResolverTracker for NodeResolver {
             .or_default();
         Self::push_or_replace_function_entry(
             package_function_entry,
-            &unique_id,
+            unique_id,
             &function_object,
             status,
             true,
@@ -507,9 +495,9 @@ impl NodeResolverTracker for NodeResolver {
         let mut schema = source.base().schema.clone();
         let mut identifier = source.base().alias.clone();
         let mapper = &self.renaming;
-        if mapper.contains_key(&source.unique_id()) {
+        if mapper.contains_key(source.unique_id()) {
             // When a plan is present, remap all sources.
-            (database, schema, identifier) = mapper[&source.unique_id()].clone();
+            (database, schema, identifier) = mapper[source.unique_id()].clone();
         }
 
         let base_rel = create_relation_from_source(
@@ -840,14 +828,14 @@ impl NodeResolverTracker for NodeResolver {
             let deferred_function =
                 create_function_object_from_node(adapter_type, node)?.into_value();
 
-            let function_entry = self.functions.entry(function_name.clone()).or_default();
-            Self::set_deferred_function(function_entry, &unique_id, &deferred_function);
+            let function_entry = self.functions.entry(function_name.to_string()).or_default();
+            Self::set_deferred_function(function_entry, unique_id, &deferred_function);
 
             let package_function_entry = self
                 .functions
                 .entry(format!("{package_name}.{function_name}"))
                 .or_default();
-            Self::set_deferred_function(package_function_entry, &unique_id, &deferred_function);
+            Self::set_deferred_function(package_function_entry, unique_id, &deferred_function);
 
             return Ok(());
         }
@@ -869,10 +857,10 @@ impl NodeResolverTracker for NodeResolver {
         .into_value();
 
         if maybe_version == maybe_latest_version {
-            let ref_entry = self.refs.entry(model_name.clone()).or_default();
+            let ref_entry = self.refs.entry(model_name.to_string()).or_default();
             Self::set_deferred_relation(
                 ref_entry,
-                &unique_id,
+                unique_id,
                 &deferred_relation,
                 is_frontier,
                 node,
@@ -884,7 +872,7 @@ impl NodeResolverTracker for NodeResolver {
                 .or_default();
             Self::set_deferred_relation(
                 package_ref_entry,
-                &unique_id,
+                unique_id,
                 &deferred_relation,
                 is_frontier,
                 node,
@@ -899,7 +887,7 @@ impl NodeResolverTracker for NodeResolver {
                 .or_default();
             Self::set_deferred_relation(
                 versioned_ref_entry,
-                &unique_id,
+                unique_id,
                 &deferred_relation,
                 is_frontier,
                 node,
@@ -911,7 +899,7 @@ impl NodeResolverTracker for NodeResolver {
                 .or_default();
             Self::set_deferred_relation(
                 package_versioned_ref_entry,
-                &unique_id,
+                unique_id,
                 &deferred_relation,
                 is_frontier,
                 node,
@@ -975,8 +963,8 @@ pub fn resolve_dependencies(
     for node in nodes.iter_values_mut() {
         // Clone needed values first to avoid borrowing issues
         let node_path = node.common().path.clone();
-        let node_package_name = node.package_name();
-        let node_unique_id = node.unique_id();
+        let node_package_name = node.package_name().to_string();
+        let node_unique_id = node.unique_id().to_string();
         let is_test = node.is_test();
         let is_exposure = node.resource_type() == NodeType::Exposure;
 
@@ -1155,6 +1143,12 @@ pub fn resolve_dependencies(
             };
         }
 
+        // These vectors live as long as the node. Drop the spare capacity left by
+        // growing them one element at a time.
+        node_base.refs.shrink_to_fit();
+        node_base.depends_on.nodes.shrink_to_fit();
+        node_base.depends_on.nodes_with_ref_location.shrink_to_fit();
+
         if is_test && has_disabled_or_missing_dependency {
             tests_to_disable.push(node_unique_id.clone());
         }
@@ -1304,14 +1298,14 @@ pub fn check_for_model_deprecations(nodes: &Nodes) {
     let mut deprecated_models: BTreeMap<String, DeprecatedModelInfo> = BTreeMap::new();
 
     for (uid, model) in &nodes.models {
-        if let Some(ts) = &model.__model_attr__.deprecation_date {
-            // Instant comparison; a missing time/zone defaults to midnight UTC.
-            let is_past = *ts < dbt_yaml::Timestamp::utc_now();
+        if let Some(dep_date_str) = &model.__model_attr__.deprecation_date {
+            let is_past = parse_deprecation_date(dep_date_str)
+                .is_some_and(|deprecation_date| deprecation_date < Utc::now());
             deprecated_models.insert(
                 uid.clone(),
                 DeprecatedModelInfo {
                     is_past,
-                    deprecation_date: ts.with_defaults().to_string(),
+                    deprecation_date: dep_date_str.clone(),
                     name: model.__common_attr__.name.clone(),
                     version: model.__model_attr__.version.as_ref().map(|v| v.to_string()),
                     latest_version: model
@@ -1414,8 +1408,8 @@ pub fn create_function_object_from_node(
 ) -> FsResult<FunctionObject> {
     let relation = create_relation(
         adapter_type,
-        node.database(),
-        node.schema(),
+        node.database().to_string(),
+        node.schema().to_string(),
         Some(node.base().alias.clone()),
         Some(RelationType::from(node.materialized())),
         node.quoting(),
@@ -1434,7 +1428,8 @@ mod tests {
         DbtManifest, DbtNode, ManifestMetadata, ManifestModel, nodes_from_dbt_manifest,
     };
     use dbt_schemas::schemas::nodes::{
-        CommonAttributes, DbtExposure, DbtModel, DbtModelAttr, DbtTest, NodeBaseAttributes,
+        CommonAttributes, DbtExposure, DbtModel, DbtModelAttr, DbtSourceAttr, DbtTest,
+        NodeBaseAttributes,
     };
     use dbt_schemas::state::Operations;
     use std::sync::Arc;
@@ -1462,7 +1457,7 @@ mod tests {
                 ..Default::default()
             },
             __model_attr__: DbtModelAttr {
-                deprecation_date: deprecation_date.and_then(dbt_yaml::Timestamp::parse),
+                deprecation_date: deprecation_date.map(|s| s.to_string()),
                 ..Default::default()
             },
             ..Default::default()
@@ -1594,7 +1589,7 @@ mod tests {
 
         manifest.nodes = [(
             "model.root_project.orders".to_string(),
-            DbtNode::Model(manifest_model),
+            DbtNode::Model(Box::new(manifest_model)),
         )]
         .into_iter()
         .collect();
@@ -1651,6 +1646,58 @@ mod tests {
                 .expect("source should resolve");
             assert_eq!(unique_id, expected, "order: {package_search_order:?}");
         }
+    }
+
+    #[test]
+    fn from_dbt_nodes_builds_a_source_with_its_own_adapter() {
+        // `NodeBaseAttributes` defaults to Snowflake; the source is stamped BigQuery.
+        let source = DbtSource {
+            __common_attr__: CommonAttributes {
+                unique_id: ROOT_SOURCE_ID.to_string(),
+                name: "source_feed".to_string(),
+                package_name: "root_project".to_string(),
+                ..Default::default()
+            },
+            __base_attr__: NodeBaseAttributes {
+                adapter: AdapterType::Bigquery,
+                database: "bq-proj".to_string(),
+                schema: "landing".to_string(),
+                alias: "source_feed".to_string(),
+                ..Default::default()
+            },
+            __source_attr__: DbtSourceAttr {
+                source_name: "landing".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut nodes = Nodes::default();
+        nodes
+            .sources
+            .insert(ROOT_SOURCE_ID.to_string(), Arc::new(source));
+        let node_resolver = NodeResolver::from_dbt_nodes(
+            &nodes,
+            "root_project".to_string(),
+            None,
+            RunFilter::default(),
+            BTreeMap::new(),
+            false,
+            PackageSearchOrder::default(),
+        )
+        .expect("build resolver");
+
+        let (_, relation, _) = node_resolver
+            .lookup_source("root_project", "landing", "source_feed")
+            .expect("source should resolve");
+        assert_eq!(
+            relation
+                .downcast_object_ref::<RelationObject>()
+                .expect("source should be a relation object")
+                .inner()
+                .adapter_type(),
+            AdapterType::Bigquery
+        );
+        assert_eq!(relation.to_string(), "`bq-proj`.`landing`.`source_feed`");
     }
 
     #[test]

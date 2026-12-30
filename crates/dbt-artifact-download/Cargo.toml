@@ -11,8 +11,11 @@ workspace = true
 [dependencies]
 aws-config = { workspace = true }
 aws-sdk-s3 = { workspace = true }
+aws-smithy-checksums = { workspace = true }
+dbt-common = { workspace = true }
 dbt-fusion-workspace-hack = { version = "0.1" }
 percent-encoding = { workspace = true }
+rand = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

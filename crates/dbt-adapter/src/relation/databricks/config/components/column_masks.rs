@@ -5,11 +5,11 @@ use indexmap::IndexMap;
 use minijinja::Value;
 use serde::Serialize;
 
-use crate::errors::AdapterResult;
 use crate::relation::{
     config_v2::{ComponentConfig, ComponentConfigLoader, impl_loader},
     databricks::config::{DatabricksRelationMetadata, DatabricksRelationMetadataKey},
 };
+use dbt_adapter_engine::error::AdapterResult;
 
 pub(crate) const TYPE_NAME: &str = "column_masks";
 

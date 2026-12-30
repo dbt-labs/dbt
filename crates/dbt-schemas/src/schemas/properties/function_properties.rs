@@ -5,35 +5,6 @@ use dbt_yaml::DbtSchema;
 use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
 
-/// Function kind enum with same values as UDFKind
-#[derive(Deserialize, Serialize, Debug, Clone, DbtSchema, PartialEq, Eq, Hash, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum FunctionKind {
-    #[serde(rename = "scalar")]
-    #[default]
-    Scalar,
-    #[serde(rename = "aggregate")]
-    Aggregate,
-    #[serde(rename = "table")]
-    Table,
-}
-
-/// Function volatility enum - defines the function's eligibility for certain optimizations
-/// Matches the Python Volatility enum from dbt-core
-#[derive(Deserialize, Serialize, Debug, Clone, DbtSchema, PartialEq, Eq, Hash)]
-#[serde(rename_all = "lowercase")]
-pub enum Volatility {
-    /// Deterministic - An deterministic function will always return the same output when given the same input.
-    #[serde(rename = "deterministic")]
-    Deterministic,
-    /// NonDeterministic - A non-deterministic function may change the return value from evaluation to evaluation.
-    /// Multiple invocations of a non-deterministic function may return different results when used in the same query.
-    #[serde(rename = "non-deterministic")]
-    NonDeterministic,
-    #[serde(rename = "stable")]
-    Stable,
-}
-
 #[skip_serializing_none]
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, DbtSchema)]
 pub struct FunctionArgument {
@@ -57,6 +28,15 @@ pub struct FunctionReturnType {
 pub const FUNCTION_LANGUAGE_SQL: &str = "sql";
 pub const FUNCTION_LANGUAGE_PYTHON: &str = "python";
 pub const FUNCTION_LANGUAGE_JAVASCRIPT: &str = "javascript";
+
+/// Whether an argument's `data_type` is the templated `ANY TYPE`, which takes
+/// its type from each call.
+pub fn is_any_type(data_type: &str) -> bool {
+    data_type
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .eq(["any", "type"])
+}
 
 fn default_language() -> Option<String> {
     Some(FUNCTION_LANGUAGE_SQL.to_string())

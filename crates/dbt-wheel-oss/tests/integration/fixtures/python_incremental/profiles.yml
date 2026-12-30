@@ -1,0 +1,10 @@
+# On-disk, because the second invocation adds to the table of the first. The path is
+# relative, so it lands in the project dir (the `invoke` fixture chdirs there).
+python_incremental:
+  target: duckdb_file
+  outputs:
+    duckdb_file:
+      type: duckdb
+      path: db.db
+      threads: 1
+      schema: main

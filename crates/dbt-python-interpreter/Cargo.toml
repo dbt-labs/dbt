@@ -1,0 +1,27 @@
+[package]
+name = "dbt-python-interpreter"
+description = "Finds the Python interpreter that dbt runs Python code in"
+version.workspace = true
+homepage.workspace = true
+repository.workspace = true
+authors.workspace = true
+license.workspace = true
+keywords.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "dbt_python_interpreter"
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
+dbt-fusion-workspace-hack = { version = "0.1" }
+# Note: keep this crate a leaf. It finds an interpreter and checks it; what runs in
+# the interpreter belongs to the caller.
+serde = { workspace = true, features = ["derive"] }
+
+[dev-dependencies]
+serde_json = { workspace = true }

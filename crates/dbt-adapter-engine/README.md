@@ -19,6 +19,18 @@ NOTE(felipecrv): the plan is to move `dbt-adapter/src/engine` here once the
 circular dependencies within `dbt-adapter` are worked out into a stand-alone
 layer.
 
+## MotherDuck
+
+- Reached over the Postgres wire protocol: requests and results are byte-encoded
+  using it. Statements are sent to a "duckling" worker, usually one per account.
+  Do not use generic "endpoint" for describing the receiver.
+- DuckDB SQL, not PostgreSQL SQL: no `pg_*` functions, indexes, sequences, procs.
+- Types are converted to Postgres types with no published mapping: no `jsonb`,
+  `DECIMAL` max 38 digits, lists of decimals can't be bound.
+- Can't prepare queries whose result type depends on a parameter (`SELECT $1`).
+- No bulk ingest via `COPY`, no binary `COPY` reads.
+- ^backed by https://motherduck.com/docs/*
+
 ## Dependency DAG
 
 Arrows point from a crate to the crates it depends on.

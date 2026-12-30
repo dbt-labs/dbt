@@ -11,19 +11,22 @@
 use std::sync::Arc;
 
 use arrow_array::*;
+
 use dbt_adapter_core::AdapterType;
+use dbt_adapter_engine::record_batch::RecordBatchExt;
+use dbt_adapter_sql::ident::spark::Namespace;
+use dbt_adbc::QueryCtx;
 use dbt_common::cancellation::CancellationToken;
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::common::ResolvedQuoting;
 use dbt_schemas::schemas::relations::base::BaseRelation;
+use dbt_schemas_core::dbt_types::RelationType;
 
 use crate::AdapterEngine;
+use crate::column::Column;
 use crate::connection::ConnectionGuard;
-use crate::errors::AdapterResult;
 use crate::metadata::CatalogAndSchema;
-use crate::record_batch::RecordBatchExt;
 use crate::relation::Relation;
-use dbt_adbc::QueryCtx;
+use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind, AdapterResult};
 
 /// Extracts the value of a `Key: value` line from `SHOW TABLE EXTENDED`'s
 /// `information` column.
@@ -74,6 +77,8 @@ fn relations_from_show_table_extended(
         // format (`delta` for regular lakehouse tables) and absent for views.
         let table_type = information_value(info, "Type").unwrap_or("MANAGED");
         let is_delta = information_value(info, "Provider") == Some("delta");
+        let relation_type = RelationType::from_adapter_type(adapter_type, table_type)
+            .map_err(|e| AdapterError::new(AdapterErrorKind::Internal, e.to_string()))?;
 
         let relation = Arc::new(
             Relation::new(
@@ -82,7 +87,7 @@ fn relations_from_show_table_extended(
                 schema.to_string(),
                 names.value(i).to_string(),
             )
-            .with_relation_type(RelationType::from_adapter_type(adapter_type, table_type))
+            .with_relation_type(relation_type)
             .with_quoting(quoting)
             .with_is_delta(is_delta),
         ) as Arc<dyn BaseRelation>;
@@ -99,13 +104,7 @@ pub fn list_relations(
     db_schema: &CatalogAndSchema,
     token: CancellationToken,
 ) -> AdapterResult<Vec<Arc<dyn BaseRelation>>> {
-    let catalog = &db_schema.resolved_catalog;
-    let schema = &db_schema.resolved_schema;
-    let namespace = if catalog.is_empty() {
-        format!("`{schema}`")
-    } else {
-        format!("`{catalog}`.`{schema}`")
-    };
+    let namespace = Namespace::new(&db_schema.resolved_catalog, &db_schema.resolved_schema);
 
     let sql = format!("SHOW TABLE EXTENDED IN {namespace} LIKE '*'");
     let batch = match engine.execute(None, conn.as_mut(), ctx, &sql, token) {
@@ -254,14 +253,14 @@ and correctness of the schema and catalog.";
     }
 }
 
-use crate::column::Column;
-
 /// Keep only the leading column names from a Spark `describe extended` result,
 /// discarding all columns from a separator column name (empty string or starts
 /// with `#`)
 ///
 /// Mirrors dbt-core's `SparkAdapter.parse_describe_extended` from dbt-adapters/dbt-spark
-pub(crate) fn truncate_at_describe_extended_separator(columns: Vec<Column>) -> Vec<Column> {
+pub(crate) fn truncate_at_describe_extended_separator(
+    columns: Vec<Arc<Column>>,
+) -> Vec<Arc<Column>> {
     let end = columns
         .iter()
         .position(|c| c.name().is_empty() || c.name().starts_with('#'))
@@ -277,14 +276,14 @@ mod tests {
     #[test]
     fn test_truncate_at_describe_extended_separator() {
         let mk = |name: &str| {
-            Column::new(
+            Arc::new(Column::new(
                 AdapterType::Spark,
                 name.to_string(),
                 "string".to_string(),
                 None,
                 None,
                 None,
-            )
+            ))
         };
 
         // Real columns, then the blank separator, then the extended-metadata section.

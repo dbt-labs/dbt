@@ -12,13 +12,13 @@ use dbt_schemas::schemas::relations::base::BaseRelation;
 use minijinja::State;
 use serde_json::Value as JsonValue;
 
-use crate::errors::{AdapterError, AdapterErrorKind, AdapterResult};
 use crate::macro_exec::{convert_macro_result_to_record_batch, execute_macro_with_package};
-use crate::metadata::databricks::dbr_capabilities::{
+use crate::relation::RelationObject;
+use dbt_adapter_engine::capabilities::databricks::{
     DbrCapability, DbrComputeContext, has_capability,
 };
-use crate::record_batch::RecordBatchExt;
-use crate::relation::RelationObject;
+use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind, AdapterResult};
+use dbt_adapter_engine::record_batch::RecordBatchExt;
 
 /// One `(constraint_name, column_name)` pair of a PRIMARY KEY constraint.
 ///
@@ -701,11 +701,11 @@ mod tests {
     use std::sync::Arc;
 
     use dbt_adapter_core::AdapterType;
-    use dbt_schemas::dbt_types::RelationType;
+    use dbt_schemas_core::dbt_types::RelationType;
     use serde_json::json;
 
-    use crate::metadata::databricks::version::EngineVersion;
     use crate::relation::Relation;
+    use dbt_adapter_engine::capabilities::databricks::EngineVersion;
 
     // ----------------------------------------------------------------------
     // Helpers

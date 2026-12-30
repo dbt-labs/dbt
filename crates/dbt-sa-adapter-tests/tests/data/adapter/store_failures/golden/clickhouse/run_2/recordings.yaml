@@ -1,11 +1,11 @@
-10629a9a:
+8b129631:
 - sequence: 0
   type: execute
-  sql: create database if not exists `adapters_clickhouse_store_failures_dbt_test__audit`
-c7797954:
+  sql: "\n    select name from system.databases\n  "
+b81a709b:
 - sequence: 0
   type: execute
-  sql: select name from system.databases
+  sql: "create database if not exists `adapters_clickhouse_store_failures_dbt_test__audit`\n        \n  \n        \n  "
 test.store_failures.not_null_one_id.fe01050880:
 - sequence: 0
   type: execute

@@ -1,12 +1,12 @@
 //! https://github.com/databricks/dbt-databricks/blob/main/dbt/adapters/databricks/relation_configs/tags.py
 
-use crate::errors::AdapterResult;
 use crate::relation::config_v2::{
     ComponentConfig, ComponentConfigLoader, RelationConfig, SimpleComponentConfigImpl, impl_loader,
 };
 use crate::relation::databricks::config::{
     DatabricksRelationMetadata, DatabricksRelationMetadataKey,
 };
+use dbt_adapter_engine::error::AdapterResult;
 use dbt_schemas::schemas::DbtModel;
 use dbt_schemas::schemas::InternalDbtNodeAttributes;
 use dbt_yaml::Value as YmlValue;
@@ -82,15 +82,9 @@ fn from_local_config(
         && let Some(tags_map) = &databricks_attr.databricks_tags
     {
         for (key, value) in tags_map {
-            let value_str = match value {
-                YmlValue::String(s, _) => s.clone(),
-                // A bare date/datetime scalar resolves to a Timestamp; render its
-                // canonical form, as it was a plain string before YAML 1.1
-                // timestamp resolution.
-                YmlValue::Timestamp(t, _) => t.to_string(),
-                _ => continue,
-            };
-            tags.insert(key.clone(), value_str);
+            if let YmlValue::String(value_str, _) = value {
+                tags.insert(key.clone(), value_str.clone());
+            }
         }
     }
 

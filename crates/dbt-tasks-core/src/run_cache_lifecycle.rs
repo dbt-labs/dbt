@@ -1,6 +1,5 @@
 use dbt_adapter::time_machine::is_replaying;
 use dbt_adapter_core::AdapterType;
-use dbt_cloud_config::ResolvedCloudConfig;
 use dbt_common::io_args::FsCommand;
 use dbt_common::tracing::dbt_emit::{
     emit_debug_log_message, emit_info_log_message, emit_warn_log_message,
@@ -10,6 +9,7 @@ use dbt_common::tracing::metrics::increment_metric;
 use dbt_common::{ErrorCode, FsResult, fs_err};
 use dbt_schemas::schemas::profiles::Execute;
 use dbt_schemas::state::DbtProfile;
+use dbt_schemas_core::dbt_cloud::ResolvedCloudConfig;
 use dbt_state::metadata_cache::RunCacheMetadataCache;
 use dbt_state::service_client::{
     ClientVersionStatus, GrpcRunCacheServiceClient, RunCacheClientMetadata, RunCacheServiceClient,

@@ -1,0 +1,214 @@
+8b129631:
+- sequence: 0
+  type: execute
+  sql: "\n    select name from system.databases\n  "
+  options:
+    clickhouse.client.query_id: query_1azr4G0QLRkpIk4M
+model.batch_tests.one:
+- sequence: 0
+  type: execute
+  sql: SELECT value, toString(readonly) AS readonly FROM system.settings WHERE name = 'allow_nondeterministic_mutations'
+  options:
+    clickhouse.client.query_id: query_p3dfA7apkPKYIO5Y
+- sequence: 1
+  type: execute
+  sql: SELECT 1 SETTINGS allow_nondeterministic_mutations = 1
+  options:
+    clickhouse.client.query_id: query_e7Vn9ZbuCqaqx4Yh
+- sequence: 2
+  type: execute
+  sql: SELECT version() AS v
+  options:
+    clickhouse.client.query_id: query_YDyqn18o351pSHft
+- sequence: 3
+  type: execute
+  sql: SELECT engine AS v FROM system.databases WHERE name = database()
+  options:
+    clickhouse.client.query_id: query_w6ywxMbhebUWHQof
+- sequence: 4
+  type: execute
+  sql: CREATE TABLE IF NOT EXISTS `__dbt_exchange_test_0_33281_1797434192035050000` (test String) ENGINE MergeTree() ORDER BY tuple()
+  options:
+    clickhouse.client.query_id: query_KPAI8UfAusA0M2qd
+- sequence: 5
+  type: execute
+  sql: CREATE TABLE IF NOT EXISTS `__dbt_exchange_test_1_33281_1797434192035050000` (test String) ENGINE MergeTree() ORDER BY tuple()
+  options:
+    clickhouse.client.query_id: query_YLFcz8fJNTooaXqQ
+- sequence: 6
+  type: execute
+  sql: EXCHANGE TABLES `__dbt_exchange_test_0_33281_1797434192035050000` AND `__dbt_exchange_test_1_33281_1797434192035050000`
+  options:
+    clickhouse.client.query_id: query_x0LYCa8sjhNCsFbx
+- sequence: 7
+  type: execute
+  sql: DROP TABLE IF EXISTS `__dbt_exchange_test_0_33281_1797434192035050000`
+  options:
+    clickhouse.client.query_id: query_fIfceCIwyx3AeTNa
+- sequence: 8
+  type: execute
+  sql: DROP TABLE IF EXISTS `__dbt_exchange_test_1_33281_1797434192035050000`
+  options:
+    clickhouse.client.query_id: query_k1yzBVMbtU4488NM
+- sequence: 9
+  type: execute
+  sql: WITH mv_sources AS ( SELECT name AS mv_name, database AS mv_database, any(as_select) AS mv_sql, any(replaceRegexpOne(create_table_query, '.*TO\\s+`\x3F([^`\\s(]+)`\x3F\\.`\x3F([^`\\s(]+)`\x3F.*', '\\1.\\2')) AS target_fqn FROM system.tables WHERE engine = 'MaterializedView' AND create_table_query LIKE '%TO %' GROUP BY mv_name, mv_database ) SELECT t.database AS table_database, t.name AS table_name, t.engine AS table_type, db.engine AS database_engine, toJSONString(arrayDistinct(groupArrayIf( map('schema', mv_sources.mv_database, 'name', mv_sources.mv_name, 'sql', mv_sources.mv_sql), mv_sources.mv_name != '' ))) AS mvs_pointing_to_it, if(max(position(substring(t.create_table_query, 1, position(t.create_table_query, ' TO ')), ' REFRESH ')) > 0, 'true', 'false') AS is_refreshable, if(max(position(substring(t.create_table_query, 1, position(t.create_table_query, ' TO ')), ' APPEND')) > 0, 'true', 'false') AS refreshable_append, 'false' AS is_on_cluster FROM system.tables AS t JOIN system.databases AS db ON t.database = db.name LEFT JOIN mv_sources ON mv_sources.target_fqn = concat(t.database, '.', t.name) WHERE t.database = 'adapters_clickhouse_batch_tests' GROUP BY table_database, table_name, table_type, database_engine
+  options:
+    clickhouse.client.query_id: query_ucxySsiPeBEr12DA
+- sequence: 10
+  type: execute
+  sql: |-
+    create or replace view `adapters_clickhouse_batch_tests`.`one` 
+    
+    
+    
+    
+    
+    
+    as (
+    select 1 as id, 'a' as name
+    union all
+    select 2 as id, null as name
+    union all
+    select 2 as id, 'b' as name
+    
+    )
+    
+    
+    -- end_of_sql
+  options:
+    clickhouse.client.query_id: query_r8gG9UrzQIp4u2rT
+test.batch_tests.aggregated_not_null_model_batch_tests_one_id__name:
+- sequence: 0
+  type: execute
+  sql: |-
+    with aggregated_data as (
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    select
+    column_name,
+    failures
+    from (
+    select
+    test_columns.column_name as column_name,
+    case test_columns.column_name
+    when 'id' then null_counts.failures_0
+    when 'name' then null_counts.failures_1
+    end as failures
+    from (
+    select
+    count(*) - count(id) as failures_0,
+    count(*) - count(name) as failures_1
+    from `adapters_clickhouse_batch_tests`.`one`
+    ) null_counts
+    cross join (
+    select 'id' as column_name
+    union all
+    select 'name' as column_name
+    ) test_columns
+    ) results
+    where failures > 0
+    order by column_name
+    
+    
+    )
+    select
+    column_name,
+    sum(aggregated_data.failures) as failures,
+    sum(aggregated_data.failures) > 0 as should_warn,
+    sum(aggregated_data.failures) > 0 as should_error
+    from aggregated_data
+    group by column_name
+    order by column_name
+  options:
+    clickhouse.client.query_id: query_uONNV4se9tbYFLbv
+test.batch_tests.aggregated_unique_model_batch_tests_one_id__name:
+- sequence: 0
+  type: execute
+  sql: |-
+    with aggregated_data as (
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    select
+    'id' as column_name,
+    
+    CAST(id AS String)
+    as unique_field,
+    count(*) as n_records,
+    1 as failures
+    from `adapters_clickhouse_batch_tests`.`one`
+    where id is not null
+    group by id
+    having count(*) > 1
+    
+    union all
+    
+    select
+    'name' as column_name,
+    
+    CAST(name AS String)
+    as unique_field,
+    count(*) as n_records,
+    1 as failures
+    from `adapters_clickhouse_batch_tests`.`one`
+    where name is not null
+    group by name
+    having count(*) > 1
+    
+    order by column_name, n_records desc
+    
+    
+    
+    
+    )
+    select
+    column_name,
+    sum(aggregated_data.failures) as failures,
+    sum(aggregated_data.failures) > 0 as should_warn,
+    sum(aggregated_data.failures) > 0 as should_error
+    from aggregated_data
+    group by column_name
+    order by column_name
+  options:
+    clickhouse.client.query_id: query_keIP51CT6EzQ5MSh

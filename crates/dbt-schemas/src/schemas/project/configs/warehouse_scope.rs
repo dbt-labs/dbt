@@ -4,7 +4,7 @@ use dbt_common::ErrorCode;
 use dbt_common::fs_err;
 use dbt_common::tracing::dbt_emit::emit_warn_log_from_fs_error;
 
-use crate::schemas::project::configs::common::WarehouseSpecificNodeConfig;
+use crate::schemas::project::configs::warehouse_config::WarehouseSpecificNodeConfig;
 
 /// Status of a warehouse config key for a resource type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,7 +111,6 @@ mod tests {
         KeyStatus, WarehouseConfigResource, WarningEmission, project_surface_key_status,
         resolved_surface_key_status, warn_and_strip_deprecated_warehouse_keys,
     };
-    use crate::schemas::project::configs::common::WarehouseSpecificNodeConfig as Whc;
     use crate::schemas::project::configs::data_test_config::{
         DataTestConfig, ProjectDataTestConfig,
     };
@@ -127,6 +126,7 @@ mod tests {
     use crate::schemas::project::configs::unit_test_config::{
         ProjectUnitTestConfig, UnitTestConfig,
     };
+    use crate::schemas::project::configs::warehouse_config::WarehouseSpecificNodeConfig as Whc;
     use dbt_telemetry::NodeType;
     use std::collections::HashSet;
 
@@ -307,9 +307,6 @@ mod tests {
     const KNOWN_DEPARTURES: &[(NodeType, &str)] = &[
         // Generic data tests synthesize config(description=...) from their YAML config.
         (NodeType::Test, "description"),
-        // ClickHouse seed materialization reads these resolved fields directly.
-        (NodeType::Seed, "engine"),
-        (NodeType::Seed, "order_by"),
         // Snapshots share adapter table-creation settings with models.
         (NodeType::Snapshot, "change_tracking"),
         (NodeType::Snapshot, "data_retention_time_in_days"),
@@ -317,12 +314,6 @@ mod tests {
         (NodeType::Snapshot, "storage_serialization_policy"),
         (NodeType::Snapshot, "target_file_size"),
         (NodeType::Snapshot, "iceberg_version"),
-        (NodeType::Snapshot, "engine"),
-        (NodeType::Snapshot, "order_by"),
-        (NodeType::Snapshot, "ttl"),
-        (NodeType::Snapshot, "settings"),
-        (NodeType::Snapshot, "query_settings"),
-        (NodeType::Snapshot, "projections"),
         (NodeType::Snapshot, "partition_by_config"),
         (NodeType::Snapshot, "distribute_by_config"),
         (NodeType::Snapshot, "primary_key_config"),

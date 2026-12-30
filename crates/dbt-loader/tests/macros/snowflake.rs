@@ -4,8 +4,8 @@ use std::sync::Arc;
 use dbt_adapter::relation::{Relation, RelationObject};
 use dbt_adapter_core::AdapterType;
 use dbt_jinja_utils::mock_object::MockJinjaObject;
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::relations::base::{BaseRelation, TableFormat};
+use dbt_schemas_core::dbt_types::RelationType;
 use minijinja::Value;
 
 use crate::macro_test_harness::{
@@ -474,8 +474,8 @@ fn seed_create_csv_table_honors_transient_false() {
 #[test]
 fn alter_relation_comment_uses_iceberg_syntax_after_incorporate() {
     use dbt_adapter::relation::{Relation, RelationObject};
-    use dbt_schemas::dbt_types::RelationType;
     use dbt_schemas::schemas::relations::base::{BaseRelation, TableFormat};
+    use dbt_schemas_core::dbt_types::RelationType;
 
     let harness = MacroTestHarness::for_adapter(AdapterType::Snowflake)
         .load_all_macros()
@@ -524,6 +524,26 @@ fn alter_relation_comment_uses_iceberg_syntax_after_incorporate() {
     );
 }
 
+/// The catalog runtimes the Snowflake macros branch on via `dbt_version` and
+/// `adapter.behavior.use_catalogs_v2`.
+struct Runtime {
+    dbt_version: &'static str,
+    use_catalogs_v2: Option<bool>,
+}
+
+const V2: Runtime = Runtime {
+    dbt_version: "2.0.0",
+    use_catalogs_v2: Some(true),
+};
+const FUSION_V1: Runtime = Runtime {
+    dbt_version: "2.0.0",
+    use_catalogs_v2: Some(false),
+};
+const CORE_1X: Runtime = Runtime {
+    dbt_version: "1.10.0",
+    use_catalogs_v2: None,
+};
+
 mod cld_base_location {
     use super::*;
 
@@ -535,24 +555,6 @@ mod cld_base_location {
         Rest,
         Glue,
     }
-
-    struct Runtime {
-        dbt_version: &'static str,
-        use_catalogs_v2: Option<bool>,
-    }
-
-    const V2: Runtime = Runtime {
-        dbt_version: "2.0.0",
-        use_catalogs_v2: Some(true),
-    };
-    const FUSION_V1: Runtime = Runtime {
-        dbt_version: "2.0.0",
-        use_catalogs_v2: Some(false),
-    };
-    const CORE_1X: Runtime = Runtime {
-        dbt_version: "1.10.0",
-        use_catalogs_v2: None,
-    };
 
     fn catalog_relation(
         catalog_database: Value,
@@ -755,5 +757,302 @@ mod cld_base_location {
             1,
             "BASE_LOCATION must render exactly once, got:\n{rendered}"
         );
+    }
+}
+
+mod glue_incremental_quoting {
+    use super::*;
+
+    const EVENT_TIME_START: &str = "2026-10-28 00:00:00+00:00";
+    const EVENT_TIME_END: &str = "2026-10-30 00:00:00+00:00";
+
+    fn dest_columns() -> Value {
+        Value::from_serialize(["id", "order_id", "name", "event_ts"].map(|name| {
+            BTreeMap::from([
+                ("name", name.to_string()),
+                ("quoted", format!("\"{name}\"")),
+            ])
+        }))
+    }
+
+    /// A Glue CLD relation carrying both the v2 (`linked_catalog_provider.is_glue`) and the
+    /// v1 (`catalog_linked_database_type`) surfaces, so one fixture serves every runtime.
+    fn glue_relation() -> Value {
+        let provider = Arc::new(MockJinjaObject::new());
+        provider.set_attr("is_glue", Value::from(true));
+        let relation = Arc::new(MockJinjaObject::new());
+        relation.set_attr("linked_catalog_provider", Value::from_dyn_object(provider));
+        relation.set_attr("catalog_linked_database_type", Value::from("glue"));
+        Value::from_dyn_object(relation)
+    }
+
+    /// What `build_catalog_relation` yields for a native table: both surfaces are `none`.
+    fn native_relation() -> Value {
+        let relation = Arc::new(MockJinjaObject::new());
+        relation.set_attr("linked_catalog_provider", Value::from(()));
+        relation.set_attr("catalog_linked_database_type", Value::from(()));
+        Value::from_dyn_object(relation)
+    }
+
+    fn harness(runtime: &Runtime) -> MacroTestHarness {
+        let harness = MacroTestHarness::for_adapter(AdapterType::Snowflake)
+            .load_all_macros()
+            .build()
+            .expect("harness should build");
+        if let Some(use_catalogs_v2) = runtime.use_catalogs_v2 {
+            harness.mock().set_attr(
+                "behavior",
+                Value::from_serialize(BTreeMap::from([(
+                    "use_catalogs_v2",
+                    BTreeMap::from([("no_warn", use_catalogs_v2)]),
+                )])),
+            );
+        }
+        harness.mock().on("quote", |args| {
+            Ok(Value::from(format!(
+                "\"{}\"",
+                args.first().and_then(Value::as_str).unwrap_or_default()
+            )))
+        });
+        harness
+    }
+
+    /// Renders the helper; a string result prints as is, a list joins with `|`.
+    fn quote(runtime: &Runtime, names: Value, catalog_relation: Value) -> String {
+        let ctx = BTreeMap::from([
+            ("dbt_version".to_string(), Value::from(runtime.dbt_version)),
+            ("names".to_string(), names),
+            ("dest_columns".to_string(), dest_columns()),
+            ("catalog_relation".to_string(), catalog_relation),
+        ]);
+        harness(runtime)
+            .render(
+                "{% set out = snowflake__quote_glue_columns(names, dest_columns, catalog_relation) %}\
+                 {{ out if out is string else out | join('|') }}",
+                ctx,
+            )
+            .expect("snowflake__quote_glue_columns should render")
+            .trim()
+            .to_string()
+    }
+
+    /// What `build_catalog_relation` yields for a model in a catalog-linked database, on both
+    /// the v2 (`has_catalog_linked_database()`) and the v1 (`catalog_linked_database`) surface.
+    fn cld_relation() -> Value {
+        let relation = Arc::new(MockJinjaObject::new());
+        relation.on("has_catalog_linked_database", |_| Ok(Value::from(true)));
+        relation.set_attr("catalog_linked_database", Value::from("MY_CLD"));
+        Value::from_dyn_object(relation)
+    }
+
+    fn microbatch_ctx(runtime: &Runtime, config_model: Value) -> BTreeMap<String, Value> {
+        let node_config = default_mock_config();
+        node_config.set_attr("model", config_model);
+        let config = BTreeMap::from([
+            ("event_time", "event_ts"),
+            (
+                "__dbt_internal_microbatch_event_time_start",
+                EVENT_TIME_START,
+            ),
+            ("__dbt_internal_microbatch_event_time_end", EVENT_TIME_END),
+        ]);
+        let batch = BTreeMap::from([
+            ("event_time_start", EVENT_TIME_START),
+            ("event_time_end", EVENT_TIME_END),
+        ]);
+        BTreeMap::from([
+            ("dbt_version".to_string(), Value::from(runtime.dbt_version)),
+            ("config".to_string(), Value::from_dyn_object(node_config)),
+            (
+                "model".to_string(),
+                Value::from_serialize(BTreeMap::from([
+                    ("config", Value::from_serialize(config)),
+                    ("batch", Value::from_serialize(batch)),
+                ])),
+            ),
+            ("dest_columns".to_string(), dest_columns()),
+            ("catalog_relation".to_string(), glue_relation()),
+        ])
+    }
+
+    fn render_microbatch(runtime: &Runtime, with_catalog_relation: bool) -> String {
+        render_microbatch_for(runtime, with_catalog_relation, Value::UNDEFINED)
+    }
+
+    /// `config_model` is `config.model`, which decides whether the DML is wrapped in a
+    /// transaction; any defined model resolves to a catalog-linked database.
+    fn render_microbatch_for(
+        runtime: &Runtime,
+        with_catalog_relation: bool,
+        config_model: Value,
+    ) -> String {
+        let catalog_entry = if with_catalog_relation {
+            ", 'catalog_relation': catalog_relation"
+        } else {
+            ""
+        };
+        let template = format!(
+            "{{% set arg_dict = {{'target_relation': 'T', 'temp_relation': 'S', 'dest_columns': dest_columns{catalog_entry}}} %}}\
+             {{{{ snowflake__get_incremental_microbatch_sql(arg_dict) }}}}"
+        );
+        let h = harness(runtime);
+        h.mock()
+            .on("build_catalog_relation", |_| Ok(cld_relation()));
+        h.render(&template, microbatch_ctx(runtime, config_model))
+            .expect("microbatch sql should render")
+    }
+
+    #[test]
+    fn glue_quote_columns_quotes_a_matching_name() {
+        for runtime in [V2, FUSION_V1] {
+            assert_eq!(
+                quote(&runtime, Value::from("id"), glue_relation()),
+                "\"id\""
+            );
+            assert_eq!(
+                quote(&runtime, Value::from("ID"), glue_relation()),
+                "\"id\""
+            );
+        }
+    }
+
+    #[test]
+    fn glue_quote_columns_quotes_each_name_in_a_list() {
+        for runtime in [V2, FUSION_V1] {
+            assert_eq!(
+                quote(
+                    &runtime,
+                    Value::from(vec!["id", "Order_Id"]),
+                    glue_relation()
+                ),
+                "\"id\"|\"order_id\""
+            );
+        }
+    }
+
+    #[test]
+    fn glue_quote_columns_passes_quoted_names_and_expressions_through() {
+        for runtime in [V2, FUSION_V1] {
+            assert_eq!(
+                quote(&runtime, Value::from("\"id\""), glue_relation()),
+                "\"id\""
+            );
+            assert_eq!(
+                quote(
+                    &runtime,
+                    Value::from("id || '-' || order_id"),
+                    glue_relation()
+                ),
+                "id || '-' || order_id"
+            );
+        }
+    }
+
+    #[test]
+    fn glue_quote_columns_is_a_no_op_for_none_relation() {
+        for runtime in [V2, FUSION_V1] {
+            assert_eq!(
+                quote(&runtime, Value::from(vec!["id"]), Value::from(())),
+                "id"
+            );
+        }
+    }
+
+    #[test]
+    fn glue_quote_columns_is_a_no_op_for_native_relation() {
+        for runtime in [V2, FUSION_V1] {
+            assert_eq!(
+                quote(&runtime, Value::from(vec!["id"]), native_relation()),
+                "id"
+            );
+        }
+    }
+
+    #[test]
+    fn microbatch_delete_quotes_event_time_for_glue() {
+        for runtime in [V2, FUSION_V1] {
+            let rendered = render_microbatch(&runtime, true);
+            assert!(
+                rendered.contains(&format!(
+                    "DBT_INTERNAL_TARGET.\"event_ts\" >= to_timestamp_tz('{EVENT_TIME_START}')"
+                )) && rendered.contains(&format!(
+                    "DBT_INTERNAL_TARGET.\"event_ts\" < to_timestamp_tz('{EVENT_TIME_END}')"
+                )),
+                "expected quoted event_time in both batch predicates, got:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn microbatch_delete_is_unchanged_without_catalog_relation() {
+        for runtime in [V2, FUSION_V1] {
+            let rendered = render_microbatch(&runtime, false);
+            assert!(
+                rendered.contains("DBT_INTERNAL_TARGET.event_ts >= to_timestamp_tz(")
+                    && !rendered.contains("\"event_ts\" >="),
+                "a strategy dict without catalog_relation must render as before, got:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn microbatch_wraps_delete_insert_in_explicit_transaction() {
+        for runtime in [V2, FUSION_V1, CORE_1X] {
+            let rendered = render_microbatch(&runtime, false);
+            let normalized = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert_eq!(
+                normalized,
+                format!(
+                    "begin; delete from T DBT_INTERNAL_TARGET where ( \
+                     DBT_INTERNAL_TARGET.event_ts >= to_timestamp_tz('{EVENT_TIME_START}') \
+                     and DBT_INTERNAL_TARGET.event_ts < to_timestamp_tz('{EVENT_TIME_END}') );\
+                     insert into T (\"id\", \"order_id\", \"name\", \"event_ts\") ( \
+                     select \"id\", \"order_id\", \"name\", \"event_ts\" from S ); commit;"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn microbatch_skips_transaction_for_catalog_linked_database() {
+        let config_model = Value::from_serialize(BTreeMap::from([(
+            "config",
+            BTreeMap::from([("materialized", "incremental")]),
+        )]));
+        for runtime in [V2, FUSION_V1, CORE_1X] {
+            let rendered = render_microbatch_for(&runtime, false, config_model.clone());
+            let normalized = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                normalized.starts_with("delete from T DBT_INTERNAL_TARGET")
+                    && normalized.ends_with("from S )")
+                    && !normalized.contains("begin;")
+                    && !normalized.contains("commit;"),
+                "a catalog-linked database must not get begin/commit, got:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn merge_update_columns_are_quoted_for_glue() {
+        for runtime in [V2, FUSION_V1] {
+            let h = harness(&runtime);
+            h.mock()
+                .on("build_catalog_relation", |_| Ok(glue_relation()));
+            let ctx = BTreeMap::from([
+                ("dbt_version".to_string(), Value::from(runtime.dbt_version)),
+                (
+                    "config".to_string(),
+                    Value::from_dyn_object(default_mock_config()),
+                ),
+                ("dest_columns".to_string(), dest_columns()),
+            ]);
+            let rendered = h
+                .render(
+                    "{{ get_merge_update_columns(['name'], none, dest_columns) | join('|') }}",
+                    ctx,
+                )
+                .expect("get_merge_update_columns should render");
+            assert_eq!(rendered.trim(), "\"name\"");
+        }
     }
 }

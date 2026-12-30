@@ -13,8 +13,10 @@ use dbt_yaml::{Spanned, Verbatim};
 use indexmap::IndexMap;
 use schemars::JsonSchema;
 
-use crate::schemas::common::{DbtQuoting, DocsConfig, Hooks, merge_meta, merge_tags, merge_vec};
-use crate::schemas::properties::model_properties::{DataTestState, ModelState};
+use crate::schemas::common::{
+    DbtQuoting, DocsConfig, Hooks, SqlStaticAnalysisConfig, StaticAnalysisConfig, merge_meta,
+    merge_tags, merge_vec,
+};
 use crate::schemas::serde::{
     IndexesConfig, OmissibleGrantConfig, PrimaryKeyConfig, StringOrArrayOfStrings,
 };
@@ -116,65 +118,44 @@ impl DefaultTo for Option<DocsConfig> {
     }
 }
 
-/// Field-level merge: each `state:` key falls back to the parent layer only when
-/// this layer leaves it unset, so setting one key on a node does not drop the
-/// others configured at a less specific layer (#16135).
-impl DefaultTo for Option<ModelState> {
+/// Field-level merge: each field falls back to the parent when the child leaves it unset.
+///
+/// A null is an unset key, for the mapping and for a field. It is not a third state as in
+/// `Omissible<Option<T>>`: the value that stops the inheritance of a field has a name (the
+/// default of the node, `schema_origin: remote` for a source), and an empty block, which YAML
+/// reads as null, stays equal to `{}`.
+impl DefaultTo for Option<StaticAnalysisConfig> {
     fn inherit_from(&mut self, parent: &Self) {
-        let Some(parent_state) = parent.as_ref() else {
-            return;
-        };
-        let Some(state) = self.as_mut() else {
-            *self = Some(parent_state.clone());
-            return;
-        };
-        // destructured so a new `ModelState` field fails to compile until merged here
-        let ModelState {
-            lag_tolerance,
-            require_fresh_data_from,
-            evaluate_volatile_sql,
-            pre_clone,
-            execute_hooks_on_any_reuse,
-            compare_unrendered_code,
-            ignore_external_modifications,
-        } = state;
-        *lag_tolerance = lag_tolerance
-            .take()
-            .or_else(|| parent_state.lag_tolerance.clone());
-        *require_fresh_data_from = require_fresh_data_from
-            .take()
-            .or_else(|| parent_state.require_fresh_data_from.clone());
-        *evaluate_volatile_sql = evaluate_volatile_sql.or(parent_state.evaluate_volatile_sql);
-        *pre_clone = pre_clone.take().or_else(|| parent_state.pre_clone.clone());
-        *execute_hooks_on_any_reuse =
-            execute_hooks_on_any_reuse.or(parent_state.execute_hooks_on_any_reuse);
-        *compare_unrendered_code = compare_unrendered_code.or(parent_state.compare_unrendered_code);
-        *ignore_external_modifications =
-            ignore_external_modifications.or(parent_state.ignore_external_modifications);
+        if let Some(config) = self {
+            if let Some(parent_config) = parent {
+                // Destructured, so that a field added to the type does not
+                // compile until it inherits here as well.
+                let StaticAnalysisConfig { schema_origin } = config;
+                if schema_origin.is_none() {
+                    *schema_origin = parent_config.schema_origin.clone();
+                }
+            }
+        } else {
+            *self = parent.clone();
+        }
     }
 }
 
-/// Field-level merge, as for [`Option<ModelState>`]: the subset of `state:` keys
-/// data tests support merges key by key rather than as a whole object.
-impl DefaultTo for Option<DataTestState> {
+/// As for `Option<StaticAnalysisConfig>`.
+impl DefaultTo for Option<SqlStaticAnalysisConfig> {
     fn inherit_from(&mut self, parent: &Self) {
-        let Some(parent_state) = parent.as_ref() else {
-            return;
-        };
-        let Some(state) = self.as_mut() else {
-            *self = Some(parent_state.clone());
-            return;
-        };
-        let DataTestState {
-            require_fresh_data_from,
-            evaluate_volatile_sql,
-            compare_unrendered_code,
-        } = state;
-        *require_fresh_data_from = require_fresh_data_from
-            .take()
-            .or_else(|| parent_state.require_fresh_data_from.clone());
-        *evaluate_volatile_sql = evaluate_volatile_sql.or(parent_state.evaluate_volatile_sql);
-        *compare_unrendered_code = compare_unrendered_code.or(parent_state.compare_unrendered_code);
+        if let Some(config) = self {
+            if let Some(parent_config) = parent {
+                // Destructured, so that a field added to the type does not
+                // compile until it inherits here as well.
+                let SqlStaticAnalysisConfig { schema_origin } = config;
+                if schema_origin.is_none() {
+                    *schema_origin = parent_config.schema_origin.clone();
+                }
+            }
+        } else {
+            *self = parent.clone();
+        }
     }
 }
 
@@ -328,15 +309,6 @@ impl DefaultTo for OmissibleGrantConfig {
     }
 }
 
-/// Delegate `DefaultTo` for `WarehouseSpecificNodeConfig` to its `ResolvableConfig::default_to`.
-/// This allows `__warehouse_specific_config__` fields to participate in `default_to_fields`.
-impl DefaultTo for crate::schemas::project::configs::common::WarehouseSpecificNodeConfig {
-    fn inherit_from(&mut self, parent: &Self) {
-        use crate::schemas::project::ResolvableConfig;
-        ResolvableConfig::default_to(self, parent);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // ReplaceIfNone implementations for all config field types.
 // ---------------------------------------------------------------------------
@@ -354,7 +326,6 @@ impl<T: Clone> ReplaceIfNone for Spanned<T> {}
 // Free-form YmlValue fields (e.g. ClickHouse dictionary `lifetime`/`range`/`update_lag`)
 // replace wholesale — no deep merge.
 impl ReplaceIfNone for YmlValue {}
-impl ReplaceIfNone for dbt_yaml::Timestamp {}
 
 // std collections used as replace-if-none fields.
 // BTreeMap<String, YmlValue> is distinct from BTreeMap<Spanned<String>, String>
@@ -402,19 +373,3 @@ impl ReplaceIfNone for crate::schemas::serde::StringOrInteger {}
 
 // crate::schemas::manifest types
 impl ReplaceIfNone for crate::schemas::manifest::GrantAccessToTarget {}
-
-// crate::schemas::properties types
-impl ReplaceIfNone for crate::schemas::properties::FunctionKind {}
-impl ReplaceIfNone for crate::schemas::properties::Volatility {}
-
-// crate::schemas::properties::model_properties types
-impl ReplaceIfNone for crate::schemas::properties::model_properties::ModelFreshness {}
-
-// Config-internal types
-impl ReplaceIfNone for crate::schemas::project::configs::check_config::SelectionFilterOn {}
-impl ReplaceIfNone for crate::schemas::project::configs::function_config::FunctionSnowflakeConfig {}
-impl ReplaceIfNone for crate::schemas::project::configs::model_config::DataLakeObjectCategory {}
-impl ReplaceIfNone for crate::schemas::project::configs::model_config::LatestVersionPointer {}
-impl ReplaceIfNone for crate::schemas::project::configs::saved_query_config::ExportConfigExportAs {}
-impl ReplaceIfNone for crate::schemas::project::configs::saved_query_config::SavedQueryCache {}
-impl ReplaceIfNone for crate::schemas::project::configs::snapshot_config::SnapshotMetaColumnNames {}

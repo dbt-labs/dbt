@@ -7,6 +7,13 @@ the libraries, creates Homebrew resource archives, and emits per-target
 generated output tree and is replaced on each run. Libraries are included in the
 CLI archives and the `dbt` Python wheel; the runner archive is independent.
 
+A package's `cdn_path_template` names its file on the CDN:
+
+- `{version}` is `upstream_version`, with a `+` percent-encoded. The CDN reads a
+  `+` in a path as a space.
+- `{target}` is the Rust target. For Linux it is `<arch>-manylinux_2_17-linux-gnu`.
+- `{extension}` is `so`, `dylib` or `dll`.
+
 ## Layout
 
 Every channel performs a prefixed install, and nothing is ever written outside the prefix: `dbt` at `<prefix>/bin/dbt` and the
@@ -22,7 +29,7 @@ nearest `lib/` directory and loads from its `dbt/` subdirectory.
 | PyPI | the environment prefix; the wheel's data scheme installs to `<prefix>/lib/dbt/` |
 
 Inside the Python extension the executable is the interpreter, so
-`dbt_python_core::register` locates `lib/dbt` from the installed `dbt` package and
+`dbt_wheel_core::register` locates `lib/dbt` from the installed `dbt` package and
 hands it to `dbt_adbc::driver::set_libs_directory`.
 
 The managed (bridge) connection loads `adbc_driver_bridge` from this directory.

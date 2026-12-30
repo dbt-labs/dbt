@@ -6,15 +6,12 @@ use std::{
 };
 
 use crate::connection::{ConnectionGuard, DynConnectionFactory};
-use crate::{
-    AdapterResult, AdapterType,
-    errors::{AdapterError, AdapterErrorKind},
-    sql_types::TypeOps,
-};
+use crate::{AdapterResult, AdapterType, sql_types::TypeOps};
 use arrow::array::RecordBatch;
 use arrow_schema::{DataType, Field, Schema};
 use chrono::{DateTime, Utc};
 use dbt_adapter_engine::MapReduce;
+use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind};
 use dbt_common::AsyncAdapterResult;
 use dbt_common::cancellation::{Cancellable, CancellationToken};
 use dbt_schemas::schemas::{dbt_catalogs::DbtCatalogsView, relations::base::BaseRelation};
@@ -140,17 +137,34 @@ pub(crate) mod redshift;
 pub(crate) mod salesforce;
 pub mod snowflake; // XXX: temporarily pub before the refactor is complete
 pub(crate) mod spark;
+pub(crate) mod stage_listing;
 pub(crate) mod view_definition;
 
 // Re-export `metadata_adapter` symbols
 // NOTE: this is temporary until all the metadata-releated code
 // is verticalized and moved to the metadata module.
 pub use metadata_adapter::*;
+pub use stage_listing::StageListing;
 pub use view_definition::{ViewDefinition, ViewDefinitionFetchResult};
 
 /// The canonical list of BigQuery pseudocolumns (queryable columns absent from
 /// `INFORMATION_SCHEMA`). Re-exported so other crates can share the source of truth.
 pub use bigquery::BIGQUERY_PSEUDOCOLUMNS;
+
+/// Aliases of the profile's DuckDB `attach:` entries that point at a Quack server
+/// (`path: quack:...`). Empty for any other adapter.
+pub fn duckdb_quack_aliases(config: &dbt_schemas::schemas::profiles::DbConfig) -> Vec<String> {
+    let Ok(dbt_yaml::Value::Mapping(map, _)) = config.to_yaml_value() else {
+        return Vec::new();
+    };
+    let Some(dbt_yaml::Value::Sequence(entries, _)) = map.get("attach") else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(crate::relation::duckdb::quack_attach_alias)
+        .collect()
+}
 
 pub fn routed_source_databases(
     adapter_type: AdapterType,
@@ -213,14 +227,20 @@ impl From<&dyn BaseRelation> for CatalogAndSchema {
         let rendered_catalog = if resolved_catalog.is_empty() {
             "".to_string()
         } else {
-            relation.quoted(&resolved_catalog)
+            relation
+                .quoted(&resolved_catalog)
+                .display(relation.adapter_type())
+                .to_string()
         };
 
         let resolved_schema = relation.schema_as_resolved_str().unwrap_or_default();
         let rendered_schema = if resolved_schema.is_empty() {
             "".to_string()
         } else {
-            relation.quoted(&resolved_schema)
+            relation
+                .quoted(&resolved_schema)
+                .display(relation.adapter_type())
+                .to_string()
         };
 
         Self {
@@ -248,6 +268,9 @@ impl From<&Arc<dyn BaseRelation>> for CatalogAndSchema {
 pub struct MetadataFreshness {
     pub last_altered: DateTime<Utc>,
     pub is_view: bool,
+    /// The warehouse's own object type (e.g. Snowflake `TABLE_TYPE`), when the
+    /// adapter reports it. Interpreted by the adapter, never compared across adapters.
+    pub object_type: Option<String>,
 }
 
 /// Per-source freshness override. Mirrors the dbt-core plugin's `loaded_at_query` /
@@ -269,6 +292,11 @@ pub enum FreshnessOverride {
 }
 
 impl MetadataFreshness {
+    pub fn with_object_type(mut self, object_type: Option<String>) -> Self {
+        self.object_type = object_type;
+        self
+    }
+
     /// Create from seconds
     pub fn from_secs(timestamp: i64, is_view: bool) -> AdapterResult<Self> {
         let last_altered = DateTime::from_timestamp(timestamp, 0).ok_or_else(|| {
@@ -281,6 +309,7 @@ impl MetadataFreshness {
         Ok(Self {
             last_altered,
             is_view,
+            object_type: None,
         })
     }
 
@@ -296,6 +325,7 @@ impl MetadataFreshness {
         Ok(Self {
             last_altered,
             is_view,
+            object_type: None,
         })
     }
 
@@ -311,6 +341,7 @@ impl MetadataFreshness {
         Ok(Self {
             last_altered,
             is_view,
+            object_type: None,
         })
     }
 
@@ -321,6 +352,7 @@ impl MetadataFreshness {
         Ok(Self {
             last_altered,
             is_view,
+            object_type: None,
         })
     }
 }
@@ -407,20 +439,10 @@ pub fn new_arrow_field_with_metadata(
 pub fn get_input_schema_database_and_table<'a>(
     relation: &'a Arc<dyn BaseRelation>,
 ) -> AdapterResult<(Cow<'a, str>, Cow<'a, str>, Cow<'a, str>)> {
-    let table_name = relation.semantic_fqn();
-
-    let parts: Vec<&str> = table_name.split('.').collect();
-    if parts.len() != 3 {
-        return Err(AdapterError::new(
-            AdapterErrorKind::UnexpectedResult,
-            format!("Invalid table name format: {table_name}"),
-        ));
-    }
-    // database will be used as an identifier
-    let database = table_name.split('.').next().ok_or_else(|| {
+    let database = relation.database_as_resolved_str().map_err(|e| {
         AdapterError::new(
             AdapterErrorKind::UnexpectedResult,
-            "relation database should not be None",
+            format!("relation database should not be None: {e}"),
         )
     })?;
 
@@ -438,13 +460,14 @@ pub fn get_input_schema_database_and_table<'a>(
         )
     })?;
 
-    Ok((input_schema, Cow::Owned(database.to_owned()), input_table))
+    Ok((input_schema, database, input_table))
 }
 
-/// Builds and returns ([WhereClausesByDb], [RelationsByDb]) from a list of [BaseRelation]
-/// [WhereClausesByDb] maps databases to statements that select their schema+tables in the relation
-/// [RelationsByDb] keys the database to the cloned [BaseRelation]
-/// We expect a fqn from the relation in format <database>.<schema>.<table>
+/// Builds and returns ([WhereClausesByDb], [RelationsByDb]) from a list of [BaseRelation].
+/// Both maps use the relation's resolved, unquoted database name as the key;
+/// consumers must render that key safely before interpolating it into SQL.
+/// [WhereClausesByDb] maps databases to escaped schema/table predicates, and
+/// [RelationsByDb] maps databases to the cloned relations.
 pub fn build_relation_clauses(
     relations: &[Arc<dyn BaseRelation>],
 ) -> AdapterResult<(WhereClausesByDb, RelationsByDb)> {
@@ -453,6 +476,11 @@ pub fn build_relation_clauses(
     let mut relations_by_database = BTreeMap::new();
     for relation in relations {
         let (input_schema, database, input_table) = get_input_schema_database_and_table(relation)?;
+        let adapter_type = relation.adapter_type();
+        let input_schema =
+            dbt_adapter_sql::literal::escape_string_literal(&input_schema, adapter_type);
+        let input_table =
+            dbt_adapter_sql::literal::escape_string_literal(&input_table, adapter_type);
 
         where_clauses_by_database
             .entry(database.as_ref().to_owned())
@@ -503,7 +531,6 @@ mod tests {
     use super::*;
     use crate::relation::Relation;
     use dbt_schemas::schemas::relations::DEFAULT_RESOLVED_QUOTING;
-    use dbt_test_primitives::assert_contains;
 
     #[test]
     fn test_build_relation_clauses() {
@@ -542,38 +569,40 @@ mod tests {
         // Test where clauses
         assert_eq!(where_clauses.len(), 2);
         assert_eq!(
-            where_clauses.get("\"db1\"").unwrap(),
+            where_clauses.get("db1").unwrap(),
             &vec![
                 "table_schema = 'schema1' and table_name = 'table1'",
                 "table_schema = 'schema2' and table_name = 'table2'"
             ]
         );
         assert_eq!(
-            where_clauses.get("\"db2\"").unwrap(),
+            where_clauses.get("db2").unwrap(),
             &vec!["table_schema = 'schema1' and table_name = 'table3'"]
         );
 
         // Test relations by database
         assert_eq!(relations_by_db.len(), 2);
-        assert_eq!(relations_by_db.get("\"db1\"").unwrap().len(), 2);
-        assert_eq!(relations_by_db.get("\"db2\"").unwrap().len(), 1);
+        assert_eq!(relations_by_db.get("db1").unwrap().len(), 2);
+        assert_eq!(relations_by_db.get("db2").unwrap().len(), 1);
     }
 
     #[test]
-    fn test_build_relation_clauses_invalid_fqn() {
+    fn test_build_relation_clauses_escapes_untrusted_components() {
         let relations = vec![Arc::new(
             Relation::new(
                 AdapterType::Snowflake,
-                "invalid.fqn".to_string(), // This will cause an error as it contains a dot
-                "schema1".to_string(),
-                "table1".to_string(),
+                "db.with.dot".to_string(),
+                r"schema\name'".to_string(),
+                "table'; select 1; --".to_string(),
             )
             .with_quoting(DEFAULT_RESOLVED_QUOTING),
         ) as Arc<dyn BaseRelation>];
 
-        let result = build_relation_clauses(&relations);
-        assert!(result.is_err());
-        assert_contains!(result.unwrap_err().to_string(), "Invalid table name format");
+        let (where_clauses, _) = build_relation_clauses(&relations).unwrap();
+        assert_eq!(
+            where_clauses.get("db.with.dot").unwrap(),
+            &[r"table_schema = 'schema\\name''' and table_name = 'table''; select 1; --'"]
+        );
     }
 
     #[test]

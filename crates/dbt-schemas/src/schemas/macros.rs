@@ -33,7 +33,7 @@ pub struct MacroConfig {
     pub meta: BTreeMap<String, Value>,
     #[serde(
         default,
-        serialize_with = "crate::schemas::serde::serialize_docs_with_nulls"
+        serialize_with = "crate::schemas::common::serde_utils::serialize_docs_with_nulls"
     )]
     pub docs: DocsConfig,
 }

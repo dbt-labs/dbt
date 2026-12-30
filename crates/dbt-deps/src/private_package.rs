@@ -4,7 +4,7 @@ use std::str::FromStr;
 
 use async_trait::async_trait;
 use dbt_common::{ErrorCode, FsError, FsResult, err};
-use dbt_schemas::schemas::ResolvedCloudConfig;
+use dbt_schemas_core::dbt_cloud::ResolvedCloudConfig;
 
 /// A private package definition, rendered and ready to hand to a
 /// [`PrivatePackageResolver`].
