@@ -1,0 +1,7 @@
+kind: Fixes
+body: Keep the Jinja join separator after leading empty items instead of dropping it.
+time: 2026-12-30T13:55:00-05:00
+custom:
+    author: ksaiharshavinay
+    issue: "17707"
+    project: dbt-core

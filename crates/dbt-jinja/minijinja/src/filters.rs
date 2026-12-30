@@ -608,10 +608,12 @@ mod builtins {
         }));
 
         let mut rv = String::new();
+        let mut first = true;
         for item in iter {
-            if !rv.is_empty() {
+            if !first {
                 rv.push_str(joiner);
             }
+            first = false;
 
             let value_to_join = if let Some(ref attr) = attr {
                 get_attr_or_default(&item, attr, &Value::UNDEFINED)
