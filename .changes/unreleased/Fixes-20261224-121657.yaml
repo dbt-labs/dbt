@@ -1,0 +1,7 @@
+kind: Fixes
+body: Compare Databricks contract types without the case of struct fields and without nested not null
+time: 2026-12-24T12:16:57.4840313+01:00
+custom:
+    author: Korijn
+    issue: "17569"
+    project: dbt-core

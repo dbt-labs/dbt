@@ -5,6 +5,9 @@ All adapter macros are currently maintained in:
 
 ## Changelog
 
+### [2026-12-24]
+  - dbt-databricks: new `databricks__format_column` compares contract types without the case of struct fields and without nested `not null` (https://github.com/dbt-labs/dbt/issues/17569; Fusion-first; not yet upstream)
+
 ### [2026-12-02]
   - dbt-duckdb: snapshots on a Quack server stage in `<alias>.dbt_temp`; `duckdb__current_timestamp` returns `current_timestamp` (https://github.com/duckdb/duckdb-quack/issues/374); `get_dbt_valid_to_current` is dispatchable and DuckDB avoids `nullif` (https://github.com/duckdb/duckdb-quack/issues/375). dbt-duckdb stages Quack snapshots in `dbt_temp` too since https://github.com/duckdb/dbt-duckdb/pull/1037 (not in 1.12.0), but still uses `now()` and `nullif`. `build_snapshot_staging_table` is now dispatched, and local DuckDB snapshots stage as before
 
