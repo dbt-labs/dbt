@@ -1,0 +1,7 @@
+kind: Fixes
+body: Sort and compare Jinja `datetime` objects by value in the `min`, `max` and `sort` filters
+time: 2026-11-29T01:27:32.672897-03:00
+custom:
+    author: caiotheodoro
+    issue: "17318"
+    project: dbt-core
