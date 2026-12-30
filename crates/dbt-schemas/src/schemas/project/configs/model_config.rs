@@ -429,6 +429,18 @@ pub struct ProjectModelConfig {
     pub merge_update_columns: Option<StringOrArrayOfStrings>,
     #[serde(rename = "+snowflake")]
     pub snowflake: Option<ModelSnowflakeConfig>,
+    #[serde(rename = "+merge_clauses")]
+    pub merge_clauses: Option<BTreeMap<String, YmlValue>>,
+    #[serde(rename = "+merge_update_condition")]
+    pub merge_update_condition: Option<String>,
+    #[serde(rename = "+merge_insert_condition")]
+    pub merge_insert_condition: Option<String>,
+    #[serde(rename = "+merge_on_using_columns")]
+    pub merge_on_using_columns: Option<StringOrArrayOfStrings>,
+    #[serde(rename = "+merge_update_set_expressions")]
+    pub merge_update_set_expressions: Option<BTreeMap<String, YmlValue>>,
+    #[serde(rename = "+merge_returning_columns")]
+    pub merge_returning_columns: Option<StringOrArrayOfStrings>,
     #[serde(
         default,
         rename = "+merge_with_schema_evolution",
@@ -833,6 +845,12 @@ impl TypedRecursiveConfig for ProjectModelConfig {
             || self.merge_exclude_columns.is_some()
             || self.merge_update_columns.is_some()
             || self.snowflake.is_some()
+            || self.merge_clauses.is_some()
+            || self.merge_update_condition.is_some()
+            || self.merge_insert_condition.is_some()
+            || self.merge_on_using_columns.is_some()
+            || self.merge_update_set_expressions.is_some()
+            || self.merge_returning_columns.is_some()
             || self.merge_with_schema_evolution.is_some()
             || self.meta.is_some()
             || self.not_matched_by_source_action.is_some()
@@ -1156,6 +1174,12 @@ impl From<ProjectModelConfig> for ModelConfig {
                 partition_by_config: config.partition_by_config,
                 distribute_by_config: config.distribute_by_config,
                 primary_key_config: config.primary_key_config,
+                merge_clauses: config.merge_clauses,
+                merge_update_condition: config.merge_update_condition,
+                merge_insert_condition: config.merge_insert_condition,
+                merge_on_using_columns: config.merge_on_using_columns,
+                merge_update_set_expressions: config.merge_update_set_expressions,
+                merge_returning_columns: config.merge_returning_columns,
                 cluster_by: config.cluster_by,
                 hours_to_expiration: config.hours_to_expiration,
                 job_execution_timeout_seconds: config.job_execution_timeout_seconds,
@@ -1386,6 +1410,12 @@ impl From<ModelConfig> for ProjectModelConfig {
             partition_by_config: warehouse_specific.partition_by_config,
             distribute_by_config: warehouse_specific.distribute_by_config,
             primary_key_config: warehouse_specific.primary_key_config,
+            merge_clauses: warehouse_specific.merge_clauses,
+            merge_update_condition: warehouse_specific.merge_update_condition,
+            merge_insert_condition: warehouse_specific.merge_insert_condition,
+            merge_on_using_columns: warehouse_specific.merge_on_using_columns,
+            merge_update_set_expressions: warehouse_specific.merge_update_set_expressions,
+            merge_returning_columns: warehouse_specific.merge_returning_columns,
             cluster_by: warehouse_specific.cluster_by,
             hours_to_expiration: warehouse_specific.hours_to_expiration,
             job_execution_timeout_seconds: warehouse_specific.job_execution_timeout_seconds,
@@ -2251,6 +2281,75 @@ __additional_properties__: {}
                 "nation".to_string(),
                 "region".to_string(),
             ]))
+        );
+    }
+
+    #[test]
+    fn test_project_model_duckdb_merge_config_round_trip() {
+        let project: ProjectModelConfig = dbt_yaml::from_str(
+            r#"
++snowflake:
+  refresh_using:
+    strategy: merge
++merge_clauses:
+  matched: update
++merge_update_condition: source.updated_at > target.updated_at
++merge_insert_condition: source.active
++merge_on_using_columns: [id]
++merge_update_set_expressions:
+  name: source.name
++merge_returning_columns: [id, name]
+__additional_properties__: {}
+"#,
+        )
+        .unwrap();
+
+        let model = ModelConfig::from(project.clone());
+        let warehouse = &model.__warehouse_specific_config__;
+        assert_eq!(warehouse.merge_clauses, project.merge_clauses);
+        assert_eq!(
+            warehouse.merge_update_condition,
+            project.merge_update_condition
+        );
+        assert_eq!(
+            warehouse.merge_insert_condition,
+            project.merge_insert_condition
+        );
+        assert_eq!(
+            warehouse.merge_on_using_columns,
+            project.merge_on_using_columns
+        );
+        assert_eq!(
+            warehouse.merge_update_set_expressions,
+            project.merge_update_set_expressions
+        );
+        assert_eq!(
+            warehouse.merge_returning_columns,
+            project.merge_returning_columns
+        );
+
+        let round_trip = ProjectModelConfig::from(model);
+        assert_eq!(round_trip.snowflake, project.snowflake);
+        assert_eq!(round_trip.merge_clauses, project.merge_clauses);
+        assert_eq!(
+            round_trip.merge_update_condition,
+            project.merge_update_condition
+        );
+        assert_eq!(
+            round_trip.merge_insert_condition,
+            project.merge_insert_condition
+        );
+        assert_eq!(
+            round_trip.merge_on_using_columns,
+            project.merge_on_using_columns
+        );
+        assert_eq!(
+            round_trip.merge_update_set_expressions,
+            project.merge_update_set_expressions
+        );
+        assert_eq!(
+            round_trip.merge_returning_columns,
+            project.merge_returning_columns
         );
     }
 
