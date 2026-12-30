@@ -1,0 +1,7 @@
+kind: Fixes
+body: Validate Databricks view column documentation against the updated schema after ALTER VIEW.
+time: 2026-12-30T14:11:52.335604979Z
+custom:
+    author: sd-db
+    issue: "17705"
+    project: dbt-core

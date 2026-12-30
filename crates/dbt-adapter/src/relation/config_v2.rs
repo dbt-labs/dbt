@@ -389,6 +389,12 @@ impl Object for RelationConfig {
                     .downcast_object::<RelationConfig>()
                 {
                     let change_set = RelationConfig::diff(self.as_ref(), existing.as_ref());
+                    crate::relation::databricks::config::components::column_comments::warn_missing_columns_for_changeset(
+                        self,
+                        &existing,
+                        &change_set,
+                        parser.get_optional("is_view").unwrap_or(false),
+                    );
                     if !change_set.is_empty() {
                         let intermediate_map = Value::from(ValueMap::from([
                             (

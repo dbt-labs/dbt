@@ -4,8 +4,8 @@
    Parsing models/foobar.sql
  Rendering models/foobar.sql
    Running models/foobar.sql
-    Warned model databricks_view_update_via_alter_add_column.foobar (view) [1 of 1 in duration]
+ Succeeded model databricks_view_update_via_alter_add_column.foobar (view) [1 of 1 in duration]
 ==================== Execution Summary =====================
-Finished 'run' with 1 warning for target 'databricks' [duration]
+Finished 'run' successfully for target 'databricks' [duration]
 Processed: 1 model
-Summary: 1 total | 1 warn
+Summary: 1 total | 1 success

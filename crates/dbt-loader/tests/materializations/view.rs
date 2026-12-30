@@ -236,6 +236,21 @@ mod snowflake {
 
 mod databricks {
     use super::*;
+    use dbt_adapter::{AdapterImpl, sql_types::DefaultTypeOps, stmt_splitter::DefaultStmtSplitter};
+    use dbt_schemas::schemas::{
+        DbtModel, InternalDbtNodeWrapper,
+        common::{DbtMaterialization, PersistDocsConfig},
+        dbt_column::DbtColumn,
+        relations::DEFAULT_RESOLVED_QUOTING,
+    };
+    use dbt_tracing::{
+        SeverityNumber, TelemetryOutputFlags,
+        emit::create_root_info_span,
+        init::create_tracing_subcriber_with_layer,
+        layer::ConsumerLayer,
+        test_support::mocks::{MockDynSpanEvent, TestLayer, test_data_layer},
+    };
+
     const ADAPTER: AdapterType = AdapterType::Databricks;
 
     // -- use_materialization_v2 = false, default --------------------
@@ -532,6 +547,191 @@ mod databricks {
     }
 
     #[test]
+    fn v2_column_docs_follow_the_applied_view_schema() {
+        const ID_ONLY: &str = "select 1 as id";
+        const WITH_MSG: &str = "select 1 as id, 'hi' as msg";
+        let adapter = AdapterImpl::new_mock(
+            ADAPTER,
+            BTreeMap::new(),
+            DEFAULT_RESOLVED_QUOTING,
+            Arc::new(DefaultTypeOps::new(ADAPTER)),
+            Arc::new(DefaultStmtSplitter),
+        );
+        let relation_config = |sql: &str, columns: &[(&str, &str)], relation_doc: &str| {
+            let mut model = DbtModel::default();
+            model.__base_attr__.materialized = DbtMaterialization::View;
+            model.__base_attr__.persist_docs = Some(PersistDocsConfig {
+                columns: Some(true),
+                relation: Some(true),
+            });
+            model.__common_attr__.description = Some(relation_doc.to_owned());
+            model.__base_attr__.columns = columns
+                .iter()
+                .map(|&(name, description)| {
+                    Arc::new(DbtColumn {
+                        name: name.to_owned(),
+                        description: Some(description.to_owned()),
+                        ..Default::default()
+                    })
+                })
+                .collect();
+            model.__model_attr__.compiled_code = Some(sql.to_owned());
+            adapter
+                .get_config_from_model(&InternalDbtNodeWrapper::Model(Box::new(model)))
+                .expect("Databricks view config")
+        };
+        for (case, old_sql, sql, old_id_doc, expected_warning) in [
+            ("add", ID_ONLY, WITH_MSG, "Identifier", false),
+            ("drop", WITH_MSG, ID_ONLY, "Identifier", true),
+            ("no-op", ID_ONLY, ID_ONLY, "Identifier", true),
+            ("metadata", ID_ONLY, ID_ONLY, "Old ID comment", true),
+            ("rebuild", ID_ONLY, ID_ONLY, "Identifier", true),
+        ] {
+            let mut harness = existing_view_alter_harness(true);
+            let relation_doc = if case == "rebuild" {
+                harness
+                    .env_mut()
+                    .env
+                    .add_function("load_result", |_: Value| {
+                        Value::from_serialize(BTreeMap::from([(
+                            "table",
+                            BTreeMap::from([("top_level_column_names", ["id"])]),
+                        )]))
+                    });
+                "Updated relation comment"
+            } else {
+                "Relation comment"
+            };
+            let mut old_columns = vec![("id", old_id_doc)];
+            if old_sql == WITH_MSG {
+                old_columns.push(("msg", "Message"));
+            }
+            let current = relation_config(old_sql, &old_columns, "Relation comment");
+            // Document Msg with different casing from the view column.
+            let documented = [("id", "Identifier"), ("Msg", "Message")];
+            let desired = relation_config(sql, &documented, relation_doc);
+            harness
+                .mock()
+                .on("get_relation_config", move |_| Ok(current.clone()));
+            harness
+                .mock()
+                .on("get_config_from_model", move |_| Ok(desired.clone()));
+            harness.mock().on("has_feature", |_| Ok(Value::from(true)));
+            harness
+                .mock()
+                .on("quote", |args| Ok(Value::from(format!("`{}`", args[0]))));
+            let mut final_names = vec![BTreeMap::from([("name", "id")])];
+            if sql == WITH_MSG {
+                final_names.push(BTreeMap::from([("name", "msg")]));
+            }
+            harness.mock().on("get_columns_in_relation", move |_| {
+                Ok(Value::from_serialize(&final_names))
+            });
+            let docs: BTreeMap<_, _> = documented
+                .into_iter()
+                .map(|(name, description)| {
+                    (
+                        name,
+                        BTreeMap::from([("name", name), ("description", description)]),
+                    )
+                })
+                .collect();
+            let mut comments = BTreeMap::from([("id", docs["id"].clone())]);
+            if sql == WITH_MSG {
+                comments.insert("msg", docs["Msg"].clone());
+            }
+            harness.mock().on("get_persist_doc_columns", move |_| {
+                Ok(Value::from_serialize(&comments))
+            });
+            let config = update_via_alter_config(false, None);
+            config.on("persist_column_docs", |_| Ok(Value::from(true)));
+            let model = BTreeMap::from([("columns", Value::from_serialize(&docs))]);
+            let ctx = harness
+                .materialization_context("my_view", sql)
+                .config(Value::from_dyn_object(config))
+                .with("model", Value::from_serialize(&model))
+                .build();
+
+            let (layer, _, _, events) = TestLayer::new();
+            let subscriber = create_tracing_subcriber_with_layer(
+                tracing::level_filters::LevelFilter::TRACE,
+                test_data_layer(
+                    1,
+                    None,
+                    false,
+                    std::iter::empty(),
+                    std::iter::once(Box::new(layer) as ConsumerLayer),
+                ),
+                &[],
+            )
+            .unwrap();
+            tracing::subscriber::with_default(subscriber, || {
+                let _root = create_root_info_span(MockDynSpanEvent {
+                    name: "view materialization".to_owned(),
+                    flags: TelemetryOutputFlags::ALL,
+                    ..Default::default()
+                })
+                .entered();
+                render_view(&harness, ADAPTER, ctx).expect("view materialization should render");
+            });
+
+            let events = events.lock().unwrap();
+            let warnings: Vec<_> = events
+                .iter()
+                .filter(|event| {
+                    event.severity_number == SeverityNumber::Warn
+                        && event.body.contains("are not present in the database")
+                })
+                .map(|event| event.body.as_str())
+                .collect();
+            assert_eq!(
+                warnings.len(),
+                usize::from(expected_warning),
+                "{case}: {warnings:?}"
+            );
+            if let [warning] = warnings.as_slice() {
+                assert!(
+                    warning
+                        .lines()
+                        .next()
+                        .unwrap()
+                        .to_ascii_lowercase()
+                        .ends_with(": msg"),
+                    "{case}: {warning}"
+                );
+            }
+            assert_eq!(
+                harness
+                    .mock()
+                    .observed_calls()
+                    .to("get_columns_in_relation")
+                    .count(),
+                usize::from(sql != old_sql),
+                "{case}: only ALTER VIEW AS should read the columns again",
+            );
+            let statements = executed_sql(harness.mock());
+            assert_eq!(
+                statements
+                    .iter()
+                    .any(|sql| sql.split_whitespace().take(2).eq(["ALTER", "VIEW"])),
+                sql != old_sql,
+                "{case}: {statements:?}",
+            );
+            match case {
+                "no-op" => assert!(statements.is_empty(), "{statements:?}"),
+                "rebuild" => {
+                    assert_executed_contains(harness.mock(), "create or replace view");
+                    assert_executed_contains(harness.mock(), "comment 'Identifier'");
+                }
+                _ => {
+                    assert_executed_contains(harness.mock(), "COMMENT ON COLUMN");
+                    assert_executed_contains(harness.mock(), "IS 'Identifier'");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn alter_view_query_change_reapplies_post_alter_comments_only() {
         let harness = build_view_harness(ADAPTER);
         harness
@@ -543,7 +743,7 @@ mod databricks {
             Ok(Value::from(format!("`{name}`")))
         });
         harness.mock().on("get_columns_in_relation", |_| {
-            Ok(Value::from(Vec::<Value>::new()))
+            Ok(Value::from_serialize([BTreeMap::from([("name", "id")])]))
         });
         let id_column = BTreeMap::from([(
             "id",
