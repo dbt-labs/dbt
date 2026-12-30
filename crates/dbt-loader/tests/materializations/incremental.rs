@@ -266,19 +266,45 @@ mod databricks {
     #[test]
     fn test_skip_empty_source_boundaries() {
         let mut render_failures = Vec::new();
-        for (strategy, schema_change, delete_unmatched, language, enabled, should_skip) in [
-            ("merge", "ignore", false, "sql", true, true),
-            ("append", "ignore", false, "sql", true, true),
-            ("delete+insert", "ignore", false, "sql", true, true),
-            ("merge", "ignore", true, "sql", true, false),
-            ("insert_overwrite", "ignore", false, "sql", true, false),
-            ("replace_where", "ignore", false, "sql", true, false),
-            ("microbatch", "ignore", false, "sql", true, false),
-            ("merge", "fail", false, "sql", true, false),
-            ("merge", "append_new_columns", false, "sql", true, false),
-            ("merge", "sync_all_columns", false, "sql", true, false),
-            ("merge", "ignore", false, "python", true, false),
-            ("merge", "ignore", false, "sql", false, false),
+        for (strategy, schema_change, merge_config, language, enabled, should_skip) in [
+            ("merge", "ignore", None, "sql", true, true),
+            ("append", "ignore", None, "sql", true, true),
+            ("delete+insert", "ignore", None, "sql", true, true),
+            (
+                "merge",
+                "ignore",
+                Some(("not_matched_by_source_action", "delete")),
+                "sql",
+                true,
+                false,
+            ),
+            (
+                "merge",
+                "ignore",
+                Some(("merge_actions_explicit", " \n\t ")),
+                "sql",
+                true,
+                true,
+            ),
+            (
+                "merge",
+                "ignore",
+                Some((
+                    "merge_actions_explicit",
+                    "when not matched by source then delete",
+                )),
+                "sql",
+                true,
+                false,
+            ),
+            ("insert_overwrite", "ignore", None, "sql", true, false),
+            ("replace_where", "ignore", None, "sql", true, false),
+            ("microbatch", "ignore", None, "sql", true, false),
+            ("merge", "fail", None, "sql", true, false),
+            ("merge", "append_new_columns", None, "sql", true, false),
+            ("merge", "sync_all_columns", None, "sql", true, false),
+            ("merge", "ignore", None, "python", true, false),
+            ("merge", "ignore", None, "sql", false, false),
         ] {
             let mut harness = build_harness();
             harness
@@ -292,9 +318,9 @@ mod databricks {
                 let default = args.get(1).cloned().unwrap_or(Value::UNDEFINED);
                 Ok(match args.first().and_then(Value::as_str) {
                     Some("skip_merge_on_empty_source") => Value::from(enabled),
-                    Some("not_matched_by_source_action") if delete_unmatched => {
-                        Value::from("delete")
-                    }
+                    Some(key) => merge_config
+                        .filter(|(config_key, _)| *config_key == key)
+                        .map_or(default, |(_, value)| Value::from(value)),
                     _ => default,
                 })
             });
@@ -322,7 +348,7 @@ mod databricks {
                 ctx,
             ) {
                 render_failures.push(format!(
-                    "{strategy}/{schema_change}/{language}/enabled={enabled}/delete_unmatched={delete_unmatched}: {error:?}"
+                    "{strategy}/{schema_change}/{language}/enabled={enabled}/merge_config={merge_config:?}: {error:?}"
                 ));
                 continue;
             }
@@ -335,7 +361,7 @@ mod databricks {
             } else {
                 assert!(
                     sqls.is_empty(),
-                    "ineligible source must not be probed or skipped: {sqls:?}"
+                    "ineligible source must not be probed or skipped ({merge_config:?}): {sqls:?}"
                 );
             }
         }

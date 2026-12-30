@@ -1,10 +1,12 @@
-{#-- Only strategies (and schema-change modes) for which an empty source is a no-op may skip;
-     replace_where, microbatch, insert_overwrite and merge with not_matched_by_source_action
-     can delete or overwrite rows even when the source is empty. --#}
+{#-- Only strategies (and schema-change modes) for which an empty source is a no-op may skip.
+     A MERGE with custom clauses can delete or update rows even when the source is empty. --#}
 {% macro skip_on_empty_source_is_safe(incremental_strategy, on_schema_change) %}
+  {%- set merge_actions_explicit = (config.get('merge_actions_explicit') or '') | trim(' \n\t') -%}
   {%- set strategy_is_safe = (
         incremental_strategy in ['append', 'delete+insert']
-        or (incremental_strategy == 'merge' and not config.get('not_matched_by_source_action'))) -%}
+        or (incremental_strategy == 'merge'
+            and not config.get('not_matched_by_source_action')
+            and not merge_actions_explicit)) -%}
   {{ return(on_schema_change == 'ignore' and strategy_is_safe) }}
 {% endmacro %}
 

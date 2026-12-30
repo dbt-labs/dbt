@@ -86,7 +86,7 @@ mod databricks {
             let rendered = harness
                 .render(template, ctx)
                 .unwrap_or_else(|e| panic!("relation type boundary failed for {template}: {e:?}"));
-            let sqls = crate::macro_test_harness::executed_sql(harness.mock());
+            let sqls = executed_sql(harness.mock());
             let sql = sqls.first().map(String::as_str).unwrap_or(&rendered);
             let sql = sql.split_whitespace().collect::<Vec<_>>().join(" ");
             assert!(
