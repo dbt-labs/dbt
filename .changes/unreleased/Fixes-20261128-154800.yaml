@@ -1,0 +1,7 @@
+kind: Fixes
+body: Include eligible multi-parent data tests when cautious indirect selection combines their dependencies through a union.
+time: 2026-11-28T15:48:00-06:00
+custom:
+    author: adiranjan25
+    issue: "17340"
+    project: dbt-core
