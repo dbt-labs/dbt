@@ -18,7 +18,9 @@
   {% set on_schema_change = incremental_validate_on_schema_change(config.get('on_schema_change'), default='ignore') %}
   {% set is_delta = (catalog_relation.file_format == 'delta' and existing_relation.is_delta) %}
   {% set is_iceberg = (catalog_relation.file_format == 'iceberg' and existing_relation.is_iceberg) %}
-  {% set is_replaceable_format = is_delta or is_iceberg %}
+  {% set switching_to_table = existing_relation.is_view or existing_relation.is_materialized_view or existing_relation.is_streaming_table %}
+  {% set should_replace = switching_to_table or full_refresh %}
+  {% set is_replaceable_format = not switching_to_table and (is_delta or is_iceberg) %}
   {% set compiled_code = adapter.clean_sql(model['compiled_code']) %}
 
   {% if use_materialization_v2() %}
@@ -26,7 +28,6 @@
     {#-- Set vars --#}
     {% set safe_create = config.get('use_safer_relation_operations', False) | as_bool  %}
     {{ log("Safe create: " ~ safe_create) }}
-    {% set should_replace = existing_relation.is_dlt or existing_relation.is_view or full_refresh %}
     {% set is_replaceable = existing_relation.can_be_replaced and is_replaceable_format %}
 
     {% set intermediate_relation = make_intermediate_relation(target_relation) %}
@@ -48,14 +49,19 @@
       {% if safe_create and existing_relation.can_be_renamed %}
         {{ log("Safe create enabled and relation can be renamed") }}
         {{ safe_relation_replace(existing_relation, staging_relation, intermediate_relation, compiled_code) }}
+        {% do cache_replaced_relation(target_relation) %}
       {% else %}
         {#-- Relation must be dropped & recreated --#}
-        {% if not is_replaceable or existing_relation.is_shallow_clone %} {#-- Delta uses `create or replace` below, except a shallow clone must be dropped --#}
+        {% set drop_existing = not is_replaceable or existing_relation.is_shallow_clone %}
+        {% if drop_existing %} {#-- Delta uses `create or replace` below, except a shallow clone must be dropped --#}
           {{ log("Dropping existing relation, as it is not replaceable") }}
           {% do adapter.drop_relation(existing_relation) %}
         {% endif %}
         {{ log("Replacing target relation") }}
         {{ create_table_at(target_relation, intermediate_relation, compiled_code) }}
+        {% if drop_existing %}
+          {% do cache_replaced_relation(target_relation) %}
+        {% endif %}
       {% endif %}
       {% do persist_docs(target_relation, model, for_relation=language=='python') %}
     {%- else -%}
@@ -124,14 +130,18 @@
       {%- endif -%}
 
       {% do persist_docs(target_relation, model, for_relation=language=='python') %}
-    {%- elif existing_relation.is_view or existing_relation.is_materialized_view or existing_relation.is_streaming_table or should_full_refresh() -%}
+    {%- elif should_replace -%}
       {#-- Relation must be dropped & recreated --#}
-      {% if not is_replaceable_format or existing_relation.is_shallow_clone %} {#-- Delta/Iceberg uses `create or replace` below, except a shallow clone must be dropped --#}
+      {% set drop_existing = not is_replaceable_format or existing_relation.is_shallow_clone %}
+      {% if drop_existing %} {#-- Delta/Iceberg uses `create or replace` below, except a shallow clone must be dropped --#}
         {% do adapter.drop_relation(existing_relation) %}
       {% endif %}
       {%- call statement('main', language=language) -%}
         {{ create_table_as(False, target_relation, compiled_code, language) }}
       {%- endcall -%}
+      {% if drop_existing %}
+        {% do cache_replaced_relation(target_relation) %}
+      {% endif %}
 
       {% if not existing_relation.is_view %}
         {% do persist_constraints(target_relation, model) %}

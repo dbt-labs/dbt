@@ -155,7 +155,24 @@ fn describe_relation(
     };
     let is_external_system = database.eq_ignore_ascii_case(SYSTEM_DATABASE)
         && schema.eq_ignore_ascii_case(INFORMATION_SCHEMA_SCHEMA);
-    let as_json_unsupported = is_external_system
+    // JSON DESCRIBE can report MANAGED for a Unity Catalog materialized view.
+    // Plain DESCRIBE returns the current type, even if the cached view has been replaced.
+    let is_cached_materialized_view = adapter.adapter_type() == AdapterType::Databricks
+        && adapter
+            .engine()
+            .relation_cache()
+            .get_relation(
+                &Relation::new(
+                    AdapterType::Databricks,
+                    database.to_string(),
+                    schema.to_string(),
+                    identifier.to_string(),
+                )
+                .with_quoting(adapter.quoting()),
+            )
+            .is_some_and(|entry| entry.relation().is_materialized_view());
+    let use_plain_describe = is_external_system
+        || is_cached_materialized_view
         || dbr_version
             .map(|v| v < EngineVersion::Full(16, 2))
             .unwrap_or(false);
@@ -166,7 +183,7 @@ fn describe_relation(
         format!("{query_catalog}.{query_schema}.{query_identifier}")
     };
     let plain_sql = format!("DESCRIBE TABLE EXTENDED {fqn}");
-    if as_json_unsupported {
+    if use_plain_describe {
         return adapter
             .engine()
             .execute(Some(state), conn.as_mut(), ctx, &plain_sql, token)

@@ -1039,9 +1039,13 @@ mod stmt_txn {
     }
 
     /// What a [`ScriptedConnection`] does with its next statement, in order.
-    #[derive(Clone, Copy)]
+    #[derive(Clone)]
     enum Step {
         Ok,
+        Batch {
+            sql: String,
+            batch: RecordBatch,
+        },
         /// The statement is rejected with this SQLSTATE.
         Fail(&'static [u8; 5]),
         /// The statement is rejected with this vendor code.
@@ -1153,6 +1157,11 @@ mod stmt_txn {
                     std::iter::empty(),
                     schema,
                 ))),
+                Step::Batch { sql, batch } => {
+                    assert_eq!(self.sql, sql, "SQL for scripted batch");
+                    let schema = batch.schema();
+                    Ok(Box::new(RecordBatchIterator::new([Ok(batch)], schema)))
+                }
                 Step::Fail(sqlstate) => Err(scripted_error(sqlstate)),
                 Step::FailVendorCode(code) => Err(vendor_code_error(code)),
                 Step::StreamFail => Ok(Box::new(FailingReader(schema))),
@@ -1353,7 +1362,7 @@ mod stmt_txn {
     ) -> (AdapterResult<(AdapterResponse, AgateTable)>, Session) {
         let adapter = AdapterImpl::new(Arc::clone(&engine), None);
         let session = Arc::new(Mutex::new(Session {
-            script: script.iter().copied().collect(),
+            script: script.iter().cloned().collect(),
             ..Session::default()
         }));
         drop_thread_local_connection();
@@ -1668,13 +1677,16 @@ mod stmt_txn {
         bridge: bool,
         flags: &[(&str, bool)],
     ) -> Arc<dyn AdapterEngine> {
-        let config = Mapping::from_iter([
+        let mut config = Mapping::from_iter([
             ("host".into(), "H".into()),
             ("user".into(), "U".into()),
             ("password".into(), "P".into()),
             ("database".into(), "D".into()),
             ("schema".into(), "S".into()),
         ]);
+        if adapter_type == AdapterType::Databricks {
+            config.insert("http_path".into(), "/sql/1.0/warehouses/test".into());
+        }
         let overrides = flags
             .iter()
             .map(|(name, value)| (name.to_string(), *value))
@@ -1943,7 +1955,7 @@ mod stmt_txn {
         let sessions = RefCell::new(Vec::new());
         let open = |_: Option<&State>, _: Option<String>| {
             let session = Arc::new(Mutex::new(Session {
-                script: script.iter().copied().collect(),
+                script: script.iter().cloned().collect(),
                 ..Session::default()
             }));
             sessions.borrow_mut().push(Arc::clone(&session));
@@ -2126,6 +2138,92 @@ mod stmt_txn {
 
         fn executed(&self) -> Vec<String> {
             std::mem::take(&mut self.session.lock().unwrap().executed)
+        }
+    }
+
+    #[dbt_runtime::worker_test]
+    fn databricks_relation_hydration_uses_fresh_types() {
+        use arrow_array::{ArrayRef, StringArray};
+        use dbt_schemas_core::dbt_types::RelationType::{MaterializedView, StreamingTable, Table};
+
+        const DESCRIBE: &str = "DESCRIBE TABLE EXTENDED `catalog`.`schema`.`relation`";
+        let env = minijinja::Environment::new();
+        let state = State::new_for_env(&env);
+        for (cached_type, warehouse_type, expected_type, use_json) in [
+            (
+                MaterializedView,
+                "MATERIALIZED_VIEW",
+                MaterializedView,
+                false,
+            ),
+            (MaterializedView, "MANAGED", Table, false),
+            (Table, "MANAGED", Table, true),
+            (StreamingTable, "STREAMING_TABLE", StreamingTable, true),
+        ] {
+            let (sql, batch) = if use_json {
+                let metadata = serde_json::json!({"type": warehouse_type, "provider": "delta"});
+                let batch = RecordBatch::try_from_iter([(
+                    "json_metadata",
+                    Arc::new(StringArray::from(vec![metadata.to_string()])) as ArrayRef,
+                )]);
+                (format!("{DESCRIBE} AS JSON"), batch)
+            } else {
+                let batch = RecordBatch::try_from_iter([
+                    (
+                        "col_name",
+                        Arc::new(StringArray::from(vec!["", "Type", "Provider"])) as ArrayRef,
+                    ),
+                    (
+                        "data_type",
+                        Arc::new(StringArray::from(vec!["", warehouse_type, "delta"])) as ArrayRef,
+                    ),
+                ]);
+                (DESCRIBE.to_string(), batch)
+            };
+            let engine = engine_with(AdapterType::Databricks, false, &[]);
+            let relation = crate::relation::Relation::new(
+                AdapterType::Databricks,
+                "catalog".to_string(),
+                "schema".to_string(),
+                "relation".to_string(),
+            )
+            .with_relation_type(cached_type)
+            .with_quoting(engine.quoting());
+            engine
+                .relation_cache()
+                .insert_relation(Arc::new(relation), None);
+            let parked = ParkedNodes::new(
+                engine,
+                Session {
+                    script: [Step::Batch {
+                        sql: sql.clone(),
+                        batch: batch.unwrap(),
+                    }]
+                    .into(),
+                    ..Session::default()
+                },
+            );
+            let lookup = |hydrate| {
+                parked
+                    .adapter
+                    .get_relation(&state, "catalog", "schema", "relation", hydrate)
+            };
+            let hydrated = lookup(true);
+            assert_eq!(
+                parked.executed(),
+                [sql],
+                "{cached_type:?} to {warehouse_type}"
+            );
+            let expected_type = expected_type.to_string();
+            for relation in [hydrated.unwrap(), lookup(false).unwrap()] {
+                assert_eq!(
+                    relation.get_attr("type").unwrap().as_str(),
+                    Some(expected_type.as_str())
+                );
+                assert!(relation.get_attr("is_delta").unwrap().is_true());
+            }
+            assert!(parked.executed().is_empty());
+            drop_thread_local_connection();
         }
     }
 

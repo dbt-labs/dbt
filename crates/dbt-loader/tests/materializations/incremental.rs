@@ -9,8 +9,8 @@ use minijinja::Value;
 use minijinja::dispatch_object::DispatchObject;
 
 use crate::macro_test_harness::{
-    MacroTestHarness, MacroTestHarnessBuilder, assert_executed_contains, default_mock_config,
-    executed_sql,
+    MacroTestHarness, MacroTestHarnessBuilder, assert_executed_contains, cache_added_types,
+    default_mock_config, executed_sql,
 };
 
 fn incremental_macro_name(adapter_type: AdapterType) -> &'static str {
@@ -205,12 +205,23 @@ mod databricks {
         });
         mock.on("get_column_tags_from_model", |_| Ok(Value::UNDEFINED));
         mock.on("drop_relation", |_| Ok(Value::UNDEFINED));
+        mock.on("cache_dropped", |_| Ok(Value::UNDEFINED));
+        mock.on("cache_added", |_| Ok(Value::UNDEFINED));
         mock.on("commit", |_| Ok(Value::UNDEFINED));
         mock.on("resolve_file_format", |_| Ok(Value::from("delta")));
         mock.on("is_uniform", |_| Ok(Value::from(false)));
         mock.on("has_dbr_capability", |_| Ok(Value::from(false)));
         mock.on("is_cluster", |_| Ok(Value::from(false)));
         mock.on("optimize", |_| Ok(Value::UNDEFINED));
+        mock.on("get_columns_in_relation", |_| {
+            Ok(Value::from(Vec::<Value>::new()))
+        });
+        mock.on("parse_columns_and_constraints", |_| {
+            Ok(Value::from(vec![
+                Value::from(Vec::<Value>::new()),
+                Value::from(Vec::<Value>::new()),
+            ]))
+        });
         mock.on("quote", |args| {
             let identifier = args
                 .first()
@@ -286,15 +297,6 @@ mod databricks {
     ) -> Vec<String> {
         let harness = build_harness_with_materialization_v2(project_flag);
         harness.mock().on("get_relation", |_| Ok(Value::from(())));
-        harness.mock().on("get_columns_in_relation", |_| {
-            Ok(Value::from(Vec::<Value>::new()))
-        });
-        harness.mock().on("parse_columns_and_constraints", |_| {
-            Ok(Value::from(vec![
-                Value::from(Vec::<Value>::new()),
-                Value::from(Vec::<Value>::new()),
-            ]))
-        });
 
         let config = incremental_config_with_options(
             None,
@@ -352,6 +354,55 @@ mod databricks {
             .observed_calls()
             .assert_called("drop_relation");
         assert_executed_contains(harness.mock(), "create");
+        assert_eq!(cache_added_types(harness.mock()), ["table"]);
+    }
+
+    #[test]
+    fn v2_replaces_materialized_view_and_streaming_table_before_post_hooks() {
+        const POST_HOOK: &str = "select 'incremental_post_hook'";
+        for existing_type in [RelationType::MaterializedView, RelationType::StreamingTable] {
+            let harness = build_harness_with_materialization_v2(true);
+            let existing =
+                harness.relation("TEST_DB", "TEST_SCHEMA", "my_incr", Some(existing_type));
+            harness.mock().on("get_relation", move |_| {
+                Ok(RelationObject::new(Arc::clone(&existing)).into_value())
+            });
+            append::mock_incremental_strategy(&harness);
+            let mut ctx = incremental_ctx_with_config(
+                &harness,
+                incremental_config_with(Some("append"), false),
+            );
+            ctx.insert(
+                "post_hooks".to_string(),
+                Value::from_serialize([BTreeMap::from([
+                    ("sql", Value::from(POST_HOOK)),
+                    ("transaction", Value::from(true)),
+                ])]),
+            );
+
+            render_incremental(&harness, ADAPTER, ctx)
+                .unwrap_or_else(|e| panic!("V2 incremental over {existing_type:?} failed: {e:?}"));
+            assert_eq!(cache_added_types(harness.mock()), ["table"]);
+
+            let calls = harness.mock().observed_calls();
+            let method_position = |name| calls.iter().position(|call| call.method == name);
+            let sql_position = |fragment| {
+                calls.iter().position(|call| {
+                    call.method == "execute"
+                        && call.args[0]
+                            .as_str()
+                            .is_some_and(|sql| sql.contains(fragment))
+                })
+            };
+            let drop = method_position("drop_relation").expect("old relation should be dropped");
+            let insert = sql_position("by name select *").expect("replacement should be populated");
+            let cache = method_position("cache_added").expect("replacement should be cached");
+            let hook = sql_position(POST_HOOK).expect("post-hook should execute");
+            assert!(
+                drop < insert && insert < cache && cache < hook,
+                "{existing_type:?}"
+            );
+        }
     }
 
     #[test]

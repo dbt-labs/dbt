@@ -133,6 +133,9 @@ fn assert_existing_table_append(materialization_v2: bool) {
     render_append(&harness, false);
 
     assert_append_executed(&harness);
+    let calls = harness.mock().observed_calls();
+    calls.assert_not_called("cache_dropped");
+    calls.assert_not_called("cache_added");
 }
 
 fn assert_existing_table_full_refresh(materialization_v2: bool) {
