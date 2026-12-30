@@ -119,6 +119,18 @@ fn resource_type_literal(table: &TableSpec) -> Option<&'static str> {
     }
 }
 
+/// The statement that `views.sql` has for the table in `file`, `<ns>.<name>.parquet`: what
+/// [`base_view_statement`] gives without a `dir`. `None` for a file that is not named as a
+/// table's is.
+pub fn statement_for_file(file: &str) -> Option<String> {
+    let qualified = file.strip_suffix(".parquet")?;
+    let (ns, name) = qualified.split_once('.')?;
+    let is_table = Ns::ALL.iter().any(|known| known.prefix() == ns) && !name.is_empty();
+    is_table.then(|| {
+        format!("CREATE OR REPLACE VIEW {qualified} AS SELECT * FROM read_parquet('{file}')")
+    })
+}
+
 /// The derived views, in creation order: a view's prerequisites come first, so
 /// a caller executing the list top to bottom never binds against a view that
 /// does not exist yet.
@@ -134,6 +146,10 @@ pub fn derived_statements() -> Vec<(String, String)> {
         ("dbt_internal.resources".to_string(), resources_statement()),
     ]
 }
+
+/// The generated SQL file's name, written last by every materializer. Its
+/// presence is what marks an information schema directory as complete.
+pub const VIEWS_SQL_FILE_NAME: &str = "views.sql";
 
 /// Write `views.sql` next to the parquet files.
 pub fn write_views_sql(dir: &Path) -> Result<(), IndexError> {
@@ -163,6 +179,6 @@ pub fn write_views_sql(dir: &Path) -> Result<(), IndexError> {
         writeln!(sql, "{statement};\n").unwrap();
     }
 
-    std::fs::write(dir.join("views.sql"), sql)?;
+    std::fs::write(dir.join(VIEWS_SQL_FILE_NAME), sql)?;
     Ok(())
 }

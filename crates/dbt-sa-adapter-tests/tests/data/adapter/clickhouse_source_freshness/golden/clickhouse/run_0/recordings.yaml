@@ -1,0 +1,42 @@
+8145b93e:
+- sequence: 0
+  type: execute
+  sql: "\n    insert into `adapters_clickhouse_source_freshness_loaded_at`.events_datetime values (1, now() - interval 3 hour)\n  "
+  options:
+    clickhouse.client.query_id: query_xxRRo9MWNtc6dGsD
+8ba212af:
+- sequence: 0
+  type: execute
+  sql: "\n    insert into `adapters_clickhouse_source_freshness_loaded_at`.events_datetime64 values (1, now64(3) - interval 30 minute)\n  "
+  options:
+    clickhouse.client.query_id: query_Im2NwN6DsEbD1Rnj
+90ee411f:
+- sequence: 0
+  type: execute
+  sql: "\n    create database if not exists `adapters_clickhouse_source_freshness_loaded_at`\n  "
+  options:
+    clickhouse.client.query_id: query_tYJApNcr0sLLkHLJ
+91feab31:
+- sequence: 0
+  type: execute
+  sql: "\n    create or replace table `adapters_clickhouse_source_freshness_loaded_at`.events_datetime64 (id UInt32, loaded_at DateTime64(3)) engine = MergeTree order by id\n  "
+  options:
+    clickhouse.client.query_id: query_N8NI02Um2lUm5cML
+a781ab25:
+- sequence: 0
+  type: execute
+  sql: "\n    insert into `adapters_clickhouse_source_freshness_loaded_at`.events_query values (1, now() - interval 30 minute)\n  "
+  options:
+    clickhouse.client.query_id: query_nOY13PX4FdKHVMLT
+cebbfc91:
+- sequence: 0
+  type: execute
+  sql: "\n    create or replace table `adapters_clickhouse_source_freshness_loaded_at`.events_datetime (id UInt32, loaded_at DateTime) engine = MergeTree order by id\n  "
+  options:
+    clickhouse.client.query_id: query_EwtcKjSQ2N6U0s9p
+f199fc68:
+- sequence: 0
+  type: execute
+  sql: "\n    create or replace table `adapters_clickhouse_source_freshness_loaded_at`.events_query (id UInt32, loaded_at DateTime) engine = MergeTree order by id\n  "
+  options:
+    clickhouse.client.query_id: query_AQDkiHrgvmG33baR

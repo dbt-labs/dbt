@@ -1,0 +1,10 @@
+   dbt-oss 
+   Loading profiles.yml
+   Parsing models/c.sql
+postgres
+ Rendering models/c.sql
+postgres
+==================== Execution Summary =====================
+Finished 'compile' successfully for target 'postgres' [duration]
+Processed: 1 model
+Summary: 1 total | 1 success

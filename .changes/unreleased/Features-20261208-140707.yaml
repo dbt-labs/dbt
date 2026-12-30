@@ -1,0 +1,7 @@
+kind: Features
+body: Use the Foundry BigQuery driver by default. Set DBT_ADBC_BIGQUERY_USE_FOUNDRY=0 to use the previous driver.
+time: 2026-12-08T14:07:07.952159+01:00
+custom:
+    author: serramatutu
+    issue: ""
+    project: dbt-core

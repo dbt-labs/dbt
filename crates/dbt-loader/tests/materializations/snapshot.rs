@@ -5,7 +5,7 @@ use dbt_adapter::relation::RelationObject;
 use dbt_adapter_core::AdapterType;
 use dbt_jinja_ctx::MacroLookupContext;
 use dbt_jinja_utils::mock_object::MockJinjaObject;
-use dbt_schemas::dbt_types::RelationType;
+use dbt_schemas_core::dbt_types::RelationType;
 use minijinja::Value;
 
 use crate::macro_test_harness::{MacroTestHarness, default_mock_config, executed_sql};
@@ -169,5 +169,46 @@ mod bigquery {
     fn create_table_as_without_model_still_replaces() {
         let sql = render_create_table_as(false, None);
         assert!(sql.contains("create or replace table"), "{sql}");
+    }
+}
+
+/// Time Machine replay compares the snapshot schema query as exact text, so the dispatch wrapper
+/// must not add whitespace.
+#[test]
+fn get_dbt_valid_to_current_dispatch_adds_no_whitespace() {
+    for adapter_type in [
+        AdapterType::Snowflake,
+        AdapterType::Bigquery,
+        AdapterType::Redshift,
+        AdapterType::Databricks,
+    ] {
+        let harness = MacroTestHarness::for_adapter(adapter_type)
+            .load_all_macros()
+            .with_stub_functions()
+            .build()
+            .expect("harness should build");
+        let render = |macro_name: &str| {
+            let ctx = harness
+                .materialization_context("my_snapshot", SNAPSHOT_SQL)
+                .with("config", Value::from_dyn_object(snapshot_config()))
+                .with(
+                    "strategy",
+                    Value::from_serialize(BTreeMap::from([("updated_at", "updated_at")])),
+                )
+                .with(
+                    "columns",
+                    Value::from_serialize(BTreeMap::from([("dbt_valid_to", "dbt_valid_to")])),
+                )
+                .build();
+            harness
+                .render(&format!("{{{{ {macro_name}(strategy, columns) }}}}"), ctx)
+                .expect("render should succeed")
+        };
+        let direct = render("default__get_dbt_valid_to_current");
+        assert!(
+            direct.contains("nullif(updated_at, updated_at)"),
+            "{direct}"
+        );
+        assert_eq!(render("get_dbt_valid_to_current"), direct, "{adapter_type}");
     }
 }

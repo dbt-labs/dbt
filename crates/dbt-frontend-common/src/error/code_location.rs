@@ -1,6 +1,6 @@
 use std::{cmp, ops};
 
-use dbt_antlr4::token::Token;
+use dbt_antlr_runtime::token::Token;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Hash)]

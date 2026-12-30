@@ -2,10 +2,10 @@
 use std::path::Path;
 
 use async_trait::async_trait;
-use dbt_cloud_config::ResolvedCloudConfig;
 use dbt_common::{FsResult, io_args::IoArgs};
-use dbt_schemas::schemas::packages::UpstreamProject;
 use dbt_schemas::state::DbtPackage;
+use dbt_schemas_core::dbt_cloud::ResolvedCloudConfig;
+use dbt_schemas_core::packages::UpstreamProject;
 
 use crate::args::LoadArgs;
 

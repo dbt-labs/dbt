@@ -50,11 +50,11 @@ use dbt_common::cancellation::Cancellable;
 use dbt_schemas::schemas::common::ResolvedQuoting;
 use dbt_schemas::schemas::relations::base::BaseRelation;
 
-use crate::errors::{AdapterError, AdapterErrorKind, AdapterResult};
 use crate::metadata::{
     CatalogAndSchema, FreshnessOverride, MetadataFreshness, RelationSchemaPair, RelationVec, UDF,
 };
 use crate::relation::do_create_relation;
+use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind, AdapterResult};
 
 use super::event::{CatalogSchema, CatalogSchemas, MetadataCallArgs};
 use super::{global_recorder, global_replayer};
@@ -251,6 +251,21 @@ impl MetadataResultDeserialize for BTreeMap<String, bool> {
     }
 }
 
+impl MetadataResultSerialize for BTreeMap<String, Option<i64>> {
+    fn to_recording_json(&self) -> serde_json::Value {
+        serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
+    }
+}
+
+impl MetadataResultDeserialize for BTreeMap<String, Option<i64>> {
+    fn from_recording_json(
+        json: &serde_json::Value,
+        _adapter_type: AdapterType,
+    ) -> Result<Self, String> {
+        serde_json::from_value(json.clone()).map_err(|e| e.to_string())
+    }
+}
+
 impl MetadataResultSerialize for BTreeMap<String, MetadataFreshness> {
     fn to_recording_json(&self) -> serde_json::Value {
         let entries: serde_json::Map<String, serde_json::Value> = self
@@ -261,6 +276,7 @@ impl MetadataResultSerialize for BTreeMap<String, MetadataFreshness> {
                     serde_json::json!({
                         "last_altered": v.last_altered.to_rfc3339(),
                         "is_view": v.is_view,
+                        "object_type": v.object_type,
                     }),
                 )
             })
@@ -289,12 +305,17 @@ impl MetadataResultDeserialize for BTreeMap<String, MetadataFreshness> {
                 .get("is_view")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let object_type = value
+                .get("object_type")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
 
             result.insert(
                 key.clone(),
                 MetadataFreshness {
                     last_altered,
                     is_view,
+                    object_type,
                 },
             );
         }
@@ -310,8 +331,16 @@ impl MetadataResultSerialize for BTreeMap<CatalogAndSchema, AdapterResult<Relati
             .map(|(db_schema, result)| {
                 let value = match result {
                     Ok(relations) => {
-                        let rel_names: Vec<String> =
-                            relations.iter().map(|r| r.semantic_fqn()).collect();
+                        let rel_names: Vec<serde_json::Value> = relations
+                            .iter()
+                            .map(|relation| {
+                                serde_json::json!({
+                                    "database": relation.database_as_resolved_str().ok(),
+                                    "schema": relation.schema_as_resolved_str().ok(),
+                                    "identifier": relation.identifier_as_resolved_str().ok(),
+                                })
+                            })
+                            .collect();
                         serde_json::json!({ "ok": rel_names })
                     }
                     Err(e) => serde_json::json!({ "error": e.to_string() }),
@@ -330,7 +359,7 @@ impl MetadataResultSerialize for BTreeMap<CatalogAndSchema, AdapterResult<Relati
 }
 
 /// Rebuilds the relations of a recorded `list_relations_in_parallel` entry from their
-/// `semantic_fqn` strings. The recording carries no relation type, so it stays unset.
+/// raw components or legacy `semantic_fqn` strings. The relation type stays unset.
 fn relations_from_recorded_fqns(
     ok: &serde_json::Value,
     adapter_type: AdapterType,
@@ -339,8 +368,26 @@ fn relations_from_recorded_fqns(
         .ok_or("Expected array of relation FQNs")?
         .iter()
         .map(|fqn| {
-            let fqn = fqn.as_str().ok_or("Expected relation FQN string")?;
-            relation_from_semantic_fqn(fqn, adapter_type)
+            if let Some(fqn) = fqn.as_str() {
+                return relation_from_semantic_fqn(fqn, adapter_type);
+            }
+            let component = |key: &str| -> Result<Option<String>, String> {
+                match fqn.get(key) {
+                    Some(serde_json::Value::String(value)) => Ok(Some(value.clone())),
+                    Some(serde_json::Value::Null) => Ok(None),
+                    _ => Err(format!("Expected relation component {key}")),
+                }
+            };
+            do_create_relation(
+                adapter_type,
+                component("database")?.unwrap_or_default(),
+                component("schema")?.unwrap_or_default(),
+                component("identifier")?,
+                None,
+                ResolvedQuoting::trues(),
+            )
+            .map(Arc::from)
+            .map_err(|e| format!("Failed to rebuild recorded relation: {e}"))
         })
         .collect()
 }
@@ -847,6 +894,18 @@ pub fn args_fetch_view_definitions(
     }
 }
 
+/// Create MetadataCallArgs for stage_last_modified.
+pub fn args_stage_last_modified(
+    list_statements: impl IntoIterator<Item = impl AsRef<str>>,
+) -> MetadataCallArgs {
+    MetadataCallArgs::StageLastModified {
+        list_statements: list_statements
+            .into_iter()
+            .map(|s| s.as_ref().to_string())
+            .collect(),
+    }
+}
+
 /// Create MetadataCallArgs for list_user_defined_functions.
 pub fn args_list_udfs(catalog_schemas: &BTreeMap<String, BTreeSet<String>>) -> MetadataCallArgs {
     MetadataCallArgs::ListUserDefinedFunctions {
@@ -881,15 +940,18 @@ pub fn args_create_schemas_if_not_exists(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "time-machine-replay")]
     use super::super::{
         EventReplayer, TIME_MACHINE_TEST_LOCK, get_or_init_recording, get_or_init_replayer,
         reset_time_machine_globals,
     };
     use super::*;
     use arrow_schema::{DataType, Field, TimeUnit};
+    #[cfg(feature = "time-machine-replay")]
     use dbt_common::cancellation::CancellationToken;
     use dbt_frontend_common::column_resolution::IdentifierCaseSensitivity;
-    use dbt_schemas::dbt_types::RelationType;
+    #[cfg(feature = "time-machine-replay")]
+    use dbt_schemas_core::dbt_types::RelationType;
 
     #[test]
     fn test_schema_result_serialization() {
@@ -998,6 +1060,51 @@ mod tests {
     }
 
     #[test]
+    fn list_relations_recording_round_trips_escaped_components() {
+        for adapter_type in [
+            AdapterType::Snowflake,
+            AdapterType::Databricks,
+            AdapterType::Bigquery,
+            AdapterType::ClickHouse,
+        ] {
+            for database in ["", "db\".`\\"] {
+                let schema = CatalogAndSchema {
+                    resolved_catalog: database.to_string(),
+                    resolved_schema: "sch\".`\\".to_string(),
+                    rendered_catalog: String::new(),
+                    rendered_schema: String::new(),
+                };
+                let relation = Arc::from(
+                    do_create_relation(
+                        adapter_type,
+                        database.to_string(),
+                        schema.resolved_schema.clone(),
+                        Some("a\"b`.`c\\".to_string()),
+                        None,
+                        ResolvedQuoting::trues(),
+                    )
+                    .unwrap(),
+                );
+                let original: BTreeMap<CatalogAndSchema, AdapterResult<RelationVec>> =
+                    BTreeMap::from([(schema.clone(), Ok(vec![relation]))]);
+                let json = original.to_recording_json();
+                let replayed =
+                    BTreeMap::<CatalogAndSchema, AdapterResult<RelationVec>>::from_recording_json(
+                        &json,
+                        adapter_type,
+                    )
+                    .unwrap();
+                let original = &original[&schema].as_ref().unwrap()[0];
+                let replayed = &replayed[&schema].as_ref().unwrap()[0];
+                assert_eq!(replayed.database(), original.database());
+                assert_eq!(replayed.schema(), original.schema());
+                assert_eq!(replayed.identifier(), original.identifier());
+                assert_eq!(replayed.semantic_fqn(), original.semantic_fqn());
+            }
+        }
+    }
+
+    #[test]
     fn list_relations_in_parallel_recording_json_yields_relations() {
         // Shape written by `to_recording_json`, as found in a recorded Databricks run.
         let json = serde_json::json!([{
@@ -1059,6 +1166,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "time-machine-replay")]
     #[dbt_runtime::test]
     async fn list_relations_in_parallel_replays_recorded_relations() {
         let _guard = TIME_MACHINE_TEST_LOCK.lock().await;
@@ -1165,6 +1273,33 @@ mod tests {
             }
             _ => panic!("Expected ListRelationsSchemas"),
         }
+    }
+
+    #[test]
+    fn freshness_object_type_round_trips_and_defaults_to_none() {
+        let freshness = BTreeMap::from([(
+            "db.s.t".to_string(),
+            MetadataFreshness::from_millis(1_000, false)
+                .unwrap()
+                .with_object_type(Some("BASE TABLE".to_string())),
+        )]);
+        let json = freshness.to_recording_json();
+        let back = BTreeMap::<String, MetadataFreshness>::from_recording_json(
+            &json,
+            AdapterType::Snowflake,
+        )
+        .unwrap();
+        assert_eq!(back["db.s.t"].object_type.as_deref(), Some("BASE TABLE"));
+
+        let old = serde_json::json!({
+            "db.s.t": {"last_altered": "1970-01-01T00:00:01+00:00", "is_view": false}
+        });
+        let back = BTreeMap::<String, MetadataFreshness>::from_recording_json(
+            &old,
+            AdapterType::Snowflake,
+        )
+        .unwrap();
+        assert_eq!(back["db.s.t"].object_type, None);
     }
 
     #[test]

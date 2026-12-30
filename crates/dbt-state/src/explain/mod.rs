@@ -13,6 +13,7 @@ mod tests;
 use std::collections::HashMap;
 
 use dbt_common::FsResult;
+use dbt_schemas_core::dbt_cloud::ResolvedCloudConfig;
 
 use crate::{service_client::GrpcRunCacheServiceClient, service_config::RunCacheServiceConfig};
 
@@ -43,7 +44,10 @@ use self::{
 };
 
 /// Resolve inputs for `dbt state explain`.
-pub async fn execute_state_explain(options: StateExplainOptions) -> FsResult<()> {
+pub async fn execute_state_explain(
+    options: StateExplainOptions,
+    cloud_config: Option<&ResolvedCloudConfig>,
+) -> FsResult<()> {
     let log_config = state_explain_log_config_from_env();
     let Some(log_file) = resolve_log_file(&options, &log_config)? else {
         println!("No log files found.");
@@ -54,7 +58,7 @@ pub async fn execute_state_explain(options: StateExplainOptions) -> FsResult<()>
     sort_explain_records(&mut records);
     let execution_decision_ids = execution_decision_ids(&records);
     let client = if should_fetch_service_explain(&execution_decision_ids, &options) {
-        connect_state_explain_client().await
+        connect_state_explain_client(cloud_config).await
     } else {
         None
     };
@@ -96,12 +100,14 @@ pub async fn execute_state_explain(options: StateExplainOptions) -> FsResult<()>
     Ok(())
 }
 
-async fn connect_state_explain_client() -> Option<GrpcRunCacheServiceClient> {
+async fn connect_state_explain_client(
+    cloud_config: Option<&ResolvedCloudConfig>,
+) -> Option<GrpcRunCacheServiceClient> {
     if RunCacheServiceConfig::is_explicitly_disabled_from_env() {
         return None;
     }
     let service_config =
-        run_cache_service_config_for_state_explain(|name| std::env::var(name).ok())?;
+        run_cache_service_config_for_state_explain(|name| std::env::var(name).ok(), cloud_config)?;
     GrpcRunCacheServiceClient::connect(service_config)
         .await
         .inspect_err(|err| {
@@ -112,11 +118,14 @@ async fn connect_state_explain_client() -> Option<GrpcRunCacheServiceClient> {
         .ok()
 }
 
-fn run_cache_service_config_for_state_explain<F>(get_env: F) -> Option<RunCacheServiceConfig>
+fn run_cache_service_config_for_state_explain<F>(
+    get_env: F,
+    cloud_config: Option<&ResolvedCloudConfig>,
+) -> Option<RunCacheServiceConfig>
 where
     F: FnMut(&str) -> Option<String>,
 {
-    match RunCacheServiceConfig::from_env_getter(get_env) {
+    match RunCacheServiceConfig::from_env_getter_and_cloud_config(get_env, cloud_config) {
         Ok(config) => config.enabled.then_some(config),
         Err(err) => {
             tracing::warn!("Failed to resolve the dbt State service configuration: {err}");

@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fmt,
     io::{self, Write},
     sync::{
@@ -23,7 +24,7 @@ use dbt_tracing::{
 };
 use dbt_tui_progress::ProgressController;
 
-use dbt_error::ErrorCode;
+use dbt_error::{Delivery, ErrorCode, FutureError};
 use tracing::level_filters::LevelFilter;
 
 use crate::{
@@ -33,9 +34,10 @@ use crate::{
     io_args::{FsCommand, LogFormat, ShowOptions},
     tracing::{
         data_provider::DataProvider,
+        dbt_metrics::CompatibilityProbe,
         formatters::{
             asset::AssetParsedStart,
-            color::BLUE,
+            color::{BLUE, MaybeColored},
             constants::SELECTED_NODES_TITLE,
             deps::{
                 INSTALLING_ACTION, PackageAddEnd, PackageAddStart, PackageInstallEnd,
@@ -44,14 +46,14 @@ use crate::{
             },
             generic::{GenericOpEnd, GenericOpItemEnd, GenericOpItemStart, GenericOpStart},
             hook::{HookProcessedEnd, HookProcessedStart},
-            invocation::InvocationSummary,
+            invocation::{FutureChangeLine, InvocationSummary},
             layout::{CapitalizedFirst, Delimiter, RightAligned},
             log_message::LogMessageLine,
             node::{
                 AggregatedTestGroupHeader, AggregatedTestGroupMember, CompiledCodeLine,
                 CompiledInlineCode, MicrobatchEvaluatedEnd, MicrobatchEvaluatedStart,
                 MicrobatchMember, NodeEvaluatedEnd, NodeEvaluatedStart, NodeEvaluatedStartLegacy,
-                NodeProcessedEnd, SkippedTestGroup,
+                NodeProcessedEnd, SkippedTestGroup, secondary_adapter,
             },
             phase::get_phase_progress_text,
             progress::ProgressMessageLine,
@@ -60,6 +62,7 @@ use crate::{
             thread_pool_wait::{THREAD_POOL_WAIT_START, ThreadPoolWaitEnd},
         },
         fs_error_log::get_log_message,
+        future_incompatibility_log::FutureIncompatibilityLog,
         layer::{ConsumerLayer, TelemetryConsumer},
         private_events::print_event::{StderrMessage, StdoutMessage},
     },
@@ -70,6 +73,8 @@ pub struct TuiConfig {
     pub show_options: HashSet<ShowOptions>,
     pub command: FsCommand,
     pub quiet: bool,
+    /// Show every repeat of a future-change warning instead of the first one per invocation.
+    pub show_all_deprecations: bool,
 }
 
 pub fn build_tui_layer(
@@ -126,6 +131,55 @@ impl AnyTelemetryEvent for TuiAllProcessingNodesGroup {
             .downcast_ref::<Self>()
             .map(|other_ref| std::ptr::eq(self, other_ref))
             .unwrap_or(false)
+    }
+
+    fn has_sensitive_data(&self) -> bool {
+        false
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+
+    fn clone_box(&self) -> Box<dyn AnyTelemetryEvent> {
+        Box::new(*self)
+    }
+
+    fn to_json(&self) -> Result<serde_json::Value, String> {
+        Ok(serde_json::json!({}))
+    }
+}
+
+/// A special non-exported event type for a span during which the TUI layer must not draw
+/// progress bars, because something else writes to the terminal and a bar redraw would erase
+/// or displace its output. For example a browser login that shows a link and asks for a
+/// pasted reply.
+#[derive(Debug, Clone, Copy)]
+pub struct TuiSuspendProgressBars;
+
+impl AnyTelemetryEvent for TuiSuspendProgressBars {
+    fn event_type(&self) -> &'static str {
+        "v1.internal.events.fusion.adapter.TuiSuspendProgressBars"
+    }
+
+    fn event_display_name(&self) -> String {
+        "TuiSuspendProgressBars".to_string()
+    }
+
+    fn record_category(&self) -> TelemetryEventRecType {
+        TelemetryEventRecType::Span
+    }
+
+    fn output_flags(&self) -> TelemetryOutputFlags {
+        TelemetryOutputFlags::OUTPUT_CONSOLE
+    }
+
+    fn event_eq(&self, other: &dyn AnyTelemetryEvent) -> bool {
+        other.as_any().downcast_ref::<Self>().is_some()
     }
 
     fn has_sensitive_data(&self) -> bool {
@@ -261,7 +315,7 @@ fn emit_pending_skips(tui: &TuiLayer, data_provider: &mut DataProvider<'_>) {
             seen_test,
             seen_unit_test,
             node_count_total,
-            colorize: true,
+            colorize: tui.colorize,
         });
     }
 }
@@ -281,6 +335,7 @@ fn node_evaluated_progress_status(
             NodeSkipReason::Cached => Some("reused"),
             NodeSkipReason::NoOp => Some("no-op"),
             NodeSkipReason::Upstream
+            | NodeSkipReason::FailFast
             | NodeSkipReason::PhaseSkipped
             | NodeSkipReason::PhaseDisabled
             | NodeSkipReason::Unspecified => Some("skipped"),
@@ -309,6 +364,28 @@ struct DelayedMessage {
 pub(crate) struct DelayedMessages {
     test_failures: Vec<DelayedMessage>,
     errors_and_warnings: Vec<DelayedMessage>,
+}
+
+/// Future-change warnings seen in this invocation, for showing only the first of each.
+#[derive(Default)]
+struct FutureChangeRepeats {
+    /// Probes whose first warning has been shown.
+    shown: HashSet<CompatibilityProbe>,
+    /// Occurrences and hidden repeats, by code name.
+    counts: BTreeMap<&'static str, (u64, u64)>,
+}
+
+impl FutureChangeRepeats {
+    /// Records an occurrence of `probe`, warned with `code`. Returns true if it is a repeat.
+    fn record(&mut self, probe: CompatibilityProbe, code: ErrorCode) -> bool {
+        let repeat = !self.shown.insert(probe);
+        let (total, hidden) = self.counts.entry(code.name()).or_default();
+        *total += 1;
+        if repeat {
+            *hidden += 1;
+        }
+        repeat
+    }
 }
 
 #[cfg(test)]
@@ -365,9 +442,13 @@ pub struct TuiLayer {
     /// instead of applying a blanket filter on the whole layer
     max_log_verbosity: LevelFilter,
     max_term_line_width: Option<usize>,
+    /// Whether output is styled with ANSI colors
+    colorize: bool,
     show_options: HashSet<ShowOptions>,
     command: FsCommand,
     quiet: bool,
+    /// Show every repeat of a future-change warning instead of the first one per invocation.
+    show_all_deprecations: bool,
     /// Track if we've emitted the list header yet
     list_header_emitted: AtomicBool,
     /// Whether to group skipped tests under TuiAllProcessingNodesGroup spans
@@ -428,6 +509,7 @@ impl TuiLayer {
         Self::with_output(
             max_log_verbosity,
             max_term_line_width,
+            console::colors_enabled(),
             progress,
             config,
             TuiOutput::Std,
@@ -443,6 +525,7 @@ impl TuiLayer {
     pub(crate) fn new_captured(
         max_log_verbosity: LevelFilter,
         is_interactive: bool,
+        colorize: bool,
         config: TuiConfig,
     ) -> (Self, Arc<CapturedTuiOutput>) {
         let captured = Arc::new(CapturedTuiOutput::default());
@@ -450,6 +533,7 @@ impl TuiLayer {
         let layer = Self::with_output(
             max_log_verbosity,
             None,
+            colorize,
             progress,
             config,
             TuiOutput::Captured(captured.clone()),
@@ -462,6 +546,7 @@ impl TuiLayer {
     fn with_output(
         max_log_verbosity: LevelFilter,
         max_term_line_width: Option<usize>,
+        colorize: bool,
         progress: Option<Arc<ProgressController<ProgressId>>>,
         config: TuiConfig,
         output: TuiOutput,
@@ -471,6 +556,7 @@ impl TuiLayer {
             show_options,
             command,
             quiet,
+            show_all_deprecations,
         } = config;
 
         let group_skipped_tests = progress.is_some() && max_log_verbosity < LevelFilter::DEBUG;
@@ -484,9 +570,11 @@ impl TuiLayer {
         Self {
             max_log_verbosity,
             max_term_line_width,
+            colorize,
             show_options,
             command,
             quiet,
+            show_all_deprecations,
             list_header_emitted: AtomicBool::new(false),
             group_skipped_tests,
             group_microbatches,
@@ -590,6 +678,8 @@ impl TelemetryConsumer for TuiLayer {
                 || span.attributes.is::<HookProcessed>()
                 || span.attributes.is::<GenericOpExecuted>()
                 || span.attributes.is::<GenericOpItemProcessed>()
+                // Must reach the layer at any verbosity: it hides the progress bars.
+                || span.attributes.is::<TuiSuspendProgressBars>()
                 // TOD: This one is also allowed to pass at debug level due to multitude of
                 // tests recording prased messages using `progress` cli arg. Special casing
                 // should be removed and formatting unified with file layer
@@ -616,11 +706,19 @@ impl TelemetryConsumer for TuiLayer {
                 test_failures: Vec::new(),
                 errors_and_warnings: Vec::new(),
             });
+            if !self.show_all_deprecations {
+                data_provider.init_root(FutureChangeRepeats::default());
+            }
             if self.group_microbatches {
                 data_provider.init_root(PendingMicrobatches {
                     batches: HashMap::default(),
                 });
             }
+        }
+
+        if span.attributes.is::<TuiSuspendProgressBars>() {
+            self.handle_interactive_login_start();
+            return;
         }
 
         // Init skipped test nodes storage
@@ -699,6 +797,11 @@ impl TelemetryConsumer for TuiLayer {
     }
 
     fn on_span_end(&self, span: &SpanEndInfo, data_provider: &mut DataProvider<'_>) {
+        if span.attributes.is::<TuiSuspendProgressBars>() {
+            self.handle_interactive_login_end();
+            return;
+        }
+
         // Handle QueryExecuted events
         if let Some(query_data) = span.attributes.downcast_ref::<QueryExecuted>() {
             self.handle_query_executed(span, query_data);
@@ -867,6 +970,25 @@ impl TuiLayer {
         invocation: &Invocation,
         data_provider: &mut DataProvider<'_>,
     ) {
+        // Notes on future-change repeats close the Errors and Warnings section
+        let mut future_change_notes = Vec::new();
+        data_provider.with_root::<FutureChangeRepeats>(|repeats| {
+            future_change_notes = repeats
+                .counts
+                .iter()
+                .filter(|(_, (_, hidden))| *hidden > 0)
+                .map(|(code_name, (total, hidden))| {
+                    FutureChangeLine {
+                        code_name,
+                        total: *total,
+                        hidden: *hidden,
+                        colorize: self.colorize,
+                    }
+                    .to_string()
+                })
+                .collect();
+        });
+
         // Print any delayed messages first
         data_provider.with_root::<DelayedMessages>(|delayed_messages| {
             self.with_stdout(|stdout| {
@@ -876,7 +998,11 @@ impl TuiLayer {
                         write!(
                             stdout,
                             "\n{}\n",
-                            Delimiter::new(" Test Failures ", self.max_term_line_width, true)
+                            Delimiter::new(
+                                " Test Failures ",
+                                self.max_term_line_width,
+                                self.colorize
+                            )
                         )
                         .expect("failed to write to stdout");
                         for msg in &delayed_messages.test_failures {
@@ -887,11 +1013,17 @@ impl TuiLayer {
                     }
 
                     // Print errors and warnings with header if any exist (on stderr)
-                    if !delayed_messages.errors_and_warnings.is_empty() {
+                    if !delayed_messages.errors_and_warnings.is_empty()
+                        || !future_change_notes.is_empty()
+                    {
                         write!(
                             stderr,
                             "\n{}\n",
-                            Delimiter::new(" Errors and Warnings ", self.max_term_line_width, true)
+                            Delimiter::new(
+                                " Errors and Warnings ",
+                                self.max_term_line_width,
+                                self.colorize
+                            )
                         )
                         .expect("failed to write to stderr");
 
@@ -900,11 +1032,15 @@ impl TuiLayer {
                                 .write_all(msg.message.as_bytes())
                                 .expect("failed to write to stderr");
                         }
+                        for note in &future_change_notes {
+                            writeln!(stderr, "{note}").expect("failed to write to stderr");
+                        }
                     }
 
                     // Flush streams if we had any messages
                     if !delayed_messages.test_failures.is_empty()
                         || !delayed_messages.errors_and_warnings.is_empty()
+                        || !future_change_notes.is_empty()
                     {
                         stderr.flush().expect("failed to write to stderr");
                         stdout.flush().expect("failed to write to stdout");
@@ -927,7 +1063,7 @@ impl TuiLayer {
             span,
             invocation,
             data_provider,
-            true,
+            self.colorize,
             self.max_term_line_width,
         );
 
@@ -1198,7 +1334,7 @@ impl TuiLayer {
         if span.severity_number <= self.max_log_verbosity {
             let formatted = NodeEvaluatedStart {
                 node: ne,
-                colorize: true,
+                colorize: self.colorize,
             };
             self.write_stdout_line(&formatted);
         }
@@ -1249,7 +1385,7 @@ impl TuiLayer {
         let formatted = NodeEvaluatedEnd {
             node: ne,
             duration,
-            colorize: true,
+            colorize: self.colorize,
         };
         self.write_stdout_line(&formatted);
     }
@@ -1267,7 +1403,7 @@ impl TuiLayer {
 
         let formatted = MicrobatchEvaluatedStart {
             batch,
-            colorize: true,
+            colorize: self.colorize,
         };
         self.write_stdout_line(&formatted);
     }
@@ -1303,7 +1439,7 @@ impl TuiLayer {
         let formatted = MicrobatchEvaluatedEnd {
             batch,
             duration,
-            colorize: true,
+            colorize: self.colorize,
         };
         self.write_stdout_line(&formatted);
     }
@@ -1357,7 +1493,10 @@ impl TuiLayer {
         // Determine if the current node is a skipped test
         let is_current_node_skipped_test = (node.node_type() == NodeType::Test
             || node.node_type() == NodeType::UnitTest)
-            && matches!(node.node_skip_reason(), NodeSkipReason::Upstream);
+            && matches!(
+                node.node_skip_reason(),
+                NodeSkipReason::Upstream | NodeSkipReason::FailFast
+            );
 
         // Check if we need to emit pending skipped tests summary before processing current node
         if !is_current_node_skipped_test
@@ -1372,7 +1511,7 @@ impl TuiLayer {
             && node.node_outcome() == NodeOutcome::Success
         {
             // This is a failed test, capture its summary diff table to be printed on stdout later
-            if let Some(test_failure_message) = TestFailure::new(node, true) {
+            if let Some(test_failure_message) = TestFailure::new(node, self.colorize) {
                 data_provider.with_root_mut::<DelayedMessages>(|delayed_messages| {
                     delayed_messages.test_failures.push(DelayedMessage {
                         message: format!("{}\n", test_failure_message),
@@ -1450,7 +1589,7 @@ impl TuiLayer {
                     NodeProcessedEnd {
                         node,
                         duration,
-                        colorize: true,
+                        colorize: self.colorize,
                     }
                 )?;
 
@@ -1463,7 +1602,7 @@ impl TuiLayer {
                             batch,
                             duration: *duration,
                             is_last: index + 1 == batches.len(),
-                            colorize: true,
+                            colorize: self.colorize,
                         }
                     )?;
                 }
@@ -1514,11 +1653,11 @@ impl TuiLayer {
             duration: max_duration,
             // Every member shares the one invocation-wide denominator.
             node_count_total: members.first().and_then(|(node, _)| node.node_count_total),
-            // A group attaches to one model, so its members share an adapter.
+            // Batches are split by adapter, so members share one.
             adapter: members
                 .first()
-                .and_then(|(node, _)| node.adapter.as_deref()),
-            colorize: true,
+                .and_then(|(node, _)| secondary_adapter(node)),
+            colorize: self.colorize,
         };
 
         // Written under one stdout lock, so concurrently completing nodes cannot interleave
@@ -1534,7 +1673,7 @@ impl TuiLayer {
                         AggregatedTestGroupMember {
                             node,
                             is_last: index + 1 == members.len(),
-                            colorize: true,
+                            colorize: self.colorize,
                         }
                     )?;
                 }
@@ -1550,14 +1689,22 @@ impl TuiLayer {
         log_record: &LogRecordInfo,
         data_provider: &mut DataProvider<'_>,
     ) {
+        let error_code = log_msg
+            .code
+            .and_then(|c| u16::try_from(c).ok())
+            .and_then(|c| ErrorCode::try_from(c).ok());
+        if let Some(code) = error_code
+            && self.is_future_change_repeat(code, log_record, data_provider)
+        {
+            // Counted in the invocation summary; the file log keeps every occurrence.
+            return;
+        }
+
         let message = LogMessageLine {
-            error_code: log_msg
-                .code
-                .and_then(|c| u16::try_from(c).ok())
-                .and_then(|c| ErrorCode::try_from(c).ok()),
+            error_code,
             message: &log_record.body,
             severity: log_record.severity_number,
-            colorize: true,
+            colorize: self.colorize,
             include_level_prefix: true,
         };
 
@@ -1572,6 +1719,40 @@ impl TuiLayer {
             // Print info and below messages immediately
             self.write_stdout_line(&message);
         }
+    }
+
+    /// Whether `log_record` repeats a future-change warning already shown in this invocation.
+    ///
+    /// A repeat is the same probe: the same [`NamedProbe`](super::super::dbt_metrics::NamedProbe)
+    /// for [`ErrorCode::FutureIncompatibility`], the same code otherwise. Codes with
+    /// [`Delivery::Every`], and warnings promoted to errors, are never repeats.
+    fn is_future_change_repeat(
+        &self,
+        code: ErrorCode,
+        log_record: &LogRecordInfo,
+        data_provider: &mut DataProvider<'_>,
+    ) -> bool {
+        if self.show_all_deprecations || log_record.severity_number != SeverityNumber::Warn {
+            return false;
+        }
+        let probe = match log_record
+            .attributes
+            .downcast_ref::<FutureIncompatibilityLog>()
+        {
+            Some(future_incompatibility) => future_incompatibility.probe(),
+            None => match code.future_error() {
+                Some(FutureError {
+                    delivery: Delivery::FirstThenSummary,
+                    ..
+                }) => CompatibilityProbe::ErrorCode(code),
+                _ => return false,
+            },
+        };
+        let mut repeat = false;
+        data_provider.with_root_mut::<FutureChangeRepeats>(|repeats| {
+            repeat = repeats.record(probe, code);
+        });
+        repeat
     }
 
     fn handle_state_modified_diff(&self, state_mod_diff: &StateModifiedDiff) {
@@ -1605,7 +1786,11 @@ impl TuiLayer {
                         writeln!(
                             stdout,
                             "{}",
-                            Delimiter::new(SELECTED_NODES_TITLE, self.max_term_line_width, true)
+                            Delimiter::new(
+                                SELECTED_NODES_TITLE,
+                                self.max_term_line_width,
+                                self.colorize
+                            )
                         )
                         .expect("failed to write header to stdout");
                     }
@@ -1631,7 +1816,7 @@ impl TuiLayer {
                     writeln!(stdout, "{}", show_result.content)
                         .expect("failed to write show result to stdout");
                 } else {
-                    let colored_title = BLUE.apply_to(&show_result.title);
+                    let colored_title = MaybeColored::new(&BLUE, &show_result.title, self.colorize);
                     write!(stdout, "\n{}\n{}\n", colored_title, show_result.content)
                         .expect("failed to write show result to stdout");
                 }
@@ -1657,7 +1842,7 @@ impl TuiLayer {
 
         let formatted = CompiledInlineCode {
             compiled_code,
-            colorize: true,
+            colorize: self.colorize,
         };
         self.write_stdout_line(&formatted);
     }
@@ -1673,7 +1858,7 @@ impl TuiLayer {
 
         let formatted = CompiledCodeLine {
             compiled_code,
-            colorize: true,
+            colorize: self.colorize,
         };
         self.write_stdout_line(&formatted);
     }
@@ -1684,7 +1869,7 @@ impl TuiLayer {
             error_code: stderr_message.error_code(),
             message: &log_record.body,
             severity: log_record.severity_number,
-            colorize: true,
+            colorize: self.colorize,
             include_level_prefix: true,
         };
 
@@ -1705,7 +1890,7 @@ impl TuiLayer {
             progress: progress_msg,
             severity: severity_number,
             pad_action: true,
-            colorize: true,
+            colorize: self.colorize,
         };
         self.write_stdout_line(&formatted);
     }
@@ -1731,7 +1916,7 @@ impl TuiLayer {
 
         let formatted = AssetParsedStart {
             asset,
-            colorize: true,
+            colorize: self.colorize,
         };
         self.write_stdout_line(&formatted);
     }
@@ -1779,7 +1964,7 @@ impl TuiLayer {
         // In non-interactive mode (or debug mode) - print static message when starting
         let formatted_message = PackageInstallStart {
             event: ev,
-            colorize: true,
+            colorize: self.colorize,
         };
 
         // Print immediately to stdout
@@ -1802,7 +1987,7 @@ impl TuiLayer {
         // Regardless of the mode - print static message when finished
         let formatted_message = PackageInstallEnd {
             event: ev,
-            colorize: true,
+            colorize: self.colorize,
         };
 
         // Print immediately to stdout
@@ -1841,7 +2026,7 @@ impl TuiLayer {
         // In non-interactive mode (or debug mode) - print static message
         let formatted_message = PackageInstalledStart {
             pkg,
-            colorize: true,
+            colorize: self.colorize,
         };
 
         // Print immediately to stdout
@@ -1884,15 +2069,27 @@ impl TuiLayer {
             }
         }
 
-        // Format with shared formatter (colorize = true for TUI)
+        // Format with shared formatter
         let formatted_message = PackageInstalledEnd {
             pkg,
             status: span.status.as_ref().map_or(StatusCode::Unset, |s| s.code),
-            colorize: true,
+            colorize: self.colorize,
         };
 
         // Print immediately to stdout
         self.write_stdout_line(&formatted_message);
+    }
+
+    fn handle_interactive_login_start(&self) {
+        if let Some(progress) = &self.progress {
+            progress.pause();
+        }
+    }
+
+    fn handle_interactive_login_end(&self) {
+        if let Some(progress) = &self.progress {
+            progress.resume();
+        }
     }
 
     fn handle_hook_processed_start(&self, span: &SpanStartInfo, hook: &HookProcessed) {
@@ -1918,7 +2115,7 @@ impl TuiLayer {
 
         let formatted_message = HookProcessedStart {
             hook,
-            colorize: true,
+            colorize: self.colorize,
         };
 
         self.write_stdout_line(&formatted_message);
@@ -1964,7 +2161,7 @@ impl TuiLayer {
         let formatted_message = HookProcessedEnd {
             hook,
             duration,
-            colorize: true,
+            colorize: self.colorize,
         };
 
         self.write_stdout_line(&formatted_message);
@@ -1978,10 +2175,10 @@ impl TuiLayer {
             return;
         }
 
-        // Format with shared formatter (colorize = true for TUI)
+        // Format with shared formatter
         let formatted_message = PackageAddStart {
             pkg,
-            colorize: true,
+            colorize: self.colorize,
         };
 
         // Print immediately to stdout
@@ -1996,11 +2193,11 @@ impl TuiLayer {
             return;
         }
 
-        // Format with shared formatter (colorize = true for TUI)
+        // Format with shared formatter
         let formatted_message = PackageAddEnd {
             pkg,
             status: span.status.as_ref().map_or(StatusCode::Unset, |s| s.code),
-            colorize: true,
+            colorize: self.colorize,
         };
 
         // Print immediately to stdout
@@ -2060,7 +2257,10 @@ impl TuiLayer {
             return;
         }
 
-        let formatted_message = GenericOpStart { op, colorize: true };
+        let formatted_message = GenericOpStart {
+            op,
+            colorize: self.colorize,
+        };
 
         self.write_stdout_line(&formatted_message);
     }
@@ -2109,12 +2309,12 @@ impl TuiLayer {
             .duration_since(span.start_time_unix_nano)
             .unwrap_or_default();
 
-        // Format with shared formatter (colorize = true for TUI)
+        // Format with shared formatter
         let formatted_message = GenericOpEnd {
             op,
             duration,
             status: span.status.as_ref(),
-            colorize: true,
+            colorize: self.colorize,
         };
 
         // Print conclusion line
@@ -2186,9 +2386,7 @@ impl TuiLayer {
         // gate.
         let item_visible = if matches!(
             self.command,
-            FsCommand::Extension("lint")
-                | FsCommand::Extension("format")
-                | FsCommand::Extension("format-legacy")
+            FsCommand::Extension("lint") | FsCommand::Extension("format")
         ) {
             self.show_options.contains(&ShowOptions::All)
         } else {
@@ -2213,7 +2411,7 @@ impl TuiLayer {
             item,
             duration,
             status: span.status.as_ref(),
-            colorize: true,
+            colorize: self.colorize,
         };
 
         self.write_stdout_line(&formatted_message);
@@ -2240,6 +2438,7 @@ mod tests {
             Some(10),
             Some(5),
             "checksum".to_string(),
+            Default::default(),
         );
         node.set_node_outcome(NodeOutcome::Success);
         node.node_outcome_detail = Some(NodeOutcomeDetail::NodeTestDetail(

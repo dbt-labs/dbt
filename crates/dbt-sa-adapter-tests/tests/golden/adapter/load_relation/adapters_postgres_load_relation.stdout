@@ -1,0 +1,18 @@
+   dbt-oss 
+   Loading profiles.yml
+   Parsing models/a.sql
+   Parsing models/c.sql
+postgres
+postgres
+adapters_postgres_load_relation
+   Started downloading referenced relations
+  Finished [duration] downloading referenced relations
+ Rendering models/c.sql
+postgres
+postgres
+adapters_postgres_load_relation
+ Rendering models/a.sql
+==================== Execution Summary =====================
+Finished 'compile' successfully for target 'postgres' [duration]
+Processed: 2 models
+Summary: 2 total | 2 success

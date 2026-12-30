@@ -1,7 +1,7 @@
-c7797954:
+8b129631:
 - sequence: 0
   type: execute
-  sql: select name from system.databases
+  sql: "\n    select name from system.databases\n  "
 model.store_failures.one:
 - sequence: 0
   type: execute

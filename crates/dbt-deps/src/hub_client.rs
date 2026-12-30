@@ -1,8 +1,8 @@
 use crate::notices::{PackageNotice, PackageNoticeKind, VersionCompatKind};
 use crate::semver::{Version, VersionSpecifier, versions_compatible};
 use dbt_common::{ErrorCode, FsResult, err, fs_err};
-use dbt_schemas::schemas::packages::DbtPackageEntry;
 use dbt_schemas::schemas::serde::StringOrArrayOfStrings;
+use dbt_schemas_core::packages::DbtPackageEntry;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;

@@ -1,0 +1,213 @@
+# Apply labels and sends Slack notifications for new community PRs.
+# Triggered after community-pr-label-prep.yml runs.
+# The "workflow_run" event type guarantees that this workflow will ONLY run from the
+# main branch, so it can safely access repo secrets and read/write issues.
+
+name: Apply Community PR Labels
+on:
+  workflow_run:
+    workflows: ["Community PR Label Prep"]
+    types: [completed]
+
+permissions:
+  actions: read        # Required to download/read workflow artifacts
+  issues: write        # Required to add/edit labels on issues
+  pull-requests: write # Required to add/edit labels on pull requests
+
+env:
+  COMMUNITY_LABEL_ID: "LA_kwDOAzEXQ88AAAACpzCbtw"
+  COMMUNITY_PR_LABELS: '["community"]'
+
+jobs:
+  # Reads the PR number from the prep workflow's artifact. The number is
+  # output only if it belongs to a community PR.
+  extract:
+    # Only accept runs from pull_request events. A fork can add a workflow with
+    # the same name that runs on another PR event, such as pull_request_review.
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      issue_number: ${{ steps.extract.outputs.issue_number }}
+    steps:
+      - name: Download label artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # actions/download-artifact@v8.0.2
+        with:
+          name: issue-labels
+          github-token: ${{ github.token }}
+          run-id: ${{ github.event.workflow_run.id }}
+          path: ${{ runner.temp }}/label-data
+
+      # The upstream workflows will write the issue number to issue_number.txt
+      # if the PR/issue is from the community; otherwise, the file is empty
+      - name: Extract and validate artifact
+        id: extract
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # actions/github-script@v9.0.0
+        env:
+          ARTIFACT_DIR: ${{ runner.temp }}/label-data
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            
+            // Exit if file is empty - indicates a non-community PR
+            const stats = fs.statSync(path.join(process.env.ARTIFACT_DIR, 'issue_number.txt'));
+            if (stats.size < 2) {
+              return;
+            }
+            
+            const prRaw = fs.readFileSync(path.join(process.env.ARTIFACT_DIR, 'issue_number.txt'), 'utf8').trim();
+
+            // Strictly validate untrusted inputs before use
+            const prNumber = Number(prRaw);
+            if (!Number.isInteger(prNumber) || prNumber <= 0) {
+              core.setFailed('Invalid PR number in artifact');
+              return;
+            }
+
+            // Pull request runs use the PR's own copy of the prep workflow, so a
+            // fork can write any number to the artifact. Only use the number if it
+            // is the PR whose branch the prep workflow ran on.
+            const run = context.payload.workflow_run;
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: prNumber,
+            });
+            const headRepo = pr.head.repo?.full_name;
+            if (!headRepo || headRepo !== run.head_repository?.full_name || pr.head.ref !== run.head_branch) {
+              core.setFailed(`PR #${prNumber} is not the PR that triggered the prep run`);
+              return;
+            }
+
+            // Re-check the author here instead of trusting the prep workflow's filter
+            if (pr.user.type === 'Bot' || ['OWNER', 'MEMBER'].includes(pr.author_association)) {
+              core.info(`PR #${prNumber} is not from a community member`);
+              return;
+            }
+            core.setOutput('issue_number', prNumber);
+
+  apply:
+    needs: extract
+    if: needs.extract.outputs.issue_number != ''
+    # Runs for the same PR wait in a queue and run one at a time. The label
+    # check and the label write are both in this job, so a later run sees the
+    # label added by an earlier one and skips the Slack post.
+    concurrency:
+      group: ${{ github.workflow }}-${{ needs.extract.outputs.issue_number }}
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    env:
+      ISSUE_NUMBER: ${{ needs.extract.outputs.issue_number }}
+    steps:
+      # Avoid race conditions by checking if it's already labeled
+      # Also fails if the PR doesn't exist in the repo
+      - name: Gather PR metadata
+        id: pr-metadata
+        uses: octokit/graphql-action@ddde8ebb2493e79f390e6449c725c21663a67505 # octokit/graphql-action@v3.0.2
+        with:
+          query: |
+            query pullRequestMetadata($prNumber: Int!) {
+              repository(owner: "dbt-labs", name: "dbt") {
+                pullRequest(number: $prNumber) {
+                  url
+                  closed
+                  isDraft
+                  author {
+                    login
+                  }
+                  labels(first: 100) {
+                    nodes {
+                      id
+                    }
+                  }
+                }
+              }
+            }
+          # Pass query variables through `variables`. The action lowercases the
+          # names of other inputs, which would send prNumber as prnumber.
+          variables: |
+            prNumber: ${{ env.ISSUE_NUMBER }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Parse PR metadata
+        id: parsed-graphql-pr
+        env:
+          GRAPHQL_PR_OUTPUT: ${{ steps.pr-metadata.outputs.data }}
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # actions/github-script@v9.0.0
+        with:
+          script: |
+            const data = JSON.parse(process.env.GRAPHQL_PR_OUTPUT);
+            const prUrl = data.repository.pullRequest.url;
+            const prClosed = data.repository.pullRequest.closed;
+            const prDraft = data.repository.pullRequest.isDraft;
+            const prAuthorLogin = data.repository.pullRequest.author.login;
+            const prLabels = data.repository.pullRequest.labels.nodes;
+            const prHasCommunityLabel = prLabels.some(label => label.id === process.env.COMMUNITY_LABEL_ID);
+            core.setOutput('prUrl', prUrl);
+            core.setOutput('prClosed', prClosed);
+            core.setOutput('prDraft', prDraft);
+            core.setOutput('prAuthorLogin', prAuthorLogin);
+            core.setOutput('prHasCommunityLabel', prHasCommunityLabel);
+
+      # GITHUB_TOKEN can't see private org memberships, so authorAssociation
+      # reports private members as non-members. IT_TEAM_MEMBERSHIP can see them.
+      - name: Check if PR author is an org member
+        id: org-member
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # actions/github-script@v9.0.0
+        env:
+          AUTHOR_LOGIN: ${{ steps.parsed-graphql-pr.outputs.prAuthorLogin }}
+        with:
+          github-token: ${{ secrets.IT_TEAM_MEMBERSHIP }}
+          script: |
+            try {
+              const { data: membership } = await github.rest.orgs.getMembershipForUser({
+                org: context.repo.owner,
+                username: process.env.AUTHOR_LOGIN,
+              });
+              return membership.state === 'active';
+            } catch (error) {
+              // 404 means the author isn't a member of the org
+              if (error.status === 404) {
+                return false;
+              }
+              throw error;
+            }
+
+      - name: Apply labels via GitHub API
+        id: apply-labels
+        if: |
+          (
+            steps.parsed-graphql-pr.outputs.prClosed == 'false'
+            && steps.parsed-graphql-pr.outputs.prDraft == 'false'
+            && steps.parsed-graphql-pr.outputs.prHasCommunityLabel == 'false'
+            && steps.org-member.outputs.result == 'false'
+          )
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # actions/github-script@v9.0.0
+        with:
+          script: |
+            const labelsToAdd = JSON.parse(process.env.COMMUNITY_PR_LABELS);
+            const issueNumber = process.env.ISSUE_NUMBER;
+            await github.rest.issues.addLabels({
+              issue_number: Number(issueNumber),
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              labels: labelsToAdd
+            })
+
+      # Sends to the feed-dbt-oss-prs workflow's webhook
+      - name: Send Slack notification for new PR
+        # Only post if this run added the label
+        if: steps.apply-labels.outcome == 'success'
+        env:
+          SLACK_PR_WEBHOOK_URL: ${{ secrets.SLACK_NEW_PRS_WEBHOOK }}
+          PR_URL: ${{ steps.parsed-graphql-pr.outputs.prUrl }}
+        run: |
+          curl --fail-with-body --silent --show-error \
+          -X POST -H 'Content-type: application/json' \
+          --data "{
+            \"message\": \"New PR Opened: $PR_URL\",
+            \"url\": \"$PR_URL\"
+          }" \
+          "$SLACK_PR_WEBHOOK_URL"
