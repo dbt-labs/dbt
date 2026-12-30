@@ -1,0 +1,7 @@
+kind: Fixes
+body: Keep macro template lookups per Jinja environment, so two projects with the same name in one process no longer resolve each other's generate_*_name macros.
+time: 2026-12-30T12:00:00.000000-07:00
+custom:
+    author: neo-bumblebee-ai
+    issue: "17710"
+    project: dbt-core

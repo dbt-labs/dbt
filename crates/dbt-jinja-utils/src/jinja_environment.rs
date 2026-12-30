@@ -9,12 +9,16 @@ use minijinja::{
 };
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::Path,
     rc::Rc,
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock},
 };
 use tracy_client::span;
+
+/// Template names found by `find_macro_template`, keyed by
+/// `(dialect, current_project, macro_name)`. See `JinjaEnv::template_cache`.
+pub(crate) type TemplateCache = HashMap<(String, String, String), String>;
 
 /// A struct that wraps a Minijinja Expression.
 ///
@@ -135,6 +139,13 @@ pub struct JinjaEnv {
     /// typechecking, and shared (via the `Arc<RwLock<_>>`) with every clone
     /// of this `JinjaEnv`; empty (and inert) outside `JinjaRenderMode::Symbolic`.
     pub introspective_macros: Arc<RwLock<HashSet<String>>>,
+    /// Cache for `find_macro_template`. It lives on the environment, not
+    /// in a process-wide static, because two projects can share a name: a
+    /// long-lived process (such as Python's `dbtRunner`) that runs one after the
+    /// other must not hand the second project the first one's macro. The dialect
+    /// stays in the key because the final fallback resolves through the
+    /// per-dialect internal-package namespace. Clones of this `JinjaEnv` share it.
+    pub(crate) template_cache: Arc<Mutex<TemplateCache>>,
 }
 
 impl AsRef<JinjaEnv> for JinjaEnv {
@@ -174,6 +185,7 @@ impl JinjaEnv {
             env,
             jinja_function_registry: Arc::new(BTreeMap::new()),
             introspective_macros: Arc::new(RwLock::new(HashSet::new())),
+            template_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 

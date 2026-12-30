@@ -39,19 +39,6 @@ pub use dbt_jinja_vars::{DBT_INTERNAL_ENV_VAR_PREFIX, SECRET_ENV_VAR_PREFIX};
 pub static ENV_VARS: LazyLock<Mutex<HashMap<String, String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Key for [`TEMPLATE_CACHE`]: `(dialect, current_project, macro_name)`.
-///
-/// The dialect is part of the key because the final fallback resolves through the
-/// per-dialect internal-package namespace: two adapters can define the same
-/// unprefixed macro, so a Snowflake node and a DuckDB node must not share a
-/// cached answer.
-type TemplateCacheKey = (String, String, String);
-
-/// Cache for template lookups. See [`TemplateCacheKey`] for why the dialect is
-/// part of the key.
-static TEMPLATE_CACHE: LazyLock<Mutex<HashMap<TemplateCacheKey, String>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
 /// Matches local quoted or unquoted CTE definitions that use dbt's ephemeral CTE
 /// prefix, such as `with __dbt__cte__model as (...)` or
 /// `with "__dbt__cte__model" as (...)`, so they can be distinguished from refs.
@@ -693,7 +680,7 @@ pub fn find_macro_template(
     );
 
     // Check cache first - return early if found
-    if let Ok(cache) = TEMPLATE_CACHE.lock()
+    if let Ok(cache) = env.template_cache.lock()
         && let Some(template) = cache.get(&cache_key)
     {
         return Ok(template.clone());
@@ -702,7 +689,7 @@ pub fn find_macro_template(
     let template_name = format!("{current_project_name}.{macro_name}");
     if template_exists(env, &template_name)? {
         // Cache and return
-        if let Ok(mut cache) = TEMPLATE_CACHE.lock() {
+        if let Ok(mut cache) = env.template_cache.lock() {
             cache.insert(cache_key, template_name.clone());
         }
         return Ok(template_name);
@@ -712,7 +699,7 @@ pub fn find_macro_template(
     let template_name = format!("{root_project_name}.{macro_name}");
     if template_exists(env, &template_name)? {
         // Cache and return
-        if let Ok(mut cache) = TEMPLATE_CACHE.lock() {
+        if let Ok(mut cache) = env.template_cache.lock() {
             cache.insert(cache_key, template_name.clone());
         }
         return Ok(template_name);
@@ -724,7 +711,7 @@ pub fn find_macro_template(
         let template_name = format!("{package}.{macro_name}");
         if template_exists(env, &template_name)? {
             // Cache and return
-            if let Ok(mut cache) = TEMPLATE_CACHE.lock() {
+            if let Ok(mut cache) = env.template_cache.lock() {
                 cache.insert(cache_key, template_name.clone());
             }
             return Ok(template_name);
@@ -821,13 +808,6 @@ pub fn generate_component_name_value(
                 format!("Failed to run macro {macro_name} for component {component}"),
             ))
         })
-}
-
-/// Clear template cache (primarily for testing purposes)
-pub fn clear_template_cache() {
-    if let Ok(mut cache) = TEMPLATE_CACHE.lock() {
-        cache.clear();
-    }
 }
 
 type NodeId = String;
@@ -946,10 +926,34 @@ mod tests {
             _ => Ok(None),
         });
         let env = JinjaEnv::new(env);
-        super::clear_template_cache();
 
         assert!(find_macro_template(&env, "bad_macro", "root", "current").is_err());
-        super::clear_template_cache();
+    }
+
+    #[test]
+    fn template_lookup_is_not_shared_between_envs_of_same_named_projects() {
+        // Two projects named `shared` in one process: only the first defines `m`.
+        let mut first = Environment::new();
+        first.set_loader(|name| match name {
+            "shared.m" => Ok(Some(("first".to_string(), Some("first.sql".into())))),
+            _ => Ok(None),
+        });
+        let first = JinjaEnv::new(first);
+        let mut second = Environment::new();
+        second.set_loader(|name| match name {
+            "root.m" => Ok(Some(("second".to_string(), Some("second.sql".into())))),
+            _ => Ok(None),
+        });
+        let second = JinjaEnv::new(second);
+
+        assert_eq!(
+            find_macro_template(&first, "m", "root", "shared").unwrap(),
+            "shared.m"
+        );
+        assert_eq!(
+            find_macro_template(&second, "m", "root", "shared").unwrap(),
+            "root.m"
+        );
     }
 
     #[test]
