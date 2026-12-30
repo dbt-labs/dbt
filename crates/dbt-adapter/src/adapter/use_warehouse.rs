@@ -1,5 +1,5 @@
 //! This mod is not used currently, but we'll bring this back when we can let the guard to use
-//! TypedBaseAdapter instead, then we can remove the adapter.restore_warehouse
+//! TypedBaseAdapter instead
 //! This requires us to move the ConnectionGuard to TypedBaseAdapter
 //! More details see https://github.com/dbt-labs/fs/pull/4039#discussion_r2159864154
 

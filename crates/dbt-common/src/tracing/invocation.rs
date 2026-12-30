@@ -1,5 +1,6 @@
 use dbt_telemetry::{
-    Invocation, InvocationEvalArgs, InvocationWarnErrorOptions, create_process_event_data,
+    Invocation, InvocationEvalArgs, InvocationFlag, InvocationWarnErrorOptions,
+    create_process_event_data,
 };
 use dbt_tracing::TelemetryAttributes;
 
@@ -61,6 +62,9 @@ fn create_invocation_eval_args(eval_arg: &EvalArgs) -> InvocationEvalArgs {
         // `run_cache_service` holds the resolved dbt State management flag
         // (--manage-state / DBT_ENGINE_MANAGE_STATE / flags.manage_state).
         manage_state: Some(eval_arg.run_cache_service),
+        // `dbt retry` replaces this with the original run's value; see
+        // `record_resolved_full_refresh`.
+        full_refresh: Some(eval_arg.full_refresh),
         // Set by `record_resolved_warn_error_options` once the project is loaded.
         warn_error: None,
         warn_error_options: None,
@@ -80,6 +84,8 @@ pub fn create_invocation_attributes(package: &str, eval_arg: &EvalArgs) -> Invoc
         eval_args: Some(create_invocation_eval_args(eval_arg)),
         process_info: Some(create_process_event_data(package)),
         metrics: Default::default(),
+        // Only a caller that parsed a command line has them.
+        flags: Vec::new(),
     }
 }
 
@@ -99,6 +105,68 @@ pub fn record_resolved_warn_error_options(warn_error: bool, options: &WarnErrorO
     });
 }
 
+/// Records the value of a CLI flag that `dbt_project.yml` `flags:` can also set. The flag
+/// counts as set by the user when the project sets it.
+pub fn record_cli_flag_from_project(name: &str, value: bool, set_in_project: bool) {
+    with_invocation_mut(|invocation| {
+        if let Some(flag) = invocation.flags.iter_mut().find(|flag| flag.name == name) {
+            flag.value = value.to_string();
+            flag.user_set |= set_in_project;
+        }
+    });
+}
+
+/// Adds flags that resolve after the Invocation span is created. A name that the span
+/// already has keeps its entry: Fabric's `empty` behavior flag has the name of `--empty`.
+/// A span with no flags did not parse a command line, and gets none.
+pub fn record_resolved_flags(mut flags: Vec<InvocationFlag>) {
+    with_invocation_mut(|invocation| {
+        if invocation.flags.is_empty() {
+            return;
+        }
+        for flag in flags.drain(..) {
+            if !invocation
+                .flags
+                .iter()
+                .any(|existing| existing.name == flag.name)
+            {
+                invocation.flags.push(flag);
+            }
+        }
+    });
+}
+
+/// Records the effective `--full-refresh` setting on the Invocation span, for
+/// flows (e.g. `dbt retry`) that resolve it after the span is created.
+pub fn record_resolved_full_refresh(full_refresh: bool) {
+    with_invocation_mut(|invocation| {
+        if let Some(args) = invocation.eval_args.as_mut() {
+            args.full_refresh = Some(full_refresh);
+        }
+    });
+}
+
+/// Reads the Invocation span. `None` when the root span is not an Invocation span.
+pub fn with_invocation<F, R>(mut f: F) -> Option<R>
+where
+    F: FnMut(&Invocation) -> R,
+{
+    with_root_span(|root_span| {
+        root_span
+            .extensions()
+            .get::<TelemetryAttributes>()?
+            .downcast_ref::<Invocation>()
+            .map(&mut f)
+    })
+    .flatten()
+}
+
+/// The invocation ID on the root span, or `None` if the root span is not an
+/// Invocation span.
+pub fn current_invocation_id() -> Option<String> {
+    with_invocation(|invocation| invocation.invocation_id.clone())
+}
+
 pub fn with_invocation_mut<F>(mut f: F)
 where
     F: FnMut(&mut Invocation),
@@ -114,5 +182,18 @@ where
         if let Some(invocation) = attrs.downcast_mut::<Invocation>() {
             f(invocation);
         }
+    });
+}
+
+/// The injected nodes that the invocation processed, by the kind of node that a feature
+/// adds. Kept on the invocation's root span for the summary. The count by node type has one
+/// stand-in for every kind (`NodeType::Experimental`), which stays what telemetry gets.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct InjectedNodeCounts(pub std::collections::BTreeMap<String, u64>);
+
+/// Records the injected nodes that the invocation processed, by kind, on the Invocation span.
+pub fn record_injected_node_counts(counts: InjectedNodeCounts) {
+    with_root_span(|root_span| {
+        root_span.extensions_mut().replace(counts.clone());
     });
 }

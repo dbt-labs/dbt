@@ -1,0 +1,6 @@
+fusion_tests:
+  outputs:
+    databricks:
+      type: databricks
+      database: main
+  target: databricks

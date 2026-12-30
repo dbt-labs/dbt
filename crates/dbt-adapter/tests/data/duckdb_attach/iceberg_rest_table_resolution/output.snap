@@ -1,0 +1,6 @@
+---
+source: fs/sa/crates/dbt-adapter/tests/duckdb_attach.rs
+---
+ATTACH IF NOT EXISTS 'warehouse_name' AS rest_eager (TYPE ICEBERG, SECRET iceberg_secret, ENDPOINT 'https://rest.example.com', TABLE_RESOLUTION 'eager', READ_ONLY false)
+ATTACH IF NOT EXISTS 'horizon_wh' AS horizon_lazy (TYPE ICEBERG, SECRET horizon_secret, ENDPOINT 'https://horizon.example.com/catalog', TABLE_RESOLUTION 'lazy', READ_ONLY false, AUTHORIZATION_TYPE 'OAUTH2', ACCESS_DELEGATION_MODE 'VENDED_CREDENTIALS', STAGE_CREATE_TABLES false, DISABLE_MULTI_TABLE_COMMIT true, SKIP_CREATE_TABLE_METADATA_UPDATES true, REMOVE_FILES_ON_DELETE false)
+ATTACH IF NOT EXISTS ':' AS glue_trimmed (TYPE ICEBERG, ENDPOINT_TYPE 'GLUE', TABLE_RESOLUTION 'eager', READ_ONLY false)

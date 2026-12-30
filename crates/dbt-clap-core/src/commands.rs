@@ -1,4 +1,5 @@
 use std::any::Any;
+use std::borrow::Cow;
 use std::fmt;
 
 use clap::error::ErrorKind;
@@ -7,6 +8,7 @@ use dbt_common::io_args::{EvalArgs, FsCommand, Phases, StaticAnalysisKind, Syste
 use dbt_common::telemetry_command::TelemetryCommand;
 use strum_macros::{Display, IntoStaticStr};
 
+use crate::telemetry::{self, ArgDescriptor::*};
 use crate::{
     BuildArgs, CheckArgs, CleanArgs, CloneArgs, CommonArgs, CompileArgs, CompletionsArgs,
     DebugArgs, DepsArgs, DocsArgs, FreshnessArgs, InitArgs, InternalArgs, ListArgs, LoginArgs,
@@ -294,6 +296,10 @@ pub trait ExtensionCommandParser: Send + Sync {
 
     /// Test whether this parser can parse a specific extension subcommand
     fn has_subcommand(&self, name: &str) -> bool;
+
+    /// [telemetry::ArgDescriptor] for the arg ids these commands add, keyed by
+    /// clap arg id. Ids the core commands already describe must not be repeated.
+    fn arg_descriptors(&self) -> Cow<'static, [(&'static str, telemetry::ArgDescriptor)]>;
 }
 
 pub struct CommandParser {
@@ -345,5 +351,225 @@ impl CommandParser {
     pub fn has_subcommand(&self, name: &str) -> bool {
         <CoreCommand as clap::Subcommand>::has_subcommand(name)
             || self.extension_command_parser.has_subcommand(name)
+    }
+
+    /// [telemetry::ArgDescriptor] for every arg of the core and extension
+    /// commands, keyed by clap arg id.
+    pub fn arg_descriptors(&self) -> Cow<'static, [(&'static str, telemetry::ArgDescriptor)]> {
+        /// [telemetry::ArgDescriptor] for every arg of the core commands, keyed by clap arg id.
+        ///
+        /// Selectors, paths and names are [telemetry::ArgDescriptor::Hash]. Ids, URLs,
+        /// credentials and other free-form strings are [telemetry::ArgDescriptor::IsSet] or
+        /// stricter; SQL and other user code is [telemetry::ArgDescriptor::Never]. An id shared
+        /// by several args takes the strictest class any of them needs.
+        const CORE_ARG_DESCRIPTORS: &[(&str, telemetry::ArgDescriptor)] = &[
+            ("aggregate_tests", Value),
+            ("all", Value),
+            ("antlr_arena_limit_bytes", Value),
+            ("antlr_parser_cache_hard_limit_bytes", Value),
+            ("antlr_parser_cache_threshold_bytes", Value),
+            ("antlr_parser_recursion_limit", Value),
+            ("baseline", Value),
+            ("beta_use_query_cache", Value),
+            ("cache_selected_only", Value),
+            ("check_all", Value),
+            ("classify_with_warehouse_tags", Value),
+            ("compile", Value),
+            ("compute", Value),
+            ("convert_views", Value),
+            ("debug", Value),
+            ("default_static_analysis", Value),
+            ("defer", Value),
+            ("dirty", Value),
+            ("dry_run", Value),
+            ("empty", Value),
+            ("exclude_resource_type", Value),
+            ("export_saved_queries", Value),
+            ("export_to_otlp", Value),
+            ("fail_fast", Value),
+            ("favor_state", Value),
+            ("force_node_selection", Value),
+            ("full_refresh", Value),
+            ("generate_info_schema", Value),
+            ("history_days", Value),
+            ("include_unverified", Value),
+            ("indirect_selection", Value),
+            ("internal_package_mode", Value),
+            ("introspect", Value),
+            ("json", Value),
+            ("legacy_compile", Value),
+            ("limit", Value),
+            ("lock", Value),
+            ("log_cache_events", Value),
+            ("log_file_max_bytes", Value),
+            ("log_format", Value),
+            ("log_format_file", Value),
+            ("log_level", Value),
+            ("log_level_file", Value),
+            ("macro_debugging", Value),
+            ("manage_state", Value),
+            ("maximum_seed_size_mib", Value),
+            ("no_cache_selected_only", Value),
+            ("no_compile", Value),
+            ("no_debug", Value),
+            ("no_defer", Value),
+            ("no_deps", Value),
+            ("_no_empty", Value),
+            ("no_fail_fast", Value),
+            ("no_favor_state", Value),
+            ("no_generate_info_schema", Value),
+            ("no_introspect", Value),
+            ("no_log_cache_events", Value),
+            ("no_macro_debugging", Value),
+            ("no_manage_state", Value),
+            ("no_open", Value),
+            ("no_parallel", Value),
+            ("no_partial_load", Value),
+            ("no_partial_parse", Value),
+            ("no_partial_parse_file_diff", Value),
+            ("no_populate_cache", Value),
+            ("no_print", Value),
+            ("no_quiet", Value),
+            ("no_rewrite", Value),
+            ("no_send_anonymous_usage_stats", Value),
+            ("no_static_parser", Value),
+            ("no_use_colors", Value),
+            ("no_use_colors_file", Value),
+            ("no_use_experimental_parser", Value),
+            ("no_use_fast_test_edges", Value),
+            ("no_use_v2_parser", Value),
+            ("no_version_check", Value),
+            ("no_warn_error", Value),
+            ("no_write_index", Value),
+            ("no_write_json", Value),
+            ("no_write_lineage", Value),
+            ("output", Value),
+            ("partial_load", Value),
+            ("partial_parse", Value),
+            ("partial_parse_file_diff", Value),
+            ("phase", Value),
+            ("populate_cache", Value),
+            ("port", Value),
+            ("pre_schema", Value),
+            ("print", Value),
+            ("printer_width", Value),
+            ("quiet", Value),
+            ("require_hub_verified_downloads", Value),
+            ("run_cache_mode", Value),
+            ("schema", Value),
+            ("send_anonymous_usage_stats", Value),
+            ("shell", Value),
+            ("show", Value),
+            ("show_all_deprecations", Value),
+            ("skip_checks", Value),
+            ("skip_private_deps", Value),
+            ("skip_profile_setup", Value),
+            ("skip_redundant_tests", Value),
+            ("skip_semantic_manifest_validation", Value),
+            ("skip_unreferenced_table_check", Value),
+            ("skip_write_msgpack_if_exist", Value),
+            ("snowflake", Value),
+            ("static_analysis", Value),
+            ("static_parser", Value),
+            ("store_failures", Value),
+            ("summary", Value),
+            ("switch", Value),
+            ("threads", Value),
+            ("time_machine_mode", Value),
+            ("time_machine_ordering", Value),
+            ("unchecked", Value),
+            ("upgrade", Value),
+            ("use_colors", Value),
+            ("use_colors_file", Value),
+            ("use_experimental_parser", Value),
+            ("use_fast_test_edges", Value),
+            ("use_v2_compatible_package_downloads", Value),
+            ("use_v2_parser", Value),
+            ("v2_upgrade", Value),
+            ("validate", Value),
+            ("verbose", Value),
+            ("verify_partial_load", Value),
+            ("verify_partial_parse", Value),
+            ("version_check", Value),
+            ("warehouse_size", Value),
+            ("warn_error", Value),
+            ("write_catalog", Value),
+            ("write_index", Value),
+            ("write_json", Value),
+            ("write_lineage", Value),
+            ("write_metadata", Value),
+            ("yes", Value),
+            ("adapter", IsSet),
+            // A bool on `debug`. An extension command uses the id for free-form values.
+            ("connection", IsSet),
+            ("duckdb_cdn_base", IsSet),
+            ("event_time_end", IsSet),
+            ("event_time_start", IsSet),
+            ("host", IsSet),
+            ("info", IsSet),
+            ("invocation_id", IsSet),
+            ("output_keys", IsSet),
+            ("package_manager", IsSet),
+            ("parent_span_id", IsSet),
+            ("query_id", IsSet),
+            ("resource_type", IsSet),
+            ("sample", IsSet),
+            ("task_cache_url", IsSet),
+            ("add_package", Hash),
+            ("check_names", Hash),
+            ("dbt_replay", Hash),
+            ("defer_state", Hash),
+            ("exclude", Hash),
+            ("files", Hash),
+            ("fs_record", Hash),
+            ("fs_replay", Hash),
+            ("index_dir", Hash),
+            ("info_schema_dir", Hash),
+            ("internal_packages_install_path", Hash),
+            ("log_file", Hash),
+            ("log_path", Hash),
+            ("MACRO", Hash),
+            ("metadata_dir", Hash),
+            ("node_targets", Hash),
+            ("otel_file_name", Hash),
+            ("otel_parquet_file_name", Hash),
+            ("output_dir", Hash),
+            ("packages_install_path", Hash),
+            ("partial_parse_file_path", Hash),
+            ("path", Hash),
+            ("profile", Hash),
+            ("profiles_dir", Hash),
+            ("project_dir", Hash),
+            ("project_name", Hash),
+            ("record_timing_info", Hash),
+            ("run_results", Hash),
+            ("sampled", Hash),
+            ("select", Hash),
+            ("selector", Hash),
+            ("state", Hash),
+            ("target", Hash),
+            ("target_path", Hash),
+            ("time_machine_path", Hash),
+            ("beta_features", Count),
+            ("vars", Count),
+            ("warn_error_options", Count),
+            // Mirrors `dbt_skills::AiProvider::ALL`.
+            (
+                "ai_provider",
+                Allowlist(&["claude", "codex", "cursor", "gemini", "openai", "wizard"]),
+            ),
+            ("with_sample", Allowlist(&["default"])),
+            ("args", Never),
+            ("inline", Never),
+            ("sql", Never),
+        ];
+
+        let extension = self.extension_command_parser.arg_descriptors();
+        if extension.is_empty() {
+            return Cow::Borrowed(CORE_ARG_DESCRIPTORS);
+        }
+        let mut all = CORE_ARG_DESCRIPTORS.to_vec();
+        all.extend_from_slice(&extension);
+        Cow::Owned(all)
     }
 }

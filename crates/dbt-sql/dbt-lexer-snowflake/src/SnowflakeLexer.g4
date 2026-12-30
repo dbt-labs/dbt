@@ -1,0 +1,615 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/*
+ * This is dbt's Antlr grammar file for Snowflake SQL.
+ *
+ * NOTE: This file is currently released as a public preview *only* -- it is a
+ * read-only mirror of our internal grammar file, and is subject to change.
+ * Please do NOT submit PRs against this file as we are currently unable to
+ * accept them. We are actively working on the necessary infrastructures to
+ * accept contributions to this file in the future.
+ *
+ */
+
+lexer grammar SnowflakeLexer;
+
+options {caseInsensitive = true;}
+
+// Punctuation tokens that parser rules refer to as literals, for example '=>'.
+// Keep these rules before all other lexer rules. ANTLR selects the first rule
+// when two rules match input of the same length. In the old combined grammar,
+// these literals were implicit tokens, and ANTLR put them first.
+FAT_ARROW: '=>';
+ARROW: '->';
+LBRACE: '{';
+RBRACE: '}';
+LBRACE_MINUS: '{-';
+MINUS_RBRACE: '-}';
+DOUBLE_COLON: '::';
+OUTER_JOIN_OPERATOR: '(+)';
+VERTICAL_BAR: '|';
+CARET: '^';
+LBRACKET_COMMA: '[,';
+
+// Lexical tokens for keywords.
+// Each token must have exactly one alternative, which is a string literal.
+// (The literal can differ from the token name, e.g. SKIP_KW: 'SKIP'.)
+// For each dialect, a given token may appear in only one of nonReserved or strictNonReserved;
+// the remaining tokens are considered by code generation to be reserved SQL keywords.
+// If needed, a dialect can define reservedKeywords, which then must contain all the reserved keywords.
+
+ABORT: 'ABORT';
+ABSENT: 'ABSENT';
+ACCESS: 'ACCESS';
+ADD: 'ADD';
+ADMIN: 'ADMIN';
+AFTER: 'AFTER';
+ALL: 'ALL';
+ALTER: 'ALTER';
+ANALYZE: 'ANALYZE';
+AND: 'AND';
+ANTI: 'ANTI';
+ANY: 'ANY';
+APPEND_ONLY: 'APPEND_ONLY';
+ARRAY: 'ARRAY';
+ARRAYAGG: 'ARRAYAGG';
+ARRAY_AGG: 'ARRAY_AGG';
+AS: 'AS';
+ASC: 'ASC';
+ASOF: 'ASOF';
+AT: 'AT';
+ATTACH: 'ATTACH';
+AUTHORIZATION: 'AUTHORIZATION';
+AUTO: 'AUTO';
+AUTOINCREMENT: 'AUTOINCREMENT';
+BACKUP: 'BACKUP';
+BEFORE: 'BEFORE';
+BEGIN: 'BEGIN';
+BERNOULLI: 'BERNOULLI';
+BETWEEN: 'BETWEEN';
+BLOCK: 'BLOCK';
+BOTH: 'BOTH';
+BY: 'BY';
+BZIP2: 'BZIP2';
+CALL: 'CALL';
+CALLED: 'CALLED';
+CALLER: 'CALLER';
+CANCEL: 'CANCEL';
+CASCADE: 'CASCADE';
+CASE: 'CASE';
+CASE_SENSITIVE: 'CASE_SENSITIVE';
+CASE_INSENSITIVE: 'CASE_INSENSITIVE';
+CAST: 'CAST';
+CATALOGS: 'CATALOGS';
+CHANGES: 'CHANGES';
+CHAR: 'CHAR';
+CHARACTER: 'CHARACTER';
+CLONE: 'CLONE';
+CLOSE: 'CLOSE';
+CLUSTER: 'CLUSTER';
+COLLATE: 'COLLATE';
+COLUMN: 'COLUMN';
+COLUMNS: 'COLUMNS';
+COMMA: ',';
+COMMENT: 'COMMENT';
+COMMIT: 'COMMIT';
+COMMITTED: 'COMMITTED';
+COMPOUND: 'COMPOUND';
+COMPRESSION: 'COMPRESSION';
+CONDITIONAL: 'CONDITIONAL';
+CONNECT: 'CONNECT';
+CONNECTION: 'CONNECTION';
+CONNECT_BY_ROOT: 'CONNECT_BY_ROOT';
+CONSTRAINT: 'CONSTRAINT';
+COPARTITION: 'COPARTITION';
+COPY: 'COPY';
+COUNT: 'COUNT';
+CREATE: 'CREATE';
+CROSS: 'CROSS';
+CUBE: 'CUBE';
+CURRENT: 'CURRENT';
+DATA: 'DATA';
+DATABASE: 'DATABASE';
+DATASHARE: 'DATASHARE';
+DAY: 'DAY';
+DEALLOCATE: 'DEALLOCATE';
+DECLARE: 'DECLARE';
+DECODE: 'DECODE';
+DEFAULT: 'DEFAULT';
+DEFAULTS: 'DEFAULTS';
+DEFINE: 'DEFINE';
+DEFINER: 'DEFINER';
+DELETE: 'DELETE';
+DELIMITED: 'DELIMITED';
+DELIMITER: 'DELIMITER';
+DENY: 'DENY';
+DEFERRABLE: 'DEFERRABLE';
+DEFERRED: 'DEFERRED';
+DESC: 'DESC';
+DESCRIBE: 'DESCRIBE';
+DESCRIPTOR: 'DESCRIPTOR';
+DIMENSIONS: 'DIMENSIONS';
+DIRECTED: 'DIRECTED';
+DIRECTORY: 'DIRECTORY';
+DISABLE: 'DISABLE';
+DISTINCT: 'DISTINCT';
+DISTKEY: 'DISTKEY';
+DISTRIBUTED: 'DISTRIBUTED';
+DISTSTYLE: 'DISTSTYLE';
+DETACH: 'DETACH';
+DOWNSTREAM: 'DOWNSTREAM';
+DOUBLE: 'DOUBLE';
+DROP: 'DROP';
+DYNAMIC: 'DYNAMIC';
+ELSE: 'ELSE';
+EMPTY: 'EMPTY';
+ENABLE: 'ENABLE';
+ENCODE: 'ENCODE';
+ENCODING: 'ENCODING';
+END: 'END';
+ENFORCED: 'ENFORCED';
+ERROR: 'ERROR';
+ESCAPE: 'ESCAPE';
+EVEN: 'EVEN';
+EVENT: 'EVENT';
+EXCEPT: 'EXCEPT';
+EXCLUDE: 'EXCLUDE';
+EXCLUDING: 'EXCLUDING';
+EXECUTE: 'EXECUTE';
+EXISTS: 'EXISTS';
+EXPLAIN: 'EXPLAIN';
+EXTERNAL: 'EXTERNAL';
+EXTRACT: 'EXTRACT';
+FALSE: 'FALSE';
+FETCH: 'FETCH';
+FIELDS: 'FIELDS';
+FACTS: 'FACTS';
+FILE_FORMAT: 'FILE_FORMAT';
+FILES: 'FILES';
+FILTER: 'FILTER';
+FINAL: 'FINAL';
+FIRST: 'FIRST';
+FIRST_VALUE: 'FIRST_VALUE';
+FLOAT: 'FLOAT';
+FOLLOWING: 'FOLLOWING';
+FOR: 'FOR';
+FOREIGN: 'FOREIGN';
+FORMAT: 'FORMAT';
+FORMAT_NAME: 'FORMAT_NAME';
+FROM: 'FROM';
+FULL: 'FULL';
+FUNCTION: 'FUNCTION';
+FUNCTIONS: 'FUNCTIONS';
+GENERATED: 'GENERATED';
+GLOBAL: 'GLOBAL';
+GRACE: 'GRACE';
+GRANT: 'GRANT';
+GRANTED: 'GRANTED';
+GRANTS: 'GRANTS';
+GRAPHVIZ: 'GRAPHVIZ';
+GROUP: 'GROUP';
+GROUPING: 'GROUPING';
+GROUPS: 'GROUPS';
+GZIP: 'GZIP';
+HAVING: 'HAVING';
+HEADER: 'HEADER';
+HOUR: 'HOUR';
+ICEBERG: 'ICEBERG';
+IDENTIFIER_KW: 'IDENTIFIER';
+IDENTITY: 'IDENTITY';
+IF: 'IF';
+IGNORE: 'IGNORE';
+IMMEDIATE: 'IMMEDIATE';
+IMMUTABLE: 'IMMUTABLE';
+IN: 'IN';
+INCLUDE: 'INCLUDE';
+INCLUDING: 'INCLUDING';
+INCREMENT: 'INCREMENT';
+INFORMATION: 'INFORMATION';
+INITIAL: 'INITIAL';
+INITIALLY: 'INITIALLY';
+INNER: 'INNER';
+INPUT: 'INPUT';
+INPUTFORMAT: 'INPUTFORMAT';
+INTERLEAVED: 'INTERLEAVED';
+INSERT: 'INSERT';
+INTERSECT: 'INTERSECT';
+INTERVAL: 'INTERVAL';
+INTO: 'INTO';
+INVOKER: 'INVOKER';
+IO: 'IO';
+IS: 'IS';
+ISOLATION: 'ISOLATION';
+ILIKE: 'ILIKE';
+JAVA: 'JAVA';
+JAVASCRIPT: 'JAVASCRIPT';
+JOIN: 'JOIN';
+JSON: 'JSON';
+JSON_ARRAY: 'JSON_ARRAY';
+JSON_EXISTS: 'JSON_EXISTS';
+JSON_OBJECT: 'JSON_OBJECT';
+JSON_QUERY: 'JSON_QUERY';
+JSON_VALUE: 'JSON_VALUE';
+KEEP: 'KEEP';
+KEY: 'KEY';
+KEYS: 'KEYS';
+LAG: 'LAG';
+LAMBDA: 'LAMBDA';
+LANGUAGE: 'LANGUAGE';
+LAST: 'LAST';
+LAST_VALUE: 'LAST_VALUE';
+LATERAL: 'LATERAL';
+LEADING: 'LEADING';
+LEFT: 'LEFT';
+LEVEL: 'LEVEL';
+LIBRARY: 'LIBRARY';
+LIKE: 'LIKE';
+LIMIT: 'LIMIT';
+LINES: 'LINES';
+LISTAGG: 'LISTAGG';
+LOCAL: 'LOCAL';
+LOCATION: 'LOCATION';
+LOCK: 'LOCK';
+LOGICAL: 'LOGICAL';
+MAP: 'MAP';
+MASKING: 'MASKING';
+MATCH: 'MATCH';
+MATCHED: 'MATCHED';
+MATCHES: 'MATCHES';
+MATCH_CONDITION: 'MATCH_CONDITION';
+MATCH_RECOGNIZE: 'MATCH_RECOGNIZE';
+MATERIALIZED: 'MATERIALIZED';
+MAX: 'MAX';
+MEASURES: 'MEASURES';
+MEMORIZABLE: 'MEMORIZABLE';
+METRICS: 'METRICS';
+MERGE: 'MERGE';
+MINHASH: 'MINHASH';
+MINUS_KW:'MINUS';
+MINUTE: 'MINUTE';
+MOD: 'MOD';
+MODEL: 'MODEL';
+MONTH: 'MONTH';
+NAME: 'NAME';
+NATURAL: 'NATURAL';
+NCHAR: 'NCHAR';
+NEXT: 'NEXT';
+NFC : 'NFC';
+NFD : 'NFD';
+NFKC : 'NFKC';
+NFKD : 'NFKD';
+NO: 'NO';
+NONE: 'NONE';
+NOORDER: 'NOORDER';
+NORELY: 'NORELY';
+NORMALIZE: 'NORMALIZE';
+NOT: 'NOT';
+NOVALIDATE: 'NOVALIDATE';
+NULL: 'NULL';
+NULLS: 'NULLS';
+OBJECT: 'OBJECT';
+OF: 'OF';
+OFFSET: 'OFFSET';
+OMIT: 'OMIT';
+ON: 'ON';
+ONE: 'ONE';
+ONLY: 'ONLY';
+OPTION: 'OPTION';
+OPTIONS: 'OPTIONS';
+OR: 'OR';
+ORDER: 'ORDER';
+ORDINALITY: 'ORDINALITY';
+OUTER: 'OUTER';
+OUTPUT: 'OUTPUT';
+OUTPUTFORMAT: 'OUTPUTFORMAT';
+OVER: 'OVER';
+OVERFLOW: 'OVERFLOW';
+OVERWRITE: 'OVERWRITE';
+OWNER: 'OWNER';
+PARTITION: 'PARTITION';
+PARTITIONED: 'PARTITIONED';
+PARTITIONS: 'PARTITIONS';
+PASSING: 'PASSING';
+PAST: 'PAST';
+PATH: 'PATH';
+PATTERN: 'PATTERN';
+PER: 'PER';
+PERCENTILE_CONT: 'PERCENTILE_CONT';
+PERCENTILE_DISC: 'PERCENTILE_DISC';
+PERIOD: 'PERIOD';
+PERMUTE: 'PERMUTE';
+PIVOT: 'PIVOT';
+PLACING: 'PLACING';
+POLICY: 'POLICY';
+POSITION: 'POSITION';
+PRECEDING: 'PRECEDING';
+PRECISION: 'PRECISION';
+PREPARE: 'PREPARE';
+PRIOR: 'PRIOR';
+PROCEDURE: 'PROCEDURE';
+PRIMARY: 'PRIMARY';
+PRIVATE: 'PRIVATE';
+PRIVILEGES: 'PRIVILEGES';
+PROPERTIES: 'PROPERTIES';
+PRUNE: 'PRUNE';
+PUBLIC: 'PUBLIC';
+PYTHON: 'PYTHON';
+QUALIFY: 'QUALIFY';
+QUOTES: 'QUOTES';
+RANGE: 'RANGE';
+READ: 'READ';
+RECURSIVE: 'RECURSIVE';
+REGEXP: 'REGEXP';
+REFERENCE: 'REFERENCE';
+REFERENCES: 'REFERENCES';
+REFRESH: 'REFRESH';
+RELATIONSHIPS: 'RELATIONSHIPS';
+RELY: 'RELY';
+RENAME: 'RENAME';
+REPEATABLE: 'REPEATABLE';
+REPLACE: 'REPLACE';
+RESET: 'RESET';
+RESPECT: 'RESPECT';
+RESTRICT: 'RESTRICT';
+RESTRICTED: 'RESTRICTED';
+RETURN: 'RETURN';
+RETURNING: 'RETURNING';
+RETURNS: 'RETURNS';
+REVOKE: 'REVOKE';
+RIGHT: 'RIGHT';
+RLIKE: 'RLIKE';
+RLS: 'RLS';
+ROLE: 'ROLE';
+ROLES: 'ROLES';
+ROLLBACK: 'ROLLBACK';
+ROLLUP: 'ROLLUP';
+ROW: 'ROW';
+ROWS: 'ROWS';
+RUNNING: 'RUNNING';
+SAMPLE: 'SAMPLE';
+SCALA: 'SCALA';
+SCALAR: 'SCALAR';
+SECOND: 'SECOND';
+SCHEMA: 'SCHEMA';
+SCHEMAS: 'SCHEMAS';
+SECURE: 'SECURE';
+SECURITY: 'SECURITY';
+SEED: 'SEED';
+SEEK: 'SEEK';
+SEMANTIC: 'SEMANTIC';
+SEMANTIC_VIEW: 'SEMANTIC_VIEW';
+SELECT: 'SELECT';
+SEMI: 'SEMI';
+SEQUENCE: 'SEQUENCE';
+SERDE: 'SERDE';
+SERDEPROPERTIES: 'SERDEPROPERTIES';
+SERIALIZABLE: 'SERIALIZABLE';
+SESSION: 'SESSION';
+SET: 'SET';
+SETS: 'SETS';
+SHOW: 'SHOW';
+SIMILAR: 'SIMILAR';
+// Note: 'SKIP' is a reserved word in ANTLR itself
+SKIP_KW: 'SKIP';
+SNAPSHOT: 'SNAPSHOT';
+SOME: 'SOME';
+SORTKEY: 'SORTKEY';
+SQL: 'SQL';
+STAGE: 'STAGE';
+START: 'START';
+STATEMENT: 'STATEMENT';
+STATS: 'STATS';
+STORED: 'STORED';
+STREAM: 'STREAM';
+STRICT: 'STRICT';
+STRUCT: 'STRUCT';
+SUBSET: 'SUBSET';
+SUBSTRING: 'SUBSTRING';
+SYNONYMS: 'SYNONYMS';
+SYSTEM: 'SYSTEM';
+SYSTEM_TIME: 'SYSTEM_TIME';
+TABLE: 'TABLE';
+TABLES: 'TABLES';
+TABLESAMPLE: 'TABLESAMPLE';
+TAG: 'TAG';
+TEMP: 'TEMP';
+TEMPLATE: 'TEMPLATE';
+TEMPORARY: 'TEMPORARY';
+TERMINATED: 'TERMINATED';
+TEXT: 'TEXT';
+STRING_KW: 'STRING';
+THEN: 'THEN';
+TIES: 'TIES';
+TIME: 'TIME';
+TIMESTAMP: 'TIMESTAMP';
+TO: 'TO';
+TOP: 'TOP';
+TRAILING: 'TRAILING';
+TARGET_LAG: 'TARGET_LAG';
+TRANSACTION: 'TRANSACTION';
+TRANSIENT: 'TRANSIENT';
+TRIM: 'TRIM';
+TRUE: 'TRUE';
+TRUNCATE: 'TRUNCATE';
+TRY_CAST: 'TRY_CAST';
+TUPLE: 'TUPLE';
+TYPE: 'TYPE';
+UESCAPE: 'UESCAPE';
+UNBOUNDED: 'UNBOUNDED';
+UNCOMMITTED: 'UNCOMMITTED';
+UNCONDITIONAL: 'UNCONDITIONAL';
+UNION: 'UNION';
+UNIQUE: 'UNIQUE';
+UNKNOWN: 'UNKNOWN';
+UNLOAD: 'UNLOAD';
+UNMATCHED: 'UNMATCHED';
+UNNEST: 'UNNEST';
+UNPIVOT: 'UNPIVOT';
+UNSET: 'UNSET';
+UNSIGNED: 'UNSIGNED';
+UPDATE: 'UPDATE';
+USE: 'USE';
+USER: 'USER';
+USING: 'USING';
+UTF16: 'UTF16';
+UTF32: 'UTF32';
+UTF8: 'UTF8';
+VACUUM: 'VACUUM';
+VALIDATE: 'VALIDATE';
+VALUE: 'VALUE';
+VALUES: 'VALUES';
+VARYING: 'VARYING';
+VECTOR: 'VECTOR';
+VERBOSE: 'VERBOSE';
+VERSION: 'VERSION';
+VIEW: 'VIEW';
+VOLATILE: 'VOLATILE';
+WAREHOUSE: 'WAREHOUSE';
+WHEN: 'WHEN';
+WHERE: 'WHERE';
+WINDOW: 'WINDOW';
+WITH: 'WITH';
+WITHIN: 'WITHIN';
+WITHOUT: 'WITHOUT';
+WORK: 'WORK';
+WRAPPER: 'WRAPPER';
+WRITE: 'WRITE';
+XZ: 'XZ';
+YEAR: 'YEAR';
+YES: 'YES';
+ZONE: 'ZONE';
+ZSTD: 'ZSTD';
+
+LPAREN: '(';
+RPAREN: ')';
+LBRACKET: '[';
+RBRACKET: ']';
+DOT: '.';
+EQ: '=';
+BANG: '!';
+NEQ: '<>' | '!=';
+LT: '<';
+LTE: '<=';
+GT: '>';
+GTE: '>=';
+
+PLUS: '+';
+MINUS: '-';
+ASTERISK: '*';
+SLASH: '/';
+PERCENT: '%';
+CONCAT: '||';
+QUESTION_MARK: '?';
+SEMI_COLON: ';';
+COLON: ':';
+DOLLAR: '$';
+
+BITWISE_SHIFT_LEFT: '<<';
+POSIX: '~';
+
+ESCAPE_SEQUENCE:
+	'\\' .
+	;
+
+STRING
+    : '\'' (~('\'' | '\\' ) | ESCAPE_SEQUENCE | '\'\'' )* '\''
+    ;
+UNICODE_STRING
+    : 'U&\'' ( ~'\'' | '\'\'' )* '\''
+    ;
+DOLLAR_QUOTED_STRING
+    : '$$' .*? '$$'
+    ;
+
+// Note: we allow any character inside the binary literal and validate
+// its a correct literal when the AST is being constructed. This
+// allows us to provide more meaningful error messages to the user
+BINARY_LITERAL
+    :
+      'X\'' (~'\'')* '\''
+    ;
+
+INTEGER_VALUE
+    : DIGIT+
+    ;
+
+DECIMAL_VALUE
+    : DIGIT+ '.' DIGIT*
+    | '.' DIGIT+
+    ;
+
+DOUBLE_VALUE
+    : DIGIT+ ('.' DIGIT*)? EXPONENT
+    | '.' DIGIT+ EXPONENT
+    ;
+IDENTIFIER
+    : (LETTER | '_') (LETTER | DIGIT | '_' | DOLLAR)*
+    ;
+
+QUOTED_IDENTIFIER
+    : '"' ( ~'"' | '""' )* '"'
+    ;
+
+BACKQUOTED_IDENTIFIER
+    : '`' (LETTER | DIGIT | '_' | '-' | '.' | DOLLAR)+ '`'
+    ;
+
+STAGE_NAME
+    : '@' (DIGIT | LETTER | '_' | '-' | '/' | '.' | '=')+
+    ;
+
+VARIABLE
+    : DOLLAR IDENTIFIER
+    ;
+
+fragment EXPONENT
+    : 'E' [+-]? DIGIT+
+    ;
+
+fragment DIGIT
+    : [0-9]
+    ;
+
+fragment LETTER
+    : [A-Z]
+    ;
+SIMPLE_COMMENT
+    : '--' ~[\r\n]* '\r'? '\n'? -> channel(HIDDEN)
+    ;
+
+SLASH_SLASH_COMMENT
+    : '//' ~[\r\n]* '\r'? '\n'? -> channel(HIDDEN)
+    ;
+BRACKETED_COMMENT
+    : '/*' ( BRACKETED_COMMENT | . )*? '*/'      -> channel(HIDDEN)
+    ;
+
+WS
+    : [ \r\n\t]+ -> channel(HIDDEN)
+    ;
+
+// Catch-all for unpaired tokens. Used to process partial inputs.
+UNPAIRED_TOKEN
+    : '/*'
+    | '"'
+    | '\''
+    ;
+
+// Catch-all for anything we can't recognize.
+// We use this to be able to ignore and recover all the text
+// when splitting statements with DelimiterLexer
+UNRECOGNIZED
+    : .
+    ;

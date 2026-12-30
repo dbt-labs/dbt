@@ -14,7 +14,7 @@ type YmlValue = dbt_yaml::Value;
 
 use crate::schemas::{
     common::DimensionValidityParams,
-    semantic_layer::semantic_manifest::SemanticLayerElementConfig,
+    common::semantic_layer::SemanticLayerElementConfig,
     serde::{StringOrArrayOfStrings, StringOrMap, policy_tags_from_scalar_or_list},
 };
 

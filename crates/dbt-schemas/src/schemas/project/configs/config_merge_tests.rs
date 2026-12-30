@@ -4,7 +4,7 @@
 mod tests {
     use super::super::config_merge::DefaultTo;
     use crate::schemas::project::ResolvableConfig;
-    use crate::schemas::project::dbt_project::ResolvedConfig;
+    use crate::schemas::project::ResolvedConfig;
     use dbt_common::serde_utils::Omissible;
     use serde::{Deserialize, Serialize};
 
@@ -250,5 +250,28 @@ mod tests {
 
         // Note: Present(None) may deserialize as Omitted due to serde behavior
         // This is expected and handled by the Omissible implementation
+    }
+
+    #[test]
+    fn test_tags_default_to_parent_first_order() {
+        // Nested dbt_project.yml +tags: parent folder INTERMEDIATE, child DAILY
+        // must resolve to [INTERMEDIATE, DAILY] like dbt-core (issue #15590).
+        use crate::schemas::project::configs::config_merge::{DefaultTo, Tags};
+        use crate::schemas::serde::StringOrArrayOfStrings;
+
+        let mut child_tags = Tags(Some(StringOrArrayOfStrings::ArrayOfStrings(vec![
+            "DAILY".to_string(),
+        ])));
+        let parent_tags = Tags(Some(StringOrArrayOfStrings::ArrayOfStrings(vec![
+            "INTERMEDIATE".to_string(),
+        ])));
+        child_tags.inherit_from(&parent_tags);
+        assert_eq!(
+            child_tags.into_inner(),
+            Some(StringOrArrayOfStrings::ArrayOfStrings(vec![
+                "INTERMEDIATE".to_string(),
+                "DAILY".to_string(),
+            ]))
+        );
     }
 }

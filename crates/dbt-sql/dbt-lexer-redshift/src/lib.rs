@@ -1,9 +1,15 @@
-#[rustfmt::skip]
 pub mod generated {
-    #![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
-    #![allow(unused_parens)]
     pub mod redshift {
-        pub mod redshiftlexer;
+        #[allow(
+            clippy::all,
+            clippy::pedantic,
+            clippy::nursery,
+            clippy::restriction,
+            warnings
+        )]
+        pub mod redshiftlexer {
+            include!(concat!(env!("OUT_DIR"), "/redshiftlexer.rs"));
+        }
 
         pub use redshiftlexer::RedshiftLexer as Lexer;
     }

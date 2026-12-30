@@ -1,17 +1,20 @@
 //! Generic operations with their items, and on-run hooks.
 
 use dbt_telemetry::{
-    ExecutionPhase, GenericOpExecuted, GenericOpItemProcessed, HookOutcome, HookProcessed, HookType,
+    ExecutionPhase, GenericOpExecuted, GenericOpItemProcessed, HookOutcome, HookProcessed,
+    HookType, ProgressMessage,
 };
 use indoc::{formatdoc, indoc};
 
 use super::support::{
-    Case, Clock, DBT_LOG, DBT_LOG_DEBUG, Sink, TERMINAL, TEXT, TEXT_DEBUG, Terminal, all_variants,
+    Case, Clock, DBT_LOG, DBT_LOG_DEBUG, Sink, TERMINAL, TERMINAL_QUIET, TEXT, TEXT_DEBUG,
+    Terminal, all_variants,
 };
 use crate::{
     io_args::{FsCommand, ShowOptions},
     tracing::{
-        emit::{create_debug_span, create_info_span},
+        emit::{create_debug_span, create_info_span, emit_info_event},
+        layers::tui_layer::TuiSuspendProgressBars,
         span_info::record_span_status,
     },
 };
@@ -20,6 +23,7 @@ pub(super) fn cases(cases: &mut Vec<Case>) {
     operations(cases);
     operation_items(cases);
     hooks(cases);
+    interactive_login(cases);
 }
 
 /// How a span ended.
@@ -83,6 +87,29 @@ fn run_hook(clock: &Clock, hook: HookProcessed) {
     let span = create_info_span(hook);
     clock.advance_ms(90);
     drop(span);
+}
+
+/// The span only pauses the progress bars of an interactive terminal. It prints nothing
+/// itself, and what is logged while it is open still reaches the other sinks.
+fn interactive_login(cases: &mut Vec<Case>) {
+    cases.push(
+        Case::new("interactive login")
+            .run(|clock| {
+                let span = create_info_span(TuiSuspendProgressBars);
+                emit_info_event(
+                    ProgressMessage {
+                        action: "Connecting".to_string(),
+                        target: "snowflake".to_string(),
+                        ..Default::default()
+                    },
+                    Some(""),
+                );
+                clock.advance_ms(2_500);
+                drop(span);
+            })
+            .expect(DBT_LOG, "03:04:05.678901 [info ]: Connecting snowflake\n")
+            .expect(TEXT_DEBUG, "<green+bold>Connecting</> snowflake\n"),
+    );
 }
 
 fn operations(cases: &mut Vec<Case>) {
@@ -285,7 +312,8 @@ fn operation_items(cases: &mut Vec<Case>) {
                         <red+bold>    Failed</> [  0.70s] manifest.json (error: connection reset)
                         <green+bold>  Finished</> [  0.70s] downloading manifest (1 items)
                     "#},
-                ),
+                )
+                .expect_no_output(TERMINAL_QUIET),
         });
     }
 

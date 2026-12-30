@@ -1,10 +1,10 @@
-use crate::errors::{AdapterError, AdapterErrorKind, AdapterResult};
 use crate::relation::config_v2::{
     ComponentConfig, ComponentConfigLoader, SimpleComponentConfigImpl, impl_loader,
 };
 use crate::relation::databricks::config::{
     DatabricksRelationMetadata, DatabricksRelationMetadataKey,
 };
+use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind, AdapterResult};
 use dbt_schemas::schemas::InternalDbtNodeAttributes;
 use minijinja::value::{Value, ValueMap};
 
@@ -41,9 +41,6 @@ fn canonicalize(value: dbt_yaml::Value, source: &str) -> CanonicalYaml {
             CanonicalYaml::Scalar(scalar_lexeme(source, &span).unwrap_or_else(|| value.to_string()))
         }
         dbt_yaml::Value::Number(value, span) => {
-            CanonicalYaml::Scalar(scalar_lexeme(source, &span).unwrap_or_else(|| value.to_string()))
-        }
-        dbt_yaml::Value::Timestamp(value, span) => {
             CanonicalYaml::Scalar(scalar_lexeme(source, &span).unwrap_or_else(|| value.to_string()))
         }
         dbt_yaml::Value::String(value, _) => CanonicalYaml::Scalar(value),

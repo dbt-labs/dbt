@@ -5,10 +5,10 @@ use arrow_array::RecordBatch;
 use dbt_adapter::relation::RelationObject;
 use dbt_adapter_core::AdapterType;
 use dbt_agate::AgateTable;
-use dbt_schemas::dbt_types::RelationType;
+use dbt_schemas_core::dbt_types::RelationType;
 use minijinja::Value;
 
-use crate::macro_test_harness::{executed_sql, MacroTestHarness};
+use crate::macro_test_harness::{MacroTestHarness, executed_sql};
 
 const POLICIES_SQL: &str = "SELECT 1 \
     FROM `Main`.`information_schema`.`row_filters` \

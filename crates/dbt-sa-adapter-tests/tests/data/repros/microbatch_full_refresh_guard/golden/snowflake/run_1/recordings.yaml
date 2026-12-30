@@ -29,6 +29,9 @@ model.hello_world.microbatch_guard:
   sql: describe table "DEVELOPMENT"."SNOWFLAKE_MICROBATCH_FULL_REFRESH_GUARD"."MICROBATCH_GUARD"
 - sequence: 4
   type: execute
+  sql: begin
+- sequence: 5
+  type: execute
   sql: |-
     delete from development.snowflake_microbatch_full_refresh_guard.microbatch_guard DBT_INTERNAL_TARGET
     where (
@@ -36,7 +39,7 @@ model.hello_world.microbatch_guard:
     and DBT_INTERNAL_TARGET.event_ts < to_timestamp_tz('2025-01-04 00:00:00+00:00')
     
     )
-- sequence: 5
+- sequence: 6
   type: execute
   sql: |-
     insert into development.snowflake_microbatch_full_refresh_guard.microbatch_guard ("EVENT_TS", "ID")
@@ -44,10 +47,14 @@ model.hello_world.microbatch_guard:
     select "EVENT_TS", "ID"
     from development.snowflake_microbatch_full_refresh_guard.microbatch_guard__dbt_tmp_20250103
     )
-- sequence: 6
+- sequence: 7
+  type: execute
+  sql: |-
+    commit
+- sequence: 8
   type: execute
   sql: drop view if exists development.snowflake_microbatch_full_refresh_guard.microbatch_guard__dbt_tmp_20250103 cascade
-- sequence: 7
+- sequence: 9
   type: execute
   sql: |-
     create or replace  temporary view development.snowflake_microbatch_full_refresh_guard.microbatch_guard__dbt_tmp_20250104
@@ -60,16 +67,19 @@ model.hello_world.microbatch_guard:
     
     select event_ts, id from (select * from development.snowflake_microbatch_full_refresh_guard.source_events where event_ts >= to_timestamp_tz('2025-01-04T00:00:00+00:00') and event_ts < to_timestamp_tz('2025-01-05T00:00:00+00:00'))
     )
-- sequence: 8
-  type: execute
-  sql: describe table development.snowflake_microbatch_full_refresh_guard.microbatch_guard__dbt_tmp_20250104
-- sequence: 9
-  type: execute
-  sql: describe table development.snowflake_microbatch_full_refresh_guard.microbatch_guard
 - sequence: 10
   type: execute
-  sql: describe table development.snowflake_microbatch_full_refresh_guard.microbatch_guard
+  sql: describe table development.snowflake_microbatch_full_refresh_guard.microbatch_guard__dbt_tmp_20250104
 - sequence: 11
+  type: execute
+  sql: describe table development.snowflake_microbatch_full_refresh_guard.microbatch_guard
+- sequence: 12
+  type: execute
+  sql: describe table development.snowflake_microbatch_full_refresh_guard.microbatch_guard
+- sequence: 13
+  type: execute
+  sql: begin
+- sequence: 14
   type: execute
   sql: |-
     delete from development.snowflake_microbatch_full_refresh_guard.microbatch_guard DBT_INTERNAL_TARGET
@@ -78,7 +88,7 @@ model.hello_world.microbatch_guard:
     and DBT_INTERNAL_TARGET.event_ts < to_timestamp_tz('2025-01-05 00:00:00+00:00')
     
     )
-- sequence: 12
+- sequence: 15
   type: execute
   sql: |-
     insert into development.snowflake_microbatch_full_refresh_guard.microbatch_guard ("EVENT_TS", "ID")
@@ -86,7 +96,11 @@ model.hello_world.microbatch_guard:
     select "EVENT_TS", "ID"
     from development.snowflake_microbatch_full_refresh_guard.microbatch_guard__dbt_tmp_20250104
     )
-- sequence: 13
+- sequence: 16
+  type: execute
+  sql: |-
+    commit
+- sequence: 17
   type: execute
   sql: drop view if exists development.snowflake_microbatch_full_refresh_guard.microbatch_guard__dbt_tmp_20250104 cascade
 model.hello_world.source_events:
@@ -97,6 +111,8 @@ model.hello_world.source_events:
   type: execute
   sql: |-
     create or replace transient  table development.snowflake_microbatch_full_refresh_guard.source_events
+    
+    
     
     
     

@@ -30,6 +30,7 @@ use crate::{
     io_args::{FsCommand, IoArgs, LogFormat, ShowOptions},
     io_utils::determine_project_dir,
     tracing::middlewares::parse_error_filter::TelemetryParsingErrorFilter,
+    tracing::middlewares::secret_scrubber::TelemetrySecretScrubber,
     warn_error_options::WarnErrorOptions,
 };
 use dbt_error::{ErrorCode, FsError, FsResult};
@@ -104,7 +105,18 @@ pub struct FsTraceConfig {
     pub(super) warn_error_options: WarnErrorOptions,
     /// Withholds upgrades of warnings with no dbt-core counterpart; set while replaying.
     pub(super) skip_fusion_only_upgrades: bool,
+    /// If True, the invocation sends anonymous usage events.
+    pub(super) send_anonymous_usage_stats: bool,
+    /// Builds the consumer of anonymous usage events. Installed only when the invocation
+    /// [sends usage stats](FsTraceConfig::sends_usage_stats).
+    pub(super) usage_stats_consumer: Option<UsageStatsConsumerBuilder>,
 }
+
+/// Builds the consumer that turns spans into anonymous usage events.
+///
+/// The entry point passes it in, because the consumer lives in a crate that depends on this
+/// one.
+pub type UsageStatsConsumerBuilder = fn() -> ConsumerLayer;
 
 /// Builder for [`FsTraceConfig`].
 ///
@@ -141,6 +153,8 @@ pub struct FsTraceConfigBuilder {
     show_all_deprecations: bool,
     warn_error_options: WarnErrorOptions,
     skip_fusion_only_upgrades: bool,
+    send_anonymous_usage_stats: bool,
+    usage_stats_consumer: Option<UsageStatsConsumerBuilder>,
 }
 
 impl FsTraceConfigBuilder {
@@ -170,6 +184,8 @@ impl FsTraceConfigBuilder {
             show_all_deprecations: false,
             warn_error_options: WarnErrorOptions::default(),
             skip_fusion_only_upgrades: false,
+            send_anonymous_usage_stats: false,
+            usage_stats_consumer: None,
         }
     }
 
@@ -188,6 +204,7 @@ impl FsTraceConfigBuilder {
             .with_show_options(io_args.show.clone())
             .with_show_all_deprecations(io_args.show_all_deprecations)
             .with_log_file_max_bytes(io_args.log_file_max_bytes)
+            .with_send_anonymous_usage_stats(io_args.send_anonymous_usage_stats)
     }
 
     /// The user-facing CLI brand name shown in the version banner and JSON log lines.
@@ -331,6 +348,18 @@ impl FsTraceConfigBuilder {
         self
     }
 
+    /// If true, the invocation sends anonymous usage events.
+    pub fn with_send_anonymous_usage_stats(mut self, send_anonymous_usage_stats: bool) -> Self {
+        self.send_anonymous_usage_stats = send_anonymous_usage_stats;
+        self
+    }
+
+    /// Sets the builder of the consumer of anonymous usage events.
+    pub fn with_usage_stats_consumer(mut self, build: UsageStatsConsumerBuilder) -> Self {
+        self.usage_stats_consumer = Some(build);
+        self
+    }
+
     /// Resolves all paths and returns the configuration. This never fails: it
     /// falls back to the current working directory if no project directory can
     /// be determined.
@@ -375,6 +404,8 @@ impl FsTraceConfigBuilder {
             show_all_deprecations: self.show_all_deprecations,
             warn_error_options: self.warn_error_options,
             skip_fusion_only_upgrades: self.skip_fusion_only_upgrades,
+            send_anonymous_usage_stats: self.send_anonymous_usage_stats,
+            usage_stats_consumer: self.usage_stats_consumer,
             brand_name: self.brand_name,
         }
     }
@@ -426,6 +457,7 @@ pub fn build_shared_middleware_layers(
         TelemetryWarnErrorOptionsMiddleware::new(config_provider, skip_fusion_only_upgrades);
 
     vec![
+        Box::new(TelemetrySecretScrubber::from_env()),
         Box::new(TelemetryMarkdownLogFilter),
         Box::new(TelemetryParsingErrorFilter::new(show_all_deprecations)),
         Box::new(warn_error_options_middleware),
@@ -547,11 +579,31 @@ impl FsTraceConfig {
         ))
     }
 
+    /// Whether the invocation sends anonymous usage events: it sends usage stats, and its
+    /// command runs the nodes it selects.
+    ///
+    /// `show` and `clone` also have Run phase tasks but run no nodes, so they send none. A
+    /// `retry` runs the command it retries: when that command has no Run phase task, e.g. a
+    /// `compile`, no node sends an event.
+    pub(super) fn sends_usage_stats(&self) -> bool {
+        self.send_anonymous_usage_stats
+            && matches!(
+                self.command,
+                FsCommand::Run
+                    | FsCommand::Test
+                    | FsCommand::Build
+                    | FsCommand::Seed
+                    | FsCommand::Snapshot
+                    | FsCommand::Retry
+            )
+    }
+
     fn tui_config(&self) -> TuiConfig {
         TuiConfig {
             show_options: self.show_options.clone(),
             command: self.command,
             quiet: self.quiet,
+            show_all_deprecations: self.show_all_deprecations,
         }
     }
 
@@ -708,6 +760,13 @@ impl FsTraceConfig {
         {
             shutdown_items.append(&mut handles);
             consumer_layers.push(otlp_layer)
+        };
+
+        // Create the consumer of anonymous usage events
+        if self.sends_usage_stats()
+            && let Some(build) = self.usage_stats_consumer
+        {
+            consumer_layers.push(build())
         };
 
         Ok(FsTraceLayers {

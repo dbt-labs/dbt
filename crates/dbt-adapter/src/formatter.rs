@@ -62,13 +62,20 @@ impl SqlLiteralFormatter {
     pub fn format_unit_test_str(&self, value: &str) -> String {
         match self.adapter_type {
             AdapterType::Snowflake => format!("'{}'", value.replace('\'', "\\'")),
+            AdapterType::Bigquery => format!("'''{}'''", value.replace('\'', "\\'")),
+            AdapterType::Databricks => self.format_str(&value.replace('\\', "\\\\")),
             _ => self.format_str(value),
         }
     }
 
     pub fn format_bytes(&self, bytes_value: &Value) -> String {
         assert!(bytes_value.kind() == ValueKind::Bytes);
-        format!("'{bytes_value}'")
+        match self.adapter_type {
+            AdapterType::DuckDB | AdapterType::MotherDuck => {
+                self.format_str(&bytes_value.to_string())
+            }
+            _ => format!("'{bytes_value}'"),
+        }
     }
 
     pub fn format_date(&self, l: PyDate) -> String {
@@ -119,6 +126,21 @@ impl SqlLiteralFormatter {
     pub fn none_value(&self) -> String {
         "NULL".to_string()
     }
+
+    /// Spells a non-finite float (`NaN`, `inf`, `-inf`) as a typed literal.
+    pub fn format_non_finite_float(&self, value: &Value) -> Option<&'static str> {
+        match (self.adapter_type, value.kind()) {
+            (AdapterType::DuckDB | AdapterType::MotherDuck, ValueKind::Number) => {
+                match f64::try_from(value.clone()) {
+                    Ok(float) if float.is_nan() => Some("'NaN'::DOUBLE"),
+                    Ok(float) if float == f64::INFINITY => Some("'Infinity'::DOUBLE"),
+                    Ok(float) if float == f64::NEG_INFINITY => Some("'-Infinity'::DOUBLE"),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Append a single Jinja value to `result` as a SQL literal for
@@ -143,6 +165,8 @@ pub fn push_value_as_sql_literal(adapter_type: AdapterType, value: &Value, resul
                 result.push_str(&formatter.format_date(date.as_ref().clone()));
             } else if let Some(datetime) = value.downcast_object::<PyDateTime>() {
                 result.push_str(&formatter.format_datetime(datetime.as_ref().clone()));
+            } else if let Some(literal) = formatter.format_non_finite_float(value) {
+                result.push_str(literal);
             } else {
                 use std::fmt::Write;
                 let _ = write!(result, "{value}");
@@ -151,24 +175,49 @@ pub fn push_value_as_sql_literal(adapter_type: AdapterType, value: &Value, resul
     }
 }
 
-/// Splits `sql` on the dialect's binding placeholder (`?` for Fabric, `%s`
-/// otherwise) and interleaves it with `bindings`, formatted as SQL literals.
-/// The split is naive text splitting, not SQL-aware parsing: the first chunk
-/// (before any placeholder) is emitted as-is, then each subsequent chunk is
-/// preceded by the next formatted binding value.
+/// Split `sql` on `placeholder`, ignoring placeholders inside `'...'` strings and
+/// `"..."` identifiers, so a `?` in a column or relation name is not a binding.
+fn split_outside_quotes(sql: &str, placeholder: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut quote: Option<char> = None;
+    for (i, c) in sql.char_indices() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None if c == placeholder => {
+                parts.push(&sql[start..i]);
+                start = i + c.len_utf8();
+            }
+            None => {}
+        }
+    }
+    parts.push(&sql[start..]);
+    parts
+}
+
+/// The placeholder the dialect uses for bound parameters: `?` for Fabric and
+/// DuckDB, `%s` otherwise. Backs the `get_binding_char` adapter method.
+pub fn binding_char(adapter_type: AdapterType) -> &'static str {
+    match adapter_type {
+        AdapterType::Fabric | AdapterType::DuckDB | AdapterType::MotherDuck => "?",
+        _ => "%s",
+    }
+}
+
 pub fn format_sql_with_bindings(
     adapter_type: AdapterType,
     sql: &str,
     bindings: &Value,
 ) -> AdapterResult<String> {
     let mut result = String::with_capacity(sql.len());
-    // this placeholder char is seen from `get_binding_char` macro
-    let binding_char = if adapter_type == AdapterType::Fabric {
-        "?"
+    let placeholder = binding_char(adapter_type);
+    let mut parts: Box<dyn Iterator<Item = &str>> = if adapter_type == AdapterType::MotherDuck {
+        Box::new(split_outside_quotes(sql, '?').into_iter())
     } else {
-        "%s"
+        Box::new(sql.split(placeholder))
     };
-    let mut parts = sql.split(binding_char);
     let mut binding_iter = bindings.as_object().unwrap().try_iter().unwrap();
 
     if let Some(first) = parts.next() {
@@ -177,7 +226,19 @@ pub fn format_sql_with_bindings(
 
     for part in parts {
         match binding_iter.next() {
-            Some(value) => push_value_as_sql_literal(adapter_type, &value, &mut result),
+            Some(value) => {
+                // The Postgres wire protocol ends a statement's text at a NUL byte.
+                if adapter_type == AdapterType::MotherDuck
+                    && value.as_str().is_some_and(|s| s.contains('\0'))
+                {
+                    return Err(AdapterError::new(
+                        AdapterErrorKind::Configuration,
+                        "A string value contains a NUL byte, which MotherDuck cannot store"
+                            .to_string(),
+                    ));
+                }
+                push_value_as_sql_literal(adapter_type, &value, &mut result)
+            }
             None => {
                 return Err(AdapterError::new(
                     AdapterErrorKind::Configuration,
@@ -254,6 +315,60 @@ mod tests {
     }
 
     #[test]
+    fn format_sql_with_bindings_uses_duckdb_qmark_placeholder() {
+        let bindings = Value::from(vec![Value::from(1), Value::from("a")]);
+        let sql =
+            format_sql_with_bindings(AdapterType::DuckDB, "insert into t values (?,?)", &bindings)
+                .unwrap();
+        assert_eq!(sql, "insert into t values (1,'a')");
+    }
+
+    #[test]
+    fn motherduck_placeholder_inside_quoted_names_is_not_a_binding() {
+        let bindings = Value::from(vec![Value::from(1), Value::from("it's ? ok")]);
+        let sql = format_sql_with_bindings(
+            AdapterType::MotherDuck,
+            r#"insert into "t?x" ("a?", "b") values (?,?)"#,
+            &bindings,
+        )
+        .unwrap();
+        assert_eq!(
+            sql,
+            r#"insert into "t?x" ("a?", "b") values (1,'it''s ? ok')"#
+        );
+    }
+
+    #[test]
+    fn motherduck_rejects_nul_bytes_in_strings() {
+        let bindings = Value::from(vec![Value::from("a\0b")]);
+        let err =
+            format_sql_with_bindings(AdapterType::MotherDuck, "select ?", &bindings).unwrap_err();
+        assert!(err.to_string().contains("NUL"), "{err}");
+    }
+
+    #[test]
+    fn duckdb_family_spells_non_finite_floats_as_typed_literals() {
+        for adapter_type in [AdapterType::DuckDB, AdapterType::MotherDuck] {
+            assert_eq!(
+                format_value_as_sql_literal(adapter_type, &Value::from(f64::NAN)),
+                "'NaN'::DOUBLE"
+            );
+            assert_eq!(
+                format_value_as_sql_literal(adapter_type, &Value::from(f64::INFINITY)),
+                "'Infinity'::DOUBLE"
+            );
+            assert_eq!(
+                format_value_as_sql_literal(adapter_type, &Value::from(f64::NEG_INFINITY)),
+                "'-Infinity'::DOUBLE"
+            );
+            assert_eq!(
+                format_value_as_sql_literal(adapter_type, &Value::from(1.5)),
+                "1.5"
+            );
+        }
+    }
+
+    #[test]
     fn test_bigquery_format_str() {
         let formatter = SqlLiteralFormatter::new(AdapterType::Bigquery);
         assert_eq!(formatter.format_str("hello"), "'hello'");
@@ -287,6 +402,18 @@ mod tests {
     }
 
     #[test]
+    fn test_databricks_format_unit_test_str() {
+        let f = SqlLiteralFormatter::new(AdapterType::Databricks);
+        for (value, expected) in [
+            (r"a\", r"'a\\'"),
+            (r"a\nb", r"'a\\nb'"),
+            (r"a\'b", r"'a\\\'b'"),
+        ] {
+            assert_eq!(f.format_unit_test_str(value), expected);
+        }
+    }
+
+    #[test]
     fn test_snowflake_format_unit_test_str() {
         let f = SqlLiteralFormatter::new(AdapterType::Snowflake);
         let nested_json = r#"{"Data":[{"Value":"[{\\"id\\":\\"128091\\"}]"}]}"#;
@@ -296,6 +423,20 @@ mod tests {
             format!("'{nested_json}'")
         );
         assert_eq!(f.format_unit_test_str("they're"), r"'they\'re'");
+    }
+
+    #[test]
+    fn test_bigquery_format_unit_test_str() {
+        let f = SqlLiteralFormatter::new(AdapterType::Bigquery);
+        for (value, expected) in [
+            ("hello", "'''hello'''"),
+            ("they're", r"'''they\'re'''"),
+            ("A\nB", "'''A\nB'''"),
+            ("\nA", "'''\nA'''"),
+            (r"A\n", r"'''A\n'''"),
+        ] {
+            assert_eq!(f.format_unit_test_str(value), expected);
+        }
     }
 
     use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
