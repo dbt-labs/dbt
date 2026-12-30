@@ -6,6 +6,7 @@ workspace `.cargo/config.toml` alias.
 ## Subcommands
 
 - `cargo ci packages --target TRIPLE --version VERSION --staging-dir DIR [--wheel-data-dir DIR] [--out-dir DIR] [--cdn-url URL]` — fetches checksum-pinned optional packages declared in `dbt-dist/optional-packages.toml`, stages CLI (`lib/dbt/`) and wheel (`<dir>/data/lib/dbt/`) libraries, and emits resource archives and per-target JSON manifests.
+- `cargo ci fetch-package --name NAME --target TRIPLE --cache-dir DIR [--cdn-url URL] [--manifest FILE]` — fetches one checksum-pinned optional package into `DIR/NAME/VERSION/TRIPLE/` and prints the path of the library. A library that is in the cache for the pinned checksum is not downloaded again. `--manifest` reads a manifest file in place of `dbt-dist/optional-packages.toml`.
 - `cargo ci homebrew render --sidecar-manifest FILE [--sidecar-manifest FILE] --sidecar-base-url URL ...` — adds platform-scoped optional resources and installs them under `lib/dbt`.
 
 - `cargo ci bump-cargo-version <version> [--dry-run] [--no-lockfile]` — writes `version` into `[workspace.package].version` and refreshes `Cargo.lock`.
@@ -34,7 +35,7 @@ majors, and the other distributions get no notice; widening it to every 2.x
 An sdist must declare the same `requires-python` and dependencies as the wheel it
 hands back: pip re-reads the built wheel's metadata, but uv trusts the sdist and
 installs exactly what it declares. `dbt-core` / `dbt-oss` reference the maturin
-extension wheels, so they pass `--runtime-metadata-from crates/dbt-python` to
+extension wheels, so they pass `--runtime-metadata-from crates/dbt-wheel` to
 take those two fields from there while keeping the root pyproject's descriptive
 metadata. `dbt-core-experimental-parser` ships the `py3-none` binary CLI wheel,
 which has no Python dependencies, and needs no flag.
@@ -70,7 +71,7 @@ cargo ci pypi publish --environment prod --version X.Y.Z      # uploads wheels
 
 # Publish the download-at-install sdist pointing at the release's wheel host
 # (one --target per published wheel). For dbt-core / dbt-oss add
-# `--python-tag cp310 --abi-tag abi3 --runtime-metadata-from crates/dbt-python`,
+# `--python-tag cp310 --abi-tag abi3 --runtime-metadata-from crates/dbt-wheel`,
 # since those reference the maturin extension wheels:
 cargo ci pypi publish --environment prod --version X.Y.Z \
   --download-base-url https://github.com/dbt-labs/dbt-core/releases/download/vX.Y.Z \

@@ -1,0 +1,20 @@
+version: 2
+
+sources:
+  - name: raw
+    schema: "{{ target.schema }}"
+    config:
+      freshness:
+        warn_after:
+          count: 1
+          period: hour
+    tables:
+      - name: events_datetime
+        config:
+          loaded_at_field: loaded_at
+      - name: events_datetime64
+        config:
+          loaded_at_field: loaded_at
+      - name: events_query
+        config:
+          loaded_at_query: "select max(loaded_at) from {{ this }}"

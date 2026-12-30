@@ -1,0 +1,11 @@
+models:
+  - name: one
+    columns:
+      - name: id
+        data_tests:
+          - not_null
+          - unique
+      - name: name
+        data_tests:
+          - not_null
+          - unique

@@ -13,18 +13,18 @@ use dbt_common::tracing::{
     TracingConfigProvider, dbt_data_layer_config, init_tracing_with_data_layer,
 };
 use dbt_features::feature_stack::FeatureStack;
-use once_cell::sync::OnceCell;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::{fs, iter};
 
 pub type FeatureStackFactory =
     dyn Fn(Arc<dyn TracingConfigProvider>) -> Arc<FeatureStack> + Send + Sync;
 
 /// Global [Arc] of a [FeatureStackFactory] to be shared across tests.
-pub static G_DBT_TEST_UTILS_FEATURE_STACK: OnceCell<Arc<FeatureStackFactory>> = OnceCell::new();
+pub static G_DBT_TEST_UTILS_FEATURE_STACK: OnceLock<Arc<FeatureStackFactory>> = OnceLock::new();
 
 pub type BoxedSendFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 pub type CommandFn = dyn Fn(
@@ -176,19 +176,11 @@ impl TaskSeq {
             data_layer,
         )?;
 
-        let mut set_env = set_env.to_vec();
-
-        let enable_query_cache_testing =
-            std::env::var("DBT_TEST_QUERY_CACHE") == Ok("1".to_string());
-        if enable_query_cache_testing {
-            set_env.push(("DBT_TEST_QUERY_CACHE", "1"));
-        }
-
         {
             let mut test_env = project_env.create_test_env()?;
             test_env = test_env.with_tracing_handle(reload_handle.clone());
             let _cwd_guard = CurrentWorkingDirGuard::new(&project_env.absolute_project_dir);
-            run_test_tasks(&self.tasks, project_env, &test_env, &set_env).await?;
+            run_test_tasks(&self.tasks, project_env, &test_env, set_env).await?;
         }
 
         // Explicitly drop the guard only after all telemetry-producing work finishes.

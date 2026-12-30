@@ -220,22 +220,6 @@ async fn adapters_clickhouse_query_comment() -> FsResult<()> {
 }
 
 #[dbt_runtime::test]
-async fn adapters_clickhouse_query_comment_with_split() -> FsResult<()> {
-    run_fs_record_replay_task_seq(
-        env!("CARGO_MANIFEST_DIR"),
-        &FS_RUNNER,
-        current_function_name!(),
-        "tests/data/adapter/query_comment_with_split",
-        AdapterType::ClickHouse.as_ref(),
-        None,
-        &["run"],
-        Some("--static-analysis off".to_string()),
-        &[],
-    )
-    .await
-}
-
-#[dbt_runtime::test]
 async fn adapters_clickhouse_store_failures() -> FsResult<()> {
     run_fs_record_replay_task_seq(
         env!("CARGO_MANIFEST_DIR"),
@@ -245,6 +229,22 @@ async fn adapters_clickhouse_store_failures() -> FsResult<()> {
         AdapterType::ClickHouse.as_ref(),
         None,
         &["run --select one", "test --select not_null_one_id", "test"],
+        Some("--static-analysis off".to_string()),
+        &[],
+    )
+    .await
+}
+
+#[dbt_runtime::test]
+async fn adapters_clickhouse_batch_tests() -> FsResult<()> {
+    run_fs_record_replay_task_seq(
+        env!("CARGO_MANIFEST_DIR"),
+        &FS_RUNNER,
+        current_function_name!(),
+        "tests/data/adapter/batch_tests",
+        AdapterType::ClickHouse.as_ref(),
+        None,
+        &["build --batch-tests"],
         Some("--static-analysis off".to_string()),
         &[],
     )
@@ -289,6 +289,24 @@ async fn adapters_clickhouse_metadata_source_freshness() -> FsResult<()> {
         schema_name,
         &["source freshness"],
         Some("--static-analysis off".to_string()),
+        &[],
+    )
+    .await
+}
+
+/// `DateTime` and `DateTime64` inputs through `loaded_at_field` and `loaded_at_query`:
+/// both result columns must reach the freshness check as timestamps (dbt-labs/dbt#16714).
+#[dbt_runtime::test]
+async fn adapters_clickhouse_source_freshness_loaded_at() -> FsResult<()> {
+    run_fs_record_replay_task_seq(
+        env!("CARGO_MANIFEST_DIR"),
+        &FS_RUNNER,
+        current_function_name!(),
+        "tests/data/adapter/clickhouse_source_freshness",
+        AdapterType::ClickHouse.as_ref(),
+        None,
+        &["run-operation seed_clickhouse", "source freshness"],
+        None,
         &[],
     )
     .await

@@ -2,18 +2,20 @@ use crate::args::ResolveArgs;
 use crate::dbt_project_config::{
     ProjectConfigResolver, RootProjectConfigs, disallow_plus_prefix_from_flags, init_project_config,
 };
+use crate::resolve::resolvable_node::{ResolvableNode, ResolveCtx};
 use crate::resolve::resolve_utils::build_unrendered_config;
 use crate::resolve::resolve_utils::extract_config_map;
 use crate::utils::{
     extract_resource_config_from_raw_project, get_node_fqn, get_original_file_path, get_unique_id,
 };
+use async_trait::async_trait;
 use dbt_adapter_core::AdapterType;
 use dbt_common::io_args::{StaticAnalysisKind, StaticAnalysisOffReason};
 use dbt_common::path::DbtPath;
-use dbt_common::tracing::dbt_emit::{emit_error_log_from_fs_error, emit_error_log_message};
-use dbt_common::{ErrorCode, FsResult};
+use dbt_common::tracing::dbt_emit::emit_error_log_from_fs_error;
+use dbt_common::{ErrorCode, FsError, FsResult, fs_err};
 use dbt_jinja_utils::jinja_environment::JinjaEnv;
-use dbt_jinja_utils::serde::into_typed_with_jinja;
+use dbt_jinja_utils::serde::{JinjaDiagnostics, into_typed_with_jinja_deferred};
 use dbt_jinja_utils::utils::dependency_package_name_from_ctx;
 use dbt_schemas::schemas::common::{DbtChecksum, NodeDependsOn};
 use dbt_schemas::schemas::project::MetricConfig;
@@ -25,8 +27,8 @@ use minijinja::value::Value as MinijinjaValue;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use super::resolve_properties::MinimalPropertiesEntry;
-use super::validate_metrics::validate_metric;
+use super::properties_index::PropertiesEntry;
+use super::validate_metrics::{validate_metric, validate_metric_required_fields};
 
 use dbt_schemas::schemas::manifest::metric::{
     DbtMetric, DbtMetricAttr, MeasureAggregationParameters, MetricAggregationParameters,
@@ -39,6 +41,41 @@ type ResolveMetricsResult = FsResult<(
     HashMap<String, Arc<DbtMetric>>,
 )>;
 
+/// How a package's metrics resolve.
+pub(crate) struct Metrics;
+
+#[async_trait]
+impl ResolvableNode for Metrics {
+    fn properties_keys(&self) -> &'static [&'static str] {
+        &["metrics"]
+    }
+
+    async fn resolve(&self, ctx: &mut ResolveCtx<'_>) -> FsResult<()> {
+        // A package on the legacy semantic layer YAML resolves none.
+        if ctx.semantic_layer_spec_is_legacy {
+            return Ok(());
+        }
+        let (metrics, disabled_metrics) = resolve_metrics(
+            ctx.adapter_type,
+            ctx.arg,
+            ctx.package,
+            ctx.dbt_state.root_package(),
+            ctx.root_project_configs,
+            &ctx.model_properties,
+            &ctx.properties.take_entries("metrics"),
+            &ctx.typed_models_properties,
+            ctx.package_name,
+            &ctx.jinja_env,
+            &ctx.base_ctx,
+            ctx.semantic_models_disabled_by_root,
+        )
+        .await?;
+        ctx.nodes.metrics.extend(metrics);
+        ctx.disabled_nodes.metrics.extend(disabled_metrics);
+        Ok(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn resolve_metrics(
     adapter_type: AdapterType,
@@ -46,12 +83,13 @@ pub async fn resolve_metrics(
     package: &DbtPackage,
     root_package: &DbtPackage,
     root_project_configs: &RootProjectConfigs,
-    minimal_model_properties: &BTreeMap<String, MinimalPropertiesEntry>,
-    minimal_metric_properties: &BTreeMap<String, MinimalPropertiesEntry>,
+    minimal_model_properties: &BTreeMap<String, PropertiesEntry>,
+    minimal_metric_properties: &BTreeMap<String, PropertiesEntry>,
     typed_models_properties: &BTreeMap<String, ModelProperties>,
     package_name: &str,
     env: &JinjaEnv,
     base_ctx: &BTreeMap<String, MinijinjaValue>,
+    semantic_models_disabled_by_root: bool,
 ) -> ResolveMetricsResult {
     let mut metrics: HashMap<String, Arc<DbtMetric>> = HashMap::new();
     let mut disabled_metrics: HashMap<String, Arc<DbtMetric>> = HashMap::new();
@@ -89,6 +127,7 @@ pub async fn resolve_metrics(
         &raw_local_project_config,
         raw_root_project_cfg.as_ref(),
         disallow_plus_prefix,
+        semantic_models_disabled_by_root,
     )?;
     metrics.extend(nested_metrics);
     disabled_metrics.extend(nested_disabled_metrics);
@@ -106,11 +145,75 @@ pub async fn resolve_metrics(
         &raw_local_project_config,
         raw_root_project_cfg.as_ref(),
         disallow_plus_prefix,
+        semantic_models_disabled_by_root,
     )?;
     metrics.extend(top_level_metrics);
     disabled_metrics.extend(top_level_disabled_metrics);
 
     Ok((metrics, disabled_metrics))
+}
+
+/// The legacy semantic layer spec nests a metric's inputs under `type_params`. The
+/// current spec ignores that key, so the metric would resolve without its inputs.
+fn legacy_type_params_error(raw_metric: &dbt_yaml::Value, name: &str) -> Option<Box<FsError>> {
+    let (type_params_key, _) = raw_metric
+        .as_mapping()?
+        .iter()
+        .find(|(k, _)| k.as_str() == Some("type_params"))?;
+    Some(fs_err!(
+        code => ErrorCode::DbtYamlValidationError,
+        loc => type_params_key.span().clone(),
+        "Metric '{name}' uses `type_params`, which belongs to the legacy semantic layer spec. \
+         Set its fields directly on the metric. \
+         dbt-autofix (https://github.com/dbt-labs/dbt-autofix) can migrate it."
+    ))
+}
+
+/// Validates a metric and records its name, rejecting a duplicate. An enabled
+/// metric is also held to the current spec: no legacy `type_params`, no unknown
+/// keys and the fields its type needs. Disabled metrics skip that because a
+/// package on the legacy spec can be kept with its nodes disabled.
+fn check_metric(
+    raw_metric: &dbt_yaml::Value,
+    metric_props: &MetricsProperties,
+    enabled: bool,
+    diagnostics: JinjaDiagnostics,
+    dependency_package_name: Option<&str>,
+    package_name: &str,
+    seen_metric_names: &mut HashSet<String>,
+) -> FsResult<()> {
+    let with_location = |e: Box<FsError>| Box::new(e.with_location(raw_metric.span().clone()));
+    validate_metric(metric_props).map_err(with_location)?;
+    let name = &metric_props.name;
+    if enabled {
+        // The user can't edit a dependency's metrics, so name the way to skip them. Disabling
+        // the semantic models also disables the saved queries that read these metrics.
+        let with_skip_hint = |mut e: Box<FsError>| {
+            if let Some(dependency) = dependency_package_name {
+                e.context.push_str(&format!(
+                    " To skip it, disable the package's semantic models in your root project's \
+                     dbt_project.yml, which also disables its metrics and saved queries: \
+                     `semantic-models: {{{dependency}: {{+enabled: false}}}}`."
+                ));
+            }
+            e
+        };
+        if let Some(e) = legacy_type_params_error(raw_metric, name) {
+            return Err(with_skip_hint(e));
+        }
+        diagnostics.emit(dependency_package_name);
+        validate_metric_required_fields(metric_props)
+            .map_err(with_location)
+            .map_err(with_skip_hint)?;
+    }
+    if !seen_metric_names.insert(name.clone()) {
+        return Err(fs_err!(
+            code => ErrorCode::DbtYamlValidationError,
+            loc => raw_metric.span().clone(),
+            "Duplicate metric name '{name}' found in package '{package_name}'"
+        ));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -119,7 +222,7 @@ pub fn resolve_nested_model_metrics(
     arg: &ResolveArgs,
     package: &DbtPackage,
     root_project_configs: &RootProjectConfigs,
-    minimal_model_properties: &BTreeMap<String, MinimalPropertiesEntry>,
+    minimal_model_properties: &BTreeMap<String, PropertiesEntry>,
     typed_models_properties: &BTreeMap<String, ModelProperties>,
     package_name: &str,
     env: &JinjaEnv,
@@ -128,6 +231,7 @@ pub fn resolve_nested_model_metrics(
     raw_local_project_config: &crate::utils::RawProjectConfig,
     raw_root_project_cfg: Option<&crate::utils::RawProjectConfig>,
     disallow_plus_prefix: bool,
+    semantic_models_disabled_by_root: bool,
 ) -> ResolveMetricsResult {
     let mut metrics = HashMap::new();
     let mut disabled_metrics = HashMap::new();
@@ -179,30 +283,20 @@ pub fn resolve_nested_model_metrics(
         let semantic_model_unique_id =
             get_unique_id(&semantic_model_name, package_name, None, "semantic_model");
 
-        if let Some(model_metrics_props) = model_props.metrics.clone().as_ref() {
-            for metric_props in model_metrics_props {
+        // Type each metric from the raw YAML: the model pass drops `metrics`
+        // before it reports unknown keys, so they are reported here. No
+        // `CURRENT_PATH`: the model pass already rendered these values with it,
+        // and a second render with it repeats warnings such as a missing `doc()`.
+        if let Some(raw_metrics) = mpe
+            .schema_value
+            .get("metrics")
+            .and_then(|v| v.as_sequence())
+        {
+            for raw_metric in raw_metrics {
+                let (metric_props, diagnostics): (MetricsProperties, _) =
+                    into_typed_with_jinja_deferred(raw_metric.clone(), false, env, base_ctx, &[])?;
                 let metric_name = metric_props.name.clone();
 
-                // Validate metric (name and window)
-                if let Err(e) = validate_metric(metric_props) {
-                    emit_error_log_from_fs_error(*e);
-
-                    continue;
-                }
-
-                // Check for duplicate metric names
-                if !seen_metric_names.insert(metric_name.clone()) {
-                    emit_error_log_message(
-                        ErrorCode::DbtYamlValidationError,
-                        format!(
-                            "Duplicate metric name '{}' found in package '{}'",
-                            metric_name, package_name
-                        ),
-                    );
-                    continue;
-                }
-
-                let metric_unique_id = get_unique_id(&metric_name, package_name, None, "metric");
                 let metric_fqn = get_node_fqn(
                     package_name,
                     mpe.relative_path.clone(),
@@ -211,31 +305,35 @@ pub fn resolve_nested_model_metrics(
                 );
 
                 // Get combined config from project config and metric config
-                let metric_config = config_resolver
+                let mut metric_config = config_resolver
                     .resolve_with_properties(&metric_fqn, metric_props.config.as_ref());
+                // A metric reads its semantic model, so it can't resolve without it.
+                metric_config.enabled &= !semantic_models_disabled_by_root;
+
+                if let Err(e) = check_metric(
+                    raw_metric,
+                    &metric_props,
+                    metric_config.enabled,
+                    diagnostics,
+                    dependency_package_name,
+                    package_name,
+                    seen_metric_names,
+                ) {
+                    emit_error_log_from_fs_error(*e);
+                    continue;
+                }
+
+                let metric_unique_id = get_unique_id(&metric_name, package_name, None, "metric");
 
                 let mut type_params: MetricTypeParams = metric_props.clone().into();
                 type_params.metric_aggregation_params =
                     model_metrics_props_to_metric_aggregation_params(
                         &semantic_model_name,
                         model_props,
-                        metric_props,
+                        &metric_props,
                     );
 
-                // Nested metrics are defined inside model YAML, so we find this
-                // metric's entry by name in the model's raw `metrics:` list.
-                let raw_properties_yml_config = mpe
-                    .schema_value
-                    .get("metrics")
-                    .and_then(|v| v.as_sequence())
-                    .and_then(|seq| {
-                        seq.iter().find(|m| {
-                            m.get("name")
-                                .and_then(|n| n.as_str())
-                                .is_some_and(|n| n == metric_name)
-                        })
-                    })
-                    .and_then(extract_config_map);
+                let raw_properties_yml_config = extract_config_map(raw_metric);
 
                 let unrendered_config = build_unrendered_config(
                     &metric_fqn,
@@ -296,6 +394,8 @@ pub fn resolve_nested_model_metrics(
                         compute: None,
                         enabled: true,
                         extended_model: false,
+                        has_cross_project_ref: false,
+                        has_deferred_ref: false,
                         persist_docs: None,
                         columns: Default::default(),
                         refs: vec![],
@@ -356,7 +456,7 @@ pub fn resolve_top_level_metrics(
     arg: &ResolveArgs,
     package: &DbtPackage,
     root_project_configs: &RootProjectConfigs,
-    minimal_metric_properties: &BTreeMap<String, MinimalPropertiesEntry>,
+    minimal_metric_properties: &BTreeMap<String, PropertiesEntry>,
     package_name: &str,
     env: &JinjaEnv,
     base_ctx: &BTreeMap<String, MinijinjaValue>,
@@ -364,6 +464,7 @@ pub fn resolve_top_level_metrics(
     raw_local_project_config: &crate::utils::RawProjectConfig,
     raw_root_project_cfg: Option<&crate::utils::RawProjectConfig>,
     disallow_plus_prefix: bool,
+    semantic_models_disabled_by_root: bool,
 ) -> ResolveMetricsResult {
     let mut metrics = HashMap::new();
     let mut disabled_metrics = HashMap::new();
@@ -402,15 +503,12 @@ pub fn resolve_top_level_metrics(
         );
 
         // Parse the metric properties from YAML
-        let metric_props: MetricsProperties = into_typed_with_jinja(
+        let (metric_props, diagnostics) = into_typed_with_jinja_deferred::<MetricsProperties, _>(
             mpe.schema_value.clone(),
             false,
             env,
             &metric_ctx,
             &[],
-            dependency_package_name,
-            // Set show_errors_or_warnings to false for legacy top-level metrics to avoid strict validation errors, since these metrics use a different specification format than the current semantic layer spec.
-            false,
         )?;
 
         let metric_fqn = get_node_fqn(
@@ -421,27 +519,23 @@ pub fn resolve_top_level_metrics(
         );
 
         // Get combined config from project config and metric config
-        let metric_metric_config =
+        let mut metric_metric_config =
             config_resolver.resolve_with_properties(&metric_fqn, metric_props.config.as_ref());
+        // A metric reads its semantic model, so it can't resolve without it.
+        metric_metric_config.enabled &= !semantic_models_disabled_by_root;
 
         let metric_name = metric_props.name.clone();
 
-        // Validate metric (name and window)
-        if let Err(e) = validate_metric(&metric_props) {
+        if let Err(e) = check_metric(
+            &mpe.schema_value,
+            &metric_props,
+            metric_metric_config.enabled,
+            diagnostics,
+            dependency_package_name,
+            package_name,
+            seen_metric_names,
+        ) {
             emit_error_log_from_fs_error(*e);
-
-            continue;
-        }
-
-        // Check for duplicate metric names
-        if !seen_metric_names.insert(metric_name.clone()) {
-            emit_error_log_message(
-                ErrorCode::DbtYamlValidationError,
-                format!(
-                    "Duplicate metric name '{}' found in package '{}'",
-                    metric_name, package_name
-                ),
-            );
             continue;
         }
 
@@ -587,6 +681,8 @@ pub fn resolve_top_level_metrics(
                 compute: None,
                 enabled: true,
                 extended_model: false,
+                has_cross_project_ref: false,
+                has_deferred_ref: false,
                 persist_docs: None,
                 columns: Default::default(),
                 refs: vec![],

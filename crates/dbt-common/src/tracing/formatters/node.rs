@@ -18,6 +18,7 @@ use super::{
         ACTION_WIDTH, DURATION_WIDTH, MAX_QUALIFIER_DISPLAY_LEN, MEMBER_TREE_INDENT,
         MIN_NODE_TYPE_WIDTH, UNIT_TEST_SCHEMA_SUFFIX,
     },
+    counter::CountText,
     duration::FixedWidthDuration,
     layout::RightAligned,
     phase::{get_phase_action, get_phase_progress_text},
@@ -41,9 +42,9 @@ pub fn get_node_display_alias<'a>(
 ) -> &'a str {
     match node_type {
         // Tests and unit tests always use `name` for display (contains original untruncated name).
-        // Checks and plugin nodes likewise: they have no relation, so `identifier` is empty and
-        // would display as nothing at all.
-        NodeType::Test | NodeType::UnitTest | NodeType::Check | NodeType::Plugin => name,
+        // Checks and experimental nodes likewise: they have no relation, so `identifier` is empty
+        // and would display as nothing at all.
+        NodeType::Test | NodeType::UnitTest | NodeType::Check | NodeType::Experimental => name,
         // Other nodes prefer `identifier` (database alias) with `name` as fallback
         _ => identifier.unwrap_or(name),
     }
@@ -146,10 +147,37 @@ impl fmt::Display for NodeTypeFixedWidth<'_> {
     }
 }
 
-/// Displays materialization and adapter without fixed width (for end of line)
+/// The adapter a node's result line names: set only for a node that runs on an adapter
+/// other than the profile's default.
+pub fn secondary_adapter(node: &NodeProcessed) -> Option<&str> {
+    node.adapter
+        .as_deref()
+        .filter(|_| node.on_default_adapter == Some(false))
+}
+
+/// Displays the adapter a node runs on as `{adapter}::`, before the node's name.
+/// Writes nothing when there is no adapter to show.
+pub struct AdapterPrefix<'a> {
+    pub adapter: Option<&'a str>,
+    pub colorize: bool,
+}
+
+impl fmt::Display for AdapterPrefix<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.adapter {
+            Some(adapter) => write!(
+                f,
+                "{}::",
+                MaybeColored::new(&YELLOW, adapter, self.colorize)
+            ),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Displays materialization without fixed width (for end of line)
 pub struct MaterializationSuffix<'a, D = &'a str> {
     pub materialization: Option<&'a str>,
-    pub adapter: Option<&'a str>,
     pub desc: Option<D>,
 }
 
@@ -162,25 +190,12 @@ impl<D: fmt::Display> fmt::Display for MaterializationSuffix<'_, D> {
             Some("test") | Some("unit_test") | Some("unit") | None => None,
             Some(other) => Some(other),
         };
-        let has_label = truncated_mat.is_some() || self.adapter.is_some();
-        if !has_label && self.desc.is_none() {
-            return Ok(());
+        match (truncated_mat, &self.desc) {
+            (Some(mat), Some(desc)) => write!(f, " ({mat} - {desc})"),
+            (Some(mat), None) => write!(f, " ({mat})"),
+            (None, Some(desc)) => write!(f, " ({desc})"),
+            (None, None) => Ok(()),
         }
-
-        f.write_str(" (")?;
-        match (truncated_mat, self.adapter) {
-            (Some(mat), Some(adapter)) => write!(f, "{mat}, {adapter}")?,
-            (Some(mat), None) => f.write_str(mat)?,
-            (None, Some(adapter)) => f.write_str(adapter)?,
-            (None, None) => {}
-        }
-        if let Some(desc) = &self.desc {
-            if has_label {
-                f.write_str(" - ")?;
-            }
-            write!(f, "{desc}")?;
-        }
-        f.write_str(")")
     }
 }
 
@@ -311,7 +326,7 @@ fn node_outcome_status_parts(
         (NodeOutcome::Success, _, None, None) => ("success", &GREEN),
         (NodeOutcome::Error, _, _, _) => ("error", &RED),
         (NodeOutcome::Skipped, s_reason, _, _) => match s_reason {
-            Some(NodeSkipReason::Upstream) => ("skipped", &YELLOW),
+            Some(NodeSkipReason::Upstream | NodeSkipReason::FailFast) => ("skipped", &YELLOW),
             Some(NodeSkipReason::Cached) => ("reused", &GREEN),
             Some(NodeSkipReason::NoOp) => ("no-op", &YELLOW),
             // Other skip reasons are just "skipped"
@@ -353,7 +368,7 @@ fn node_action_parts(
         (NodeOutcome::Success, _, None, None) => ("Succeeded", &GREEN),
         (NodeOutcome::Error, _, _, _) => ("Failed", &RED),
         (NodeOutcome::Skipped, s_reason, _, _) => match s_reason {
-            Some(NodeSkipReason::Upstream) => ("Skipped", &YELLOW),
+            Some(NodeSkipReason::Upstream | NodeSkipReason::FailFast) => ("Skipped", &YELLOW),
             Some(NodeSkipReason::Cached) => ("Reused", &GREEN),
             Some(NodeSkipReason::NoOp) => ("Skipped", &YELLOW),
             // Other skip reasons are just "skipped"
@@ -517,10 +532,10 @@ impl<L: fmt::Display> fmt::Display for WithProgressField<L> {
 }
 
 /// Qualifier shown before a processed node's alias: schema for all nodes except sources,
-/// which use their source name, and plugin nodes, which write no relation, so their name
+/// which use their source name, and experimental nodes, which write no relation, so their name
 /// stands alone.
 fn node_processed_qualifier(node: &NodeProcessed, node_type: NodeType) -> &str {
-    if node_type == NodeType::Plugin {
+    if node_type == NodeType::Experimental {
         return "";
     }
     if node_type == NodeType::Source
@@ -575,10 +590,10 @@ impl fmt::Display for NodeProcessedStart<'_> {
     }
 }
 
-/// The node type a node's line shows: a plugin node's own kind, else its node type.
+/// The node type a node's line shows: an experimental node's own kind, else its node type.
 fn node_type_label(node: &NodeProcessed, pretty: bool) -> &str {
-    match node.plugin_type.as_deref() {
-        Some(kind) if node.node_type() == NodeType::Plugin => kind,
+    match node.experimental_type.as_deref() {
+        Some(kind) if node.node_type() == NodeType::Experimental => kind,
         _ if pretty => node.node_type().pretty(),
         _ => node.node_type().as_static_ref(),
     }
@@ -587,7 +602,7 @@ fn node_type_label(node: &NodeProcessed, pretty: bool) -> &str {
 /// Displays a complete NodeProcessed event as a single output line
 ///
 /// Writes the pattern:
-/// `{action} {node_type} {schema}.{alias}{materialization_suffix} [{progress}]`
+/// `{action} {node_type} {adapter_prefix}{schema}.{alias}{materialization_suffix} [{progress}]`
 pub struct NodeProcessedEnd<'a> {
     pub node: &'a NodeProcessed,
     pub duration: std::time::Duration,
@@ -651,9 +666,9 @@ impl fmt::Display for NodeProcessedEnd<'_> {
         }
 
         // Get materialization string - use custom_materialization if materialization is Custom.
-        // Checks and plugin nodes materialize nothing, so they get no suffix — reporting one would
-        // claim a relation that is never written.
-        let materialization = if matches!(node_type, NodeType::Check | NodeType::Plugin) {
+        // Checks and experimental nodes materialize nothing, so they get no suffix — reporting one
+        // would claim a relation that is never written.
+        let materialization = if matches!(node_type, NodeType::Check | NodeType::Experimental) {
             None
         } else if node.materialization.is_some() {
             let mat = node.materialization();
@@ -679,24 +694,49 @@ impl fmt::Display for NodeProcessedEnd<'_> {
             colorize,
         };
 
-        write!(f, "{action} {node_type_formatted} ")?;
+        write!(
+            f,
+            "{action} {node_type_formatted} {}",
+            AdapterPrefix {
+                adapter: secondary_adapter(node),
+                colorize,
+            }
+        )?;
         write_processed_qualifier_alias(f, qualifier, node_type, alias, colorize)?;
         write!(
             f,
             "{}",
             MaterializationSuffix {
                 materialization,
-                adapter: node.adapter.as_deref(),
                 // Determine description based on outcome
                 desc: NodeDescription::new(node),
             }
         )?;
         if let Some(progress) = ProgressField::new(node.node_index, node.node_count_total, elapsed)
         {
-            write!(f, " [{progress}]")?;
+            write!(f, " [{progress}")?;
+            // A node with a row count has run, so it always has an elapsed time and a progress field.
+            if let Some(rows) = rows_written(node) {
+                write!(f, ", {}", CountText::new(rows, "row", "rows"))?;
+            }
+            f.write_str("]")?;
         }
         Ok(())
     }
+}
+
+/// Rows the warehouse reported writing for the node's `main` statement, if the adapter gave a
+/// count. Only models, seeds and snapshots show it: the `main` statement of a test, unit test or
+/// function returns a verdict or a result set, not written rows. Whether a count exists at all
+/// is decided when the response is recorded, which only happens once the materialization has
+/// succeeded, so skipped and reused nodes carry none.
+fn rows_written(node: &NodeProcessed) -> Option<u64> {
+    node.rows_affected.filter(|_| {
+        matches!(
+            node.node_type(),
+            NodeType::Model | NodeType::Seed | NodeType::Snapshot
+        )
+    })
 }
 
 /// Displays a NodeEvaluated event for the start of evaluation (no duration)
@@ -1079,7 +1119,7 @@ impl fmt::Display for BatchedCount {
 /// Displays the header line of an aggregated generic-test group
 ///
 /// Writes the pattern:
-/// `{worst_action} test {macro_name} on {model_name} ({member_count} batched) [{duration}]`
+/// `{worst_action} test {adapter_prefix}{macro_name} on {model_name} ({member_count} batched) [{duration}]`
 pub struct AggregatedTestGroupHeader<'a> {
     pub macro_name: &'a str,
     /// unique_id of the node the group's tests are attached to
@@ -1112,7 +1152,7 @@ impl fmt::Display for AggregatedTestGroupHeader<'_> {
             "{}",
             WithProgressField {
                 line: format_args!(
-                    "{} {} {}{}",
+                    "{} {} {}{}{}",
                     NodeAction {
                         node_outcome: NodeOutcome::Success,
                         skip_reason: None, // an aggregated group always executed
@@ -1125,6 +1165,10 @@ impl fmt::Display for AggregatedTestGroupHeader<'_> {
                         node_type: NodeType::Test.as_static_ref(),
                         colorize,
                     },
+                    AdapterPrefix {
+                        adapter: self.adapter,
+                        colorize,
+                    },
                     QualifierAlias {
                         qualifier: "",
                         alias: AggregatedTestGroupLabel {
@@ -1135,7 +1179,6 @@ impl fmt::Display for AggregatedTestGroupHeader<'_> {
                     },
                     MaterializationSuffix {
                         materialization: None,
-                        adapter: self.adapter,
                         desc: Some(BatchedCount(self.member_count)),
                     }
                 ),
@@ -1165,7 +1208,7 @@ impl fmt::Display for TreeBranch {
 /// the group header. `is_last` picks the terminating connector.
 ///
 /// Writes the pattern:
-/// `{indent}{connector} {action} {node_type} {name}{source_location_suffix}`
+/// `{indent}{connector} {action} {node_type} {adapter_prefix}{name}{source_location_suffix}`
 pub struct AggregatedTestGroupMember<'a> {
     pub node: &'a NodeProcessed,
     pub is_last: bool,
@@ -1195,11 +1238,15 @@ impl fmt::Display for AggregatedTestGroupMember<'_> {
         // shifts the rest of its own line right. Deliberate: padding reopens a wide gap.
         write!(
             f,
-            "{} {} {} {}{}",
+            "{} {} {} {}{}{}",
             TreeBranch { is_last },
             MaybeColored::new(action_style, action_label, colorize),
             NodeTypeFixedWidth {
                 node_type: node.node_type().as_static_ref(),
+                colorize,
+            },
+            AdapterPrefix {
+                adapter: secondary_adapter(node),
                 colorize,
             },
             QualifierAlias {
@@ -1209,7 +1256,6 @@ impl fmt::Display for AggregatedTestGroupMember<'_> {
             },
             MaterializationSuffix {
                 materialization: None,
-                adapter: node.adapter.as_deref(),
                 desc,
             }
         )
@@ -1414,9 +1460,9 @@ mod tests {
         node
     }
 
-    /// A plugin node's lines name its own kind and show no schema or materialization.
+    /// An experimental node's lines name its own kind and show no schema or materialization.
     #[test]
-    fn plugin_node_lines_use_its_own_kind() {
+    fn experimental_node_lines_use_its_own_kind() {
         let mut node = NodeProcessed::start(
             "widget.project.orders_widget".to_string(),
             "orders_widget".to_string(),
@@ -1425,7 +1471,7 @@ mod tests {
             None,
             Some(NodeMaterialization::Analysis),
             None,
-            NodeType::Plugin,
+            NodeType::Experimental,
             Some(ExecutionPhase::Run),
             "models/widgets.yml".to_string(),
             None,
@@ -1434,7 +1480,7 @@ mod tests {
             true,
             None,
         );
-        node.plugin_type = Some("widget".to_string());
+        node.experimental_type = Some("widget".to_string());
         assert_eq!(
             NodeProcessedStart {
                 node: &node,
@@ -1452,7 +1498,7 @@ mod tests {
         }
         .to_string();
         assert!(line.contains("widget orders_widget"), "got {line}");
-        assert!(!line.contains("plugin"), "got {line}");
+        assert!(!line.contains("experimental"), "got {line}");
         assert!(!line.contains("analytics"), "got {line}");
         assert!(!line.contains("(analysis)"), "got {line}");
     }
@@ -1570,6 +1616,7 @@ mod tests {
             Some(37),
             Some(13),
             "checksum".to_string(),
+            Default::default(),
         );
         node.set_node_outcome(NodeOutcome::Success);
         node.set_node_skip_reason(NodeSkipReason::Cached);
@@ -1704,98 +1751,11 @@ mod tests {
         assert!(!output.contains("Batched"));
     }
 
-    fn model_processed(adapter: Option<&str>) -> NodeProcessed {
-        let mut node = NodeProcessed::start(
-            "model.project.customers".to_string(),
-            "customers".to_string(),
-            None,
-            Some("analytics".to_string()),
-            Some("customers".to_string()),
-            Some(NodeMaterialization::Table),
-            None,
-            NodeType::Model,
-            Some(ExecutionPhase::Run),
-            "models/customers.sql".to_string(),
-            None,
-            None,
-            "checksum".to_string(),
-            true,
-            None,
-        );
-        node.adapter = adapter.map(str::to_string);
-        node.set_node_outcome(NodeOutcome::Success);
-        node
-    }
-
     #[test]
-    fn adapter_renders_alongside_materialization() {
-        let output = NodeProcessedEnd {
-            node: &model_processed(Some("snowflake")),
-            duration: std::time::Duration::from_millis(250),
-            colorize: false,
-        }
-        .to_string();
-
-        assert!(
-            output.contains("analytics.customers (table, snowflake)"),
-            "{output}"
-        );
-    }
-
-    #[test]
-    fn missing_adapter_keeps_materialization_alone() {
-        let output = NodeProcessedEnd {
-            node: &model_processed(None),
-            duration: std::time::Duration::from_millis(250),
-            colorize: false,
-        }
-        .to_string();
-
-        assert!(output.contains("analytics.customers (table) "), "{output}");
-    }
-
-    #[test]
-    fn adapter_renders_for_tests_without_materialization() {
-        let mut node = test_processed(TestOutcome::Passed, 0, None, None);
-        node.adapter = Some("snowflake".to_string());
-
-        let output = NodeProcessedEnd {
-            node: &node,
-            duration: std::time::Duration::from_millis(250),
-            colorize: false,
-        }
-        .to_string();
-
-        assert!(
-            output.contains("accepted_values_orders_is_today_order__True (snowflake) "),
-            "{output}"
-        );
-    }
-
-    #[test]
-    fn materialization_suffix_places_adapter_before_description() {
+    fn materialization_suffix_joins_materialization_and_description() {
         assert_eq!(
             MaterializationSuffix {
                 materialization: Some("table"),
-                adapter: Some("snowflake"),
-                desc: Some("cached")
-            }
-            .to_string(),
-            " (table, snowflake - cached)"
-        );
-        assert_eq!(
-            MaterializationSuffix {
-                materialization: None,
-                adapter: Some("snowflake"),
-                desc: Some("cached")
-            }
-            .to_string(),
-            " (snowflake - cached)"
-        );
-        assert_eq!(
-            MaterializationSuffix {
-                materialization: Some("table"),
-                adapter: None,
                 desc: Some("cached")
             }
             .to_string(),
@@ -1804,12 +1764,50 @@ mod tests {
         assert_eq!(
             MaterializationSuffix {
                 materialization: None,
-                adapter: None,
+                desc: Some("cached")
+            }
+            .to_string(),
+            " (cached)"
+        );
+        assert_eq!(
+            MaterializationSuffix {
+                materialization: None,
                 desc: None::<&str>
             }
             .to_string(),
             ""
         );
+    }
+
+    #[test]
+    fn adapter_prefix_is_empty_without_adapter() {
+        assert_eq!(
+            AdapterPrefix {
+                adapter: Some("snowflake"),
+                colorize: false,
+            }
+            .to_string(),
+            "snowflake::"
+        );
+        assert_eq!(
+            AdapterPrefix {
+                adapter: None,
+                colorize: false,
+            }
+            .to_string(),
+            ""
+        );
+    }
+
+    #[test]
+    fn secondary_adapter_needs_a_known_non_default_adapter() {
+        let mut node = indexed_test_processed(None, None);
+        node.adapter = Some("snowflake".to_string());
+        assert_eq!(secondary_adapter(&node), None);
+        node.on_default_adapter = Some(true);
+        assert_eq!(secondary_adapter(&node), None);
+        node.on_default_adapter = Some(false);
+        assert_eq!(secondary_adapter(&node), Some("snowflake"));
     }
 
     fn indexed_test_processed(index: Option<u32>, total: Option<u32>) -> NodeProcessed {
@@ -2047,22 +2045,10 @@ mod tests {
         }
         .to_string();
 
-        assert!(output.contains("(snowflake - 2 batched)"), "{output}");
-    }
-
-    #[test]
-    fn aggregated_group_member_shows_adapter() {
-        let mut node = test_processed(TestOutcome::Passed, 0, None, Some(BATCH_UNIQUE_ID));
-        node.adapter = Some("snowflake".to_string());
-
-        let output = AggregatedTestGroupMember {
-            node: &node,
-            is_last: false,
-            colorize: false,
-        }
-        .to_string();
-
-        assert!(output.ends_with("(snowflake)"), "{output}");
+        assert!(
+            output.contains(" snowflake::unique on unproven_unique (2 batched) "),
+            "{output}"
+        );
     }
 
     #[test]

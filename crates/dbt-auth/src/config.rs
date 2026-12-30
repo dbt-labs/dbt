@@ -1,9 +1,5 @@
 use std::borrow::Cow;
 
-use dbt_adbc::{Backend, database};
-
-use crate::{Auth, AuthError};
-
 pub use dbt_yaml::Value as YmlValue;
 
 // TODO(felipecrv): move this struct for generic use as it now has nothing specific to adapters
@@ -11,6 +7,9 @@ pub use dbt_yaml::Value as YmlValue;
 #[derive(Clone, Debug, Default)]
 pub struct AdapterConfig {
     repr: dbt_yaml::Mapping,
+    /// Set by the caller, never read from `repr`, so a user's config can't
+    /// turn it on.
+    use_remote_credentials: bool,
 }
 
 pub(crate) fn yml_value_to_string<'a>(value: &'a YmlValue) -> Cow<'a, str> {
@@ -18,6 +17,10 @@ pub(crate) fn yml_value_to_string<'a>(value: &'a YmlValue) -> Cow<'a, str> {
     // a newline to the end of every string. And, less importantly, it
     // also copies values that are strings already.
     match value {
+        YmlValue::Null(_) => Cow::Borrowed("null"),
+        YmlValue::Bool(b, _) => Cow::Borrowed(if *b { "true" } else { "false" }),
+        YmlValue::Number(n, _) => Cow::Owned(n.to_string()),
+        YmlValue::String(s, _) => Cow::Borrowed(s),
         YmlValue::Sequence(_, _) | YmlValue::Mapping(_, _) => {
             let res = dbt_yaml::to_string(value);
             debug_assert!(
@@ -31,13 +34,22 @@ pub(crate) fn yml_value_to_string<'a>(value: &'a YmlValue) -> Cow<'a, str> {
             Cow::Owned(s)
         }
         YmlValue::Tagged(tagged_value, _) => yml_value_to_string(&tagged_value.value),
-        other => other.as_scalar_string().expect("is a scalar"),
     }
 }
 
 impl AdapterConfig {
     pub fn new(mapping: dbt_yaml::Mapping) -> Self {
-        Self { repr: mapping }
+        Self {
+            repr: mapping,
+            use_remote_credentials: false,
+        }
+    }
+
+    /// Authenticate with remotely supplied credentials (via the remote driver)
+    /// instead of adapter-specific auth.
+    pub fn with_remote_credentials(mut self, enabled: bool) -> Self {
+        self.use_remote_credentials = enabled;
+        self
     }
 
     /// Get the underlying YAML representation of the configuration.
@@ -107,25 +119,9 @@ impl AdapterConfig {
         value.as_bool()
     }
 
-    /// Whether this config indicates that authentication should be handled by
-    /// dbt Cloud credentials (via the flock/remote driver) instead of
-    /// adapter-specific auth.
-    pub fn use_dbt_cloud_credentials(&self) -> bool {
-        self.get("use_dbt_cloud_credentials")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-    }
-
-    pub fn build_connection_builder(
-        &self,
-        auth: &dyn Auth,
-        configure_cloud_database: impl FnOnce(Backend) -> Result<database::Builder, AuthError>,
-    ) -> Result<database::Builder, AuthError> {
-        if self.use_dbt_cloud_credentials() {
-            configure_cloud_database(auth.backend())
-        } else {
-            auth.configure(self)
-        }
+    /// See [`Self::with_remote_credentials`].
+    pub fn use_remote_credentials(&self) -> bool {
+        self.use_remote_credentials
     }
 }
 
@@ -156,6 +152,21 @@ mod tests {
             .unwrap_or(Cow::Borrowed("false"));
         let ra3_node: bool = FromStr::from_str(&ra3_node).unwrap();
         assert!(ra3_node);
+    }
+
+    #[test]
+    fn remote_credentials_are_never_read_from_the_mapping() {
+        let mapping = dbt_yaml::Mapping::from_iter([
+            ("use_remote_credentials".into(), YmlValue::bool(true)),
+            ("use_dbt_cloud_credentials".into(), YmlValue::bool(true)),
+        ]);
+        let config = AdapterConfig::new(mapping);
+        assert!(!config.use_remote_credentials());
+        assert!(
+            config
+                .with_remote_credentials(true)
+                .use_remote_credentials()
+        );
     }
 
     #[test]

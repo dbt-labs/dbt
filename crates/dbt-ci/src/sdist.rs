@@ -5,9 +5,8 @@
 use crate::pack::{normalize_wheel_name, render_metadata, target_to_platform_tag, wheel_filename};
 use crate::pyproject::Spec;
 use crate::release_version::semver_to_pep440;
-use crate::utils::{backoff, is_transient, require_https, sha256_hex};
+use crate::utils::{get_with_retry, require_https, sha256_hex};
 use anyhow::{Context, Result, anyhow, bail};
-use bytes::Bytes;
 use python_pkginfo::Metadata;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -125,7 +124,9 @@ pub(crate) async fn build_release_sdist(
         let filename = wheel_filename(&dist, &version_pep440, python_tag, abi_tag, &platform_tag);
         let url = format!("{base}/{filename}");
         eprintln!("→ GET {url}");
-        let bytes = download(http, &url).await?;
+        // A missing wheel is fatal: better to fail than ship an sdist that
+        // points at it.
+        let bytes = get_with_retry(http, &url).await?;
         let digest = sha256_hex(bytes.as_ref());
         eprintln!("✓ {filename} ({} bytes, sha256={digest})", bytes.len());
         check_wheel_metadata_agrees(spec, &filename, bytes.as_ref())?;
@@ -160,10 +161,7 @@ fn wheel_sidecar_files(target: &str, bytes: &[u8]) -> Result<Vec<SidecarFile>> {
             dbt_dist::packages::LIBRARY_DIRECTORY,
             package.filename(target)
         );
-        let filename = wheel
-            .file_names()
-            .find(|name| name.ends_with(&suffix))
-            .map(str::to_owned)
+        let filename = find_entry_name(&wheel, |name| name.ends_with(&suffix))?
             .with_context(|| format!("release wheel missing required sidecar *{suffix}"))?;
         let mut entry = wheel.by_name(&filename)?;
         let mut bytes = Vec::new();
@@ -219,18 +217,30 @@ fn check_wheel_metadata_agrees(spec: &Spec, filename: &str, wheel: &[u8]) -> Res
     Ok(())
 }
 
+/// The first entry name in `archive` that matches `matches`. Fails on an entry
+/// name that zip cannot decode.
+fn find_entry_name<R: std::io::Read + std::io::Seek>(
+    archive: &zip::ZipArchive<R>,
+    matches: impl Fn(&str) -> bool,
+) -> Result<Option<String>> {
+    for name in archive.file_names() {
+        let name = name?;
+        if matches(&name) {
+            return Ok(Some(name.into_owned()));
+        }
+    }
+    Ok(None)
+}
+
 /// The `*.dist-info/METADATA` bytes from a wheel held in memory.
 fn wheel_metadata(wheel: &[u8]) -> Result<Option<Vec<u8>>> {
     let mut archive = zip::ZipArchive::new(Cursor::new(wheel)).context("open wheel as zip")?;
-    let name = archive
-        .file_names()
-        .find(|n| {
-            n.ends_with("/METADATA")
-                && n.split('/')
-                    .next()
-                    .is_some_and(|d| d.ends_with(".dist-info"))
-        })
-        .map(str::to_string);
+    let name = find_entry_name(&archive, |n| {
+        n.ends_with("/METADATA")
+            && n.split('/')
+                .next()
+                .is_some_and(|d| d.ends_with(".dist-info"))
+    })?;
     let Some(name) = name else {
         return Ok(None);
     };
@@ -239,47 +249,6 @@ fn wheel_metadata(wheel: &[u8]) -> Result<Option<Vec<u8>>> {
     let mut buf = Vec::new();
     file.read_to_end(&mut buf)?;
     Ok(Some(buf))
-}
-
-/// GETs `url`, retrying transient failures and 5xx. A 4xx (e.g. a missing wheel)
-/// is fatal — better to fail than ship an sdist pointing at a missing wheel.
-async fn download(http: &reqwest::Client, url: &str) -> Result<Bytes> {
-    let max_attempts: u32 = 4;
-    let mut attempt: u32 = 0;
-    loop {
-        attempt += 1;
-        match http.get(url).send().await {
-            Ok(resp) => {
-                let status = resp.status();
-                if status.is_success() {
-                    return resp
-                        .bytes()
-                        .await
-                        .with_context(|| format!("read body from {url}"));
-                }
-                if status.is_server_error() && attempt < max_attempts {
-                    let delay = backoff(attempt);
-                    eprintln!(
-                        "warning: GET {url} got {status}; retrying in {}ms",
-                        delay.as_millis()
-                    );
-                    tokio::time::sleep(delay).await;
-                    continue;
-                }
-                bail!("GET {url} failed: {status}");
-            }
-            Err(e) if is_transient(&e) && attempt < max_attempts => {
-                let delay = backoff(attempt);
-                eprintln!(
-                    "warning: GET {url} failed: {e}; retrying in {}ms",
-                    delay.as_millis()
-                );
-                tokio::time::sleep(delay).await;
-                continue;
-            }
-            Err(e) => return Err(anyhow::Error::new(e).context(format!("GET {url}"))),
-        }
-    }
 }
 
 /// Minimal pyproject wiring up the embedded backend; rich metadata lives in PKG-INFO.
@@ -399,7 +368,7 @@ fn write_targz(out_path: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
     let enc = flate2::write::GzEncoder::new(file, flate2::Compression::best());
     let mut builder = tar::Builder::new(enc);
     for (path, bytes) in entries {
-        let mut header = tar::Header::new_gnu();
+        let mut header = tar::Header::new_ustar();
         header.set_size(bytes.len() as u64);
         header.set_mode(0o644);
         // Fixed mtime keeps the sdist byte-reproducible across builds.
@@ -454,6 +423,36 @@ mod tests {
             out.insert(name, body);
         }
         out
+    }
+
+    #[test]
+    fn write_targz_uses_pax_headers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("dbt-2.0.0.tar.gz");
+        let entries = [
+            (
+                "dbt-2.0.0/pyproject.toml".to_string(),
+                b"[project]".to_vec(),
+            ),
+            (
+                "dbt-2.0.0/PKG-INFO".to_string(),
+                b"Metadata-Version: 2.4".to_vec(),
+            ),
+        ];
+
+        write_targz(&path, &entries).unwrap();
+
+        let file = File::open(path).unwrap();
+        let dec = flate2::read::GzDecoder::new(file);
+        let mut ar = tar::Archive::new(dec);
+        for entry in ar.entries().unwrap() {
+            let entry = entry.unwrap();
+            assert!(
+                entry.header().as_ustar().is_some(),
+                "{} does not use a POSIX pax header",
+                entry.path().unwrap().display()
+            );
+        }
     }
 
     /// A wheel carrying `METADATA` with the given headers.

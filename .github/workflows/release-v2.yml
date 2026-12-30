@@ -15,24 +15,24 @@
 # and serves tarballs straight from the GitHub Release.
 #
 # dbt-core itself, though, is the maturin abi3 extension wheel (CLI +
-# dbtRunner) built from `crates/dbt-sa-python` — see **PyPI publishing** below.
+# dbtRunner) built from `crates/dbt-wheel-oss` — see **PyPI publishing** below.
 #
 # **when?**
 # Manual `workflow_dispatch` only — every release goes through
 # `cargo ci bump-cargo-version` for the workspace version bump.
 #
-# Flow: prepare-release → { build (matrix), test } → pack → tag →
-# github-release → { publish-pypi, publish-homebrew, publish-winget }.
-# build and test fan out from prepare-release in parallel and both gate
-# pack — a failing test (Rust or dbt-python; `test` runs both) aborts the
-# release before any wheels are written. tag is a small gate that everything
-# downstream depends on. github-release uploads the wheels + tarballs the
-# downstream publishers consume, so they all run after it: publish-pypi
-# builds its download-at-install sdist from the uploaded wheels, and
-# publish-homebrew renders its formula from the uploaded SHA256SUMS.
-# publish-homebrew is gated to non-pre-release versions that GitHub marked
-# as "Latest". See **Test-PyPI-only mode** below for the alternate flow
-# that skips everything past publish-pypi.
+# Flow: prepare-release → { build (matrix), build-musl (matrix), test } →
+# pack → tag → github-release → { publish-pypi, publish-homebrew,
+# publish-winget }. build, build-musl and test fan out from prepare-release
+# in parallel and all gate pack — a failing test (Rust or dbt-python; `test`
+# runs both) aborts the release before any wheels are written. tag is a
+# small gate that everything downstream depends on. github-release uploads
+# the wheels + tarballs the downstream publishers consume, so they all run
+# after it: publish-pypi builds its download-at-install sdist from the
+# uploaded wheels, and publish-homebrew renders its formula from the
+# uploaded SHA256SUMS. publish-homebrew is gated to non-pre-release versions
+# that GitHub marked as "Latest". See **Test-PyPI-only mode** below for the
+# alternate flow that skips everything past publish-pypi.
 #
 # Repo setup (required `vars.*` runner labels, branch protection, secret
 # provisioning) is documented in `crates/dbt-ci/README.md`.
@@ -57,7 +57,7 @@
 # dbt-core publish step so the sdist's manifest matches the maturin wheel
 # filenames actually sitting at the GitHub Release download URL (the default
 # `py3`/`none` tags are for the binary-CLI wheel, used for the parser publish
-# step instead), and `--runtime-metadata-from crates/dbt-sa-python` so the
+# step instead), and `--runtime-metadata-from crates/dbt-wheel-oss` so the
 # sdist declares those wheels' `requires-python`/dependencies while keeping
 # the root pyproject's descriptive metadata — uv trusts the sdist's PKG-INFO
 # for the former, and the PyPI project page renders from the latter.
@@ -412,7 +412,7 @@ jobs:
 
       # dbt-core is the maturin abi3 extension wheel (CLI + dbtRunner), not a
       # packed binary. abi3-py310 → one cp310-abi3 wheel per platform, valid
-      # on any interpreter >= 3.10 (crates/dbt-sa-python's own requires-python
+      # on any interpreter >= 3.10 (crates/dbt-wheel-oss's own requires-python
       # floor). abi3 does NOT support older interpreters — maturin only
       # *warns* and silently falls back to a version-specific, non-abi3
       # cp3xx-cp3xx wheel if handed one, so `--interpreter` must resolve to
@@ -497,7 +497,7 @@ jobs:
           "$VENV_BIN/python" -m pip install --upgrade pip "maturin>=1.0,<2.0"
 
           if [ -n "$CORE_WHEEL_VERSION" ]; then
-            PYPROJECT=crates/dbt-sa-python/pyproject.toml
+            PYPROJECT=crates/dbt-wheel-oss/pyproject.toml
             sed "s/dynamic = \[\"version\"\]/version = \"$CORE_WHEEL_VERSION\"/" "$PYPROJECT" > "$PYPROJECT.tmp"
             mv "$PYPROJECT.tmp" "$PYPROJECT"
             # Guard against a silent no-op sed (exits 0 either way).
@@ -507,7 +507,7 @@ jobs:
           "$VENV_BIN/maturin" build --release --locked \
             --target "$TARGET" \
             --interpreter "$PY" \
-            -m crates/dbt-sa-python/Cargo.toml \
+            -m crates/dbt-wheel-oss/Cargo.toml \
             --out target/wheels
           ls -la target/wheels/
 
@@ -518,7 +518,7 @@ jobs:
 
       - name: Restore pyproject after dbt-core wheel
         if: ${{ always() && inputs.core_wheel_version != '' }}
-        run: git -c safe.directory="$GITHUB_WORKSPACE" restore -- crates/dbt-sa-python/pyproject.toml
+        run: git -c safe.directory="$GITHUB_WORKSPACE" restore -- crates/dbt-wheel-oss/pyproject.toml
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact@v4
@@ -550,8 +550,8 @@ jobs:
       # `name =` line exists.
       - name: Rename pyproject for oss wheel
         run: |
-          "$MATURIN_PY" -c 'import pathlib; p = pathlib.Path("crates/dbt-sa-python/pyproject.toml"); p.write_text(p.read_text().replace("name = \"dbt-core\"", "name = \"dbt-oss\"", 1))'
-          grep -qx 'name = "dbt-oss"' crates/dbt-sa-python/pyproject.toml
+          "$MATURIN_PY" -c 'import pathlib; p = pathlib.Path("crates/dbt-wheel-oss/pyproject.toml"); p.write_text(p.read_text().replace("name = \"dbt-core\"", "name = \"dbt-oss\"", 1))'
+          grep -qx 'name = "dbt-oss"' crates/dbt-wheel-oss/pyproject.toml
 
       - name: Build maturin wheel (dbt-oss)
         env:
@@ -560,15 +560,15 @@ jobs:
           "$MATURIN_VENV_BIN/maturin" build --release --locked \
             --target "$TARGET" \
             --interpreter "$MATURIN_PY" \
-            -m crates/dbt-sa-python/Cargo.toml \
+            -m crates/dbt-wheel-oss/Cargo.toml \
             --out target/wheels-oss
           ls -la target/wheels-oss/
 
       - name: Restore pyproject name after oss wheel
         if: always()
         run: |
-          "$MATURIN_PY" -c 'import pathlib; p = pathlib.Path("crates/dbt-sa-python/pyproject.toml"); p.write_text(p.read_text().replace("name = \"dbt-oss\"", "name = \"dbt-core\"", 1))'
-          grep -qx 'name = "dbt-core"' crates/dbt-sa-python/pyproject.toml
+          "$MATURIN_PY" -c 'import pathlib; p = pathlib.Path("crates/dbt-wheel-oss/pyproject.toml"); p.write_text(p.read_text().replace("name = \"dbt-oss\"", "name = \"dbt-core\"", 1))'
+          grep -qx 'name = "dbt-core"' crates/dbt-wheel-oss/pyproject.toml
 
       - name: Upload wheel artifact (dbt-oss)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact@v4
@@ -578,8 +578,108 @@ jobs:
           if-no-files-found: error
 
   # ------------------------------------------------------------------
+  # Static musl binaries for the parser wheel's musllinux platforms only
+  # (no maturin wheels, archives or Homebrew). Built with cargo-zigbuild
+  # in manylinux containers because GitHub's JS actions don't run in
+  # Alpine containers on arm64. Static musl can't dlopen, so ADBC drivers
+  # won't load; the parser doesn't need them.
+  # ------------------------------------------------------------------
+  build-musl:
+    name: Build binary (${{ matrix.target }})
+    needs: [prepare-release]
+    runs-on: ${{ matrix.os }}
+    container:
+      image: ${{ matrix.container }}
+    permissions:
+      contents: read
+    env:
+      CARGO_INCREMENTAL: 0
+      RUST_BACKTRACE: 1
+      RUSTC_WRAPPER: sccache
+      BINARY_NAME: dbt
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ${{ vars.UBUNTU_RUNNER_32 }}
+            container: quay.io/pypa/manylinux_2_28_x86_64
+          - target: aarch64-unknown-linux-musl
+            os: ${{ vars.UBUNTU_RUNNER_ARM_32 }}
+            container: quay.io/pypa/manylinux_2_28_aarch64
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-release.outputs.branch }}
+
+      # rust-toolchain.toml pins the channel but not every musl target.
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # dtolnay/rust-toolchain@stable
+
+      - name: Add musl target to pinned toolchain
+        run: rustup target add "${{ matrix.target }}"
+
+      - name: Cache cargo registry and target
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # Swatinem/rust-cache@v2.9.1
+        with:
+          key: ${{ matrix.target }}
+          cache-bin: "false"
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad # mozilla-actions/sccache-action@v0.0.9
+        with:
+          version: "v0.12.0"
+
+      - name: Install Protocol Buffer Compiler
+        run: |
+          PB_VERSION="29.4"
+          case "$(uname -m)" in
+            x86_64) PB_ARCH="x86_64" ;;
+            aarch64) PB_ARCH="aarch_64" ;;
+            *) echo "::error::Unsupported arch: $(uname -m)"; exit 1 ;;
+          esac
+          curl -LsSf "https://github.com/protocolbuffers/protobuf/releases/download/v$PB_VERSION/protoc-$PB_VERSION-linux-$PB_ARCH.zip" -o /tmp/protoc.zip
+          unzip -q /tmp/protoc.zip -d /tmp/protoc
+          echo "/tmp/protoc/bin" >> "$GITHUB_PATH"
+
+      # The `ziglang` wheel ships the zig toolchain itself.
+      - name: Install cargo-zigbuild
+        run: |
+          /opt/python/cp310-cp310/bin/python -m venv /opt/zig-venv
+          /opt/zig-venv/bin/pip install --disable-pip-version-check "cargo-zigbuild==0.24.1" "ziglang==0.15.2"
+          echo "/opt/zig-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Build release binary
+        uses: nick-fields/retry@ce71cc2ab81d554ebbe88c79ab5975992d79ba08 # nick-fields/retry@v3
+        with:
+          timeout_minutes: 45
+          max_attempts: 2
+          shell: bash
+          command: |
+            cargo zigbuild --release --locked --bin "$BINARY_NAME" --target "${{ matrix.target }}"
+
+      - name: sccache stats
+        if: always()
+        run: sccache --show-stats || true
+
+      - name: Strip and stage binary for pack
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p binaries
+          cp "target/${TARGET}/release/${BINARY_NAME}" "binaries/${TARGET}"
+          strip "binaries/${TARGET}"
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.target }}
+          path: binaries/*
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------
   # Run the workspace test suite, then the dbt-python crate's pytest suite
-  # (crates/dbt-sa-python) in the same job so both reuse the Rust
+  # (crates/dbt-wheel-oss) in the same job so both reuse the Rust
   # toolchain/sccache/protoc setup instead of paying for it twice. No
   # lint (ruff/mypy) — that's a PR-time check, not a release gate.
   # Parallel to `build` (both fan out from `prepare-release`) and gates
@@ -595,7 +695,8 @@ jobs:
       contents: read
     env:
       CARGO_INCREMENTAL: 0
-      RUST_BACKTRACE: 1
+      # Stderr goldens are recorded without backtraces (matches ci.yml).
+      RUST_BACKTRACE: "0"
       RUST_MIN_STACK: "8388608"
       RUSTC_WRAPPER: sccache
     steps:
@@ -652,7 +753,7 @@ jobs:
       # Pinned to 3.10 explicitly, same as the `build` job's maturin
       # invocation — this job's whole point is gating `pack` on a build of
       # the actual shipped artifact, so testing against anything other than
-      # the abi3 floor (crates/dbt-sa-python's own requires-python) wouldn't
+      # the abi3 floor (crates/dbt-wheel-oss's own requires-python) wouldn't
       # actually exercise what gets published.
       - name: Setup Python
         uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # actions/setup-python@v6
@@ -661,10 +762,10 @@ jobs:
 
       # Prepending .venv/bin to PATH lets every later step call `maturin`/
       # `pytest` directly instead of the full .venv/bin/... path. This
-      # doesn't require declaring maturin/pytest in crates/dbt-sa-python's own
+      # doesn't require declaring maturin/pytest in crates/dbt-wheel-oss's own
       # pyproject.toml.
       - name: Create venv and install maturin + pytest
-        working-directory: crates/dbt-sa-python
+        working-directory: crates/dbt-wheel-oss
         run: |
           python -m venv .venv
           .venv/bin/python -m pip install --upgrade pip "maturin>=1.0,<2.0" "pytest>=9.1"
@@ -682,11 +783,11 @@ jobs:
       # real artifact can fail here and nowhere else, exercising a code path
       # end users never hit while still gating the release.
       - name: Build extension (maturin develop)
-        working-directory: crates/dbt-sa-python
+        working-directory: crates/dbt-wheel-oss
         run: maturin develop --release
 
       - name: pytest (dbt-python)
-        working-directory: crates/dbt-sa-python
+        working-directory: crates/dbt-wheel-oss
         run: pytest
 
       - name: sccache stats
@@ -699,7 +800,7 @@ jobs:
   # ------------------------------------------------------------------
   pack:
     name: Pack wheels
-    needs: [prepare-release, build, test]
+    needs: [prepare-release, build, build-musl, test]
     runs-on: ${{ vars.UBUNTU_RUNNER_32 }}
     permissions:
       contents: read
@@ -929,7 +1030,7 @@ jobs:
             --environment ${{ inputs.dry_run_with_test_pypi && 'test-pypi' || 'prod' }} \
             --version "$CORE_WHEEL_VERSION" \
             --download-base-url "$BASE_URL" \
-            --runtime-metadata-from crates/dbt-sa-python \
+            --runtime-metadata-from crates/dbt-wheel-oss \
             --python-tag cp310 \
             --abi-tag abi3 \
             --target x86_64-unknown-linux-gnu \
@@ -957,6 +1058,8 @@ jobs:
             --download-base-url "$BASE_URL" \
             --target x86_64-unknown-linux-gnu \
             --target aarch64-unknown-linux-gnu \
+            --target x86_64-unknown-linux-musl \
+            --target aarch64-unknown-linux-musl \
             --target x86_64-apple-darwin \
             --target aarch64-apple-darwin \
             --target x86_64-pc-windows-msvc
@@ -991,7 +1094,7 @@ jobs:
             --environment ${{ inputs.dry_run_with_test_pypi && 'test-pypi' || 'prod' }} \
             --version "${{ needs.prepare-release.outputs.version }}" \
             --download-base-url "$BASE_URL" \
-            --runtime-metadata-from crates/dbt-sa-python \
+            --runtime-metadata-from crates/dbt-wheel-oss \
             --python-tag cp310 \
             --abi-tag abi3 \
             --target x86_64-unknown-linux-gnu \

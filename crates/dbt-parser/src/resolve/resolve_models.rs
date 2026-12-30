@@ -1,8 +1,8 @@
+pub(crate) mod properties;
+
 use crate::args::ResolveArgs;
-use crate::dbt_project_config::ProjectConfigResolver;
 use crate::dbt_project_config::RootProjectConfigs;
-use crate::dbt_project_config::disallow_plus_prefix_from_flags;
-use crate::dbt_project_config::init_project_config;
+use crate::dbt_project_config::{NodeLayers, ProjectConfigResolver, ResolvedNode};
 use crate::python_ast::parse_python;
 use crate::python_file_info::PythonFileInfo;
 use crate::python_validation::validate_python_model;
@@ -13,17 +13,23 @@ use crate::renderer::SqlFileRenderResult;
 use crate::renderer::collect_adapter_identifiers_detect_unsafe;
 use crate::renderer::render_unresolved_sql_files;
 use crate::renderer::strip_deprecated_warehouse_keys_from_properties;
-use crate::resolve::resolve_utils::build_unrendered_config;
+use crate::resolve::injected_properties::{
+    self, InjectedPropertiesByKind, InjectedPropertiesReader, NoInjectedPropertiesByKind,
+    ReadInjectedProperties,
+};
+use crate::resolve::properties_index::{IndexCtx, IndexedName};
+use crate::resolve::resolvable_node::{ResolvableNode, ResolveCtx};
+use crate::resolve::resolve_utils::RawProjectConfigsByAdapter;
 use crate::resolve::resolve_utils::err_resource_name_has_spaces;
 use crate::resolve::resolve_utils::extract_config_map;
-use crate::utils::RawProjectConfig;
+use crate::resolve::schema_origin::check_schema_origin;
 use crate::utils::RelationComponents;
-use crate::utils::extract_resource_config_from_raw_project;
 use crate::utils::get_node_fqn;
 use crate::utils::get_original_file_path;
 use crate::utils::get_unique_id;
 use crate::utils::{node_starting_database_and_schema, update_node_relation_components};
 use crate::validation::check_node_static_analysis;
+use async_trait::async_trait;
 
 use dbt_adapter::load_catalogs;
 use dbt_adapter_core::AdapterType;
@@ -43,7 +49,7 @@ use dbt_common::tracing::event_info::store_event_attributes;
 use dbt_jinja_utils::jinja_environment::JinjaEnv;
 use dbt_jinja_utils::listener::JinjaTypeCheckingEventListenerFactory;
 use dbt_jinja_utils::node_resolver::NodeResolver;
-use dbt_jinja_utils::phases::parse::ParseAdapterScopes;
+use dbt_jinja_utils::phases::AdapterScopes;
 use dbt_jinja_utils::utils::dependency_package_name_from_ctx;
 use dbt_schemas::schemas::CommonAttributes;
 use dbt_schemas::schemas::DbtModel;
@@ -54,6 +60,7 @@ use dbt_schemas::schemas::NodeBaseAttributes;
 use dbt_schemas::schemas::TimeSpine;
 use dbt_schemas::schemas::TimeSpinePrimaryColumn;
 use dbt_schemas::schemas::common::Access;
+use dbt_schemas::schemas::common::resolved_sql_schema_origin;
 use dbt_schemas::schemas::telemetry::NodeType;
 use dbt_telemetry::GenericOpExecuted;
 use indexmap::IndexMap;
@@ -64,7 +71,6 @@ use dbt_schemas::schemas::common::FreshnessRules;
 use dbt_schemas::schemas::common::ModelFreshnessRules;
 use dbt_schemas::schemas::common::NodeDependsOn;
 use dbt_schemas::schemas::common::OnSchemaChange;
-use dbt_schemas::schemas::common::Versions;
 use dbt_schemas::schemas::common::normalize_sql;
 use dbt_schemas::schemas::dbt_catalogs_deprecated::{DbtCatalogs, LoadedCatalogs};
 use dbt_schemas::schemas::dbt_column::ColumnInheritanceRules;
@@ -80,7 +86,9 @@ use dbt_schemas::schemas::project::ResolvedModelConfig;
 use dbt_schemas::schemas::properties::ModelConstraint;
 use dbt_schemas::schemas::properties::ModelFreshness;
 use dbt_schemas::schemas::properties::ModelProperties;
+use dbt_schemas::schemas::properties::Versions;
 use dbt_schemas::schemas::ref_and_source::{DbtRef, DbtSourceWrapper};
+use dbt_schemas::schemas::relations::relation_owner_adapter;
 use dbt_schemas::schemas::serde::NodeVersion;
 use dbt_schemas::state::DbtPackage;
 use dbt_schemas::state::DbtRuntimeConfig;
@@ -88,22 +96,29 @@ use dbt_schemas::state::GenericTestAsset;
 use dbt_schemas::state::ModelStatus;
 use dbt_schemas::state::NodeResolverTracker;
 use dbt_schemas::state::ResourcePathKind;
-use dbt_schemas::state::resolve_effective_propagation_target;
 use dbt_yaml::Spanned;
-use minijinja::MacroSpans;
 use minijinja::constants::CURRENT_PATH;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::resolve_properties::MinimalPropertiesEntry;
+use super::properties_index::PropertiesEntry;
 use super::resolve_tests::persist_generic_data_tests::TestableNodeTrait;
 use super::resolve_tests::persist_generic_data_tests::{
     TestUnrenderedConfigs, extract_test_unrendered_configs,
 };
-use super::resolve_utils::{resolve_node_quoting, select_node_adapter, validate_compute};
+use super::resolve_utils::{
+    lake_compute_default_catalog_name, node_effective_propagation_target, resolve_node_quoting,
+    select_node_adapter, validate_compute, validate_lake_compute_catalog,
+};
 use super::validate_models::validate_model;
+
+/// dbt-core sets this on a Python model's properties (schema.yml) layer when no patch sets
+/// `materialized` (`core/dbt/parser/base.py` `update_parsed_node_config`). Shared by the rendered
+/// config and `unrendered_config` so the two can't drift apart.
+const PYTHON_DEFAULT_MATERIALIZATION: DbtMaterialization = DbtMaterialization::Table;
 
 /// Parses `ref('name')`, `ref('pkg', 'name')`, `ref('name', version=N)`, or
 /// `ref('pkg', 'name', version=N)` from a constraint `to:` string (also accepts `v=` alias).
@@ -161,6 +176,70 @@ fn parse_source_from_constraint(to: &str) -> Option<(String, String)> {
     Some((src.to_string(), tbl.to_string()))
 }
 
+/// How a package's models resolve. `P` names the properties that are injected into the
+/// entries of models.
+pub(crate) struct Models<P = NoInjectedPropertiesByKind>(PhantomData<P>);
+
+impl<P> Default for Models<P> {
+    fn default() -> Self {
+        Models(PhantomData)
+    }
+}
+
+#[async_trait]
+impl<P: InjectedPropertiesByKind> ResolvableNode for Models<P> {
+    fn properties_keys(&self) -> &'static [&'static str] {
+        &["models"]
+    }
+
+    /// A model defines one name for each of its versions.
+    async fn index_item(
+        &self,
+        key: &'static str,
+        item: &dbt_yaml::Value,
+        ctx: &IndexCtx<'_>,
+    ) -> FsResult<Vec<IndexedName>> {
+        properties::index_model(key, item, ctx)
+    }
+
+    async fn resolve(&self, ctx: &mut ResolveCtx<'_>) -> FsResult<()> {
+        let injected = InjectedPropertiesReader::of::<P::Model>(ctx);
+        // Resolve SQLs and get nodes except refs and sources
+        let (models, disabled_models, injected) = resolve_models(
+            ctx.arg,
+            ctx.package,
+            ctx.package_quoting,
+            &ctx.root_project_configs.adapter_quoting,
+            ctx.dbt_state.root_package(),
+            ctx.root_project_configs,
+            &ctx.model_properties,
+            // TODO: pass in typed_models_properties
+            ctx.database,
+            ctx.schema,
+            &ctx.parse_adapter_scopes,
+            ctx.adapter_type,
+            ctx.package_name,
+            ctx.jinja_env.clone(),
+            &ctx.base_ctx,
+            ctx.runtime_config.clone(),
+            ctx.root_runtime_config.clone(),
+            &mut ctx.collected_generic_tests,
+            ctx.test_name_truncations,
+            ctx.seen_generic_test_paths,
+            &mut ctx.node_resolver,
+            ctx.token,
+            ctx.jinja_type_checking_event_listener_factory.clone(),
+            &injected,
+        )
+        .await?;
+        ctx.nodes.models.extend(models);
+        ctx.disabled_nodes.models.extend(disabled_models);
+        injected_properties::give_back(ctx, injected, |ctx, unique_id| {
+            ctx.nodes.models.get(unique_id).cloned()
+        })
+    }
+}
+
 #[allow(
     clippy::cognitive_complexity,
     clippy::expect_fun_call,
@@ -177,14 +256,14 @@ pub async fn resolve_models(
     adapter_quoting: &IndexMap<AdapterType, DbtQuoting>,
     root_package: &DbtPackage,
     root_project_configs: &RootProjectConfigs,
-    models_properties: &BTreeMap<String, MinimalPropertiesEntry>,
+    models_properties: &BTreeMap<String, PropertiesEntry>,
     database: &str,
     schema: &str,
-    parse_adapter_scopes: &ParseAdapterScopes,
+    parse_adapter_scopes: &Arc<AdapterScopes>,
     default_adapter: AdapterType,
     package_name: &str,
     env: Arc<JinjaEnv>,
-    base_ctx: &BTreeMap<String, minijinja::Value>,
+    base_ctx: &Arc<BTreeMap<String, minijinja::Value>>,
     runtime_config: Arc<DbtRuntimeConfig>,
     root_runtime_config: Arc<DbtRuntimeConfig>,
     collected_generic_tests: &mut Vec<GenericTestAsset>,
@@ -193,64 +272,55 @@ pub async fn resolve_models(
     node_resolver: &mut NodeResolver,
     token: &CancellationToken,
     jinja_type_checking_event_listener_factory: Arc<dyn JinjaTypeCheckingEventListenerFactory>,
+    injected: &InjectedPropertiesReader,
 ) -> FsResult<(
     HashMap<String, Arc<DbtModel>>,
-    HashMap<String, (String, MacroSpans)>,
     HashMap<String, Arc<DbtModel>>,
+    Vec<(String, ReadInjectedProperties)>,
 )> {
     let mut models: HashMap<String, Arc<DbtModel>> = HashMap::new();
     let mut models_with_execute: HashMap<String, DbtModel> = HashMap::new();
     let mut disabled_models: HashMap<String, Arc<DbtModel>> = HashMap::new();
-    let mut rendering_results: HashMap<String, (String, MacroSpans)> = HashMap::new();
     let dependency_package_name = dependency_package_name_from_ctx(&env, base_ctx);
 
     let is_dependency = dependency_package_name.is_some();
     // Best-effort raw parse of the root project's `models:` subtree, used only to hydrate
     // dependency package nodes' `unrendered_config` with root overrides (preserving Jinja).
-    let raw_local_project_config = extract_resource_config_from_raw_project(
+    let mut raw_project_configs_by_adapter = RawProjectConfigsByAdapter::new(
         &package.raw_project_yml,
+        is_dependency.then_some(&root_package.raw_project_yml),
         "models",
         default_adapter,
     )?;
-    let raw_root_project_models_cfg = if is_dependency {
-        Some(extract_resource_config_from_raw_project(
-            &root_package.raw_project_yml,
-            "models",
-            default_adapter,
-        )?)
-    } else {
-        None
-    };
 
-    let config_resolver = ProjectConfigResolver::build(
+    let config_resolver = ProjectConfigResolver::per_adapter(
         root_project_configs.models.clone(),
-        is_dependency,
-        || {
-            init_project_config(
-                &package.dbt_project.models,
-                DbtQuoting::default(),
-                dependency_package_name,
-                disallow_plus_prefix_from_flags(root_package.dbt_project.flags.as_ref()),
-                default_adapter,
-            )
-        },
+        |root| &root.models,
+        root_project_configs,
+        &package.dbt_project.models,
+        dependency_package_name,
+        (
+            arg.unconfigured_static_analysis(),
+            root_package.dbt_project.sync.clone(),
+            Some(default_adapter),
+        ),
         default_adapter,
-    )?
-    .with_resolve_defaults((
-        arg.unconfigured_static_analysis(),
-        root_package.dbt_project.sync.clone(),
-        Some(default_adapter),
-    ));
+        arg.adapter_override,
+    )?;
 
     let render_ctx = RenderCtx {
         inner: Arc::new(RenderCtxInner {
             args: arg.clone(),
             root_project_name: root_package.dbt_project.name.clone(),
-            config_resolver: config_resolver.clone(),
+            config_resolver,
+            adapter_hint: None,
+            adapter_layer: None,
+            parse_adapter_scopes: Some(parse_adapter_scopes.clone()),
+            adapter_quoting: root_project_configs.adapter_quoting.clone(),
             package_quoting,
             uses_snapshot_fqn: false,
             defer_render_errors_to_compile: true,
-            base_ctx: base_ctx.clone(),
+            base_ctx: Arc::clone(base_ctx),
             package_name: package_name.to_string(),
             adapter_type: default_adapter,
             database: database.to_string(),
@@ -275,8 +345,7 @@ pub async fn resolve_models(
     // This is a hack because we treat models and models.metrics differently in an attempt
     // for only-once parsing of model yaml properties in resolver.rs, which duplicates the knowledge
     // that you must treat them separately, such as the removal of semantic properties here.
-    let mut models_properties_sans_semantics: BTreeMap<String, MinimalPropertiesEntry> =
-        BTreeMap::new();
+    let mut models_properties_sans_semantics: BTreeMap<String, PropertiesEntry> = BTreeMap::new();
     models_properties.iter().for_each(|(model_key, v)| {
         let mut v = v.clone();
         if let Some(m) = v.schema_value.as_mapping_mut() {
@@ -320,6 +389,20 @@ pub async fn resolve_models(
         dependency_package_name,
     );
 
+    // The injected properties of each entry that has some, by the name the entry is found under, which is
+    // the name of its model's file. They are read before the entry is typed as a model's.
+    let mut injected_by_name: Vec<(String, ReadInjectedProperties)> = Vec::new();
+    for (name, mpe) in models_properties_sans_semantics.iter_mut() {
+        if let Some(read) = injected.read(
+            &mut mpe.schema_value,
+            &env,
+            base_ctx,
+            dependency_package_name,
+        )? {
+            injected_by_name.push((name.clone(), read));
+        }
+    }
+
     // Split SQL and Python models for different processing paths
     let (sql_files, python_files): (Vec<_>, Vec<_>) =
         package.model_sql_files.iter().cloned().partition(|asset| {
@@ -348,7 +431,7 @@ pub async fn resolve_models(
         base_ctx,
         package_name,
         &package.dbt_project,
-        config_resolver,
+        &render_ctx.inner.config_resolver,
         python_files,
         &mut models_properties_sans_semantics,
         default_adapter,
@@ -373,8 +456,7 @@ pub async fn resolve_models(
         adapter_quoting,
         root_package,
         &models_properties_sans_semantics,
-        &raw_local_project_config,
-        raw_root_project_models_cfg.as_ref(),
+        &mut raw_project_configs_by_adapter,
         &raw_schema_yml_configs,
         &raw_test_configs,
         model_sql_resources_map,
@@ -394,7 +476,6 @@ pub async fn resolve_models(
         &mut models,
         &mut models_with_execute,
         &mut disabled_models,
-        &mut rendering_results,
         &mut duplicates,
     )
     .await?;
@@ -467,6 +548,7 @@ pub async fn resolve_models(
         package_name,
         &root_package.dbt_project.name,
         runtime_config,
+        parse_adapter_scopes,
         token,
     )
     .await?;
@@ -476,7 +558,24 @@ pub async fn resolve_models(
             .into_iter()
             .map(|(v, _)| (v.__common_attr__.unique_id.to_string(), Arc::new(v))),
     );
-    Ok((models, rendering_results, disabled_models))
+    // Injected properties are their model's: the enabled model whose file has the entry's name.
+    let unique_ids: HashMap<&str, &String> = models
+        .iter()
+        .filter_map(|(unique_id, model)| {
+            Some((
+                node_name_from_path(model.__common_attr__.path.as_path())?,
+                unique_id,
+            ))
+        })
+        .collect();
+    let injected = injected_by_name
+        .into_iter()
+        .filter_map(|(name, read)| {
+            let unique_id = unique_ids.get(name.as_str())?;
+            Some(((*unique_id).clone(), read))
+        })
+        .collect();
+    Ok((models, disabled_models, injected))
 }
 
 /// Builds a `DbtModel` node for each rendered model file, routing it into `models`,
@@ -506,15 +605,14 @@ async fn build_model_nodes(
     package: &DbtPackage,
     adapter_quoting: &IndexMap<AdapterType, DbtQuoting>,
     root_package: &DbtPackage,
-    models_properties_sans_semantics: &BTreeMap<String, MinimalPropertiesEntry>,
-    raw_local_project_config: &RawProjectConfig,
-    raw_root_project_models_cfg: Option<&RawProjectConfig>,
+    models_properties_sans_semantics: &BTreeMap<String, PropertiesEntry>,
+    raw_project_configs_by_adapter: &mut RawProjectConfigsByAdapter<'_>,
     raw_schema_yml_configs: &BTreeMap<String, BTreeMap<String, dbt_yaml::Value>>,
     raw_test_configs: &BTreeMap<String, TestUnrenderedConfigs>,
     model_sql_resources_map: Vec<SqlFileRenderResult<ModelConfig, ModelProperties>>,
     database: &str,
     schema: &str,
-    parse_adapter_scopes: &ParseAdapterScopes,
+    parse_adapter_scopes: &AdapterScopes,
     default_adapter: AdapterType,
     package_name: &str,
     dependency_package_name: Option<&str>,
@@ -528,7 +626,6 @@ async fn build_model_nodes(
     models: &mut HashMap<String, Arc<DbtModel>>,
     models_with_execute: &mut HashMap<String, DbtModel>,
     disabled_models: &mut HashMap<String, Arc<DbtModel>>,
-    rendering_results: &mut HashMap<String, (String, MacroSpans)>,
     duplicates: &mut Vec<(String, String, Option<String>, PathBuf)>,
 ) -> FsResult<()> {
     let mut node_names = HashSet::new();
@@ -544,9 +641,10 @@ async fn build_model_nodes(
         asset: dbt_asset,
         sql_file_info,
         config: model_config_resolved,
+        adapter,
+        alias_adapter,
         raw_code,
-        rendered_sql,
-        macro_spans,
+        rendered_sql: _,
         properties: maybe_properties,
         status,
         render_error_deferred,
@@ -583,9 +681,10 @@ async fn build_model_nodes(
             .get(ref_name)
             .and_then(|mpe| mpe.version_info.as_ref().map(|v| v.version.clone()));
 
-        let maybe_latest_version = models_properties_sans_semantics
+        let node_versions = models_properties_sans_semantics
             .get(ref_name)
-            .and_then(|mpe| mpe.version_info.as_ref().map(|v| v.latest_version.clone()));
+            .and_then(|mpe| mpe.version_info.as_ref())
+            .map(|v| (v.node_version.clone(), v.node_latest_version.clone()));
 
         let name_span = models_properties_sans_semantics
             .get(ref_name)
@@ -714,11 +813,25 @@ async fn build_model_nodes(
             )?;
         }
 
+        // An ephemeral model has no relation, so it has no columns that
+        // another node reads.
+        if !matches!(materialized, DbtMaterialization::Ephemeral)
+            && let Err(err) = check_schema_origin(
+                "model",
+                model_name.as_ref(),
+                model_config.static_analysis_config.as_ref(),
+                &columns,
+            )
+        {
+            emit_error_log_from_fs_error(*err);
+            continue;
+        }
+
         if model_config
             .contract
             .as_ref()
             .is_some_and(|contract| contract.enforced)
-            && !materialization_enforces_constraints(&materialized)
+            && !materialized.enforces_constraints()
             && has_warn_unsupported_constraints(&model_constraints, &columns)
         {
             emit_warn_log_message(
@@ -734,24 +847,23 @@ async fn build_model_nodes(
                 .contract
                 .as_ref()
                 .is_some_and(|contract| contract.enforced)
-            && !matches!(
-                model_config.on_schema_change,
-                Some(OnSchemaChange::AppendNewColumns) | Some(OnSchemaChange::Fail)
-            )
         {
-            let osc_str = match model_config.on_schema_change.as_ref() {
-                None | Some(OnSchemaChange::Ignore) => "ignore",
-                Some(OnSchemaChange::SyncAllColumns) => "sync_all_columns",
-                _ => "unknown",
+            let invalid_value = match model_config.on_schema_change.as_ref() {
+                Some(OnSchemaChange::AppendNewColumns | OnSchemaChange::Fail) => None,
+                None | Some(OnSchemaChange::Ignore) => Some("ignore"),
+                Some(OnSchemaChange::SyncAllColumns) => Some("sync_all_columns"),
+                Some(OnSchemaChange::Custom(value)) => Some(value.as_str()),
             };
-            let err = fs_err!(
-                code => ErrorCode::InvalidConfig,
-                loc => dbt_asset.path.clone(),
-                "Invalid value for on_schema_change: {}. Models materialized as incremental with contracts enabled must set on_schema_change to 'append_new_columns' or 'fail'",
-                osc_str,
-            );
-            emit_error_log_from_fs_error(*err);
-            continue;
+            if let Some(value) = invalid_value {
+                let err = fs_err!(
+                    code => ErrorCode::InvalidConfig,
+                    loc => dbt_asset.path.clone(),
+                    "Invalid value for on_schema_change: {}. Models materialized as incremental with contracts enabled must set on_schema_change to 'append_new_columns' or 'fail'",
+                    value,
+                );
+                emit_error_log_from_fs_error(*err);
+                continue;
+            }
         }
 
         let deprecation_date = resolved_versioned.deprecation_date;
@@ -763,9 +875,8 @@ async fn build_model_nodes(
         // while only selected nodes run, so one checked here would reject nodes the
         // invocation never touches. See `resolve_compute_write_target`.
         let selected_adapter = select_node_adapter(
-            arg,
             model_config.adapter,
-            None,
+            adapter,
             default_adapter,
             &dbt_asset.path,
         )?;
@@ -775,6 +886,21 @@ async fn build_model_nodes(
             selected_adapter,
             &dbt_asset.path,
         )?;
+        if selected_adapter == AdapterType::LakeCompute
+            && model_config.catalog_name.is_none()
+            && model_config
+                .database
+                .clone()
+                .into_inner()
+                .unwrap_or(None)
+                .is_none()
+        {
+            let scope = parse_adapter_scopes
+                .get(selected_adapter)
+                .map_err(|e| e.with_location(dbt_asset.path.to_path_buf()))?;
+            model_config.catalog_name =
+                lake_compute_default_catalog_name(&scope.config).map(str::to_string);
+        }
 
         // catalog check: a catalog_name with no match would otherwise silently materialize to the default catalog
         if model_config.enabled
@@ -796,6 +922,18 @@ async fn build_model_nodes(
                 ),
             };
             emit_error_log_from_fs_error(*err);
+            continue;
+        }
+        if model_config.enabled
+            && selected_adapter == AdapterType::LakeCompute
+            && let Err(err) = validate_lake_compute_catalog(
+                parse_adapter_scopes,
+                default_adapter,
+                model_config.catalog_name.as_deref(),
+                catalogs_state,
+            )
+        {
+            emit_error_log_from_fs_error(err.with_location(dbt_asset.path.to_path_buf()));
             continue;
         }
 
@@ -915,7 +1053,7 @@ async fn build_model_nodes(
         // For a versioned model the schema.yml snapshot holds the model-level and version-level
         // `config:` blocks deep-merged, both unrendered. dbt-core keeps only the version level
         // unrendered (`core/dbt/contracts/files.py:331-338`) and the model level rendered; we
-        // deliberately diverge — see `.agents/state-modified-conformance.md` § "Versioned models".
+        // deliberately diverge — see `.agents/skills/state-modified-conformance/SKILL.md` § "Versioned models".
         //
         // TODO (deferred, not a bug here): a real dbt-core manifest also DOUBLE-APPLIES a
         // version-level list value in this same block — `deep_merge(patch_config_dict,
@@ -926,29 +1064,29 @@ async fn build_model_nodes(
         // (`crates/dbt-cli/tests/dbt_conformance/list/defer_state/test_modified_state.rs`), which
         // pins that Stage 1/Stage 2 already handle a Mantle-produced manifest with the duplicate
         // correctly (suppress-only phantom diff, cleared by Stage 2).
-        let unrendered_config = build_unrendered_config(
+        let python_schema_yml_config;
+        let schema_yml_config = if dbt_asset.is_python() {
+            let mut config = raw_schema_yml_configs
+                .get(ref_name)
+                .cloned()
+                .unwrap_or_default();
+            config.entry("materialized".to_string()).or_insert_with(|| {
+                dbt_yaml::Value::from(PYTHON_DEFAULT_MATERIALIZATION.to_string())
+            });
+            python_schema_yml_config = config;
+            Some(&python_schema_yml_config)
+        } else {
+            raw_schema_yml_configs.get(ref_name)
+        };
+        let unrendered_config = raw_project_configs_by_adapter.unrendered_config(
+            alias_adapter,
             &fqn,
-            raw_local_project_config,
-            raw_root_project_models_cfg,
-            raw_schema_yml_configs.get(ref_name),
+            schema_yml_config,
             raw_config_call_dict.as_ref(),
             true,
-            default_adapter,
         )?;
 
-        // Quoting is resolved here rather than at the package seed, because both
-        // remaining layers depend on which adapter the node runs on, and that is
-        // only known after the config merge. At this point `model_config.quoting`
-        // holds just the `models:`-subtree and model-level `+quoting:` values; the
-        // adapter's own config and the adapter type's default go underneath.
-        //
-        // Written back into the config rather than used locally, so everything
-        // downstream sees the same fully-resolved value -- notably
-        // `deprecated_config`, which reaches the manifest and the run-cache hash.
-        // Leaving unset fields as `None` there would change both.
-        // `propagate` comes straight off the node's own config. Unlike
-        // `adapter` there is no target default to fall back to and nothing to
-        // inherit: an unset `+propagate` means "publish nowhere".
+        // An unset `+propagate` leaves target selection to the implicit rules.
         let selected_propagate: Vec<AdapterType> = model_config
             .propagate
             .clone()
@@ -956,19 +1094,48 @@ async fn build_model_nodes(
             .unwrap_or_default();
         let catalog_requires_snowflake = catalogs_state
             .catalog_requires_snowflake_propagation(model_config.catalog_name.as_deref())?;
-        let effective_propagation_target = (selected_adapter == AdapterType::LakeCompute)
-            .then(|| {
-                arg.profile_adapter_types.as_deref().and_then(|adapters| {
-                    resolve_effective_propagation_target(
-                        &selected_propagate,
-                        adapters,
-                        catalog_requires_snowflake,
-                    )
+        let effective_propagation_target = node_effective_propagation_target(
+            arg,
+            selected_adapter,
+            default_adapter,
+            &selected_propagate,
+            catalog_requires_snowflake,
+        );
+        // Quoting resolves against the adapter that owns the relation, which is known only
+        // after the config merge and target selection. `model_config.quoting` holds the
+        // `models:`-subtree and model-level `+quoting:` values; the owner's project quoting
+        // and adapter defaults fill the remaining fields.
+        // Write the resolved value back so `deprecated_config`, the manifest, and the
+        // run-cache hash all use the same policy without unset fields.
+        model_config.quoting = resolve_node_quoting(
+            model_config.quoting,
+            adapter_quoting,
+            relation_owner_adapter(selected_adapter, effective_propagation_target),
+        );
+
+        let column_constraint_refs = columns
+            .iter()
+            .flat_map(|col| col.constraints.iter())
+            .filter_map(|c| c.to.as_ref())
+            .filter_map(|spanned| {
+                parse_ref_from_constraint(spanned).map(|(pkg, name, version)| DbtRef {
+                    name,
+                    package: pkg,
+                    version,
+                    location: Some(CodeLocationWithFile::from(spanned.span().clone())),
                 })
-            })
-            .flatten();
-        model_config.quoting =
-            resolve_node_quoting(model_config.quoting, adapter_quoting, selected_adapter);
+            });
+
+        let column_constraint_sources = columns
+            .iter()
+            .flat_map(|col| col.constraints.iter())
+            .filter_map(|c| c.to.as_ref())
+            .filter_map(|spanned| {
+                parse_source_from_constraint(spanned).map(|(src, tbl)| DbtSourceWrapper {
+                    source: vec![src, tbl],
+                    location: Some(CodeLocationWithFile::from(spanned.span().clone())),
+                })
+            });
 
         // Create the DbtModel with all properties already set
         let mut dbt_model = DbtModel {
@@ -1015,8 +1182,9 @@ async fn build_model_nodes(
                 enabled: model_config.enabled,
                 compute: model_config.compute,
                 extended_model: false,
+                has_cross_project_ref: false,
+                has_deferred_ref: false,
                 persist_docs: model_config.persist_docs.clone(),
-                columns,
                 depends_on: NodeDependsOn {
                     macros: macro_dependencies,
                     nodes: vec![],
@@ -1048,26 +1216,7 @@ async fn build_model_nodes(
                                 })
                             }),
                     )
-                    .chain(
-                        properties
-                            .columns
-                            .iter()
-                            .flatten()
-                            .flat_map(|col| col.constraints.iter().flatten())
-                            .filter_map(|c| c.to.as_ref())
-                            .filter_map(|spanned| {
-                                parse_ref_from_constraint(spanned).map(|(pkg, name, version)| {
-                                    DbtRef {
-                                        name,
-                                        package: pkg,
-                                        version,
-                                        location: Some(CodeLocationWithFile::from(
-                                            spanned.span().clone(),
-                                        )),
-                                    }
-                                })
-                            }),
-                    )
+                    .chain(column_constraint_refs)
                     .collect(),
                 functions: sql_file_info
                     .functions
@@ -1101,31 +1250,16 @@ async fn build_model_nodes(
                                 })
                             }),
                     )
-                    .chain(
-                        properties
-                            .columns
-                            .iter()
-                            .flatten()
-                            .flat_map(|col| col.constraints.iter().flatten())
-                            .filter_map(|c| c.to.as_ref())
-                            .filter_map(|spanned| {
-                                parse_source_from_constraint(spanned).map(|(src, tbl)| {
-                                    DbtSourceWrapper {
-                                        source: vec![src, tbl],
-                                        location: Some(CodeLocationWithFile::from(
-                                            spanned.span().clone(),
-                                        )),
-                                    }
-                                })
-                            }),
-                    )
+                    .chain(column_constraint_sources)
                     .collect(),
+                // Moved after `refs`/`sources`: their constraint iterators borrow `columns`.
+                columns,
                 metrics,
                 materialized,
                 quoting: model_config
                     .quoting
                     .try_into()
-                    .expect("DbtQuoting -> QuotingConfig conversion"),
+                    .expect("DbtQuoting -> ResolvedQuoting conversion"),
                 quoting_ignore_case: model_config.quoting.snowflake_ignore_case.unwrap_or(false),
                 static_analysis_off_reason: (*static_analysis == StaticAnalysisKind::Off)
                     .then_some(StaticAnalysisOffReason::ConfiguredOff),
@@ -1138,8 +1272,8 @@ async fn build_model_nodes(
                 } else {
                     IntrospectionKind::None
                 },
-                version: maybe_version.map(|v| v.into()),
-                latest_version: maybe_latest_version.map(|v| v.into()),
+                version: node_versions.as_ref().map(|(version, _)| version.clone()),
+                latest_version: node_versions.map(|(_, latest_version)| latest_version),
                 constraints: model_constraints,
                 deprecation_date,
                 primary_key: vec![], // applied in resolver.rs -> primary_key_inference.rs
@@ -1155,10 +1289,13 @@ async fn build_model_nodes(
                 event_time: model_config.event_time.clone(),
                 catalog_name: model_config.catalog_name.clone(),
                 table_format: model_config.table_format.clone(),
+                schema_origin: resolved_sql_schema_origin(
+                    model_config.static_analysis_config.as_ref(),
+                ),
                 sync: model_config.sync.clone(),
                 compiled_code: None,
             },
-            __adapter_attr__: AdapterAttr::from_config_and_dialect(
+            __adapter_attr__: AdapterAttr::from_lazy_config_and_dialect(
                 &model_config.__warehouse_specific_config__,
                 selected_adapter,
             ),
@@ -1187,9 +1324,9 @@ async fn build_model_nodes(
 
         // Update time_spine node_relation with the resolved relation components
         if dbt_model.__model_attr__.time_spine.is_some() {
-            let database = dbt_model.database();
-            let schema = dbt_model.schema();
-            let alias = dbt_model.alias();
+            let database = dbt_model.database().to_string();
+            let schema = dbt_model.schema().to_string();
+            let alias = dbt_model.alias().to_string();
             let relation_name = dbt_model.__base_attr__.relation_name.clone();
 
             if let Some(ref mut ts) = dbt_model.__model_attr__.time_spine {
@@ -1218,7 +1355,6 @@ async fn build_model_nodes(
                     models.insert(unique_id.to_owned(), Arc::new(dbt_model));
                 }
                 node_names.insert(model_name.to_owned());
-                rendering_results.insert(unique_id, (rendered_sql.clone(), macro_spans.clone()));
 
                 if !arg.skip_creating_generic_tests {
                     properties.as_testable().persist(
@@ -1299,7 +1435,7 @@ struct ResolvedVersionedFields {
     description: String,
     constraints: Vec<ModelConstraint>,
     /// Per-version only; no fallback to top-level (dbt-core parity).
-    deprecation_date: Option<dbt_yaml::Timestamp>,
+    deprecation_date: Option<String>,
     /// Non-empty, non-parseable access string supplied at the version level. `Versions::access`
     /// (`common.rs`) is typed `Option<String>` rather than `Option<Access>` for the same reason:
     /// serde would reject `access: ""` as an unknown variant before we can apply dbt-core's
@@ -1343,10 +1479,11 @@ fn resolve_versioned_fields(
     // itself; for versioned children only the per-version value applies (no
     // inheritance from the top-level).
     let deprecation_date = if maybe_version.is_some() {
-        version_match.and_then(|v| v.deprecation_date)
+        version_match.and_then(|v| v.deprecation_date.clone())
     } else {
-        properties.deprecation_date
-    };
+        properties.deprecation_date.clone()
+    }
+    .map(|raw| dbt_schemas::schemas::common::normalize_deprecation_date(&raw));
 
     // dbt-core validates `unparsed_version.access` (raising `InvalidAccessTypeError` on a bad
     // value) and then discards it unconditionally (GT2 — see the struct doc above). Fusion parses
@@ -1408,13 +1545,6 @@ fn process_versioned_columns(
     }
 
     Ok(columns)
-}
-
-fn materialization_enforces_constraints(materialized: &DbtMaterialization) -> bool {
-    matches!(
-        materialized,
-        DbtMaterialization::Table | DbtMaterialization::Incremental
-    )
 }
 
 fn has_warn_unsupported_constraints(
@@ -1621,9 +1751,9 @@ fn process_python_models(
     base_ctx: &BTreeMap<String, minijinja::Value>,
     package_name: &str,
     dbt_project: &DbtProject,
-    config_resolver: ProjectConfigResolver<ModelConfig>,
+    config_resolver: &ProjectConfigResolver<ModelConfig>,
     python_files: Vec<dbt_schemas::state::DbtAsset>,
-    models_properties: &mut BTreeMap<String, MinimalPropertiesEntry>,
+    models_properties: &mut BTreeMap<String, PropertiesEntry>,
     adapter_type: AdapterType,
 ) -> FsResult<Vec<SqlFileRenderResult<ModelConfig, ModelProperties>>> {
     let mut results = Vec::new();
@@ -1662,6 +1792,7 @@ fn process_python_models(
             dependency_package_name,
             Some(python_asset.path.clone()),
             adapter_type,
+            config_resolver.has_per_adapter_trees(),
         ) {
             Ok(info) => info,
             Err(e) => {
@@ -1676,24 +1807,24 @@ fn process_python_models(
             extract_model_properties(env, base_ctx, models_properties, ref_name)?;
 
         // Merge Python model config with project config and schema.yml properties
-        let merged_config = match merge_python_config(
+        let merged = match merge_python_config(
             &python_file_info,
             &python_asset,
             package_name,
             dependency_package_name,
             dbt_project,
-            &config_resolver,
+            config_resolver,
             maybe_properties.as_ref(),
             arg,
         ) {
-            Ok(config) => config,
+            Ok(merged) => merged,
             Err(err) => {
                 emit_error_log_from_fs_error(*err);
                 continue;
             }
         };
 
-        let status = if merged_config.enabled {
+        let status = if merged.config.enabled {
             ModelStatus::Enabled
         } else {
             ModelStatus::Disabled
@@ -1702,14 +1833,16 @@ fn process_python_models(
         // Convert to SqlFileRenderResult for uniform downstream processing
         let python_result = SqlFileRenderResult {
             asset: python_asset.clone(),
-            config: merged_config,
+            config: merged.config,
+            adapter: merged.adapter,
+            alias_adapter: merged.alias_adapter,
             sql_file_info: crate::sql_file_info::SqlFileInfo {
                 sources: python_file_info.sources,
                 static_sources: vec![], // Python models have no dead-branch source discovery
                 refs: python_file_info.refs,
                 this: false,
                 metrics: vec![],
-                explicit_config: None,
+                config_calls: vec![],
                 tests: vec![],
                 macros: vec![],
                 materializations: vec![],
@@ -1722,14 +1855,14 @@ fn process_python_models(
             // Match dbt-core's `load_file_contents(strip=True)` behavior.
             raw_code: source.trim().to_owned(),
             rendered_sql: source.clone(),
-            macro_spans: Default::default(),
             properties: maybe_properties,
             status,
             render_error_deferred: false,
             patch_path,
             macro_dependencies: Vec::new(),
-            // Python models have no Jinja `{{ config(...) }}` call to extract.
-            raw_config_call_dict: None,
+            // dbt-core falls back to the `dbt.config(...)` kwargs for Python models'
+            // unrendered_config (`core/dbt/context/context_config.py`).
+            raw_config_call_dict: python_file_info.raw_config_call_dict,
         };
 
         results.push(python_result);
@@ -1745,7 +1878,7 @@ fn process_python_models(
 fn extract_model_properties(
     env: &Arc<JinjaEnv>,
     base_ctx: &BTreeMap<String, minijinja::Value>,
-    models_properties: &mut BTreeMap<String, MinimalPropertiesEntry>,
+    models_properties: &mut BTreeMap<String, PropertiesEntry>,
     ref_name: &str,
 ) -> FsResult<(Option<ModelProperties>, Option<PathBuf>)> {
     if let Some(mpe) = models_properties.get_mut(ref_name)
@@ -1810,7 +1943,7 @@ fn merge_python_config(
     config_resolver: &ProjectConfigResolver<ModelConfig>,
     maybe_properties: Option<&ModelProperties>,
     arg: &ResolveArgs,
-) -> FsResult<ResolvedModelConfig> {
+) -> FsResult<ResolvedNode<ResolvedModelConfig>> {
     let model_name = python_asset
         .path
         .file_stem()
@@ -1839,31 +1972,37 @@ fn merge_python_config(
         .and_then(|p| p.config.clone())
         .unwrap_or_default();
     if properties_config.materialized.is_none() {
-        properties_config.materialized = Some(DbtMaterialization::Table);
+        properties_config.materialized = Some(PYTHON_DEFAULT_MATERIALIZATION);
     }
 
-    let python_config = *python_file_info.config.clone();
+    // Python calls fold over a default config, unlike SQL calls; it changes how `+grants` merge.
+    let default_config = ModelConfig::default();
+    let calls: Vec<&ModelConfig> = std::iter::once(&default_config)
+        .chain(&python_file_info.config_calls)
+        .collect();
+    let python_config = config_resolver
+        .fold_inline_calls(&NodeLayers::new(&fqn, &[Some(&properties_config)]), &calls)
+        .unwrap_or_default();
+    let configs = [Some(&properties_config), Some(&python_config)];
     // Capture static_analysis BEFORE apply_resolve_defaults so we can distinguish an
     // explicitly-set value from one inherited from the CLI --static-analysis flag.
-    let pre_defaults_config = config_resolver
-        .with_configs_and_root_overlay(&fqn, &[Some(&properties_config), Some(&python_config)]);
-    let merged_config = config_resolver.resolve_with_overrides(
-        &fqn,
-        &fqn,
-        &[Some(&properties_config), Some(&python_config)],
-        |c| {
-            if !python_file_info.config_keys_used.is_empty() {
-                c.config_keys_used = Some(python_file_info.config_keys_used.clone());
-                c.config_keys_defaults = Some(python_file_info.config_keys_defaults.clone());
-            }
-            if !python_file_info.meta_keys_used.is_empty() {
-                c.meta_keys_used = Some(python_file_info.meta_keys_used.clone());
-                c.meta_keys_defaults = Some(python_file_info.meta_keys_defaults.clone());
-            }
-            // Python models always have static_analysis turned off
-            c.static_analysis = Some(Spanned::new(StaticAnalysisKind::Off));
-        },
-    );
+    let pre_defaults_config = config_resolver.with_configs_and_root_overlay(&fqn, &configs);
+    let ResolvedNode {
+        config: merged_config,
+        adapter,
+        alias_adapter,
+    } = config_resolver.resolve_node_with_overrides(&NodeLayers::new(&fqn, &configs), |c| {
+        if !python_file_info.config_keys_used.is_empty() {
+            c.config_keys_used = Some(python_file_info.config_keys_used.clone());
+            c.config_keys_defaults = Some(python_file_info.config_keys_defaults.clone());
+        }
+        if !python_file_info.meta_keys_used.is_empty() {
+            c.meta_keys_used = Some(python_file_info.meta_keys_used.clone());
+            c.meta_keys_defaults = Some(python_file_info.meta_keys_defaults.clone());
+        }
+        // Python models always have static_analysis turned off
+        c.static_analysis = Some(Spanned::new(StaticAnalysisKind::Off));
+    });
 
     if let Some(spanned) = pre_defaults_config.static_analysis {
         crate::validation::warn_python_static_analysis(spanned.into_inner(), &unique_id);
@@ -1889,7 +2028,11 @@ fn merge_python_config(
         return Err(err);
     }
 
-    Ok(merged_config)
+    Ok(ResolvedNode {
+        config: merged_config,
+        adapter,
+        alias_adapter,
+    })
 }
 
 /// Reconciles `loaded_at_field` / `loaded_at_query` set inside `freshness` with
@@ -2308,6 +2451,122 @@ catalogs:
         assert!(msg.contains("cat_b"), "message was: {msg}");
     }
 
+    /// `source`'s Python model merged by `resolver`, as `process_python_models` does.
+    fn merge_python_source(
+        source: &str,
+        resolver: &crate::dbt_project_config::ProjectConfigResolver<
+            dbt_schemas::schemas::project::ModelConfig,
+        >,
+        adapter_type: AdapterType,
+    ) -> crate::dbt_project_config::ResolvedNode<dbt_schemas::schemas::project::ResolvedModelConfig>
+    {
+        use super::merge_python_config;
+        use crate::args::ResolveArgs;
+        use crate::python_ast::parse_python;
+        use crate::python_visitor::analyze_python_file;
+        use dbt_schemas::schemas::common::DbtChecksum;
+        use dbt_schemas::schemas::project::{DbtProject, ModelConfig};
+        use dbt_schemas::state::DbtAsset;
+        use std::path::PathBuf;
+
+        let path = PathBuf::from("models/m.py");
+        let suite = parse_python(source, &path).unwrap();
+        let info = analyze_python_file::<ModelConfig>(
+            &path,
+            source,
+            &suite,
+            DbtChecksum::default(),
+            None,
+            Some(path.clone()),
+            adapter_type,
+            resolver.has_per_adapter_trees(),
+        )
+        .unwrap();
+        let asset = DbtAsset {
+            base_path: PathBuf::new(),
+            original_path: path.clone(),
+            path,
+            package_name: "my_project".to_string(),
+        };
+        merge_python_config(
+            &info,
+            &asset,
+            "my_project",
+            None,
+            &DbtProject::default(),
+            resolver,
+            None,
+            &ResolveArgs::default(),
+        )
+        .unwrap()
+    }
+
+    /// Each `dbt.config()` call is aliased with the node's table before the fold, so a later
+    /// deferred `catalog` still beats an earlier `database` on a Databricks node.
+    #[test]
+    fn python_later_catalog_beats_database_with_deferred_catalog() {
+        use crate::dbt_project_config_tests::per_adapter_config_resolver_tests::{
+            root_configs_declaring, root_package_resolver,
+        };
+        use dbt_schemas::schemas::profiles::DbConfig;
+
+        let root = root_configs_declaring(
+            DbConfig::Databricks(Box::default()),
+            "+adapter: databricks\n",
+        );
+        let resolver = root_package_resolver(&root);
+        let resolved = merge_python_source(
+            "def model(dbt, session):\n    dbt.config(database='b')\n    \
+             dbt.config(catalog='a')\n    return session.table('data')\n",
+            &resolver,
+            AdapterType::Snowflake,
+        );
+        assert_eq!(resolved.alias_adapter, AdapterType::Databricks);
+        assert_eq!(
+            resolved.config.database.into_inner().flatten(),
+            Some("a".to_string())
+        );
+        assert_eq!(resolved.config.__warehouse_specific_config__.catalog, None);
+    }
+
+    /// Pins the existing Python fold, which starts from a default config, unlike SQL's: the
+    /// first `+select` already has a parent, so the second one extends it.
+    #[test]
+    fn python_grants_fold_across_calls_over_a_default_config() {
+        use crate::dbt_project_config::{ProjectConfigResolver, init_project_config};
+        use dbt_schemas::schemas::project::ProjectModelConfig;
+
+        let models: ProjectModelConfig = dbt_jinja_utils::serde::from_yaml_raw(
+            "+grants:\n  select: [base]\n",
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        let root = init_project_config(
+            &Some(models),
+            Default::default(),
+            None,
+            false,
+            AdapterType::DuckDB,
+        )
+        .unwrap();
+        let resolver = ProjectConfigResolver::for_root(root, AdapterType::DuckDB);
+        let resolved = merge_python_source(
+            "def model(dbt, session):\n    dbt.config(grants={'+select': ['a']})\n    \
+             dbt.config(grants={'+select': ['b']})\n    return session.table('data')\n",
+            &resolver,
+            AdapterType::DuckDB,
+        );
+        let select: Option<Vec<String>> = resolved
+            .config
+            .grants
+            .as_ref()
+            .and_then(|grants| grants.0.get("select").cloned())
+            .map(Into::into);
+        assert_eq!(select, Some(vec!["a".to_string(), "b".to_string()]));
+    }
+
     #[test]
     fn test_parse_ref_single_arg() {
         assert_eq!(
@@ -2484,7 +2743,8 @@ mod interactive_table_validation_tests {
             __warehouse_specific_config__: WarehouseSpecificNodeConfig {
                 cluster_by: Some(ClusterConfig::String("id".to_string())),
                 ..Default::default()
-            },
+            }
+            .into(),
             ..Default::default()
         }
     }
@@ -2707,7 +2967,8 @@ mod interactive_table_validation_tests {
                 transient: Some(true),
                 target_lag: Some("1 minute".to_string()),
                 ..Default::default()
-            },
+            }
+            .into(),
             ..Default::default()
         };
         let resolved = resolve(cfg);
@@ -2729,7 +2990,8 @@ mod interactive_table_validation_tests {
                 transient: Some(true),
                 target_lag: Some("1 minute".to_string()),
                 ..Default::default()
-            },
+            }
+            .into(),
             ..Default::default()
         }
     }

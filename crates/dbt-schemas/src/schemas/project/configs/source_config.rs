@@ -1,3 +1,4 @@
+use crate::schemas::common::StaticAnalysisConfig;
 use dbt_adapter_core::AdapterType;
 use dbt_common::io_args::StaticAnalysisKind;
 use dbt_common::serde_utils::Omissible;
@@ -16,8 +17,10 @@ use crate::schemas::common::{
     ClusterConfig, FreshnessDefinition, Schedule, SchemaOrigin, SyncConfig,
 };
 use crate::schemas::manifest::GrantAccessToTarget;
-use crate::schemas::project::configs::common::WarehouseSpecificNodeConfig;
 use crate::schemas::project::configs::config_merge::{Tags, TblProperties};
+use crate::schemas::project::configs::warehouse_config::{
+    LazyWarehouseSpecificNodeConfig, WarehouseSpecificNodeConfig,
+};
 use crate::schemas::project::{ResolvableConfig, TypedRecursiveConfig};
 use crate::schemas::serde::{
     IndexesConfig, PartitionsConfig, PrimaryKeyConfig, StringOrArrayOfStrings, StringOrInteger,
@@ -29,6 +32,9 @@ use dbt_proc_macros::DefaultTo;
 // NOTE: No #[skip_serializing_none] - we handle None serialization in serialize_with_mode
 #[derive(Deserialize, Serialize, Debug, Clone, DbtSchema)]
 pub struct ProjectSourceConfig {
+    #[serde(rename = "+adapter")]
+    #[schemars(with = "Option<String>")]
+    pub adapter: Option<AdapterType>,
     #[serde(default, rename = "+enabled", deserialize_with = "bool_or_string_bool")]
     pub enabled: Option<bool>,
     #[serde(
@@ -49,6 +55,8 @@ pub struct ProjectSourceConfig {
     pub loaded_at_field: Option<String>,
     #[serde(rename = "+static_analysis")]
     pub static_analysis: Option<Spanned<StaticAnalysisKind>>,
+    #[serde(rename = "+static_analysis_config")]
+    pub static_analysis_config: Option<StaticAnalysisConfig>,
 
     // BigQuery specific fields
     #[serde(rename = "+partition_by")]
@@ -225,7 +233,8 @@ pub struct ProjectSourceConfig {
     #[serde(rename = "+schedule")]
     pub schedule: Option<Schedule>,
 
-    /// Specifies where the schema metadata originates: 'remote' (default) or 'local'
+    /// Deprecated: use `+static_analysis_config: {schema_origin: ...}`. Specifies where the
+    /// schema metadata originates: 'remote' (default) or 'local'
     #[serde(rename = "+schema_origin")]
     pub schema_origin: Option<SchemaOrigin>,
     /// Schema synchronization configuration
@@ -246,7 +255,8 @@ impl TypedRecursiveConfig for ProjectSourceConfig {
     }
 
     fn has_set_fields(&self) -> bool {
-        self.enabled.is_some()
+        self.adapter.is_some()
+            || self.enabled.is_some()
             || self.event_time.is_some()
             || self.meta.is_some()
             || self.freshness.is_present()
@@ -254,6 +264,7 @@ impl TypedRecursiveConfig for ProjectSourceConfig {
             || self.loaded_at_query.is_some()
             || self.loaded_at_field.is_some()
             || self.static_analysis.is_some()
+            || self.static_analysis_config.is_some()
             || self.partition_by.is_some()
             || self.cluster_by.is_some()
             || self.hours_to_expiration.is_present()
@@ -315,6 +326,10 @@ impl TypedRecursiveConfig for ProjectSourceConfig {
     Resolvable, DefaultTo, Deserialize, Serialize, Debug, Clone, Default, PartialEq, DbtSchema,
 )]
 pub struct SourceConfig {
+    // Never serialized: `ManifestSource.config` is this struct, and the manifest has no `adapter`.
+    #[serde(skip_serializing, default)]
+    #[schemars(with = "Option<String>")]
+    pub adapter: Option<AdapterType>,
     #[resolved(promote, method = get_enabled_with_default)]
     #[serde(default, deserialize_with = "bool_or_string_bool")]
     pub enabled: Option<bool>,
@@ -330,8 +345,14 @@ pub struct SourceConfig {
     pub loaded_at_query: Verbatim<Option<String>>,
     #[resolved(promote, expect = "static_analysis set by apply_resolve_defaults")]
     pub static_analysis: Option<Spanned<StaticAnalysisKind>>,
-    /// Specifies where the schema metadata originates: 'remote' (default) or 'local'
-    #[resolved(promote)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub static_analysis_config: Option<StaticAnalysisConfig>,
+    /// Deprecated: use `static_analysis_config: {schema_origin: ...}`. Specifies where the
+    /// schema metadata originates: 'remote' (default) or 'local'
+    // Before `finalize`, set only when a config layer writes this key. The
+    // resolved config always has it, as the origin the source resolved to
+    // from either key.
+    #[resolved(promote, method = resolved_schema_origin)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schema_origin: Option<SchemaOrigin>,
     /// Schema synchronization configuration
@@ -342,12 +363,14 @@ pub struct SourceConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub formatter: Option<String>,
     // Adapter specific configs
-    pub __warehouse_specific_config__: WarehouseSpecificNodeConfig,
+    #[schemars(with = "WarehouseSpecificNodeConfig")]
+    pub __warehouse_specific_config__: LazyWarehouseSpecificNodeConfig,
 }
 
 impl From<ProjectSourceConfig> for SourceConfig {
     fn from(config: ProjectSourceConfig) -> Self {
         Self {
+            adapter: config.adapter,
             enabled: config.enabled,
             event_time: config.event_time,
             meta: config.meta,
@@ -356,6 +379,7 @@ impl From<ProjectSourceConfig> for SourceConfig {
             loaded_at_field: config.loaded_at_field,
             loaded_at_query: config.loaded_at_query,
             static_analysis: config.static_analysis,
+            static_analysis_config: config.static_analysis_config,
             schema_origin: config.schema_origin,
             sync: config.sync,
             external_location: config.external_location,
@@ -422,6 +446,7 @@ impl From<ProjectSourceConfig> for SourceConfig {
                 intermediate_format: None,
                 storage_uri: None,
                 enable_change_history: None,
+                copy_materialization: None,
                 incremental_apply_config_changes: None,
                 persist_constraints: None,
                 use_materialization_v2: None,
@@ -502,14 +527,17 @@ impl From<ProjectSourceConfig> for SourceConfig {
                 catchup: None,
                 mv_on_schema_change: None,
                 repopulate_from_mvs_on_full_refresh: None,
-            },
+            }
+            .into(),
         }
     }
 }
 
 impl From<SourceConfig> for ProjectSourceConfig {
     fn from(config: SourceConfig) -> Self {
+        let warehouse_specific = config.__warehouse_specific_config__.into_inner();
         Self {
+            adapter: config.adapter,
             enabled: config.enabled,
             event_time: config.event_time,
             meta: config.meta,
@@ -518,82 +546,67 @@ impl From<SourceConfig> for ProjectSourceConfig {
             loaded_at_field: config.loaded_at_field,
             loaded_at_query: config.loaded_at_query,
             static_analysis: config.static_analysis,
+            static_analysis_config: config.static_analysis_config,
             schema_origin: config.schema_origin,
             sync: config.sync,
             external_location: config.external_location,
             formatter: config.formatter,
             // BigQuery fields
-            partition_by: config.__warehouse_specific_config__.partition_by,
-            cluster_by: config.__warehouse_specific_config__.cluster_by,
-            hours_to_expiration: config.__warehouse_specific_config__.hours_to_expiration,
-            job_execution_timeout_seconds: config
-                .__warehouse_specific_config__
-                .job_execution_timeout_seconds,
-            reservation: config.__warehouse_specific_config__.reservation,
-            labels: config.__warehouse_specific_config__.labels,
-            labels_from_meta: config.__warehouse_specific_config__.labels_from_meta,
-            kms_key_name: config.__warehouse_specific_config__.kms_key_name,
-            require_partition_filter: config
-                .__warehouse_specific_config__
-                .require_partition_filter,
-            partition_expiration_days: config
-                .__warehouse_specific_config__
-                .partition_expiration_days,
-            grant_access_to: config.__warehouse_specific_config__.grant_access_to,
-            partitions: config.__warehouse_specific_config__.partitions,
-            enable_refresh: config.__warehouse_specific_config__.enable_refresh,
-            refresh_interval_minutes: config
-                .__warehouse_specific_config__
-                .refresh_interval_minutes,
-            max_staleness: config.__warehouse_specific_config__.max_staleness,
+            partition_by: warehouse_specific.partition_by,
+            cluster_by: warehouse_specific.cluster_by,
+            hours_to_expiration: warehouse_specific.hours_to_expiration,
+            job_execution_timeout_seconds: warehouse_specific.job_execution_timeout_seconds,
+            reservation: warehouse_specific.reservation,
+            labels: warehouse_specific.labels,
+            labels_from_meta: warehouse_specific.labels_from_meta,
+            kms_key_name: warehouse_specific.kms_key_name,
+            require_partition_filter: warehouse_specific.require_partition_filter,
+            partition_expiration_days: warehouse_specific.partition_expiration_days,
+            grant_access_to: warehouse_specific.grant_access_to,
+            partitions: warehouse_specific.partitions,
+            enable_refresh: warehouse_specific.enable_refresh,
+            refresh_interval_minutes: warehouse_specific.refresh_interval_minutes,
+            max_staleness: warehouse_specific.max_staleness,
             // Databricks fields
-            file_format: config.__warehouse_specific_config__.file_format,
-            catalog_name: config.__warehouse_specific_config__.catalog_name,
-            location_root: config.__warehouse_specific_config__.location_root,
-            tblproperties: config.__warehouse_specific_config__.tblproperties,
-            include_full_name_in_path: config
-                .__warehouse_specific_config__
-                .include_full_name_in_path,
-            liquid_clustered_by: config.__warehouse_specific_config__.liquid_clustered_by,
-            auto_liquid_cluster: config.__warehouse_specific_config__.auto_liquid_cluster,
-            clustered_by: config.__warehouse_specific_config__.clustered_by,
-            buckets: config.__warehouse_specific_config__.buckets,
-            catalog: config.__warehouse_specific_config__.catalog,
-            databricks_tags: config.__warehouse_specific_config__.databricks_tags,
-            compression: config.__warehouse_specific_config__.compression,
-            databricks_compute: config.__warehouse_specific_config__.databricks_compute,
-            target_alias: config.__warehouse_specific_config__.target_alias,
-            source_alias: config.__warehouse_specific_config__.source_alias,
-            matched_condition: config.__warehouse_specific_config__.matched_condition,
-            not_matched_condition: config.__warehouse_specific_config__.not_matched_condition,
-            not_matched_by_source_condition: config
-                .__warehouse_specific_config__
-                .not_matched_by_source_condition,
-            merge_actions_explicit: config.__warehouse_specific_config__.merge_actions_explicit,
-            not_matched_by_source_action: config
-                .__warehouse_specific_config__
-                .not_matched_by_source_action,
-            merge_with_schema_evolution: config
-                .__warehouse_specific_config__
-                .merge_with_schema_evolution,
-            skip_matched_step: config.__warehouse_specific_config__.skip_matched_step,
-            skip_not_matched_step: config.__warehouse_specific_config__.skip_not_matched_step,
+            file_format: warehouse_specific.file_format,
+            catalog_name: warehouse_specific.catalog_name,
+            location_root: warehouse_specific.location_root,
+            tblproperties: warehouse_specific.tblproperties,
+            include_full_name_in_path: warehouse_specific.include_full_name_in_path,
+            liquid_clustered_by: warehouse_specific.liquid_clustered_by,
+            auto_liquid_cluster: warehouse_specific.auto_liquid_cluster,
+            clustered_by: warehouse_specific.clustered_by,
+            buckets: warehouse_specific.buckets,
+            catalog: warehouse_specific.catalog,
+            databricks_tags: warehouse_specific.databricks_tags,
+            compression: warehouse_specific.compression,
+            databricks_compute: warehouse_specific.databricks_compute,
+            target_alias: warehouse_specific.target_alias,
+            source_alias: warehouse_specific.source_alias,
+            matched_condition: warehouse_specific.matched_condition,
+            not_matched_condition: warehouse_specific.not_matched_condition,
+            not_matched_by_source_condition: warehouse_specific.not_matched_by_source_condition,
+            merge_actions_explicit: warehouse_specific.merge_actions_explicit,
+            not_matched_by_source_action: warehouse_specific.not_matched_by_source_action,
+            merge_with_schema_evolution: warehouse_specific.merge_with_schema_evolution,
+            skip_matched_step: warehouse_specific.skip_matched_step,
+            skip_not_matched_step: warehouse_specific.skip_not_matched_step,
             // Redshift fields
-            auto_refresh: config.__warehouse_specific_config__.auto_refresh,
-            backup: config.__warehouse_specific_config__.backup,
-            bind: config.__warehouse_specific_config__.bind,
-            dist: config.__warehouse_specific_config__.dist,
-            sort: config.__warehouse_specific_config__.sort,
-            sort_type: config.__warehouse_specific_config__.sort_type,
+            auto_refresh: warehouse_specific.auto_refresh,
+            backup: warehouse_specific.backup,
+            bind: warehouse_specific.bind,
+            dist: warehouse_specific.dist,
+            sort: warehouse_specific.sort,
+            sort_type: warehouse_specific.sort_type,
             // MSSQL fields
-            as_columnstore: config.__warehouse_specific_config__.as_columnstore,
+            as_columnstore: warehouse_specific.as_columnstore,
             // Athena Fields
-            table_type: config.__warehouse_specific_config__.table_type,
+            table_type: warehouse_specific.table_type,
             // Postgres Fields
-            indexes: config.__warehouse_specific_config__.indexes,
-            unlogged: config.__warehouse_specific_config__.unlogged,
+            indexes: warehouse_specific.indexes,
+            unlogged: warehouse_specific.unlogged,
             // Schedule (Databricks streaming tables)
-            schedule: config.__warehouse_specific_config__.schedule,
+            schedule: warehouse_specific.schedule,
             __additional_properties__: BTreeMap::new(),
         }
     }
@@ -608,6 +621,10 @@ impl ResolvableConfig<SourceConfig> for SourceConfig {
         self.enabled.unwrap_or(true)
     }
 
+    fn get_adapter(&self) -> Option<AdapterType> {
+        self.adapter
+    }
+
     fn disable(&mut self) {
         self.enabled = Some(false);
     }
@@ -618,6 +635,9 @@ impl ResolvableConfig<SourceConfig> for SourceConfig {
         &mut self,
         (static_analysis, sync): (StaticAnalysisKind, Option<SyncConfig>),
     ) {
+        // The config is fully merged here, so this covers the least specific
+        // layer, which `default_to` never sees as `self`.
+        self.adopt_deprecated_schema_origin();
         if self.static_analysis.is_none() {
             self.static_analysis = Some(Spanned::new(static_analysis));
         }
@@ -631,6 +651,11 @@ impl ResolvableConfig<SourceConfig> for SourceConfig {
     }
 
     fn default_to(&mut self, parent: &SourceConfig) {
+        // Before this config takes anything from a less specific one, the
+        // origin it sets with the deprecated key becomes its
+        // `static_analysis_config.schema_origin`. So the most specific layer
+        // that sets an origin wins, whichever key it and the others use.
+        self.adopt_deprecated_schema_origin();
         self.default_to_fields(parent);
     }
 
@@ -638,12 +663,46 @@ impl ResolvableConfig<SourceConfig> for SourceConfig {
     // are per-table, authored as top-level `SourceProperties`/`Tables` keys in schema.yml
     // (`resolve_sources.rs`), not through this project-config pipeline. Canonicalized there
     // instead of here.
-    fn canonicalize_adapter_aliases(&mut self, _default_adapter: AdapterType) {}
+    fn canonicalize_adapter_aliases(&mut self, _alias_adapter: AdapterType) {}
 }
 
 impl ConfigKeys for SourceConfig {
     // The default implementation from the trait will handle
     // extracting field names via serialization automatically
+}
+
+impl SourceConfig {
+    /// Copies the deprecated `schema_origin` key into
+    /// `static_analysis_config.schema_origin` when that key sets no origin.
+    ///
+    /// A source has two keys for its origin. Every reader uses
+    /// `static_analysis_config`, as for the other node types.
+    ///
+    /// One config block must not set both keys: resolving the sources of a
+    /// project rejects such a block before it is merged. A config that gets
+    /// here with both keeps `static_analysis_config`.
+    fn adopt_deprecated_schema_origin(&mut self) {
+        let Some(origin) = self.schema_origin else {
+            return;
+        };
+        let config = self.static_analysis_config.get_or_insert_default();
+        if config.schema_origin.is_none() {
+            config.schema_origin = Some(Spanned::new(origin));
+        }
+    }
+
+    /// The origin of the source: the one in `static_analysis_config`, else
+    /// the deprecated `schema_origin` key, else `remote`.
+    ///
+    /// The deprecated key is read here for a config that did not go through
+    /// the merge, for example one from a manifest that an older version wrote.
+    pub fn resolved_schema_origin(&self) -> SchemaOrigin {
+        self.static_analysis_config
+            .as_ref()
+            .and_then(StaticAnalysisConfig::schema_origin)
+            .or(self.schema_origin)
+            .unwrap_or_default()
+    }
 }
 
 impl crate::schemas::project::configs::warehouse_scope::WarehouseConfigResource for SourceConfig {
@@ -653,7 +712,156 @@ impl crate::schemas::project::configs::warehouse_scope::WarehouseConfigResource 
 #[cfg(test)]
 mod tests {
     use super::SourceConfig;
+    use crate::schemas::common::{SchemaOrigin, StaticAnalysisConfig};
+    use crate::schemas::project::ResolvableConfig;
+    use crate::schemas::project::configs::warehouse_config_test_support::{
+        assert_warehouse_config_allocates_only_when_set, typed_from_yaml,
+    };
+    use dbt_common::io_args::StaticAnalysisKind;
     use dbt_common::serde_utils::Omissible;
+    use dbt_yaml::Spanned;
+
+    /// A layer that sets the origin with the deprecated `schema_origin` key.
+    fn with_deprecated_key(origin: SchemaOrigin) -> SourceConfig {
+        SourceConfig {
+            schema_origin: Some(origin),
+            ..Default::default()
+        }
+    }
+
+    /// A layer that sets the origin in `static_analysis_config`.
+    fn with_static_analysis_config(origin: SchemaOrigin) -> SourceConfig {
+        SourceConfig {
+            static_analysis_config: Some(StaticAnalysisConfig {
+                schema_origin: Some(Spanned::new(origin)),
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// `layers` from the most specific to the least, merged and resolved as
+    /// the config resolver does it.
+    fn merged(layers: Vec<SourceConfig>) -> SourceConfig {
+        let mut layers = layers.into_iter();
+        let mut config = layers.next().expect("at least one layer");
+        for parent in layers {
+            config.default_to(&parent);
+        }
+        config.apply_resolve_defaults((StaticAnalysisKind::Baseline, None));
+        config
+    }
+
+    /// The origin that every reader uses: the one in `static_analysis_config`.
+    fn origin_of(config: &SourceConfig) -> Option<SchemaOrigin> {
+        config
+            .static_analysis_config
+            .as_ref()
+            .and_then(StaticAnalysisConfig::schema_origin)
+    }
+
+    #[test]
+    fn a_source_that_sets_no_origin_gains_neither_key() {
+        let config = merged(vec![SourceConfig::default(), SourceConfig::default()]);
+        assert_eq!(config.schema_origin, None);
+        assert_eq!(config.static_analysis_config, None);
+        assert_eq!(config.resolved_schema_origin(), SchemaOrigin::Remote);
+        assert_eq!(config.finalize().schema_origin, SchemaOrigin::Remote);
+    }
+
+    #[test]
+    fn either_key_sets_the_schema_origin() {
+        use SchemaOrigin::Local;
+        for layer in [with_deprecated_key, with_static_analysis_config] {
+            // As the only layer, and as the least specific of two.
+            for layers in [
+                vec![layer(Local)],
+                vec![SourceConfig::default(), layer(Local)],
+            ] {
+                let config = merged(layers);
+                assert_eq!(origin_of(&config), Some(Local));
+                assert_eq!(config.finalize().schema_origin, Local);
+            }
+        }
+    }
+
+    /// The most specific layer that sets an origin wins, whichever key it and
+    /// the less specific layers use.
+    #[test]
+    fn the_most_specific_layer_wins_with_either_key() {
+        use SchemaOrigin::{Local, Remote};
+        type Layer = fn(SchemaOrigin) -> SourceConfig;
+        let keys: [Layer; 2] = [with_deprecated_key, with_static_analysis_config];
+        for table in keys {
+            for source in keys {
+                assert_eq!(
+                    origin_of(&merged(vec![table(Remote), source(Local)])),
+                    Some(Remote)
+                );
+                assert_eq!(
+                    origin_of(&merged(vec![table(Local), source(Remote)])),
+                    Some(Local)
+                );
+                for project in keys {
+                    // A layer that sets neither key lets the next one through.
+                    assert_eq!(
+                        origin_of(&merged(vec![
+                            SourceConfig::default(),
+                            source(Local),
+                            project(Remote),
+                        ])),
+                        Some(Local)
+                    );
+                    assert_eq!(
+                        origin_of(&merged(vec![
+                            table(Remote),
+                            SourceConfig::default(),
+                            project(Local),
+                        ])),
+                        Some(Remote)
+                    );
+                }
+            }
+        }
+    }
+
+    /// The merge keeps `static_analysis_config` for a layer with both keys.
+    /// A project cannot have such a layer: resolving its sources rejects it.
+    #[test]
+    fn static_analysis_config_wins_over_the_deprecated_key_in_one_layer() {
+        use SchemaOrigin::{Local, Remote};
+        let both = SourceConfig {
+            schema_origin: Some(Local),
+            ..with_static_analysis_config(Remote)
+        };
+        let config = merged(vec![both]);
+        assert_eq!(origin_of(&config), Some(Remote));
+        assert_eq!(config.finalize().schema_origin, Remote);
+    }
+
+    /// Before `finalize`, the deprecated key is set only where a layer wrote
+    /// it. The warning and the usage probe both read that.
+    #[test]
+    fn the_deprecated_key_is_set_only_where_a_layer_wrote_it() {
+        use SchemaOrigin::Local;
+        let new_key_only = merged(vec![
+            SourceConfig::default(),
+            with_static_analysis_config(Local),
+        ]);
+        assert_eq!(new_key_only.schema_origin, None);
+        // The resolved config says the origin all the same.
+        assert_eq!(new_key_only.finalize().schema_origin, Local);
+
+        let old_key = merged(vec![SourceConfig::default(), with_deprecated_key(Local)]);
+        assert_eq!(old_key.schema_origin, Some(Local));
+    }
+
+    /// A config that did not go through the merge, as in a manifest that an
+    /// older version wrote, has only the deprecated key.
+    #[test]
+    fn a_config_with_only_the_deprecated_key_resolves_to_it() {
+        let config = with_deprecated_key(SchemaOrigin::Local);
+        assert_eq!(config.resolved_schema_origin(), SchemaOrigin::Local);
+    }
 
     #[test]
     fn test_source_config_freshness_loaded_at_field_parses() {
@@ -694,6 +902,109 @@ __warehouse_specific_config__: {}
         assert_eq!(
             freshness.loaded_at_query.as_deref(),
             Some("select max(loaded_at) from {{ source('raw', 'events') }}")
+        );
+    }
+
+    #[test]
+    fn source_config_adapter_parses_and_is_not_serialized() {
+        use super::ProjectSourceConfig;
+        use dbt_adapter_core::AdapterType;
+
+        let project_config: ProjectSourceConfig = dbt_yaml::from_str(
+            r#"
++adapter: bigquery
+__additional_properties__: {}
+"#,
+        )
+        .unwrap();
+        assert_eq!(project_config.adapter, Some(AdapterType::Bigquery));
+        let from_project: SourceConfig = project_config.into();
+        assert_eq!(from_project.adapter, Some(AdapterType::Bigquery));
+
+        let config: SourceConfig = dbt_yaml::from_str(
+            r#"
+adapter: databricks
+__warehouse_specific_config__: {}
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.adapter, Some(AdapterType::Databricks));
+
+        let err = dbt_yaml::from_str::<ProjectSourceConfig>(
+            r#"
++adapter: compute
+__additional_properties__: {}
+"#,
+        )
+        .expect_err("`compute` is not an adapter type");
+        assert!(format!("{err}").contains("compute"), "{err}");
+
+        // `ManifestSource.config` is this struct, and the manifest has no `config.adapter`.
+        let json = serde_json::to_value(&config).unwrap();
+        assert!(json.get("adapter").is_none(), "{json}");
+    }
+
+    #[test]
+    fn test_source_warehouse_config_allocates_only_when_set() {
+        assert_warehouse_config_allocates_only_when_set::<SourceConfig>(
+            "enabled: true\n",
+            |config| &config.__warehouse_specific_config__,
+        );
+    }
+
+    #[test]
+    fn test_source_allocated_default_warehouse_config_matches_unallocated() {
+        let (config, _) = typed_from_yaml::<SourceConfig>("enabled: true\n", false);
+        let mut allocated = config.clone();
+        allocated.__warehouse_specific_config__.catalog_name = None;
+        assert!(allocated.__warehouse_specific_config__.get().is_some());
+        assert_eq!(allocated, config);
+        assert_eq!(format!("{allocated:?}"), format!("{config:?}"));
+        assert_eq!(
+            dbt_yaml::to_value(&allocated).unwrap(),
+            dbt_yaml::to_value(&config).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_source_warehouse_config_default_to() {
+        use super::ProjectSourceConfig;
+        use crate::schemas::project::ResolvableConfig;
+        use crate::schemas::serde::StringOrInteger;
+
+        let (parent, _) =
+            typed_from_yaml::<SourceConfig>("catalog_name: cat\nhours_to_expiration: 5\n", false);
+
+        let mut child = SourceConfig::default();
+        child.default_to(&parent);
+        assert_eq!(child, parent);
+
+        // An explicit null still clears the inherited value.
+        let (mut child, _) = typed_from_yaml::<SourceConfig>("hours_to_expiration: null\n", false);
+        child.default_to(&parent);
+        let warehouse_specific = &child.__warehouse_specific_config__;
+        assert_eq!(warehouse_specific.catalog_name.as_deref(), Some("cat"));
+        assert_eq!(
+            warehouse_specific.hours_to_expiration,
+            Omissible::Present(None)
+        );
+
+        let mut child = parent.clone();
+        child.default_to(&SourceConfig::default());
+        assert_eq!(child, parent);
+        assert_eq!(
+            child.__warehouse_specific_config__.hours_to_expiration,
+            Omissible::Present(Some(StringOrInteger::Integer(5)))
+        );
+
+        let mut child = SourceConfig::default();
+        child.default_to(&SourceConfig::default());
+        assert!(child.__warehouse_specific_config__.get().is_none());
+
+        let round_tripped: SourceConfig = ProjectSourceConfig::from(parent.clone()).into();
+        assert_eq!(
+            round_tripped.__warehouse_specific_config__,
+            parent.__warehouse_specific_config__
         );
     }
 }

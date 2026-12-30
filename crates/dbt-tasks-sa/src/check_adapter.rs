@@ -24,6 +24,7 @@
 //! (`guard.persist = adapter_type != AdapterType::DuckDB`); and vanilla DuckDB reads parquet, which
 //! matters because the whole point of the extended driver is its extra extensions.
 
+use dbt_index_core::info_schema::injected::{self, ResolvedInjectedTable};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -31,6 +32,7 @@ use std::sync::Arc;
 use arrow::record_batch::RecordBatch;
 use dbt_adapter::adapter::Adapter;
 use dbt_adapter::adapter::adapter_factory::{AdapterFactory, DefaultAdapterFactory};
+use dbt_adapter::config::AdapterConfig;
 use dbt_adapter::sql_types::DefaultTypeOpsFactory;
 use dbt_adapter_core::AdapterType;
 use dbt_common::cancellation::CancellationToken;
@@ -62,7 +64,7 @@ pub fn in_memory_duckdb_adapter(
     let adapter = DefaultAdapterFactory
         .create_adapter(
             AdapterType::DuckDB,
-            config,
+            AdapterConfig::new(config),
             Arc::new(DefaultTypeOpsFactory),
             None,
             BTreeMap::new(),
@@ -208,15 +210,24 @@ pub fn open_metadata_adapter(
 /// Wider than [`open_metadata_adapter`] on purpose: `--info` reports what the last command
 /// wrote, including the runtime tables, while a check runs before any of that exists and would
 /// read an empty table as a pass.
+///
+/// `tables` are the injected tables: the ones that are on get a view too. `dbt show --info`
+/// gives the ones that a feature has written rows for.
 pub fn open_epoch_adapter(
     metadata_dir: &Path,
+    tables: &[ResolvedInjectedTable<'_>],
     token: CancellationToken,
 ) -> Result<Arc<Adapter>, String> {
     open_epoch_views(
         metadata_dir,
         token,
         "information schema views",
-        dbt_index_core::info_schema::epoch_views::generate_queryable,
+        |metadata_dir| {
+            let mut statements =
+                dbt_index_core::info_schema::epoch_views::generate_queryable(metadata_dir)?;
+            statements.extend(injected::views(tables, metadata_dir)?);
+            Ok(statements)
+        },
     )
 }
 
@@ -286,6 +297,7 @@ pub fn query_index(adapter: &Adapter, sql: &str) -> Result<Vec<RecordBatch>, Str
 #[cfg(test)]
 mod tests {
     use dbt_adapter::adapter::adapter_factory::{AdapterFactory, DefaultAdapterFactory};
+    use dbt_adapter::config::AdapterConfig;
     use dbt_adapter::sql_types::DefaultTypeOpsFactory;
     use dbt_adapter_core::AdapterType;
     use dbt_common::cancellation::never_cancels;
@@ -307,7 +319,7 @@ mod tests {
         DefaultAdapterFactory
             .create_adapter(
                 AdapterType::DuckDB,
-                config,
+                AdapterConfig::new(config),
                 Arc::new(DefaultTypeOpsFactory),
                 None,
                 BTreeMap::new(),

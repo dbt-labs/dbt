@@ -35,3 +35,39 @@ fn new_from_io_args_leaves_file_log_format_unset_when_not_given() {
     // `None` means "fall back to log_format", resolved later in `build_layers`.
     assert_eq!(config.file_log_format, None);
 }
+
+#[test]
+fn only_a_command_that_runs_nodes_sends_usage_stats() {
+    let sends = |command, send_anonymous_usage_stats| {
+        let io_args = IoArgs {
+            send_anonymous_usage_stats,
+            ..Default::default()
+        };
+        FsTraceConfigBuilder::from_io_args("dbt-test", DBT_BRAND_NAME, &io_args)
+            .with_command(command)
+            .build()
+            .sends_usage_stats()
+    };
+
+    for command in [
+        FsCommand::Run,
+        FsCommand::Test,
+        FsCommand::Build,
+        FsCommand::Seed,
+        FsCommand::Snapshot,
+        FsCommand::Retry,
+    ] {
+        assert!(sends(command, true), "{command:?}");
+        assert!(!sends(command, false), "{command:?} opted out");
+    }
+    // `show` and `clone` have Run phase tasks too.
+    for command in [
+        FsCommand::Compile,
+        FsCommand::Show,
+        FsCommand::Clone,
+        FsCommand::Parse,
+        FsCommand::Unset,
+    ] {
+        assert!(!sends(command, true), "{command:?}");
+    }
+}

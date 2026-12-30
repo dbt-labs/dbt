@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock};
 
 use minijinja::Environment;
 use minijinja::listener::RenderingEventListener;
@@ -235,6 +235,12 @@ fn resolve_profile(
     target_override: Option<&str>,
     mode: ResolutionMode,
 ) -> Result<ResolvedProfile> {
+    let doc = load_profiles_document(profile_path)?;
+    resolve_document(penv, doc, profile_path, profile_name, target_override, mode)
+}
+
+/// Read and parse a `profiles.yml`, with YAML anchors and merge keys resolved.
+pub fn load_profiles_document(profile_path: &Path) -> Result<dbt_yaml::Value> {
     let raw_yaml = std::fs::read_to_string(profile_path)?;
     let sanitized = sanitize_yml(&raw_yaml);
     let mut doc: dbt_yaml::Value =
@@ -246,7 +252,38 @@ fn resolve_profile(
         path: profile_path.to_path_buf(),
         source: e,
     })?;
+    Ok(doc)
+}
 
+/// Resolve a profile from an already-parsed `profiles.yml` document.
+///
+/// `profile_path` is only recorded on the result and used in error messages; it
+/// need not exist, so a caller may pass a synthesized document.
+pub fn resolve_document_with_env(
+    penv: &ProfileEnvironment,
+    doc: dbt_yaml::Value,
+    profile_path: &Path,
+    profile_name: &str,
+    target_override: Option<&str>,
+) -> Result<ResolvedProfile> {
+    resolve_document(
+        penv,
+        doc,
+        profile_path,
+        profile_name,
+        target_override,
+        ResolutionMode::Credentials,
+    )
+}
+
+fn resolve_document(
+    penv: &ProfileEnvironment,
+    doc: dbt_yaml::Value,
+    profile_path: &Path,
+    profile_name: &str,
+    target_override: Option<&str>,
+    mode: ResolutionMode,
+) -> Result<ResolvedProfile> {
     // dbt-core allows a top-level `config` key (for `send_anonymous_usage_stats`).
     // We reject it to match DbtProfilesIntermediate validation in dbt-schemas.
     if doc.get("config").is_some() {
@@ -355,6 +392,14 @@ pub fn find_profiles_path(profiles_dir: Option<&Path>) -> Result<PathBuf> {
     })
 }
 
+/// The target named explicitly: the `--target` override, else a non-empty
+/// `DBT_TARGET`. `None` when neither is given.
+pub fn explicit_target(target_override: Option<&str>, penv: &ProfileEnvironment) -> Option<String> {
+    target_override
+        .map(str::to_owned)
+        .or_else(|| lookup_env(&penv.env_overrides, "DBT_TARGET").filter(|s| !s.is_empty()))
+}
+
 /// Resolve the target name from overrides, `DBT_TARGET`, or the profile's
 /// `target:` field (which may itself contain Jinja).
 pub fn resolve_target(
@@ -362,11 +407,7 @@ pub fn resolve_target(
     profile_val: &dbt_yaml::Value,
     penv: &ProfileEnvironment,
 ) -> Result<String> {
-    if let Some(t) = target_override {
-        return Ok(t.to_owned());
-    }
-
-    if let Some(t) = lookup_env(&penv.env_overrides, "DBT_TARGET").filter(|s| !s.is_empty()) {
+    if let Some(t) = explicit_target(target_override, penv) {
         return Ok(t);
     }
 
@@ -456,6 +497,11 @@ fn render_value_recursive<S: Serialize>(
                         dbt_yaml::Value::String(_, _) => {
                             Ok(dbt_yaml::Value::String(resolved, span.clone()))
                         }
+                        // `#foo` (a comment) and `~` parse to null; keep the text. Empty
+                        // output stays null.
+                        dbt_yaml::Value::Null(_) if !resolved.trim().is_empty() => {
+                            Ok(dbt_yaml::Value::String(resolved, span.clone()))
+                        }
                         _ => Ok(parsed),
                     },
                     Err(_) => Ok(dbt_yaml::Value::String(resolved, span.clone())),
@@ -524,14 +570,15 @@ fn render_secrets(s: &str, overrides: &BTreeMap<String, String>) -> Result<Strin
         return Ok(s.to_owned());
     }
 
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let pattern = SECRET_PLACEHOLDER
-        .replace("{}", &format!("({SECRET_ENV_VAR_PREFIX}.*?)"))
-        .replace("$", r"\$");
-    let re = RE.get_or_init(|| Regex::new(&pattern).expect("valid secret placeholder regex"));
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        let pattern = SECRET_PLACEHOLDER
+            .replace("{}", &format!("({SECRET_ENV_VAR_PREFIX}.*?)"))
+            .replace("$", r"\$");
+        Regex::new(&pattern).expect("valid secret placeholder regex")
+    });
 
     let mut result = s.to_owned();
-    for caps in re.captures_iter(s) {
+    for caps in RE.captures_iter(s) {
         let var_name = &caps[1];
         let full_match = &caps[0];
         match lookup_env(overrides, var_name) {
@@ -598,16 +645,32 @@ fn yaml_value_to_json(v: &dbt_yaml::Value) -> serde_json::Value {
             serde_json::Value::Object(obj)
         }
         dbt_yaml::Value::Tagged(tagged, _) => yaml_value_to_json(&tagged.value),
-        dbt_yaml::Value::Timestamp(timestamp, _) => {
-            serde_json::Value::String(timestamp.to_string())
-        }
     }
 }
 
 #[cfg(test)]
 mod scoped_env_tests {
-    use super::scoped_env_value;
+    use super::{ProfileEnvironment, explicit_target, scoped_env_value};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn explicit_target_reads_dbt_target_from_env_overrides() {
+        let penv = ProfileEnvironment::with_env_overrides(
+            BTreeMap::new(),
+            BTreeMap::from([("DBT_TARGET".into(), "prod".into())]),
+        );
+        assert_eq!(explicit_target(None, &penv).as_deref(), Some("prod"));
+        assert_eq!(explicit_target(Some("cli"), &penv).as_deref(), Some("cli"));
+    }
+
+    #[test]
+    fn explicit_target_ignores_an_empty_dbt_target() {
+        let penv = ProfileEnvironment::with_env_overrides(
+            BTreeMap::new(),
+            BTreeMap::from([("DBT_TARGET".into(), "".into())]),
+        );
+        assert_eq!(explicit_target(None, &penv), None);
+    }
 
     #[test]
     fn windows_scoped_environment_uses_case_insensitive_keys() {

@@ -1,10 +1,21 @@
 use crate::schemas::manifest::common::DbtOwner;
-use crate::schemas::nodes::ExposureType;
 use dbt_yaml::{DbtSchema, Spanned};
 use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
 
 use crate::schemas::project::ExposureConfig;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq, DbtSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ExposureType {
+    #[default]
+    Dashboard,
+    Notebook,
+    Analysis,
+    #[serde(rename = "ml")]
+    ML,
+    Application,
+}
 
 #[skip_serializing_none]
 #[derive(Deserialize, Serialize, Debug, Clone, DbtSchema)]

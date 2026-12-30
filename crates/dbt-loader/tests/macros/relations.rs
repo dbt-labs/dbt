@@ -4,10 +4,10 @@ use dbt_adapter::catalog_relation::CatalogRelation;
 use dbt_adapter::relation::RelationObject;
 use dbt_adapter::relation::databricks::typed_constraint::TypedConstraint;
 use dbt_adapter_core::AdapterType;
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::dbt_catalogs::CatalogType;
 use dbt_schemas::schemas::project::{ModelConfig, ProjectModelConfig};
 use dbt_schemas::schemas::relations::base::TableFormat;
+use dbt_schemas_core::dbt_types::RelationType;
 use indexmap::IndexMap;
 use minijinja::Value;
 
@@ -467,6 +467,7 @@ __additional_properties__: {}
         let model_config: ModelConfig = project_config.into();
         let tblproperties = model_config
             .__warehouse_specific_config__
+            .into_inner()
             .tblproperties
             .expect("tblproperties should be present");
         let config = IndexMap::from([(
@@ -626,6 +627,22 @@ __additional_properties__: {}
     }
 
     #[test]
+    fn optimize_macro_skips_auto_liquid_clustering() {
+        for skip_optimize in [None, Some(false)] {
+            let mut config =
+                BTreeMap::from([("auto_liquid_cluster".to_string(), Value::from(true))]);
+            if let Some(skip_optimize) = skip_optimize {
+                config.insert("skip_optimize".to_string(), Value::from(skip_optimize));
+            }
+            let rendered = render_optimize(config, BTreeMap::new());
+            assert!(
+                rendered.trim().is_empty(),
+                "automatic clustering alone must not submit OPTIMIZE, got: {rendered:?}"
+            );
+        }
+    }
+
+    #[test]
     fn optimize_macro_skips_configured_clustering() {
         for (cluster_key, cluster_value) in [
             ("zorder", Value::from("id")),
@@ -670,6 +687,32 @@ __additional_properties__: {}
             rendered.to_lowercase().contains("optimize"),
             "false skip_optimize must preserve optimize, got: {rendered:?}"
         );
+
+        assert!(rendered.contains("zorder by (id)"));
+
+        for (config, expected_clause) in [
+            (
+                BTreeMap::from([(
+                    "zorder".to_string(),
+                    Value::from_serialize(vec!["id", "label"]),
+                )]),
+                "zorderby(id,label)",
+            ),
+            (
+                BTreeMap::from([(
+                    "liquid_clustered_by".to_string(),
+                    Value::from_serialize(vec!["id"]),
+                )]),
+                "optimize",
+            ),
+        ] {
+            let rendered = render_optimize(config, BTreeMap::new());
+            let compact = rendered.split_whitespace().collect::<String>();
+            assert!(
+                compact.contains(expected_clause),
+                "explicit clustering must preserve {expected_clause}, got: {rendered:?}"
+            );
+        }
 
         for variable in ["DATABRICKS_SKIP_OPTIMIZE", "databricks_skip_optimize"] {
             let rendered = render_optimize(

@@ -12,7 +12,7 @@
 //! Stable service DTO construction lives in `dbt-state::request_builder`.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -24,39 +24,44 @@ use crate::context::TaskRunnerCtx;
 use crate::task::{TaskResult, run_blocking_task_operation};
 use dbt_adapter::AdapterResult;
 use dbt_adapter::cache::hydrate_relation_cache_if_not_already_cached;
-use dbt_adapter::errors::{AdapterError, AdapterErrorKind, Cancellable, into_fs_error};
+use dbt_adapter::load_store::ResultStore;
 use dbt_adapter::metadata::{
     FreshnessOverride, MetadataAdapter, MetadataFreshness, MetadataQueryOptions,
 };
-use dbt_adapter::record_batch::RecordBatchExt;
 use dbt_adapter::relation::{RelationObject, create_relation, create_relation_from_node};
 use dbt_adapter::sql_types::TypeOps;
 use dbt_adapter_core::AdapterType;
+use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind, Cancellable, into_fs_error};
+use dbt_adapter_engine::record_batch::RecordBatchExt;
 use dbt_adbc::QueryCtx;
 use dbt_common::adapter::dialect_of;
 use dbt_common::cancellation::CancellationToken;
 use dbt_common::io_args::RunCacheMode;
-use dbt_common::sources_extractor::SourcesExtractor;
+use dbt_common::sources_extractor::{ExtractedUpstreams, SourcesExtractor};
 use dbt_common::stats::NodeStatus;
 use dbt_common::tracing::dbt_emit::{
-    emit_debug_log_message, emit_trace_log_message, emit_warn_log_message,
+    emit_debug_log_message, emit_info_log_message, emit_trace_log_message, emit_warn_log_message,
 };
 use dbt_common::tracing::span_info::find_and_update_span_attrs;
 use dbt_common::{ErrorCode, FsError, FsResult, fs_err};
 use dbt_frontend_common::ident::FullyQualifiedName;
 use dbt_frontend_common::named_reference::NamedReference;
+use dbt_frontend_common::table_functions::TableFunctionReference;
 use dbt_jinja_utils::jinja_environment::JinjaEnv;
-use dbt_schemas::dbt_types::RelationType;
+use dbt_jinja_utils::phases::run::build_run_node_context;
 use dbt_schemas::materialization_resolver::MaterializationResolver;
 use dbt_schemas::schemas::common::{DbtMaterialization, ModelFreshnessRules, ResolvedQuoting};
 use dbt_schemas::schemas::macros::DbtMacro;
 use dbt_schemas::schemas::profiles::DbConfig;
-use dbt_schemas::schemas::properties::ModelState;
+use dbt_schemas::schemas::properties::{ModelState, SeedState};
 use dbt_schemas::schemas::relations::base::BaseRelation;
+use dbt_schemas::schemas::serde::OmissibleGrantConfig;
 use dbt_schemas::schemas::{
     DbtModel, DbtSeed, DbtSnapshot, DbtSource, DbtTest, FreshnessNodeRef, InternalDbtNode,
     InternalDbtNodeAttributes,
 };
+use dbt_schemas_core::dbt_types::RelationType;
+use dbt_state::column_aware::apply_dependency_kinds;
 use dbt_state::explain::{
     StateExplainExecutionConfirmed, StateExplainLogRecord, StateExplainNode, StateExplainNodeInfo,
     append_state_explain_log_record,
@@ -69,7 +74,8 @@ use dbt_state::proto::query_cache::{
     ClientTelemetryEvent, ConfirmExecutionRequest, ExplainedDecision, NodeFuncMapping,
     QueryDependency, RecordExecutionsRequest, SkipExecutionResponse, Struct,
     SubmitEnrichedSqlRequest, SubmitSqlResponse, SubmitValuesRequest, TableModifiedInfo, Value,
-    submit_sql_response, submit_sql_speculative_response, value::Kind,
+    submit_sql_response, submit_sql_speculative_response, table_modified_info::DependencyKind,
+    value::Kind,
 };
 use dbt_state::request_builder::{
     ExecutionOutcomeInput, SessionEndResult, enriched_sql_prepared_event, session_end_event,
@@ -77,8 +83,14 @@ use dbt_state::request_builder::{
     values_execution_record_from_submit_request,
 };
 use dbt_state::service_client::RunCacheServiceError;
-use dbt_telemetry::{NodeEvaluated, NodeType};
+use dbt_state::stage::{StageDependency, stage_dependencies};
+use dbt_state::table_function::resolve_table_functions;
+use dbt_telemetry::{ExecutionPhase, NodeEvaluated, NodeType};
 
+use crate::run_cache::column_aware::{
+    ColumnAwareFields, collect_column_aware_fields, dependency_kinds_by_fqn,
+};
+use crate::run_cache::run_cache_on_run_end;
 use crate::run_cache::run_cache_request::{
     DbtProjectInfo, SeedRunCacheRequestContext, SqlRunCacheRequestContext, build_model_sql_request,
     build_seed_values_request, build_snapshot_sql_request, build_test_sql_request,
@@ -120,6 +132,10 @@ pub enum RunCacheServiceDecision {
         /// `ReusedNoChanges` status with a test-shaped status and a
         /// NO-OP-marked stat.
         cached_test_result: Option<CachedTestExecutionResult>,
+        /// Service execution id of the reused record; `None` when the server
+        /// omitted it (older servers), which disables post-hook metadata
+        /// refresh.
+        execution_id: Option<String>,
     },
     Disabled,
 }
@@ -213,13 +229,15 @@ impl PartialEq for RunCacheServiceDecision {
                     status: s1,
                     sao_stored_hash: h1,
                     cached_test_result: r1,
+                    execution_id: e1,
                 },
                 RunCacheServiceDecision::Skip {
                     status: s2,
                     sao_stored_hash: h2,
                     cached_test_result: r2,
+                    execution_id: e2,
                 },
-            ) => s1 == s2 && h1 == h2 && r1 == r2,
+            ) => s1 == s2 && h1 == h2 && r1 == r2 && e1 == e2,
             (RunCacheServiceDecision::Disabled, RunCacheServiceDecision::Disabled) => true,
             _ => false,
         }
@@ -241,8 +259,10 @@ impl std::fmt::Debug for RunCacheServiceDecision {
                 status,
                 sao_stored_hash,
                 cached_test_result,
+                execution_id,
             } => f
                 .debug_struct("RunCacheServiceDecision::Skip")
+                .field("execution_id", execution_id)
                 .field("status", status)
                 .field("sao_stored_hash", sao_stored_hash)
                 .field("cached_test_result", cached_test_result)
@@ -540,7 +560,8 @@ pub fn replay_dev_clone_decision(node_id: &str) -> Option<RunCacheCloneDecision>
 /// Deferred view models are not inserted — they are resolved via the
 /// remote fetch performed by [`run_cache_service_before_run`].
 /// Non-view materializations are no-ops (their compiled SQL is not
-/// view DDL).
+/// view DDL). Redshift views are no-ops too: their definition is read from
+/// the warehouse.
 pub fn insert_compiled_view_definition(
     ctx: &TaskRunnerCtx,
     node: &dyn InternalDbtNodeAttributes,
@@ -564,6 +585,15 @@ pub fn insert_compiled_view_definition(
     }
 
     let adapter_type = node.node_adapter();
+    // Redshift resolves the view body at `CREATE VIEW` and stores the resolved
+    // form: `select id from "db"."s"."t"` reads back as `SELECT t.id FROM s.t;`.
+    // A run that builds the view would send the compiled SQL, and a run that
+    // does not select the view would send the stored form. The service would
+    // see a changed view definition and rebuild a model behind the view. Every
+    // run reads the definition from the warehouse instead, as v1 does.
+    if adapter_type == AdapterType::Redshift {
+        return;
+    }
     let Ok(relation) = create_relation_from_node(adapter_type, node, None) else {
         return;
     };
@@ -607,7 +637,7 @@ pub fn insert_compiled_view_definition(
             parsed.catalog().name().to_string(),
             parsed.schema().name().to_string(),
         ),
-        Err(_) => (node.database(), node.schema()),
+        Err(_) => (node.database().to_string(), node.schema().to_string()),
     };
     traverser.insert_view_definition(dbt_adapter::metadata::ViewDefinition {
         fqn,
@@ -639,8 +669,8 @@ pub fn insert_compiled_view_definition(
 /// stored and submitted epochs identical and the comparison exact.
 #[derive(Debug)]
 pub struct HeuristicClock {
-    start_instant: Instant,
-    start_ts_ms: i64,
+    pub(crate) start_instant: Instant,
+    pub(crate) start_ts_ms: i64,
 }
 
 impl HeuristicClock {
@@ -743,14 +773,18 @@ async fn check_redshift_case_sensitivity(ctx: &TaskRunnerCtx) -> bool {
 /// Collect every relation and source freshness override needed for the run's
 /// metadata prefetch.
 ///
-/// Returns a map of `semantic_fqn → relation` covering every selected node's
-/// own target relation plus the relations of all their runtime dependencies
-/// (models, snapshots, seeds, sources). Ephemeral and inline models are skipped
-/// because they never submit to the service, as are graph-only nodes with no
-/// warehouse relation (see `has_non_empty_schema`). A second map carries
-/// `FreshnessOverride` entries for sources that declare `loaded_at_query` or
-/// `loaded_at_field`; these are passed through to `freshness_with_overrides`
-/// so the prefetch uses the same freshness strategy as per-node submits.
+/// Returns a map of `semantic_fqn → relation` covering:
+/// - the own target relation of every selected model, snapshot and seed. Other
+///   node types (e.g. data tests, whose audit table only exists with
+///   `store_failures`) are skipped, as are ephemeral and inline models
+/// - the relations of every selected node's runtime dependencies (models,
+///   snapshots, seeds, sources), resolved transitively through ephemeral and
+///   inline models, which have no relation of their own
+/// - for unselected dependencies that static analysis deferred, the deferred
+///   relation in addition to the local one
+///
+/// Graph-only nodes with no warehouse relation are skipped (see
+/// `has_metadata_address`).
 ///
 /// Taking the individual components rather than a `&TaskRunnerCtx` keeps this
 /// function unit-testable without a live adapter.
@@ -759,61 +793,83 @@ fn collect_global_prefetch_relations(
     runnable_set: &BTreeSet<String>,
     runtime_deps: &BTreeMap<String, BTreeSet<String>>,
     nodes: &dbt_schemas::schemas::Nodes,
-) -> (
-    BTreeMap<String, Arc<dyn BaseRelation>>,
-    BTreeMap<String, FreshnessOverride>,
-) {
+    defer_nodes: Option<&dbt_schemas::schemas::Nodes>,
+    deferred_fqns: &BTreeSet<String>,
+) -> BTreeMap<String, Arc<dyn BaseRelation>> {
     let mut relations: BTreeMap<String, Arc<dyn BaseRelation>> = BTreeMap::new();
-    let mut overrides: BTreeMap<String, FreshnessOverride> = BTreeMap::new();
+    let mut add = |node: &dyn InternalDbtNodeAttributes| {
+        let Ok(relation) = create_relation_from_node(adapter_type, node, None) else {
+            return;
+        };
+        if !has_metadata_address(adapter_type, relation.as_ref()) {
+            return;
+        }
+        relations
+            .entry(relation.semantic_fqn())
+            .or_insert_with(|| relation.into());
+    };
 
     for node_id in runnable_set {
         let Some(node) = nodes.get_node(node_id) else {
             continue;
         };
-        if let Some(model) = node.as_any().downcast_ref::<DbtModel>() {
-            if is_no_op_model_materialization(model.materialized()) {
+        let node_any = node.as_any();
+
+        let should_prefetch_target = match node_any.downcast_ref::<DbtModel>() {
+            Some(model) => !is_no_op_model_materialization(model.materialized()),
+            None => node_any.is::<DbtSnapshot>() || node_any.is::<DbtSeed>(),
+        };
+        if should_prefetch_target {
+            add(node);
+        }
+
+        let mut stack: Vec<&str> = runtime_deps
+            .get(node_id)
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        let mut visited: HashSet<&str> = HashSet::new();
+        while let Some(dep_id) = stack.pop() {
+            if !visited.insert(dep_id) {
                 continue;
             }
-        }
-
-        if let Ok(relation) = create_relation_from_node(adapter_type, node, None)
-            && has_metadata_address(adapter_type, relation.as_ref())
-        {
-            let fqn = relation.semantic_fqn();
-            relations.entry(fqn).or_insert_with(|| relation.into());
-        }
-
-        let Some(dep_ids) = runtime_deps.get(node_id) else {
-            continue;
-        };
-        for dep_id in dep_ids {
             let Some(dep_node) = nodes.get_node(dep_id) else {
                 continue;
             };
-            if !dep_node.as_any().is::<DbtModel>()
-                && !dep_node.as_any().is::<DbtSnapshot>()
-                && !dep_node.as_any().is::<DbtSeed>()
-                && !dep_id.starts_with("source.")
+            let dep_any = dep_node.as_any();
+            if let Some(model) = dep_any.downcast_ref::<DbtModel>()
+                && is_no_op_model_materialization(model.materialized())
+            {
+                stack.extend(
+                    model
+                        .__base_attr__
+                        .depends_on
+                        .nodes
+                        .iter()
+                        .map(String::as_str),
+                );
+                continue;
+            }
+            if !dep_any.is::<DbtModel>()
+                && !dep_any.is::<DbtSnapshot>()
+                && !dep_any.is::<DbtSeed>()
+                && !dep_any.is::<DbtSource>()
             {
                 continue;
             }
-            let Ok(relation) = create_relation_from_node(adapter_type, dep_node, None) else {
-                continue;
-            };
-            if !has_metadata_address(adapter_type, relation.as_ref()) {
-                continue;
-            }
-            let fqn = relation.semantic_fqn();
-            if let Some(source) = dep_node.as_any().downcast_ref::<DbtSource>()
-                && let Some(kind) = source_freshness_override(source)
+            add(dep_node);
+            if !runnable_set.contains(dep_id)
+                && let Some(deferred_node) = defer_nodes.and_then(|d| d.get_node(dep_id))
+                && let Ok(relation) = create_relation_from_node(adapter_type, deferred_node, None)
+                && deferred_fqns.contains(&relation.semantic_fqn())
             {
-                overrides.insert(fqn.clone(), kind);
+                add(deferred_node);
             }
-            relations.entry(fqn).or_insert_with(|| relation.into());
         }
     }
 
-    (relations, overrides)
+    relations
 }
 
 /// Render a `Query` override's `loaded_at_query` Jinja so macros / `{{ this }}`
@@ -862,6 +918,17 @@ fn render_freshness_override(
     Ok(FreshnessOverride::Query(rendered))
 }
 
+/// The runnable nodes dbt State makes a decision for: `runnable_set` minus the disabled ones.
+/// A node that still gets a decision never depends on a disabled one.
+pub(crate) fn state_decidable_set(ctx: &TaskRunnerCtx) -> BTreeSet<String> {
+    ctx.inner
+        .runnable_set
+        .iter()
+        .filter(|id| !ctx.inner.run_cache_ctx.state_disabled_by.contains_key(*id))
+        .cloned()
+        .collect()
+}
+
 /// Batch-prefetch `last_modified_epoch` for all selected nodes and their
 /// runtime dependencies, warming `run_cache_metadata` before any per-node
 /// submit fires.
@@ -874,27 +941,20 @@ fn render_freshness_override(
 /// no longer aborts the run. The error is propagated to the caller, which logs
 /// it and lets the per-node paths fall back to their own freshness lookups.
 async fn prefetch_global_last_modified_epochs(ctx: &TaskRunnerCtx) -> FsResult<()> {
-    let (relations, overrides) = collect_global_prefetch_relations(
+    let relations = collect_global_prefetch_relations(
         ctx.default_adapter_type(),
-        &ctx.inner.runnable_set,
+        &state_decidable_set(ctx),
         &ctx.inner.runtime_deps,
         ctx.nodes(),
+        ctx.defer_nodes(),
+        &ctx.inner.run_cache_ctx.run_cache_deferred_fqns,
     );
     if relations.is_empty() {
         return Ok(());
     }
-    let mut rendered_overrides = BTreeMap::new();
-    for (fqn, ovr) in overrides {
-        let ovr = match relations.get(&fqn) {
-            Some(relation) => {
-                render_freshness_override(ovr, relation, ctx.env.as_ref(), &ctx.inner.base_context)?
-            }
-            None => ovr,
-        };
-        rendered_overrides.insert(fqn, ovr);
-    }
+    let overrides = source_freshness_overrides_for(ctx, relations.keys())?;
     let started_at = Instant::now();
-    let result = bulk_prefetch_last_modified_by_schema(ctx, &relations, &rendered_overrides).await;
+    let result = bulk_prefetch_last_modified_by_schema(ctx, &relations, &overrides).await;
     maybe_warn_slow_metadata_prefetch(ctx, started_at.elapsed());
     result
 }
@@ -1082,6 +1142,13 @@ async fn bulk_prefetch_last_modified_by_schema(
             .get(semantic_fqn)
             .map(|m| m.last_altered.timestamp_millis());
         if let Some(guard) = prefetch_guards.get(name) {
+            // Type first: a reader that sees the epoch must also see the type.
+            if let Some(object_type) = freshness
+                .get(semantic_fqn)
+                .and_then(|m| m.object_type.as_ref())
+            {
+                guard.insert_object_type(name, object_type.clone());
+            }
             guard.insert_last_modified_epoch(name, epoch);
         }
     }
@@ -1091,7 +1158,12 @@ async fn bulk_prefetch_last_modified_by_schema(
 
 /// Start-of-run hook. Fires once before any model executes.
 ///
-/// Starts a background task that batch-prefetches `last_modified_epoch` for all
+/// `runs_nodes` is whether the task graph has Run-phase tasks. Only those
+/// tasks submit to the dbt State service. A command without them (for
+/// example `compile` or `show`) uses the service only for auto-deferral, so
+/// this hook then starts the session telemetry and does nothing else.
+///
+/// Otherwise it starts a background task that batch-prefetches `last_modified_epoch` for all
 /// selected nodes and their runtime dependencies into `run_cache_metadata`, so
 /// per-node submits resolve freshness from the in-process cache instead of
 /// issuing individual warehouse queries.
@@ -1114,8 +1186,17 @@ async fn bulk_prefetch_last_modified_by_schema(
 /// plugin's approach), and the traverser's shared cache means each view is
 /// fetched at most once per run. Total IO is identical — only the timing
 /// changes from eager/pre-run to lazy/per-node.
-pub async fn run_cache_service_before_run(ctx: &TaskRunnerCtx) -> AdapterResult<()> {
+pub async fn run_cache_service_before_run(
+    ctx: &TaskRunnerCtx,
+    runs_nodes: bool,
+) -> AdapterResult<()> {
     run_cache_service_start_telemetry(ctx).await;
+
+    // The prefetch, the run-start clock and the Redshift probe only feed
+    // per-node submits. Skip their warehouse queries when no node submits.
+    if !runs_nodes {
+        return Ok(());
+    }
 
     let prefetch = ctx.inner.run_cache_ctx.prefetch.clone();
     prefetch.mark_started();
@@ -1134,6 +1215,9 @@ pub async fn run_cache_service_before_run(ctx: &TaskRunnerCtx) -> AdapterResult<
         prefetch_ctx.inner.run_cache_ctx.prefetch.mark_done();
     });
     prefetch.set_handle(handle).await;
+
+    // Column-aware reuse: start the schema prefetch. A no-op unless a node needs it.
+    super::column_aware::start_prefetch_schemas(ctx).await;
 
     if let Some(clock) = HeuristicClock::bootstrap(ctx).await {
         let _ = ctx.inner.run_cache_ctx.heuristic_clock.set(clock);
@@ -1495,6 +1579,26 @@ pub async fn run_cache_service_before_execution(
         return RunCacheServiceDecision::execute_without_confirmation();
     }
 
+    if let Some(disabled_by) = ctx
+        .inner
+        .run_cache_ctx
+        .state_disabled_by
+        .get(node.unique_id())
+    {
+        let unique_id = node.unique_id();
+        emit_info_log_message(if disabled_by == unique_id {
+            format!(
+                "not submitting {unique_id} for a decision because state is explicitly disabled on this node"
+            )
+        } else {
+            format!(
+                "not submitting {unique_id} for a decision because {disabled_by} has disabled state for this whole subtree"
+            )
+        });
+        write_state_explain_node(ctx, node, None);
+        return RunCacheServiceDecision::execute_and_invalidate_freshness();
+    }
+
     if !should_honor_service_skip(ctx) {
         let result =
             prepare_write_only_execution_record(ctx, node, task_result, microbatch_window).await;
@@ -1556,7 +1660,7 @@ pub async fn run_cache_service_before_execution(
     match result {
         Ok(Some(RunCacheSubmitResult::Outcome(outcome))) => {
             let decision = record_service_decision(
-                node.unique_id().as_str(),
+                node.unique_id(),
                 &outcome.response,
                 outcome.freshness_tolerance_seconds,
                 should_honor_service_skip(ctx),
@@ -1568,7 +1672,7 @@ pub async fn run_cache_service_before_execution(
                 .inner
                 .run_cache_ctx
                 .run_cache_dev_cloned_nodes
-                .contains_sync(node.unique_id().as_str());
+                .contains_sync(node.unique_id());
             let decision = relabel_skip_for_dev_cloned_node(is_dev_cloned, decision);
             let execution_decision_id =
                 state_explain_execution_decision_id(Some(&outcome.response), &decision);
@@ -1637,8 +1741,8 @@ fn write_state_explain_node(
         return;
     };
     let record = StateExplainLogRecord::Node(StateExplainNode {
-        node_unique_id: node.unique_id(),
-        node_name: node.name(),
+        node_unique_id: node.unique_id().to_string(),
+        node_name: node.name().to_string(),
         node_info: state_explain_node_info(ctx, node),
         execution_decision_id,
         execution_id: None,
@@ -1660,7 +1764,7 @@ fn write_state_explain_execution_confirmed(
         return;
     };
     let record = StateExplainLogRecord::ExecutionConfirmed(StateExplainExecutionConfirmed {
-        node_unique_id: node.unique_id(),
+        node_unique_id: node.unique_id().to_string(),
         execution_id,
     });
     if let Err(err) = append_state_explain_log_record(path, &record) {
@@ -1697,7 +1801,7 @@ fn state_explain_node_info(
         .inner
         .run_cache_ctx
         .run_cache_dev_cloned_nodes
-        .read_sync(node.unique_id().as_str(), |_, dev_clone| dev_clone.clone());
+        .read_sync(node.unique_id(), |_, dev_clone| dev_clone.clone());
     node_info.deferrals = state_explain_deferrals(ctx, node);
     node_info
 }
@@ -1890,7 +1994,8 @@ pub async fn confirm_run_cache_service_execution(
                     )
                 });
                 // The response request_id is the execution id, which differs from request_id for clones.
-                write_state_explain_execution_confirmed(ctx, node, response.request_id);
+                run_cache_on_run_end::track_confirmed_execution(ctx, node, &response.execution_id);
+                write_state_explain_execution_confirmed(ctx, node, response.execution_id);
             } else {
                 emit_trace_log_message(|| {
                     format!(
@@ -1945,31 +2050,35 @@ pub async fn record_run_cache_service_execution(
         }
     };
 
-    if let Err(err) = client.record_executions(request).await {
-        let unique_id = node.unique_id();
-        match err {
-            RunCacheServiceError::Disabled => {}
-            err if err.is_transient_transport_rpc() => {
-                emit_trace_log_message(|| {
-                    format!(
-                        "dbt State service record transport failed for node {unique_id}: {err}; command remains successful"
-                    )
-                });
-            }
-            err => {
-                emit_warn_log_message(
-                    ErrorCode::StateServiceWarn,
-                    format!(
-                        "dbt State service record failed for node {unique_id}: {err}; command remains successful"
-                    ),
-                );
+    match client.record_executions(request).await {
+        Err(err) => {
+            let unique_id = node.unique_id();
+            match err {
+                RunCacheServiceError::Disabled => {}
+                err if err.is_transient_transport_rpc() => {
+                    emit_trace_log_message(|| {
+                        format!(
+                            "dbt State service record transport failed for node {unique_id}: {err}; command remains successful"
+                        )
+                    });
+                }
+                err => {
+                    emit_warn_log_message(
+                        ErrorCode::StateServiceWarn,
+                        format!(
+                            "dbt State service record failed for node {unique_id}: {err}; command remains successful"
+                        ),
+                    );
+                }
             }
         }
-    } else {
-        let unique_id = node.unique_id();
-        emit_trace_log_message(|| {
-            format!("dbt State service execution recorded for node {unique_id}")
-        });
+        Ok(response) => {
+            let unique_id = node.unique_id();
+            emit_trace_log_message(|| {
+                format!("dbt State service execution recorded for node {unique_id}")
+            });
+            run_cache_on_run_end::track_recorded_execution(ctx, node, &response);
+        }
     }
 }
 
@@ -1979,6 +2088,32 @@ pub async fn execute_run_cache_service_clone(
     clone: &RunCacheCloneDecision,
     hook_executor: Option<RunCacheReuseHookExecutor>,
     pre_hooks_configured: bool,
+    grants_order: RunCacheCloneGrantsOrder,
+) -> FsResult<NodeStatus, RunCacheCloneError> {
+    execute_clone_with_grants(
+        ctx,
+        node,
+        clone,
+        hook_executor,
+        pre_hooks_configured,
+        grants_order,
+        CloneGrants::for_node,
+    )
+    .await
+}
+
+/// [`execute_run_cache_service_clone`] with the node's grants built by `clone_grants_for`.
+async fn execute_clone_with_grants(
+    ctx: &TaskRunnerCtx,
+    node: &dyn InternalDbtNodeAttributes,
+    clone: &RunCacheCloneDecision,
+    hook_executor: Option<RunCacheReuseHookExecutor>,
+    pre_hooks_configured: bool,
+    grants_order: RunCacheCloneGrantsOrder,
+    clone_grants_for: impl FnOnce(
+        &TaskRunnerCtx,
+        &dyn InternalDbtNodeAttributes,
+    ) -> FsResult<Option<CloneGrants>>,
 ) -> FsResult<NodeStatus, RunCacheCloneError> {
     verify_clone_source_freshness(ctx, node, clone)
         .await
@@ -2003,39 +2138,74 @@ pub async fn execute_run_cache_service_clone(
     ) {
         clone_sqls.insert(0, drop_sql);
     }
-    let node_unique_id = node.unique_id();
+    let node_unique_id = node.unique_id().to_string();
     let node_adapter_type = node.node_adapter();
     let ctx_inner = ctx.clone();
     let target_relation: Arc<dyn BaseRelation> =
         relation_from_rendered_name(node, &clone.clone_target)
             .map_err(RunCacheCloneError::Fatal)?;
     let drop_target_relation = target_relation.clone();
+    let clone_grants = clone_grants_for(ctx, node).map_err(RunCacheCloneError::Recoverable)?;
     let clone_result = run_blocking_task_operation(move || {
         if let Some(hook_executor) = &hook_executor {
             hook_executor(&ctx_inner, RunCacheReuseHookPhase::Pre)
                 .map_err(RunCacheCloneError::Fatal)?;
         }
 
+        // Once pre-hooks have run, falling back to normal execution would run
+        // them twice, so a failure after this point is fatal.
+        let clone_error = |err| {
+            if pre_hooks_configured {
+                RunCacheCloneError::Fatal(err)
+            } else {
+                RunCacheCloneError::Recoverable(err)
+            }
+        };
+
         // Drop any relation currently occupying the clone target before
         // running the clone SQL. `create ... clone` fails when the target
         // already exists as a different relation type (for example a table
         // cloned over a view)
-        drop_clone_target_before_clone(&ctx_inner, drop_target_relation);
+        let existing_relation = drop_clone_target_before_clone(&ctx_inner, drop_target_relation);
 
         execute_clone_sqls_blocking(&ctx_inner, node_adapter_type, &node_unique_id, &clone_sqls)
-            .map_err(|err| {
-                if pre_hooks_configured {
-                    RunCacheCloneError::Fatal(err)
-                } else {
-                    RunCacheCloneError::Recoverable(err)
-                }
-            })?;
+            .map_err(clone_error)?;
 
-        if let Some(hook_executor) = &hook_executor {
-            hook_executor(&ctx_inner, RunCacheReuseHookPhase::Post)
-                .map_err(RunCacheCloneError::Fatal)?;
+        // From here on the target holds the clone. Falling back to normal
+        // execution would rerun the materialization on top of it (an append
+        // incremental would insert its rows again), so every failure is fatal.
+        let run_post_hooks = |phase| match &hook_executor {
+            Some(hook_executor) => hook_executor(&ctx_inner, phase)
+                .map(|_| ())
+                .map_err(RunCacheCloneError::Fatal),
+            None => Ok(()),
+        };
+        let Some(clone_grants) = clone_grants else {
+            return run_post_hooks(RunCacheReuseHookPhase::Post);
+        };
+        // The clone skipped the materialization, which is where dbt applies
+        // grants. Apply them where the node's materialization would.
+        let apply_grants = |commit| {
+            clone_grants
+                .apply(&ctx_inner.env, existing_relation, commit)
+                .map_err(RunCacheCloneError::Fatal)
+        };
+        match grants_order {
+            RunCacheCloneGrantsOrder::BeforePostHooks => {
+                // The post-hook phase commits when the materialization does.
+                apply_grants(hook_executor.is_none())?;
+                run_post_hooks(RunCacheReuseHookPhase::Post)
+            }
+            RunCacheCloneGrantsOrder::AfterPostHooks => {
+                run_post_hooks(RunCacheReuseHookPhase::Post)?;
+                apply_grants(true)
+            }
+            RunCacheCloneGrantsOrder::BetweenPostHookTransactions => {
+                run_post_hooks(RunCacheReuseHookPhase::PostInsideTransaction)?;
+                apply_grants(true)?;
+                run_post_hooks(RunCacheReuseHookPhase::PostOutsideTransaction)
+            }
         }
-        Ok(())
     })
     .await
     .map_err(RunCacheCloneError::Recoverable)?;
@@ -2093,10 +2263,33 @@ pub enum RunCacheCloneError {
 pub enum RunCacheReuseHookPhase {
     Pre,
     Post,
+    /// The post-hooks that run inside the transaction, without the commit
+    /// that follows them.
+    PostInsideTransaction,
+    /// The post-hooks that run after the commit, without the commit itself.
+    PostOutsideTransaction,
+}
+
+/// Where a node's materialization applies grants relative to its post-hooks.
+///
+/// A clone runs both outside the materialization, so it has to reproduce the
+/// order: a post-hook can replace the target and drop the grants, or grant and
+/// revoke privileges that `apply_grants` would then change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunCacheCloneGrantsOrder {
+    /// Grants, then post-hooks, as in the dbt-adapters `incremental`, `seed`
+    /// and `snapshot` materializations.
+    BeforePostHooks,
+    /// Post-hooks, then grants, as in the Snowflake and BigQuery `table` and
+    /// `incremental` materializations.
+    AfterPostHooks,
+    /// Post-hooks inside the transaction, grants, the commit, then post-hooks
+    /// outside the transaction, as in the dbt-adapters `table` materialization.
+    BetweenPostHookTransactions,
 }
 
 pub type RunCacheReuseHookExecutor =
-    Arc<dyn Fn(&TaskRunnerCtx, RunCacheReuseHookPhase) -> FsResult<()> + Send + Sync>;
+    Arc<dyn Fn(&TaskRunnerCtx, RunCacheReuseHookPhase) -> FsResult<Vec<String>> + Send + Sync>;
 
 impl RunCacheCloneError {
     pub fn into_error(self) -> Box<FsError> {
@@ -2267,7 +2460,7 @@ impl RunCachePendingExecutionRecord {
 /// speculative snapshot:
 /// 1. await the global prefetch so the cache is fully warm;
 /// 2. reconstruct a relation for each recorded table name and re-fetch any
-///    epochs still missing from the cache, using the node's source-freshness
+///    epochs still missing from the cache, using the source-freshness
 ///    overrides so sources keep their custom freshness strategy;
 /// 3. re-read the cache per table name, using the resolved entry whenever the
 ///    relation is present — including an explicit resolved-unknown, which clears
@@ -2296,8 +2489,18 @@ async fn finalize_speculative_sql_request(
         }
     }
 
-    let overrides = collect_source_freshness_overrides(ctx, node);
-    prefetch_last_modified_epochs(ctx, &relations, &overrides).await;
+    match source_freshness_overrides_for(ctx, relations.keys()) {
+        Ok(overrides) => prefetch_last_modified_epochs(ctx, &relations, &overrides).await,
+        // Not expected: the speculative build rendered the same overrides.
+        // Skip the refresh, which would otherwise cache the default epoch of a
+        // source that has an override.
+        Err(err) => emit_trace_log_message(|| {
+            format!(
+                "dbt State could not render source freshness overrides for node {}: {err}; skipping the freshness refresh",
+                node.unique_id()
+            )
+        }),
+    }
 
     for table in &mut request.tables {
         // `last_modified_epoch` is `Some(resolved)` when the cache has an entry
@@ -2316,37 +2519,54 @@ async fn finalize_speculative_sql_request(
     request
 }
 
-/// Collect source-freshness overrides for a node's runtime dependencies.
-///
-/// Mirrors the override collection in `collect_table_modified_infos`: sources
-/// declaring `loaded_at_query` or `loaded_at_field` get a `FreshnessOverride`
-/// keyed by the relation's `semantic_fqn` — the key `freshness_with_overrides`
-/// and the miss-refresh planner expect. Query takes precedence over field
-/// (matching the dbt-core plugin); empty strings from the deserializer are
-/// treated as "not set".
-fn collect_source_freshness_overrides(
+/// A source's freshness override (`loaded_at_query` / `loaded_at_field`) and
+/// the source relation its query is rendered against.
+pub struct SourceFreshnessOverride {
+    relation: Arc<dyn BaseRelation>,
+    kind: FreshnessOverride,
+}
+
+/// Freshness overrides of every source in the project, keyed by the source
+/// relation's `semantic_fqn`: the key the metadata cache, the view traversal
+/// and `freshness_with_overrides` use. Covers every source, not only the
+/// direct sources of one node, so an override still applies when its source is
+/// only reached through views. Built once per run.
+fn source_freshness_overrides(ctx: &TaskRunnerCtx) -> &BTreeMap<String, SourceFreshnessOverride> {
+    ctx.inner
+        .run_cache_ctx
+        .source_freshness_overrides
+        .get_or_init(|| {
+            ctx.nodes()
+                .sources
+                .values()
+                .filter_map(|source| {
+                    let kind = source_freshness_override(source)?;
+                    let (fqn, relation) = relation_for_node(source.as_ref()).ok()?;
+                    Some((fqn, SourceFreshnessOverride { relation, kind }))
+                })
+                .collect()
+        })
+}
+
+/// The freshness overrides of the given relations, for those that are a source
+/// with one. A `loaded_at_query` is rendered against its source relation.
+fn source_freshness_overrides_for<'a>(
     ctx: &TaskRunnerCtx,
-    node: &dyn InternalDbtNodeAttributes,
-) -> BTreeMap<String, FreshnessOverride> {
-    let mut overrides: BTreeMap<String, FreshnessOverride> = BTreeMap::new();
-    let Some(deps) = ctx.inner.runtime_deps.get(node.unique_id().as_str()) else {
-        return overrides;
-    };
-    for dep_id in deps {
-        let Some(dep_node) = ctx.nodes().get_node(dep_id) else {
-            continue;
-        };
-        let Some(source) = dep_node.as_any().downcast_ref::<DbtSource>() else {
-            continue;
-        };
-        let Ok((name, _)) = relation_for_node(dep_node) else {
-            continue;
-        };
-        if let Some(kind) = source_freshness_override(source) {
-            overrides.insert(name, kind);
-        }
-    }
-    overrides
+    fqns: impl IntoIterator<Item = &'a String>,
+) -> FsResult<BTreeMap<String, FreshnessOverride>> {
+    let overrides = source_freshness_overrides(ctx);
+    fqns.into_iter()
+        .filter_map(|fqn| overrides.get(fqn).map(|ovr| (fqn, ovr)))
+        .map(|(fqn, ovr)| {
+            let kind = render_freshness_override(
+                ovr.kind.clone(),
+                &ovr.relation,
+                ctx.env.as_ref(),
+                &ctx.inner.base_context,
+            )?;
+            Ok((fqn.clone(), kind))
+        })
+        .collect()
 }
 
 /// The source-freshness override a source declares via `loaded_at_query` /
@@ -2387,6 +2607,10 @@ fn source_freshness_override(source: &DbtSource) -> Option<FreshnessOverride> {
 /// less-than are both fine — equal means nothing changed; less-than covers the
 /// case where the confirmed epoch was a heuristic that landed slightly above the
 /// true `LAST_ALTERED` value.
+///
+/// Skipped when `ignore_external_modifications` resolves to true for the node
+/// (the default): out-of-band changes to the clone source are then accepted and
+/// the clone goes ahead.
 async fn verify_clone_source_freshness(
     ctx: &TaskRunnerCtx,
     node: &dyn InternalDbtNodeAttributes,
@@ -2395,6 +2619,15 @@ async fn verify_clone_source_freshness(
     let Some(required_epoch) = clone.required_source_epoch else {
         return Ok(());
     };
+    let service_ignores_external_modifications = ctx
+        .inner
+        .run_cache_ctx
+        .run_cache_service_config
+        .as_ref()
+        .is_none_or(|config| config.ignore_external_modifications);
+    if resolve_ignore_external_modifications(node, service_ignores_external_modifications) {
+        return Ok(());
+    }
     if clone.clone_source.is_empty() {
         return Err(fs_err!(
             ErrorCode::Generic,
@@ -2425,6 +2658,29 @@ async fn verify_clone_source_freshness(
             clone.clone_source
         )),
     }
+}
+
+/// Whether the clone source no longer exists (e.g. dropped outside dbt while the
+/// state DB still lists it as latest). Any lookup failure counts as "not missing".
+pub async fn clone_source_is_missing(
+    ctx: &TaskRunnerCtx,
+    node: &dyn InternalDbtNodeAttributes,
+    clone: &RunCacheCloneDecision,
+) -> bool {
+    if clone.clone_source.is_empty() {
+        return false;
+    }
+    let Ok(source_relation) = relation_from_rendered_name(node, &clone.clone_source) else {
+        return false;
+    };
+    ctx.inner
+        .run_cache_ctx
+        .run_cache_metadata
+        .remove_last_modified_epoch(&clone.clone_source);
+    matches!(
+        refresh_last_modified_epoch_for_relation(ctx, &clone.clone_source, source_relation).await,
+        Ok(None)
+    )
 }
 
 fn relation_from_rendered_name(
@@ -2468,21 +2724,25 @@ fn relation_from_rendered_name(
 /// Best-effort: if the target is absent, untyped, or the drop fails, this logs
 /// and returns so the clone still runs and the existing recoverable/fatal
 /// handling applies unchanged.
-fn drop_clone_target_before_clone(ctx: &TaskRunnerCtx, target_relation: Arc<dyn BaseRelation>) {
+///
+/// Returns the relation that occupied the target before the clone, whether or
+/// not it was dropped, so grants can be applied as if the target were replaced.
+fn drop_clone_target_before_clone(
+    ctx: &TaskRunnerCtx,
+    target_relation: Arc<dyn BaseRelation>,
+) -> Option<Arc<dyn BaseRelation>> {
     let Ok(adapter) = ctx.adapter_store().get(target_relation.adapter_type()) else {
-        return;
+        return None;
     };
 
-    let jinja_state = ctx
-        .env
-        .new_state_with_context(ctx.inner.base_context.clone());
+    let jinja_state = ctx.env.new_state_with_context(ctx.base_context_overlay());
 
     let (Some(database), Some(schema), Some(identifier)) = (
         target_relation.database(),
         target_relation.schema(),
         target_relation.identifier(),
     ) else {
-        return;
+        return None;
     };
 
     let maybe_existing = match adapter.get_relation(
@@ -2501,22 +2761,20 @@ fn drop_clone_target_before_clone(ctx: &TaskRunnerCtx, target_relation: Arc<dyn 
                     target_relation.semantic_fqn()
                 ),
             );
-            return;
+            return None;
         }
     };
 
-    let Some(existing) = maybe_existing else {
-        return;
-    };
+    let existing = maybe_existing?;
 
     if matches!(existing.relation_type(), Some(rt) if rt == RelationType::Table) {
         // if the existing relation is already a table; dont drop it
         // the server clone_sql's already are the equivalent of `CREATE OR REPLACE TABLE.. CLONE..`
         // so we can avoid the overhead of an extra drop call
-        return;
+        return Some(existing);
     }
 
-    let args = [RelationObject::new(existing).into_value()];
+    let args = [RelationObject::new(Arc::clone(&existing)).into_value()];
     if let Err(err) = adapter.drop_relation(&jinja_state, &args) {
         let target = target_relation.semantic_fqn();
         emit_warn_log_message(
@@ -2525,6 +2783,118 @@ fn drop_clone_target_before_clone(ctx: &TaskRunnerCtx, target_relation: Arc<dyn 
                 "dbt State clone could not drop the existing relation at target {target} before cloning: {err}; attempting the clone anyway"
             ),
         );
+    }
+    Some(existing)
+}
+
+/// Grants to apply to a clone target, with the node's run context to apply them in.
+///
+/// dbt applies grants inside each materialization by calling the `should_revoke`
+/// and `apply_grants` macros. A clone skips the materialization, so without this
+/// the cloned object keeps none of the grants configured for the node. Calling
+/// the macros from the node's run context keeps adapter dispatch and project
+/// overrides of those macros in effect.
+struct CloneGrants {
+    unique_id: String,
+    context: minijinja::value::OverlayMap,
+    _result_store: ResultStore,
+}
+
+/// The target counts as replaced (`full_refresh_mode=True`), as in the `table`
+/// materialization.
+const APPLY_GRANTS_AFTER_CLONE_EXPR: &str = "apply_grants(this.incorporate(type='table'), \
+     config.get('grants'), \
+     should_revoke=should_revoke(existing_relation, full_refresh_mode=True))";
+
+impl CloneGrants {
+    /// Returns `None` when the node configures no grants.
+    fn for_node(
+        ctx: &TaskRunnerCtx,
+        node: &dyn InternalDbtNodeAttributes,
+    ) -> FsResult<Option<Self>> {
+        let any = node.as_any();
+        if let Some(model) = any.downcast_ref::<DbtModel>() {
+            Self::from_config(
+                ctx,
+                node,
+                &model.deprecated_config,
+                &model.deprecated_config.grants,
+            )
+        } else if let Some(snapshot) = any.downcast_ref::<DbtSnapshot>() {
+            Self::from_config(
+                ctx,
+                node,
+                &snapshot.deprecated_config,
+                &snapshot.deprecated_config.grants,
+            )
+        } else if let Some(seed) = any.downcast_ref::<DbtSeed>() {
+            Self::from_config(
+                ctx,
+                node,
+                &seed.deprecated_config,
+                &seed.deprecated_config.grants,
+            )
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn from_config<S: serde::Serialize>(
+        ctx: &TaskRunnerCtx,
+        node: &dyn InternalDbtNodeAttributes,
+        deprecated_config: &S,
+        grants: &OmissibleGrantConfig,
+    ) -> FsResult<Option<Self>> {
+        if grants.0.as_ref().is_none_or(|grants| grants.0.is_empty()) {
+            return Ok(None);
+        }
+        let base_context = ctx.run_base_context(node)?;
+        let (context, result_store) = build_run_node_context(
+            node,
+            deprecated_config,
+            ctx.adapter_type_for(node),
+            None,
+            &base_context,
+            &ctx.inner.arg.io,
+            ExecutionPhase::Run,
+            None,
+            ctx.runtime_config().dependencies.keys().cloned().collect(),
+        );
+        Ok(Some(Self {
+            unique_id: node.unique_id().to_string(),
+            context,
+            _result_store: result_store,
+        }))
+    }
+
+    /// Applies the grants to the freshly cloned target, then commits when
+    /// `commit` is set. `existing_relation` is the relation that occupied the
+    /// target before the clone, or `None` if there was none.
+    fn apply(
+        mut self,
+        env: &JinjaEnv,
+        existing_relation: Option<Arc<dyn BaseRelation>>,
+        commit: bool,
+    ) -> FsResult<()> {
+        self.context.insert(
+            "existing_relation".to_string(),
+            existing_relation
+                .map(|relation| RelationObject::new(relation).into_value())
+                .unwrap_or_else(|| minijinja::Value::from(())),
+        );
+        let source = if commit {
+            format!("{APPLY_GRANTS_AFTER_CLONE_EXPR} ~ adapter.commit()")
+        } else {
+            APPLY_GRANTS_AFTER_CLONE_EXPR.to_string()
+        };
+        let expr = env.compile_expression(&source)?;
+        expr.eval(&self.context, &[]).map(|_| ()).map_err(|err| {
+            let message = format!(
+                "dbt State could not apply grants to the clone target of node {}: {}",
+                self.unique_id, err.context
+            );
+            Box::new(err.with_context(message))
+        })
     }
 }
 
@@ -2586,7 +2956,7 @@ async fn submit_model(
         return Ok(None);
     }
 
-    if full_refresh && full_refresh_blocks_model_submit(model.materialized()) {
+    if model_takes_full_refresh_bail(ctx.inner.arg.full_refresh, model) {
         // `--full-refresh` is an explicit instruction to rebuild, so this node
         // must never be skipped. The service cannot enforce that for us: the
         // request carries no full-refresh flag, only `execution_type=FULL`, so
@@ -2621,6 +2991,7 @@ async fn submit_model(
                 context,
                 &ctx.inner.materialization_resolver,
                 create_macro_resolver(ctx),
+                create_node_resolver(ctx),
             )
         },
     )
@@ -2914,7 +3285,11 @@ async fn build_sql_request(
         sql.to_string(),
         is_view,
         full_refresh,
-        speculative,
+        if speculative {
+            SqlContextPurpose::Speculative
+        } else {
+            SqlContextPurpose::Decision
+        },
     )
     .await?;
     if !context.metadata_complete {
@@ -2971,7 +3346,7 @@ async fn prepare_write_only_execution_record(
             task_result.sql_instruction.sql.clone(),
             model_is_view(model, &ctx.inner.materialization_resolver),
             full_refresh,
-            false,
+            SqlContextPurpose::ExecutionRecord,
         )
         .await?;
         if !context.metadata_complete {
@@ -2986,6 +3361,7 @@ async fn prepare_write_only_execution_record(
                 context.request,
                 &ctx.inner.materialization_resolver,
                 create_macro_resolver(ctx),
+                create_node_resolver(ctx),
             )?,
         )))
     } else if let Some(snapshot) = node.as_any().downcast_ref::<DbtSnapshot>() {
@@ -2998,7 +3374,7 @@ async fn prepare_write_only_execution_record(
                 ctx.inner.arg.full_refresh,
                 snapshot.deprecated_config.full_refresh,
             ),
-            false,
+            SqlContextPurpose::ExecutionRecord,
         )
         .await?;
         if !context.metadata_complete {
@@ -3007,7 +3383,12 @@ async fn prepare_write_only_execution_record(
         }
         remove_cache_decision_fields(&mut context.request);
         Ok(Some(RunCachePendingExecutionRecord::sql(
-            build_snapshot_sql_request(snapshot, context.request, create_macro_resolver(ctx))?,
+            build_snapshot_sql_request(
+                snapshot,
+                context.request,
+                create_macro_resolver(ctx),
+                create_node_resolver(ctx),
+            )?,
         )))
     } else if let Some(seed) = node.as_any().downcast_ref::<DbtSeed>() {
         let is_defer_to_profile = ctx
@@ -3042,6 +3423,14 @@ async fn prepare_write_only_execution_record(
                         .as_ref()
                         .is_some_and(|config| config.compare_unrendered_code),
                 ),
+                ignore_external_modifications: resolve_ignore_external_modifications(
+                    seed,
+                    ctx.inner
+                        .run_cache_ctx
+                        .run_cache_service_config
+                        .as_ref()
+                        .is_none_or(|config| config.ignore_external_modifications),
+                ),
                 dbt_project_info: DbtProjectInfo::from(ctx),
             },
             create_macro_resolver(ctx),
@@ -3071,7 +3460,14 @@ async fn submit_snapshot(
         full_refresh,
         None,
         client,
-        |context| build_snapshot_sql_request(snapshot, context, create_macro_resolver(ctx)),
+        |context| {
+            build_snapshot_sql_request(
+                snapshot,
+                context,
+                create_macro_resolver(ctx),
+                create_node_resolver(ctx),
+            )
+        },
     )
     .await
 }
@@ -3144,6 +3540,14 @@ async fn submit_seed(
                     .run_cache_service_config
                     .as_ref()
                     .is_some_and(|config| config.compare_unrendered_code),
+            ),
+            ignore_external_modifications: resolve_ignore_external_modifications(
+                seed,
+                ctx.inner
+                    .run_cache_ctx
+                    .run_cache_service_config
+                    .as_ref()
+                    .is_none_or(|config| config.ignore_external_modifications),
             ),
             dbt_project_info: DbtProjectInfo::from(ctx),
         },
@@ -3245,7 +3649,7 @@ async fn build_sql_context(
     sql: String,
     is_view: bool,
     full_refresh: bool,
-    speculative: bool,
+    purpose: SqlContextPurpose,
 ) -> FsResult<BuiltSqlRunCacheContext> {
     let Some(config) = ctx.inner.run_cache_ctx.run_cache_service_config.as_ref() else {
         return Err(fs_err!(
@@ -3255,17 +3659,35 @@ async fn build_sql_context(
     };
 
     let query_dependencies = collect_query_dependencies(ctx, node, &sql, is_view).await?;
-    let tables = collect_table_modified_infos(
+    let mut tables = collect_table_modified_infos(
         ctx,
         node,
         is_view,
         &query_dependencies.seen_tables,
         &query_dependencies.parser_seen_relations,
         &query_dependencies.unresolvable_tables,
-        speculative,
+        &query_dependencies.stages,
+        purpose == SqlContextPurpose::Speculative,
     )
     .await?;
     let metadata_complete = tables.metadata_complete && query_dependencies.metadata_complete;
+    // An incomplete context is never submitted, so don't fetch schemas for it.
+    let column_aware = if metadata_complete {
+        collect_column_aware_fields(
+            ctx,
+            node,
+            is_view,
+            purpose,
+            &query_dependencies.seen_tables,
+            &query_dependencies.parser_seen_relations,
+        )
+        .await
+    } else {
+        ColumnAwareFields::default()
+    };
+    if column_aware.compare_selected_columns {
+        apply_dependency_kinds(&mut tables.tables, dependency_kinds_by_fqn(ctx));
+    }
     let lenient_dependencies = build_lenient_dependencies(
         config.enable_lenient_dependencies,
         &ctx.inner.run_cache_ctx.run_cache_deferred_fqns,
@@ -3300,6 +3722,7 @@ async fn build_sql_context(
             lenient_dependencies,
             tolerate_nondeterminism: resolve_tolerate_nondeterminism(
                 node,
+                is_view && node.base().materialized == DbtMaterialization::View,
                 config.tolerate_nondeterminism,
             ),
             compare_unrendered_code: resolve_compare_unrendered_code(
@@ -3317,11 +3740,14 @@ async fn build_sql_context(
             allow_clones: Some(active_profile.allow_clones),
             is_defer_to_profile,
             defer_enabled,
-            default_schema: node.schema(),
+            default_schema: node.schema().to_string(),
             stale_upstream_policy,
             // Populated by the model submit paths for microbatch models; other
             // node types never carry a window.
             microbatch_window: None,
+            compare_selected_columns: column_aware.compare_selected_columns,
+            table_schemas: column_aware.table_schemas,
+            target_exists: column_aware.target_exists,
             dbt_project_info: DbtProjectInfo::from(ctx),
         },
         metadata_complete,
@@ -3368,13 +3794,21 @@ fn evaluate_volatile_sql_for_node(node: &dyn InternalDbtNodeAttributes) -> Optio
         .and_then(|state| state.evaluate_volatile_sql)
 }
 
-/// Per-model override for ignoring external / out of band changes.
-fn resolve_ignore_external_modifications(
+/// The `SeedState` (2 keys) for seeds.
+fn seed_state_for_node(node: &dyn InternalDbtNodeAttributes) -> Option<&SeedState> {
+    node.as_any()
+        .downcast_ref::<DbtSeed>()
+        .and_then(|seed| seed.__seed_attr__.state.as_ref())
+}
+
+/// Per-node override for ignoring external / out of band changes.
+pub(crate) fn resolve_ignore_external_modifications(
     node: &dyn InternalDbtNodeAttributes,
     service_default: bool,
 ) -> bool {
     model_state_for_node(node)
         .and_then(|state| state.ignore_external_modifications)
+        .or_else(|| seed_state_for_node(node).and_then(|state| state.ignore_external_modifications))
         .unwrap_or(service_default)
 }
 
@@ -3384,10 +3818,11 @@ pub fn should_execute_hooks_for_skip_reuse(
 ) -> bool {
     model_state_for_node(node)
         .and_then(|state| state.execute_hooks_on_any_reuse)
+        .or_else(|| seed_state_for_node(node).and_then(|state| state.execute_hooks_on_any_reuse))
         .unwrap_or(service_default)
 }
 
-fn freshness_tolerance_seconds_for_node(
+pub(crate) fn freshness_tolerance_seconds_for_node(
     node: &dyn InternalDbtNodeAttributes,
     service_default: i64,
 ) -> i64 {
@@ -3432,10 +3867,20 @@ fn freshness_rule_to_seconds(rule: &ModelFreshnessRules) -> Option<i64> {
 /// should not tolerate nondeterminism for reuse. The legacy
 /// `meta["run_cache_tolerate_nondeterminism"]` form is retained as a fallback
 /// for compatibility.
+///
+/// Plain views (`is_plain_view`) always tolerate nondeterminism: a view stores
+/// only its query, so volatile SQL cannot make its stored contents stale.
+/// Callers must pass the dispatch-aware `is_view` combined with the enum
+/// check, so a macro shadowing `view` (which may build a table) is excluded.
+/// Materialized views store results, so they keep the configured policy.
 fn resolve_tolerate_nondeterminism(
     node: &dyn InternalDbtNodeAttributes,
+    is_plain_view: bool,
     service_default: bool,
 ) -> bool {
+    if is_plain_view {
+        return true;
+    }
     if let Some(evaluate_volatile_sql) = evaluate_volatile_sql_for_node(node) {
         return !evaluate_volatile_sql;
     }
@@ -3609,6 +4054,12 @@ fn build_lenient_dependencies(
         .collect()
 }
 
+fn create_node_resolver<'a>(
+    ctx: &'a TaskRunnerCtx,
+) -> impl Fn(&str) -> Option<&'a dyn InternalDbtNodeAttributes> {
+    |id| ctx.nodes().get_node(id)
+}
+
 fn create_macro_resolver<'a>(ctx: &'a TaskRunnerCtx) -> impl Fn(&str) -> Option<&'a DbtMacro> {
     |macro_id| ctx.resolver_state().macros.macros.get(macro_id)
 }
@@ -3641,6 +4092,10 @@ struct CollectedViewQueryDependencies {
     parser_seen_relations: BTreeMap<String, Arc<dyn BaseRelation>>,
     /// A subset of `seen_tables` whose view definition could not be fetched.
     unresolvable_tables: BTreeSet<String>,
+    /// Snowflake named stages the SQL reads, directly or through views, keyed
+    /// by dependency name. Each one is sent as a table, with the last modified
+    /// time of the newest file it reads.
+    stages: BTreeMap<String, StageDependency>,
     metadata_complete: bool,
 }
 
@@ -3650,12 +4105,14 @@ impl CollectedViewQueryDependencies {
         seen_tables: BTreeSet<String>,
         parser_seen_relations: BTreeMap<String, Arc<dyn BaseRelation>>,
         unresolvable_tables: BTreeSet<String>,
+        stages: BTreeMap<String, StageDependency>,
     ) -> Self {
         Self {
             dependencies,
             seen_tables,
             parser_seen_relations,
             unresolvable_tables,
+            stages,
             metadata_complete: true,
         }
     }
@@ -3666,6 +4123,7 @@ impl CollectedViewQueryDependencies {
             seen_tables: BTreeSet::new(),
             parser_seen_relations: BTreeMap::new(),
             unresolvable_tables: BTreeSet::new(),
+            stages: BTreeMap::new(),
             metadata_complete: false,
         }
     }
@@ -3685,6 +4143,7 @@ impl CollectedViewQueryDependencies {
             BTreeSet::new(),
             BTreeMap::new(),
             BTreeSet::new(),
+            BTreeMap::new(),
         )
     }
 }
@@ -3696,17 +4155,21 @@ async fn collect_table_modified_infos(
     leaf_tables: &BTreeSet<String>,
     parser_seen_relations: &BTreeMap<String, Arc<dyn BaseRelation>>,
     unresolvable_tables: &BTreeSet<String>,
+    stages: &BTreeMap<String, StageDependency>,
     speculative: bool,
 ) -> FsResult<CollectedTableModifiedInfos> {
     let mut relations = BTreeMap::new();
     let mut metadata_complete = true;
 
     let (target_name, target_relation) = relation_for_node(node)?;
-    relations.insert(target_name.clone(), target_relation);
+    // Data tests submit with `target_table=None`, so the freshness of their
+    // audit relation is never used, and it usually doesn't exist (no
+    // `store_failures`). Looking it up would cost a warehouse query per test.
+    if !node.as_any().is::<DbtTest>() {
+        relations.insert(target_name.clone(), target_relation);
+    }
 
-    let mut freshness_overrides: BTreeMap<String, FreshnessOverride> = BTreeMap::new();
-
-    if !target_only && let Some(deps) = ctx.inner.runtime_deps.get(node.unique_id().as_str()) {
+    if !target_only && let Some(deps) = ctx.inner.runtime_deps.get(node.unique_id()) {
         for dep_id in deps {
             let Some(dep_node) = ctx.nodes().get_node(dep_id) else {
                 continue;
@@ -3717,22 +4180,6 @@ async fn collect_table_modified_infos(
                 || dep_id.starts_with("source.")
             {
                 if let Ok((name, relation)) = relation_for_node(dep_node) {
-                    // For sources with `loaded_at_query` or `loaded_at_field` set,
-                    // build an override entry keyed by the relation's semantic_fqn —
-                    // that's what MetadataAdapter::freshness_with_overrides expects.
-                    // Empty strings come from the deserializer for absent values, so
-                    // treat empty as "not set" (matches the dbt-core plugin guard).
-                    if let Some(source) = dep_node.as_any().downcast_ref::<DbtSource>()
-                        && let Some(kind) = source_freshness_override(source)
-                    {
-                        let kind = render_freshness_override(
-                            kind,
-                            &relation,
-                            ctx.env.as_ref(),
-                            &ctx.inner.base_context,
-                        )?;
-                        freshness_overrides.insert(relation.semantic_fqn(), kind);
-                    }
                     relations.insert(name, relation);
                 } else {
                     metadata_complete = false;
@@ -3768,12 +4215,53 @@ async fn collect_table_modified_infos(
         .map(|(fqn, rel)| (fqn.clone(), Arc::clone(rel)))
         .collect();
 
-    apply_unresolvable_last_modified_overrides(
-        &ctx.inner.run_cache_ctx.run_cache_metadata,
-        ctx.inner.run_cache_ctx.heuristic_clock.get(),
-        unresolvable_tables,
-        &freshness_overrides,
-    );
+    // A source keeps its freshness override (`loaded_at_query` /
+    // `loaded_at_field`) wherever it is read from, including behind views.
+    let freshness_overrides = source_freshness_overrides_for(ctx, leaf_tables)?;
+
+    // Unresolvable relations are filtered by table type below, so make sure
+    // the type is cached for any whose freshness the prefetch did not cover.
+    // Relations with a freshness override are skipped: the override decides
+    // their epoch. Speculative builds must not issue warehouse queries.
+    if !speculative {
+        let unknown_type = unresolvable_tables
+            .iter()
+            .filter(|name| {
+                !freshness_overrides.contains_key(*name)
+                    && ctx
+                        .inner
+                        .run_cache_ctx
+                        .run_cache_metadata
+                        .object_type(name)
+                        .is_none()
+            })
+            .filter_map(|name| {
+                relations
+                    .get(name)
+                    .map(|relation| (name.clone(), Arc::clone(relation)))
+            })
+            .collect::<BTreeMap<_, _>>();
+        prefetch_last_modified_epochs(ctx, &unknown_type, &freshness_overrides).await;
+    }
+
+    let keeps_freshness = |object_type: &str| {
+        ctx.env
+            .get_adapter_ref()
+            .and_then(|adapter| adapter.metadata_adapter())
+            .is_some_and(|m| m.keeps_freshness_when_unresolvable(object_type))
+    };
+    // A speculative build must not touch the shared cache: its fallback epoch
+    // would invalidate the in-flight prefetch and outlive it as a synthetic
+    // "now". It instead sends no epoch for such relations (see below).
+    if !speculative {
+        apply_unresolvable_last_modified_overrides(
+            &ctx.inner.run_cache_ctx.run_cache_metadata,
+            ctx.inner.run_cache_ctx.heuristic_clock.get(),
+            unresolvable_tables,
+            &freshness_overrides,
+            keeps_freshness,
+        );
+    }
 
     // Speculative builds run while the global prefetch is still in flight, so
     // they must not issue their own blocking per-node warehouse queries. They
@@ -3788,11 +4276,40 @@ async fn collect_table_modified_infos(
 
     let mut table_infos = Vec::new();
     for (name, _) in leaf_table_relations {
-        let last_modified_epoch = last_modified_epoch_for_relation(ctx, &name).await?;
+        let mut last_modified_epoch = last_modified_epoch_for_relation(ctx, &name).await?;
+        // Request-local counterpart of the apply above: the service treats a
+        // missing epoch as modified now.
+        if speculative
+            && unresolvable_tables.contains(&name)
+            && !ctx
+                .inner
+                .run_cache_ctx
+                .run_cache_metadata
+                .object_type(&name)
+                .is_some_and(|object_type| keeps_freshness(&object_type))
+        {
+            last_modified_epoch = None;
+        }
         if last_modified_epoch.is_some() || name != target_name {
             table_infos.push(TableModifiedInfo {
                 name,
                 last_modified_epoch,
+                kind: DependencyKind::Unknown as i32,
+            });
+        }
+    }
+
+    // A stage without a last modified time (no files, or `LIST` failed) is
+    // sent without one, which the service treats as modified now.
+    if !target_only {
+        if !speculative {
+            prefetch_stage_last_modified_epochs(ctx, stages).await;
+        }
+        for name in stages.keys() {
+            table_infos.push(TableModifiedInfo {
+                name: name.clone(),
+                last_modified_epoch: last_modified_epoch_for_relation(ctx, name).await?,
+                kind: DependencyKind::Unknown as i32,
             });
         }
     }
@@ -3808,7 +4325,12 @@ fn apply_unresolvable_last_modified_overrides(
     clock: Option<&HeuristicClock>,
     unresolvable_tables: &BTreeSet<String>,
     freshness_overrides: &BTreeMap<String, FreshnessOverride>,
+    keeps_freshness: impl Fn(&str) -> bool,
 ) {
+    let unresolvable_tables: Vec<&String> = unresolvable_tables
+        .iter()
+        .filter(|name| !cache.object_type(name).is_some_and(|t| keeps_freshness(&t)))
+        .collect();
     let Some(clock) = clock else {
         for name in unresolvable_tables {
             cache.remove_last_modified_epoch(name);
@@ -3850,6 +4372,10 @@ async fn last_modified_epoch_for_node(
     last_modified_epoch_for_relation(ctx, &name).await
 }
 
+/// Re-reads a node's target epoch from the warehouse, first dropping all of
+/// the target's cached metadata, including existence and column schema. The
+/// build may have created the table or changed its columns, and the metadata
+/// cache outlives the invocation.
 pub async fn refresh_final_last_modified_epoch_for_node(
     ctx: &TaskRunnerCtx,
     node: &dyn InternalDbtNodeAttributes,
@@ -3858,8 +4384,28 @@ pub async fn refresh_final_last_modified_epoch_for_node(
     ctx.inner
         .run_cache_ctx
         .run_cache_metadata
-        .remove_last_modified_epoch(&name);
+        .invalidate_relation_metadata(&name);
     refresh_last_modified_epoch_for_relation(ctx, &name, relation).await
+}
+
+/// Re-reads the epochs of the given relations from the warehouse in one
+/// batched lookup, first dropping their cached metadata. Missing values are `None`.
+pub(crate) async fn refresh_final_last_modified_epochs(
+    ctx: &TaskRunnerCtx,
+    relations: &BTreeMap<String, Arc<dyn BaseRelation>>,
+) -> FsResult<BTreeMap<String, Option<i64>>> {
+    if relations.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let cache = &ctx.inner.run_cache_ctx.run_cache_metadata;
+    for name in relations.keys() {
+        cache.invalidate_relation_metadata(name);
+    }
+    refresh_last_modified_epochs(ctx, relations, &BTreeMap::new()).await?;
+    Ok(relations
+        .keys()
+        .map(|n| (n.clone(), cache.last_modified_epoch(n).flatten()))
+        .collect())
 }
 
 pub fn clear_stale_missing_last_modified_epoch_for_node(
@@ -3867,19 +4413,28 @@ pub fn clear_stale_missing_last_modified_epoch_for_node(
     node: &dyn InternalDbtNodeAttributes,
 ) {
     if let Ok((name, _)) = relation_for_node(node) {
-        // Only clear a known-stale placeholder (`Some(None)`), cached when the
-        // submit-time probe found no target table yet. A real cached epoch
-        // (`Some(Some(_))`) is still valid and may be relied on by sibling nodes
-        // later in this same run.
         let run_cache_metadata = &ctx.inner.run_cache_ctx.run_cache_metadata;
+        // A cached "missing" is stale once the node has built the target, and the
+        // cache outlives the invocation. Drop all of its metadata.
+        if run_cache_metadata.relation_exists(&name) == Some(false) {
+            run_cache_metadata.invalidate_relation_metadata(&name);
+            return;
+        }
+        // Otherwise only clear a known-stale placeholder (`Some(None)`), cached
+        // when the submit-time probe found no target table yet. A real cached
+        // epoch (`Some(Some(_))`) is still valid and may be relied on by sibling
+        // nodes later in this same run.
         if matches!(run_cache_metadata.last_modified_epoch(&name), Some(None)) {
             run_cache_metadata.remove_last_modified_epoch(&name);
         }
+        // The build may have changed the target's columns.
+        run_cache_metadata.remove_table_schema(&name);
     }
 }
 
-/// Evicts a node's cached warehouse metadata (last-modified epoch and existence)
-/// when it rebuilds without the dbt State service observing it.
+/// Evicts a node's cached warehouse metadata (last-modified epoch, existence
+/// and column schema) when it rebuilds without the dbt State service observing
+/// it.
 ///
 /// An untracked rebuild makes the cached value stale; without eviction,
 /// downstream nodes in the same invocation report the relation's pre-build
@@ -3911,14 +4466,15 @@ fn stamp_final_last_modified_epoch_for_node_heuristic(
     let epoch = clock.now_ms();
     // Mirror the plugin's `clear_cache` + `cache_last_modified_epoch(table, H)`:
     // replace the stale prefetch value (often None for newly-created tables) with H
-    // so downstream submissions in the same run have metadata_complete=true.
+    // so downstream submissions in the same run have metadata_complete=true. The
+    // clear also drops cached existence and the column schema.
     let Ok((name, _)) = relation_for_node(node) else {
         return None;
     };
     ctx.inner
         .run_cache_ctx
         .run_cache_metadata
-        .remove_last_modified_epoch(&name);
+        .invalidate_relation_metadata(&name);
     ctx.inner
         .run_cache_ctx
         .run_cache_metadata
@@ -3936,7 +4492,7 @@ fn stamp_final_last_modified_epoch_for_node_heuristic(
 ///
 /// Prefers the heuristic clock, which costs no warehouse round-trip, and falls
 /// back to a targeted refresh on adapters that opt out (see [`HeuristicClock`]).
-async fn final_last_modified_epoch_for_node(
+pub(crate) async fn final_last_modified_epoch_for_node(
     ctx: &TaskRunnerCtx,
     node: &dyn InternalDbtNodeAttributes,
 ) -> FsResult<Option<i64>> {
@@ -3961,15 +4517,15 @@ async fn last_modified_epoch_for_relation(
 async fn fetch_last_modified_epoch_for_relation(
     ctx: TaskRunnerCtx,
     relation: Arc<dyn BaseRelation>,
-) -> FsResult<Option<i64>> {
+) -> FsResult<(Option<i64>, Option<String>)> {
     let Some(adapter) = ctx.env.get_adapter_ref() else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let Some(metadata_adapter) = adapter.metadata_adapter() else {
-        return Ok(None);
+        return Ok((None, None));
     };
     if !has_metadata_address(ctx.default_adapter_type(), relation.as_ref()) {
-        return Ok(None);
+        return Ok((None, None));
     }
 
     // This helper runs inside the cache's per-relation single-flight lock. Do
@@ -3987,9 +4543,11 @@ async fn fetch_last_modified_epoch_for_relation(
     .await
     .map_err(into_fs_error)?;
     let semantic_fqn = relations[0].semantic_fqn();
-    Ok(freshness
-        .get(&semantic_fqn)
-        .map(|metadata| metadata.last_altered.timestamp_millis()))
+    let metadata = freshness.get(&semantic_fqn);
+    Ok((
+        metadata.map(|metadata| metadata.last_altered.timestamp_millis()),
+        metadata.and_then(|metadata| metadata.object_type.clone()),
+    ))
 }
 
 pub(crate) async fn legacy_freshness(
@@ -4139,7 +4697,7 @@ async fn refresh_last_modified_epoch_for_relation(
         .get_adapter_ref()
         .map(|adapter| adapter.cancellation_token());
     let result = cache
-        .get_or_try_insert_last_modified_epoch(&lookup_name, move || {
+        .get_or_try_insert_last_modified_epoch_with_object_type(&lookup_name, move || {
             fetch_last_modified_epoch_for_relation(fetch_ctx.clone(), Arc::clone(&relation))
         })
         .await;
@@ -4149,6 +4707,64 @@ async fn refresh_last_modified_epoch_for_relation(
         cache.remove_last_modified_epoch_error(&lookup_name);
     }
     result
+}
+
+/// Caches the last modified time of each stage not cached yet: that of the
+/// newest file its `LIST` returns, or `None` when there is no file or `LIST`
+/// fails. Like a table's, it is cached for the run, so a stage read by many
+/// models is listed once.
+async fn prefetch_stage_last_modified_epochs(
+    ctx: &TaskRunnerCtx,
+    stages: &BTreeMap<String, StageDependency>,
+) {
+    let cache = &ctx.inner.run_cache_ctx.run_cache_metadata;
+    let misses = stages
+        .values()
+        .filter(|stage| cache.last_modified_epoch(&stage.name).is_none())
+        .collect::<Vec<_>>();
+    if misses.is_empty() {
+        return;
+    }
+    let Some(adapter) = ctx.env.get_adapter_ref() else {
+        return;
+    };
+    let Some(metadata_adapter) = adapter.metadata_adapter() else {
+        return;
+    };
+    let token = adapter.cancellation_token();
+    let metadata_adapter = metadata_adapter.as_ref();
+    let lookups = misses.into_iter().map(|stage| {
+        let listing = [stage.listing()];
+        let token = token.clone();
+        async move {
+            let listing = &listing;
+            let result = cache
+                .get_or_try_insert_last_modified_epoch(&stage.name, || {
+                    let token = token.clone();
+                    async move {
+                        metadata_adapter
+                            .stage_last_modified(listing, token)
+                            .await
+                            .map(|epochs| epochs.get(&listing[0].name).copied().flatten())
+                            .map_err(into_fs_error)
+                    }
+                })
+                .await;
+            if let Err(err) = result {
+                if token.is_cancelled() {
+                    // Not a real lookup failure; don't leave it cached
+                    cache.remove_last_modified_epoch_error(&stage.name);
+                }
+                emit_trace_log_message(|| {
+                    format!(
+                        "dbt State stage last modified lookup failed for {}: {err}",
+                        stage.name
+                    )
+                });
+            }
+        }
+    });
+    futures::future::join_all(lookups).await;
 }
 
 async fn prefetch_last_modified_epochs(
@@ -4455,6 +5071,13 @@ async fn refresh_last_modified_epochs_group<'g>(
             .get(&semantic_fqn)
             .map(|metadata| metadata.last_altered.timestamp_millis());
         if let Some(guard) = prefetch_guards.get(&name) {
+            // Type first: a reader that sees the epoch must also see the type.
+            if let Some(object_type) = freshness
+                .get(&semantic_fqn)
+                .and_then(|m| m.object_type.as_ref())
+            {
+                guard.insert_object_type(&name, object_type.clone());
+            }
             guard.insert_last_modified_epoch(&name, epoch);
         }
     }
@@ -4645,7 +5268,7 @@ async fn table_type_for_node(node: &dyn InternalDbtNodeAttributes) -> FsResult<O
     Ok(config_derived_table_type(node, node.node_adapter()))
 }
 
-fn relation_for_node(
+pub(crate) fn relation_for_node(
     node: &dyn InternalDbtNodeAttributes,
 ) -> FsResult<(String, Arc<dyn BaseRelation>)> {
     let relation = create_relation_from_node(node.node_adapter(), node, None)?;
@@ -4665,27 +5288,46 @@ async fn collect_query_dependencies(
     if is_view {
         return Ok(CollectedViewQueryDependencies::for_view());
     }
-    let relations = match parse_sql_relations_for_run_cache(
+    let ParsedSqlRelations {
+        relations,
+        unsupported_references,
+        table_functions,
+        stages,
+    } = match parse_sql_relations_for_run_cache(
         ctx,
         sql,
-        &node.database(),
-        &node.schema(),
+        node.database(),
+        node.schema(),
         node.base().quoting_ignore_case,
     ) {
-        Ok(relations) => relations,
+        Ok(parsed) => parsed,
         Err(err) => return query_dependencies_for_parse_error(ctx, node, sql, err).await,
     };
-    if relations.is_empty() {
+    if !unsupported_references.is_empty() {
+        return Ok(unsupported_references_dependencies(
+            node,
+            &unsupported_references,
+        ));
+    }
+    if relations.is_empty() && table_functions.is_empty() {
         // A custom materialization's compiled SQL isn't necessarily a query,
         // so an empty SQL-derived result isn't proof of no upstreams. Fall
         // back to the manifest's depends_on graph. Built-ins are exempt:
         // their compiled SQL is always a real query, so an empty result is
         // trustworthy.
-        if node_uses_custom_materialization(node, &ctx.inner.materialization_resolver) {
+        if stages.is_empty()
+            && node_uses_custom_materialization(node, &ctx.inner.materialization_resolver)
+        {
             let manifest_relations = cacheable_manifest_dependency_relations(ctx, node);
             if !manifest_relations.is_empty() {
-                return collect_query_dependencies_from_relations(ctx, node, manifest_relations)
-                    .await;
+                return collect_query_dependencies_from_relations(
+                    ctx,
+                    node,
+                    manifest_relations,
+                    BTreeMap::new(),
+                    BTreeSet::new(),
+                )
+                .await;
             }
         }
         return Ok(CollectedViewQueryDependencies::complete(
@@ -4693,16 +5335,22 @@ async fn collect_query_dependencies(
             BTreeSet::new(),
             BTreeMap::new(),
             BTreeSet::new(),
+            stages,
         ));
     }
 
-    collect_query_dependencies_from_relations(ctx, node, relations).await
+    collect_query_dependencies_from_relations(ctx, node, relations, stages, table_functions).await
 }
 
+/// `stages` and `table_functions` are the stages and table-valued function
+/// calls the node's own SQL reads; those read by the views it reads are added
+/// to them.
 async fn collect_query_dependencies_from_relations(
     ctx: &TaskRunnerCtx,
     node: &dyn InternalDbtNodeAttributes,
     relations: BTreeMap<String, Arc<dyn BaseRelation>>,
+    mut stages: BTreeMap<String, StageDependency>,
+    mut table_functions: BTreeSet<TableFunctionReference>,
 ) -> FsResult<CollectedViewQueryDependencies> {
     let Some(traverser) = ctx.inner.run_cache_ctx.view_traverser.as_deref() else {
         return Ok(CollectedViewQueryDependencies::incomplete());
@@ -4712,8 +5360,17 @@ async fn collect_query_dependencies_from_relations(
     };
 
     let relation_values = relations.values().cloned().collect::<Vec<_>>();
+    // A source with a freshness override (`loaded_at_field` / `loaded_at_query`)
+    // determines its own last-modified time, so keep it as a dependency but
+    // don't expand it into its underlying tables; otherwise the override, keyed
+    // by the source's relation, would never be applied.
+    let terminal_fqns: BTreeSet<String> = source_freshness_overrides(ctx).keys().cloned().collect();
     let traversal = match traverser
-        .traverse(&relation_values, adapter.cancellation_token())
+        .traverse(
+            &relation_values,
+            &terminal_fqns,
+            adapter.cancellation_token(),
+        )
         .await
     {
         Ok(traversal) => traversal,
@@ -4728,8 +5385,17 @@ async fn collect_query_dependencies_from_relations(
         }
     };
 
+    if !traversal.unsupported_references.is_empty() {
+        return Ok(unsupported_references_dependencies(
+            node,
+            &traversal.unsupported_references,
+        ));
+    }
+
     let seen_tables = traversal.seen_tables;
+    table_functions.extend(traversal.table_functions);
     let unresolvable_tables = traversal.unresolvable_tables;
+    stages.extend(traversal.stages);
     let dependencies = traversal
         .view_definitions
         .into_values()
@@ -4744,12 +5410,74 @@ async fn collect_query_dependencies_from_relations(
     for (fqn, leaf_relation) in traversal.leaf_relations {
         parser_seen_relations.entry(fqn).or_insert(leaf_relation);
     }
-    Ok(CollectedViewQueryDependencies::complete(
+    let deps = CollectedViewQueryDependencies::complete(
         dependencies,
         seen_tables,
         parser_seen_relations,
         unresolvable_tables,
-    ))
+        stages,
+    );
+    let type_ops = adapter.engine().type_ops();
+    with_table_function_sources(ctx, node, deps, table_functions, type_ops.as_ref()).await
+}
+
+/// Adds the tables that `calls` read to `deps` as leaf tables, or warns and
+/// returns incomplete metadata if any call can't be resolved. `deps` is
+/// returned as is when `calls` is empty.
+async fn with_table_function_sources(
+    ctx: &TaskRunnerCtx,
+    node: &dyn InternalDbtNodeAttributes,
+    mut deps: CollectedViewQueryDependencies,
+    calls: BTreeSet<TableFunctionReference>,
+    type_ops: &dyn TypeOps,
+) -> FsResult<CollectedViewQueryDependencies> {
+    if calls.is_empty() {
+        return Ok(deps);
+    }
+    let run_cache_ctx = &ctx.inner.run_cache_ctx;
+    let sources = match run_cache_ctx.run_cache_service_client.as_deref() {
+        Some(client) => {
+            resolve_table_functions(
+                client,
+                &run_cache_ctx.table_function_resolutions,
+                &run_cache_dialect(ctx),
+                node.database(),
+                node.schema(),
+                &calls,
+            )
+            .await
+        }
+        None => None,
+    };
+    let Some(sources) = sources else {
+        let refs = calls
+            .into_iter()
+            .map(|call| call.sql.unwrap_or(call.name))
+            .collect();
+        return Ok(unsupported_references_dependencies(node, &refs));
+    };
+    // Each source is a leaf table: its freshness is checked like any other
+    for source in sources {
+        let quoting = ResolvedQuoting {
+            database: type_ops.need_quotes_for_ident(&source.catalog),
+            schema: type_ops.need_quotes_for_ident(&source.schema),
+            identifier: type_ops.need_quotes_for_ident(&source.table),
+        };
+        let relation = create_relation(
+            ctx.default_adapter_type(),
+            source.catalog,
+            source.schema,
+            Some(source.table),
+            None,
+            quoting,
+        )?;
+        let name = relation.semantic_fqn();
+        deps.seen_tables.insert(name.clone());
+        deps.parser_seen_relations
+            .entry(name)
+            .or_insert_with(|| relation.into());
+    }
+    Ok(deps)
 }
 
 async fn query_dependencies_for_parse_error(
@@ -4766,8 +5494,8 @@ async fn query_dependencies_for_parse_error(
     let upstreams = match extract_standalone_expression_upstreams_for_run_cache(
         node.node_adapter(),
         sql,
-        &node.database(),
-        &node.schema(),
+        node.database(),
+        node.schema(),
         node.base().quoting_ignore_case,
         ctx.inner.sources_extractor.as_ref(),
     ) {
@@ -4781,8 +5509,13 @@ async fn query_dependencies_for_parse_error(
             return Ok(CollectedViewQueryDependencies::incomplete());
         }
     };
-    let relations = if upstreams.is_empty() {
-        BTreeMap::new()
+    let ParsedSqlRelations {
+        relations,
+        unsupported_references,
+        table_functions,
+        stages,
+    } = if upstreams.tables.is_empty() && upstreams.table_functions.is_empty() {
+        ParsedSqlRelations::default()
     } else {
         let Some(adapter) = ctx.env.get_adapter_ref() else {
             return Ok(CollectedViewQueryDependencies::incomplete());
@@ -4790,16 +5523,33 @@ async fn query_dependencies_for_parse_error(
         relations_from_upstreams(
             node.node_adapter(),
             upstreams,
+            node.database(),
+            node.schema(),
             adapter.engine().type_ops().as_ref(),
         )?
     };
+    if !unsupported_references.is_empty() {
+        return Ok(unsupported_references_dependencies(
+            node,
+            &unsupported_references,
+        ));
+    }
 
-    if relations.is_empty() {
+    if relations.is_empty() && table_functions.is_empty() {
         // Same fallback as in `collect_query_dependencies`: an empty
         // expression-parse result isn't proof of no upstreams.
-        let manifest_relations = cacheable_manifest_dependency_relations(ctx, node);
-        if !manifest_relations.is_empty() {
-            return collect_query_dependencies_from_relations(ctx, node, manifest_relations).await;
+        if stages.is_empty() {
+            let manifest_relations = cacheable_manifest_dependency_relations(ctx, node);
+            if !manifest_relations.is_empty() {
+                return collect_query_dependencies_from_relations(
+                    ctx,
+                    node,
+                    manifest_relations,
+                    BTreeMap::new(),
+                    BTreeSet::new(),
+                )
+                .await;
+            }
         }
 
         emit_trace_log_message(|| {
@@ -4812,9 +5562,10 @@ async fn query_dependencies_for_parse_error(
             BTreeSet::new(),
             BTreeMap::new(),
             BTreeSet::new(),
+            stages,
         ));
     }
-    collect_query_dependencies_from_relations(ctx, node, relations).await
+    collect_query_dependencies_from_relations(ctx, node, relations, stages, table_functions).await
 }
 
 /// Resolves a node's manifest depends_on graph into relations, restricted
@@ -4865,15 +5616,47 @@ fn node_uses_custom_materialization(
         .is_some_and(|model| model_is_custom_materialization(model, materialization_resolver))
 }
 
+/// Relations, Snowflake named stages and table-valued function calls parsed
+/// from SQL, plus references dbt State cannot check (user and table stages).
+#[derive(Default)]
+struct ParsedSqlRelations {
+    relations: BTreeMap<String, Arc<dyn BaseRelation>>,
+    unsupported_references: BTreeSet<String>,
+    table_functions: BTreeSet<TableFunctionReference>,
+    stages: BTreeMap<String, StageDependency>,
+}
+
+/// Warns that the node reads unsupported references and returns incomplete
+/// metadata, so the node runs without state.
+fn unsupported_references_dependencies(
+    node: &dyn InternalDbtNodeAttributes,
+    refs: &BTreeSet<String>,
+) -> CollectedViewQueryDependencies {
+    let unique_id = node.unique_id();
+    let refs = refs
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    emit_warn_log_message(
+        ErrorCode::StateServiceWarn,
+        format!(
+            "Model {unique_id} reads from {refs}, stage(s) or table-valued function(s) that dbt State does not currently support, so they cannot be checked for updates. To let dbt State check for updates, read them through a view declared as a dbt source with loaded_at_field or loaded_at_query. See https://docs.getdbt.com/reference/resource-configs/freshness?version=2#using-loaded_at_query"
+        ),
+    );
+    record_submit_skipped(node, "unsupported references");
+    CollectedViewQueryDependencies::incomplete()
+}
+
 fn parse_sql_relations_for_run_cache(
     ctx: &TaskRunnerCtx,
     sql: &str,
     default_catalog: &str,
     default_schema: &str,
     quoted_name_ignore_case: bool,
-) -> FsResult<BTreeMap<String, Arc<dyn BaseRelation>>> {
+) -> FsResult<ParsedSqlRelations> {
     let Some(adapter) = ctx.env.get_adapter_ref() else {
-        return Ok(BTreeMap::new());
+        return Ok(ParsedSqlRelations::default());
     };
     let type_ops = adapter.engine().type_ops().as_ref();
     let sources_extractor = ctx.inner.sources_extractor.as_ref();
@@ -4896,7 +5679,7 @@ fn parse_sql_relations_for_adapter(
     quoted_name_ignore_case: bool,
     sources_extractor: &dyn SourcesExtractor,
     type_ops: &dyn TypeOps,
-) -> FsResult<BTreeMap<String, Arc<dyn BaseRelation>>> {
+) -> FsResult<ParsedSqlRelations> {
     let upstreams = match sources_extractor.extract_upstreams(
         adapter_type,
         sql,
@@ -4921,7 +5704,13 @@ fn parse_sql_relations_for_adapter(
             })?,
     };
 
-    relations_from_upstreams(adapter_type, upstreams, type_ops)
+    relations_from_upstreams(
+        adapter_type,
+        upstreams,
+        default_catalog,
+        default_schema,
+        type_ops,
+    )
 }
 
 fn extract_standalone_expression_upstreams_for_run_cache(
@@ -4931,7 +5720,7 @@ fn extract_standalone_expression_upstreams_for_run_cache(
     default_schema: &str,
     quoted_name_ignore_case: bool,
     sources_extractor: &dyn SourcesExtractor,
-) -> FsResult<Vec<NamedReference<FullyQualifiedName>>> {
+) -> FsResult<ExtractedUpstreams> {
     sources_extractor
         .extract_standalone_expression_upstreams(
             adapter_type,
@@ -4948,14 +5737,28 @@ fn extract_standalone_expression_upstreams_for_run_cache(
         })
 }
 
+/// Unqualified stage names are qualified with `default_catalog` and
+/// `default_schema`, the defaults the request sends, so they match the ones
+/// the dbt State service extracts from the SQL.
 fn relations_from_upstreams(
     adapter_type: AdapterType,
-    upstreams: Vec<NamedReference<FullyQualifiedName>>,
+    upstreams: ExtractedUpstreams,
+    default_catalog: &str,
+    default_schema: &str,
     type_ops: &dyn TypeOps,
-) -> FsResult<BTreeMap<String, Arc<dyn BaseRelation>>> {
+) -> FsResult<ParsedSqlRelations> {
     let mut relations = BTreeMap::new();
-    for upstream in upstreams.into_iter() {
-        if upstream.table().as_str().starts_with('@') {
+    let table_functions = upstreams.table_functions.clone();
+    let mut unsupported_references = BTreeSet::new();
+    let stages = stage_dependencies(
+        adapter_type,
+        &upstreams,
+        default_catalog,
+        default_schema,
+        &mut unsupported_references,
+    );
+    for upstream in upstreams.tables.into_iter() {
+        if dbt_state::view_traversal::is_snowflake_stage_reference(adapter_type, &upstream) {
             continue;
         }
         let relation = create_relation(
@@ -4973,7 +5776,12 @@ fn relations_from_upstreams(
         relations.insert(name, relation.into());
     }
 
-    Ok(relations)
+    Ok(ParsedSqlRelations {
+        relations,
+        unsupported_references,
+        table_functions,
+        stages,
+    })
 }
 
 fn quoting_for_upstream(
@@ -5009,7 +5817,7 @@ pub fn run_cache_dialect(ctx: &TaskRunnerCtx) -> String {
     }
 }
 
-fn should_honor_service_skip(ctx: &TaskRunnerCtx) -> bool {
+pub(crate) fn should_honor_service_skip(ctx: &TaskRunnerCtx) -> bool {
     effective_run_cache_service_use_cache(
         &ctx.inner.arg.run_cache_mode,
         ctx.inner.run_cache_ctx.run_cache_service_requested,
@@ -5025,8 +5833,28 @@ fn remove_cache_decision_fields(context: &mut SqlRunCacheRequestContext) {
     context.clone_table_properties = None;
 }
 
-fn effective_full_refresh(cli_full_refresh: bool, config_full_refresh: Option<bool>) -> bool {
+pub(crate) fn effective_full_refresh(
+    cli_full_refresh: bool,
+    config_full_refresh: Option<bool>,
+) -> bool {
     config_full_refresh.unwrap_or(cli_full_refresh)
+}
+
+/// Why a SQL context is built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SqlContextPurpose {
+    /// A submit asking the service for a decision.
+    Decision,
+    /// A speculative submit, built from cache reads only.
+    Speculative,
+    /// Reports an execution afterwards (`RecordExecutions`); asks for no decision.
+    ExecutionRecord,
+}
+
+/// Whether `model` is rebuilt under full refresh without asking the service.
+pub(crate) fn model_takes_full_refresh_bail(cli_full_refresh: bool, model: &DbtModel) -> bool {
+    effective_full_refresh(cli_full_refresh, model.deprecated_config.full_refresh)
+        && full_refresh_blocks_model_submit(model.materialized())
 }
 
 fn full_refresh_blocks_model_submit(materialization: DbtMaterialization) -> bool {
@@ -5051,7 +5879,7 @@ fn effective_run_cache_service_use_cache(
 
 /// Materializations that are inlined into their consumers and therefore never
 /// get a warehouse relation of their own.
-fn is_no_op_model_materialization(materialization: DbtMaterialization) -> bool {
+pub(crate) fn is_no_op_model_materialization(materialization: DbtMaterialization) -> bool {
     matches!(
         materialization,
         DbtMaterialization::Ephemeral | DbtMaterialization::Inline
@@ -5124,6 +5952,8 @@ fn record_service_decision(
                 status,
                 sao_stored_hash: None,
                 cached_test_result,
+                execution_id: (!response.execution_id.is_empty())
+                    .then(|| response.execution_id.clone()),
             }
         }
         Some(submit_sql_response::Response::ReadyToClone(response)) => {
@@ -5224,6 +6054,7 @@ fn relabel_skip_for_dev_cloned_node(
         status,
         sao_stored_hash,
         cached_test_result,
+        execution_id,
     } = decision
     else {
         return decision;
@@ -5233,6 +6064,7 @@ fn relabel_skip_for_dev_cloned_node(
             status,
             sao_stored_hash,
             cached_test_result,
+            execution_id,
         };
     }
     let relabelled = match status {
@@ -5246,6 +6078,7 @@ fn relabel_skip_for_dev_cloned_node(
         status: relabelled,
         sao_stored_hash,
         cached_test_result,
+        execution_id,
     }
 }
 
@@ -5264,7 +6097,7 @@ fn record_submit_skipped(node: &dyn InternalDbtNodeAttributes, reason: &'static 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use dbt_adapter::metadata::CatalogAndSchema;
     use dbt_adapter::time_machine::{
@@ -5278,6 +6111,7 @@ mod tests {
     use dbt_state::telemetry::SharedEventOrder;
     use indexmap::IndexMap;
     use std::any::Any;
+    use std::collections::VecDeque;
     use std::future::Future;
     use std::path::{Path, PathBuf};
     use std::pin::Pin;
@@ -5288,7 +6122,7 @@ mod tests {
     use arrow::array::RecordBatch;
     use arrow_schema::{DataType, Field, Schema, SchemaRef};
     use chrono::TimeZone;
-    use dbt_adapter::metadata::{RelationSchemaPair, RelationVec};
+    use dbt_adapter::metadata::{RelationSchemaPair, RelationVec, ViewDefinitionFetchResult};
 
     static TIME_MACHINE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     use dbt_adapter::sql_types::DefaultTypeOps;
@@ -5306,8 +6140,10 @@ mod tests {
     };
     use dbt_frontend_common::named_reference::NamedReference;
     use dbt_frontend_common::span::ReclassifySpan;
+    use dbt_frontend_common::stage_ref::StageReference;
     use dbt_jinja_utils::jinja_environment::JinjaEnv;
     use dbt_jinja_utils::listener::DefaultRenderingEventListenerFactory;
+    use dbt_jinja_utils::phases::NodeAdapterGlobals;
     use dbt_schema_store::mock_store::{MockDataStore, MockSchemaStore};
     use dbt_schemas::schemas::Nodes;
     use dbt_schemas::schemas::common::{FreshnessPeriod, ResolvedQuoting, UpdatesOn};
@@ -5318,25 +6154,139 @@ mod tests {
     use dbt_schemas::schemas::relations::DEFAULT_RESOLVED_QUOTING;
     use dbt_schemas::schemas::relations::base::RelationPattern;
     use dbt_schemas::state::{
-        DbtProfile, DbtRuntimeConfig, DummyNodeResolverTracker, Macros, Operations, RenderResults,
-        ResolverState,
+        DbtProfile, DbtRuntimeConfig, DummyNodeResolverTracker, Macros, Operations, ResolverState,
     };
     use dbt_state::metadata_cache::RunCacheMetadataCache;
     use dbt_state::proto::query_cache::{
-        ConfirmExecutionResponse, ReadyToCloneResponse, ReadyToExecuteResponse,
-        ReadyToExecuteUntrackedResponse, RecordExecutionsRequest, RecordExecutionsResponse,
-        SubmitSqlSpeculativeResponse, UndecidedResponse, execution_record,
+        ConfirmExecutionResponse, ExtractTableReferencesRequest, ExtractTableReferencesResponse,
+        ReadyToCloneResponse, ReadyToExecuteResponse, ReadyToExecuteUntrackedResponse,
+        RecordExecutionsRequest, RecordExecutionsResponse, SqlTableReferences,
+        SubmitSqlSpeculativeResponse, TableReference, UndecidedResponse, execution_record,
     };
     use dbt_state::service_client::{
         ClientVersionStatus, RunCacheServiceClient, RunCacheServiceError,
     };
     use dbt_state::service_config::RunCacheServiceConfig;
+    use dbt_state::view_traversal::ViewDefinitionTraverser;
 
     fn model_with_state(state: ModelState) -> DbtModel {
         let mut model = DbtModel::default();
         model.__common_attr__.unique_id = "model.test.orders".to_string();
         model.__model_attr__.state = Some(state);
         model
+    }
+
+    /// A model in `db.analytics` whose `state:` config sets `compare_selected_columns`
+    /// to `flag`.
+    fn model_comparing_selected_columns(
+        unique_id: &str,
+        materialized: DbtMaterialization,
+        flag: bool,
+    ) -> DbtModel {
+        let mut model = model_with_state(ModelState {
+            lag_tolerance: None,
+            require_fresh_data_from: None,
+            evaluate_volatile_sql: None,
+            pre_clone: None,
+            execute_hooks_on_any_reuse: None,
+            compare_unrendered_code: None,
+            ignore_external_modifications: None,
+            compare_selected_columns: Some(flag),
+            enabled: None,
+        });
+        model.__common_attr__.unique_id = unique_id.to_string();
+        model.__common_attr__.language = Some("sql".to_string());
+        model.__base_attr__.database = "db".to_string();
+        model.__base_attr__.schema = "analytics".to_string();
+        model.__base_attr__.alias = unique_id
+            .rsplit('.')
+            .next()
+            .unwrap_or(unique_id)
+            .to_string();
+        model.__base_attr__.materialized = materialized;
+        model
+    }
+
+    #[dbt_runtime::test]
+    async fn tables_carry_dependency_kinds_when_flag_on() {
+        let cases = [
+            ("model.test.flag_on", DbtMaterialization::Table, true, false),
+            (
+                "model.test.flag_off",
+                DbtMaterialization::Table,
+                false,
+                false,
+            ),
+            (
+                "model.test.view_flag_on",
+                DbtMaterialization::View,
+                true,
+                true,
+            ),
+        ];
+        let mut nodes = Nodes::default();
+        for (unique_id, materialized, flag, _) in &cases {
+            nodes.models.insert(
+                unique_id.to_string(),
+                Arc::new(model_comparing_selected_columns(
+                    unique_id,
+                    materialized.clone(),
+                    *flag,
+                )),
+            );
+        }
+        let ctx = test_task_runner_ctx_with_nodes(
+            None,
+            RunCacheMode::ReadWrite,
+            false,
+            Arc::new(EmptySourcesExtractor),
+            nodes,
+            cases.iter().map(|(id, ..)| id.to_string()).collect(),
+        );
+        let kinds = dependency_kinds_by_fqn(&ctx).clone();
+
+        for (unique_id, _, flag, is_view) in cases {
+            let node = ctx.nodes().get_node(unique_id).expect("node");
+            let (target, _) = relation_for_node(node).expect("relation");
+            ctx.inner
+                .run_cache_ctx
+                .run_cache_metadata
+                .insert_last_modified_epoch(target.clone(), Some(1));
+            for purpose in [
+                SqlContextPurpose::Decision,
+                SqlContextPurpose::ExecutionRecord,
+            ] {
+                let built =
+                    build_sql_context(&ctx, node, "select 1".to_string(), is_view, false, purpose)
+                        .await
+                        .expect("context");
+                let request = built.request;
+                assert_eq!(
+                    request.compare_selected_columns,
+                    flag && !is_view,
+                    "{unique_id}"
+                );
+                assert_eq!(request.tables.len(), 1, "{unique_id}: the target only");
+                for table in &request.tables {
+                    let expected = if flag && !is_view {
+                        kinds
+                            .get(&table.name)
+                            .copied()
+                            .unwrap_or(DependencyKind::Unknown)
+                    } else {
+                        DependencyKind::Unknown
+                    };
+                    assert_eq!(table.kind, expected as i32, "{unique_id}: {}", table.name);
+                }
+                if flag && !is_view {
+                    assert_eq!(
+                        request.tables[0].kind,
+                        DependencyKind::Model as i32,
+                        "the flagged model's own target is a model"
+                    );
+                }
+            }
+        }
     }
 
     /// Seeds resolve with materialized: Table (see resolve_seeds.rs).
@@ -5520,6 +6470,27 @@ mod tests {
     }
 
     #[test]
+    fn skip_response_carries_execution_id() {
+        let mut response = skip_execution_response();
+        let Some(submit_sql_response::Response::SkipExecution(skip)) = response.response.as_mut()
+        else {
+            panic!("expected skip response");
+        };
+        skip.execution_id = "exec-1".to_string();
+        let decision = record_service_decision("model.test.orders", &response, 0, true);
+        let RunCacheServiceDecision::Skip { execution_id, .. } = &decision else {
+            panic!("expected skip, got {decision:?}");
+        };
+        assert_eq!(execution_id.as_deref(), Some("exec-1"));
+        let RunCacheServiceDecision::Skip { execution_id, .. } =
+            relabel_skip_for_dev_cloned_node(true, decision)
+        else {
+            panic!("expected skip");
+        };
+        assert_eq!(execution_id.as_deref(), Some("exec-1"));
+    }
+
+    #[test]
     fn skip_response_is_honored_in_read_write_mode() {
         assert!(matches!(
             record_service_decision("model.test.orders", &skip_execution_response(), 0, true),
@@ -5527,6 +6498,7 @@ mod tests {
                 status: NodeStatus::ReusedNoChanges(_),
                 sao_stored_hash: None,
                 cached_test_result: None,
+                execution_id: None,
             }
         ));
     }
@@ -5563,6 +6535,7 @@ mod tests {
                 status: NodeStatus::ReusedNoChanges(_),
                 sao_stored_hash: None,
                 cached_test_result: Some(result),
+                execution_id: None,
             } => {
                 assert_eq!(result.failures, 2);
                 assert!(result.should_warn);
@@ -5633,6 +6606,8 @@ mod tests {
                     should_warn: false,
                     should_error: false,
                 }),
+
+                execution_id: None,
             }
         ));
     }
@@ -5655,6 +6630,7 @@ mod tests {
                 status: NodeStatus::ReusedStillFresh(message, tolerance, _),
                 sao_stored_hash: None,
                 cached_test_result: None,
+                execution_id: None,
             } => {
                 assert!(
                     message.contains("New changes detected"),
@@ -5676,6 +6652,7 @@ mod tests {
             ),
             sao_stored_hash: None,
             cached_test_result: None,
+            execution_id: None,
         };
 
         match relabel_skip_for_dev_cloned_node(true, original) {
@@ -5695,6 +6672,7 @@ mod tests {
             status: NodeStatus::ReusedNoChanges("No new changes on any upstreams".to_string()),
             sao_stored_hash: None,
             cached_test_result: None,
+            execution_id: None,
         };
 
         match relabel_skip_for_dev_cloned_node(true, original) {
@@ -5712,6 +6690,7 @@ mod tests {
             status: NodeStatus::ReusedNoChanges("No new changes on any upstreams".to_string()),
             sao_stored_hash: None,
             cached_test_result: None,
+            execution_id: None,
         };
         let relabelled = relabel_skip_for_dev_cloned_node(false, make());
         assert_eq!(relabelled, make());
@@ -5923,6 +6902,68 @@ mod tests {
     }
 
     #[dbt_runtime::test]
+    async fn state_disabled_node_and_downstream_are_not_submitted() {
+        let client = Arc::new(RecordingRunCacheClient::default());
+        let mut upstream = DbtModel::clone(&make_model(
+            "model.test.up",
+            "db",
+            "analytics",
+            "up",
+            DbtMaterialization::Table,
+        ));
+        upstream.__model_attr__.state = Some(dbt_yaml::from_str("enabled: false").unwrap());
+        let mut downstream = DbtModel::clone(&make_model(
+            "model.test.down",
+            "db",
+            "analytics",
+            "down",
+            DbtMaterialization::Table,
+        ));
+        downstream.__base_attr__.depends_on.nodes = vec!["model.test.up".to_string()];
+        downstream.__model_attr__.state = Some(dbt_yaml::from_str("enabled: true").unwrap());
+        let mut nodes = Nodes::default();
+        nodes
+            .models
+            .insert("model.test.up".to_string(), Arc::new(upstream.clone()));
+        nodes
+            .models
+            .insert("model.test.down".to_string(), Arc::new(downstream.clone()));
+        let ctx = test_task_runner_ctx_with_nodes(
+            Some(client.clone() as dbt_state::service_client::SharedRunCacheServiceClient),
+            RunCacheMode::ReadWrite,
+            false,
+            Arc::new(EmptySourcesExtractor),
+            nodes,
+            ["model.test.up", "model.test.down"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        );
+        assert_eq!(ctx.inner.run_cache_ctx.state_disabled_by.len(), 2);
+
+        for model in [&upstream, &downstream] {
+            let decision = run_cache_service_before_execution(
+                &ctx,
+                model,
+                &task_result_with_sql("select 1"),
+                None,
+            )
+            .await;
+            assert!(
+                matches!(
+                    decision,
+                    RunCacheServiceDecision::Execute {
+                        after_success: RunCacheAfterSuccess::InvalidateFreshness,
+                        sao_guard: None,
+                    }
+                ),
+                "expected execute-and-invalidate decision, got {decision:?}"
+            );
+        }
+        assert_eq!(client.submitted_count(), 0);
+    }
+
+    #[dbt_runtime::test]
     async fn full_refresh_microbatch_without_window_invalidates_instead_of_recording() {
         let client = Arc::new(RecordingRunCacheClient::default());
         let ctx = test_task_runner_ctx_with_mode_and_full_refresh(
@@ -6120,7 +7161,8 @@ mod tests {
             &ExpressionOnlySourcesExtractor,
             &type_ops,
         )
-        .expect("expression-only SQL should produce run-cache relations");
+        .expect("expression-only SQL should produce run-cache relations")
+        .relations;
 
         assert!(relations.contains_key(&fqn_of("db", "raw", "users")));
     }
@@ -6585,6 +7627,259 @@ mod tests {
         );
     }
 
+    /// Unlike `clear_stale_missing_last_modified_epoch_for_node` (which leaves a
+    /// valid cached epoch alone), `refresh_final_last_modified_epoch_for_node`
+    /// must not trust any previously cached value — it re-queries regardless of
+    /// what's cached. With no adapter wired into the test ctx, the re-query
+    /// fails open to `None`, so the previously cached epoch is overwritten
+    /// rather than preserved.
+    #[dbt_runtime::test]
+    async fn refresh_overwrites_a_previously_cached_epoch() {
+        let ctx = test_task_runner_ctx(None);
+        let model = make_model(
+            "model.test.user_name_model",
+            "db",
+            "dbt_test",
+            "user_name_model",
+            DbtMaterialization::Table,
+        );
+        let target_fqn = fqn_of("db", "dbt_test", "user_name_model");
+        ctx.inner
+            .run_cache_ctx
+            .run_cache_metadata
+            .insert_last_modified_epoch(&target_fqn, Some(1_700_000_000_000));
+
+        let refreshed = refresh_final_last_modified_epoch_for_node(&ctx, model.as_ref())
+            .await
+            .unwrap();
+
+        assert_eq!(refreshed, None);
+        assert_eq!(
+            ctx.inner
+                .run_cache_ctx
+                .run_cache_metadata
+                .last_modified_epoch(&target_fqn),
+            Some(None)
+        );
+    }
+
+    /// Caches "target missing" as a first build's submit-time probe would.
+    fn cache_target_as_missing(ctx: &TaskRunnerCtx, target_fqn: &str) {
+        let cache = &ctx.inner.run_cache_ctx.run_cache_metadata;
+        cache.insert_relation_exists(target_fqn, false);
+        cache.insert_last_modified_epoch(target_fqn, None);
+    }
+
+    /// After the post-execution refresh, the run's relation lookup must not
+    /// still answer "missing" for the target the node just built: the cache
+    /// outlives the invocation, and a stale `Some(false)` would send
+    /// `target_table_missing=true` on a later submit.
+    async fn assert_target_not_cached_missing(
+        ctx: &TaskRunnerCtx,
+        model: &dyn InternalDbtNodeAttributes,
+    ) {
+        let (target_fqn, relation) = relation_for_node(model).expect("relation");
+        assert_eq!(
+            ctx.inner
+                .run_cache_ctx
+                .run_cache_metadata
+                .relation_exists(&target_fqn),
+            None
+        );
+        // With no adapter in the test ctx, a re-query fails open to `None`.
+        assert_ne!(
+            crate::run_cache::run_cache_dev_clone::relation_exists(ctx, &target_fqn, relation)
+                .await,
+            Some(false)
+        );
+    }
+
+    /// Tracked and write-only executions resolve the final epoch through
+    /// `refresh_final_last_modified_epoch_for_node` when there is no heuristic
+    /// clock.
+    #[dbt_runtime::test]
+    async fn refresh_final_epoch_drops_cached_missing_target_existence() {
+        let ctx = test_task_runner_ctx(None);
+        let model = make_model(
+            "model.test.user_name_model",
+            "db",
+            "dbt_test",
+            "user_name_model",
+            DbtMaterialization::Incremental,
+        );
+        cache_target_as_missing(&ctx, &fqn_of("db", "dbt_test", "user_name_model"));
+
+        refresh_final_last_modified_epoch_for_node(&ctx, model.as_ref())
+            .await
+            .unwrap();
+
+        assert_target_not_cached_missing(&ctx, model.as_ref()).await;
+    }
+
+    /// ...and through the heuristic stamp when the clock is set.
+    #[dbt_runtime::test]
+    async fn final_epoch_heuristic_stamp_drops_cached_missing_target_existence() {
+        let ctx = test_task_runner_ctx(None);
+        let model = make_model(
+            "model.test.user_name_model",
+            "db",
+            "dbt_test",
+            "user_name_model",
+            DbtMaterialization::Incremental,
+        );
+        let target_fqn = fqn_of("db", "dbt_test", "user_name_model");
+        cache_target_as_missing(&ctx, &target_fqn);
+        ctx.inner
+            .run_cache_ctx
+            .heuristic_clock
+            .set(HeuristicClock {
+                start_ts_ms: 1_700_000_000_000,
+                start_instant: Instant::now(),
+            })
+            .unwrap();
+
+        let epoch = final_last_modified_epoch_for_node(&ctx, model.as_ref())
+            .await
+            .unwrap();
+
+        assert!(epoch.is_some());
+        assert_eq!(
+            ctx.inner
+                .run_cache_ctx
+                .run_cache_metadata
+                .last_modified_epoch(&target_fqn),
+            Some(epoch)
+        );
+        assert_target_not_cached_missing(&ctx, model.as_ref()).await;
+    }
+
+    /// Executions without a confirmation or record (`RunCacheAfterSuccess::None`)
+    /// go through `clear_stale_missing_last_modified_epoch_for_node`.
+    #[dbt_runtime::test]
+    async fn clear_stale_missing_epoch_drops_cached_missing_target_existence() {
+        let ctx = test_task_runner_ctx(None);
+        let model = make_model(
+            "model.test.user_name_model",
+            "db",
+            "dbt_test",
+            "user_name_model",
+            DbtMaterialization::Incremental,
+        );
+        let target_fqn = fqn_of("db", "dbt_test", "user_name_model");
+        cache_target_as_missing(&ctx, &target_fqn);
+
+        clear_stale_missing_last_modified_epoch_for_node(&ctx, model.as_ref());
+
+        assert_eq!(
+            ctx.inner
+                .run_cache_ctx
+                .run_cache_metadata
+                .last_modified_epoch(&target_fqn),
+            None
+        );
+        assert_target_not_cached_missing(&ctx, model.as_ref()).await;
+    }
+
+    #[test]
+    fn clear_stale_missing_epoch_preserves_cached_existing_target() {
+        let ctx = test_task_runner_ctx(None);
+        let model = make_model(
+            "model.test.user_name_model",
+            "db",
+            "dbt_test",
+            "user_name_model",
+            DbtMaterialization::Table,
+        );
+        let target_fqn = fqn_of("db", "dbt_test", "user_name_model");
+        let cache = &ctx.inner.run_cache_ctx.run_cache_metadata;
+        cache.insert_relation_exists(&target_fqn, true);
+        cache.insert_last_modified_epoch(&target_fqn, Some(1_700_000_000_000));
+
+        clear_stale_missing_last_modified_epoch_for_node(&ctx, model.as_ref());
+
+        assert_eq!(cache.relation_exists(&target_fqn), Some(true));
+        assert_eq!(
+            cache.last_modified_epoch(&target_fqn),
+            Some(Some(1_700_000_000_000))
+        );
+    }
+
+    /// Every post-build path drops the target's cached column schema, so a table
+    /// rebuilt in the run (e.g. a seed under `--full-refresh`) isn't sent stale
+    /// downstream.
+    #[dbt_runtime::test]
+    async fn post_build_paths_drop_cached_target_schema() {
+        use dbt_state::proto::query_cache::ColumnInfo;
+
+        let model = make_model(
+            "model.test.user_name_model",
+            "db",
+            "dbt_test",
+            "user_name_model",
+            DbtMaterialization::Table,
+        );
+        let target_fqn = fqn_of("db", "dbt_test", "user_name_model");
+        let fresh_ctx_with_cached_schema = || {
+            let ctx = test_task_runner_ctx(None);
+            ctx.inner
+                .run_cache_ctx
+                .run_cache_metadata
+                .insert_table_schema(
+                    target_fqn.clone(),
+                    Some(Arc::from(vec![ColumnInfo {
+                        name: "ID".to_string(),
+                        r#type: "NUMBER(38,0)".to_string(),
+                    }])),
+                );
+            assert!(
+                ctx.inner
+                    .run_cache_ctx
+                    .run_cache_metadata
+                    .table_schema(&target_fqn)
+                    .is_some()
+            );
+            ctx
+        };
+        let assert_schema_dropped = |ctx: &TaskRunnerCtx, path: &str| {
+            assert!(
+                ctx.inner
+                    .run_cache_ctx
+                    .run_cache_metadata
+                    .table_schema(&target_fqn)
+                    .is_none(),
+                "{path} left the target's schema cached"
+            );
+        };
+
+        let ctx = fresh_ctx_with_cached_schema();
+        refresh_final_last_modified_epoch_for_node(&ctx, model.as_ref())
+            .await
+            .unwrap();
+        assert_schema_dropped(&ctx, "refresh_final_last_modified_epoch_for_node");
+
+        let ctx = fresh_ctx_with_cached_schema();
+        ctx.inner
+            .run_cache_ctx
+            .heuristic_clock
+            .set(HeuristicClock {
+                start_ts_ms: 1_700_000_000_000,
+                start_instant: Instant::now(),
+            })
+            .unwrap();
+        final_last_modified_epoch_for_node(&ctx, model.as_ref())
+            .await
+            .unwrap();
+        assert_schema_dropped(&ctx, "the heuristic stamp");
+
+        let ctx = fresh_ctx_with_cached_schema();
+        clear_stale_missing_last_modified_epoch_for_node(&ctx, model.as_ref());
+        assert_schema_dropped(&ctx, "clear_stale_missing_last_modified_epoch_for_node");
+
+        let ctx = fresh_ctx_with_cached_schema();
+        evict_node_metadata_for_untracked_rebuild(&ctx, model.as_ref());
+        assert_schema_dropped(&ctx, "evict_node_metadata_for_untracked_rebuild");
+    }
+
     #[test]
     fn evict_node_metadata_for_untracked_rebuild_clears_valid_epoch_and_existence() {
         let ctx = test_task_runner_ctx(None);
@@ -6700,6 +7995,7 @@ mod tests {
             &BTreeSet::from([upstream_fqn.clone()]),
             &BTreeMap::new(),
             &BTreeSet::new(),
+            &BTreeMap::new(),
             false,
         )
         .await
@@ -6709,11 +8005,81 @@ mod tests {
         assert!(tables.tables.contains(&TableModifiedInfo {
             name: target_fqn,
             last_modified_epoch: Some(123),
+            kind: DependencyKind::Unknown as i32,
         }));
         assert!(tables.tables.contains(&TableModifiedInfo {
             name: upstream_fqn,
             last_modified_epoch: None,
+            kind: DependencyKind::Unknown as i32,
         }));
+    }
+
+    #[dbt_runtime::test]
+    async fn data_test_submit_does_not_look_up_its_audit_relation() {
+        let model = make_model(
+            "model.test.orders",
+            "db",
+            "analytics",
+            "orders",
+            DbtMaterialization::Table,
+        );
+        let mut test = DbtTest::default();
+        test.__common_attr__.unique_id = "test.test.not_null_orders_id".to_string();
+        test.__base_attr__.database = "db".to_string();
+        test.__base_attr__.schema = "analytics_dbt_test__audit".to_string();
+        test.__base_attr__.alias = "not_null_orders_id".to_string();
+        test.__base_attr__.materialized = DbtMaterialization::Test;
+        test.__base_attr__.depends_on.nodes = vec!["model.test.orders".to_string()];
+        let test = Arc::new(test);
+        let mut nodes = nodes_from(vec![model], vec![]);
+        nodes
+            .tests
+            .insert("test.test.not_null_orders_id".to_string(), test.clone());
+        let ctx = test_task_runner_ctx_with_nodes(
+            None,
+            RunCacheMode::ReadWrite,
+            false,
+            Arc::new(EmptySourcesExtractor),
+            nodes,
+            BTreeSet::from(["test.test.not_null_orders_id".to_string()]),
+        );
+        let audit_fqn = fqn_of("db", "analytics_dbt_test__audit", "not_null_orders_id");
+        let upstream_fqn = fqn_of("db", "analytics", "orders");
+        // The global prefetch resolved the upstream but not the audit relation.
+        ctx.inner
+            .run_cache_ctx
+            .run_cache_metadata
+            .insert_last_modified_epoch(&upstream_fqn, Some(123));
+
+        let tables = collect_table_modified_infos(
+            &ctx,
+            test.as_ref(),
+            false,
+            &BTreeSet::from([upstream_fqn.clone()]),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            tables.tables,
+            vec![TableModifiedInfo {
+                name: upstream_fqn,
+                last_modified_epoch: Some(123),
+                kind: DependencyKind::Unknown as i32,
+            }]
+        );
+        assert_eq!(
+            ctx.inner
+                .run_cache_ctx
+                .run_cache_metadata
+                .last_modified_epoch(&audit_fqn),
+            None,
+            "the audit relation must not be looked up"
+        );
     }
 
     // ── speculative submit tests ─────────────────────────────────────────────
@@ -6763,6 +8129,7 @@ mod tests {
             &BTreeSet::from([upstream_fqn.clone()]),
             &BTreeMap::new(),
             &BTreeSet::new(),
+            &BTreeMap::new(),
             true,
         )
         .await
@@ -6772,6 +8139,7 @@ mod tests {
         assert!(tables.tables.contains(&TableModifiedInfo {
             name: upstream_fqn.clone(),
             last_modified_epoch: None,
+            kind: DependencyKind::Unknown as i32,
         }));
         // A speculative build issues no blocking per-node freshness query, so an
         // unresolved upstream stays a genuine cache miss (never inserted).
@@ -6785,6 +8153,34 @@ mod tests {
     }
 
     #[dbt_runtime::test]
+    async fn speculative_build_sends_no_epoch_for_unresolvable_without_touching_cache() {
+        let (ctx, model, upstream_fqn) = ctx_model_with_unresolved_upstream();
+        let cache = &ctx.inner.run_cache_ctx.run_cache_metadata;
+        cache.insert_last_modified_epoch(&upstream_fqn, Some(5));
+
+        let tables = collect_table_modified_infos(
+            &ctx,
+            model.as_ref(),
+            false,
+            &BTreeSet::from([upstream_fqn.clone()]),
+            &BTreeMap::new(),
+            &BTreeSet::from([upstream_fqn.clone()]),
+            &BTreeMap::new(),
+            true,
+        )
+        .await
+        .unwrap();
+
+        assert!(tables.tables.contains(&TableModifiedInfo {
+            name: upstream_fqn.clone(),
+            last_modified_epoch: None,
+            kind: DependencyKind::Unknown as i32,
+        }));
+        // The shared cache keeps the prefetched epoch for the regular build.
+        assert_eq!(cache.last_modified_epoch(&upstream_fqn), Some(Some(5)));
+    }
+
+    #[dbt_runtime::test]
     async fn non_speculative_build_refreshes_unresolved_upstream() {
         let (ctx, model, upstream_fqn) = ctx_model_with_unresolved_upstream();
 
@@ -6795,6 +8191,7 @@ mod tests {
             &BTreeSet::from([upstream_fqn.clone()]),
             &BTreeMap::new(),
             &BTreeSet::new(),
+            &BTreeMap::new(),
             false,
         )
         .await
@@ -6804,6 +8201,7 @@ mod tests {
         assert!(tables.tables.contains(&TableModifiedInfo {
             name: upstream_fqn.clone(),
             last_modified_epoch: None,
+            kind: DependencyKind::Unknown as i32,
         }));
         // A non-speculative build resolves the miss with a blocking freshness
         // lookup; with no adapter wired in the test env it records an explicit
@@ -7073,6 +8471,7 @@ mod tests {
                 context,
                 &ctx.inner.materialization_resolver,
                 |_| None,
+                |_| None,
             )
         };
 
@@ -7182,10 +8581,12 @@ mod tests {
                 TableModifiedInfo {
                     name: warm_fqn.clone(),
                     last_modified_epoch: Some(111),
+                    kind: DependencyKind::Unknown as i32,
                 },
                 TableModifiedInfo {
                     name: cold_fqn.clone(),
                     last_modified_epoch: Some(222),
+                    kind: DependencyKind::Unknown as i32,
                 },
             ],
             ..Default::default()
@@ -7200,12 +8601,14 @@ mod tests {
                 TableModifiedInfo {
                     name: warm_fqn.clone(),
                     last_modified_epoch: Some(999),
+                    kind: DependencyKind::Unknown as i32,
                 },
                 // The post-prefetch refresh resolved this as unknown, so the
                 // stale speculative value is cleared to unset rather than kept.
                 TableModifiedInfo {
                     name: cold_fqn.clone(),
                     last_modified_epoch: None,
+                    kind: DependencyKind::Unknown as i32,
                 },
             ],
         );
@@ -7222,6 +8625,37 @@ mod tests {
             panic!("expected an enriched-SQL execution record");
         };
         assert!(sql.from_speculative_submit);
+    }
+
+    #[dbt_runtime::test]
+    async fn finalize_speculative_request_still_reads_the_cache_when_an_override_fails_to_render() {
+        let source = make_source_with_override("users", None, Some("{{ undefined_macro() }}"));
+        let ctx = ctx_with_sources(vec![source.clone()]);
+        let model = speculative_test_model();
+        let source_fqn = source_fqn(&source);
+        let warm_fqn = fqn_of("db", "analytics", "warm_dep");
+        ctx.inner
+            .run_cache_ctx
+            .run_cache_metadata
+            .insert_last_modified_epoch(&warm_fqn, Some(999));
+        let table = |name: &String, epoch| TableModifiedInfo {
+            name: name.clone(),
+            last_modified_epoch: Some(epoch),
+            kind: DependencyKind::Unknown as i32,
+        };
+        let request = SubmitEnrichedSqlRequest {
+            tables: vec![table(&warm_fqn, 111), table(&source_fqn, 222)],
+            ..Default::default()
+        };
+
+        let finalized = finalize_speculative_sql_request(&ctx, model.as_ref(), request).await;
+
+        assert_eq!(
+            finalized.tables,
+            // The source was not refreshed without its override, so it keeps
+            // the speculative epoch; the warm dependency is still refreshed.
+            vec![table(&warm_fqn, 999), table(&source_fqn, 222)],
+        );
     }
 
     #[test]
@@ -7310,6 +8744,8 @@ mod tests {
             execute_hooks_on_any_reuse: Some(true),
             compare_unrendered_code: None,
             ignore_external_modifications: None,
+            compare_selected_columns: None,
+            enabled: None,
         });
 
         assert!(should_execute_hooks_for_skip_reuse(&model, false));
@@ -7325,6 +8761,8 @@ mod tests {
             execute_hooks_on_any_reuse: None,
             compare_unrendered_code: None,
             ignore_external_modifications: None,
+            compare_selected_columns: None,
+            enabled: None,
         });
 
         assert!(should_execute_hooks_for_skip_reuse(&model, true));
@@ -7344,6 +8782,8 @@ mod tests {
             execute_hooks_on_any_reuse: None,
             compare_unrendered_code: None,
             ignore_external_modifications: None,
+            compare_selected_columns: None,
+            enabled: None,
         });
 
         assert_eq!(freshness_tolerance_seconds_for_node(&model, 2700), 7200);
@@ -7359,6 +8799,8 @@ mod tests {
             execute_hooks_on_any_reuse: None,
             compare_unrendered_code: None,
             ignore_external_modifications: None,
+            compare_selected_columns: None,
+            enabled: None,
         });
         model.__model_attr__.freshness = Some(ModelFreshness {
             build_after: Some(ModelFreshnessRules {
@@ -7386,6 +8828,8 @@ mod tests {
             execute_hooks_on_any_reuse: None,
             compare_unrendered_code: None,
             ignore_external_modifications: None,
+            compare_selected_columns: None,
+            enabled: None,
         });
         model.__model_attr__.freshness = Some(ModelFreshness {
             build_after: Some(ModelFreshnessRules {
@@ -7419,6 +8863,8 @@ mod tests {
             execute_hooks_on_any_reuse: None,
             compare_unrendered_code: None,
             ignore_external_modifications: None,
+            compare_selected_columns: None,
+            enabled: None,
         });
         model.__model_attr__.freshness = Some(ModelFreshness {
             build_after: Some(ModelFreshnessRules {
@@ -7445,13 +8891,33 @@ mod tests {
             execute_hooks_on_any_reuse: None,
             compare_unrendered_code: None,
             ignore_external_modifications: None,
+            compare_selected_columns: None,
+            enabled: None,
         });
         model.__common_attr__.meta.insert(
             "run_cache_tolerate_nondeterminism".to_string(),
             dbt_yaml::Value::Bool(true, dbt_yaml::Span::default()),
         );
 
-        assert!(!resolve_tolerate_nondeterminism(&model, true));
+        assert!(!resolve_tolerate_nondeterminism(&model, false, true));
+    }
+
+    #[test]
+    fn view_ignores_evaluate_volatile_sql() {
+        let model = model_with_state(ModelState {
+            lag_tolerance: None,
+            require_fresh_data_from: None,
+            evaluate_volatile_sql: Some(true),
+            pre_clone: None,
+            execute_hooks_on_any_reuse: None,
+            compare_unrendered_code: None,
+            ignore_external_modifications: None,
+            compare_selected_columns: None,
+            enabled: None,
+        });
+
+        assert!(resolve_tolerate_nondeterminism(&model, true, false));
+        assert!(!resolve_tolerate_nondeterminism(&model, false, false));
     }
 
     fn snapshot_with_state(state: ModelState) -> DbtSnapshot {
@@ -7476,15 +8942,41 @@ mod tests {
             execute_hooks_on_any_reuse: Some(true),
             compare_unrendered_code: None,
             ignore_external_modifications: None,
+            compare_selected_columns: None,
+            enabled: None,
         });
 
         assert!(should_execute_hooks_for_skip_reuse(&snapshot, false));
         assert_eq!(freshness_tolerance_seconds_for_node(&snapshot, 2700), 7200);
-        assert!(!resolve_tolerate_nondeterminism(&snapshot, true));
+        assert!(!resolve_tolerate_nondeterminism(&snapshot, false, true));
         assert_eq!(
             stale_upstream_policy_for_node(&snapshot),
             dbt_state::proto::query_cache::StaleUpstreamPolicy::All
         );
+    }
+
+    #[test]
+    fn seed_state_overrides_service_default() {
+        let mut seed = DbtSeed::default();
+        seed.__common_attr__.unique_id = "seed.test.countries".to_string();
+        assert!(resolve_ignore_external_modifications(&seed, true));
+        assert!(should_execute_hooks_for_skip_reuse(&seed, true));
+
+        seed.__seed_attr__.state = Some(SeedState {
+            execute_hooks_on_any_reuse: Some(false),
+            ignore_external_modifications: Some(false),
+            enabled: None,
+        });
+        assert!(!resolve_ignore_external_modifications(&seed, true));
+        assert!(!should_execute_hooks_for_skip_reuse(&seed, true));
+
+        seed.__seed_attr__.state = Some(SeedState {
+            execute_hooks_on_any_reuse: Some(true),
+            ignore_external_modifications: Some(true),
+            enabled: None,
+        });
+        assert!(resolve_ignore_external_modifications(&seed, false));
+        assert!(should_execute_hooks_for_skip_reuse(&seed, false));
     }
 
     fn data_test_with_state(state: DataTestState) -> DbtTest {
@@ -7496,16 +8988,18 @@ mod tests {
 
     #[test]
     fn data_test_state_config_is_honored_by_run_cache() {
-        // Data tests carry the restricted `DataTestState` (2 keys). The two supported configs are
-        // honored; the 5-key-only configs (e.g. execute_hooks_on_any_reuse) are not modeled and fall
+        // Data tests carry the restricted `DataTestState` (4 keys). The supported configs are
+        // honored; the model-only configs (e.g. execute_hooks_on_any_reuse) are not modeled and fall
         // back to the service default.
         let test = data_test_with_state(DataTestState {
             require_fresh_data_from: Some(UpdatesOn::All),
             evaluate_volatile_sql: Some(true),
             compare_unrendered_code: None,
+            compare_selected_columns: None,
+            enabled: None,
         });
 
-        assert!(!resolve_tolerate_nondeterminism(&test, true));
+        assert!(!resolve_tolerate_nondeterminism(&test, false, true));
         assert_eq!(
             stale_upstream_policy_for_node(&test),
             dbt_state::proto::query_cache::StaleUpstreamPolicy::All
@@ -7524,6 +9018,8 @@ mod tests {
             execute_hooks_on_any_reuse: None,
             compare_unrendered_code: None,
             ignore_external_modifications: None,
+            compare_selected_columns: None,
+            enabled: None,
         });
 
         assert!(resolve_compare_unrendered_code(&model, true));
@@ -7543,6 +9039,8 @@ mod tests {
             execute_hooks_on_any_reuse: None,
             compare_unrendered_code: Some(true),
             ignore_external_modifications: None,
+            compare_selected_columns: None,
+            enabled: None,
         });
         let disabled = model_with_state(ModelState {
             lag_tolerance: None,
@@ -7552,6 +9050,8 @@ mod tests {
             execute_hooks_on_any_reuse: None,
             compare_unrendered_code: Some(false),
             ignore_external_modifications: None,
+            compare_selected_columns: None,
+            enabled: None,
         });
 
         assert!(resolve_compare_unrendered_code(&enabled, false));
@@ -7568,11 +9068,15 @@ mod tests {
             execute_hooks_on_any_reuse: None,
             compare_unrendered_code: Some(true),
             ignore_external_modifications: None,
+            compare_selected_columns: None,
+            enabled: None,
         });
         let test = data_test_with_state(DataTestState {
             require_fresh_data_from: None,
             evaluate_volatile_sql: None,
             compare_unrendered_code: Some(true),
+            compare_selected_columns: None,
+            enabled: None,
         });
 
         assert!(resolve_compare_unrendered_code(&snapshot, false));
@@ -7589,6 +9093,8 @@ mod tests {
             execute_hooks_on_any_reuse: None,
             compare_unrendered_code: None,
             ignore_external_modifications: Some(true),
+            compare_selected_columns: None,
+            enabled: None,
         });
         view.__base_attr__.materialized = DbtMaterialization::View;
         assert!(resolve_ignore_external_modifications(&view, false));
@@ -7618,6 +9124,8 @@ mod tests {
                 execute_hooks_on_any_reuse: None,
                 compare_unrendered_code: None,
                 ignore_external_modifications: Some(true),
+                compare_selected_columns: None,
+                enabled: None,
             });
             assert!(resolve_ignore_external_modifications(&view, false));
         }
@@ -7630,11 +9138,15 @@ mod tests {
             execute_hooks_on_any_reuse: None,
             compare_unrendered_code: None,
             ignore_external_modifications: Some(true),
+            compare_selected_columns: None,
+            enabled: None,
         });
         let data_test = data_test_with_state(DataTestState {
             require_fresh_data_from: None,
             evaluate_volatile_sql: None,
             compare_unrendered_code: None,
+            compare_selected_columns: None,
+            enabled: None,
         });
         assert!(resolve_ignore_external_modifications(&snapshot, false));
         assert!(!resolve_ignore_external_modifications(&data_test, false));
@@ -7650,6 +9162,7 @@ mod tests {
         let tables = vec![TableModifiedInfo {
             name: "prod.analytics.customers".to_string(),
             last_modified_epoch: Some(123),
+            kind: DependencyKind::Unknown as i32,
         }];
         let query_dependencies = vec![QueryDependency {
             name: "prod.analytics.orders".to_string(),
@@ -7898,7 +9411,7 @@ mod tests {
         }
     }
 
-    struct RecordingRunCacheClient {
+    pub(crate) struct RecordingRunCacheClient {
         submitted: Mutex<Vec<SubmitEnrichedSqlRequest>>,
         speculative_submitted: Mutex<Vec<SubmitEnrichedSqlRequest>>,
         response: SubmitSqlResponse,
@@ -7906,6 +9419,10 @@ mod tests {
         /// `Disabled` (the trait default), mirroring a server that does not
         /// answer speculatively so the caller falls back to a regular submit.
         speculative_response: Option<SubmitSqlSpeculativeResponse>,
+        /// Replies to `ExtractTableReferences`, in order. With none left, the
+        /// RPC reports `Disabled`.
+        table_references: Mutex<VecDeque<ExtractTableReferencesResponse>>,
+        extract_requests: Mutex<Vec<ExtractTableReferencesRequest>>,
     }
 
     impl Default for RecordingRunCacheClient {
@@ -7915,11 +9432,24 @@ mod tests {
                 speculative_submitted: Mutex::new(Vec::new()),
                 response: ready_to_execute_response(),
                 speculative_response: None,
+                table_references: Mutex::new(VecDeque::new()),
+                extract_requests: Mutex::new(Vec::new()),
             }
         }
     }
 
     impl RecordingRunCacheClient {
+        fn with_table_references(replies: Vec<ExtractTableReferencesResponse>) -> Self {
+            Self {
+                table_references: Mutex::new(replies.into()),
+                ..Self::default()
+            }
+        }
+
+        fn extract_requests(&self) -> Vec<ExtractTableReferencesRequest> {
+            self.extract_requests.lock().unwrap().clone()
+        }
+
         fn with_response(response: SubmitSqlResponse) -> Self {
             Self {
                 response,
@@ -8007,6 +9537,18 @@ mod tests {
             _request: RecordExecutionsRequest,
         ) -> Result<RecordExecutionsResponse, RunCacheServiceError> {
             Err(RunCacheServiceError::Disabled)
+        }
+
+        async fn extract_table_references(
+            &self,
+            request: ExtractTableReferencesRequest,
+        ) -> Result<ExtractTableReferencesResponse, RunCacheServiceError> {
+            self.extract_requests.lock().unwrap().push(request);
+            self.table_references
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or(RunCacheServiceError::Disabled)
         }
     }
 
@@ -8114,6 +9656,7 @@ mod tests {
             tables: vec![TableModifiedInfo {
                 name: "db.schema.dependency".to_string(),
                 last_modified_epoch: Some(1),
+                kind: DependencyKind::Unknown as i32,
             }],
             ..Default::default()
         };
@@ -8288,6 +9831,7 @@ mod tests {
             _instruction: &'a dbt_scheduler::instructions::Instruction,
             _rendered_sql: &'a str,
             _unique_id: Option<&'a str>,
+            _adapter: Option<Arc<Adapter>>,
             _connection: &'a mut Option<Box<dyn dbt_adbc::Connection>>,
         ) -> Pin<Box<dyn Future<Output = FsResult<(Vec<RecordBatch>, SchemaRef)>> + Send + 'a>>
         {
@@ -8295,7 +9839,7 @@ mod tests {
         }
     }
 
-    struct EmptySourcesExtractor;
+    pub(crate) struct EmptySourcesExtractor;
 
     impl SourcesExtractor for EmptySourcesExtractor {
         fn extract_upstreams(
@@ -8305,8 +9849,8 @@ mod tests {
             _default_catalog: &str,
             _default_schema: &str,
             _quoted_name_ignore_case: bool,
-        ) -> FrontendResult<Vec<NamedReference<FullyQualifiedName>>> {
-            Ok(Vec::new())
+        ) -> FrontendResult<ExtractedUpstreams> {
+            Ok(ExtractedUpstreams::default())
         }
 
         fn extract_standalone_expression_upstreams(
@@ -8316,8 +9860,8 @@ mod tests {
             _default_catalog: &str,
             _default_schema: &str,
             _quoted_name_ignore_case: bool,
-        ) -> FrontendResult<Vec<NamedReference<FullyQualifiedName>>> {
-            Ok(Vec::new())
+        ) -> FrontendResult<ExtractedUpstreams> {
+            Ok(ExtractedUpstreams::default())
         }
     }
 
@@ -8335,7 +9879,7 @@ mod tests {
             _default_catalog: &str,
             _default_schema: &str,
             _quoted_name_ignore_case: bool,
-        ) -> FrontendResult<Vec<NamedReference<FullyQualifiedName>>> {
+        ) -> FrontendResult<ExtractedUpstreams> {
             Err(Box::new(synthetic_frontend_error()))
         }
 
@@ -8346,7 +9890,7 @@ mod tests {
             _default_catalog: &str,
             _default_schema: &str,
             _quoted_name_ignore_case: bool,
-        ) -> FrontendResult<Vec<NamedReference<FullyQualifiedName>>> {
+        ) -> FrontendResult<ExtractedUpstreams> {
             Err(Box::new(synthetic_frontend_error()))
         }
     }
@@ -8361,7 +9905,7 @@ mod tests {
             _default_catalog: &str,
             _default_schema: &str,
             _quoted_name_ignore_case: bool,
-        ) -> FrontendResult<Vec<NamedReference<FullyQualifiedName>>> {
+        ) -> FrontendResult<ExtractedUpstreams> {
             Err(Box::new(synthetic_frontend_error()))
         }
 
@@ -8372,15 +9916,810 @@ mod tests {
             _default_catalog: &str,
             _default_schema: &str,
             _quoted_name_ignore_case: bool,
-        ) -> FrontendResult<Vec<NamedReference<FullyQualifiedName>>> {
+        ) -> FrontendResult<ExtractedUpstreams> {
             if sql == "'alice'" {
-                Ok(Vec::new())
+                Ok(ExtractedUpstreams::default())
             } else if sql == "(select max(id) from raw.users)" {
-                Ok(vec![FullyQualifiedName::new("db", "raw", "users").into()])
+                Ok(vec![FullyQualifiedName::new("db", "raw", "users").into()].into())
             } else {
                 Err(Box::new(synthetic_frontend_error()))
             }
         }
+    }
+
+    /// Returns one regular table and one stage reference.
+    struct StageSourcesExtractor;
+
+    impl StageSourcesExtractor {
+        fn upstreams() -> Vec<NamedReference<FullyQualifiedName>> {
+            vec![
+                FullyQualifiedName::new("db", "s", "t").into(),
+                FullyQualifiedName::new("db", "s", "@S.STG").into(),
+            ]
+        }
+    }
+
+    impl SourcesExtractor for StageSourcesExtractor {
+        fn extract_upstreams(
+            &self,
+            _adapter_type: AdapterType,
+            _sql: &str,
+            _default_catalog: &str,
+            _default_schema: &str,
+            _quoted_name_ignore_case: bool,
+        ) -> FrontendResult<ExtractedUpstreams> {
+            Ok(Self::upstreams().into())
+        }
+
+        fn extract_standalone_expression_upstreams(
+            &self,
+            _adapter_type: AdapterType,
+            _sql: &str,
+            _default_catalog: &str,
+            _default_schema: &str,
+            _quoted_name_ignore_case: bool,
+        ) -> FrontendResult<ExtractedUpstreams> {
+            Ok(Self::upstreams().into())
+        }
+    }
+
+    /// Returns only a stage reference.
+    struct StageOnlySourcesExtractor;
+
+    impl SourcesExtractor for StageOnlySourcesExtractor {
+        fn extract_upstreams(
+            &self,
+            _adapter_type: AdapterType,
+            _sql: &str,
+            _default_catalog: &str,
+            _default_schema: &str,
+            _quoted_name_ignore_case: bool,
+        ) -> FrontendResult<ExtractedUpstreams> {
+            Ok(vec![FullyQualifiedName::new("db", "s", "@S.STG").into()].into())
+        }
+
+        fn extract_standalone_expression_upstreams(
+            &self,
+            adapter_type: AdapterType,
+            sql: &str,
+            catalog: &str,
+            schema: &str,
+            ignore_case: bool,
+        ) -> FrontendResult<ExtractedUpstreams> {
+            self.extract_upstreams(adapter_type, sql, catalog, schema, ignore_case)
+        }
+    }
+
+    #[test]
+    fn parse_sql_relations_for_adapter_reports_stage_references() {
+        let type_ops = DefaultTypeOps::new(AdapterType::Snowflake);
+        let parsed = parse_sql_relations_for_adapter(
+            AdapterType::Snowflake,
+            "select * from t, @s.stg",
+            "db",
+            "s",
+            false,
+            &StageSourcesExtractor,
+            &type_ops,
+        )
+        .expect("stage references should not fail parsing");
+
+        assert_eq!(
+            parsed.relations.keys().cloned().collect::<Vec<_>>(),
+            vec![fqn_of("db", "s", "t")]
+        );
+        assert_eq!(
+            parsed.unsupported_references,
+            BTreeSet::from(["@S.STG".to_string()])
+        );
+    }
+
+    #[dbt_runtime::test]
+    async fn model_reading_stage_directly_has_incomplete_metadata() {
+        let ctx = test_task_runner_ctx_with_mode_and_sources_extractor(
+            None,
+            RunCacheMode::ReadWrite,
+            false,
+            Arc::new(StageOnlySourcesExtractor),
+        );
+        let adapter = ctx
+            .adapter_store()
+            .get(AdapterType::Snowflake)
+            .expect("mock adapter");
+        let ctx = ctx_with_adapter_in_env(&ctx, &adapter);
+        let model = make_model(
+            "model.test.reads_stage",
+            "db",
+            "s",
+            "reads_stage",
+            DbtMaterialization::Table,
+        );
+
+        let deps = collect_query_dependencies(&ctx, model.as_ref(), "select 1", false)
+            .await
+            .expect("stage references should fail open");
+
+        assert!(!deps.metadata_complete);
+    }
+
+    #[dbt_runtime::test]
+    async fn view_reading_stage_directly_stays_complete() {
+        let ctx = test_task_runner_ctx_with_mode_and_sources_extractor(
+            None,
+            RunCacheMode::ReadWrite,
+            false,
+            Arc::new(StageSourcesExtractor),
+        );
+        let model = make_model(
+            "model.test.view_reads_stage",
+            "db",
+            "s",
+            "view_reads_stage",
+            DbtMaterialization::View,
+        );
+
+        let deps = collect_query_dependencies(&ctx, model.as_ref(), "select 1", true)
+            .await
+            .expect("views skip dependency collection");
+
+        assert!(deps.metadata_complete);
+    }
+
+    #[dbt_runtime::test]
+    async fn custom_materialization_reading_stage_has_incomplete_metadata() {
+        let ctx = test_task_runner_ctx_with_mode_and_sources_extractor(
+            None,
+            RunCacheMode::ReadWrite,
+            false,
+            Arc::new(StageOnlySourcesExtractor),
+        );
+        let adapter = ctx
+            .adapter_store()
+            .get(AdapterType::Snowflake)
+            .expect("mock adapter");
+        let ctx = ctx_with_adapter_in_env(&ctx, &adapter);
+        let model = make_model(
+            "model.test.custom_reads_stage",
+            "db",
+            "s",
+            "custom_reads_stage",
+            DbtMaterialization::Unknown("custom_table".to_string()),
+        );
+
+        let deps = query_dependencies_for_parse_error(
+            &ctx,
+            model.as_ref(),
+            "select 1",
+            synthetic_extraction_error(),
+        )
+        .await
+        .expect("stage references should fail open");
+
+        assert!(!deps.metadata_complete);
+    }
+
+    /// Returns a table and a named stage with its details, the stage also as a
+    /// table named by its location, like the SQL frontend does.
+    struct NamedStageSourcesExtractor {
+        with_table: bool,
+    }
+
+    impl NamedStageSourcesExtractor {
+        fn upstreams(&self) -> ExtractedUpstreams {
+            let mut tables = vec![FullyQualifiedName::new("db", "s", "@stg/2024/").into()];
+            if self.with_table {
+                tables.push(FullyQualifiedName::new("db", "s", "t").into());
+            }
+            ExtractedUpstreams {
+                tables,
+                stages: BTreeSet::from([StageReference {
+                    location: "@stg/2024/".to_string(),
+                    pattern: Some(".*csv".to_string()),
+                }]),
+                ..Default::default()
+            }
+        }
+    }
+
+    impl SourcesExtractor for NamedStageSourcesExtractor {
+        fn extract_upstreams(
+            &self,
+            _adapter_type: AdapterType,
+            _sql: &str,
+            _default_catalog: &str,
+            _default_schema: &str,
+            _quoted_name_ignore_case: bool,
+        ) -> FrontendResult<ExtractedUpstreams> {
+            Ok(self.upstreams())
+        }
+
+        fn extract_standalone_expression_upstreams(
+            &self,
+            _adapter_type: AdapterType,
+            _sql: &str,
+            _default_catalog: &str,
+            _default_schema: &str,
+            _quoted_name_ignore_case: bool,
+        ) -> FrontendResult<ExtractedUpstreams> {
+            Ok(self.upstreams())
+        }
+    }
+
+    /// The name the dbt State service gives the stage
+    /// [`NamedStageSourcesExtractor`] returns, read by a model in `db.s`.
+    const NAMED_STAGE: &str = r#"@"DB"."S"."STG"/2024/ (PATTERN => '.*csv')"#;
+
+    #[test]
+    fn parse_sql_relations_for_adapter_tracks_named_stages() {
+        let type_ops = DefaultTypeOps::new(AdapterType::Snowflake);
+        let parsed = parse_sql_relations_for_adapter(
+            AdapterType::Snowflake,
+            "select * from t, @stg/2024/ (pattern => '.*csv')",
+            "db",
+            "s",
+            false,
+            &NamedStageSourcesExtractor { with_table: true },
+            &type_ops,
+        )
+        .expect("stage references should not fail parsing");
+
+        assert_eq!(
+            parsed.relations.keys().cloned().collect::<Vec<_>>(),
+            vec![fqn_of("db", "s", "t")]
+        );
+        assert!(parsed.unsupported_references.is_empty());
+        assert_eq!(
+            parsed.stages.keys().map(String::as_str).collect::<Vec<_>>(),
+            [NAMED_STAGE]
+        );
+        assert_eq!(
+            parsed.stages[NAMED_STAGE].list_sql,
+            r#"LIST @"DB"."S"."STG"/2024/ PATTERN = '.*csv'"#
+        );
+    }
+
+    #[dbt_runtime::test]
+    async fn model_reading_named_stage_directly_tracks_it() {
+        let ctx = test_task_runner_ctx_with_mode_and_sources_extractor(
+            None,
+            RunCacheMode::ReadWrite,
+            false,
+            Arc::new(NamedStageSourcesExtractor { with_table: false }),
+        );
+        let adapter = ctx
+            .adapter_store()
+            .get(AdapterType::Snowflake)
+            .expect("mock adapter");
+        let ctx = ctx_with_adapter_in_env(&ctx, &adapter);
+        let model = make_model(
+            "model.test.reads_stage",
+            "db",
+            "s",
+            "reads_stage",
+            DbtMaterialization::Table,
+        );
+
+        let deps = collect_query_dependencies(&ctx, model.as_ref(), "select 1", false)
+            .await
+            .expect("named stages are tracked");
+
+        assert!(deps.metadata_complete);
+        assert_eq!(
+            deps.stages.keys().map(String::as_str).collect::<Vec<_>>(),
+            [NAMED_STAGE]
+        );
+        assert!(deps.seen_tables.is_empty());
+        assert!(deps.parser_seen_relations.is_empty());
+    }
+
+    #[dbt_runtime::test]
+    async fn custom_materialization_reading_named_stage_tracks_it() {
+        let ctx = test_task_runner_ctx_with_mode_and_sources_extractor(
+            None,
+            RunCacheMode::ReadWrite,
+            false,
+            Arc::new(NamedStageSourcesExtractor { with_table: false }),
+        );
+        let adapter = ctx
+            .adapter_store()
+            .get(AdapterType::Snowflake)
+            .expect("mock adapter");
+        let ctx = ctx_with_adapter_in_env(&ctx, &adapter);
+        let model = make_model(
+            "model.test.custom_reads_stage",
+            "db",
+            "s",
+            "custom_reads_stage",
+            DbtMaterialization::Unknown("custom_table".to_string()),
+        );
+
+        let deps = query_dependencies_for_parse_error(
+            &ctx,
+            model.as_ref(),
+            "select 1",
+            synthetic_extraction_error(),
+        )
+        .await
+        .expect("named stages are tracked");
+
+        assert!(deps.metadata_complete);
+        assert_eq!(
+            deps.stages.keys().map(String::as_str).collect::<Vec<_>>(),
+            [NAMED_STAGE]
+        );
+    }
+
+    #[dbt_runtime::test]
+    async fn stages_are_sent_as_tables_with_their_last_modified_epoch() {
+        let model = make_model(
+            "model.test.reads_stage",
+            "db",
+            "s",
+            "reads_stage",
+            DbtMaterialization::Table,
+        );
+        let ctx = test_task_runner_ctx_with_nodes(
+            None,
+            RunCacheMode::ReadWrite,
+            false,
+            Arc::new(EmptySourcesExtractor),
+            nodes_from(vec![model.clone()], vec![]),
+            ["model.test.reads_stage".to_string()].into_iter().collect(),
+        );
+        let stage = |name: &str| StageDependency {
+            name: name.to_string(),
+            list_sql: format!("LIST {name}"),
+        };
+        let listed = r#"@"DB"."S"."LISTED""#;
+        let unlisted = r#"@"DB"."S"."UNLISTED""#;
+        ctx.inner
+            .run_cache_ctx
+            .run_cache_metadata
+            .insert_last_modified_epoch(listed, Some(1694505600000));
+
+        // Speculative: reads the cache only, so the unlisted stage has no epoch
+        let tables = collect_table_modified_infos(
+            &ctx,
+            model.as_ref(),
+            false,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &BTreeMap::from([
+                (listed.to_string(), stage(listed)),
+                (unlisted.to_string(), stage(unlisted)),
+            ]),
+            true,
+        )
+        .await
+        .unwrap();
+
+        assert!(tables.metadata_complete);
+        assert!(tables.tables.contains(&TableModifiedInfo {
+            name: listed.to_string(),
+            last_modified_epoch: Some(1694505600000),
+            kind: DependencyKind::Unknown as i32,
+        }));
+        assert!(tables.tables.contains(&TableModifiedInfo {
+            name: unlisted.to_string(),
+            last_modified_epoch: None,
+            kind: DependencyKind::Unknown as i32,
+        }));
+    }
+
+    /// Returns the given tables, table-valued functions and stages.
+    #[derive(Default)]
+    struct TableFunctionSourcesExtractor {
+        tables: Vec<FullyQualifiedName>,
+        table_functions: Vec<TableFunctionReference>,
+        stages: Vec<StageReference>,
+    }
+
+    impl TableFunctionSourcesExtractor {
+        fn upstreams(&self) -> ExtractedUpstreams {
+            ExtractedUpstreams {
+                tables: self.tables.iter().cloned().map(Into::into).collect(),
+                table_functions: self.table_functions.iter().cloned().collect(),
+                stages: self.stages.iter().cloned().collect(),
+            }
+        }
+    }
+
+    /// `table_changes` reading `db.s.<table>`.
+    fn table_changes(table: &str) -> TableFunctionReference {
+        TableFunctionReference {
+            name: "table_changes".to_string(),
+            sql: Some(format!("table_changes('db.s.{table}', 0)")),
+        }
+    }
+
+    /// A reply that resolves each call to the matching table.
+    fn resolved(tables: &[[&str; 3]]) -> ExtractTableReferencesResponse {
+        ExtractTableReferencesResponse {
+            results: tables
+                .iter()
+                .map(|parts| SqlTableReferences {
+                    parsed: true,
+                    references: vec![TableReference {
+                        parts: parts.iter().map(|p| p.to_string()).collect(),
+                        fqn: format!("\"{}\"", parts.join("\".\"")),
+                    }],
+                    unresolved_references: vec![],
+                })
+                .collect(),
+        }
+    }
+
+    /// The name the run cache gives the table `db.s.<table>`, as the target
+    /// of a model.
+    fn tvf_source_fqn(table: &str) -> String {
+        let model = make_model(
+            "model.test.source",
+            "db",
+            "s",
+            table,
+            DbtMaterialization::Table,
+        );
+        relation_for_node(model.as_ref()).unwrap().0
+    }
+
+    impl SourcesExtractor for TableFunctionSourcesExtractor {
+        fn extract_upstreams(
+            &self,
+            _adapter_type: AdapterType,
+            _sql: &str,
+            _default_catalog: &str,
+            _default_schema: &str,
+            _quoted_name_ignore_case: bool,
+        ) -> FrontendResult<ExtractedUpstreams> {
+            Ok(self.upstreams())
+        }
+
+        fn extract_standalone_expression_upstreams(
+            &self,
+            _adapter_type: AdapterType,
+            _sql: &str,
+            _default_catalog: &str,
+            _default_schema: &str,
+            _quoted_name_ignore_case: bool,
+        ) -> FrontendResult<ExtractedUpstreams> {
+            Ok(self.upstreams())
+        }
+    }
+
+    #[test]
+    fn parse_sql_relations_for_adapter_reports_table_functions() {
+        let type_ops = DefaultTypeOps::new(AdapterType::Databricks);
+        let parsed = parse_sql_relations_for_adapter(
+            AdapterType::Databricks,
+            "select * from t, table_changes('db.s.src', 0)",
+            "db",
+            "s",
+            false,
+            &TableFunctionSourcesExtractor {
+                tables: vec![FullyQualifiedName::new("db", "s", "t")],
+                table_functions: vec![table_changes("src")],
+                ..Default::default()
+            },
+            &type_ops,
+        )
+        .expect("table functions should not fail parsing");
+
+        assert_eq!(parsed.relations.len(), 1);
+        assert!(parsed.unsupported_references.is_empty());
+        assert_eq!(
+            parsed.table_functions,
+            BTreeSet::from([table_changes("src")])
+        );
+    }
+
+    #[test]
+    fn parse_sql_relations_for_adapter_without_table_functions_has_no_unsupported_references() {
+        let type_ops = DefaultTypeOps::new(AdapterType::Databricks);
+        let parsed = parse_sql_relations_for_adapter(
+            AdapterType::Databricks,
+            "select * from t, range(10)",
+            "db",
+            "s",
+            false,
+            &TableFunctionSourcesExtractor {
+                tables: vec![FullyQualifiedName::new("db", "s", "t")],
+                ..Default::default()
+            },
+            &type_ops,
+        )
+        .expect("parse");
+
+        assert_eq!(parsed.relations.len(), 1);
+        assert!(parsed.unsupported_references.is_empty());
+        assert!(parsed.table_functions.is_empty());
+    }
+
+    /// A context whose model reads what `extractor` returns, with `client` as
+    /// the dbt State service and a view traverser that finds no views.
+    fn table_function_ctx(
+        client: Option<Arc<RecordingRunCacheClient>>,
+        extractor: TableFunctionSourcesExtractor,
+    ) -> TaskRunnerCtx {
+        let extractor: Arc<dyn SourcesExtractor> = Arc::new(extractor);
+        let traverser = ViewDefinitionTraverser::new(
+            Arc::new(MockMetadataAdapter::with_response(
+                MockFreshnessResponse::Ok(Vec::new()),
+            )),
+            Arc::clone(&extractor),
+        );
+        let ctx = test_task_runner_ctx_with_view_traverser(
+            client.map(|client| client as dbt_state::service_client::SharedRunCacheServiceClient),
+            RunCacheMode::ReadWrite,
+            false,
+            extractor,
+            Nodes::default(),
+            BTreeSet::new(),
+            Some(Arc::new(traverser)),
+        );
+        let adapter = ctx
+            .adapter_store()
+            .get(AdapterType::Snowflake)
+            .expect("mock adapter");
+        ctx_with_adapter_in_env(&ctx, &adapter)
+    }
+
+    fn table_model(name: &str) -> Arc<DbtModel> {
+        make_model(
+            &format!("model.test.{name}"),
+            "db",
+            "s",
+            name,
+            DbtMaterialization::Table,
+        )
+    }
+
+    #[dbt_runtime::test]
+    async fn model_reading_table_function_directly_resolves_its_source() {
+        let client = Arc::new(RecordingRunCacheClient::with_table_references(vec![
+            resolved(&[["db", "s", "src"]]),
+        ]));
+        let ctx = table_function_ctx(
+            Some(client.clone()),
+            TableFunctionSourcesExtractor {
+                table_functions: vec![table_changes("src")],
+                ..Default::default()
+            },
+        );
+        let model = table_model("reads_tvf");
+
+        let deps = collect_query_dependencies(&ctx, model.as_ref(), "select 1", false)
+            .await
+            .expect("collect");
+
+        assert!(deps.metadata_complete);
+        assert!(deps.seen_tables.contains(&tvf_source_fqn("src")));
+        assert!(
+            deps.parser_seen_relations
+                .contains_key(&tvf_source_fqn("src"))
+        );
+        let requests = client.extract_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].sqls,
+            ["SELECT * FROM table_changes('db.s.src', 0)"]
+        );
+        assert_eq!(requests[0].default_catalog, "db");
+        assert_eq!(requests[0].default_schema.as_deref(), Some("s"));
+    }
+
+    #[dbt_runtime::test]
+    async fn model_reading_table_and_table_function_resolves() {
+        let client = Arc::new(RecordingRunCacheClient::with_table_references(vec![
+            resolved(&[["db", "s", "src"]]),
+        ]));
+        let ctx = table_function_ctx(
+            Some(client),
+            TableFunctionSourcesExtractor {
+                tables: vec![FullyQualifiedName::new("db", "s", "t")],
+                table_functions: vec![table_changes("src")],
+                ..Default::default()
+            },
+        );
+        let model = table_model("reads_table_and_tvf");
+
+        let deps = collect_query_dependencies(&ctx, model.as_ref(), "select 1", false)
+            .await
+            .expect("collect");
+
+        assert!(deps.metadata_complete);
+        assert!(deps.seen_tables.contains(&tvf_source_fqn("t")));
+        assert!(deps.seen_tables.contains(&tvf_source_fqn("src")));
+    }
+
+    #[dbt_runtime::test]
+    async fn custom_materialization_reading_table_function_resolves() {
+        let client = Arc::new(RecordingRunCacheClient::with_table_references(vec![
+            resolved(&[["db", "s", "src"]]),
+        ]));
+        let ctx = table_function_ctx(
+            Some(client.clone()),
+            TableFunctionSourcesExtractor {
+                table_functions: vec![table_changes("src")],
+                ..Default::default()
+            },
+        );
+        let model = make_model(
+            "model.test.custom_reads_tvf",
+            "db",
+            "s",
+            "custom_reads_tvf",
+            DbtMaterialization::Unknown("custom_table".to_string()),
+        );
+
+        let deps = query_dependencies_for_parse_error(
+            &ctx,
+            model.as_ref(),
+            "select 1",
+            synthetic_extraction_error(),
+        )
+        .await
+        .expect("collect");
+
+        // Resolved from the SQL, without falling back to the manifest graph.
+        assert!(deps.metadata_complete);
+        assert_eq!(deps.seen_tables, BTreeSet::from([tvf_source_fqn("src")]));
+        assert_eq!(client.extract_requests().len(), 1);
+    }
+
+    #[dbt_runtime::test]
+    async fn model_with_unresolved_table_function_runs_without_state() {
+        let unresolved = ExtractTableReferencesResponse {
+            results: vec![SqlTableReferences {
+                parsed: true,
+                references: vec![],
+                unresolved_references: vec!["read_files('/x')".to_string()],
+            }],
+        };
+        let client = Arc::new(RecordingRunCacheClient::with_table_references(vec![
+            unresolved,
+        ]));
+        let ctx = table_function_ctx(
+            Some(client),
+            TableFunctionSourcesExtractor {
+                table_functions: vec![TableFunctionReference {
+                    name: "read_files".to_string(),
+                    sql: Some("read_files('/x')".to_string()),
+                }],
+                ..Default::default()
+            },
+        );
+        let model = table_model("reads_files");
+
+        let deps = collect_query_dependencies(&ctx, model.as_ref(), "select 1", false)
+            .await
+            .expect("table functions should fail open");
+
+        assert!(!deps.metadata_complete);
+    }
+
+    #[dbt_runtime::test]
+    async fn model_with_table_function_and_no_client_runs_without_state() {
+        let ctx = table_function_ctx(
+            None,
+            TableFunctionSourcesExtractor {
+                table_functions: vec![table_changes("src")],
+                ..Default::default()
+            },
+        );
+        let model = table_model("reads_tvf_no_client");
+
+        let deps = collect_query_dependencies(&ctx, model.as_ref(), "select 1", false)
+            .await
+            .expect("table functions should fail open");
+
+        assert!(!deps.metadata_complete);
+    }
+
+    #[dbt_runtime::test]
+    async fn table_function_with_user_stage_skips_resolution() {
+        let client = Arc::new(RecordingRunCacheClient::with_table_references(vec![
+            resolved(&[["db", "s", "src"]]),
+        ]));
+        let ctx = table_function_ctx(
+            Some(client.clone()),
+            TableFunctionSourcesExtractor {
+                table_functions: vec![table_changes("src")],
+                stages: vec![StageReference {
+                    location: "@~/f.csv".to_string(),
+                    pattern: None,
+                }],
+                ..Default::default()
+            },
+        );
+        let model = table_model("reads_tvf_and_user_stage");
+
+        let deps = collect_query_dependencies(&ctx, model.as_ref(), "select 1", false)
+            .await
+            .expect("unsupported references should fail open");
+
+        assert!(!deps.metadata_complete);
+        assert!(client.extract_requests().is_empty());
+    }
+
+    #[dbt_runtime::test]
+    async fn table_function_reading_own_target_is_declared_once() {
+        let client = Arc::new(RecordingRunCacheClient::with_table_references(vec![
+            resolved(&[["db", "s", "incremental"]]),
+        ]));
+        let ctx = table_function_ctx(
+            Some(client),
+            TableFunctionSourcesExtractor {
+                table_functions: vec![table_changes("incremental")],
+                ..Default::default()
+            },
+        );
+        let model = table_model("incremental");
+        let target = tvf_source_fqn("incremental");
+        ctx.inner
+            .run_cache_ctx
+            .run_cache_metadata
+            .insert_last_modified_epoch(&target, Some(123));
+
+        let deps = collect_query_dependencies(&ctx, model.as_ref(), "select 1", false)
+            .await
+            .expect("collect");
+        assert!(deps.metadata_complete);
+        let tables = collect_table_modified_infos(
+            &ctx,
+            model.as_ref(),
+            false,
+            &deps.seen_tables,
+            &deps.parser_seen_relations,
+            &deps.unresolvable_tables,
+            &deps.stages,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert!(tables.metadata_complete);
+        let declared = tables.tables.iter().filter(|t| t.name == target).count();
+        assert_eq!(declared, 1);
+    }
+
+    #[dbt_runtime::test]
+    async fn speculative_build_sends_table_function_source_without_epoch() {
+        let client = Arc::new(RecordingRunCacheClient::with_table_references(vec![
+            resolved(&[["db", "s", "src"]]),
+        ]));
+        let ctx = table_function_ctx(
+            Some(client),
+            TableFunctionSourcesExtractor {
+                table_functions: vec![table_changes("src")],
+                ..Default::default()
+            },
+        );
+        let model = table_model("reads_tvf_speculative");
+
+        let deps = collect_query_dependencies(&ctx, model.as_ref(), "select 1", false)
+            .await
+            .expect("collect");
+        let tables = collect_table_modified_infos(
+            &ctx,
+            model.as_ref(),
+            false,
+            &deps.seen_tables,
+            &deps.parser_seen_relations,
+            &deps.unresolvable_tables,
+            &deps.stages,
+            true,
+        )
+        .await
+        .unwrap();
+
+        // The prefetch has not seen the source, and a speculative build
+        // queries nothing: the source is sent without an epoch ("now").
+        assert!(tables.tables.contains(&TableModifiedInfo {
+            name: tvf_source_fqn("src"),
+            last_modified_epoch: None,
+            kind: DependencyKind::Unknown as i32,
+        }));
     }
 
     fn synthetic_frontend_error() -> FrontendError {
@@ -8402,7 +10741,7 @@ mod tests {
         }
     }
 
-    fn test_task_runner_ctx(
+    pub(crate) fn test_task_runner_ctx(
         run_cache_service_client: Option<dbt_state::service_client::SharedRunCacheServiceClient>,
     ) -> TaskRunnerCtx {
         test_task_runner_ctx_with_mode(run_cache_service_client, RunCacheMode::ReadWrite)
@@ -8448,7 +10787,7 @@ mod tests {
         )
     }
 
-    fn test_task_runner_ctx_with_nodes(
+    pub(crate) fn test_task_runner_ctx_with_nodes(
         run_cache_service_client: Option<dbt_state::service_client::SharedRunCacheServiceClient>,
         run_cache_mode: RunCacheMode,
         full_refresh: bool,
@@ -8456,12 +10795,34 @@ mod tests {
         nodes: Nodes,
         selected_nodes: BTreeSet<String>,
     ) -> TaskRunnerCtx {
+        test_task_runner_ctx_with_view_traverser(
+            run_cache_service_client,
+            run_cache_mode,
+            full_refresh,
+            sources_extractor,
+            nodes,
+            selected_nodes,
+            None,
+        )
+    }
+
+    fn test_task_runner_ctx_with_view_traverser(
+        run_cache_service_client: Option<dbt_state::service_client::SharedRunCacheServiceClient>,
+        run_cache_mode: RunCacheMode,
+        full_refresh: bool,
+        sources_extractor: Arc<dyn SourcesExtractor>,
+        nodes: Nodes,
+        selected_nodes: BTreeSet<String>,
+        view_traverser: Option<Arc<ViewDefinitionTraverser>>,
+    ) -> TaskRunnerCtx {
         let _ = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::ERROR)
             .try_init();
         let span = tracing::error_span!("run_cache_service_test");
         let _guard = span.enter();
 
+        let state_disabled_by =
+            dbt_state::node_state_config::resolve_state_disabled_by(&nodes, &selected_nodes);
         let resolver_state = Arc::new(test_resolver_state_with_nodes(nodes));
         let args = RunTasksArgs {
             run_cache_mode,
@@ -8487,19 +10848,27 @@ mod tests {
             Default::default(),
             Arc::new(crate::span_manager::SpanManager::new_empty()),
             Execute::Remote,
-            test_adapter_store(),
+            test_adapter_globals(&resolver_state.dbt_profile),
             sources_extractor,
+            Arc::new(crate::sql_rewriter::DefaultSqlRewriter),
             RunCacheCtx {
                 run_cache_metadata: Arc::new(RunCacheMetadataCache::new()),
                 run_cache_dev_cloned_nodes: SccHashMap::default(),
+                on_run_end_executions: SccHashMap::default(),
                 run_cache_deferred_fqns: BTreeSet::new(),
                 run_cache_service_requested: true,
                 run_cache_service_config: Some(RunCacheServiceConfig::disabled()),
                 run_cache_service_client,
+                state_disabled_by,
                 state_explain_log_path: None,
-                view_traverser: None,
+                view_traverser,
+                table_function_resolutions: Default::default(),
                 heuristic_clock: std::sync::OnceLock::new(),
                 prefetch: Default::default(),
+                schema_prefetch: Default::default(),
+                dependency_kinds: std::sync::OnceLock::new(),
+                selected_target_fqns: std::sync::OnceLock::new(),
+                source_freshness_overrides: std::sync::OnceLock::new(),
                 shared_event_order: SharedEventOrder::new(),
                 telemetry_session_start: std::sync::OnceLock::new(),
                 telemetry_session_ended: std::sync::atomic::AtomicBool::new(false),
@@ -8519,25 +10888,28 @@ mod tests {
         }
     }
 
-    fn test_task_runner_ctx_with_adapter_type(adapter_type: AdapterType) -> TaskRunnerCtx {
+    fn test_task_runner_ctx_with_db_config(db_config: DbConfig) -> TaskRunnerCtx {
         let mut ctx = test_task_runner_ctx(None);
+        let adapter_globals = test_adapter_globals(&test_dbt_profile(db_config));
         Arc::get_mut(&mut ctx.inner)
             .expect("sole owner of inner right after construction")
-            .adapter_store = test_adapter_store_for(adapter_type);
+            .adapter_globals = adapter_globals;
         ctx
     }
 
-    fn test_adapter_store() -> Arc<AdapterStore> {
-        test_adapter_store_for(AdapterType::Snowflake)
-    }
-
-    fn test_adapter_store_for(adapter_type: AdapterType) -> Arc<AdapterStore> {
-        Arc::new(AdapterStore::new_mock(vec![adapter_type], adapter_type).expect("valid store"))
+    /// Mock adapters for the adapters `profile` declares, with the scopes of the same profile.
+    fn test_adapter_globals(profile: &DbtProfile) -> NodeAdapterGlobals {
+        let store = AdapterStore::new_mock(
+            profile.adapters.keys().copied().collect(),
+            profile.default_adapter,
+        )
+        .expect("valid store");
+        NodeAdapterGlobals::new(Arc::new(store), profile)
     }
 
     #[dbt_runtime::test]
     async fn run_cache_dialect_sets_plain_dialect_for_default_redshift() {
-        let ctx = test_task_runner_ctx_with_adapter_type(AdapterType::Redshift);
+        let ctx = test_task_runner_ctx_with_db_config(DbConfig::Redshift(Box::default()));
         assert_eq!(run_cache_dialect(&ctx), "redshift");
     }
 
@@ -8549,7 +10921,7 @@ mod tests {
 
     #[dbt_runtime::test]
     async fn run_cache_dialect_sets_normalization_dialect_for_redshift_case_sensitive() {
-        let ctx = test_task_runner_ctx_with_adapter_type(AdapterType::Redshift);
+        let ctx = test_task_runner_ctx_with_db_config(DbConfig::Redshift(Box::default()));
         ctx.inner
             .run_cache_ctx
             .redshift_case_sensitivity_enabled
@@ -8577,7 +10949,7 @@ mod tests {
 
     #[dbt_runtime::test]
     async fn run_cache_service_redshift_case_sensitivity_enabled_defaults_false() {
-        let ctx = test_task_runner_ctx_with_adapter_type(AdapterType::Redshift);
+        let ctx = test_task_runner_ctx_with_db_config(DbConfig::Redshift(Box::default()));
 
         let adapter = ctx
             .adapter_store()
@@ -8586,7 +10958,7 @@ mod tests {
 
         let ctx = ctx_with_adapter_in_env(&ctx, &adapter);
 
-        run_cache_service_before_run(&ctx).await.unwrap();
+        run_cache_service_before_run(&ctx, true).await.unwrap();
 
         assert_eq!(
             ctx.inner
@@ -8594,6 +10966,33 @@ mod tests {
                 .redshift_case_sensitivity_enabled
                 .get(),
             Some(&false)
+        );
+    }
+
+    #[dbt_runtime::test]
+    async fn run_cache_service_before_run_without_run_phase_skips_warehouse_work() {
+        let ctx = test_task_runner_ctx_with_db_config(DbConfig::Redshift(Box::default()));
+
+        let adapter = ctx
+            .adapter_store()
+            .get(AdapterType::Redshift)
+            .expect("mock Redshift adapter");
+
+        let ctx = ctx_with_adapter_in_env(&ctx, &adapter);
+
+        run_cache_service_before_run(&ctx, false).await.unwrap();
+
+        assert!(
+            !ctx.inner.run_cache_ctx.prefetch.is_started(),
+            "no last-modified prefetch without Run-phase tasks"
+        );
+        assert!(ctx.inner.run_cache_ctx.heuristic_clock.get().is_none());
+        assert!(
+            ctx.inner
+                .run_cache_ctx
+                .redshift_case_sensitivity_enabled
+                .get()
+                .is_none()
         );
     }
 
@@ -8616,9 +11015,7 @@ mod tests {
         relation_type: RelationType,
     ) -> Arc<dyn BaseRelation> {
         let relation = clone_target(Some(relation_type));
-        let jinja_state = ctx
-            .env
-            .new_state_with_context(ctx.inner.base_context.clone());
+        let jinja_state = ctx.env.new_state_with_context(ctx.base_context_overlay());
         adapter
             .cache_added(&jinja_state, Arc::clone(&relation))
             .expect("cache relation");
@@ -8640,7 +11037,9 @@ mod tests {
             .expect("table is cached before clone");
         assert_eq!(cached.relation().relation_type(), Some(RelationType::Table));
 
-        drop_clone_target_before_clone(&ctx, Arc::clone(&target));
+        let replaced = drop_clone_target_before_clone(&ctx, Arc::clone(&target))
+            .expect("the table occupying the target is returned");
+        assert_eq!(replaced.relation_type(), Some(RelationType::Table));
 
         let existing = adapter
             .engine()
@@ -8668,7 +11067,9 @@ mod tests {
             .expect("view is cached before clone");
         assert_eq!(cached.relation().relation_type(), Some(RelationType::View));
 
-        drop_clone_target_before_clone(&ctx, Arc::clone(&target));
+        let replaced = drop_clone_target_before_clone(&ctx, Arc::clone(&target))
+            .expect("the dropped view is returned");
+        assert_eq!(replaced.relation_type(), Some(RelationType::View));
 
         assert!(
             adapter
@@ -8795,7 +11196,10 @@ mod tests {
             .expect("mock adapter");
         let target = clone_target(None);
 
-        drop_clone_target_before_clone(&ctx, Arc::clone(&target));
+        // The mock adapter reports an untyped relation for any target it has not
+        // cached, so the "existing" relation passed on to grants carries no type.
+        let replaced = drop_clone_target_before_clone(&ctx, Arc::clone(&target));
+        assert_eq!(replaced.and_then(|relation| relation.relation_type()), None);
 
         assert!(
             adapter
@@ -8804,6 +11208,414 @@ mod tests {
                 .get_relation(target.as_ref())
                 .is_none()
         );
+    }
+
+    /// A one-adapter profile on `db_config`.
+    fn test_dbt_profile(db_config: DbConfig) -> DbtProfile {
+        let default_adapter = db_config.adapter_type();
+        let adapters = IndexMap::from([(default_adapter, ProfileAdapter::single(db_config))]);
+        DbtProfile {
+            profile: "default".to_string(),
+            target: "dev".to_string(),
+            defer_to_target: None,
+            allow_clones: true,
+            adapters,
+            default_adapter,
+            schema: "dbt_test".to_string(),
+            database: "db".to_string(),
+            relative_profile_path: PathBuf::new(),
+            threads: None,
+        }
+    }
+
+    use dbt_common::serde_utils::Omissible;
+    use dbt_schemas::schemas::serde::{GrantConfig, StringOrArrayOfStrings};
+
+    fn model_with_grants(grants: Option<GrantConfig>) -> DbtModel {
+        let mut model = DbtModel::default();
+        model.__common_attr__.unique_id = "model.test.target".to_string();
+        model.__base_attr__.database = "database".to_string();
+        model.__base_attr__.schema = "schema".to_string();
+        model.__base_attr__.alias = "target".to_string();
+        model.__base_attr__.materialized = DbtMaterialization::Table;
+        model.deprecated_config.grants =
+            OmissibleGrantConfig(grants.map_or(Omissible::Omitted, Omissible::Present));
+        model
+    }
+
+    fn select_to_public() -> GrantConfig {
+        GrantConfig(IndexMap::from([(
+            "select".to_string(),
+            StringOrArrayOfStrings::ArrayOfStrings(vec!["PUBLIC".to_string()]),
+        )]))
+    }
+
+    /// Replaces the grant macros with stubs that record their arguments.
+    fn ctx_recording_grant_macros(ctx: &TaskRunnerCtx) -> (TaskRunnerCtx, Arc<Mutex<Vec<String>>>) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut mj = minijinja::Environment::new();
+
+        let should_revoke_calls = Arc::clone(&calls);
+        mj.add_function(
+            "should_revoke",
+            move |args: &[minijinja::Value], kwargs: minijinja::value::Kwargs| {
+                let existing = args.first().cloned().unwrap_or_default();
+                let full_refresh_mode: bool = kwargs.get("full_refresh_mode")?;
+                kwargs.assert_all_used()?;
+                should_revoke_calls.lock().unwrap().push(format!(
+                    "should_revoke(existing={}, full_refresh_mode={full_refresh_mode})",
+                    if existing.is_none() {
+                        "none"
+                    } else {
+                        "relation"
+                    }
+                ));
+                Ok(minijinja::Value::from(true))
+            },
+        );
+
+        let apply_grants_calls = Arc::clone(&calls);
+        mj.add_function(
+            "apply_grants",
+            move |args: &[minijinja::Value], kwargs: minijinja::value::Kwargs| {
+                let relation = &args[0];
+                let grant_config = &args[1];
+                let should_revoke: bool = kwargs.get("should_revoke")?;
+                kwargs.assert_all_used()?;
+                apply_grants_calls.lock().unwrap().push(format!(
+                    "apply_grants({}, type={}, {grant_config}, should_revoke={should_revoke})",
+                    relation.get_attr("identifier")?,
+                    relation.get_attr("type")?,
+                ));
+                Ok(minijinja::Value::from(""))
+            },
+        );
+
+        let ctx = TaskRunnerCtx {
+            env: Arc::new(JinjaEnv::new(mj)),
+            ..ctx.clone()
+        };
+        (ctx, calls)
+    }
+
+    /// The node's clone grants, with an `adapter` whose `commit()` records into `calls`.
+    fn recording_clone_grants(
+        ctx: &TaskRunnerCtx,
+        node: &dyn InternalDbtNodeAttributes,
+        calls: &Arc<Mutex<Vec<String>>>,
+    ) -> FsResult<Option<CloneGrants>> {
+        let mut grants = CloneGrants::for_node(ctx, node)?;
+        if let Some(grants) = &mut grants {
+            grants.context.insert(
+                "adapter".to_string(),
+                minijinja::Value::from_object(RecordingAdapter(Arc::clone(calls))),
+            );
+        }
+        Ok(grants)
+    }
+
+    #[derive(Debug)]
+    struct RecordingAdapter(Arc<Mutex<Vec<String>>>);
+
+    impl minijinja::value::Object for RecordingAdapter {
+        fn call_method(
+            self: &Arc<Self>,
+            _state: &minijinja::State<'_, '_>,
+            method: &str,
+            _args: &[minijinja::Value],
+            _listeners: &[std::rc::Rc<dyn minijinja::listener::RenderingEventListener>],
+        ) -> Result<minijinja::Value, minijinja::Error> {
+            self.0.lock().unwrap().push(format!("adapter.{method}()"));
+            Ok(minijinja::Value::from(""))
+        }
+    }
+
+    #[test]
+    fn clone_grants_are_skipped_when_the_node_configures_none() {
+        let ctx = test_task_runner_ctx(None);
+
+        let omitted = model_with_grants(None);
+        assert!(CloneGrants::for_node(&ctx, &omitted).unwrap().is_none());
+
+        let empty = model_with_grants(Some(GrantConfig::default()));
+        assert!(CloneGrants::for_node(&ctx, &empty).unwrap().is_none());
+
+        let mut test = DbtTest::default();
+        test.__common_attr__.unique_id = "test.test.not_null".to_string();
+        assert!(CloneGrants::for_node(&ctx, &test).unwrap().is_none());
+    }
+
+    #[dbt_runtime::worker_test]
+    fn clone_grants_apply_configured_grants_to_a_replaced_target() {
+        let (ctx, calls) = ctx_recording_grant_macros(&test_task_runner_ctx(None));
+        let model = model_with_grants(Some(select_to_public()));
+
+        recording_clone_grants(&ctx, &model, &calls)
+            .unwrap()
+            .expect("grants are configured")
+            .apply(
+                &ctx.env,
+                Some(clone_target(Some(RelationType::Table))),
+                true,
+            )
+            .unwrap();
+
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![
+                "should_revoke(existing=relation, full_refresh_mode=true)".to_string(),
+                "apply_grants(target, type=table, {'select': ['PUBLIC']}, should_revoke=true)"
+                    .to_string(),
+                "adapter.commit()".to_string(),
+            ]
+        );
+    }
+
+    #[dbt_runtime::worker_test]
+    fn clone_grants_pass_no_existing_relation_for_a_new_target() {
+        let (ctx, calls) = ctx_recording_grant_macros(&test_task_runner_ctx(None));
+        let model = model_with_grants(Some(select_to_public()));
+
+        recording_clone_grants(&ctx, &model, &calls)
+            .unwrap()
+            .expect("grants are configured")
+            .apply(&ctx.env, None, true)
+            .unwrap();
+
+        assert_eq!(
+            calls.lock().unwrap().first().map(String::as_str),
+            Some("should_revoke(existing=none, full_refresh_mode=true)")
+        );
+    }
+
+    #[dbt_runtime::worker_test]
+    fn clone_grants_leave_the_commit_to_the_caller_when_asked() {
+        let (ctx, calls) = ctx_recording_grant_macros(&test_task_runner_ctx(None));
+        let model = model_with_grants(Some(select_to_public()));
+
+        recording_clone_grants(&ctx, &model, &calls)
+            .unwrap()
+            .expect("grants are configured")
+            .apply(&ctx.env, None, false)
+            .unwrap();
+
+        let calls = calls.lock().unwrap();
+        assert!(
+            !calls.iter().any(|call| call == "adapter.commit()"),
+            "{calls:?}"
+        );
+    }
+
+    fn ctx_failing_apply_grants(ctx: &TaskRunnerCtx) -> TaskRunnerCtx {
+        let mut mj = minijinja::Environment::new();
+        mj.add_function(
+            "should_revoke",
+            |_: &[minijinja::Value], _: minijinja::value::Kwargs| Ok(minijinja::Value::from(false)),
+        );
+        mj.add_function(
+            "apply_grants",
+            |_: &[minijinja::Value],
+             _: minijinja::value::Kwargs|
+             -> Result<minijinja::Value, minijinja::Error> {
+                Err(minijinja::Error::new(
+                    minijinja::ErrorKind::InvalidOperation,
+                    "permission denied",
+                ))
+            },
+        );
+        TaskRunnerCtx {
+            env: Arc::new(JinjaEnv::new(mj)),
+            ..ctx.clone()
+        }
+    }
+
+    #[dbt_runtime::worker_test]
+    fn clone_grants_failure_names_the_node() {
+        let ctx = ctx_failing_apply_grants(&test_task_runner_ctx(None));
+        let model = model_with_grants(Some(select_to_public()));
+
+        let err = CloneGrants::for_node(&ctx, &model)
+            .unwrap()
+            .expect("grants are configured")
+            .apply(&ctx.env, None, true)
+            .expect_err("apply_grants fails");
+
+        let message = err.to_string();
+        assert!(message.contains("model.test.target"), "{message}");
+        assert!(message.contains("permission denied"), "{message}");
+    }
+
+    fn clone_decision_for_target() -> RunCacheCloneDecision {
+        RunCacheCloneDecision::from_response(
+            &ReadyToCloneResponse {
+                clone_sqls: vec![
+                    "create or replace table database.schema.target clone database.prod.target"
+                        .to_string(),
+                ],
+                clone_source: "database.prod.target".to_string(),
+                clone_target: "database.schema.target".to_string(),
+                ..Default::default()
+            },
+            0,
+        )
+    }
+
+    /// A hook executor that records each phase it is asked to run in `calls`.
+    fn recording_hook_executor(calls: &Arc<Mutex<Vec<String>>>) -> RunCacheReuseHookExecutor {
+        let calls = Arc::clone(calls);
+        Arc::new(move |_, phase| {
+            calls.lock().unwrap().push(format!("hooks({phase:?})"));
+            Ok(Vec::new())
+        })
+    }
+
+    /// The client re-checks the clone source's last_modified before cloning, to catch a change
+    /// between the decision and the clone. `ignore_external_modifications` bypasses that check.
+    #[dbt_runtime::test]
+    async fn clone_source_freshness_check_respects_ignore_external_modifications() {
+        // (service default, node-level override, expect the check to be bypassed)
+        let cases = [
+            (false, None, false),
+            (true, None, true),
+            (true, Some(false), false),
+            (false, Some(true), true),
+        ];
+        let clone = RunCacheCloneDecision {
+            required_source_epoch: Some(1_000),
+            ..clone_decision_for_target()
+        };
+        for (service_default, node_override, expect_bypass) in cases {
+            let mut ctx = test_task_runner_ctx(None);
+            let mut config = RunCacheServiceConfig::disabled();
+            config.ignore_external_modifications = service_default;
+            Arc::get_mut(&mut ctx.inner)
+                .expect("sole owner of inner right after construction")
+                .run_cache_ctx
+                .run_cache_service_config = Some(config);
+            let mut model = model_with_grants(None);
+            model.__model_attr__.state = node_override.map(|ignore| ModelState {
+                lag_tolerance: None,
+                require_fresh_data_from: None,
+                evaluate_volatile_sql: None,
+                pre_clone: None,
+                execute_hooks_on_any_reuse: None,
+                compare_unrendered_code: None,
+                ignore_external_modifications: Some(ignore),
+                compare_selected_columns: None,
+                enabled: None,
+            });
+
+            let result = verify_clone_source_freshness(&ctx, &model, &clone).await;
+
+            // The mock adapter can't report the source's last_modified, so a check that runs
+            // fails and the clone falls back to execution.
+            assert_eq!(
+                result.is_ok(),
+                expect_bypass,
+                "service_default={service_default}, node_override={node_override:?}: {:?}",
+                result.err()
+            );
+        }
+    }
+
+    async fn clone_steps(grants_order: RunCacheCloneGrantsOrder) -> Vec<String> {
+        let (ctx, calls) = ctx_recording_grant_macros(&test_task_runner_ctx(None));
+        let model = model_with_grants(Some(select_to_public()));
+
+        let result = execute_clone_with_grants(
+            &ctx,
+            &model,
+            &clone_decision_for_target(),
+            Some(recording_hook_executor(&calls)),
+            false,
+            grants_order,
+            |ctx, node| recording_clone_grants(ctx, node, &calls),
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "clone fails: {:?}",
+            result.err().map(|err| err.into_error())
+        );
+
+        let calls = calls.lock().unwrap();
+        // The grant macro arguments are covered by the `clone_grants_*` tests.
+        calls
+            .iter()
+            .filter(|call| !call.starts_with("should_revoke"))
+            .map(|call| {
+                if call.starts_with("apply_grants") {
+                    "apply_grants".to_string()
+                } else {
+                    call.clone()
+                }
+            })
+            .collect()
+    }
+
+    #[dbt_runtime::test]
+    async fn clone_applies_grants_before_post_hooks_that_commit() {
+        assert_eq!(
+            clone_steps(RunCacheCloneGrantsOrder::BeforePostHooks).await,
+            vec!["hooks(Pre)", "apply_grants", "hooks(Post)"]
+        );
+    }
+
+    #[dbt_runtime::test]
+    async fn clone_applies_grants_after_post_hooks() {
+        assert_eq!(
+            clone_steps(RunCacheCloneGrantsOrder::AfterPostHooks).await,
+            vec![
+                "hooks(Pre)",
+                "hooks(Post)",
+                "apply_grants",
+                "adapter.commit()"
+            ]
+        );
+    }
+
+    #[dbt_runtime::test]
+    async fn clone_applies_grants_between_post_hook_transactions() {
+        assert_eq!(
+            clone_steps(RunCacheCloneGrantsOrder::BetweenPostHookTransactions).await,
+            vec![
+                "hooks(Pre)",
+                "hooks(PostInsideTransaction)",
+                "apply_grants",
+                "adapter.commit()",
+                "hooks(PostOutsideTransaction)",
+            ]
+        );
+    }
+
+    /// The clone has already replaced the target, so falling back to normal
+    /// execution would rerun the materialization on top of it.
+    #[dbt_runtime::test]
+    async fn clone_grants_failure_is_fatal_without_pre_hooks() {
+        let ctx = ctx_failing_apply_grants(&test_task_runner_ctx(None));
+        let model = model_with_grants(Some(select_to_public()));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+
+        let result = execute_run_cache_service_clone(
+            &ctx,
+            &model,
+            &clone_decision_for_target(),
+            Some(recording_hook_executor(&calls)),
+            false,
+            RunCacheCloneGrantsOrder::BeforePostHooks,
+        )
+        .await;
+
+        match result {
+            Err(RunCacheCloneError::Fatal(err)) => {
+                assert!(err.to_string().contains("permission denied"), "{err}");
+            }
+            Err(RunCacheCloneError::Recoverable(err)) => {
+                panic!("grant failure after the clone is recoverable: {err}")
+            }
+            Ok(_) => panic!("clone succeeds although apply_grants fails"),
+        }
+        assert_eq!(*calls.lock().unwrap(), vec!["hooks(Pre)".to_string()]);
     }
 
     fn test_resolver_state_with_nodes(nodes: Nodes) -> ResolverState {
@@ -8834,26 +11646,9 @@ mod tests {
             disabled_nodes: Nodes::default(),
             macros,
             operations: Operations::default(),
-            dbt_profile: {
-                let db_config = DbConfig::Snowflake(Box::<SnowflakeDbConfig>::default());
-                let default_adapter = db_config.adapter_type();
-                let adapters =
-                    IndexMap::from([(default_adapter, ProfileAdapter::single(db_config))]);
-                DbtProfile {
-                    profile: "default".to_string(),
-                    target: "dev".to_string(),
-                    defer_to_target: None,
-                    allow_clones: true,
-                    adapters,
-                    default_adapter,
-                    schema: "dbt_test".to_string(),
-                    database: "db".to_string(),
-                    relative_profile_path: PathBuf::new(),
-                    threads: None,
-                }
-            },
+            dbt_profile: test_dbt_profile(DbConfig::Snowflake(Box::<SnowflakeDbConfig>::default())),
             cloud_config: None,
-            render_results: Arc::new(RenderResults::default()),
+            function_bodies: Default::default(),
             node_resolver: Arc::new(DummyNodeResolverTracker),
             get_relation_calls: Default::default(),
             get_columns_in_relation_calls: Default::default(),
@@ -8875,7 +11670,7 @@ mod tests {
 
     // ── collect_global_prefetch_relations tests ──────────────────────────────
 
-    fn make_model(
+    pub(crate) fn make_model(
         unique_id: &str,
         db: &str,
         schema: &str,
@@ -8913,7 +11708,7 @@ mod tests {
         nodes
     }
 
-    fn fqn_of(db: &str, schema: &str, alias: &str) -> String {
+    pub(crate) fn fqn_of(db: &str, schema: &str, alias: &str) -> String {
         create_relation(
             AdapterType::Snowflake,
             db.to_string(),
@@ -9034,8 +11829,9 @@ mod tests {
             &BTreeSet::from(["model.pkg.orders".to_string()]),
             &BTreeMap::new(),
             &nodes,
-        )
-        .0;
+            None,
+            &BTreeSet::new(),
+        );
 
         assert!(relations.is_empty());
     }
@@ -9057,11 +11853,13 @@ mod tests {
         )]);
         let nodes = nodes_from(vec![model], vec![source]);
 
-        let (relations, _) = collect_global_prefetch_relations(
+        let relations = collect_global_prefetch_relations(
             AdapterType::Bigquery,
             &runnable_set,
             &runtime_deps,
             &nodes,
+            None,
+            &BTreeSet::new(),
         );
 
         assert_eq!(relations.len(), 2);
@@ -9089,11 +11887,13 @@ mod tests {
         .collect();
         let nodes = nodes_from(vec![model], vec![source]);
 
-        let (relations, overrides) = collect_global_prefetch_relations(
+        let relations = collect_global_prefetch_relations(
             AdapterType::Snowflake,
             &runnable_set,
             &runtime_deps,
             &nodes,
+            None,
+            &BTreeSet::new(),
         );
 
         assert!(
@@ -9104,7 +11904,33 @@ mod tests {
             relations.contains_key(&fqn_of("db", "raw", "events")),
             "source dep should be included"
         );
-        assert!(overrides.is_empty());
+
+        // A node with state disabled is dropped from the prefetch set.
+        let mut disabled = DbtModel::clone(&nodes.models["model.pkg.orders"]);
+        disabled.__model_attr__.state = Some(dbt_yaml::from_str("enabled: false").unwrap());
+        let mut nodes = nodes;
+        nodes
+            .models
+            .insert("model.pkg.orders".to_string(), Arc::new(disabled));
+        let ctx = test_task_runner_ctx_with_nodes(
+            None,
+            RunCacheMode::ReadWrite,
+            false,
+            Arc::new(EmptySourcesExtractor),
+            nodes.clone(),
+            runnable_set,
+        );
+        let decidable = state_decidable_set(&ctx);
+        assert!(decidable.is_empty());
+        let relations = collect_global_prefetch_relations(
+            AdapterType::Snowflake,
+            &decidable,
+            &runtime_deps,
+            &nodes,
+            None,
+            &BTreeSet::new(),
+        );
+        assert!(relations.is_empty());
     }
 
     fn make_exposure(unique_id: &str) -> Arc<dbt_schemas::schemas::nodes::DbtExposure> {
@@ -9135,11 +11961,13 @@ mod tests {
         .into_iter()
         .collect();
 
-        let (relations, _) = collect_global_prefetch_relations(
+        let relations = collect_global_prefetch_relations(
             AdapterType::Snowflake,
             &runnable_set,
             &BTreeMap::new(),
             &nodes,
+            None,
+            &BTreeSet::new(),
         );
 
         assert_eq!(
@@ -9197,58 +12025,191 @@ mod tests {
         let runtime_deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let nodes = nodes_from(vec![ephemeral], vec![]);
 
-        let (relations, _) = collect_global_prefetch_relations(
+        let relations = collect_global_prefetch_relations(
             AdapterType::Snowflake,
             &runnable_set,
             &runtime_deps,
             &nodes,
+            None,
+            &BTreeSet::new(),
         );
 
         assert!(relations.is_empty(), "ephemeral nodes should be excluded");
     }
 
     #[test]
-    fn prefetch_includes_source_freshness_overrides() {
+    fn prefetch_skips_data_test_own_relation_but_keeps_its_deps() {
         let model = make_model(
-            "model.pkg.fact",
+            "model.pkg.orders",
             "db",
             "analytics",
-            "fact",
-            DbtMaterialization::Incremental,
+            "orders",
+            DbtMaterialization::Table,
         );
-        let mut source = DbtSource::default();
-        source.__common_attr__.unique_id = "source.pkg.raw.users".to_string();
-        source.__base_attr__.database = "db".to_string();
-        source.__base_attr__.schema = "raw".to_string();
-        source.__base_attr__.alias = "users".to_string();
-        source.__base_attr__.materialized = DbtMaterialization::View;
-        source.__source_attr__.loaded_at_field = Some("updated_at".to_string());
-        let source = Arc::new(source);
+        let mut test = DbtTest::default();
+        test.__common_attr__.unique_id = "test.pkg.not_null_orders_id".to_string();
+        test.__base_attr__.database = "db".to_string();
+        test.__base_attr__.schema = "analytics_dbt_test__audit".to_string();
+        test.__base_attr__.alias = "not_null_orders_id".to_string();
+        test.__base_attr__.materialized = DbtMaterialization::Test;
+        let mut nodes = nodes_from(vec![model], vec![]);
+        nodes
+            .tests
+            .insert("test.pkg.not_null_orders_id".to_string(), Arc::new(test));
+        let runnable_set = BTreeSet::from(["test.pkg.not_null_orders_id".to_string()]);
+        let runtime_deps = BTreeMap::from([(
+            "test.pkg.not_null_orders_id".to_string(),
+            BTreeSet::from(["model.pkg.orders".to_string()]),
+        )]);
 
-        let runnable_set: BTreeSet<String> = ["model.pkg.fact".to_string()].into_iter().collect();
-        let runtime_deps: BTreeMap<String, BTreeSet<String>> = [(
-            "model.pkg.fact".to_string(),
-            ["source.pkg.raw.users".to_string()].into_iter().collect(),
-        )]
-        .into_iter()
-        .collect();
-        let nodes = nodes_from(vec![model], vec![source]);
-
-        let (_, overrides) = collect_global_prefetch_relations(
+        let relations = collect_global_prefetch_relations(
             AdapterType::Snowflake,
             &runnable_set,
             &runtime_deps,
             &nodes,
+            None,
+            &BTreeSet::new(),
         );
 
-        let source_fqn = fqn_of("db", "raw", "users");
-        assert!(
-            overrides.contains_key(&source_fqn),
-            "source with loaded_at_field should produce an override"
+        assert_eq!(
+            relations.keys().collect::<Vec<_>>(),
+            vec![&fqn_of("db", "analytics", "orders")],
         );
-        assert!(
-            matches!(overrides[&source_fqn], FreshnessOverride::Field { .. }),
-            "override kind should be Field"
+    }
+
+    #[test]
+    fn prefetch_resolves_deps_through_ephemeral_models() {
+        let mut ephemeral = DbtModel::default();
+        ephemeral.__common_attr__.unique_id = "model.pkg.eph".to_string();
+        ephemeral.__base_attr__.database = "db".to_string();
+        ephemeral.__base_attr__.schema = "analytics".to_string();
+        ephemeral.__base_attr__.alias = "eph".to_string();
+        ephemeral.__base_attr__.materialized = DbtMaterialization::Ephemeral;
+        ephemeral.__base_attr__.depends_on.nodes = vec![
+            "source.pkg.raw.events".to_string(),
+            "model.pkg.upstream".to_string(),
+        ];
+        let upstream = make_model(
+            "model.pkg.upstream",
+            "db",
+            "analytics",
+            "upstream",
+            DbtMaterialization::Table,
+        );
+        let orders = make_model(
+            "model.pkg.orders",
+            "db",
+            "analytics",
+            "orders",
+            DbtMaterialization::Table,
+        );
+        let source = make_source("source.pkg.raw.events", "db", "raw", "events");
+        let nodes = nodes_from(vec![Arc::new(ephemeral), upstream, orders], vec![source]);
+        // The ephemeral is both a dep of a selected model and selected itself.
+        let runnable_set =
+            BTreeSet::from(["model.pkg.orders".to_string(), "model.pkg.eph".to_string()]);
+        let runtime_deps = BTreeMap::from([
+            (
+                "model.pkg.orders".to_string(),
+                BTreeSet::from(["model.pkg.eph".to_string()]),
+            ),
+            (
+                "model.pkg.eph".to_string(),
+                BTreeSet::from(["source.pkg.raw.events".to_string()]),
+            ),
+        ]);
+
+        let relations = collect_global_prefetch_relations(
+            AdapterType::Snowflake,
+            &runnable_set,
+            &runtime_deps,
+            &nodes,
+            None,
+            &BTreeSet::new(),
+        );
+
+        assert_eq!(
+            relations.into_keys().collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                fqn_of("db", "analytics", "orders"),
+                fqn_of("db", "analytics", "upstream"),
+                fqn_of("db", "raw", "events"),
+            ]),
+            "the ephemeral's own relation is skipped, its deps are prefetched"
+        );
+    }
+
+    #[test]
+    fn prefetch_includes_deferred_relation_for_unselected_deps() {
+        let orders = make_model(
+            "model.pkg.orders",
+            "db",
+            "dev",
+            "orders",
+            DbtMaterialization::Table,
+        );
+        let deferred_dep = make_model(
+            "model.pkg.customers",
+            "db",
+            "dev",
+            "customers",
+            DbtMaterialization::Table,
+        );
+        let local_dep = make_model(
+            "model.pkg.items",
+            "db",
+            "dev",
+            "items",
+            DbtMaterialization::Table,
+        );
+        let nodes = nodes_from(vec![orders, deferred_dep, local_dep], vec![]);
+        let defer_nodes = nodes_from(
+            vec![
+                make_model(
+                    "model.pkg.customers",
+                    "db",
+                    "prod",
+                    "customers",
+                    DbtMaterialization::Table,
+                ),
+                make_model(
+                    "model.pkg.items",
+                    "db",
+                    "prod",
+                    "items",
+                    DbtMaterialization::Table,
+                ),
+            ],
+            vec![],
+        );
+        let runnable_set = BTreeSet::from(["model.pkg.orders".to_string()]);
+        let runtime_deps = BTreeMap::from([(
+            "model.pkg.orders".to_string(),
+            BTreeSet::from([
+                "model.pkg.customers".to_string(),
+                "model.pkg.items".to_string(),
+            ]),
+        )]);
+        // Only `customers` was deferred by static analysis.
+        let deferred_fqns = BTreeSet::from([fqn_of("db", "prod", "customers")]);
+
+        let relations = collect_global_prefetch_relations(
+            AdapterType::Snowflake,
+            &runnable_set,
+            &runtime_deps,
+            &nodes,
+            Some(&defer_nodes),
+            &deferred_fqns,
+        );
+
+        assert_eq!(
+            relations.into_keys().collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                fqn_of("db", "dev", "orders"),
+                fqn_of("db", "dev", "customers"),
+                fqn_of("db", "prod", "customers"),
+                fqn_of("db", "dev", "items"),
+            ]),
         );
     }
 
@@ -9256,51 +12217,107 @@ mod tests {
     // clone-verification override query, not just the plain `source freshness`
     // command's macro-based query.
     #[test]
-    fn prefetch_source_freshness_override_includes_filter() {
-        let model = make_model(
-            "model.pkg.fact",
-            "db",
-            "analytics",
-            "fact",
-            DbtMaterialization::Incremental,
-        );
-        let mut source = DbtSource::default();
-        source.__common_attr__.unique_id = "source.pkg.raw.users".to_string();
-        source.__base_attr__.database = "db".to_string();
-        source.__base_attr__.schema = "raw".to_string();
-        source.__base_attr__.alias = "users".to_string();
-        source.__base_attr__.materialized = DbtMaterialization::View;
-        source.__source_attr__.loaded_at_field = Some("updated_at".to_string());
+    fn source_freshness_override_includes_filter() {
+        let mut source =
+            Arc::unwrap_or_clone(make_source_with_override("users", Some("updated_at"), None));
         source.__source_attr__.freshness = Some(FreshnessDefinition {
             filter: Some("deleted_at is null".to_string()),
             ..Default::default()
         });
         let source = Arc::new(source);
+        let ctx = ctx_with_sources(vec![source.clone()]);
+        let fqn = source_fqn(&source);
 
-        let runnable_set: BTreeSet<String> = ["model.pkg.fact".to_string()].into_iter().collect();
-        let runtime_deps: BTreeMap<String, BTreeSet<String>> = [(
-            "model.pkg.fact".to_string(),
-            ["source.pkg.raw.users".to_string()].into_iter().collect(),
-        )]
-        .into_iter()
-        .collect();
-        let nodes = nodes_from(vec![model], vec![source]);
+        let overrides = source_freshness_overrides_for(&ctx, [&fqn]).unwrap();
 
-        let (_, overrides) = collect_global_prefetch_relations(
-            AdapterType::Snowflake,
-            &runnable_set,
-            &runtime_deps,
-            &nodes,
-        );
-
-        let source_fqn = fqn_of("db", "raw", "users");
         assert!(
             matches!(
-                &overrides[&source_fqn],
+                &overrides[&fqn],
                 FreshnessOverride::Field { field, filter: Some(filter) }
                     if field == "updated_at" && filter == "deleted_at is null"
             ),
             "freshness.filter should be threaded into the Field override"
+        );
+    }
+
+    fn make_source_with_override(
+        alias: &str,
+        loaded_at_field: Option<&str>,
+        loaded_at_query: Option<&str>,
+    ) -> Arc<DbtSource> {
+        let unique_id = format!("source.pkg.raw.{alias}");
+        let mut source = Arc::unwrap_or_clone(make_source(&unique_id, "db", "raw", alias));
+        source.__source_attr__.loaded_at_field = loaded_at_field.map(str::to_string);
+        source.__source_attr__.loaded_at_query = loaded_at_query.map(str::to_string);
+        Arc::new(source)
+    }
+
+    /// A run that selects nothing and has no runtime dependencies, so no source
+    /// is a direct dependency of a selected node.
+    fn ctx_with_sources(sources: Vec<Arc<DbtSource>>) -> TaskRunnerCtx {
+        test_task_runner_ctx_with_nodes(
+            None,
+            RunCacheMode::ReadWrite,
+            false,
+            Arc::new(EmptySourcesExtractor),
+            nodes_from(vec![], sources),
+            BTreeSet::new(),
+        )
+    }
+
+    fn source_fqn(source: &Arc<DbtSource>) -> String {
+        relation_for_node(source.as_ref()).unwrap().0
+    }
+
+    #[test]
+    fn source_freshness_overrides_cover_every_source_with_an_override() {
+        let with_field = make_source_with_override("users", Some("updated_at"), None);
+        let with_query = make_source_with_override("orders", None, Some("select max(ts) from t"));
+        let without = make_source_with_override("events", None, None);
+        let ctx = ctx_with_sources(vec![with_field.clone(), with_query.clone(), without]);
+
+        assert_eq!(
+            source_freshness_overrides(&ctx)
+                .keys()
+                .cloned()
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([source_fqn(&with_field), source_fqn(&with_query)]),
+        );
+    }
+
+    #[test]
+    fn source_freshness_override_applies_to_a_source_that_is_not_a_direct_dependency() {
+        let source = make_source_with_override("users", Some("updated_at"), None);
+        let ctx = ctx_with_sources(vec![source.clone()]);
+        let fqn = source_fqn(&source);
+        let other = fqn_of("db", "raw", "no_override");
+
+        let overrides = source_freshness_overrides_for(&ctx, [&fqn, &other]).unwrap();
+
+        assert_eq!(overrides.keys().collect::<Vec<_>>(), vec![&fqn]);
+        assert!(matches!(
+            &overrides[&fqn],
+            FreshnessOverride::Field { field, filter: None } if field == "updated_at"
+        ));
+    }
+
+    #[test]
+    fn source_freshness_override_prefers_loaded_at_query_and_renders_it() {
+        let source = make_source_with_override(
+            "users",
+            Some("updated_at"),
+            Some("select max(ts) from {{ this }}"),
+        );
+        let ctx = ctx_with_sources(vec![source.clone()]);
+        let (fqn, relation) = relation_for_node(source.as_ref()).unwrap();
+
+        let overrides = source_freshness_overrides_for(&ctx, [&fqn]).unwrap();
+
+        let expected = format!("select max(ts) from {}", relation.render_self_as_str());
+        assert!(
+            matches!(&overrides[&fqn], FreshnessOverride::Query(query) if *query == expected),
+            "expected the rendered loaded_at_query, got {:?}",
+            overrides[&fqn]
         );
     }
 
@@ -9428,11 +12445,13 @@ mod tests {
         .collect();
         let nodes = nodes_from(vec![model_a, model_b], vec![shared_source]);
 
-        let (relations, _) = collect_global_prefetch_relations(
+        let relations = collect_global_prefetch_relations(
             AdapterType::Snowflake,
             &runnable_set,
             &runtime_deps,
             &nodes,
+            None,
+            &BTreeSet::new(),
         );
 
         // 2 selected models + 1 shared source = 3 unique entries
@@ -9524,6 +12543,7 @@ mod tests {
             Some(&clock),
             &BTreeSet::from([fqn.clone()]),
             &BTreeMap::new(),
+            |_| false,
         );
 
         assert_eq!(
@@ -9554,6 +12574,7 @@ mod tests {
             Some(&clock),
             &BTreeSet::from([fqn.clone()]),
             &overrides,
+            |_| false,
         );
 
         assert_eq!(cache.last_modified_epoch(&fqn), None);
@@ -9570,9 +12591,81 @@ mod tests {
             None,
             &BTreeSet::from([fqn.clone()]),
             &BTreeMap::new(),
+            |_| false,
         );
 
         assert_eq!(cache.last_modified_epoch(&fqn), None);
+    }
+
+    #[test]
+    fn unresolvable_last_modified_keeps_epoch_when_object_type_keeps_freshness() {
+        let cache = RunCacheMetadataCache::new();
+        let fqn = r#""DB"."S"."T""#.to_string();
+        cache.insert_last_modified_epoch(&fqn, Some(123));
+        cache.insert_object_type(&fqn, "BASE TABLE");
+        let clock = HeuristicClock {
+            start_ts_ms: 1_700_000_000_000,
+            start_instant: Instant::now(),
+        };
+
+        apply_unresolvable_last_modified_overrides(
+            &cache,
+            Some(&clock),
+            &BTreeSet::from([fqn.clone()]),
+            &BTreeMap::new(),
+            |t| t == "BASE TABLE",
+        );
+
+        assert_eq!(cache.last_modified_epoch(&fqn).flatten(), Some(123));
+    }
+
+    #[test]
+    fn unresolvable_last_modified_overrides_epoch_when_object_type_does_not_keep_freshness() {
+        let cache = RunCacheMetadataCache::new();
+        let fqn = r#""DB"."S"."T""#.to_string();
+        cache.insert_last_modified_epoch(&fqn, Some(123));
+        cache.insert_object_type(&fqn, "VIEW");
+        let clock = HeuristicClock {
+            start_ts_ms: 1_700_000_000_000,
+            start_instant: Instant::now(),
+        };
+
+        apply_unresolvable_last_modified_overrides(
+            &cache,
+            Some(&clock),
+            &BTreeSet::from([fqn.clone()]),
+            &BTreeMap::new(),
+            |t| t == "BASE TABLE",
+        );
+
+        assert_eq!(
+            cache.last_modified_epoch(&fqn).flatten(),
+            Some(1_700_000_000_000)
+        );
+    }
+
+    #[test]
+    fn unresolvable_last_modified_overrides_epoch_when_object_type_unknown() {
+        let cache = RunCacheMetadataCache::new();
+        let fqn = r#""DB"."S"."T""#.to_string();
+        cache.insert_last_modified_epoch(&fqn, Some(123));
+        let clock = HeuristicClock {
+            start_ts_ms: 1_700_000_000_000,
+            start_instant: Instant::now(),
+        };
+
+        apply_unresolvable_last_modified_overrides(
+            &cache,
+            Some(&clock),
+            &BTreeSet::from([fqn.clone()]),
+            &BTreeMap::new(),
+            |t| t == "BASE TABLE",
+        );
+
+        assert_eq!(
+            cache.last_modified_epoch(&fqn).flatten(),
+            Some(1_700_000_000_000)
+        );
     }
 
     #[test]
@@ -10044,6 +13137,7 @@ mod tests {
                         MetadataFreshness {
                             last_altered: Utc.timestamp_millis_opt(epoch_millis).unwrap(),
                             is_view: false,
+                            object_type: None,
                         },
                     )
                 })
@@ -10149,6 +13243,14 @@ mod tests {
         ) -> AsyncAdapterResult<'_, BTreeMap<CatalogAndSchema, AdapterResult<RelationVec>>>
         {
             Box::pin(async { Ok(BTreeMap::new()) })
+        }
+
+        fn fetch_view_definitions_inner<'a>(
+            &'a self,
+            _: &'a [Arc<dyn BaseRelation>],
+            _: CancellationToken,
+        ) -> AsyncAdapterResult<'a, ViewDefinitionFetchResult> {
+            Box::pin(async { Ok(ViewDefinitionFetchResult::default()) })
         }
 
         fn freshness_with_overrides_and_options<'a>(

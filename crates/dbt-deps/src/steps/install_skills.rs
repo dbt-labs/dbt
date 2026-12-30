@@ -7,8 +7,8 @@
 use std::path::Path;
 
 use dbt_common::{FsResult, stdfs};
-use dbt_schemas::schemas::packages::DbtPackagesLock;
 use dbt_schemas::schemas::project::DbtProject;
+use dbt_schemas_core::packages::DbtPackagesLock;
 use dbt_skills::{InstalledPackage, install_package_skills};
 
 /// What the skill install pass needs from the surrounding deps run.
@@ -44,7 +44,9 @@ pub fn install_skills(inputs: SkillInstallInputs<'_>) -> FsResult<()> {
 /// better error paths for that, so this stays quiet.
 fn read_root_project(in_dir: &Path) -> Option<DbtProject> {
     let contents = stdfs::read_to_string(in_dir.join("dbt_project.yml")).ok()?;
-    dbt_skills::yaml::from_str::<DbtProject>(&contents).ok()
+    dbt_skills::yaml::from_str(&contents)
+        .and_then(DbtProject::from_yml_value)
+        .ok()
 }
 
 /// The installed packages, each paired with its on-disk root.
@@ -73,7 +75,7 @@ fn installed_packages(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dbt_schemas::schemas::packages::{DbtPackageLock, HubPackageLock, PackageVersion};
+    use dbt_schemas_core::packages::{DbtPackageLock, HubPackageLock, PackageVersion};
 
     fn hub_lock(package: &str, name: &str) -> DbtPackageLock {
         DbtPackageLock::Hub(HubPackageLock {

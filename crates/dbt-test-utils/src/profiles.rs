@@ -191,6 +191,7 @@ mod tests {
             "snowflake",
             "bigquery",
             "databricks",
+            "postgres",
             "redshift",
             "clickhouse",
         ] {

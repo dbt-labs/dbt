@@ -1,5 +1,6 @@
 use chrono_tz::Tz;
 use dbt_adapter_core::AdapterType;
+use dbt_common::io_args::MANAGE_STATE_ENV;
 use dbt_yaml::Spanned;
 use indexmap::IndexMap;
 use std::{
@@ -10,12 +11,15 @@ use std::{
     time::SystemTime,
 };
 
+use dbt_schemas_core::dbt_cloud::ResolvedCloudConfig;
+use dbt_schemas_core::manifest::selector::DbtSelector;
+
 use crate::schemas::{
-    DbtSource, InternalDbtNode, InternalDbtNodeAttributes, Nodes, ResolvedCloudConfig,
+    DbtSource, InternalDbtNode, InternalDbtNodeAttributes, Nodes,
     common::{DbtQuoting, ResolvedQuoting},
     dbt_catalogs_deprecated::DbtCatalogs,
     macros::{DbtDocsMacro, DbtMacro},
-    manifest::{DbtOperation, DbtSelector},
+    manifest::DbtOperation,
     profiles::DbConfig,
     project::{
         DbtProject, ProjectDataTestConfig, ProjectModelConfig, ProjectSeedConfig,
@@ -29,11 +33,13 @@ use blake3::Hasher;
 use chrono::{DateTime, Local, Utc};
 use dbt_common::{
     ErrorCode, FsResult, fs_err,
-    io_args::{FsCommand, resolve_latest_version_pointer_enabled_by_default},
+    io_args::{
+        FsCommand, multi_adapter_enabled, resolve_latest_version_pointer_enabled_by_default,
+    },
     path::DbtPath,
     warn_error_options::WarnErrorOptions,
 };
-use minijinja::{MacroSpans, Value as MinijinjaValue, value::Object};
+use minijinja::{Value as MinijinjaValue, value::Object};
 use serde::Deserialize;
 use serde::Serialize;
 use std::fmt;
@@ -238,6 +244,10 @@ pub struct ProfileAdapter {
     /// Several connections may be declared but only this one is reachable; profile
     /// load warns about the rest.
     pub default_connection: usize,
+    /// Authenticate this adapter with remotely supplied credentials instead of
+    /// the config's own. Never read from `profiles.yml`.
+    #[serde(default)]
+    pub use_remote_credentials: bool,
 }
 
 impl ProfileAdapter {
@@ -250,6 +260,7 @@ impl ProfileAdapter {
                 config,
             }],
             default_connection: 0,
+            use_remote_credentials: false,
         }
     }
 
@@ -309,9 +320,28 @@ impl DbtProfile {
         self.adapters.keys().copied().collect()
     }
 
+    /// Whether the run is multi-adapter: several declared adapters and the multi-adapter flag on.
+    /// Reads the flag only when it can matter: it warns on a malformed value at every read.
+    pub fn is_multi_adapter(&self) -> bool {
+        self.adapters.len() > 1 && multi_adapter_enabled()
+    }
+
     /// The adapter a node's `+adapter` config selects, if the target declares it.
     pub fn adapter(&self, adapter_type: AdapterType) -> Option<&DbConfig> {
         self.adapters.get(&adapter_type).map(ProfileAdapter::config)
+    }
+
+    /// Whether the profile's Lake Compute output writes through MDLS, which is
+    /// when its `default_catalog` is `mdls`.
+    /// TODO: This should be something computed on the node, instead of at runtime like this.
+    pub fn lake_compute_uses_mdls(&self) -> bool {
+        match self.adapter(AdapterType::LakeCompute) {
+            Some(DbConfig::LakeCompute(config)) => config
+                .default_catalog
+                .as_deref()
+                .is_some_and(|default_catalog| default_catalog.eq_ignore_ascii_case("mdls")),
+            _ => false,
+        }
     }
 
     /// Whether the adapter map upholds the invariants [`Self::default_db_config`] relies
@@ -346,6 +376,13 @@ pub enum PropagationTargetError {
     DatabricksCatalogConflict,
     /// A catalog requires Snowflake propagation, but the profile has no Snowflake adapter.
     SnowflakeTargetRequired,
+    /// An explicit BigQuery target needs BigQuery as the profile's default adapter.
+    BigqueryTargetRequiresBigqueryDefault { default: AdapterType },
+    /// An explicit Snowflake target is not supported when the default adapter is BigQuery.
+    SnowflakeTargetUnderBigqueryDefault,
+    /// The write catalog requires Snowflake, which is not supported when the default
+    /// adapter is BigQuery.
+    SnowflakeCatalogUnderBigqueryDefault,
 }
 
 impl fmt::Display for PropagationTargetError {
@@ -370,6 +407,18 @@ impl fmt::Display for PropagationTargetError {
                 f,
                 "catalog requires Snowflake propagation, but the active profile has no usable Snowflake target"
             ),
+            Self::BigqueryTargetRequiresBigqueryDefault { default } => write!(
+                f,
+                "an explicit BigQuery target requires BigQuery as the profile's default adapter, which is '{default}'"
+            ),
+            Self::SnowflakeTargetUnderBigqueryDefault => write!(
+                f,
+                "an explicit Snowflake target is not supported when the profile's default adapter is BigQuery"
+            ),
+            Self::SnowflakeCatalogUnderBigqueryDefault => write!(
+                f,
+                "the write catalog requires Snowflake propagation, which is not supported when the profile's default adapter is BigQuery"
+            ),
         }
     }
 }
@@ -382,31 +431,54 @@ impl std::error::Error for PropagationTargetError {}
 /// target selection. Parsing can use [`resolve_effective_propagation_target`] when
 /// it must preserve its existing best-effort behavior for unselected nodes;
 /// execution should use this fallible function to report configuration errors.
+///
+/// `default_adapter` is the profile's default adapter. An explicit BigQuery target is accepted
+/// only when the default adapter is BigQuery. Under a BigQuery default adapter, an explicit
+/// Snowflake target and a write catalog that requires Snowflake (`catalog_requires_snowflake`)
+/// are rejected; implicit selection uses Databricks if declared, otherwise BigQuery,
+/// never Snowflake.
 pub fn resolve_propagation_target(
     explicit: &[AdapterType],
     profile_adapters: &[AdapterType],
+    default_adapter: AdapterType,
     catalog_requires_snowflake: bool,
 ) -> Result<Option<AdapterType>, PropagationTargetError> {
     if explicit.len() > 1 {
         return Err(PropagationTargetError::MultipleTargets(explicit.len()));
     }
 
-    if let Some(explicit) = explicit.first() {
-        if !matches!(explicit, AdapterType::Snowflake | AdapterType::Databricks) {
-            return Err(PropagationTargetError::UnsupportedTarget(*explicit));
+    if default_adapter == AdapterType::Bigquery && catalog_requires_snowflake {
+        return Err(PropagationTargetError::SnowflakeCatalogUnderBigqueryDefault);
+    }
+
+    if let Some(&explicit) = explicit.first() {
+        if !matches!(
+            explicit,
+            AdapterType::Snowflake | AdapterType::Databricks | AdapterType::Bigquery
+        ) {
+            return Err(PropagationTargetError::UnsupportedTarget(explicit));
         }
-        if !profile_adapters.contains(explicit) {
-            return Err(PropagationTargetError::TargetNotInProfile(*explicit));
+        if !profile_adapters.contains(&explicit) {
+            return Err(PropagationTargetError::TargetNotInProfile(explicit));
         }
-        if catalog_requires_snowflake && *explicit == AdapterType::Databricks {
+        if explicit == AdapterType::Bigquery && default_adapter != AdapterType::Bigquery {
+            return Err(
+                PropagationTargetError::BigqueryTargetRequiresBigqueryDefault {
+                    default: default_adapter,
+                },
+            );
+        }
+        if default_adapter == AdapterType::Bigquery && explicit == AdapterType::Snowflake {
+            return Err(PropagationTargetError::SnowflakeTargetUnderBigqueryDefault);
+        }
+        if catalog_requires_snowflake && explicit == AdapterType::Databricks {
             return Err(PropagationTargetError::DatabricksCatalogConflict);
         }
-        return Ok(Some(*explicit));
+        return Ok(Some(explicit));
     }
 
     let has_lake_compute = profile_adapters.contains(&AdapterType::LakeCompute);
     let has_snowflake = profile_adapters.contains(&AdapterType::Snowflake);
-    let has_databricks = profile_adapters.contains(&AdapterType::Databricks);
 
     if catalog_requires_snowflake {
         return if has_snowflake {
@@ -415,12 +487,19 @@ pub fn resolve_propagation_target(
             Err(PropagationTargetError::SnowflakeTargetRequired)
         };
     }
-    if has_lake_compute && has_snowflake {
-        Ok(Some(AdapterType::Snowflake))
-    } else if has_lake_compute && has_databricks {
-        Ok(Some(AdapterType::Databricks))
-    } else {
-        Ok(None)
+    if !has_lake_compute {
+        return Ok(None);
+    }
+    // A declared output is a capability, not an intent. Without an explicit
+    // target, publish to the profile's default adapter when Lake Compute can
+    // publish to it, and publish nowhere when the default is Lake Compute
+    // itself. Reading a declared output as intent made an unused Databricks
+    // output capture every Lake Compute node.
+    match default_adapter {
+        AdapterType::Snowflake | AdapterType::Databricks | AdapterType::Bigquery => {
+            Ok(Some(default_adapter))
+        }
+        _ => Ok(None),
     }
 }
 
@@ -429,11 +508,17 @@ pub fn resolve_propagation_target(
 pub fn resolve_effective_propagation_target(
     explicit: &[AdapterType],
     profile_adapters: &[AdapterType],
+    default_adapter: AdapterType,
     catalog_requires_snowflake: bool,
 ) -> Option<AdapterType> {
-    resolve_propagation_target(explicit, profile_adapters, catalog_requires_snowflake)
-        .ok()
-        .flatten()
+    resolve_propagation_target(
+        explicit,
+        profile_adapters,
+        default_adapter,
+        catalog_requires_snowflake,
+    )
+    .ok()
+    .flatten()
 }
 
 impl fmt::Display for DbtProfile {
@@ -541,6 +626,45 @@ impl DbtState {
         } else {
             BTreeMap::new()
         }
+    }
+
+    /// The flags of `user_settings.yml` with the root project's `flags:` over them.
+    pub fn flags_with_user_settings(&self) -> UserFlags {
+        let mut values = dbt_schemas_core::user_settings::UserSettings::load()
+            .flags
+            .map(crate::schemas::serde::yml_value_to_minijinja_map)
+            .unwrap_or_default();
+        values.extend(self.root_project_flags());
+        UserFlags {
+            values,
+            manage_state_env: std::env::var_os(MANAGE_STATE_ENV)
+                .is_some_and(|value| !value.to_string_lossy().trim().is_empty()),
+        }
+    }
+}
+
+/// The flags of `user_settings.yml` and the project, and whether `DBT_ENGINE_MANAGE_STATE`
+/// is set. The env var is not one of the values, so Jinja's `flags` does not see it.
+pub struct UserFlags {
+    values: BTreeMap<String, minijinja::Value>,
+    manage_state_env: bool,
+}
+
+impl UserFlags {
+    pub fn user_set(&self, name: &str) -> bool {
+        self.values.contains_key(name) || (name == "manage_state" && self.manage_state_env)
+    }
+
+    pub fn into_values(self) -> BTreeMap<String, minijinja::Value> {
+        self.values
+    }
+}
+
+impl std::ops::Deref for UserFlags {
+    type Target = BTreeMap<String, minijinja::Value>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.values
     }
 }
 
@@ -851,7 +975,8 @@ pub struct ResolverState {
     pub operations: Operations,
     pub dbt_profile: DbtProfile,
     pub cloud_config: Option<ResolvedCloudConfig>,
-    pub render_results: Arc<RenderResults>,
+    /// Parse-time rendered SQL body of each function, by unique id.
+    pub function_bodies: Arc<BTreeMap<String, String>>,
     pub node_resolver: Arc<dyn NodeResolverTracker>,
     pub get_relation_calls: GetRelationCalls,
     pub get_columns_in_relation_calls: GetColumnsInRelationCalls,
@@ -975,8 +1100,8 @@ impl fmt::Display for ResolverState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "ResolverState {{ nodes: {:?}, dbt_profile: {}, macro_collector: {:?} }}",
-            self.nodes, self.dbt_profile, self.render_results
+            "ResolverState {{ nodes: {:?}, dbt_profile: {} }}",
+            self.nodes, self.dbt_profile
         )
     }
 }
@@ -1080,24 +1205,20 @@ pub struct NodeStatus {
     pub latest_message: Option<String>,
 }
 
+/// What a resolve can reuse from the compilation before it: the files that changed since,
+/// and what was resolved from the files that did not.
 #[derive(Debug, Clone, Default)]
-pub struct CacheState {
+pub struct IncrementalResolve {
     pub file_changes: FileChanges,
     /// Only the unimpacted resolved nodes from file changes.
     pub unimpacted_resolved_nodes: ResolvedNodes,
     /// Only the unimpacted node statuses from file changes.
     pub unimpacted_node_statuses: HashMap<String, NodeStatus>,
     /// Only the unimpacted relation calls from file changes.
-    /// Only needed for incremental compile.
-    /// This can be empty for the build cache.
     pub unimpacted_get_relation_calls: GetRelationCalls,
     /// Only the unimpacted columns in relation calls from file changes.
-    /// Only needed for incremental compile.
-    /// This can be empty for the build cache.
     pub unimpacted_get_columns_in_relation_calls: GetColumnsInRelationCalls,
     /// Only the unimpacted dangling sources from file changes.
-    /// Only needed for incremental compile.
-    /// This can be empty for the build cache.
     pub unimpacted_patterned_dangling_sources: PatternedDanglingSources,
     /// The changed nodes, by unique id, based on file changes.
     /// Does not include any deleted or added nodes.
@@ -1105,16 +1226,11 @@ pub struct CacheState {
     /// The impacted nodes, by unique id, from files changes.
     pub impacted_nodes: Arc<HashSet<String>>,
 }
-impl CacheState {
+impl IncrementalResolve {
     pub fn has_changes(&self) -> bool {
         self.file_changes.has_changes()
     }
 }
-#[derive(Debug, Clone, Default)]
-pub struct RenderResults {
-    pub rendering_results: BTreeMap<String, (String, MacroSpans)>,
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct DbtRuntimeConfig {
     pub runtime_config: BTreeMap<String, minijinja::Value>,
@@ -1545,22 +1661,71 @@ mod dbt_profile_adapter_tests {
         (config.adapter_type(), ProfileAdapter::single(config))
     }
 
+    fn lake_compute_profile(lake_compute_yaml: &str) -> DbtProfile {
+        let config: LakeComputeConfig =
+            dbt_yaml::from_str(lake_compute_yaml).expect("lake compute config should parse");
+        profile(
+            IndexMap::from([
+                one(snowflake()),
+                one(DbConfig::LakeCompute(Box::new(config))),
+            ]),
+            AdapterType::Snowflake,
+        )
+    }
+
+    #[test]
+    fn default_catalog_mdls_uses_mdls() {
+        assert!(lake_compute_profile("default_catalog: mdls").lake_compute_uses_mdls());
+    }
+
+    #[test]
+    fn other_default_catalogs_do_not_use_mdls() {
+        for yaml in ["default_catalog: horizon", "default_catalog: my_catalog"] {
+            assert!(
+                !lake_compute_profile(yaml).lake_compute_uses_mdls(),
+                "{yaml}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_omitted_default_catalog_does_not_use_mdls() {
+        assert!(!lake_compute_profile("method: token").lake_compute_uses_mdls());
+    }
+
     #[test]
     fn databricks_propagation_policy_tests() {
         let cases = [
+            // A declared output is not an intent: with Lake Compute as the default
+            // adapter nothing publishes unless the node asks for it.
             (
                 IndexMap::from([one(lake_compute()), one(databricks())]),
                 AdapterType::LakeCompute,
                 &[][..],
                 false,
-                Some(AdapterType::Databricks),
+                None,
             ),
             (
                 IndexMap::from([one(lake_compute()), one(snowflake()), one(databricks())]),
                 AdapterType::LakeCompute,
                 &[][..],
                 false,
+                None,
+            ),
+            // Publish to the default adapter when Lake Compute can publish there.
+            (
+                IndexMap::from([one(lake_compute()), one(snowflake())]),
+                AdapterType::Snowflake,
+                &[][..],
+                false,
                 Some(AdapterType::Snowflake),
+            ),
+            (
+                IndexMap::from([one(lake_compute()), one(databricks())]),
+                AdapterType::Databricks,
+                &[][..],
+                false,
+                Some(AdapterType::Databricks),
             ),
             (
                 IndexMap::from([one(lake_compute()), one(databricks())]),
@@ -1613,6 +1778,7 @@ mod dbt_profile_adapter_tests {
                 resolve_effective_propagation_target(
                     explicit,
                     &profile_adapters,
+                    default_adapter,
                     catalog_requires_snowflake,
                 ),
                 expected
@@ -1621,14 +1787,93 @@ mod dbt_profile_adapter_tests {
     }
 
     #[test]
-    fn propagation_target_resolution_reports_invalid_explicit_selection() {
-        let profile_adapters = vec![AdapterType::LakeCompute];
-        assert_eq!(
-            resolve_propagation_target(&[AdapterType::Databricks], &profile_adapters, false,),
-            Err(PropagationTargetError::TargetNotInProfile(
-                AdapterType::Databricks,
-            ))
-        );
+    fn propagation_target_resolution_reports_selection_errors() {
+        use AdapterType::{Bigquery, Databricks, LakeCompute, Snowflake};
+        use PropagationTargetError::*;
+        let bq_and_snowflake: &[AdapterType] = &[Bigquery, LakeCompute, Snowflake];
+        let bq_and_databricks: &[AdapterType] = &[Bigquery, LakeCompute, Databricks];
+        let cases: &[(&[AdapterType], AdapterType, &[AdapterType], bool, _)] = &[
+            (&[Bigquery], Bigquery, &[], false, Ok(None)),
+            (
+                &[Bigquery, LakeCompute],
+                Bigquery,
+                &[],
+                false,
+                Ok(Some(Bigquery)),
+            ),
+            (bq_and_snowflake, Bigquery, &[], false, Ok(Some(Bigquery))),
+            (bq_and_databricks, Bigquery, &[], false, Ok(Some(Bigquery))),
+            (
+                &[LakeCompute],
+                LakeCompute,
+                &[Databricks],
+                false,
+                Err(TargetNotInProfile(Databricks)),
+            ),
+            (
+                bq_and_snowflake,
+                Bigquery,
+                &[Bigquery],
+                false,
+                Ok(Some(Bigquery)),
+            ),
+            (
+                bq_and_snowflake,
+                Snowflake,
+                &[Bigquery],
+                false,
+                Err(BigqueryTargetRequiresBigqueryDefault { default: Snowflake }),
+            ),
+            (
+                bq_and_snowflake,
+                Bigquery,
+                &[Snowflake],
+                false,
+                Err(SnowflakeTargetUnderBigqueryDefault),
+            ),
+            (
+                bq_and_snowflake,
+                Bigquery,
+                &[],
+                true,
+                Err(SnowflakeCatalogUnderBigqueryDefault),
+            ),
+            (
+                bq_and_snowflake,
+                Bigquery,
+                &[Bigquery],
+                true,
+                Err(SnowflakeCatalogUnderBigqueryDefault),
+            ),
+            // Under a BigQuery default adapter, the Snowflake catalog error takes precedence
+            // over `DatabricksCatalogConflict`.
+            (
+                bq_and_databricks,
+                Bigquery,
+                &[Databricks],
+                true,
+                Err(SnowflakeCatalogUnderBigqueryDefault),
+            ),
+            (
+                bq_and_databricks,
+                Bigquery,
+                &[Databricks],
+                false,
+                Ok(Some(Databricks)),
+            ),
+        ];
+        for &(adapters, default_adapter, explicit, catalog_requires_snowflake, expected) in cases {
+            assert_eq!(
+                resolve_propagation_target(
+                    explicit,
+                    adapters,
+                    default_adapter,
+                    catalog_requires_snowflake
+                ),
+                expected,
+                "{explicit:?} / default {default_adapter} / catalog {catalog_requires_snowflake}"
+            );
+        }
     }
 
     /// `default_db_config()` must follow `default_adapter`, not insertion order — the

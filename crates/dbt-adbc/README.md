@@ -68,7 +68,7 @@ assert_eq!(
    silently skipped (404) instead of hashed.
 5. Add a changelog entry with `changie new --kind Dependencies --body "..." --interactive=false`.
    Not every driver bump has a dbt-core/fusion issue ticket, so `issue`/`author` are
-   often empty — see root `AGENTS.md` for the dummy-value-then-edit trick required to
+   often empty — see `.agents/skills/changelog-entry/SKILL.md` for the dummy-value-then-edit trick required to
    get an empty string past `changie`'s non-interactive validation. We no longer add
    changelogs to the `fs/sa/.changes` directory.
 

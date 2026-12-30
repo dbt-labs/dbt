@@ -7,8 +7,11 @@ use std::sync::Arc;
 use arrow_schema::{DataType, Field, Fields, IntervalUnit, TimeUnit};
 use dbt_adapter_core::AdapterType;
 
-use super::ident::Ident;
-use super::tokenizer::{Token, Tokenizer};
+use super::ident::{Ident, canonical_quote, must_be_quoted};
+use super::tokenizer::{QuotingStyle, Token, Tokenizer};
+
+pub mod snowflake;
+mod snowflake_declaration;
 
 #[cfg(test)]
 mod tests;
@@ -252,7 +255,7 @@ pub fn default_time_unit(backend: AdapterType) -> TimeUnit {
     match backend {
         Snowflake | Databricks | Spark => Nanosecond,
         Bigquery | Redshift => Microsecond,
-        Postgres | Salesforce | DuckDB => Microsecond,
+        Postgres | Salesforce | DuckDB | LakeCompute | MotherDuck => Microsecond,
         Fabric => Microsecond,
         ClickHouse => Second,
         // Athena (Presto/Trino-based) uses millisecond precision for timestamps.
@@ -393,6 +396,8 @@ pub enum SqlType {
     Double,
     /// (DECIMAL | NUMERIC) [ '(' precision [ ',' scale ] ')' ]
     Numeric(Option<(u8, Option<i8>)>),
+    /// Snowflake decimal floating point, or its DuckDB STRUCT alias.
+    Decfloat(u8),
     /// (BIGDECIMAL | BIGNUMERIC) [ '(' precision [ ',' scale ] ')' ]
     BigNumeric(Option<(u8, Option<i8>)>),
     /// (CHAR | CHARACTER | NCHAR | NATIONAL CHAR) [ '(' length ')' ]
@@ -446,6 +451,8 @@ pub enum SqlType {
     Geography(Option<String>),
     /// ARRAY
     Array(Option<Box<SqlType>>),
+    /// RANGE<element_type> (BigQuery)
+    Range(Box<SqlType>),
     /// STRUCT, STRUCT<>, STRUCT<...>
     Struct(Option<Vec<StructField>>),
     /// MAP <key type, value type>
@@ -535,12 +542,61 @@ impl SqlType {
         out
     }
 
+    /// Remove parameters that the backend does not allow in CAST targets.
+    pub fn normalize_for_cast(&mut self, backend: AdapterType) {
+        match (backend, self) {
+            // BigQuery permits decimal parameters in schemas, but not in CASTs:
+            // https://cloud.google.com/bigquery/docs/reference/standard-sql/data-types#parameterized_data_types
+            (AdapterType::Bigquery, Self::Numeric(parameters) | Self::BigNumeric(parameters)) => {
+                *parameters = None;
+            }
+            (AdapterType::Bigquery, Self::Array(Some(element)) | Self::Range(element)) => {
+                element.normalize_for_cast(backend)
+            }
+            (AdapterType::Bigquery, Self::Struct(Some(fields))) => {
+                for field in fields {
+                    field.sql_type.normalize_for_cast(backend);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether all nested types are known and have their required type arguments.
+    pub fn is_complete(&self) -> bool {
+        match self {
+            Self::Other(_) | Self::Array(None) | Self::Struct(None) | Self::Map(None) => false,
+            Self::Range(element) | Self::Array(Some(element)) => element.is_complete(),
+            Self::Struct(Some(fields)) => fields.iter().all(|field| field.sql_type.is_complete()),
+            Self::Map(Some((key, value))) => key.is_complete() && value.is_complete(),
+            _ => true,
+        }
+    }
+
+    fn write_array(backend: AdapterType, inner: Option<&SqlType>, out: &mut String) -> fmt::Result {
+        use fmt::Write as _;
+
+        let Some(inner) = inner else {
+            return write!(out, "ARRAY");
+        };
+        let (open, close) = match backend {
+            AdapterType::Snowflake => ("ARRAY(", ")"),
+            AdapterType::ClickHouse => ("Array(", ")"),
+            _ => ("ARRAY<", ">"),
+        };
+        write!(out, "{open}")?;
+        inner.write(backend, out)?;
+        write!(out, "{close}")
+    }
+
     /// Render a SQL type string in the preferred syntax for a given backend.
     pub fn write(&self, backend: AdapterType, out: &mut String) -> fmt::Result {
         use AdapterType::*;
         use SqlType::*;
         use fmt::Write as _;
         match (backend, self) {
+            (DuckDB | LakeCompute | MotherDuck, Decfloat(38)) => write!(out, "sf_decfloat"),
+            (_, Decfloat(precision)) => write!(out, "DECFLOAT({precision})"),
             // Bigquery {{{
             (Bigquery, Boolean) => write!(out, "BOOL"),
             (Bigquery, TinyInt | SmallInt | Integer | BigInt) => write!(out, "INT64"),
@@ -618,6 +674,7 @@ impl SqlType {
                 }
             }
             (Snowflake, DateTime) => write!(out, "TIMESTAMP_NTZ"),
+            (Snowflake, Struct(None)) => write!(out, "OBJECT"),
             // }}}
 
             // PostgreSQL {{{
@@ -644,7 +701,11 @@ impl SqlType {
             },
             (Postgres | Redshift, Float(_)) => write!(out, "REAL"),
             (Postgres | Redshift, Clob) => write!(out, "TEXT"),
-            (Postgres | Redshift | Salesforce, Array(Some(inner))) => {
+            // https://duckdb.org/docs/stable/sql/data_types/list
+            (
+                Postgres | Redshift | Salesforce | DuckDB | LakeCompute | MotherDuck,
+                Array(Some(inner)),
+            ) => {
                 inner.write(backend, out)?;
                 write!(out, "[]")
             }
@@ -878,6 +939,13 @@ impl SqlType {
 
             (_, Date(_)) => write!(out, "DATE"),
             (
+                DuckDB | LakeCompute | MotherDuck,
+                Time {
+                    precision: Some(9),
+                    time_zone_spec: TimeZoneSpec::Without | TimeZoneSpec::Unspecified,
+                },
+            ) => write!(out, "TIME_NS"),
+            (
                 _,
                 Time {
                     precision,
@@ -893,7 +961,7 @@ impl SqlType {
             (_, DateTime) => write!(out, "DATETIME"),
             // DuckDB's TIMESTAMPTZ takes no precision.
             (
-                DuckDB,
+                DuckDB | LakeCompute | MotherDuck,
                 Timestamp {
                     time_zone_spec: TimeZoneSpec::With,
                     ..
@@ -902,7 +970,7 @@ impl SqlType {
             // DuckDB spells the second, millisecond and nanosecond precisions as their own
             // types; `TIMESTAMP(p)` also parses, but only as an alias for these.
             (
-                DuckDB,
+                DuckDB | LakeCompute | MotherDuck,
                 Timestamp {
                     precision,
                     time_zone_spec: TimeZoneSpec::Without | TimeZoneSpec::Unspecified,
@@ -969,25 +1037,20 @@ impl SqlType {
                 }
                 Ok(())
             }
-            (_, Array(None)) => write!(out, "ARRAY"),
-            (backend, Array(Some(inner))) => {
-                match backend {
-                    Snowflake => write!(out, "ARRAY(")?,
-                    ClickHouse => write!(out, "Array(")?,
-                    _ => write!(out, "ARRAY<")?,
-                }
-                inner.write(backend, out)?;
-                match backend {
-                    Snowflake | ClickHouse => write!(out, ")"),
-                    _ => write!(out, ">"),
-                }
+            (_, Range(element)) => {
+                write!(out, "RANGE<")?;
+                element.write(backend, out)?;
+                write!(out, ">")
             }
+            (_, Array(inner)) => Self::write_array(backend, inner.as_deref(), out),
             (_, Struct(None)) => write!(out, "STRUCT"),
             (_, Struct(Some(fields))) => {
                 match backend {
                     Snowflake => write!(out, "OBJECT(")?,
+                    // https://duckdb.org/docs/stable/sql/data_types/struct
+                    DuckDB | LakeCompute | MotherDuck => write!(out, "STRUCT(")?,
                     Bigquery | Databricks | Spark | Athena => write!(out, "STRUCT<")?,
-                    Postgres | Salesforce | DuckDB | ClickHouse | Exasol => write!(out, "(")?,
+                    Postgres | Salesforce | ClickHouse | Exasol => write!(out, "(")?,
                     // Redshift doesn't support object/struct types
                     Redshift => write!(out, "(")?,
                     Fabric => unimplemented!("SQL Server does't have a struct type"),
@@ -1004,10 +1067,31 @@ impl SqlType {
                     if i > 0 {
                         write!(out, ", ")?;
                     }
+                    // A field name parsed from another dialect may carry that
+                    // dialect's quote (e.g. `"name"`, which is a string literal in
+                    // BigQuery) or be a reserved keyword in this dialect, so
+                    // quote or re-quote it in this backend's canonical style.
+                    let requoted = match name {
+                        Ident::Unquoted(
+                            quote @ (QuotingStyle::Double | QuotingStyle::Backtick),
+                            s,
+                        ) if !matches!(
+                            (quote, canonical_quote(backend)),
+                            (QuotingStyle::Double, QuotingStyle::Double)
+                                | (QuotingStyle::Backtick, QuotingStyle::Backtick)
+                        ) =>
+                        {
+                            Some(Ident::Unquoted(canonical_quote(backend), s.clone()))
+                        }
+                        Ident::Plain(s) if must_be_quoted(s, backend) => {
+                            Some(Ident::Unquoted(canonical_quote(backend), s.clone()))
+                        }
+                        _ => None,
+                    };
                     write!(
                         out,
                         "{}{}",
-                        name.display(backend),
+                        requoted.as_ref().unwrap_or(name).display(backend),
                         // Databricks allows a `:` between the name and type
                         if matches!(backend, Databricks) {
                             ": "
@@ -1016,8 +1100,11 @@ impl SqlType {
                         }
                     )?;
                     sql_type.write(backend, out)?;
-                    if !nullable {
-                        write!(out, " NOT NULL")?;
+                    match (backend, nullable) {
+                        // DuckDB struct fields take no constraints.
+                        // https://duckdb.org/docs/stable/sql/data_types/struct
+                        (DuckDB | LakeCompute | MotherDuck, _) | (_, true) => {}
+                        _ => write!(out, " NOT NULL")?,
                     }
                     if let Some(tok) = comment_tok {
                         write!(out, " COMMENT {tok}")?;
@@ -1028,7 +1115,10 @@ impl SqlType {
                     Bigquery | Databricks | Spark | Athena => {
                         write!(out, ">")
                     }
-                    Postgres | Salesforce | DuckDB | ClickHouse | Exasol => write!(out, ")"),
+                    Postgres | Salesforce | DuckDB | ClickHouse | Exasol | LakeCompute
+                    | MotherDuck => {
+                        write!(out, ")")
+                    }
                     Redshift => write!(out, ")"),
                     Fabric => unimplemented!("SQL Server does't have a struct type"),
                     _ => write!(out, ">"),
@@ -1036,11 +1126,12 @@ impl SqlType {
             }
             (_, Map(None)) => write!(out, "MAP"),
             (_, Map(Some((key, value)))) => {
-                write!(out, "MAP<")?;
+                let parentheses = matches!(backend, Snowflake | DuckDB | LakeCompute | MotherDuck);
+                write!(out, "MAP{}", if parentheses { "(" } else { "<" })?;
                 key.write(backend, out)?;
                 write!(out, ", ")?;
                 value.write(backend, out)?;
-                write!(out, ">")
+                write!(out, "{}", if parentheses { ")" } else { ">" })
             }
             (_, Enum(entries, attrs)) => {
                 match (backend, attrs.bit_width) {
@@ -1083,65 +1174,76 @@ impl SqlType {
     /// used in situations where the field metadata in an Arrow schema
     /// doesn't contain the SQL type string.
     pub fn from_arrow_type(backend: AdapterType, data_type: &DataType) -> SqlType {
-        match data_type {
-            DataType::Null => SqlType::Varchar(None, Default::default()),
-            DataType::Boolean => SqlType::Boolean,
-            DataType::Int8 | DataType::UInt8 | DataType::Int16 => SqlType::SmallInt,
-            DataType::UInt16 | DataType::Int32 => SqlType::Integer,
-            DataType::UInt32 | DataType::Int64 | DataType::UInt64 => SqlType::BigInt,
-            DataType::Float16 | DataType::Float32 => SqlType::Real,
-            DataType::Float64 => SqlType::Double,
-            DataType::Decimal32(p, s)
-            | DataType::Decimal64(p, s)
-            | DataType::Decimal128(p, s)
-            | DataType::Decimal256(p, s) => {
-                // XXX: make these more succinct by looking up the defaults
-                // for each different backend.
-                SqlType::Numeric(Some((*p, Some(*s))))
-            }
-            DataType::Utf8View | DataType::Utf8 => SqlType::Varchar(None, Default::default()),
-            DataType::LargeUtf8 => SqlType::Text,
-            DataType::Binary
-            | DataType::LargeBinary
-            | DataType::BinaryView
-            | DataType::FixedSizeBinary(_) => SqlType::Binary(None),
-            DataType::Date32 => SqlType::Date(Some(32)),
-            DataType::Date64 => SqlType::Date(Some(64)),
-            DataType::Time32(TimeUnit::Second) => SqlType::Time {
+        use AdapterType::*;
+        if backend == Snowflake
+            && let Some(precision) = snowflake::decfloat::precision(data_type)
+        {
+            return SqlType::Decfloat(precision);
+        }
+        match (backend, data_type) {
+            (_, DataType::Null) => SqlType::Varchar(None, Default::default()),
+            (_, DataType::Boolean) => SqlType::Boolean,
+            // https://duckdb.org/docs/stable/sql/data_types/numeric
+            (DuckDB | LakeCompute | MotherDuck, DataType::Int8) => SqlType::TinyInt,
+            (DuckDB | LakeCompute | MotherDuck, DataType::UInt8) => SqlType::UTinyInt,
+            (DuckDB | LakeCompute | MotherDuck, DataType::UInt16) => SqlType::USmallInt,
+            (DuckDB | LakeCompute | MotherDuck, DataType::UInt32) => SqlType::UInteger,
+            (DuckDB | LakeCompute | MotherDuck, DataType::UInt64) => SqlType::UBigInt,
+            (_, DataType::Int8 | DataType::UInt8 | DataType::Int16) => SqlType::SmallInt,
+            (_, DataType::UInt16 | DataType::Int32) => SqlType::Integer,
+            (_, DataType::UInt32 | DataType::Int64 | DataType::UInt64) => SqlType::BigInt,
+            (_, DataType::Float16 | DataType::Float32) => SqlType::Real,
+            (_, DataType::Float64) => SqlType::Double,
+            (
+                _,
+                DataType::Decimal32(p, s)
+                | DataType::Decimal64(p, s)
+                | DataType::Decimal128(p, s)
+                | DataType::Decimal256(p, s),
+            ) => SqlType::Numeric(Some((*p, Some(*s)))),
+            (_, DataType::Utf8View | DataType::Utf8) => SqlType::Varchar(None, Default::default()),
+            (_, DataType::LargeUtf8) => SqlType::Text,
+            (
+                _,
+                DataType::Binary
+                | DataType::LargeBinary
+                | DataType::BinaryView
+                | DataType::FixedSizeBinary(_),
+            ) => SqlType::Binary(None),
+            (_, DataType::Date32) => SqlType::Date(Some(32)),
+            (_, DataType::Date64) => SqlType::Date(Some(64)),
+            (_, DataType::Time32(TimeUnit::Second)) => SqlType::Time {
                 precision: None,
                 time_zone_spec: TimeZoneSpec::Without,
             },
-            DataType::Time32(TimeUnit::Millisecond) => SqlType::Time {
+            (_, DataType::Time32(TimeUnit::Millisecond)) => SqlType::Time {
                 precision: Some(3),
                 time_zone_spec: TimeZoneSpec::Without,
             },
-            DataType::Time64(TimeUnit::Microsecond) => SqlType::Time {
+            (_, DataType::Time64(TimeUnit::Microsecond)) => SqlType::Time {
                 precision: Some(6),
                 time_zone_spec: TimeZoneSpec::Without,
             },
-            DataType::Time64(TimeUnit::Nanosecond) => SqlType::Time {
+            (_, DataType::Time64(TimeUnit::Nanosecond)) => SqlType::Time {
                 precision: Some(9),
                 time_zone_spec: TimeZoneSpec::Without,
             },
-            DataType::Time32(_) | DataType::Time64(_) => {
+            (_, DataType::Time32(_) | DataType::Time64(_)) => {
                 unreachable!("unexpected time unit in Arrow data type: {data_type:?}")
             }
             // BigQuery TIMESTAMP represents an absolute instant without a
             // time-zone suffix in its SQL spelling. Arrow's time zone marks
             // that distinction from BigQuery DATETIME.
-            DataType::Timestamp(_, Some(_)) if backend == AdapterType::Bigquery => {
-                SqlType::Timestamp {
-                    precision: None,
-                    time_zone_spec: TimeZoneSpec::Unspecified,
-                }
-            }
-            DataType::Timestamp(TimeUnit::Second, tz) => SqlType::Timestamp {
+            (Bigquery, DataType::Timestamp(_, Some(_))) => SqlType::Timestamp {
+                precision: None,
+                time_zone_spec: TimeZoneSpec::Unspecified,
+            },
+            (_, DataType::Timestamp(TimeUnit::Second, tz)) => SqlType::Timestamp {
                 // `None` is the backend's default precision, microseconds on DuckDB, so
                 // seconds are spelled `Some(0)` there.
-                precision: if backend == AdapterType::DuckDB {
-                    Some(0)
-                } else {
-                    None
+                precision: match backend {
+                    DuckDB | LakeCompute | MotherDuck => Some(0),
+                    _ => None,
                 },
                 time_zone_spec: if tz.is_some() {
                     TimeZoneSpec::With
@@ -1149,7 +1251,7 @@ impl SqlType {
                     TimeZoneSpec::Without
                 },
             },
-            DataType::Timestamp(TimeUnit::Millisecond, tz) => SqlType::Timestamp {
+            (_, DataType::Timestamp(TimeUnit::Millisecond, tz)) => SqlType::Timestamp {
                 precision: Some(3),
                 time_zone_spec: if tz.is_some() {
                     TimeZoneSpec::With
@@ -1157,7 +1259,7 @@ impl SqlType {
                     TimeZoneSpec::Without
                 },
             },
-            DataType::Timestamp(TimeUnit::Microsecond, tz) => SqlType::Timestamp {
+            (_, DataType::Timestamp(TimeUnit::Microsecond, tz)) => SqlType::Timestamp {
                 precision: Some(6),
                 time_zone_spec: if tz.is_some() {
                     TimeZoneSpec::With
@@ -1165,7 +1267,7 @@ impl SqlType {
                     TimeZoneSpec::Without
                 },
             },
-            DataType::Timestamp(TimeUnit::Nanosecond, tz) => SqlType::Timestamp {
+            (_, DataType::Timestamp(TimeUnit::Nanosecond, tz)) => SqlType::Timestamp {
                 precision: Some(9),
                 time_zone_spec: if tz.is_some() {
                     TimeZoneSpec::With
@@ -1174,13 +1276,13 @@ impl SqlType {
                 },
             },
             // TODO: think more carefully about this one
-            DataType::Duration(unit) => SqlType::Time {
+            (_, DataType::Duration(unit)) => SqlType::Time {
                 precision: Some(time_unit_to_precision(*unit)),
                 time_zone_spec: TimeZoneSpec::Without,
             },
             // Proposal for extending Arrow to support more SQL interval types:
             // https://docs.google.com/document/d/12ghQxWxyAhSQeZyy0IWiwJ02gTqFOgfYm8x851HZFLk/edit
-            DataType::Interval(interval_unit) => match interval_unit {
+            (_, DataType::Interval(interval_unit)) => match interval_unit {
                 IntervalUnit::YearMonth => {
                     SqlType::Interval(Some((DateTimeField::Year, Some(DateTimeField::Month))))
                 }
@@ -1227,13 +1329,36 @@ impl SqlType {
                 ))),
             },
 
-            // XXX: things get tricky here and conversions don't really work well yet
-            DataType::List(_)
-            | DataType::LargeList(_)
-            | DataType::ListView(_)
-            | DataType::LargeListView(_) => SqlType::Array(None), // XXX
-            DataType::FixedSizeList(_, _) => SqlType::Other("ARRAY".to_string()),
-            DataType::Struct(fields) => {
+            // DuckDB keeps the element type: an untyped `ARRAY` is not a DuckDB type.
+            // Other backends keep the untyped array until each one is checked.
+            (
+                DuckDB | LakeCompute | MotherDuck | Snowflake,
+                DataType::List(item)
+                | DataType::LargeList(item)
+                | DataType::ListView(item)
+                | DataType::LargeListView(item),
+            ) => SqlType::Array(Some(Box::new(Self::from_arrow_type(
+                backend,
+                item.data_type(),
+            )))),
+            (
+                _,
+                DataType::List(_)
+                | DataType::LargeList(_)
+                | DataType::ListView(_)
+                | DataType::LargeListView(_),
+            ) => SqlType::Array(None), // XXX
+
+            (Bigquery, DataType::FixedSizeList(field, 1)) if field.name() == "range" => {
+                let element = match field.data_type() {
+                    DataType::Timestamp(_, None) => SqlType::DateTime,
+                    data_type => Self::from_arrow_type(backend, data_type),
+                };
+                SqlType::Range(Box::new(element))
+            }
+            (_, DataType::FixedSizeList(_, _)) => SqlType::Other("ARRAY".to_string()),
+
+            (_, DataType::Struct(fields)) => {
                 let mut sql_fields = Vec::with_capacity(fields.len());
                 for field in fields {
                     let sql_type = Self::from_arrow_type(backend, field.data_type());
@@ -1246,10 +1371,19 @@ impl SqlType {
                 }
                 SqlType::Struct(Some(sql_fields))
             }
-            DataType::Union(..) => SqlType::Other("UNION".to_string()),
-            DataType::Map(..) => SqlType::Map(None), // TODO: handle key/value types
-            DataType::Dictionary(_, value_type) => Self::from_arrow_type(backend, value_type),
-            DataType::RunEndEncoded(_, values) => {
+            (_, DataType::Union(..)) => SqlType::Other("UNION".to_string()),
+            (Snowflake | DuckDB | MotherDuck, DataType::Map(entries, _)) => {
+                match entries.data_type() {
+                    DataType::Struct(fields) if fields.len() == 2 => SqlType::Map(Some((
+                        Box::new(Self::from_arrow_type(backend, fields[0].data_type())),
+                        Box::new(Self::from_arrow_type(backend, fields[1].data_type())),
+                    ))),
+                    _ => SqlType::Map(None),
+                }
+            }
+            (_, DataType::Map(..)) => SqlType::Map(None),
+            (_, DataType::Dictionary(_, value_type)) => Self::from_arrow_type(backend, value_type),
+            (_, DataType::RunEndEncoded(_, values)) => {
                 Self::from_arrow_type(backend, values.as_ref().data_type())
             }
         }
@@ -1470,7 +1604,7 @@ impl SqlType {
             // }}}
 
             // DuckDB {{{
-            (DuckDB, Numeric(None) | BigNumeric(None)) => {
+            (DuckDB | LakeCompute | MotherDuck, Numeric(None) | BigNumeric(None)) => {
                 // DuckDB's DECIMAL type without precision/scale defaults to DECIMAL(18, 3)
                 // https://duckdb.org/docs/sql/data_types/numeric
                 DataType::Decimal128(18, 3)
@@ -1553,6 +1687,7 @@ impl SqlType {
             (_, Real) => DataType::Float32,
             (_, Float(_)) => DataType::Float32,
             (_, Double) => DataType::Float64,
+            (_, Decfloat(precision)) => snowflake::decfloat::logical_type(*precision),
 
             (_, Numeric(Some((p, s))) | BigNumeric(Some((p, s)))) => {
                 let (p, s) = (*p, s.unwrap_or(0));
@@ -1596,7 +1731,9 @@ impl SqlType {
                     (Redshift, None) => TimeUnit::Microsecond,
                     // TIME's default precision on PostgreSQL is 6 (microseconds)
                     // https://www.postgresql.org/docs/current/datatype-datetime.html
-                    (Postgres | Salesforce | DuckDB, None) => TimeUnit::Microsecond,
+                    (Postgres | Salesforce | DuckDB | LakeCompute | MotherDuck, None) => {
+                        TimeUnit::Microsecond
+                    }
                     (Fabric, None) => {
                         // In SQL Server, the number enclosed in parenthesis is the fractional second scale, rather than precision.
                         //
@@ -1764,7 +1901,7 @@ impl SqlType {
                                 MonthDayNano,
                             )
                     }
-                    Bigquery | Postgres | DuckDB => MonthDayNano, // MonthDayNano is exactly what BQ and PG use internally
+                    Bigquery | Postgres | DuckDB | LakeCompute | MotherDuck => MonthDayNano, // MonthDayNano is exactly what BQ and PG use internally
                     // FIXME: ClickHouse doesn't actually seem to support Arrow's Interval
                     ClickHouse => MonthDayNano,
                     Exasol => MonthDayNano,
@@ -1817,6 +1954,14 @@ impl SqlType {
                 let inner_field = Field::new("item", inner_ty, true).with_metadata(inner_metadata);
                 DataType::List(Arc::new(inner_field))
             }
+            (_, Range(element)) => DataType::FixedSizeList(
+                Arc::new(Field::new(
+                    "range",
+                    element.pick_best_arrow_type(backend),
+                    true,
+                )),
+                1,
+            ),
             (_, Array(None)) => DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
             (_, Struct(fields)) => {
                 let arrow_fields = match fields {
@@ -1943,7 +2088,7 @@ fn metadata_type_candidate_keys(backend: AdapterType) -> &'static [&'static str]
         AdapterType::Databricks => &DATABRICKS_KEYS,
         AdapterType::Spark => &SPARK_KEYS,
         AdapterType::Redshift => &REDSHIFT_KEYS,
-        AdapterType::DuckDB | AdapterType::LakeCompute => &DUCKDB_KEYS,
+        AdapterType::DuckDB | AdapterType::LakeCompute | AdapterType::MotherDuck => &DUCKDB_KEYS,
         AdapterType::Fabric => &SQLSERVER_KEYS,
         AdapterType::ClickHouse => &CLICKHOUSE_KEYS,
         AdapterType::Athena => &ATHENA_KEYS,
@@ -2047,8 +2192,6 @@ fn _unescape_quoted_ident<'source>(
     quote: u8,
     backend: AdapterType,
 ) -> Result<String, ParseError<'source>> {
-    use AdapterType::*;
-
     debug_assert!(word.len() >= 2);
     debug_assert!(word.as_bytes()[0] == quote);
     debug_assert!(word.as_bytes()[word.len() - 1] == quote);
@@ -2056,8 +2199,8 @@ fn _unescape_quoted_ident<'source>(
     let inner = &word[1..word.len() - 1];
     // TODO: review all the ident escaping rules for different backends here
     let unescaped_string = match (backend, quote) {
-        (Postgres | Redshift, b'"') => {
-            // In PostgreSQL, double quotes are escaped by doubling them
+        (_, b'"') => {
+            // In SQL, double quotes inside double-quoted identifiers are escaped by doubling them
             inner.replace("\"\"", "\"")
         }
         (_, b'\'') => {
@@ -2546,14 +2689,68 @@ impl<'source> Parser<'source> {
     ) -> Result<SqlType, ParseError<'source>> {
         use AdapterType::*;
         let mut sql_type = self.parse_inner(backend)?;
-        // postfix-[] syntax for arrays in Postgres and Generic SQL
-        if matches!(backend, Postgres | Redshift) {
+        // Postfix array syntax also applies recursively to container members.
+        if matches!(
+            backend,
+            Postgres | Redshift | DuckDB | LakeCompute | MotherDuck
+        ) {
+            let duckdb_family = matches!(backend, DuckDB | LakeCompute | MotherDuck);
             while self.match_(Token::LBracket) {
-                self.expect(Token::RBracket)?;
+                // DuckDB also has fixed-size arrays: `T[N]`
+                if duckdb_family && !self.match_(Token::RBracket) {
+                    self.next_int::<u64>()?;
+                    self.expect(Token::RBracket)?;
+                } else if !duckdb_family {
+                    self.expect(Token::RBracket)?;
+                }
                 sql_type = SqlType::Array(Some(Box::new(sql_type)));
             }
         }
         Ok(sql_type)
+    }
+
+    fn array_type(&mut self, backend: AdapterType) -> Result<SqlType, ParseError<'source>> {
+        let (left, right) = match backend {
+            AdapterType::Snowflake | AdapterType::ClickHouse => (Token::LParen, Token::RParen),
+            _ => (Token::LAngle, Token::RAngle),
+        };
+        if self.match_(left) {
+            let inner_type = self.parse_unconstrained_type(backend)?;
+            self.expect(right)?;
+            Ok(SqlType::Array(Some(Box::new(inner_type))))
+        } else {
+            Ok(SqlType::Array(None))
+        }
+    }
+
+    fn range_type(
+        &mut self,
+        backend: AdapterType,
+        word: &str,
+    ) -> Result<SqlType, ParseError<'source>> {
+        match backend {
+            AdapterType::Bigquery if self.match_(Token::LAngle) => {
+                let element = self.parse_unconstrained_type(backend)?;
+                self.expect(Token::RAngle)?;
+                Ok(SqlType::Range(Box::new(element)))
+            }
+            _ => Ok(self.other_type(word)),
+        }
+    }
+
+    fn other_type(&mut self, word: &str) -> SqlType {
+        let mut other = word.to_string();
+        while let Some(tok) = self.tokenizer.peek_and_then(|t| {
+            if t == Token::Word("NOT") || t == Token::Word("NULL") {
+                None
+            } else {
+                Some(t)
+            }
+        }) {
+            use fmt::Write as _;
+            write!(&mut other, " {tok}").unwrap();
+        }
+        SqlType::Other(other)
     }
 
     /// Parse the SQL type string without consuming the entire string.
@@ -2696,6 +2893,27 @@ impl<'source> Parser<'source> {
                 } else if eqi(w, "DOUBLE") {
                     let _ = self.match_word("PRECISION");
                     SqlType::Double
+                } else if eqi(w, "DECFLOAT") && backend == Snowflake {
+                    SqlType::Decfloat(self.precision()?.unwrap_or(38))
+                } else if eqi(w, "sf_decfloat")
+                    && matches!(backend, DuckDB | LakeCompute | MotherDuck)
+                {
+                    SqlType::Decfloat(38)
+                } else if matches!(backend, DuckDB | LakeCompute | MotherDuck)
+                    && [
+                        "sf_period_bound_ntz",
+                        "sf_period_bound_ltz",
+                        "sf_period_bound_tz",
+                        "sf_snowflake_value_v1",
+                        "sf_snowflake_object_v1",
+                        "sf_snowflake_ipaddress_v1",
+                        "sf_snowflake_file_v1",
+                    ]
+                    .iter()
+                    .any(|alias| eqi(w, alias))
+                {
+                    // Stop at the alias token so array suffixes remain structural.
+                    SqlType::Other(w.to_string())
                 } else if eqi(w, "DECIMAL")
                     || eqi(w, "NUMERIC")
                     // Snowflake uses NUMBER as an alias for DECIMAL and NUMERIC
@@ -2739,8 +2957,9 @@ impl<'source> Parser<'source> {
                     }
                 } else if eqi(w, "STRING") {
                     // Bigquery uses STRING as an alias for VARCHAR
+                    let len = self.precision()?;
                     let attrs = self.string_attrs(backend)?;
-                    SqlType::Varchar(None, attrs)
+                    SqlType::Varchar(len, attrs)
                 } else if eqi(w, "FIXEDSTRING") {
                     // ClickHouse: FixedString(N) - fixed-length string
                     let len = self.precision()?;
@@ -2781,6 +3000,12 @@ impl<'source> Parser<'source> {
                     SqlType::Date(bit_width)
                 } else if eqi(w, "DATE32") {
                     SqlType::Date(Some(32)) // ClickHouse: Date32
+                } else if eqi(w, "TIME_NS") && matches!(backend, DuckDB | LakeCompute | MotherDuck)
+                {
+                    SqlType::Time {
+                        precision: Some(9),
+                        time_zone_spec: TimeZoneSpec::Without,
+                    }
                 } else if eqi(w, "TIME") {
                     let precision = self.precision()?;
                     let time_zone_spec = self.time_zone_spec()?;
@@ -2801,6 +3026,25 @@ impl<'source> Parser<'source> {
                     SqlType::Time {
                         precision: None,
                         time_zone_spec: TimeZoneSpec::With,
+                    }
+                } else if matches!(backend, DuckDB | LakeCompute | MotherDuck)
+                    && (eqi(w, "TIMESTAMP_S")
+                        || eqi(w, "TIMESTAMP_MS")
+                        || eqi(w, "TIMESTAMP_US")
+                        || eqi(w, "TIMESTAMP_NS"))
+                {
+                    let precision = if eqi(w, "TIMESTAMP_S") {
+                        0
+                    } else if eqi(w, "TIMESTAMP_MS") {
+                        3
+                    } else if eqi(w, "TIMESTAMP_US") {
+                        6
+                    } else {
+                        9
+                    };
+                    SqlType::Timestamp {
+                        precision: Some(precision),
+                        time_zone_spec: TimeZoneSpec::Without,
                     }
                 } else if eqi(w, "TIMESTAMP") {
                     let precision = self.precision()?;
@@ -2976,45 +3220,55 @@ impl<'source> Parser<'source> {
                 } else if eqi(w, "GEOGRAPHY") {
                     let srid = self.srid()?;
                     SqlType::Geography(srid.map(str::to_string))
+                } else if eqi(w, "RANGE") {
+                    self.range_type(backend, w)?
                 } else if eqi(w, "ARRAY") {
-                    let (left, right) = match backend {
-                        Snowflake | ClickHouse => (Token::LParen, Token::RParen),
-                        _ => (Token::LAngle, Token::RAngle),
-                    };
-                    if self.match_(left) {
-                        let inner_type = self.parse_unconstrained_type(backend)?;
-                        self.expect(right)?;
-                        SqlType::Array(Some(Box::new(inner_type)))
-                    } else {
-                        SqlType::Array(None)
-                    }
+                    self.array_type(backend)?
                 } else if eqi(w, "RECORD") {
                     // In some scenarios, we get "RECORD" as a type from Bigquery.
                     // That just means a generic struct.
                     SqlType::Struct(None)
                 } else if eqi(w, "OBJECT") || eqi(w, "STRUCT") {
                     let (left, right) = match backend {
-                        Snowflake => (Token::LParen, Token::RParen),
+                        Snowflake | DuckDB | LakeCompute | MotherDuck => {
+                            (Token::LParen, Token::RParen)
+                        }
                         _ => (Token::LAngle, Token::RAngle),
                     };
                     let inner_fields = if self.match_(left) {
                         let fields = self.struct_fields(backend, right)?;
                         Some(fields)
+                    } else if matches!(backend, DuckDB | LakeCompute | MotherDuck)
+                        && self.match_(Token::LAngle)
+                    {
+                        Some(self.struct_fields(backend, Token::RAngle)?)
                     } else {
                         None
                     };
                     SqlType::Struct(inner_fields)
                 } else if eqi(w, "MAP") {
-                    let (left, right) = if backend == ClickHouse {
+                    let (left, right) = if matches!(
+                        backend,
+                        ClickHouse | Snowflake | DuckDB | LakeCompute | MotherDuck
+                    ) {
                         (Token::LParen, Token::RParen)
                     } else {
                         (Token::LAngle, Token::RAngle)
                     };
-                    let kv = if self.match_(left) {
+                    let closing = if self.match_(left) {
+                        Some(right)
+                    } else if matches!(backend, Snowflake | DuckDB | LakeCompute | MotherDuck)
+                        && self.match_(Token::LAngle)
+                    {
+                        Some(Token::RAngle)
+                    } else {
+                        None
+                    };
+                    let kv = if let Some(closing) = closing {
                         let key_type = self.parse_unconstrained_type(backend)?;
                         self.expect(Token::Comma)?;
                         let value_type = self.parse_unconstrained_type(backend)?;
-                        self.expect(right)?;
+                        self.expect(closing)?;
                         Some((Box::new(key_type), Box::new(value_type)))
                     } else {
                         None
@@ -3057,21 +3311,7 @@ impl<'source> Parser<'source> {
                 } else if eqi(w, "VOID") {
                     SqlType::Void
                 } else {
-                    // gather all tokens before "[NOT] NULL" and return Other(..)
-                    let mut other = w.to_string();
-                    while let Some(tok) = {
-                        self.tokenizer.peek_and_then(|t| {
-                            if t == Token::Word("NOT") || t == Token::Word("NULL") {
-                                None
-                            } else {
-                                Some(t)
-                            }
-                        })
-                    } {
-                        use fmt::Write as _;
-                        write!(&mut other, " {tok}").unwrap();
-                    }
-                    SqlType::Other(other)
+                    self.other_type(w)
                 }
             }
         };

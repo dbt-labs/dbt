@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use dbt_common::ErrorCode;
 use dbt_common::tracing::dbt_emit::emit_warn_log_message;
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::dbt_catalogs::CatalogType;
 use dbt_schemas::schemas::relations::base::TableFormat;
+use dbt_schemas_core::dbt_types::RelationType;
 
 use crate::relation::{RelationConfig, RelationObject, do_create_relation};
 
@@ -806,7 +806,7 @@ mod tests {
 
     #[test]
     fn test_relation_object_roundtrip_with_quoting() {
-        use dbt_schemas::dbt_types::RelationType;
+        use dbt_schemas_core::dbt_types::RelationType;
 
         // Create a relation with custom quoting
         let custom_quoting = ResolvedQuoting {
@@ -862,7 +862,7 @@ mod tests {
     /// arm in the reconstruction chain; without either one it silently comes back as `None`.
     #[test]
     fn test_relation_object_roundtrip_preserves_relation_type() {
-        use dbt_schemas::dbt_types::RelationType;
+        use dbt_schemas_core::dbt_types::RelationType;
 
         for relation_type in [
             RelationType::Table,
@@ -897,7 +897,7 @@ mod tests {
 
     #[test]
     fn test_databricks_relation_roundtrip_preserves_is_delta() {
-        use dbt_schemas::dbt_types::RelationType;
+        use dbt_schemas_core::dbt_types::RelationType;
 
         let custom_quoting = ResolvedQuoting {
             database: false,
@@ -1092,7 +1092,7 @@ mod tests {
         let original = crate::column::Column::new_bigquery(
             "events".to_string(),
             "ARRAY<STRUCT<`inner` INT64>>".to_string(),
-            vec![inner],
+            [Arc::from(inner)],
             BigqueryColumnMode::Repeated,
         );
 
@@ -1102,7 +1102,7 @@ mod tests {
         }
         .into();
 
-        assert_reserialization_fixed_point(&minijinja::Value::from_object(original), &bq_ctx);
+        assert_reserialization_fixed_point(&minijinja::Value::from_object(*original), &bq_ctx);
     }
 
     #[test]
@@ -1127,7 +1127,7 @@ mod tests {
         let original = crate::column::Column::new_bigquery(
             "payload".to_string(),
             "STRUCT<`a` INT64, `b` STRING>".to_string(),
-            vec![a, b],
+            vec![Arc::from(a), Arc::from(b)],
             BigqueryColumnMode::Nullable,
         );
 
@@ -1137,7 +1137,7 @@ mod tests {
         }
         .into();
 
-        assert_reserialization_fixed_point(&minijinja::Value::from_object(original), &bq_ctx);
+        assert_reserialization_fixed_point(&minijinja::Value::from_object(*original), &bq_ctx);
     }
 
     #[test]

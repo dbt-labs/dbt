@@ -5,11 +5,11 @@ use dbt_schemas::schemas::{DbtModel, InternalDbtNodeAttributes};
 use minijinja::Value;
 use serde::Serialize;
 
-use crate::errors::{AdapterError, AdapterErrorKind};
 use crate::relation::{
     config_v2::{ComponentConfig, ComponentConfigLoader, SimpleComponentConfigImpl, impl_loader},
     databricks::config::{DatabricksRelationMetadata, DatabricksRelationMetadataKey},
 };
+use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind};
 
 pub(crate) const TYPE_NAME: &str = "row_filter";
 
@@ -443,6 +443,7 @@ mod tests {
             .__adapter_attr__
             .databricks_attr
             .as_mut()
+            .map(Arc::make_mut)
             .unwrap()
             .row_filter
             .as_mut()
@@ -468,6 +469,7 @@ mod tests {
             .__adapter_attr__
             .databricks_attr
             .as_mut()
+            .map(Arc::make_mut)
             .unwrap()
             .row_filter
             .as_mut()
@@ -485,6 +487,7 @@ mod tests {
             .__adapter_attr__
             .databricks_attr
             .as_mut()
+            .map(Arc::make_mut)
             .unwrap()
             .row_filter
             .as_mut()
