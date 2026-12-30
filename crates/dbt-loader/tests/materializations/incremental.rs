@@ -268,7 +268,31 @@ mod databricks {
         let mut render_failures = Vec::new();
         for (strategy, schema_change, merge_config, language, enabled, should_skip) in [
             ("merge", "ignore", None, "sql", true, true),
+            (
+                "merge",
+                "ignore",
+                Some(("merge_with_schema_evolution", "TRUE")),
+                "sql",
+                true,
+                false,
+            ),
+            (
+                "merge",
+                "ignore",
+                Some(("merge_with_schema_evolution", "false")),
+                "sql",
+                true,
+                true,
+            ),
             ("append", "ignore", None, "sql", true, true),
+            (
+                "append",
+                "ignore",
+                Some(("merge_with_schema_evolution", "TRUE")),
+                "sql",
+                true,
+                true,
+            ),
             ("delete+insert", "ignore", None, "sql", true, true),
             (
                 "merge",
