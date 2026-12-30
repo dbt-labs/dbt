@@ -3,11 +3,11 @@ use std::sync::{Arc, LazyLock};
 
 use crate::AdapterResult;
 use crate::column::{BigqueryColumnMode, Column};
-use crate::errors::{AdapterError, AdapterErrorKind};
 use crate::metadata;
 use crate::sql_types::{self, TypeOps, original_type_string};
 use arrow_schema::{DataType, FieldRef};
 use dbt_adapter_core::AdapterType;
+use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind};
 use dbt_adapter_sql::types::SqlType;
 use regex::Regex;
 
@@ -28,7 +28,7 @@ impl ColumnBuilder {
             Databricks | Spark => Self::build_databricks(field, type_ops),
             Redshift => Ok(Self::build_redshift(field, type_ops)),
             Postgres | Salesforce => Self::build_postgres_like(field, type_ops),
-            DuckDB | LakeCompute => Self::build_duckdb(field, type_ops),
+            DuckDB | LakeCompute | MotherDuck => Self::build_duckdb(field, type_ops),
             Fabric => Ok(Self::build_fabric(field, type_ops)),
             ClickHouse => Self::build_clickhouse(field, type_ops),
             Exasol => Ok(Self::build_exasol(field, type_ops)),
@@ -70,6 +70,14 @@ impl ColumnBuilder {
             ),
             LakeCompute => Column::new_boxed(
                 LakeCompute,
+                name,
+                dtype,
+                char_size,
+                numeric_precision,
+                numeric_scale,
+            ),
+            MotherDuck => Column::new_boxed(
+                MotherDuck,
                 name,
                 dtype,
                 char_size,

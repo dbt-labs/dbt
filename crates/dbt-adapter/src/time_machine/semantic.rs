@@ -65,6 +65,7 @@ impl SemanticCategory {
             | "is_replaceable"
             | "location_exists"
             | "can_exchange"
+            | "supports_atomic_exchange"
             | "check_incremental_schema_changes" => SemanticCategory::MetadataRead,
 
             // Mutate database state (DDL/DML)
@@ -138,7 +139,7 @@ impl SemanticCategory {
             | "external_root"
             | "external_write_options"
             | "external_read_location"
-            | "get_temp_relation_path"
+            | "get_incremental_staging_path"
             | "get_clickhouse_cluster_name"
             | "get_clickhouse_local_suffix"
             | "get_clickhouse_local_db_prefix"
@@ -146,7 +147,6 @@ impl SemanticCategory {
             | "is_before_version"
             | "is_at_or_after_version"
             | "format_columns"
-            | "supports_atomic_exchange"
             | "should_on_cluster"
             | "calculate_incremental_strategy"
             | "validate_incremental_strategy"

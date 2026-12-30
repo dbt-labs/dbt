@@ -108,20 +108,7 @@ impl<T: ResolvableConfig<T>> DbtProjectConfig<T> {
                         .rsplit("::")
                         .next()
                         .unwrap_or_default();
-                    // YAML reads an unquoted `on`/`off`/`yes`/`no` key as a boolean, which
-                    // fails as a field identifier. The spelling is lost, so name the rule.
-                    let bool_key = variant
-                        .as_ref_raw()
-                        .filter(|_| err_msg.contains("expected field identifier"))
-                        .and_then(|raw| raw.as_mapping())
-                        .and_then(|mapping| mapping.keys().find_map(|k| k.as_bool()));
-                    let detail = if let Some(bool_key) = bool_key {
-                        format!(
-                            "A key under `{key_path}` reads as the boolean `{bool_key}`, because \
-                             YAML treats unquoted `on`, `off`, `yes`, `no`, `true` and `false` as \
-                             booleans. If it names a folder, quote it, e.g. `'off':`."
-                        )
-                    } else if err_msg.contains(&format!("expected struct {self_type}")) {
+                    let detail = if err_msg.contains(&format!("expected struct {self_type}")) {
                         format!("Unrecognized key `{key_path}`. Custom keys must go under `+meta`.")
                     } else {
                         err_msg.to_string()
@@ -683,24 +670,33 @@ impl<T: ResolvableConfig<T>> ProjectConfigResolver<T> {
             .config
     }
 
-    /// Like `resolve_with_overrides` but `override_fn` may fail. Use this when the override
-    /// logic itself can produce an error that must propagate to the caller.
+    /// Like `resolve_with_overrides` but `override_fn` may fail, and the node's picked adapter is
+    /// returned with its config. Use this when the override logic itself can produce an error
+    /// the caller must see.
     pub fn try_resolve_with_overrides<E>(
         &self,
         original_fqn: &[String],
         fqn: &[String],
         configs: &[Option<&T>],
         override_fn: impl FnOnce(&mut T) -> Result<(), E>,
-    ) -> Result<T::Resolved, E> {
+    ) -> Result<ResolvedNode<T::Resolved>, E> {
         let layers = NodeLayers {
             original_fqn,
             fqn,
             configs,
             inherited_adapter: None,
         };
-        let mut config = self.merge_node(&layers).config;
+        let ResolvedNode {
+            mut config,
+            adapter,
+            alias_adapter,
+        } = self.merge_node(&layers);
         override_fn(&mut config)?;
-        Ok(config.finalize())
+        Ok(ResolvedNode {
+            config: config.finalize(),
+            adapter,
+            alias_adapter,
+        })
     }
 
     /// Convenience wrapper: equivalent to `resolve_with_configs(fqn, fqn, &[properties_config])`.

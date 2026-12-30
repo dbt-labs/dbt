@@ -7,7 +7,11 @@ use crate::renderer::SqlFileRenderResult;
 use crate::renderer::collect_adapter_identifiers_detect_unsafe;
 use crate::renderer::render_unresolved_sql_files;
 use crate::renderer::strip_deprecated_warehouse_keys_from_properties;
-use crate::resolve::resolve_properties::MinimalPropertiesEntry;
+use crate::resolve::primary_key_inference::infer_and_apply_primary_keys;
+use crate::resolve::properties_index::PropertiesEntry;
+use crate::resolve::properties_index::{IndexCtx, IndexedName, validate_resource_name};
+use crate::resolve::resolvable_node::{ResolvableNode, ResolveCtx};
+use crate::resolve::resolve_sources::source_unique_id;
 use crate::resolve::resolve_tests::persist_generic_data_tests::format_node_unique_id;
 use crate::resolve::resolve_utils::{
     RawProjectConfigsByAdapter, err_resource_name_has_spaces, resolve_node_quoting,
@@ -19,11 +23,13 @@ use crate::utils::get_original_file_contents;
 use crate::utils::get_original_file_path;
 use crate::utils::{node_starting_database_and_schema, update_node_relation_components};
 use crate::validation::check_node_static_analysis;
+use async_trait::async_trait;
 use dbt_adapter_core::AdapterType;
 use dbt_common::ErrorCode;
 use dbt_common::FsResult;
 use dbt_common::cancellation::CancellationToken;
 use dbt_common::constants::DBT_GENERIC_TESTS_DIR_NAME;
+use dbt_common::create_debug_span;
 use dbt_common::error::AbstractLocation;
 use dbt_common::fs_err;
 use dbt_common::io_args::StaticAnalysisKind;
@@ -32,11 +38,12 @@ use dbt_common::io_utils::try_read_yml_to_str;
 use dbt_common::path::{DbtPath, node_name_from_path};
 use dbt_common::stdfs;
 use dbt_common::tracing::dbt_emit::emit_warn_log_from_fs_error;
+use dbt_common::tracing::span_info::SpanStatusRecorder as _;
 use dbt_jinja_utils::jinja_arg_format::format_value_for_jinja;
 use dbt_jinja_utils::jinja_environment::JinjaEnv;
 use dbt_jinja_utils::listener::JinjaTypeCheckingEventListenerFactory;
 use dbt_jinja_utils::node_resolver::NodeResolver;
-use dbt_jinja_utils::phases::parse::ParseAdapterScopes;
+use dbt_jinja_utils::phases::AdapterScopes;
 use dbt_jinja_utils::utils::dependency_package_name_from_ctx;
 use dbt_schemas::schemas::DbtTestAttr;
 use dbt_schemas::schemas::InternalDbtNodeAttributes;
@@ -53,11 +60,13 @@ use dbt_schemas::schemas::common::normalize_sql;
 use dbt_schemas::schemas::nodes::DbtModel;
 use dbt_schemas::schemas::nodes::DbtSeed;
 use dbt_schemas::schemas::nodes::DbtSnapshot;
+use dbt_schemas::schemas::nodes::DbtSource;
 use dbt_schemas::schemas::nodes::TestMetadata;
 use dbt_schemas::schemas::project::DataTestConfig;
 use dbt_schemas::schemas::project::ResolvableConfig;
 use dbt_schemas::schemas::project::ResolvedConfig;
 use dbt_schemas::schemas::properties::DataTestProperties;
+use dbt_schemas::schemas::properties::MinimalSchemaValue;
 use dbt_schemas::schemas::properties::ModelProperties;
 use dbt_schemas::schemas::ref_and_source::DbtRef;
 use dbt_schemas::schemas::ref_and_source::DbtSourceWrapper;
@@ -70,6 +79,7 @@ use dbt_schemas::state::DbtRuntimeConfig;
 use dbt_schemas::state::GenericTestAsset;
 use dbt_schemas::state::ModelStatus;
 use dbt_schemas::state::{DbtAsset, DbtPackage};
+use dbt_telemetry::GenericOpExecuted;
 use dbt_yaml::Spanned;
 use dbt_yaml::Value as YmlValue;
 use indexmap::IndexMap;
@@ -82,6 +92,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::str::FromStr as _;
 use std::sync::Arc;
+use tracing::Instrument as _;
 
 /// Computes the unique_id for a generic test node.
 ///
@@ -175,7 +186,11 @@ fn build_test_metadata_repr(asset: &GenericTestAsset) -> String {
 fn test_metadata_from_asset(asset: &GenericTestAsset) -> Option<TestMetadata> {
     if let Some(name) = &asset.test_metadata_name {
         let kwargs = if !asset.test_metadata_kwargs.is_empty() {
-            asset.test_metadata_kwargs.clone()
+            asset
+                .test_metadata_kwargs
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
         } else {
             // Fallback for assets constructed without test_metadata_kwargs (e.g. unit tests).
             let mut kwargs = BTreeMap::new();
@@ -196,7 +211,7 @@ fn test_metadata_from_asset(asset: &GenericTestAsset) -> Option<TestMetadata> {
             if let Some(model) = &asset.test_metadata_model {
                 kwargs.insert("model".to_string(), YmlValue::string(model.clone()));
             }
-            kwargs
+            kwargs.into_iter().collect()
         };
         return Some(TestMetadata {
             name: name.clone(),
@@ -364,6 +379,73 @@ fn build_data_test_raw_code_config(config: &BTreeMap<String, YmlValue>) -> Strin
     }
 }
 
+/// How a package's data tests resolve.
+pub(crate) struct DataTests;
+
+#[async_trait]
+impl ResolvableNode for DataTests {
+    fn properties_keys(&self) -> &'static [&'static str] {
+        &["tests", "data_tests"]
+    }
+
+    /// The items under `tests` and `data_tests` are one set of entries, found under `tests`.
+    async fn index_item(
+        &self,
+        _key: &'static str,
+        item: &dbt_yaml::Value,
+        ctx: &IndexCtx<'_>,
+    ) -> FsResult<Vec<IndexedName>> {
+        ctx.named("tests", item)
+    }
+
+    async fn resolve(&self, ctx: &mut ResolveCtx<'_>) -> FsResult<()> {
+        // Scoped so the span handle drops on both exits: SpanEnd fires on last-handle-drop.
+        // operation_id has the package name: resolve_inner runs concurrently across packages.
+        let (data_tests, disabled_tests) = {
+            let span = create_debug_span(GenericOpExecuted::new(
+                format!("resolve.resolve_data_tests.{}", ctx.package_name),
+                "resolving data tests".to_string(),
+                None,
+            ));
+            resolve_data_tests(
+                ctx.arg,
+                ctx.package,
+                ctx.package_quoting,
+                ctx.dbt_state.root_package(),
+                ctx.root_project_configs,
+                &mut ctx.properties.take_entries("tests"),
+                ctx.database,
+                ctx.schema,
+                &ctx.parse_adapter_scopes,
+                ctx.adapter_type,
+                ctx.jinja_env.clone(),
+                &ctx.base_ctx,
+                ctx.runtime_config.clone(),
+                ctx.root_runtime_config.clone(),
+                &ctx.collected_generic_tests,
+                &ctx.node_resolver,
+                ctx.token,
+                ctx.jinja_type_checking_event_listener_factory.clone(),
+                &ctx.root_project_configs.adapter_quoting,
+                &ctx.nodes.models,
+                &ctx.disabled_nodes.models,
+                &ctx.nodes.seeds,
+                &ctx.nodes.snapshots,
+                &ctx.nodes.sources,
+            )
+            .instrument(span.clone())
+            .await
+            .record_status(&span)?
+        };
+        ctx.nodes.tests.extend(data_tests);
+        ctx.disabled_nodes.tests.extend(disabled_tests);
+
+        // The primary keys of models are inferred from their constraints and these tests.
+        infer_and_apply_primary_keys(&mut ctx.nodes, &ctx.disabled_nodes);
+        Ok(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn resolve_data_tests(
     arg: &ResolveArgs,
@@ -371,13 +453,13 @@ pub async fn resolve_data_tests(
     package_quoting: DbtQuoting,
     root_package: &DbtPackage,
     root_project_configs: &RootProjectConfigs,
-    test_properties: &mut BTreeMap<String, MinimalPropertiesEntry>,
+    test_properties: &mut BTreeMap<String, PropertiesEntry>,
     database: &str,
     schema: &str,
-    parse_adapter_scopes: &Arc<ParseAdapterScopes>,
+    parse_adapter_scopes: &Arc<AdapterScopes>,
     default_adapter: AdapterType,
     env: Arc<JinjaEnv>,
-    base_ctx: &BTreeMap<String, minijinja::Value>,
+    base_ctx: &Arc<BTreeMap<String, minijinja::Value>>,
     runtime_config: Arc<DbtRuntimeConfig>,
     root_runtime_config: Arc<DbtRuntimeConfig>,
     collected_generic_tests: &[GenericTestAsset],
@@ -389,6 +471,7 @@ pub async fn resolve_data_tests(
     disabled_models: &BTreeMap<String, Arc<DbtModel>>,
     seeds: &BTreeMap<String, Arc<DbtSeed>>,
     snapshots: &BTreeMap<String, Arc<DbtSnapshot>>,
+    sources: &BTreeMap<String, Arc<DbtSource>>,
 ) -> FsResult<(HashMap<String, Arc<DbtTest>>, HashMap<String, Arc<DbtTest>>)> {
     let mut nodes: HashMap<String, Arc<DbtTest>> = HashMap::new();
     let mut nodes_with_execute: HashMap<String, DbtTest> = HashMap::new();
@@ -437,7 +520,8 @@ pub async fn resolve_data_tests(
     )?;
 
     // A test runs where its subject runs, so an unset `+adapter` is inherited from the
-    // attached node. The renderer's pick is the test's adapter, so this is built on every target.
+    // attached node, or from the source it tests. The renderer's pick is the test's adapter, so
+    // this is built on every target.
     let inherited_adapter_of = |attached_node: &str| {
         models
             .get(attached_node)
@@ -450,8 +534,33 @@ pub async fn resolve_data_tests(
             .iter()
             .filter_map(|test_asset| {
                 let (_, attached_node) = test_subject_and_attached_node(test_asset);
-                let adapter = inherited_adapter_of(&attached_node?)?;
+                let adapter = match attached_node {
+                    Some(attached_node) => inherited_adapter_of(&attached_node)?,
+                    None => sources
+                        .get(&source_unique_id(
+                            &test_asset.dbt_asset.package_name,
+                            test_asset.source_name.as_deref()?,
+                            &test_asset.resource_name,
+                        ))?
+                        .node_adapter(),
+                };
                 Some((test_asset.dbt_asset.path.clone(), adapter))
+            })
+            .collect(),
+    );
+    // A YAML `adapter` is known before the render, so the render picks it over the project tree.
+    // `raw_code_config` is the map the generated `config()` call is built from.
+    let adapter_layer = Some(
+        collected_generic_tests
+            .iter()
+            .filter_map(|test_asset| {
+                let adapter = test_asset.raw_code_config.get("adapter")?;
+                let adapter = dbt_yaml::from_value::<AdapterType>(adapter.clone()).ok()?;
+                let layer = DataTestConfig {
+                    adapter: Some(adapter),
+                    ..Default::default()
+                };
+                Some((test_asset.dbt_asset.path.clone(), layer))
             })
             .collect(),
     );
@@ -462,12 +571,13 @@ pub async fn resolve_data_tests(
             root_project_name: root_package.dbt_project.name.clone(),
             config_resolver,
             adapter_hint,
+            adapter_layer,
             parse_adapter_scopes: Some(parse_adapter_scopes.clone()),
             adapter_quoting: root_project_configs.adapter_quoting.clone(),
             package_quoting,
             uses_snapshot_fqn: false,
             defer_render_errors_to_compile: true,
-            base_ctx: base_ctx.clone(),
+            base_ctx: Arc::clone(base_ctx),
             package_name: package_name.to_string(),
             adapter_type: default_adapter,
             database: database.to_string(),
@@ -512,7 +622,6 @@ pub async fn resolve_data_tests(
         adapter,
         alias_adapter,
         rendered_sql: _,
-        macro_spans: _macro_spans,
         properties: maybe_properties,
         status,
         render_error_deferred,
@@ -620,7 +729,8 @@ pub async fn resolve_data_tests(
             .unzip();
         let attached_node = attached_node.flatten();
 
-        // An unset `+adapter` was inherited from `attached_node` through `adapter_hint`.
+        // An unset `+adapter` was inherited from `attached_node`, or the tested source, through
+        // `adapter_hint`.
         // `lake_compute` inherits like any other adapter: a test has no
         // materialization to bypass Jinja for, so it executes as a plain read
         // through the LakeCompute adapter (see `execute_test_on_compute_platform`
@@ -749,8 +859,7 @@ pub async fn resolve_data_tests(
             },
             __base_attr__: NodeBaseAttributes {
                 adapter: selected_adapter,
-                // A data test never runs on lake compute (see `inherited_adapter` above), so
-                // it has nothing to publish: no `+propagate` config exists for this node type.
+                // Data tests inherit their attached node's adapter but have no propagation config.
                 propagate: Vec::new(),
                 effective_propagation_target: None,
                 database: node_database.to_owned(),
@@ -769,6 +878,8 @@ pub async fn resolve_data_tests(
                 materialized: test_config.materialized.clone(),
                 enabled: test_config.enabled,
                 extended_model: false,
+                has_cross_project_ref: false,
+                has_deferred_ref: false,
                 persist_docs: None,
                 columns: vec![],
                 depends_on: NodeDependsOn {
@@ -832,7 +943,7 @@ pub async fn resolve_data_tests(
                     state: test_config.state.clone(),
                 }
             },
-            __adapter_attr__: AdapterAttr::from_config_and_dialect(
+            __adapter_attr__: AdapterAttr::from_lazy_config_and_dialect(
                 &test_config.__warehouse_specific_config__,
                 selected_adapter,
             ),
@@ -938,6 +1049,7 @@ pub async fn resolve_data_tests(
         package.dbt_project.name.as_str(),
         &root_package.dbt_project.name,
         runtime_config,
+        parse_adapter_scopes,
         token,
     )
     .await?;

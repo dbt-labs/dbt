@@ -10,7 +10,7 @@ type YmlValue = dbt_yaml::Value;
 
 use dbt_proc_macros::Resolvable;
 
-use crate::schemas::project::configs::config_merge::Tags;
+use crate::schemas::project::configs::config_merge::{ReplaceIfNone, Tags};
 use crate::schemas::{
     project::{ResolvableConfig, TypedRecursiveConfig},
     serde::{StringOrArrayOfStrings, bool_or_string_bool},
@@ -83,6 +83,8 @@ pub struct SavedQueryCache {
     pub enabled: Option<bool>,
 }
 
+impl ReplaceIfNone for SavedQueryCache {}
+
 #[derive(Deserialize, Serialize, Debug, Clone, Default, PartialEq, DbtSchema)]
 #[allow(non_camel_case_types)]
 pub enum ExportConfigExportAs {
@@ -91,6 +93,8 @@ pub enum ExportConfigExportAs {
     view,
     cache,
 }
+
+impl ReplaceIfNone for ExportConfigExportAs {}
 
 impl Default for SavedQueryConfig {
     fn default() -> Self {

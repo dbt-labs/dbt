@@ -11,6 +11,7 @@ pub const NON_EXPERIMENTAL_ADAPTERS: &[AdapterType] = &[
     AdapterType::DuckDB,
     AdapterType::Salesforce,
     AdapterType::ClickHouse,
+    AdapterType::LakeCompute,
 ];
 
 pub const STATIC_ANALYSIS_SUPPORTED_ADAPTERS: &[AdapterType] = &[
@@ -20,12 +21,17 @@ pub const STATIC_ANALYSIS_SUPPORTED_ADAPTERS: &[AdapterType] = &[
     AdapterType::Databricks,
     AdapterType::Spark,
     AdapterType::DuckDB,
+    AdapterType::MotherDuck,
 ];
 
 /// Adapters that support concurrent execution of microbatch models.
 ///
 /// This mirrors dbt-core's adapter capability for `Capability.MicrobatchConcurrency`.
-pub const MICROBATCH_SUPPORTED_ADAPTERS: &[AdapterType] = &[AdapterType::Snowflake];
+pub const CONCURRENT_MICROBATCH_ADAPTERS: &[AdapterType] = &[
+    AdapterType::Snowflake,
+    AdapterType::DuckDB,
+    AdapterType::MotherDuck,
+];
 
 /// The type of the adapter.
 ///
@@ -91,6 +97,8 @@ pub enum AdapterType {
     /// `lake_compute`, its names before its two renames, are not accepted on
     /// input; see `test_retired_names_are_not_accepted_on_input`.
     LakeCompute,
+    /// MotherDuck
+    MotherDuck,
 }
 
 impl AdapterType {
@@ -130,7 +138,7 @@ pub fn quote_char(adapter_type: AdapterType) -> char {
         Redshift => '"',
         Postgres | Salesforce => '"',
         Fabric => '"',
-        DuckDB | LakeCompute => '"',
+        DuckDB | LakeCompute | MotherDuck => '"',
         Athena | Trino | Starburst => '"',
         Datafusion => '"',
         // https://clickhouse.com/docs/sql-reference/syntax#identifiers
@@ -192,6 +200,7 @@ mod tests {
             ("tRino", AdapterType::Trino),
             ("dAtafusion", AdapterType::Datafusion),
             ("lAkecompute", AdapterType::LakeCompute),
+            ("mOtherduck", AdapterType::MotherDuck),
         ];
         for (input, expected) in cases {
             let res = input.parse::<AdapterType>();
@@ -285,6 +294,7 @@ mod tests {
                 (AdapterType::Dremio, "dremio"),
                 (AdapterType::Oracle, "oracle"),
                 (AdapterType::LakeCompute, "lakecompute"),
+                (AdapterType::MotherDuck, "motherduck"),
             ]
         );
     }
@@ -312,6 +322,7 @@ mod tests {
             AdapterType::Starburst,
             AdapterType::Datafusion,
             AdapterType::Exasol,
+            AdapterType::MotherDuck,
         ] {
             assert_eq!(quote_char(adapter_type), '"', "{adapter_type:?}");
         }

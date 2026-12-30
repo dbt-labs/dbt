@@ -22,6 +22,12 @@ pub struct InvocationMetrics {
     /// Only non-zero counts are included.
     #[prost(map = "string, uint64", tag = "5")]
     pub status_counts: ::std::collections::HashMap<::prost::alloc::string::String, u64>,
+    /// Counts of compatibility probe hits, including future-change warnings whether shown or not.
+    /// Keys are the snake_case name of a named probe (e.g. "legacy_ref_resolution") or the
+    /// code name of a warning planned to become an error (e.g. "MalformedBlockName").
+    /// Only probes that fired are included.
+    #[prost(map = "string, uint64", tag = "6")]
+    pub probe_counts: ::std::collections::HashMap<::prost::alloc::string::String, u64>,
 }
 impl ::dbt_tracing::StaticName for InvocationMetrics {
     const FULL_NAME: &'static str = "v1.public.events.fusion.invocation.InvocationMetrics";
@@ -38,6 +44,7 @@ impl ::prost::Name for InvocationMetrics {
     }
 }
 /// Structured evaluation arguments for the invocation.
+/// Do not add a field here for a new flag: every flag goes in `Invocation.flags`.
 #[cfg_attr(any(test, feature = "test-utils"), derive(::fake::Dummy))]
 #[derive(crate::macros::ProtoNew)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -205,6 +212,11 @@ pub struct Invocation {
     /// This allows linking this invocation to an external trace.
     #[prost(uint64, optional, tag = "6")]
     pub parent_span_id: ::core::option::Option<u64>,
+    /// The flags of the invocation, defaults included, one entry per flag: the
+    /// parsed CLI flags and, once the project is loaded, feature flags and behavior
+    /// change flags. Empty when the invocation did not parse a command line.
+    #[prost(message, repeated, tag = "7")]
+    pub flags: ::prost::alloc::vec::Vec<InvocationFlag>,
 }
 impl ::dbt_tracing::StaticName for Invocation {
     const FULL_NAME: &'static str = "v1.public.events.fusion.invocation.Invocation";
@@ -218,5 +230,41 @@ impl ::prost::Name for Invocation {
     }
     fn type_url() -> ::prost::alloc::string::String {
         "/v1.public.events.fusion.invocation.Invocation".into()
+    }
+}
+/// One flag of an invocation, limited to what anonymous usage telemetry may
+/// record about it.
+#[cfg_attr(any(test, feature = "test-utils"), derive(::fake::Dummy))]
+#[derive(crate::macros::ProtoNew)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct InvocationFlag {
+    /// The CLI arg id, e.g. "fail_fast" or "static_analysis", or the name of a
+    /// feature flag or behavior change flag.
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    /// The value as text, e.g. "true", "4" or "strict". For list and map flags
+    /// such as `--vars` and `--warn-error-options`, the number of entries. For
+    /// selectors, paths, and target and profile names, `h:` and the SHA-256 hex
+    /// of each value, joined with `,`. Empty for ids, URLs and credentials. Flags
+    /// that take SQL or command text have no entry.
+    #[prost(string, tag = "2")]
+    pub value: ::prost::alloc::string::String,
+    /// True when the flag was set on the command line, in an environment variable,
+    /// in dbt_project.yml or in user_settings.yml. False when the default applies.
+    #[prost(bool, tag = "3")]
+    pub user_set: bool,
+}
+impl ::dbt_tracing::StaticName for InvocationFlag {
+    const FULL_NAME: &'static str = "v1.public.events.fusion.invocation.InvocationFlag";
+    const TYPE_URL: &'static str = "/v1.public.events.fusion.invocation.InvocationFlag";
+}
+impl ::prost::Name for InvocationFlag {
+    const NAME: &'static str = "InvocationFlag";
+    const PACKAGE: &'static str = "v1.public.events.fusion.invocation";
+    fn full_name() -> ::prost::alloc::string::String {
+        "v1.public.events.fusion.invocation.InvocationFlag".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/v1.public.events.fusion.invocation.InvocationFlag".into()
     }
 }

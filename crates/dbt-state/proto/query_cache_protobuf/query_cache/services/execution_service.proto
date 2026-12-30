@@ -9,6 +9,7 @@ service Execution {
   rpc ConfirmExecution(ConfirmExecutionRequest) returns (ConfirmExecutionResponse);
   rpc RecordExecutions(RecordExecutionsRequest) returns (RecordExecutionsResponse);
   rpc ResolveDeferredRelations(ResolveDeferredRelationsRequest) returns (ResolveDeferredRelationsResponse);
+  rpc UpdateExecutionMetadata(UpdateExecutionMetadataRequest) returns (UpdateExecutionMetadataResponse);
 }
 
 message ConfirmExecutionRequest {
@@ -28,7 +29,7 @@ message ConfirmExecutionRequest {
 
 message ConfirmExecutionResponse {
   bool success = 1;
-  string request_id = 2;
+  string execution_id = 2;
 }
 
 // Records the outcome of one or more already-executed queries directly into
@@ -87,6 +88,7 @@ message ExecutionOutcome {
 
 message RecordExecutionsResponse {
   uint32 records_stored = 1;
+  repeated string execution_ids = 2;
 }
 
 
@@ -101,3 +103,10 @@ message ResolveDeferredRelationsRequest {
 message ResolveDeferredRelationsResponse {
   map<string, string> fqn_by_unique_id = 1;
 }
+
+message UpdateExecutionMetadataRequest {
+  string execution_id = 1;
+  optional int64 last_modified_epoch = 2;
+}
+
+message UpdateExecutionMetadataResponse {}

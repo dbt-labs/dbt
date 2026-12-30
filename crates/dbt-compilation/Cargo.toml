@@ -17,7 +17,6 @@ dbt-adapter = { workspace = true }
 dbt-adapter-core = { workspace = true }
 dbt-adbc = { workspace = true }
 dbt-clap-core = { workspace = true }
-dbt-cloud-config = { workspace = true }
 dbt-common = { workspace = true }
 dbt-dag = { workspace = true }
 dbt-defer = { workspace = true }
@@ -30,6 +29,7 @@ dbt-metadata = { workspace = true }
 dbt-parser = { workspace = true }
 dbt-schema-store = { workspace = true }
 dbt-schemas = { workspace = true }
+dbt-schemas-core = { workspace = true }
 dbt-tasks-core = { workspace = true }
 dbt-yaml = { workspace = true }
 

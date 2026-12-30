@@ -15,7 +15,7 @@ product-usage telemetry here.
   event selection belong in `dbt-common::tracing`.
 - Public and private dbt/Fusion event schemas, helper constructors, Arrow
   attribute shapes, and event registries belong in the telemetry schema crates.
-- Anonymous telemetry and Vortex work belongs in `.agents/vortex-anonymous-telemetry.md`
+- Anonymous telemetry and Vortex work belongs in `.agents/policies/vortex-anonymous-telemetry.md`
   and the Vortex-related crates.
 
 ## Implementation Rules

@@ -19,9 +19,10 @@ use dbt_jinja_utils::{
     },
     utils::{inject_and_persist_ephemeral_models, render_sql},
 };
+use dbt_schemas::jinja_node::LazyNodeContext;
 use dbt_schemas::schemas::{
     ContextRunResult, InternalDbtNode, InternalDbtNodeAttributes, NodePathKind, TimingInfo,
-    common::DbtMaterialization, manifest::DbtOperation,
+    common::DbtMaterialization, manifest::DbtOperation, serialization_utils::SerializationMode,
 };
 use dbt_schemas::state::ResolverState;
 use dbt_tasks_core::context::TaskRunnerCtx;
@@ -30,7 +31,7 @@ use dbt_yaml::Spanned;
 use minijinja::{
     MacroSpans, Value, Value as MinijinjaValue,
     constants::{CURRENT_PATH, CURRENT_SPAN, TARGET_PACKAGE_NAME},
-    value::Kwargs,
+    value::{Kwargs, OverlayMap},
 };
 use minijinja_contrib::modules::py_datetime::datetime::PyDateTime;
 
@@ -44,7 +45,7 @@ pub async fn run_operation_inline_sql(
     sql: &str,
     resolver_state: &Arc<ResolverState>,
     jinja_env: &Arc<JinjaEnv>,
-    base_context: &BTreeMap<String, Value>,
+    base_context: &Arc<BTreeMap<String, Value>>,
     io_args: &IoArgs,
 ) -> FsResult<String> {
     if sql.trim().is_empty() {
@@ -54,7 +55,7 @@ pub async fn run_operation_inline_sql(
         ));
     }
 
-    let mut ctx = base_context.clone();
+    let mut ctx = OverlayMap::new(Value::from_dyn_object(Arc::clone(base_context)));
     ctx.insert(
         TARGET_PACKAGE_NAME.to_string(),
         Value::from(resolver_state.root_project_name.clone()),
@@ -106,7 +107,7 @@ pub async fn run_operation_inline_sql(
         {
             let resolver_state = Arc::clone(resolver_state);
             let jinja_env = Arc::clone(jinja_env);
-            let base_context = base_context.clone();
+            let base_context = Arc::clone(base_context);
             let io_args = io_args.clone();
             dbt_runtime::spawn_blocking(move || {
                 precompile_ephemeral_models(&resolver_state, &jinja_env, &base_context, &io_args)
@@ -161,9 +162,10 @@ pub async fn run_operation_inline_sql(
 fn precompile_ephemeral_models(
     resolver_state: &ResolverState,
     jinja_env: &JinjaEnv,
-    base_context: &BTreeMap<String, Value>,
+    base_context: &Arc<BTreeMap<String, Value>>,
     io_args: &IoArgs,
 ) -> FsResult<()> {
+    let base_context = &Value::from_dyn_object(Arc::clone(base_context));
     // Collect ephemeral models keyed by unique_id.
     let ephemerals: BTreeMap<String, Arc<dbt_schemas::schemas::DbtModel>> = resolver_state
         .nodes
@@ -246,7 +248,7 @@ pub async fn run_operation_on_run(
     database_schemas: &Option<Value>,
     listener_factory: Option<Arc<dyn RenderingEventListenerFactory>>,
     jinja_env: &Arc<JinjaEnv>,
-    base_context: &BTreeMap<String, Value>,
+    base_context: &Value,
     results: Value,
 ) -> FsResult<String> {
     if operation
@@ -259,7 +261,7 @@ pub async fn run_operation_on_run(
     }
 
     // Get the base context
-    let mut operation_ctx = base_context.clone();
+    let mut operation_ctx = OverlayMap::extending(base_context);
     operation_ctx.insert(
         TARGET_PACKAGE_NAME.to_string(),
         Value::from(operation.__common_attr__.package_name.clone()),
@@ -284,8 +286,7 @@ pub async fn run_operation_on_run(
     // First, wrap the raw_code with reset_span and render it.
     // `name_span` is a plain field on `CommonAttributes` (unlike the outer
     // `Spanned<DbtOperation>`'s own span, which is lost when the operation is
-    // round-tripped through the `--partial-parse` JSON cache), so it stays
-    // valid across cold and warm runs alike. Skip reset_span only when it was
+    // serialized), so it stays valid. Skip reset_span only when it was
     // never populated (e.g. an empty hook body).
     let raw_code = operation
         .__common_attr__
@@ -377,26 +378,21 @@ fn context_run_results_to_value(results: &[ContextRunResult]) -> Value {
         results
             .iter()
             .map(|result| {
-                let base = Value::from_serialize(result);
+                // Serialized structs are immutable, so timing and node are layered over it.
+                let mut map = OverlayMap::new(Value::from_serialize(result));
                 let timing = result.timing.iter().map(timing_info_to_value);
-
-                // Serialized maps are immutable, so copy the fields to replace timing.
-                let mut map = BTreeMap::new();
-                if let Ok(fields) = base.try_iter() {
-                    for key in fields {
-                        if let Some(key_str) = key.as_str() {
-                            if key_str != "timing" {
-                                if let Some(value) =
-                                    base.get_item(&key).ok().filter(|v| !v.is_undefined())
-                                {
-                                    map.insert(key_str.to_string(), value);
-                                }
-                            }
-                        }
-                    }
-                }
-                map.insert("timing".to_string(), Value::from_iter(timing));
-                Value::from_iter(map)
+                map.insert("timing", Value::from_iter(timing));
+                // A view per call, so each hook gets its own node object, separate from
+                // `graph.nodes`. Fields serialize with null fields kept, only when a hook reads
+                // them.
+                let node = result.node.as_ref().map(|node| {
+                    Value::from_object(LazyNodeContext::from_node(
+                        Arc::clone(node),
+                        SerializationMode::KeepNone,
+                    ))
+                });
+                map.insert("node", Value::from(node));
+                Value::from(map)
             })
             .collect::<Vec<_>>(),
     )
@@ -438,7 +434,7 @@ pub async fn run_operation_on_run_with_ctx(
         // We accept the clone cost here under assumption that number of operations are very small
         // in practice and doesn't (yet) worth the cost of building workarounds
         Arc::new((**operation).clone()),
-        &ctx.inner.base_context,
+        &Value::from_dyn_object(Arc::clone(&ctx.inner.base_context)),
         DependencyValidationConfig::new_unvalidated(),
     )?;
 
@@ -473,7 +469,7 @@ pub async fn run_operation_on_run_with_ctx(
         &database_schemas,
         Some(Arc::clone(&ctx.rendering_listener_factory)),
         &ctx.env,
-        &operation_ctx,
+        &Value::from(operation_ctx),
         results_value,
     )
     .await

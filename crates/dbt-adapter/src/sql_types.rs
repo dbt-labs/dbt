@@ -1,23 +1,19 @@
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::AdapterResult;
-use crate::errors::{AdapterError, AdapterErrorKind};
 use crate::metadata::snowflake::ARROW_FIELD_SNOWFLAKE_FIELD_WIDTH_METADATA_KEY;
 use crate::metadata::*;
-use crate::need_quotes::need_quotes;
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use dbt_adapter_core::AdapterType;
+use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind};
 use dbt_adapter_sql::types::{SqlType, metadata_sql_type_key};
 
-// TODO: Add keys here as necessary
-pub const REDSHIFT_METADATA_SQL_TYPE_KEY: &str = "Type";
-pub const BIGQUERY_METADATA_SQL_TYPE_KEY: &str = "Type";
-// XXX: Snowflake does DATA_TYPE for GetTableSchema and SNOWFLAKE_TYPE for other queries...
-pub const SNOWFLAKE_METADATA_SQL_TYPE_KEY: &str = "DATA_TYPE";
-pub const FABRIC_METADATA_SQL_TYPE_KEY: &str = "DATA_TYPE";
-pub const CLICKHOUSE_METADATA_SQL_TYPE_KEY: &str = "data_type";
+pub use dbt_adapter_engine::sql_types::{
+    BIGQUERY_METADATA_SQL_TYPE_KEY, CLICKHOUSE_METADATA_SQL_TYPE_KEY, FABRIC_METADATA_SQL_TYPE_KEY,
+    REDSHIFT_METADATA_SQL_TYPE_KEY, SNOWFLAKE_METADATA_SQL_TYPE_KEY, TypeOps, TypeOpsFactory,
+    get_field_sql_type_metadata_key, original_type_string,
+};
 
 /// An Arrow schema containing SDF types
 #[derive(Clone)]
@@ -48,139 +44,6 @@ impl SdfSchema {
     pub fn original(&self) -> Option<&Arc<Schema>> {
         self.original.as_ref()
     }
-}
-
-pub trait TypeOps: Send + Sync {
-    fn adapter_type(&self) -> AdapterType;
-
-    /// Picks a SQL type for a given Arrow DataType and renders it as SQL.
-    ///
-    /// The implementation is dialect-specific.
-    fn format_arrow_type_as_sql(
-        &self,
-        data_type: &DataType,
-        nullable: bool,
-        out: &mut String,
-    ) -> AdapterResult<()>;
-
-    /// Renders a given SqlType as SQL.
-    ///
-    /// The implementation is dialect-specific.
-    fn format_sql_type(&self, sql_type: SqlType, out: &mut String) -> AdapterResult<()>;
-
-    fn parse_into_nullable_arrow_type(&self, s: &str) -> AdapterResult<(DataType, bool)>;
-
-    fn parse_into_arrow_type(&self, s: &str) -> AdapterResult<DataType> {
-        self.parse_into_nullable_arrow_type(s).map(|(dt, _)| dt)
-    }
-
-    fn get_original_sql_type_from_field<'f>(
-        &self,
-        field: &'f Field,
-    ) -> AdapterResult<Cow<'f, str>> {
-        original_type_string(self.adapter_type(), field)
-            .map(Ok)
-            .unwrap_or_else(|| {
-                let mut out = String::new();
-                self.format_arrow_type_as_sql(field.data_type(), field.is_nullable(), &mut out)
-                    .map(|_| Cow::Owned(out))
-            })
-    }
-
-    /// Format a CAST target from retained SQL metadata when available.
-    fn format_field_as_cast_type(&self, field: &Field, out: &mut String) -> AdapterResult<()> {
-        let Some(original) = original_type_string(self.adapter_type(), field) else {
-            return self.format_arrow_type_as_sql(field.data_type(), field.is_nullable(), out);
-        };
-        let parsed = SqlType::parse(self.adapter_type(), original.as_ref()).map(|(ty, _)| ty);
-        let mut sql_type = match self.adapter_type() {
-            AdapterType::Bigquery => match parsed.ok().filter(SqlType::is_complete) {
-                Some(sql_type) => sql_type,
-                // Legacy metadata can omit type arguments. Keep the Arrow fallback
-                // used by schema conversion instead of emitting an invalid CAST.
-                None => {
-                    return self.format_arrow_type_as_sql(
-                        field.data_type(),
-                        field.is_nullable(),
-                        out,
-                    );
-                }
-            },
-            _ => {
-                parsed.map_err(|error| AdapterError::new(AdapterErrorKind::NotSupported, error))?
-            }
-        };
-        sql_type.normalize_for_cast(self.adapter_type());
-        self.format_sql_type(sql_type, out)
-    }
-
-    /// Return internal type representation for the given source type inferred from seed data.
-    /// The correct mapping is not necessarily the same, or logically the same, as the source type.
-    /// The mapping is defined for compatibility with DBT seed files and is determined as follows:
-    ///
-    /// 1. Create a seed CSV file for which DataFusion listing table provider would return
-    ///    the source type.
-    /// 2. Run pure-Python `dbt seed` on that file on that file and checking what gets created in
-    ///    the remote data warehouse.
-    /// 3. Return corresponding internal type for given warehouse's type for given dialect.
-    ///
-    /// Note that in particular DataFusion listing table provider may return same Arrow DataType
-    /// for data that's treated differently by pure-Python `dbt seed`. In such case, the mapping is
-    /// not well defined and we have a problem.
-    fn adapt_seed_type(&self, _data_type: &DataType) -> Option<DataType>;
-
-    /// A parser for a column description, which is "everything in a column definition, except the
-    /// column's name", where column definition is as in CREATE TABLE.
-    fn parse_column_description(&self, s: &str) -> AdapterResult<Field>;
-
-    /// Normalize two SQL type strings and compare them for equality.
-    fn normalize_and_compare_sql_types(&self, lhs: &str, rhs: &str) -> AdapterResult<bool>;
-
-    /// Check whether a SQL literal is compatible with the given Arrow DataType.
-    ///
-    /// Returns `Ok(false)` when the literal's precision/scale would overflow the column type
-    /// (currently only relevant for Decimal on Snowflake and DuckDB). All other adapters and
-    /// all non-Decimal types return `Ok(true)`.
-    fn can_cast_literal_to_type(
-        &self,
-        _literal: &str,
-        _data_type: &DataType,
-    ) -> AdapterResult<bool> {
-        Ok(true)
-    }
-
-    fn cast_from_quoted_string_literal_unsupported_for(&self, data_type: &DataType) -> bool {
-        use AdapterType::*;
-
-        match self.adapter_type() {
-            Bigquery => {
-                let is_struct = matches!(data_type, DataType::Struct(_));
-                let is_geography = matches!(
-                    data_type,
-                    DataType::FixedSizeList(field, 1) if field.name() == "geography"
-                );
-
-                is_struct || is_geography
-            }
-            // String fixtures for ARRAY/STRUCT/MAP columns are SQL expressions injected verbatim,
-            // e.g. `named_struct(...)`. Data types: https://docs.databricks.com/aws/en/sql/language-manual/sql-ref-datatypes
-            Databricks => databricks::is_complex_type(data_type),
-            _ => false,
-        }
-    }
-
-    /// Format a SQL identifier, quoting it if necessary for this dialect.
-    fn format_ident(&self, id: &str) -> String {
-        crate::format_ident::format_ident(id, self.adapter_type())
-    }
-
-    fn need_quotes_for_ident(&self, id: &str) -> bool {
-        need_quotes(self.adapter_type(), id)
-    }
-}
-
-pub trait TypeOpsFactory: Send + Sync {
-    fn create(&self, adapter_type: AdapterType) -> Arc<dyn TypeOps>;
 }
 
 pub struct DefaultTypeOpsFactory;
@@ -218,6 +81,21 @@ impl TypeOps for DefaultTypeOps {
             Postgres | Salesforce => postgres::try_format_type(data_type, nullable, out),
             Fabric => fabric::try_format_type(data_type, nullable, out),
             ClickHouse => clickhouse::try_format_type(data_type, nullable, out),
+            // The dbt convert functions have no nested types. DuckDB rejects the
+            // `ARRAY<T>` and `STRUCT<..>` forms of the default path.
+            // https://duckdb.org/docs/stable/sql/data_types/overview
+            DuckDB
+                if matches!(
+                    data_type,
+                    DataType::List(_)
+                        | DataType::LargeList(_)
+                        | DataType::ListView(_)
+                        | DataType::LargeListView(_)
+                        | DataType::Struct(_)
+                ) =>
+            {
+                self.format_sql_type(SqlType::from_arrow_type(adapter_type, data_type), out)
+            }
             _ => {
                 // Logical types without native Arrow encodings use
                 // FixedSizeList(field, 1). Render the logical field name (for
@@ -580,49 +458,6 @@ pub fn make_arrow_field_v2(
     Ok(field)
 }
 
-pub const fn get_field_sql_type_metadata_key(adapter_type: AdapterType) -> &'static str {
-    match adapter_type {
-        AdapterType::Bigquery => BIGQUERY_METADATA_SQL_TYPE_KEY,
-        AdapterType::Redshift => REDSHIFT_METADATA_SQL_TYPE_KEY,
-        AdapterType::Snowflake => SNOWFLAKE_METADATA_SQL_TYPE_KEY,
-        AdapterType::Databricks => todo!(),
-        AdapterType::Postgres => todo!(),
-        AdapterType::Salesforce => todo!(),
-        AdapterType::Spark => todo!(),
-        AdapterType::DuckDB | AdapterType::LakeCompute => todo!(),
-        AdapterType::Fabric => FABRIC_METADATA_SQL_TYPE_KEY,
-        AdapterType::ClickHouse => CLICKHOUSE_METADATA_SQL_TYPE_KEY,
-        AdapterType::Exasol => "DATA_TYPE",
-        AdapterType::Starburst => todo!(),
-        AdapterType::Athena => todo!(),
-        AdapterType::Trino => todo!(),
-        AdapterType::Dremio => todo!(),
-        AdapterType::Oracle => todo!(),
-        AdapterType::Datafusion => todo!(),
-    }
-}
-
-pub fn original_type_string<'a>(
-    adapter_type: AdapterType,
-    field: &'a Field,
-) -> Option<Cow<'a, str>> {
-    // The first step is trying to the original SQL type from the `Field` by
-    // probing the `<VENDOR>::type` metadata key as proposed in [1].
-    //
-    // [1]: https://github.com/apache/arrow-adbc/issues/3449
-    let sql_type_string = dbt_adapter_sql::types::original_type_string(adapter_type, field)
-        .map(|s| Cow::Borrowed(s.as_str()));
-
-    match (adapter_type, sql_type_string) {
-        (_, s @ Some(_)) => s,
-        (AdapterType::Bigquery, None) => {
-            // this can build a SQL type from the "Type" metadata key
-            bigquery::field_to_string(field)
-        }
-        (_, s) => s,
-    }
-}
-
 struct SdfSchemaBuilder {
     adapter_type: AdapterType,
     original: Arc<Schema>,
@@ -641,7 +476,7 @@ impl SdfSchemaBuilder {
         let metadata = field.metadata();
         let comment = match self.adapter_type {
             Bigquery => metadata.get("Description"),
-            Redshift | Databricks | Spark | DuckDB | LakeCompute => {
+            Redshift | Databricks | Spark | DuckDB | LakeCompute | MotherDuck => {
                 metadata.get(ARROW_FIELD_COMMENT_METADATA_KEY)
             }
             // no evidence that these drivers store comments in metadata, but just in case
@@ -673,21 +508,30 @@ impl SdfSchemaBuilder {
         } else {
             current_type.clone()
         };
-        let field = new_arrow_field_with_metadata(
+        let mut new_field = new_arrow_field_with_metadata(
             field.name(),
             resolved_type,
             nullable,
             original_type_text.map(|s| s.to_string()),
             comment.cloned(),
         );
-        Ok(Arc::new(field))
+        if let Some(pseudo) = field.metadata().get(BIGQUERY_PSEUDO_COLUMN_METADATA_KEY) {
+            let mut meta = new_field.metadata().clone();
+            meta.insert(
+                BIGQUERY_PSEUDO_COLUMN_METADATA_KEY.to_string(),
+                pseudo.clone(),
+            );
+            new_field = new_field.with_metadata(meta);
+        }
+        Ok(Arc::new(new_field))
     }
 
     pub fn build_sdf_schema(self, type_ops: &dyn TypeOps) -> AdapterResult<SdfSchema> {
         use AdapterType::*;
         match self.adapter_type {
             Bigquery | Redshift | Databricks | Spark | DuckDB | LakeCompute | Fabric
-            | ClickHouse | Exasol | Starburst | Athena | Trino | Dremio | Oracle | Datafusion => {
+            | ClickHouse | Exasol | Starburst | Athena | Trino | Dremio | Oracle | Datafusion
+            | MotherDuck => {
                 let original_fields = self.original.fields();
                 let mut sdf_fields = Vec::with_capacity(original_fields.len());
                 for field in original_fields {
@@ -728,16 +572,24 @@ pub fn arrow_schema_to_sdf_schema(
     builder.build_sdf_schema(type_ops)
 }
 
-pub mod bigquery {
-    use std::borrow::Cow;
+/// Arrow `Field` metadata key marking synthesized or pulled BigQuery table pseudo-columns
+/// (`_PARTITIONTIME`, `_PARTITIONDATE`) so `SELECT *`, `t.*`, row structs, `NATURAL JOIN`,
+/// and `PIVOT`/`UNPIVOT` omit them on physical tables while keeping legitimate columns of the
+/// same name projected by views, CTEs, or subqueries.
+pub const BIGQUERY_PSEUDO_COLUMN_METADATA_KEY: &str = "BIGQUERY:pseudo_column";
 
+pub use dbt_adapter_engine::sql_types::databricks;
+
+pub mod bigquery {
     // XXX: make private once all tests are moved to here
-    use arrow_schema::{DataType, Field};
+    use arrow_schema::DataType;
     use dbt_adapter_core::AdapterType;
-    use dbt_adapter_sql::ident::Ident;
+    use dbt_adapter_sql::ident::bigquery::Ident;
 
     use crate::AdapterResult;
-    use crate::sql_types::{DefaultTypeOps, get_field_sql_type_metadata_key};
+    use crate::sql_types::DefaultTypeOps;
+
+    pub use dbt_adapter_engine::sql_types::bigquery::field_to_string;
 
     pub fn try_format_type(
         data_type: &DataType,
@@ -783,11 +635,7 @@ pub mod bigquery {
                     .map(|field| {
                         let mut field_type = String::new();
                         try_format_type(field.data_type(), field.is_nullable(), &mut field_type)?;
-                        Ok(format!(
-                            "{} {field_type}",
-                            Ident::new(field.name(), AdapterType::Bigquery)
-                                .display(AdapterType::Bigquery)
-                        ))
+                        Ok(format!("{} {field_type}", Ident::new(field.name())))
                     })
                     .collect::<AdapterResult<Vec<_>>>()?;
 
@@ -800,81 +648,13 @@ pub mod bigquery {
         }
         Ok(())
     }
-
-    pub fn field_to_string<'a>(field: &'a Field) -> Option<Cow<'a, str>> {
-        let type_key = get_field_sql_type_metadata_key(AdapterType::Bigquery);
-
-        if let Some(original_ctype) = field.metadata().get(type_key) {
-            // REPEATED - this is an Array type
-            let is_array = field
-                .metadata()
-                .get("Repeated")
-                .is_some_and(|v| v == "true");
-
-            let inner_sql_type = match original_ctype.as_str() {
-                "RECORD" => {
-                    // STRUCT/RECORD type, recurse and build original type.
-                    let struct_fields = match field.data_type() {
-                        DataType::Struct(fields) => Some(fields),
-                        DataType::List(element) if is_array => match element.data_type() {
-                            DataType::Struct(fields) => Some(fields),
-                            _ => None,
-                        },
-                        _ => None,
-                    };
-
-                    match struct_fields {
-                        Some(fields) => {
-                            let field_strings: Vec<String> = fields
-                                .iter()
-                                .map(|nested_field| {
-                                    let field_name = format!("`{}`", nested_field.name());
-                                    let field_type = field_to_string(nested_field)?;
-                                    Some(format!("{field_name} {field_type}"))
-                                })
-                                .collect::<Option<Vec<_>>>()?;
-                            Cow::Owned(format!("STRUCT<{}>", field_strings.join(", ")))
-                        }
-                        None => Cow::Borrowed(original_ctype.as_str()),
-                    }
-                }
-                "INTEGER" => Cow::Borrowed("INT64"),
-                "FLOAT" => Cow::Borrowed("FLOAT64"),
-                "BOOLEAN" => Cow::Borrowed("BOOL"),
-                // Pass through other types as-is
-                other => Cow::Borrowed(other),
-            };
-
-            let sql_type = if is_array {
-                Cow::Owned(format!("ARRAY<{}>", inner_sql_type))
-            } else {
-                inner_sql_type
-            };
-            Some(sql_type)
-        } else {
-            None
-        }
-    }
-}
-
-pub mod databricks {
-    use arrow_schema::DataType;
-
-    /// ARRAY, STRUCT and MAP. Excludes the `FixedSizeList(_, 1)` encoding of logical
-    /// types such as TIMESTAMP_NTZ.
-    pub fn is_complex_type(data_type: &DataType) -> bool {
-        matches!(
-            data_type,
-            DataType::List(_) | DataType::Struct(_) | DataType::Map(_, _)
-        )
-    }
 }
 
 pub mod postgres {
     use arrow_schema::{DataType, TimeUnit};
 
     use crate::AdapterResult;
-    use crate::errors::{AdapterError, AdapterErrorKind};
+    use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind};
 
     pub fn try_format_type(
         datatype: &DataType,
@@ -894,7 +674,7 @@ pub mod postgres {
             DataType::UInt32 => out.push_str("integer"),
             DataType::UInt64 => out.push_str("bigint"),
             DataType::Float32 => out.push_str("real"),
-            DataType::Float64 => out.push_str("double"),
+            DataType::Float64 => out.push_str("double precision"),
             DataType::Timestamp(TimeUnit::Second, _) => out.push_str("timestamp without time zone"),
             DataType::Timestamp(TimeUnit::Millisecond, _) => {
                 out.push_str("timestamp without time zone")
@@ -1023,7 +803,7 @@ pub mod fabric {
     use std::fmt::Write;
 
     use crate::AdapterResult;
-    use crate::errors::{AdapterError, AdapterErrorKind};
+    use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind};
 
     // Microsoft Fabric row size limits allow VARCHAR up to 8000 bytes.
     // We default to VARCHAR(8000) for string-like Arrow types because VARCHAR
@@ -1105,7 +885,8 @@ pub const fn max_varchar_size(adapter_type: AdapterType) -> Option<usize> {
         Snowflake => Some(16_777_216),
         Redshift => Some(256),
         Postgres | Bigquery | Databricks | Salesforce | Spark | DuckDB | LakeCompute | Fabric
-        | ClickHouse | Exasol | Starburst | Athena | Trino | Dremio | Oracle | Datafusion => None,
+        | ClickHouse | Exasol | Starburst | Athena | Trino | Dremio | Oracle | Datafusion
+        | MotherDuck => None,
     }
 }
 
@@ -1116,7 +897,8 @@ pub const fn max_varbinary_size(adapter_type: AdapterType) -> Option<usize> {
         Redshift => Some(65_535),
         // TODO: define limits for more systems
         Postgres | Bigquery | Databricks | Salesforce | Spark | DuckDB | LakeCompute | Fabric
-        | ClickHouse | Exasol | Starburst | Athena | Trino | Dremio | Oracle | Datafusion => None,
+        | ClickHouse | Exasol | Starburst | Athena | Trino | Dremio | Oracle | Datafusion
+        | MotherDuck => None,
     }
 }
 
@@ -1998,5 +1780,63 @@ mod tests {
         );
         assert_eq!(convert_type(&DataType::Boolean, Spark), "boolean");
         assert_eq!(convert_type(&DataType::Date64, Spark), "date");
+    }
+
+    #[test]
+    fn duckdb_formats_nested_arrow_types_as_duckdb_types() {
+        use arrow_schema::Fields;
+
+        let ops = DefaultTypeOps::new(DuckDB);
+        let format = |data_type: DataType| {
+            let mut out = String::new();
+            ops.format_arrow_type_as_sql(&data_type, true, &mut out)
+                .unwrap();
+            out
+        };
+        let item = |data_type| Arc::new(Field::new("item", data_type, true));
+        let fields = || {
+            Fields::from(vec![
+                Field::new("a", DataType::Int64, false),
+                Field::new("b", DataType::Utf8, true),
+            ])
+        };
+
+        assert_eq!(format(DataType::List(item(DataType::Int64))), "BIGINT[]");
+        assert_eq!(
+            format(DataType::LargeList(item(DataType::Utf8))),
+            "VARCHAR[]"
+        );
+        assert_eq!(
+            format(DataType::ListView(item(DataType::Boolean))),
+            "BOOLEAN[]"
+        );
+        assert_eq!(
+            format(DataType::LargeListView(item(DataType::Date32))),
+            "DATE[]"
+        );
+        assert_eq!(
+            format(DataType::Struct(fields())),
+            "STRUCT(a BIGINT, b VARCHAR)"
+        );
+        assert_eq!(
+            format(DataType::List(item(DataType::Struct(fields())))),
+            "STRUCT(a BIGINT, b VARCHAR)[]"
+        );
+    }
+
+    /// DuckDB scalar types keep the types of the dbt convert functions.
+    #[test]
+    fn duckdb_formats_scalar_arrow_types_with_convert_types() {
+        let ops = DefaultTypeOps::new(DuckDB);
+        for (data_type, expected) in [
+            (DataType::Int64, "integer"),
+            (DataType::Utf8, "text"),
+            (DataType::Float64, "float8"),
+        ] {
+            let mut out = String::new();
+            ops.format_arrow_type_as_sql(&data_type, false, &mut out)
+                .unwrap();
+            assert_eq!(out, expected);
+        }
     }
 }

@@ -176,19 +176,11 @@ impl TaskSeq {
             data_layer,
         )?;
 
-        let mut set_env = set_env.to_vec();
-
-        let enable_query_cache_testing =
-            std::env::var("DBT_TEST_QUERY_CACHE") == Ok("1".to_string());
-        if enable_query_cache_testing {
-            set_env.push(("DBT_TEST_QUERY_CACHE", "1"));
-        }
-
         {
             let mut test_env = project_env.create_test_env()?;
             test_env = test_env.with_tracing_handle(reload_handle.clone());
             let _cwd_guard = CurrentWorkingDirGuard::new(&project_env.absolute_project_dir);
-            run_test_tasks(&self.tasks, project_env, &test_env, &set_env).await?;
+            run_test_tasks(&self.tasks, project_env, &test_env, set_env).await?;
         }
 
         // Explicitly drop the guard only after all telemetry-producing work finishes.

@@ -18,7 +18,9 @@
   {% set on_schema_change = incremental_validate_on_schema_change(config.get('on_schema_change'), default='ignore') %}
   {% set is_delta = (catalog_relation.file_format == 'delta' and existing_relation.is_delta) %}
   {% set is_iceberg = (catalog_relation.file_format == 'iceberg' and existing_relation.is_iceberg) %}
-  {% set is_replaceable_format = is_delta or is_iceberg %}
+  {% set switching_to_table = existing_relation.is_view or existing_relation.is_materialized_view or existing_relation.is_streaming_table %}
+  {% set should_replace = switching_to_table or full_refresh %}
+  {% set is_replaceable_format = not switching_to_table and (is_delta or is_iceberg) %}
   {% set compiled_code = adapter.clean_sql(model['compiled_code']) %}
 
   {% if use_materialization_v2() %}
@@ -26,7 +28,6 @@
     {#-- Set vars --#}
     {% set safe_create = config.get('use_safer_relation_operations', False) | as_bool  %}
     {{ log("Safe create: " ~ safe_create) }}
-    {% set should_replace = existing_relation.is_dlt or existing_relation.is_view or full_refresh %}
     {% set is_replaceable = existing_relation.can_be_replaced and is_replaceable_format %}
 
     {% set intermediate_relation = make_intermediate_relation(target_relation) %}
@@ -95,7 +96,7 @@
 
     {% set should_revoke = should_revoke(existing_relation, full_refresh_mode) %}
     {% do apply_grants(target_relation, grant_config, should_revoke) %}
-    {% do optimize(target_relation) %}
+    {% do optimize_after_batch(target_relation) %}
 
     {% if language == 'python' %}
       {{ drop_relation_if_exists(intermediate_relation) }}
@@ -129,7 +130,7 @@
       {%- endif -%}
 
       {% do persist_docs(target_relation, model, for_relation=language=='python') %}
-    {%- elif existing_relation.is_view or existing_relation.is_materialized_view or existing_relation.is_streaming_table or should_full_refresh() -%}
+    {%- elif should_replace -%}
       {#-- Relation must be dropped & recreated --#}
       {% set drop_existing = not is_replaceable_format or existing_relation.is_shallow_clone %}
       {% if drop_existing %} {#-- Delta/Iceberg uses `create or replace` below, except a shallow clone must be dropped --#}
@@ -158,7 +159,7 @@
       {%- endif -%}
       {#-- Relation must be merged --#}
       {%- set _configuration_changes = none -%}
-      {%- if config.get('incremental_apply_config_changes', True) | as_bool -%}
+      {%- if config.get('incremental_apply_config_changes', True) | as_bool and not is_concurrent_middle_batch() -%}
         {%- set model_config = adapter.get_config_from_model(config.model) -%}
         {%- set _existing_config = adapter.get_relation_config(existing_relation, model_config) -%}
         {%- set _configuration_changes = model_config.get_changeset(_existing_config) -%}
@@ -228,12 +229,17 @@
           {{ apply_constraints(target_relation, constraints) }}
         {% endif %}
       {%- endif -%}
-      {% do persist_docs(target_relation, model, for_relation=True) %}
+      {#-- DIVERGENCE START: the comments are table metadata, so a concurrent microbatch run applies
+        -- them once, in the first batch, which runs alone. #}
+      {% if not is_concurrent_microbatch() or is_first_batch() %}
+        {% do persist_docs(target_relation, model, for_relation=True) %}
+      {% endif %}
+      {#-- DIVERGENCE END #}
     {%- endif -%}
 
     {% set should_revoke = should_revoke(existing_relation, full_refresh_mode) %}
     {% do apply_grants(target_relation, grant_config, should_revoke) %}
-    {% do optimize(target_relation) %}
+    {% do optimize_after_batch(target_relation) %}
 
     {{ run_hooks(post_hooks) }}
   {%- endif -%}
@@ -270,7 +276,7 @@
 {% endmacro %}
 
 {% macro process_config_changes(target_relation, existing_relation=none) %}
-  {% set apply_config_changes = config.get('incremental_apply_config_changes', True) | as_bool %}
+  {% set apply_config_changes = config.get('incremental_apply_config_changes', True) | as_bool and not is_concurrent_middle_batch() %}
   {% if apply_config_changes %}
     {%- set model_config = adapter.get_config_from_model(config.model) -%}
     {%- set existing_config = adapter.get_relation_config(target_relation, model_config) -%}
@@ -278,3 +284,33 @@
     {{ apply_config_changeset(target_relation, model, configuration_changes, existing_relation) }}
   {% endif %}
 {% endmacro %}
+
+{#-- DIVERGENCE START: the middle batches of a concurrent microbatch run write to the table at the
+  -- same time, so statements that change table metadata or compact files would collide with those
+  -- writes (databricks/dbt-databricks#1443). The first and last batch run alone and keep them. #}
+{% macro is_concurrent_microbatch() %}
+  {{ return(
+    __dbt_microbatch_is_first_batch__ is defined
+    and config.get('concurrent_batches')
+    and adapter.behavior.use_concurrent_microbatch
+  ) }}
+{% endmacro %}
+
+{% macro is_first_batch() %}
+  {{ return(__dbt_microbatch_is_first_batch__) }}
+{% endmacro %}
+
+{% macro is_concurrent_middle_batch() %}
+  {{ return(
+    is_concurrent_microbatch()
+    and not is_first_batch()
+    and not __dbt_microbatch_is_last_batch__
+  ) }}
+{% endmacro %}
+
+{% macro optimize_after_batch(relation) %}
+  {% if not is_concurrent_middle_batch() %}
+    {% do optimize(relation) %}
+  {% endif %}
+{% endmacro %}
+{#-- DIVERGENCE END #}

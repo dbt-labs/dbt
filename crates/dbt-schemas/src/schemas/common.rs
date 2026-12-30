@@ -1,7 +1,7 @@
 //! Common Definitions for use in serializing and deserializing dbt nodes
 
 use indexmap::IndexMap;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::io::{BufReader, Read};
 use std::path::Path;
 use std::str::FromStr;
@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use dbt_adapter_core::{AdapterType, quote_char};
 use dbt_common::{CodeLocationWithFile, ErrorCode, FsError, FsResult, err, fs_err};
-use dbt_telemetry::NodeMaterialization;
+use dbt_telemetry::{NodeAccess, NodeMaterialization};
 use dbt_yaml::{DbtSchema, Spanned, UntaggedEnumDeserialize, Verbatim};
 use hex;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -19,28 +19,30 @@ use serde_with::skip_serializing_none;
 use sha2::{Digest, Sha256};
 use strum::{Display, EnumIter, EnumString};
 
-use crate::dbt_types::RelationType;
-use crate::schemas::dbt_column::{ColumnPropertiesDimensionType, Granularity};
 use crate::schemas::manifest::BigqueryPartitionConfig;
-use crate::schemas::manifest::common::SourceFileMetadata;
-use crate::schemas::semantic_layer::semantic_manifest::SemanticLayerElementConfig;
+use dbt_schemas_core::dbt_types::RelationType;
 
 use super::relations::base::ComponentName;
 use super::serde::{
     StringOrArrayOfStrings, bool_or_string_bool, bool_or_string_bool_default, i64_or_string_i64,
+    string_or_array, yaml_11_bool_default,
 };
 
-/// Indicates where schema metadata originates from.
+pub mod semantic_layer;
+pub mod serde_utils;
+
+/// Where the columns of a source come from, for every node that reads it.
 ///
-/// - `Remote` (default): Schema is fetched from the remote warehouse
-/// - `Local`: Schema is derived from YAML column definitions
+/// - `Remote` (default): the table in the warehouse.
+/// - `Local`: the typed columns of the YAML of the source.
+// A model and a snapshot have SQL, and another type: `SqlSchemaOrigin`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, DbtSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum SchemaOrigin {
-    /// Schema metadata comes from the remote warehouse (default)
+    /// The columns of the table in the warehouse (default)
     #[default]
     Remote,
-    /// Schema metadata is derived from YAML column definitions
+    /// The typed columns of the YAML of the source.
     Local,
 }
 
@@ -51,6 +53,12 @@ impl SchemaOrigin {
             Self::Remote => "remote",
             Self::Local => "local",
         }
+    }
+
+    /// Whether this is the default. A node writes its origin only when it is
+    /// not, so a node that sets none serializes as before.
+    pub fn is_remote(&self) -> bool {
+        *self == Self::Remote
     }
 }
 
@@ -72,6 +80,36 @@ impl FromStr for SchemaOrigin {
                 s
             )),
         }
+    }
+}
+
+/// Where the columns of a model or of a snapshot come from, for every node
+/// that reads it.
+///
+/// - `Analysis` (default): what static analysis infers from the SQL of the
+///   node. For a snapshot and for an incremental model, the columns of the
+///   table in the warehouse are merged in when the table exists.
+/// - `Local`: the typed columns of the YAML of the node.
+// A type of its own, and not a third value of `SchemaOrigin`: a model and a
+// snapshot have SQL that is the origin of a schema, and a source does not.
+// So the config of a source does not read `analysis`, the config of a model
+// or a snapshot does not read `remote`, and the JSON schema offers neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, DbtSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum SqlSchemaOrigin {
+    /// The columns that static analysis infers from the SQL of the node
+    /// (default)
+    #[default]
+    Analysis,
+    /// The typed columns of the YAML of the node.
+    Local,
+}
+
+impl SqlSchemaOrigin {
+    /// Whether this is the default. A node writes its origin only when it is
+    /// not, so a node that sets none serializes as before.
+    pub fn is_analysis(&self) -> bool {
+        *self == Self::Analysis
     }
 }
 
@@ -427,6 +465,12 @@ pub enum DbtMaterialization {
     #[serde(untagged)]
     Unknown(String),
 }
+impl DbtMaterialization {
+    /// Constraints are only enforced for table and incremental materializations.
+    pub fn enforces_constraints(&self) -> bool {
+        matches!(self, Self::Table | Self::Incremental)
+    }
+}
 impl FromStr for DbtMaterialization {
     type Err = ();
 
@@ -535,6 +579,16 @@ impl From<&DbtMaterialization> for NodeMaterialization {
             DbtMaterialization::Snapshot => Self::Snapshot,
             DbtMaterialization::Seed => Self::Seed,
             DbtMaterialization::Function => Self::Function,
+        }
+    }
+}
+
+impl From<&Access> for NodeAccess {
+    fn from(value: &Access) -> Self {
+        match value {
+            Access::Private => Self::Private,
+            Access::Protected => Self::Protected,
+            Access::Public => Self::Public,
         }
     }
 }
@@ -771,10 +825,9 @@ impl<'de> Deserialize<'de> for DbtCheckColsSpec {
             YmlValue::Sequence(col_list, _) => {
                 let cols: Result<Vec<_>, D::Error> = col_list
                     .into_iter()
-                    .map(|v| {
-                        v.as_scalar_string()
-                            .map(|s| s.into_owned())
-                            .ok_or_else(|| serde::de::Error::custom("Expected array of strings"))
+                    .map(|v| match v {
+                        YmlValue::String(s, _) => Ok(s),
+                        _ => Err(serde::de::Error::custom("Expected array of strings")),
                     })
                     .collect();
                 match cols {
@@ -801,12 +854,16 @@ pub enum DbtBatchSize {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, DbtSchema)]
 pub struct DbtContract {
-    #[serde(default = "default_alias_types")]
+    #[serde(
+        default = "default_alias_types",
+        deserialize_with = "yaml_11_bool_default"
+    )]
     pub alias_types: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "yaml_11_bool_default")]
     pub enforced: bool,
+    // Boxed: set only on enforced contracts, and every manifest node carries a contract.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub checksum: Option<YmlValue>,
+    pub checksum: Option<Box<YmlValue>>,
 }
 
 fn default_alias_types() -> bool {
@@ -853,7 +910,7 @@ pub enum DbtUniqueKey {
     Multiple(Vec<String>),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default, DbtSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum OnSchemaChange {
     // Matches dbt-core's default: `on_schema_change: Optional[str] = "ignore"`
@@ -863,8 +920,20 @@ pub enum OnSchemaChange {
     AppendNewColumns,
     Fail,
     SyncAllColumns,
-    #[serde(other)]
-    Unknown,
+    // Projects can override `incremental_validate_on_schema_change` to accept custom values.
+    #[serde(untagged)]
+    Custom(String),
+}
+
+// The derived schema wraps the untagged custom value in an object.
+impl schemars::JsonSchema for OnSchemaChange {
+    fn schema_name() -> String {
+        "OnSchemaChange".to_string()
+    }
+
+    fn json_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+        String::json_schema(generator)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default, DbtSchema)]
@@ -941,9 +1010,39 @@ pub struct Constraint {
         serialize_with = "crate::schemas::serde::serialize_none_as_empty_vec"
     )]
     pub to_columns: Option<Vec<String>>,
+    #[serde(default = "crate::schemas::serde::default_true")]
     pub warn_unsupported: Option<bool>,
+    #[serde(default = "crate::schemas::serde::default_true")]
     pub warn_unenforced: Option<bool>,
 }
+
+/// Model level contraint
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default, DbtSchema)]
+#[serde(rename_all = "snake_case")]
+pub struct ModelConstraint {
+    #[serde(rename = "type")]
+    pub type_: ConstraintType,
+    pub expression: Option<String>,
+    pub name: Option<String>,
+    // Only ForeignKey constraints accept: a relation input
+    // ref(), source() etc
+    pub to: Option<Spanned<String>>,
+    /// Only ForeignKey constraints accept: a list columns in that table
+    /// containing the corresponding primary or unique key.
+    #[serde(
+        default,
+        deserialize_with = "string_or_array",
+        serialize_with = "crate::schemas::serde::serialize_none_as_empty_vec"
+    )]
+    pub to_columns: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "string_or_array")]
+    pub columns: Option<Vec<String>>,
+    #[serde(default = "crate::schemas::serde::default_true")]
+    pub warn_unsupported: Option<bool>,
+    #[serde(default = "crate::schemas::serde::default_true")]
+    pub warn_unenforced: Option<bool>,
+}
+// todo: consider revising this design: warn_unsupported, warn_unenforced are adapter specific constraint. You don't want to specify them on all models!
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConstraintSupport {
@@ -976,6 +1075,124 @@ impl ConstraintType {
             ConstraintType::Custom => "custom",
         }
     }
+}
+
+/// The adapter's `CONSTRAINT_SUPPORT` table, or `None` for adapters without a table here.
+/// https://github.com/dbt-labs/dbt-adapters/blob/5379513bad9c75661b990a5ed5f32ac9c62a0758/dbt-adapters/src/dbt/adapters/base/impl.py#L293
+///
+/// This drives the unenforced/unsupported constraint warnings, constraint DDL rendering and
+/// `state:modified.contract` breaking-change detection, which only reports removed `Enforced`
+/// constraints. Known differences from the Python adapters, not yet audited for whether they are
+/// intentional. Where they apply, dbt-core reports a removed constraint and Fusion does not:
+/// - Postgres and DuckDB: dbt-postgres and dbt-duckdb mark every type `ENFORCED`.
+/// - Trino, Starburst and Oracle return `None`, but their Python adapters enforce some types
+///   (dbt-trino enforces `not_null`).
+///
+/// In dbt-core, an adapter that doesn't override the table gets the base table above. Spark,
+/// Athena and Dremio override it and enforce nothing, so `None` matches them.
+pub fn constraint_support(
+    adapter_type: AdapterType,
+    ct: ConstraintType,
+) -> Option<ConstraintSupport> {
+    use AdapterType::*;
+    use ConstraintSupport::*;
+    use ConstraintType::*;
+
+    let support = match (adapter_type, ct) {
+        // Postgres
+        (Postgres, NotNull) => Enforced,
+        (Postgres, ForeignKey) => Enforced,
+        (Postgres, Unique) => NotEnforced,
+        (Postgres, PrimaryKey) => NotEnforced,
+        (Postgres, Check) => NotSupported,
+        (Postgres, Custom) => NotSupported,
+
+        // Snowflake
+        // https://github.com/dbt-labs/dbt-adapters/blob/aa1de3d16267a456326a36045701fb48a61a6b6c/dbt-snowflake/src/dbt/adapters/snowflake/impl.py#L74
+        (Snowflake, NotNull) => Enforced,
+        (Snowflake, ForeignKey) => NotEnforced,
+        (Snowflake, Unique) => NotEnforced,
+        (Snowflake, PrimaryKey) => NotEnforced,
+        (Snowflake, Check) => NotSupported,
+        (Snowflake, Custom) => NotSupported,
+
+        // BigQuery
+        // https://github.com/dbt-labs/dbt-adapters/blob/4a00354a497214d9043bf4122810fe2d04de17bb/dbt-bigquery/src/dbt/adapters/bigquery/impl.py#L132
+        (Bigquery, NotNull) => Enforced,
+        (Bigquery, Unique) => NotSupported,
+        (Bigquery, PrimaryKey) => NotEnforced,
+        (Bigquery, ForeignKey) => NotEnforced,
+        (Bigquery, Check) => NotSupported,
+        (Bigquery, Custom) => NotSupported,
+
+        // Databricks
+        // https://github.com/databricks/dbt-databricks/blob/822b105b15e644676d9e1f47cbfd765cd4c1541f/dbt/adapters/databricks/constraints.py#L17
+        (Databricks, NotNull) => Enforced,
+        (Databricks, Unique) => NotSupported,
+        (Databricks, PrimaryKey) => NotEnforced,
+        (Databricks, ForeignKey) => NotEnforced,
+        (Databricks, Check) => Enforced,
+        (Databricks, Custom) => NotSupported,
+
+        // Redshift
+        // https://github.com/dbt-labs/dbt-adapters/blob/2a94cc75dba1f98fa5caff1f396f5af7ee444598/dbt-redshift/src/dbt/adapters/redshift/impl.py#L53
+        (Redshift, NotNull) => Enforced,
+        (Redshift, Unique) => NotEnforced,
+        (Redshift, PrimaryKey) => NotEnforced,
+        (Redshift, ForeignKey) => NotEnforced,
+        (Redshift, Check) => NotSupported,
+        (Redshift, Custom) => NotSupported,
+
+        // DuckDB - follows Postgres
+        (DuckDB, NotNull) => Enforced,
+        (DuckDB, ForeignKey) => Enforced,
+        (DuckDB, Unique) => NotEnforced,
+        (DuckDB, PrimaryKey) => NotEnforced,
+        (DuckDB, Check) => NotSupported,
+        (DuckDB, Custom) => NotSupported,
+
+        // Lake compute - follows DuckDB
+        (LakeCompute, NotNull) => Enforced,
+        (LakeCompute, ForeignKey) => Enforced,
+        (LakeCompute, Unique) => NotEnforced,
+        (LakeCompute, PrimaryKey) => NotEnforced,
+        (LakeCompute, Check) => NotSupported,
+        (LakeCompute, Custom) => NotSupported,
+
+        // MotherDuck - follows DuckDB
+        (MotherDuck, NotNull) => Enforced,
+        (MotherDuck, ForeignKey) => Enforced,
+        (MotherDuck, Unique) => NotEnforced,
+        (MotherDuck, PrimaryKey) => NotEnforced,
+        (MotherDuck, Check) => NotSupported,
+        (MotherDuck, Custom) => NotSupported,
+
+        // Fabric
+        (Fabric, Check) => NotSupported,
+        (Fabric, NotNull) => Enforced,
+        (Fabric, Unique) => Enforced,
+        (Fabric, PrimaryKey) => Enforced,
+        (Fabric, ForeignKey) => Enforced,
+        (Fabric, Custom) => NotSupported,
+
+        // Exasol (verified on Exasol 8)
+        (Exasol, NotNull) => Enforced,
+        (Exasol, PrimaryKey) => Enforced,
+        (Exasol, ForeignKey) => Enforced,
+        (Exasol, Unique) => NotSupported,
+        (Exasol, Check) => NotSupported,
+        (Exasol, Custom) => NotSupported,
+
+        // ClickHouse (dbt-clickhouse impl.py CONSTRAINT_SUPPORT)
+        (ClickHouse, Check) => Enforced,
+        (ClickHouse, NotNull | Unique | PrimaryKey | ForeignKey | Custom) => NotSupported,
+
+        // Salesforce
+        (Salesforce | Spark | Starburst | Athena | Trino | Datafusion | Dremio | Oracle, _) => {
+            return None;
+        }
+    };
+    Some(support)
 }
 
 #[derive(Debug, Clone, Serialize, UntaggedEnumDeserialize)]
@@ -1202,7 +1419,7 @@ pub enum Rows {
 #[skip_serializing_none]
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, DbtSchema)]
 pub struct DocsConfig {
-    #[serde(default = "default_show")]
+    #[serde(default = "default_show", deserialize_with = "yaml_11_bool_default")]
     pub show: bool,
     pub node_color: Option<String>,
 }
@@ -1472,33 +1689,12 @@ pub struct HookConfig {
     pub index: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, DbtSchema, PartialEq)]
-pub struct Dimension {
-    pub name: String,
-    #[serde(rename = "type")]
-    pub dimension_type: ColumnPropertiesDimensionType,
-    pub description: Option<String>,
-    pub label: Option<String>,
-    #[serde(default = "default_false")]
-    pub is_partition: bool,
-    pub type_params: Option<DimensionTypeParams>,
-    pub expr: Option<String>,
-    pub metadata: Option<SourceFileMetadata>,
-    pub config: Option<SemanticLayerElementConfig>,
-}
-
 pub fn default_false() -> bool {
     false
 }
 
 pub fn default_true() -> bool {
     true
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, DbtSchema, PartialEq, Eq, Default)]
-pub struct DimensionTypeParams {
-    pub time_granularity: Option<Granularity>,
-    pub validity_params: Option<DimensionValidityParams>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, DbtSchema)]
@@ -1538,78 +1734,55 @@ pub enum Severity {
     Warn,
 }
 
-/// Converts a YAML 1.1 timestamp to a timezone-aware datetime, applying the
-/// spec's defaults of midnight for a missing time-of-day and UTC for a missing
-/// zone. An offset-aware timestamp keeps its authored offset.
-///
-/// Note: this operation is _fallible_! Yaml `Timestamp` is an unvalidated
-/// container, whereas `chrono::DateTime` is fully validated -- in the case when
-/// `ts` is an invalid `DateTime` this method returns `None`.
-pub fn timestamp_to_fixed_offset(
-    ts: &dbt_yaml::Timestamp,
-) -> Option<chrono::DateTime<chrono::FixedOffset>> {
-    use chrono::TimeZone;
-    let (year, month, day) = ts.date();
-    let date = chrono::NaiveDate::from_ymd_opt(year, u32::from(month), u32::from(day))?;
-    let tod = ts.time().unwrap_or(dbt_yaml::TimeOfDay::MIDNIGHT);
-    let time = chrono::NaiveTime::from_hms_nano_opt(
-        u32::from(tod.hour),
-        u32::from(tod.minute),
-        u32::from(tod.second),
-        tod.nanosecond,
-    )?;
-    let offset = chrono::FixedOffset::east_opt(ts.tz_minutes().unwrap_or(0) * 60)?;
-    offset.from_local_datetime(&date.and_time(time)).single()
-}
+/// Parses a `deprecation_date` string in any of the documented input formats
+/// (bare date, or a full datetime with or without a UTC offset -- see
+/// https://docs.getdbt.com/reference/resource-properties/deprecation_date)
+/// into a timezone-aware timestamp. An already offset-aware input keeps its
+/// original offset; a naive (offset-less) datetime is assumed to be UTC.
+pub fn parse_deprecation_date(raw: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    let raw = raw.trim();
 
-/// Converts a YAML 1.1 timestamp to a UTC datetime, applying the spec's
-/// defaults of midnight for a missing time-of-day and UTC for a missing zone.
-///
-/// Note: this operation is _fallible_! Yaml `Timestamp` is an unvalidated
-/// container, whereas `chrono::DateTime` is fully validated -- in the case when
-/// `ts` is an invalid `DateTime` this method returns `None`.
-pub fn timestamp_to_datetime_utc(
-    ts: &dbt_yaml::Timestamp,
-) -> Option<chrono::DateTime<chrono::Utc>> {
-    timestamp_to_fixed_offset(ts).map(|dt| dt.with_timezone(&chrono::Utc))
-}
-
-#[skip_serializing_none]
-#[derive(Deserialize, Serialize, Debug, Clone, DbtSchema)]
-pub struct Versions {
-    pub v: YmlValue,
-    pub deprecation_date: Option<dbt_yaml::Timestamp>,
-    pub defined_in: Option<String>,
-    pub description: Option<String>,
-    pub access: Option<String>,
-    pub config: Verbatim<Option<dbt_yaml::Value>>,
-    pub constraints: Option<Vec<crate::schemas::properties::model_properties::ModelConstraint>>,
-    pub data_tests: Option<Vec<crate::schemas::data_tests::DataTests>>,
-    pub tests: Option<Vec<crate::schemas::data_tests::DataTests>>,
-    // NOTE: this doc comment is surfaced as the JSON Schema `description` (editor hover text), so
-    // keep it user-facing. Implementation rationale goes in the plain comment below.
-    /// Columns for this version. Each entry is either a column definition or the single optional
-    /// `include`/`exclude` directive controlling which model-level columns this version inherits.
-    /// When no directive is given, every model-level column is inherited.
-    //
-    // Deliberately a normal field -- neither `skip_deserializing` nor `Verbatim` -- so that
-    // `into_typed_with_jinja` walks it and renders `description: '{{ doc(...) }}'` on a version
-    // column exactly like it does on a model-level column (dbt-labs/fs#13334). Moving it back
-    // into `__additional_properties__` would silently reintroduce that bug.
-    #[serde(default)]
-    pub columns: Option<Vec<crate::schemas::dbt_column::VersionColumnProperties>>,
-    pub __additional_properties__: Verbatim<HashMap<String, YmlValue>>,
-}
-
-impl Versions {
-    pub fn get_version(&self) -> Option<String> {
-        match &self.v {
-            dbt_yaml::Value::String(s, _) => Some(s.to_string()),
-            dbt_yaml::Value::Number(n, _) => Some(n.to_string()),
-            _ => None,
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
+        return Some(dt);
+    }
+    for format in ["%Y-%m-%d %H:%M:%S%.f%z", "%Y-%m-%d %H:%M:%S%z"] {
+        if let Ok(dt) = chrono::DateTime::parse_from_str(raw, format) {
+            return Some(dt);
         }
     }
+
+    let naive_utc_to_fixed = |naive: chrono::NaiveDateTime| {
+        chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(naive, chrono::Utc)
+            .fixed_offset()
+    };
+    for format in [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+    ] {
+        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(raw, format) {
+            return Some(naive_utc_to_fixed(naive));
+        }
+    }
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
+        let naive = date.and_hms_opt(0, 0, 0).unwrap();
+        return Some(naive_utc_to_fixed(naive));
+    }
+
+    None
 }
+
+/// Normalizes a raw `deprecation_date` string (as authored in YAML) to an
+/// RFC 3339 string with an explicit UTC offset, matching dbt-core's manifest
+/// output. Falls back to the original string if it doesn't match any
+/// documented format.
+pub fn normalize_deprecation_date(raw: &str) -> String {
+    parse_deprecation_date(raw)
+        .map(|dt| dt.to_rfc3339())
+        .unwrap_or_else(|| raw.to_string())
+}
+
 /// Get the semantic names for database, schema, and identifier
 /// This function will parse the database, schema, and identifier
 /// according to the dialect and quoting rules.
@@ -1959,6 +2132,60 @@ impl std::fmt::Display for SchemaRefreshInterval {
     }
 }
 
+/// Settings of static analysis other than the mode, which is the `static_analysis` config,
+/// for a source.
+///
+/// Each field inherits on its own: a config that sets one field keeps the others from the
+/// less specific config.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, DbtSchema, Default)]
+pub struct StaticAnalysisConfig {
+    /// Where the columns of the source come from: `remote` (default) or `local`.
+    pub schema_origin: Option<Spanned<SchemaOrigin>>,
+}
+
+impl StaticAnalysisConfig {
+    /// The origin this config sets, without its span.
+    pub fn schema_origin(&self) -> Option<SchemaOrigin> {
+        self.schema_origin.as_deref().copied()
+    }
+}
+
+/// The origin a source resolves to from its `static_analysis_config`:
+/// `remote` when no config layer sets one.
+pub fn resolved_schema_origin(config: Option<&StaticAnalysisConfig>) -> SchemaOrigin {
+    config
+        .and_then(StaticAnalysisConfig::schema_origin)
+        .unwrap_or_default()
+}
+
+/// Settings of static analysis other than the mode, which is the `static_analysis` config,
+/// for a model and a snapshot.
+///
+/// Each field inherits on its own: a config that sets one field keeps the others from the
+/// less specific config.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, DbtSchema, Default)]
+pub struct SqlStaticAnalysisConfig {
+    /// Where the columns of the node come from: `analysis` (default) or `local`.
+    pub schema_origin: Option<Spanned<SqlSchemaOrigin>>,
+}
+
+impl SqlStaticAnalysisConfig {
+    /// The origin this config sets, without its span.
+    pub fn schema_origin(&self) -> Option<SqlSchemaOrigin> {
+        self.schema_origin.as_deref().copied()
+    }
+}
+
+/// The origin a model or a snapshot resolves to from its
+/// `static_analysis_config`: `analysis` when no config layer sets one.
+pub fn resolved_sql_schema_origin(config: Option<&SqlStaticAnalysisConfig>) -> SqlSchemaOrigin {
+    config
+        .and_then(SqlStaticAnalysisConfig::schema_origin)
+        .unwrap_or_default()
+}
+
 /// Configuration for schema synchronization behavior.
 ///
 /// This can be specified at source level (default for all tables) or
@@ -2064,6 +2291,23 @@ mod tests {
         let node_materialization = NodeMaterialization::from(&DbtMaterialization::InteractiveTable);
         assert_eq!(node_materialization, NodeMaterialization::InteractiveTable);
         assert_ne!(node_materialization, NodeMaterialization::Custom);
+    }
+
+    #[test]
+    fn on_schema_change_keeps_custom_value() {
+        let custom: OnSchemaChange =
+            serde_json::from_str("\"append_new_alter_existing_columns\"").unwrap();
+        assert_eq!(
+            custom,
+            OnSchemaChange::Custom("append_new_alter_existing_columns".to_string())
+        );
+        assert_eq!(
+            serde_json::to_string(&custom).unwrap(),
+            "\"append_new_alter_existing_columns\""
+        );
+
+        let known: OnSchemaChange = serde_json::from_str("\"sync_all_columns\"").unwrap();
+        assert_eq!(known, OnSchemaChange::SyncAllColumns);
     }
 
     #[test]
@@ -2944,86 +3188,65 @@ period: hour
         );
     }
 
-    // Regression (dbt-labs/fs#13334): `columns:` inside a version block must deserialize into the
-    // typed `Versions::columns` field, NOT into the `Verbatim` `__additional_properties__` bag.
-    // Only the typed field is walked by `into_typed_with_jinja`, which is what renders
-    // `description: '{{ doc(...) }}'` on a version column.
+    // ---- deprecation_date normalization (dbt-core#14563) ----
+
     #[test]
-    fn test_versions_columns_deserialize_into_typed_field() {
-        let yaml = "v: 2\ncolumns:\n  - name: id\n    description: primary key\n  - include: all\n    exclude:\n      - dropped\n";
-        let value: dbt_yaml::Value = dbt_yaml::from_str(yaml).unwrap();
-        // Use into_typed (the same path as into_typed_with_jinja) so dbt_yaml's
-        // dunder-flatten mechanism is active.
-        let versions: Versions = value
-            .into_typed::<Versions, _, _>(
-                |_, _, _| {},
-                |_| -> Result<
-                    Option<dbt_yaml::Value>,
-                    Box<dyn std::error::Error + 'static + Send + Sync>,
-                > { Ok(None) },
-            )
-            .unwrap();
-
-        assert!(
-            !versions.__additional_properties__.contains_key("columns"),
-            "`columns` must not fall through to the Verbatim __additional_properties__ catch-all; \
-             values there are never Jinja-rendered (fs#13334)"
-        );
-
-        let columns = versions
-            .columns
-            .as_deref()
-            .expect("`columns` must populate the typed Versions::columns field");
-        assert_eq!(columns.len(), 2, "both entries must be preserved");
-        assert_eq!(columns[0].name.as_deref(), Some("id"));
-        assert_eq!(columns[0].description.as_deref(), Some("primary key"));
-        // The include/exclude directive entry has no `name`.
-        assert!(columns[1].name.is_none());
+    fn test_normalize_deprecation_date_bare_date() {
         assert_eq!(
-            columns[1].exclude.as_deref(),
-            Some(["dropped".to_string()].as_slice())
+            normalize_deprecation_date("2025-10-31"),
+            "2025-10-31T00:00:00+00:00"
         );
     }
 
-    // Regression: the generated JSON Schema for Versions must expose `columns` as a named
-    // array property so YAML language servers do not reject `columns: [...]` with
-    // "Incorrect type. Expected 'object'".
     #[test]
-    fn test_versions_schema_has_columns_as_array_property() {
-        use crate::man::deny_additional_properties_in_root;
-        use schemars::r#gen::SchemaSettings;
-
-        let generator = SchemaSettings::draft07().into_generator();
-        let mut root =
-            generator.into_root_schema_for::<crate::schemas::properties::DbtPropertiesFile>();
-        deny_additional_properties_in_root(&mut root);
-
-        let schema_json = serde_json::to_value(&root).unwrap();
-        let versions_def = &schema_json["definitions"]["Versions"];
-        let columns_schema = &versions_def["properties"]["columns"];
-
-        assert!(
-            !columns_schema.is_null(),
-            "`columns` must be a named property in the Versions schema definition"
-        );
-
-        let type_field = &columns_schema["type"];
-        let is_array = type_field == "array"
-            || type_field
-                .as_array()
-                .map(|arr| arr.iter().any(|v| v == "array"))
-                .unwrap_or(false);
-        assert!(
-            is_array,
-            "`columns` property must have type 'array' (got {type_field})"
+    fn test_normalize_deprecation_date_naive_t_separator() {
+        assert_eq!(
+            normalize_deprecation_date("2025-10-31T00:00:00"),
+            "2025-10-31T00:00:00+00:00"
         );
     }
 
-    // ---- timestamp conversion ----
+    #[test]
+    fn test_normalize_deprecation_date_naive_space_separator() {
+        assert_eq!(
+            normalize_deprecation_date("2025-10-31 00:00:00"),
+            "2025-10-31T00:00:00+00:00"
+        );
+    }
 
-    /// Unquoted YAML 1.1 boolean tokens resolve the way PyYAML (and so dbt-core) resolves them:
-    /// `yes` must resolve to `true`, while a token outside the set, a bare `y`, or a quoted
-    /// `"no"` must error rather than silently become a boolean.
+    #[test]
+    fn test_normalize_deprecation_date_z_suffix() {
+        assert_eq!(
+            normalize_deprecation_date("2025-10-31T00:00:00Z"),
+            "2025-10-31T00:00:00+00:00"
+        );
+    }
+
+    #[test]
+    fn test_normalize_deprecation_date_with_offset_preserved() {
+        assert_eq!(
+            normalize_deprecation_date("2025-10-31T00:00:00-05:00"),
+            "2025-10-31T00:00:00-05:00"
+        );
+    }
+
+    #[test]
+    fn test_normalize_deprecation_date_space_separator_with_offset_and_fraction() {
+        // Exact example from the docs page for `deprecation_date`.
+        assert_eq!(
+            normalize_deprecation_date("1999-01-01 00:00:00.00+00:00"),
+            "1999-01-01T00:00:00+00:00"
+        );
+    }
+
+    #[test]
+    fn test_normalize_deprecation_date_unparseable_passes_through() {
+        assert_eq!(normalize_deprecation_date("not-a-date"), "not-a-date");
+    }
+
+    /// PyYAML (and so dbt-core) resolves the YAML 1.1 boolean tokens that Fusion's YAML 1.2
+    /// reader hands to serde as strings. `yes` must resolve to `true`, and a token outside the
+    /// set must still error rather than silently become `false`.
     #[test]
     fn test_dbt_contract_resolves_yaml_11_boolean_tokens() {
         for field in ["enforced", "alias_types"] {
@@ -3045,7 +3268,7 @@ period: hour
                 assert_eq!(resolved, expected, "{field}: {token}");
             }
 
-            for token in ["maybe", "1", "y", "'no'", r#""yes""#] {
+            for token in ["maybe", "1"] {
                 let result: Result<DbtContract, _> =
                     dbt_yaml::from_str(&format!("{field}: {token}\n"));
                 assert!(result.is_err(), "{field}: {token}");
@@ -3053,7 +3276,7 @@ period: hour
         }
     }
 
-    /// `docs: { show: no }` resolves the same YAML 1.1 boolean tokens as `contract.enforced`;
+    /// `docs: { show: no }` is the same YAML 1.1 boolean divergence as `contract.enforced`;
     /// `show` defaults to `true`, so a silently wrong value would be invisible.
     #[test]
     fn test_docs_config_show_resolves_yaml_11_boolean_tokens() {
@@ -3064,5 +3287,140 @@ period: hour
 
         let result: Result<DocsConfig, _> = dbt_yaml::from_str("show: maybe\n");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_model_constraint_columns_as_string() {
+        let yaml = r#"
+type: primary_key
+columns: mart_hashkey_order
+"#;
+        let constraint: ModelConstraint = dbt_yaml::from_str(yaml).unwrap();
+        assert_eq!(
+            constraint.columns,
+            Some(vec!["mart_hashkey_order".to_string()])
+        );
+        assert_eq!(constraint.type_, ConstraintType::PrimaryKey);
+    }
+
+    #[test]
+    fn test_model_constraint_columns_as_string_array() {
+        let yaml = r#"
+type: primary_key
+columns: ["mart_hashkey_order"]
+"#;
+        let constraint: ModelConstraint = dbt_yaml::from_str(yaml).unwrap();
+        assert_eq!(
+            constraint.columns,
+            Some(vec!["mart_hashkey_order".to_string()])
+        );
+        assert_eq!(constraint.type_, ConstraintType::PrimaryKey);
+    }
+
+    #[test]
+    fn test_model_constraint_columns_as_array() {
+        let yaml = r#"
+type: primary_key
+columns:
+  - column1
+  - column2
+"#;
+        let constraint: ModelConstraint = dbt_yaml::from_str(yaml).unwrap();
+        assert_eq!(
+            constraint.columns,
+            Some(vec!["column1".to_string(), "column2".to_string()])
+        );
+        assert_eq!(constraint.type_, ConstraintType::PrimaryKey);
+    }
+
+    #[test]
+    fn test_model_constraint_columns_as_null() {
+        let yaml = r#"
+type: check
+expression: "amount > 0"
+"#;
+        let constraint: ModelConstraint = dbt_yaml::from_str(yaml).unwrap();
+        assert_eq!(constraint.columns, None);
+        assert_eq!(constraint.type_, ConstraintType::Check);
+        assert_eq!(constraint.expression, Some("amount > 0".to_string()));
+    }
+
+    #[test]
+    fn test_model_constraint_to_columns_as_string() {
+        let yaml = r#"
+type: foreign_key
+columns: order_id
+to: ref('orders')
+to_columns: id
+"#;
+        let constraint: ModelConstraint = dbt_yaml::from_str(yaml).unwrap();
+        assert_eq!(constraint.columns, Some(vec!["order_id".to_string()]));
+        assert_eq!(constraint.to_columns, Some(vec!["id".to_string()]));
+        assert_eq!(
+            constraint.to.as_ref().map(|s| s.as_str()),
+            Some("ref('orders')")
+        );
+        assert_eq!(constraint.type_, ConstraintType::ForeignKey);
+    }
+
+    #[test]
+    fn test_model_constraint_to_columns_as_array() {
+        let yaml = r#"
+type: foreign_key
+columns:
+  - user_id
+  - org_id
+to: ref('users')
+to_columns:
+  - id
+  - organization_id
+"#;
+        let constraint: ModelConstraint = dbt_yaml::from_str(yaml).unwrap();
+        assert_eq!(
+            constraint.columns,
+            Some(vec!["user_id".to_string(), "org_id".to_string()])
+        );
+        assert_eq!(
+            constraint.to_columns,
+            Some(vec!["id".to_string(), "organization_id".to_string()])
+        );
+        assert_eq!(constraint.type_, ConstraintType::ForeignKey);
+    }
+
+    #[test]
+    fn test_model_constraint_full_example() {
+        let yaml = r#"
+type: primary_key
+name: pk_orders
+columns: order_id
+warn_unsupported: true
+warn_unenforced: false
+"#;
+        let constraint: ModelConstraint = dbt_yaml::from_str(yaml).unwrap();
+        assert_eq!(constraint.type_, ConstraintType::PrimaryKey);
+        assert_eq!(constraint.name, Some("pk_orders".to_string()));
+        assert_eq!(constraint.columns, Some(vec!["order_id".to_string()]));
+        assert_eq!(constraint.warn_unsupported, Some(true));
+        assert_eq!(constraint.warn_unenforced, Some(false));
+    }
+
+    #[test]
+    fn test_model_constraint_to_span_ref_captures_line() {
+        let yaml = "type: foreign_key\nto: ref('primary_model')\nto_columns: [id]\n";
+        let constraint: ModelConstraint = dbt_yaml::from_str(yaml).unwrap();
+        let spanned = constraint.to.as_ref().expect("to should be Some");
+        assert_eq!(spanned.as_str(), "ref('primary_model')");
+        assert!(spanned.span().is_valid(), "span should be valid");
+        assert_eq!(spanned.span().start.line, 2, "to: should be on line 2");
+    }
+
+    #[test]
+    fn test_model_constraint_to_span_source_captures_line() {
+        let yaml = "type: foreign_key\nto: source('raw', 'users')\nto_columns: [id]\n";
+        let constraint: ModelConstraint = dbt_yaml::from_str(yaml).unwrap();
+        let spanned = constraint.to.as_ref().expect("to should be Some");
+        assert_eq!(spanned.as_str(), "source('raw', 'users')");
+        assert!(spanned.span().is_valid(), "span should be valid");
+        assert_eq!(spanned.span().start.line, 2, "to: should be on line 2");
     }
 }

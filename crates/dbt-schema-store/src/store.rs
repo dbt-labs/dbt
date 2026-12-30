@@ -6,8 +6,8 @@
 //! external) and maps them to their respective on-disk namespaces.
 
 use crate::{
-    CanonicalFqn, CanonicalIdentifier, DataStoreTrait, SchemaEntry, SchemaStoreResult,
-    SchemaStoreTrait, parquet_cache::ParquetSchemaCache,
+    CanonicalFqn, CanonicalIdentifier, DataStoreTrait, SchemaChanges, SchemaEntry, SchemaOwner,
+    SchemaStoreResult, SchemaStoreTrait, parquet_cache::ParquetSchemaCache,
 };
 use arrow::array::RecordBatch;
 use arrow_schema::{ArrowError, Schema, SchemaRef};
@@ -16,7 +16,7 @@ use futures::StreamExt;
 use parquet::arrow::ArrowWriter as ParquetArrowWriter;
 use scc::{HashMap as SccHashMap, HashSet as SccHashSet};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, OnceLock, RwLock},
     time::{Duration, SystemTime},
@@ -42,8 +42,11 @@ const DBT_SCHEMA_ORIGIN_KEY: &str = "DBT:schema_origin";
 ///   hydrate from remote storage.
 /// * [`LookupEntry::External`] – tables outside of the project graph, discovered
 ///   lazily as DataFusion resolves them.
-/// * [`LookupEntry::Local`] – sources with schema_origin=local, where schemas
-///   are derived from YAML column definitions rather than the remote warehouse.
+/// * [`LookupEntry::Local`] – sources, models and snapshots with
+///   `schema_origin: local`, where the schema is the YAML columns of the node
+///   and not the remote warehouse or the analysis of the node. A local node
+///   that is in the selection has a `Selected` entry too; a lookup gives the
+///   `Local` one.
 #[derive(Hash, Eq, PartialEq, Clone, Debug)]
 pub enum LookupEntry {
     Selected(UniqueId),
@@ -369,15 +372,81 @@ impl SchemaStoreState {
     }
 }
 
+/// The most changes [`ChangeLog`] keeps. A reader further behind gets every
+/// entry instead, so a long-lived store's log stays bounded.
+const CHANGE_LOG_CAP: usize = 16 * 1024;
+
+/// One change [`SchemaStore::changes_since`] reports.
+#[derive(Debug, Clone)]
+enum Change {
+    Registered(CanonicalFqn),
+    LookupError(CanonicalFqn, String),
+}
+
+/// The changes made after the store was built, newest last.
+///
+/// Generation `g` means "has seen the first `g - 1` changes": 0 is a reader
+/// that has seen nothing, and 1 is the store as built, whose entries were
+/// not logged.
+#[derive(Debug)]
+struct ChangeLog {
+    /// The generation before `changes[0]`.
+    base: u64,
+    changes: VecDeque<Change>,
+}
+
+impl Default for ChangeLog {
+    fn default() -> Self {
+        Self {
+            base: 1,
+            changes: VecDeque::new(),
+        }
+    }
+}
+
+impl ChangeLog {
+    fn generation(&self) -> u64 {
+        self.base + self.changes.len() as u64
+    }
+
+    fn push(&mut self, change: Change) {
+        if self.changes.len() == CHANGE_LOG_CAP {
+            self.changes.pop_front();
+            self.base += 1;
+        }
+        self.changes.push_back(change);
+    }
+
+    /// The changes after `generation`, or `None` when the log no longer
+    /// holds them all (or never did).
+    fn since(&self, generation: u64) -> Option<Vec<Change>> {
+        if generation < self.base || generation > self.generation() {
+            return None;
+        }
+        let skip = (generation - self.base) as usize;
+        Some(self.changes.iter().skip(skip).cloned().collect())
+    }
+}
+
 /// Primary filesystem-backed implementation of [`SchemaStoreTrait`].
 #[derive(Debug)]
 pub struct SchemaStore {
     selected: BiMap<CanonicalFqn, UniqueId>,
-    frontier: BiMap<CanonicalFqn, UniqueId>,
+    /// Behind a lock, because [`SchemaStore::set_local_nodes`] adds a node
+    /// that is no longer local.
+    frontier: RwLock<BiMap<CanonicalFqn, UniqueId>>,
     deferred: RwLock<BiMap<CanonicalFqn, UniqueId>>,
     external: SccHashSet<CanonicalFqn>,
-    local: BiMap<CanonicalFqn, UniqueId>,
+    /// Behind a lock, because [`SchemaStore::set_local_nodes`] replaces it.
+    ///
+    /// Lock order: a thread that holds the lock of `deferred` can take this
+    /// one. A thread that holds this one does not take another lock.
+    local: RwLock<BiMap<CanonicalFqn, UniqueId>>,
     state: SchemaStoreState,
+    lookup_errors: RwLock<HashMap<CanonicalFqn, String>>,
+    /// Every insert into `state.cached_entries` and `lookup_errors` after
+    /// construction, logged once it is visible to readers.
+    changes: RwLock<ChangeLog>,
 }
 
 impl SchemaStore {
@@ -422,41 +491,250 @@ impl SchemaStore {
 
         let store = Self {
             selected: selected.into_iter().collect(),
-            frontier: frontier.into_iter().collect(),
+            frontier: RwLock::new(frontier.into_iter().collect()),
             deferred: RwLock::new(BiMap::new()),
             external: SccHashSet::new(),
-            local: local.into_iter().collect(),
+            local: RwLock::new(local.into_iter().collect()),
             state,
+            lookup_errors: RwLock::new(HashMap::new()),
+            changes: RwLock::new(ChangeLog::default()),
         };
 
         // Register local schemas during construction
         for ls in local_schemas {
-            let entry = LookupEntry::Local(ls.cfqn.clone());
-            let schema_with_origin = add_schema_origin_metadata(ls.schema.clone(), "local");
-            let _ = store
-                .state
-                .register_schema(&entry, None, schema_with_origin, true);
+            store.register_local_schema(&ls);
         }
 
         store
     }
 
+    fn register_local_schema(&self, local_schema: &crate::LocalSchemaEntry) {
+        let entry = LookupEntry::Local(local_schema.cfqn.clone());
+        let schema_with_origin = add_schema_origin_metadata(local_schema.schema.clone(), "local");
+        let _ = self
+            .state
+            .register_schema(&entry, None, schema_with_origin, true);
+    }
+
+    /// The node of the selection that has the relation `cfqn`.
+    pub fn selected_node(&self, cfqn: &CanonicalFqn) -> Option<&UniqueId> {
+        self.selected.get_by_left(cfqn)
+    }
+
+    fn is_local(&self, cfqn: &CanonicalFqn) -> bool {
+        self.local
+            .read()
+            .expect("local lock poisoned")
+            .contains_left(cfqn)
+    }
+
+    fn is_local_node(&self, unique_id: &str) -> bool {
+        self.local
+            .read()
+            .expect("local lock poisoned")
+            .contains_right(unique_id)
+    }
+
+    /// The relation of the local node `unique_id`.
+    fn local_relation(&self, unique_id: &str) -> Option<CanonicalFqn> {
+        self.local
+            .read()
+            .expect("local lock poisoned")
+            .get_by_right(unique_id)
+            .cloned()
+    }
+
+    fn is_frontier(&self, cfqn: &CanonicalFqn) -> bool {
+        self.frontier
+            .read()
+            .expect("frontier lock poisoned")
+            .contains_left(cfqn)
+    }
+
+    /// The relation of the frontier node `unique_id`.
+    fn frontier_relation(&self, unique_id: &str) -> Option<CanonicalFqn> {
+        self.frontier
+            .read()
+            .expect("frontier lock poisoned")
+            .get_by_right(unique_id)
+            .cloned()
+    }
+
+    /// The relation that the run defers `unique_id` to.
+    fn deferred_relation(&self, unique_id: &str) -> Option<CanonicalFqn> {
+        self.deferred
+            .read()
+            .expect("deferred lock poisoned")
+            .get_by_right(unique_id)
+            .cloned()
+    }
+
+    /// Makes the nodes of `local_schemas` the local nodes of the store, with
+    /// these schemas.
+    ///
+    /// The store reads which nodes have `schema_origin: local`, and their YAML
+    /// columns, when it is made. A store that is kept between compiles is
+    /// given them again, because the project can be different now:
+    ///
+    /// * A node that is still local gets its YAML columns as they are now.
+    /// * A node that became local gets a `Local` entry. Its `Selected` or
+    ///   `Frontier` entry stays, and a lookup gives the `Local` one.
+    /// * A node that is no longer local loses its `Local` entry. A lookup
+    ///   then gives its `Selected` entry or, for a node that is not in the
+    ///   selection, a `Frontier` entry: the schema that the analysis of the
+    ///   node registers, or the schema that is fetched for it.
+    pub fn set_local_nodes(&self, local_schemas: Vec<crate::LocalSchemaEntry>) {
+        // The schemas first: a relation that a lookup finds in `local` then
+        // always has its YAML columns.
+        for local_schema in &local_schemas {
+            self.register_local_schema(local_schema);
+        }
+
+        let no_longer_local: Vec<(CanonicalFqn, UniqueId)> = {
+            let mut local = self.local.write().expect("local lock poisoned");
+            let now_local: HashSet<&CanonicalFqn> = local_schemas
+                .iter()
+                .map(|local_schema| &local_schema.cfqn)
+                .collect();
+            let no_longer_local: Vec<_> = local
+                .iter()
+                .filter(|(cfqn, _)| !now_local.contains(cfqn))
+                .map(|(cfqn, unique_id)| (cfqn.clone(), unique_id.clone()))
+                .collect();
+            for (cfqn, _) in &no_longer_local {
+                local.remove_by_left(cfqn);
+            }
+            for local_schema in &local_schemas {
+                local.insert(local_schema.cfqn.clone(), local_schema.unique_id.clone());
+            }
+            no_longer_local
+        };
+
+        for (cfqn, unique_id) in &no_longer_local {
+            self.state
+                .cached_entries
+                .remove_sync(&LookupEntry::Local(cfqn.clone()));
+            // A node that is local when the store is made, and that is not in
+            // the selection, is in `local` only. Without a `Frontier` entry
+            // it is now a relation that the store does not know. A node that
+            // is local under another relation now needs no entry.
+            if !self.selected.contains_left(cfqn) && !self.is_local_node(unique_id) {
+                let _ = self
+                    .frontier
+                    .write()
+                    .expect("frontier lock poisoned")
+                    .insert_no_overwrite(cfqn.clone(), unique_id.clone());
+            }
+        }
+
+        // Last, so a reader of the log can resolve the entries. A local node
+        // also answers for the relation that the run defers it to.
+        for local_schema in local_schemas {
+            if let Some(deferred) = self.deferred_relation(&local_schema.unique_id) {
+                self.log(Change::Registered(deferred));
+            }
+            self.log(Change::Registered(local_schema.cfqn));
+        }
+        // A relation that has no schema until one is registered for it is not
+        // in the log: that registration logs it.
+        for (cfqn, unique_id) in no_longer_local {
+            for cfqn in [Some(cfqn), self.deferred_relation(&unique_id)]
+                .into_iter()
+                .flatten()
+            {
+                if self.exists(&cfqn) {
+                    self.log(Change::Registered(cfqn));
+                }
+            }
+        }
+    }
+
+    /// Retains a metadata lookup failure for this invocation only.
+    pub fn register_lookup_error(&self, cfqn: CanonicalFqn, message: String) {
+        self.lookup_errors
+            .write()
+            .expect("lookup errors lock poisoned")
+            .insert(cfqn.clone(), message.clone());
+        self.log(Change::LookupError(cfqn, message));
+    }
+
+    fn log(&self, change: Change) {
+        self.changes
+            .write()
+            .expect("changes lock poisoned")
+            .push(change);
+    }
+
+    /// Every entry and lookup error the store holds, as of `generation`.
+    fn all_changes(&self, generation: u64) -> SchemaChanges {
+        let mut seen = HashSet::new();
+        let mut registered = Vec::new();
+        self.state.cached_entries.iter_sync(|entry, _| {
+            let cfqn = match entry {
+                LookupEntry::Selected(unique_id) => self.selected.get_by_right(unique_id).cloned(),
+                LookupEntry::Frontier(cfqn)
+                | LookupEntry::Deferred(cfqn)
+                | LookupEntry::External(cfqn)
+                | LookupEntry::Local(cfqn) => Some(cfqn.clone()),
+            };
+            if let Some(cfqn) = cfqn
+                && seen.insert(cfqn.clone())
+            {
+                registered.push(cfqn);
+            }
+            true
+        });
+        // The deferred relation of a local node has no entry of its own: it
+        // is answered with the local entry of the node
+        // (`resolve_lookup_entry_by_cfqn`).
+        for (cfqn, unique_id) in self.deferred.read().expect("deferred lock poisoned").iter() {
+            if self.is_local_node(unique_id) && seen.insert(cfqn.clone()) {
+                registered.push(cfqn.clone());
+            }
+        }
+        let lookup_errors = self
+            .lookup_errors
+            .read()
+            .expect("lookup errors lock poisoned")
+            .iter()
+            .map(|(cfqn, message)| (cfqn.clone(), message.clone()))
+            .collect();
+        SchemaChanges {
+            generation,
+            registered,
+            lookup_errors,
+        }
+    }
+
     /// Finds the [`LookupEntry`] corresponding to a canonical FQN.
+    ///
+    /// `local` is first: the schema of a node with `schema_origin: local` is
+    /// its YAML columns for every node that reads it, also when the node is
+    /// in the selection and its SQL is analyzed.
     pub fn resolve_lookup_entry_by_cfqn(&self, cfqn: &CanonicalFqn) -> Option<LookupEntry> {
-        if let Some(unique_id) = self.selected.get_by_left(cfqn) {
-            Some(LookupEntry::Selected(unique_id.clone()))
-        } else if self.local.contains_left(cfqn) {
+        if self.is_local(cfqn) {
             Some(LookupEntry::Local(cfqn.clone()))
-        } else if self.frontier.contains_left(cfqn) {
+        } else if let Some(unique_id) = self.selected.get_by_left(cfqn) {
+            Some(LookupEntry::Selected(unique_id.clone()))
+        } else if self.is_frontier(cfqn) {
             Some(LookupEntry::Frontier(cfqn.clone()))
-        } else if self
+        } else if let Some(unique_id) = self
             .deferred
             .read()
             .expect("deferred lock poisoned")
             .get_by_left(cfqn)
-            .is_some()
         {
-            Some(LookupEntry::Deferred(cfqn.clone()))
+            // `cfqn` is the relation of a node in the environment that the
+            // run defers to, for example `prod.stg_orders`. The check of
+            // `local` at the top does not find it: `local` has the relation
+            // of the node in this environment, `dev.stg_orders`. The two
+            // relations are one node, so the node is looked up by its id. A
+            // local node declares the schema of both relations, so the entry
+            // is its local one.
+            match self.local_relation(unique_id) {
+                Some(local_cfqn) => Some(LookupEntry::Local(local_cfqn)),
+                None => Some(LookupEntry::Deferred(cfqn.clone())),
+            }
         } else if self.external.contains_sync(cfqn) {
             Some(LookupEntry::External(cfqn.clone()))
         } else {
@@ -466,12 +744,12 @@ impl SchemaStore {
 
     /// Finds the [`LookupEntry`] corresponding to a dbt `unique_id`.
     pub fn resolve_lookup_entry_by_unique_id(&self, unique_id: &str) -> Option<LookupEntry> {
-        if self.selected.contains_right(unique_id) {
+        if let Some(cfqn) = self.local_relation(unique_id) {
+            Some(LookupEntry::Local(cfqn))
+        } else if self.selected.contains_right(unique_id) {
             Some(LookupEntry::Selected(unique_id.to_string()))
-        } else if let Some(cfqn) = self.local.get_by_right(unique_id) {
-            Some(LookupEntry::Local(cfqn.clone()))
-        } else if let Some(cfqn) = self.frontier.get_by_right(unique_id) {
-            Some(LookupEntry::Frontier(cfqn.clone()))
+        } else if let Some(cfqn) = self.frontier_relation(unique_id) {
+            Some(LookupEntry::Frontier(cfqn))
         } else if self
             .deferred
             .read()
@@ -495,9 +773,16 @@ impl SchemaStore {
         let mut changed = false;
         for (cfqn, uid) in deferred {
             if !guard.contains_left(&cfqn) {
+                // A local node answers for its deferred relation with its
+                // YAML columns (`resolve_lookup_entry_by_cfqn`), so that
+                // relation has a schema from here on.
+                let is_local = self.is_local_node(&uid);
                 guard.insert(cfqn.clone(), uid);
-                let entry = LookupEntry::Deferred(cfqn);
-                self.state.try_register_entry(&entry);
+                let entry = LookupEntry::Deferred(cfqn.clone());
+                let cached = self.state.try_register_entry(&entry).is_some();
+                if is_local || cached {
+                    self.log(Change::Registered(cfqn));
+                }
                 changed = true;
             }
         }
@@ -515,23 +800,22 @@ impl SchemaStore {
 
         let get_interval = |uid: &String| refresh_intervals.get(uid).copied().flatten();
 
+        let frontier = self.frontier.read().expect("frontier lock poisoned");
         let entries_with_intervals: Vec<(LookupEntry, Option<Duration>)> = self
             .selected
             .iter()
             .map(|(_, uid)| (LookupEntry::Selected(uid.clone()), uid))
             .chain(
-                self.frontier
+                frontier
                     .iter()
                     .map(|(cfqn, uid)| (LookupEntry::Frontier(cfqn.clone()), uid)),
             )
-            .chain(
-                self.local
-                    .iter()
-                    .map(|(cfqn, uid)| (LookupEntry::Local(cfqn.clone()), uid)),
-            )
             .map(|(entry, uid)| (entry, get_interval(uid)))
             .collect();
+        drop(frontier);
 
+        // A local entry is not in the list. It is the YAML columns of its
+        // node, so it does not get old, and nothing would read it again.
         self.state.evict_stale_entries(&entries_with_intervals)
     }
 
@@ -542,7 +826,7 @@ impl SchemaStore {
         for (cfqn, _) in self.selected.iter() {
             f(cfqn);
         }
-        for (cfqn, _) in self.frontier.iter() {
+        for (cfqn, _) in self.frontier.read().expect("frontier lock poisoned").iter() {
             f(cfqn);
         }
         for (cfqn, _) in self.deferred.read().expect("deferred lock poisoned").iter() {
@@ -552,7 +836,7 @@ impl SchemaStore {
             f(cfqn);
             true
         });
-        for (cfqn, _) in self.local.iter() {
+        for (cfqn, _) in self.local.read().expect("local lock poisoned").iter() {
             f(cfqn);
         }
     }
@@ -597,6 +881,7 @@ impl SchemaStore {
             .state
             .cached_entries
             .upsert_sync(frontier_entry, wrapper);
+        self.log(Change::Registered(cfqn.clone()));
 
         Ok(())
     }
@@ -623,6 +908,14 @@ impl SchemaStore {
 
 #[async_trait::async_trait]
 impl SchemaStoreTrait for SchemaStore {
+    fn lookup_error(&self, cfqn: &CanonicalFqn) -> Option<String> {
+        self.lookup_errors
+            .read()
+            .expect("lookup errors lock poisoned")
+            .get(cfqn)
+            .cloned()
+    }
+
     fn exists(&self, cfqn: &CanonicalFqn) -> bool {
         let entry = self.resolve_lookup_entry_by_cfqn(cfqn);
         entry.as_ref().is_some_and(|entry| self.state.exists(entry))
@@ -633,6 +926,38 @@ impl SchemaStoreTrait for SchemaStore {
             self.state.exists_async(&entry).await
         } else {
             false
+        }
+    }
+
+    fn local_relation_of(&self, unique_id: &str) -> Option<CanonicalFqn> {
+        self.local_relation(unique_id)
+    }
+
+    fn schema_owner(&self, cfqn: &CanonicalFqn) -> Option<SchemaOwner> {
+        match self.resolve_lookup_entry_by_cfqn(cfqn)? {
+            LookupEntry::Selected(unique_id) => Some(SchemaOwner::Current(unique_id)),
+            LookupEntry::Local(cfqn) => self
+                .local
+                .read()
+                .expect("local lock poisoned")
+                .get_by_left(&cfqn)
+                .cloned()
+                .map(SchemaOwner::Current),
+            LookupEntry::Frontier(cfqn) => self
+                .frontier
+                .read()
+                .expect("frontier lock poisoned")
+                .get_by_left(&cfqn)
+                .cloned()
+                .map(SchemaOwner::Current),
+            LookupEntry::Deferred(cfqn) => self
+                .deferred
+                .read()
+                .expect("deferred lock poisoned")
+                .get_by_left(&cfqn)
+                .cloned()
+                .map(SchemaOwner::Deferred),
+            LookupEntry::External(_) => None,
         }
     }
 
@@ -683,12 +1008,32 @@ impl SchemaStoreTrait for SchemaStore {
         } else {
             LookupEntry::External(cfqn.clone())
         };
+        // The schema of a local node is its YAML columns, registered when the
+        // store is made. Nothing replaces it: not the result of the analysis
+        // of the node, and not a schema that is read from the warehouse.
+        //
+        // The rule is here and not at each caller, because the callers do not
+        // all know the node: a schema that is fetched for a relation is
+        // registered by its name only. The caller gets the schema that the
+        // relation has, as it does with `overwrite: false`, and nothing is
+        // logged as a change.
+        if matches!(entry, LookupEntry::Local(_))
+            && let Some(declared) = self.state.get_schema(&entry)
+        {
+            return Ok(declared);
+        }
         let result = self
             .state
             .register_schema(&entry, original_schema, schema, overwrite)?;
+        self.lookup_errors
+            .write()
+            .expect("lookup errors lock poisoned")
+            .remove(cfqn);
         if let LookupEntry::External(cfqn) = entry {
             let _ = self.external.insert_sync(cfqn);
         }
+        // Last, so a reader of the log can resolve the entry.
+        self.log(Change::Registered(cfqn.clone()));
         Ok(result)
     }
 
@@ -726,6 +1071,46 @@ impl SchemaStoreTrait for SchemaStore {
             }
         });
         tables.into_iter().collect()
+    }
+
+    /// Reads the generation before the entries, so a change made meanwhile
+    /// is at worst reported twice, never lost: each change is logged only
+    /// after it is visible.
+    fn changes_since(&self, generation: u64) -> SchemaChanges {
+        let (current, logged) = {
+            let log = self.changes.read().expect("changes lock poisoned");
+            let logged = (generation > 0).then(|| log.since(generation)).flatten();
+            (log.generation(), logged)
+        };
+        let Some(logged) = logged else {
+            return self.all_changes(current);
+        };
+        let mut seen = HashSet::new();
+        let mut registered = Vec::new();
+        let mut lookup_errors = Vec::new();
+        for change in logged {
+            match change {
+                Change::Registered(cfqn) => {
+                    if seen.insert(cfqn.clone()) {
+                        registered.push(cfqn);
+                    }
+                }
+                Change::LookupError(cfqn, message) => {
+                    // Only an error the store still holds: a later
+                    // registration clears it, and a later error replaces it.
+                    if self.lookup_error(&cfqn).as_ref() == Some(&message)
+                        && !lookup_errors.iter().any(|(seen, _)| seen == &cfqn)
+                    {
+                        lookup_errors.push((cfqn, message));
+                    }
+                }
+            }
+        }
+        SchemaChanges {
+            generation: current,
+            registered,
+            lookup_errors,
+        }
     }
 }
 
@@ -909,4 +1294,372 @@ pub fn read_cached_schema_from_parquet(
         SchemaEntry::from_sdf_arrow_schema(None, arrow_schema),
         timestamp,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::LocalSchemaEntry;
+    use arrow_schema::{DataType, Field};
+    use std::collections::HashSet;
+    use tempfile::TempDir;
+
+    fn schema(column: &str) -> SchemaRef {
+        Arc::new(Schema::new(vec![Field::new(column, DataType::Utf8, false)]))
+    }
+
+    fn cfqn(table: &str) -> CanonicalFqn {
+        CanonicalFqn::new(
+            &CanonicalIdentifier::new("db"),
+            &CanonicalIdentifier::new("s"),
+            &CanonicalIdentifier::new(table),
+        )
+    }
+
+    fn empty_store(dir: &TempDir) -> SchemaStore {
+        SchemaStore::new(
+            dir.path().to_path_buf(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            vec![],
+            HashMap::new(),
+        )
+    }
+
+    #[test]
+    fn changes_since_zero_lists_every_entry() {
+        let dir = TempDir::new().unwrap();
+        let local = cfqn("local_src");
+        let frontier = cfqn("frontier_src");
+        let external = cfqn("external_t");
+        let deferred = cfqn("deferred_t");
+        let frontier_ids = HashMap::from([(frontier.clone(), "source.pkg.frontier_src".into())]);
+        let deferred_ids = HashMap::from([(deferred.clone(), "model.pkg.deferred_t".into())]);
+
+        // A previous run leaves a frontier and a deferred entry in the remote epoch.
+        {
+            let previous = SchemaStore::new(
+                dir.path().to_path_buf(),
+                HashMap::new(),
+                frontier_ids.clone(),
+                HashMap::new(),
+                vec![],
+                HashMap::new(),
+            );
+            previous
+                .register_schema(&frontier, None, schema("f"), true)
+                .unwrap();
+            previous.set_deferred(deferred_ids.clone());
+            previous
+                .register_schema(&deferred, None, schema("d"), true)
+                .unwrap();
+            previous.save(dir.path()).unwrap();
+        }
+
+        let store = SchemaStore::new(
+            dir.path().to_path_buf(),
+            HashMap::new(),
+            frontier_ids,
+            HashMap::from([(local.clone(), "source.pkg.local_src".into())]),
+            vec![LocalSchemaEntry {
+                cfqn: local.clone(),
+                unique_id: "source.pkg.local_src".into(),
+                schema: schema("l"),
+            }],
+            HashMap::new(),
+        );
+        store
+            .register_schema(&external, None, schema("e"), true)
+            .unwrap();
+        store.set_deferred(deferred_ids);
+
+        let changes = store.changes_since(0);
+        let registered: HashSet<_> = changes.registered.iter().cloned().collect();
+        assert_eq!(
+            registered.len(),
+            changes.registered.len(),
+            "no duplicates: {:?}",
+            changes.registered
+        );
+        assert_eq!(
+            registered,
+            HashSet::from([local, frontier, external, deferred])
+        );
+        for cfqn in &changes.registered {
+            assert!(store.get_schema(cfqn).is_some(), "{cfqn}");
+        }
+        assert!(changes.lookup_errors.is_empty());
+    }
+
+    #[test]
+    fn changes_since_lists_only_later_registrations_and_errors() {
+        let dir = TempDir::new().unwrap();
+        let store = empty_store(&dir);
+        let (earlier, later, missing) = (cfqn("earlier"), cfqn("later"), cfqn("missing"));
+        store
+            .register_schema(&earlier, None, schema("a"), true)
+            .unwrap();
+
+        let generation = store.changes_since(0).generation;
+        store
+            .register_schema(&later, None, schema("b"), true)
+            .unwrap();
+        store.register_lookup_error(missing.clone(), "the pull failed".into());
+
+        let changes = store.changes_since(generation);
+        assert_eq!(changes.registered, vec![later.clone()]);
+        assert_eq!(
+            changes.lookup_errors,
+            vec![(missing.clone(), "the pull failed".to_string())]
+        );
+
+        let none = store.changes_since(changes.generation);
+        assert!(none.registered.is_empty(), "{:?}", none.registered);
+        assert!(none.lookup_errors.is_empty(), "{:?}", none.lookup_errors);
+        assert_eq!(none.generation, changes.generation);
+
+        // A new consumer gets the errors recorded so far, too.
+        let everything = store.changes_since(0);
+        assert_eq!(
+            everything.registered.iter().collect::<HashSet<_>>(),
+            HashSet::from([&earlier, &later])
+        );
+        assert_eq!(
+            everything.lookup_errors,
+            vec![(missing, "the pull failed".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_reader_behind_the_log_gets_everything() {
+        let dir = TempDir::new().unwrap();
+        let store = empty_store(&dir);
+        // Two past the cap, so the log has dropped generation 1 and its tail
+        // (at most the cap) is shorter than the full enumeration.
+        let count = CHANGE_LOG_CAP + 2;
+        for i in 0..count {
+            store
+                .register_schema(&cfqn(&format!("t{i}")), None, schema("c"), true)
+                .unwrap();
+        }
+        let changes = store.changes_since(1);
+        assert_eq!(changes.registered.len(), count);
+        assert_eq!(
+            changes.registered.iter().collect::<HashSet<_>>().len(),
+            count
+        );
+    }
+
+    /// A store with one local node, `model.pkg.stg_orders`, that declares the
+    /// column `declared`. `selected` says whether the node is in the
+    /// selection too.
+    fn store_with_a_local_node(dir: &TempDir, selected: bool) -> (SchemaStore, CanonicalFqn) {
+        let relation = cfqn("stg_orders");
+        let unique_id = "model.pkg.stg_orders";
+        let owner = HashMap::from([(relation.clone(), unique_id.to_string())]);
+        let store = SchemaStore::new(
+            dir.path().to_path_buf(),
+            if selected {
+                owner.clone()
+            } else {
+                HashMap::new()
+            },
+            HashMap::new(),
+            owner,
+            vec![LocalSchemaEntry {
+                cfqn: relation.clone(),
+                unique_id: unique_id.to_string(),
+                schema: schema("declared"),
+            }],
+            HashMap::new(),
+        );
+        (store, relation)
+    }
+
+    fn column_of(store: &SchemaStore, cfqn: &CanonicalFqn) -> String {
+        let entry = store.get_schema(cfqn).expect("the relation has a schema");
+        entry.inner().field(0).name().clone()
+    }
+
+    /// A local node that is in the selection is in `selected` and in `local`.
+    /// The lookup by relation and the lookup by node both give the local
+    /// entry, which is the YAML columns.
+    #[test]
+    fn a_local_node_in_the_selection_resolves_to_its_local_entry() {
+        let dir = TempDir::new().unwrap();
+        let (store, relation) = store_with_a_local_node(&dir, true);
+
+        assert_eq!(
+            store.resolve_lookup_entry_by_cfqn(&relation),
+            Some(LookupEntry::Local(relation.clone()))
+        );
+        assert_eq!(
+            store.resolve_lookup_entry_by_unique_id("model.pkg.stg_orders"),
+            Some(LookupEntry::Local(relation.clone()))
+        );
+        assert_eq!(column_of(&store, &relation), "declared");
+    }
+
+    /// The schema of a local node is its YAML columns. The result of its
+    /// analysis does not replace it, and neither does a schema that is read
+    /// from the warehouse: every caller registers through this function.
+    #[test]
+    fn a_registration_does_not_replace_the_schema_of_a_local_node() {
+        for selected in [true, false] {
+            for overwrite in [true, false] {
+                let dir = TempDir::new().unwrap();
+                let (store, relation) = store_with_a_local_node(&dir, selected);
+
+                let returned = store
+                    .register_schema(&relation, None, schema("inferred"), overwrite)
+                    .unwrap();
+
+                assert_eq!(returned.inner().field(0).name(), "declared");
+                assert_eq!(
+                    column_of(&store, &relation),
+                    "declared",
+                    "selected={selected} overwrite={overwrite}"
+                );
+            }
+        }
+    }
+
+    /// With `--defer`, a `ref()` to a node outside the selection names the
+    /// relation of the other environment. A local node answers for that
+    /// relation with its YAML columns. The relation is also a change: a
+    /// reader that follows the log must learn that it has a schema.
+    #[test]
+    fn the_deferred_relation_of_a_local_node_has_its_yaml_columns() {
+        let dir = TempDir::new().unwrap();
+        let (store, _) = store_with_a_local_node(&dir, false);
+        let deferred = cfqn("prod_stg_orders");
+        let generation = store.changes_since(0).generation;
+
+        store.set_deferred(HashMap::from([(
+            deferred.clone(),
+            "model.pkg.stg_orders".to_string(),
+        )]));
+
+        assert_eq!(column_of(&store, &deferred), "declared");
+        assert_eq!(
+            store.changes_since(generation).registered,
+            vec![deferred.clone()]
+        );
+        // A reader that starts from nothing lists it too.
+        assert!(store.changes_since(0).registered.contains(&deferred));
+    }
+
+    /// A store that is kept between compiles is given its local nodes again
+    /// (`set_local_nodes`). The relation that the run defers a local node to
+    /// follows the node: it has the YAML columns as they are now, and it is a
+    /// change. When the node is no longer local, the relation does not answer
+    /// with the YAML columns.
+    #[test]
+    fn the_deferred_relation_of_a_local_node_follows_set_local_nodes() {
+        let dir = TempDir::new().unwrap();
+        let (store, relation) = store_with_a_local_node(&dir, false);
+        let unique_id = "model.pkg.stg_orders";
+        let deferred = cfqn("prod_stg_orders");
+        store.set_deferred(HashMap::from([(deferred.clone(), unique_id.to_string())]));
+        let generation = store.changes_since(0).generation;
+
+        store.set_local_nodes(vec![LocalSchemaEntry {
+            cfqn: relation.clone(),
+            unique_id: unique_id.to_string(),
+            schema: schema("declared_now"),
+        }]);
+
+        assert_eq!(column_of(&store, &deferred), "declared_now");
+        let registered = store.changes_since(generation).registered;
+        assert!(registered.contains(&deferred), "{registered:?}");
+        assert!(registered.contains(&relation), "{registered:?}");
+
+        store.set_local_nodes(vec![]);
+
+        assert_eq!(
+            store.resolve_lookup_entry_by_cfqn(&deferred),
+            Some(LookupEntry::Deferred(deferred.clone()))
+        );
+        assert!(store.get_schema(&deferred).is_none());
+        assert!(store.get_schema(&relation).is_none());
+    }
+
+    /// The YAML columns of a local node are built again each time a store is
+    /// made, and they are never written to disk. So a node that stops being
+    /// local has no schema left over from the run in which it was local.
+    #[test]
+    fn the_schema_of_a_local_node_is_not_kept_on_disk() {
+        let dir = TempDir::new().unwrap();
+        let relation = {
+            let (store, relation) = store_with_a_local_node(&dir, true);
+            assert_eq!(column_of(&store, &relation), "declared");
+            store.save(dir.path()).unwrap();
+            relation
+        };
+
+        // The next run: the node sets no origin, and is outside the selection.
+        let next = SchemaStore::new(
+            dir.path().to_path_buf(),
+            HashMap::new(),
+            HashMap::from([(relation.clone(), "model.pkg.stg_orders".to_string())]),
+            HashMap::new(),
+            vec![],
+            HashMap::new(),
+        );
+        assert_eq!(
+            next.resolve_lookup_entry_by_cfqn(&relation),
+            Some(LookupEntry::Frontier(relation.clone()))
+        );
+        assert!(next.get_schema(&relation).is_none());
+    }
+
+    /// The other direction. An earlier run fetched the table of the node, and
+    /// the table of its relation in the environment that the run defers to,
+    /// and kept both on disk. Then the node is made local. Both relations are
+    /// answered with the YAML columns: `local` is before the frontier and
+    /// before the deferred relations, so a schema that was fetched earlier is
+    /// not read.
+    #[test]
+    fn a_fetched_schema_on_disk_does_not_answer_for_a_node_that_is_now_local() {
+        let dir = TempDir::new().unwrap();
+        let (relation, deferred) = (cfqn("stg_orders"), cfqn("prod_stg_orders"));
+        let unique_id = "model.pkg.stg_orders".to_string();
+        let owner = HashMap::from([(relation.clone(), unique_id.clone())]);
+        let deferred_owner = HashMap::from([(deferred.clone(), unique_id.clone())]);
+        {
+            let earlier = SchemaStore::new(
+                dir.path().to_path_buf(),
+                HashMap::new(),
+                owner.clone(),
+                HashMap::new(),
+                vec![],
+                HashMap::new(),
+            );
+            earlier.set_deferred(deferred_owner.clone());
+            for fetched in [&relation, &deferred] {
+                earlier
+                    .register_schema(fetched, None, schema("fetched"), true)
+                    .unwrap();
+            }
+            earlier.save(dir.path()).unwrap();
+        }
+
+        let store = SchemaStore::new(
+            dir.path().to_path_buf(),
+            HashMap::new(),
+            HashMap::new(),
+            owner,
+            vec![LocalSchemaEntry {
+                cfqn: relation.clone(),
+                unique_id,
+                schema: schema("declared"),
+            }],
+            HashMap::new(),
+        );
+        store.set_deferred(deferred_owner);
+
+        assert_eq!(column_of(&store, &relation), "declared");
+        assert_eq!(column_of(&store, &deferred), "declared");
+    }
 }

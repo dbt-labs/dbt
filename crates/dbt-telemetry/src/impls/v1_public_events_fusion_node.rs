@@ -1,9 +1,10 @@
 use crate::proto::v1::public::events::fusion::{
     node::{
-        MicrobatchBatchSize, MicrobatchEvaluated, NodeCacheDetail, NodeEvaluated,
-        NodeEvaluationDetail, NodeMaterialization, NodeOutcome, NodeProcessed, NodeSkipReason,
-        NodeSkipUpstreamDetail, NodeType, NodeWarningOutcome, SourceFreshnessDetail,
-        SourceFreshnessOutcome, TestEvaluationDetail, TestOutcome, node_evaluated, node_processed,
+        MicrobatchBatchSize, MicrobatchEvaluated, NodeAccess, NodeCacheDetail, NodeComputeMode,
+        NodeEvaluated, NodeEvaluationDetail, NodeLanguage, NodeMaterialization, NodeOutcome,
+        NodeProcessed, NodeSkipReason, NodeSkipUpstreamDetail, NodeStaticAnalysis, NodeType,
+        NodeWarningOutcome, SourceFreshnessDetail, SourceFreshnessOutcome, TestEvaluationDetail,
+        TestOutcome, node_evaluated, node_processed,
     },
     phase::ExecutionPhase,
 };
@@ -42,7 +43,7 @@ impl NodeType {
             Self::SemanticModel => "semantic_model",
             Self::Function => "function",
             Self::Check => "check",
-            Self::Plugin => "plugin",
+            Self::Experimental => "experimental",
         }
     }
 }
@@ -67,7 +68,56 @@ impl NodeType {
             Self::SemanticModel => "semantic model",
             Self::Function => "function",
             Self::Check => "check",
-            Self::Plugin => "plugin",
+            Self::Experimental => "experimental",
+        }
+    }
+}
+
+impl NodeComputeMode {
+    /// Lowercase name of the compute mode. Empty when unspecified.
+    pub const fn as_static_ref(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "",
+            Self::Remote => "remote",
+            Self::Local => "local",
+            Self::LakeCompute => "lake_compute",
+        }
+    }
+}
+
+impl NodeAccess {
+    /// Lowercase name of the access level. Empty when unspecified.
+    pub const fn as_static_ref(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "",
+            Self::Private => "private",
+            Self::Protected => "protected",
+            Self::Public => "public",
+        }
+    }
+}
+
+impl NodeLanguage {
+    /// Lowercase name of the language. Empty when unspecified.
+    pub const fn as_static_ref(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "",
+            Self::Sql => "sql",
+            Self::Python => "python",
+            Self::Javascript => "javascript",
+        }
+    }
+}
+
+impl NodeStaticAnalysis {
+    /// Lowercase name of the static analysis level. Empty when unspecified.
+    pub const fn as_static_ref(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "",
+            Self::Off => "off",
+            Self::Baseline => "baseline",
+            Self::Strict => "strict",
+            Self::Unsafe => "unsafe",
         }
     }
 }
@@ -355,6 +405,41 @@ impl From<node_evaluated::NodeOutcomeDetail> for node_processed::NodeOutcomeDeta
     }
 }
 
+/// Config of the node that a `NodeEvaluated` span starts with.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NodeEvaluatedConfig {
+    /// Group of the node.
+    pub group: Option<String>,
+    /// Adapter type the node runs on.
+    pub adapter: Option<String>,
+    /// Incremental strategy of a model.
+    pub incremental_strategy: Option<String>,
+    /// Strategy of a snapshot.
+    pub snapshot_strategy: Option<String>,
+    /// Language the node's code is written in.
+    pub language: Option<NodeLanguage>,
+    /// Whether a model's contract is enforced.
+    pub contract_enforced: Option<bool>,
+    /// Access level of a model or function.
+    pub access: Option<NodeAccess>,
+    /// Whether a model is versioned.
+    pub versioned: Option<bool>,
+    /// Table format of a model.
+    pub table_format: Option<String>,
+    /// Catalog a model is written to.
+    pub catalog_name: Option<String>,
+    /// Static analysis level the node runs with.
+    pub static_analysis: Option<NodeStaticAnalysis>,
+    /// Whether a data test stores its failing rows.
+    pub store_failures: Option<bool>,
+    /// Whether a model has a model-level or column-level constraint.
+    pub has_constraints: Option<bool>,
+    /// Whether the node refs a public model of an upstream project.
+    pub has_cross_project_ref: Option<bool>,
+    /// Whether the node depends on a node that `--defer` resolved from the state manifest.
+    pub has_deferred_ref: Option<bool>,
+}
+
 impl NodeEvaluated {
     /// Creates a new `NodeEvaluated` event indicating start of a node processing.
     ///
@@ -375,6 +460,7 @@ impl NodeEvaluated {
     /// * `defined_at_line` - The line number in the file where the test is defined, if applicable.
     /// * `defined_at_column` - The column number in the file where the test is defined, if applicable.
     /// * `node_checksum` - The checksum of the node's contents
+    /// * `config` - Config of the node.
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         unique_id: String,
@@ -390,7 +476,25 @@ impl NodeEvaluated {
         defined_at_line: Option<u32>,
         defined_at_column: Option<u32>,
         node_checksum: String,
+        config: NodeEvaluatedConfig,
     ) -> Self {
+        let NodeEvaluatedConfig {
+            group,
+            adapter,
+            incremental_strategy,
+            snapshot_strategy,
+            language,
+            contract_enforced,
+            access,
+            versioned,
+            table_format,
+            catalog_name,
+            static_analysis,
+            store_failures,
+            has_constraints,
+            has_cross_project_ref,
+            has_deferred_ref,
+        } = config;
         Self::new(
             unique_id,
             name,
@@ -415,6 +519,23 @@ impl NodeEvaluated {
             None, // idle_time_ms
             None, // state_decision_id
             None, // adapter_response
+            None, // compute_mode
+            None, // catalog_type
+            group,
+            adapter,
+            incremental_strategy,
+            snapshot_strategy,
+            language,
+            contract_enforced,
+            access,
+            versioned,
+            table_format,
+            catalog_name,
+            static_analysis,
+            store_failures,
+            has_constraints,
+            has_cross_project_ref,
+            has_deferred_ref,
             None, // node_outcome_detail
         )
     }
@@ -535,8 +656,19 @@ impl NodeProcessed {
             None, // node_index assigned by the span builder at start of processing
             None, // node_count_total assigned by the span builder at start of processing
             None, // adapter
-            None, // plugin_type
+            None, // experimental_type
             None, // adapter_response
+            None, // compute_mode
+            None, // catalog_type
+            None, // incremental_strategy
+            None, // snapshot_strategy
+            None, // language
+            None, // contract_enforced
+            None, // access
+            None, // versioned
+            None, // table_format
+            None, // catalog_name
+            None, // on_default_adapter
             None, // node_outcome_detail
         )
     }

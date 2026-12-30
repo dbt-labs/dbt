@@ -1,5 +1,6 @@
 //! Drivers are loaded from `<prefix>/lib/dbt/` by the executable in `<prefix>/bin/`.
 
+use adbc_core::options::AdbcVersion;
 use dbt_adbc::{Backend, LoadStrategy, driver};
 use std::{
     env, fs,
@@ -29,9 +30,19 @@ fn bridge_child() {
 #[test]
 #[ignore = "spawned by installed_driver_is_preferred_over_cdn_cache"]
 fn installed_child() {
-    driver::Builder::new(Backend::Postgres, LoadStrategy::CdnCache)
-        .try_load()
-        .unwrap();
+    let load = || {
+        driver::AdbcDriver::try_load_dynamic(
+            Backend::Postgres,
+            AdbcVersion::default(),
+            LoadStrategy::CdnCache,
+        )
+        .unwrap()
+        .origin
+    };
+    let first = load();
+    assert!(matches!(first, driver::DriverOrigin::LibraryName));
+    let second = load();
+    assert!(matches!(second, driver::DriverOrigin::AlreadyLoaded));
 }
 
 #[test]

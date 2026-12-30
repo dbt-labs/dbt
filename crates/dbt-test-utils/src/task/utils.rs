@@ -19,7 +19,8 @@ use std::{
     sync::Arc,
 };
 
-use regex::Regex;
+use itertools::Itertools as _;
+use regex::{Captures, Regex};
 use std::sync::LazyLock;
 
 use dbt_common::{
@@ -29,6 +30,11 @@ use dbt_common::{
     tokiofs, unexpected_err,
 };
 use dbt_features::feature_stack::FeatureStack;
+use dbt_telemetry::{CallTrace, LogMessage};
+use dbt_tracing::{
+    LogRecordInfo, SeverityNumber, SpanStartInfo, data_provider::DataProvider,
+    layer::TelemetryMiddleware,
+};
 
 // Pre-compiled regex patterns for optimal performance
 static SCHEMA_PATTERN: LazyLock<Regex> =
@@ -89,6 +95,9 @@ static REPLAY_PATH_PATTERN: LazyLock<Regex> =
 // Matches the platform-specific text `std::io::Error`'s `Display` embeds
 static OS_ERROR_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[A-Za-z][A-Za-z0-9 .,'/-]*\(os error \d+\)").unwrap());
+// Matches the schemas that a Databricks "not found" error lists
+static DATABRICKS_SEARCH_PATH_PATTERN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"Search path: \[([^\]\n]*)\]\.").unwrap());
 
 /// Copies a directory and its contents, excluding .gitignored files.
 pub fn copy_dir_non_ignored(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> FsResult<()> {
@@ -149,8 +158,7 @@ pub fn redirect_buffer_to_stdin(buffer_content: &str) -> TestResult<File> {
     use std::io::{Seek, Write};
     use std::os::windows::io::AsRawHandle;
 
-    use winapi::um::processenv::SetStdHandle;
-    use winapi::um::winbase::STD_INPUT_HANDLE;
+    use windows_sys::Win32::System::Console::{STD_INPUT_HANDLE, SetStdHandle};
 
     // Create a temporary file and write the buffer content to it
     let mut temp_file = tempfile::tempfile()?;
@@ -353,6 +361,20 @@ pub fn normalize_os_error_messages(output: String) -> String {
         .to_string()
 }
 
+/// Sorts the schemas in the `Search path: [...]` line of a Databricks error.
+///
+/// The server decides the order, and it has changed the order without a change in dbt.
+pub fn normalize_databricks_search_path(output: String) -> String {
+    DATABRICKS_SEARCH_PATH_PATTERN
+        .replace_all(&output, |caps: &Captures<'_>| {
+            format!(
+                "Search path: [{}].",
+                caps[1].split(", ").sorted().join(", ")
+            )
+        })
+        .to_string()
+}
+
 /// Strips the full test name of the crate name and returns the test name.
 pub fn strip_full_test_name(full_test_name: &str) -> String {
     full_test_name
@@ -418,6 +440,45 @@ where
     )
 }
 
+/// Drops telemetry that tests cannot pin, before any consumer sees it. The
+/// data layer gives children of a dropped span the nearest kept ancestor as
+/// parent.
+struct NoiseFilter;
+
+impl TelemetryMiddleware for NoiseFilter {
+    fn on_span_start(
+        &self,
+        span: SpanStartInfo,
+        _data_provider: &mut DataProvider<'_>,
+    ) -> Option<SpanStartInfo> {
+        // The name, file and line of a CallTrace come from the instrumented fn,
+        // so a rename or move of that fn would change the goldens.
+        if span.attributes.is::<CallTrace>() {
+            return None;
+        }
+        Some(span)
+    }
+
+    fn on_log_record(
+        &self,
+        record: LogRecordInfo,
+        _data_provider: &mut DataProvider<'_>,
+    ) -> Option<LogRecordInfo> {
+        // The ADBC driver's debug line carries its version, so every driver bump would change
+        // the goldens. A DuckDB found on the system skips the line altogether.
+        let driver_resolved = record.severity_number == SeverityNumber::Debug
+            && record
+                .attributes
+                .downcast_ref::<LogMessage>()
+                .is_some_and(|log| log.code.is_none())
+            && record.body.contains(" driver resolved: ");
+        if driver_resolved {
+            return None;
+        }
+        Some(record)
+    }
+}
+
 // Util function to execute fusion commands in tests from an already-parsed
 // `Cli`. This is everything `exec_fs` does *after* argv parsing; `exec_fs`
 // delegates to it. It exists so callers whose argv does not parse into the
@@ -455,15 +516,17 @@ where
         .with_warn_error_options(warn_error_options.as_ref().cloned().unwrap_or_default())
         .with_skip_fusion_only_upgrades(cli.common_args.skip_fusion_only_upgrades())
         .with_quiet(cli.common_args.get_quiet())
+        .with_usage_stats_consumer(vortex_events::run_model_consumer)
         .build();
     let tracing_config_provider = trace_config.create_config_provider();
-    let (middlewares, consumer_layers, mut shutdown_items) =
+    let (mut middlewares, consumer_layers, mut shutdown_items) =
         match trace_config.build_layers(Arc::clone(&tracing_config_provider)) {
             Ok(layers) => layers.into_parts(),
             Err(err) => {
                 return Box::pin(async move { Err(err) });
             }
         };
+    middlewares.push(Box::new(NoiseFilter));
 
     tracing_handle.with_tracing_consumer(middlewares, consumer_layers);
 
@@ -590,7 +653,7 @@ impl Drop for FdRedirectionGuard {
         }
         #[cfg(target_os = "windows")]
         unsafe {
-            use winapi::um::processenv::SetStdHandle;
+            use windows_sys::Win32::System::Console::SetStdHandle;
 
             // Restore the original stdout
             SetStdHandle(self.target_fd as _, self.original_fd as _);
@@ -603,10 +666,10 @@ impl Drop for FdRedirectionGuard {
 /// stdout on drop.
 fn with_redirected_stdout(file: File) -> FdRedirectionGuard {
     use std::os::windows::io::AsRawHandle as _;
-    use winapi::um::processenv::SetStdHandle;
-    use winapi::um::winbase::STD_OUTPUT_HANDLE;
+    use windows_sys::Win32::System::Console::{STD_OUTPUT_HANDLE, SetStdHandle};
 
-    let original_fd = unsafe { winapi::um::processenv::GetStdHandle(STD_OUTPUT_HANDLE) as usize };
+    let original_fd =
+        unsafe { windows_sys::Win32::System::Console::GetStdHandle(STD_OUTPUT_HANDLE) as usize };
 
     let raw_handle = file.as_raw_handle();
 
@@ -627,10 +690,10 @@ fn with_redirected_stdout(file: File) -> FdRedirectionGuard {
 /// stderr on drop.
 fn with_redirected_stderr(file: File) -> FdRedirectionGuard {
     use std::os::windows::io::AsRawHandle as _;
-    use winapi::um::processenv::SetStdHandle;
-    use winapi::um::winbase::STD_ERROR_HANDLE;
+    use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, SetStdHandle};
 
-    let original_fd = unsafe { winapi::um::processenv::GetStdHandle(STD_ERROR_HANDLE) as usize };
+    let original_fd =
+        unsafe { windows_sys::Win32::System::Console::GetStdHandle(STD_ERROR_HANDLE) as usize };
 
     let raw_handle = file.as_raw_handle();
 

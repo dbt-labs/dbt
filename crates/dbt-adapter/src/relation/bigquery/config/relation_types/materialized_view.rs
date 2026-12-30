@@ -1,5 +1,4 @@
 use crate::AdapterType;
-use crate::errors::{AdapterError, AdapterErrorKind, AdapterResult};
 use crate::relation::bigquery::config::components;
 use crate::relation::config_v2::ComponentConfigChange;
 use crate::relation::config_v2::{
@@ -7,6 +6,7 @@ use crate::relation::config_v2::{
 };
 use arrow_schema::Schema;
 use chrono::DateTime;
+use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind, AdapterResult};
 use dbt_schemas::schemas::manifest::{
     BigqueryPartitionConfig, BigqueryPartitionConfigInner, Range, RangeConfig, TimeConfig,
 };

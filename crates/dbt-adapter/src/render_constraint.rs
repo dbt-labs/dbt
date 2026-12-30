@@ -138,6 +138,7 @@ pub fn render_model_constraint(
             ConstraintType::PrimaryKey | ConstraintType::ForeignKey => {
                 Some(format!("{rendered} not enforced"))
             }
+            ConstraintType::Custom => Some(rendered),
             _ => None,
         },
         _ => Some(rendered),
@@ -181,7 +182,7 @@ pub fn render_column_constraint(
                         Some(format!("{} not enforced", r.trim()))
                     }
                     // BigQuery enforces NOT NULL (equivalent to mode: REQUIRED on the column).
-                    ConstraintType::NotNull => Some(r.trim().to_string()),
+                    ConstraintType::NotNull | ConstraintType::Custom => Some(r.trim().to_string()),
                     // BigQuery does not support column-level CHECK or UNIQUE constraints.
                     _ => None,
                 }
@@ -230,6 +231,19 @@ mod tests {
         assert_eq!(
             render_model_constraint(AdapterType::ClickHouse, foreign_key).unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn bigquery_model_constraint_renders_custom() {
+        let custom = ModelConstraint {
+            type_: ConstraintType::Custom,
+            expression: Some("primary key (id) not enforced".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            render_model_constraint(AdapterType::Bigquery, custom).unwrap(),
+            Some("primary key (id) not enforced".to_string())
         );
     }
 

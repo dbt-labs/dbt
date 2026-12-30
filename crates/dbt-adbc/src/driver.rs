@@ -20,7 +20,11 @@ use std::{
 };
 
 #[cfg(debug_assertions)]
-use {crate::env_var::env_var_bool, std::io::ErrorKind, std::process::Command};
+use {
+    crate::env_var::env_var_bool,
+    std::io::{self, ErrorKind},
+    std::process::Command,
+};
 
 mod builder;
 pub use builder::*;
@@ -84,6 +88,10 @@ pub enum Backend {
     ClickHouse,
     /// Exasol driver implementation (ADBC).
     Exasol,
+    /// Trino driver implementation (ADBC).
+    Trino,
+    /// MotherDuck driver implementation (ADBC).
+    MotherDuck,
     /// Generic ADBC driver implementation.
     ///
     /// This variant is fully dynamic and experimental. Features might not work reliably and fail
@@ -116,6 +124,8 @@ impl fmt::Display for Backend {
             Backend::Athena => write!(f, "Athena"),
             Backend::ClickHouse => write!(f, "ClickHouse"),
             Backend::Exasol => write!(f, "Exasol"),
+            Backend::Trino => write!(f, "Trino"),
+            Backend::MotherDuck => write!(f, "MotherDuck"),
             Backend::Generic { library_name, .. } => write!(f, "Generic({library_name})"),
         }
     }
@@ -137,6 +147,8 @@ impl Backend {
             Backend::Athena => Some("adbc_driver_athena"),
             Backend::ClickHouse => Some("adbc_clickhouse"),
             Backend::Exasol => Some("adbc_driver_exasol"),
+            Backend::Trino => Some("adbc_driver_trino"),
+            Backend::MotherDuck => Some("adbc_driver_motherduck"),
             Backend::Generic { library_name, .. } => Some(library_name),
         }
     }
@@ -146,6 +158,7 @@ impl Backend {
             Backend::Snowflake => Some(b"SnowflakeDriverInit"),
             Backend::DuckDB | Backend::DuckDBExtended => Some(b"duckdb_adbc_init"),
             Backend::LakeCompute => Some(b"AdbcDriverDbtInit"),
+            Backend::Trino => Some(b"AdbcDriverTrinoInit"),
             Backend::Generic {
                 library_name: _,
                 entrypoint,
@@ -211,7 +224,16 @@ impl<'a> fmt::Display for DriverFilenameDisplay<'a> {
 /// is unset.
 #[cfg(debug_assertions)]
 fn rebuild_drivers(dir: &PathBuf) -> Result<()> {
-    let needs_rebuild = match Command::new("make").arg("-C").arg(dir).arg("-q").status() {
+    // `-C` makes `make` print "Entering directory" lines, and the recipes echo
+    // their commands. Keep `dbt`'s output (which tests compare against goldies)
+    // free of them: only a failed build prints anything, to stderr.
+    let needs_rebuild = match Command::new("make")
+        .arg("--no-print-directory")
+        .arg("-C")
+        .arg(dir)
+        .arg("-q")
+        .status()
+    {
         Ok(s) => s.code() == Some(1),
         Err(e) if e.kind() == ErrorKind::NotFound => {
             eprintln!("`make` not found, skipping rebuild");
@@ -227,8 +249,11 @@ fn rebuild_drivers(dir: &PathBuf) -> Result<()> {
 
     if needs_rebuild {
         let status = Command::new("make")
+            .arg("--silent")
+            .arg("--no-print-directory")
             .arg("-C")
             .arg(dir)
+            .stdout(io::stderr())
             .status()
             .expect("failed to spawn `make`");
 
@@ -291,11 +316,18 @@ fn find_bundled_drivers_cache_dir() -> Option<PathBuf> {
 static BUNDLED_DRIVERS_CACHE_DIR: LazyLock<Option<PathBuf>> =
     LazyLock::new(find_bundled_drivers_cache_dir);
 
+/// The read-only cache directory next to the executable, e.g. `<prefix>/drivers/` for
+/// `<prefix>/bin/dbt`, if there is one. It is laid out as the OS cache directory is.
+pub fn bundled_cache_dir() -> Option<&'static Path> {
+    BUNDLED_DRIVERS_CACHE_DIR.as_deref()
+}
+
 /// Climb up the directory tree and returns the first lib/dbt/ directory found.
 ///
 /// This is the `~/.local/lib/dbt/` layout adopted by the installer that bundles
 /// drivers with the dbt distribution. We assume that the dbt/ subdir exists and
 /// let loading fail in case it doesn't.
+#[cold]
 fn find_adbc_libs_directory() -> Option<PathBuf> {
     // No. of dirs to walk is chosen for `dbt` to operate when the invoked dbt project is:
     // * a subdir of the fusion root but not past the crate level
@@ -350,6 +382,7 @@ pub fn set_libs_directory(dir: Option<PathBuf>) {
     );
 }
 
+#[inline]
 fn adbc_libs_directory() -> Option<&'static PathBuf> {
     ADBC_LIBS_DIRECTORY
         .get_or_init(find_adbc_libs_directory)
@@ -366,14 +399,26 @@ fn has_installed_driver(dir: &Path, backend: Backend) -> bool {
         })
 }
 
+pub enum DriverOrigin {
+    /// Loaded earlier in this process (`LOADED_ADBC_DRIVERS`).
+    AlreadyLoaded,
+    /// Downloaded from the CDN by this load.
+    Downloaded,
+    /// Found in a CDN cache directory, downloaded or bundled before.
+    CdnCache,
+    /// Found by library name (System, Bundled, bridge).
+    LibraryName,
+}
+
 /// All loaded ADBC drivers are cached in `LOADED_ADBC_DRIVERS`, no matter the loading strategy used.
 static LOADED_ADBC_DRIVERS: LazyLock<
     parking_lot::RwLock<HashMap<AdbcDriverKey, Result<ManagedAdbcDriver>>>,
 > = LazyLock::new(|| parking_lot::RwLock::new(HashMap::new()));
 
-pub(crate) struct AdbcDriver {
+pub struct AdbcDriver {
     backend: Backend,
-    driver: ManagedAdbcDriver,
+    pub origin: DriverOrigin,
+    managed_driver: ManagedAdbcDriver,
 }
 
 impl AdbcDriver {
@@ -392,40 +437,57 @@ impl AdbcDriver {
             load_strategy = LoadStrategy::System(None);
         }
         Self::try_load_driver(backend, adbc_version, load_strategy)
-            .map(|driver| Self { backend, driver })
     }
 
     fn try_load_driver(
         backend: Backend,
         adbc_version: AdbcVersion,
         load_strategy: LoadStrategy,
-    ) -> Result<ManagedAdbcDriver> {
+    ) -> Result<AdbcDriver> {
         let key = AdbcDriverKey {
             backend,
             adbc_version,
             load_strategy: mem::discriminant(&load_strategy),
         };
         let cache = LOADED_ADBC_DRIVERS.upgradable_read();
-        if let Some(driver) = cache.get(&key) {
-            return driver.clone();
+        if let Some(managed_driver) = cache.get(&key) {
+            let managed_driver = managed_driver.clone()?;
+            return Ok(AdbcDriver {
+                backend,
+                origin: DriverOrigin::AlreadyLoaded,
+                managed_driver,
+            });
         }
         // Upgrade the lock for writes before the driver is loaded. This also prevents
         // multiple threads from calling non-thread-safe OS functions used to load the driver.
         let mut cache = RwLockUpgradableReadGuard::upgrade(cache);
         // check again after exclusive lock
-        if let Some(driver) = cache.get(&key) {
-            return driver.clone();
+        if let Some(managed_driver) = cache.get(&key) {
+            let managed_driver = managed_driver.clone()?;
+            return Ok(AdbcDriver {
+                backend,
+                origin: DriverOrigin::AlreadyLoaded,
+                managed_driver,
+            });
         }
-        let driver = Self::try_load_driver_internal(backend, adbc_version, load_strategy);
-        cache.insert(key, driver.clone());
-        driver
+        match Self::try_load_driver_internal(backend, adbc_version, load_strategy) {
+            Ok(driver) => {
+                let managed_driver = driver.managed_driver.clone();
+                cache.insert(key, Ok(managed_driver));
+                Ok(driver)
+            }
+            Err(err) => {
+                cache.insert(key, Err(err.clone()));
+                Err(err)
+            }
+        }
     }
 
     fn try_load_driver_internal(
         backend: Backend,
         adbc_version: AdbcVersion,
         load_strategy: LoadStrategy,
-    ) -> Result<ManagedAdbcDriver> {
+    ) -> Result<AdbcDriver> {
         use Backend::*;
         use LoadStrategy::*;
         let final_strategy = match (load_strategy, backend) {
@@ -439,7 +501,7 @@ impl AdbcDriver {
             (
                 load_strategy @ (CdnCache | SystemThenCdnCache),
                 Snowflake | BigQuery | Postgres | Databricks | Redshift | Spark | DuckDB
-                | DuckDBExtended | LakeCompute | Salesforce | SQLServer | ClickHouse,
+                | DuckDBExtended | LakeCompute | Salesforce | SQLServer | ClickHouse | MotherDuck,
             ) => {
                 #[cfg(debug_assertions)]
                 {
@@ -466,7 +528,7 @@ impl AdbcDriver {
                 }
             }
             // CDN strategy for non-CDN drivers: just fall back to the system strategy.
-            (CdnCache | SystemThenCdnCache | Bridge, Athena | Exasol) => System(None),
+            (CdnCache | SystemThenCdnCache | Bridge, Athena | Exasol | Trino) => System(None),
             // Generic drivers can only be loaded from a file, so fallback to the System strategy.
             (CdnCache | SystemThenCdnCache | Bridge, Generic { library_name, .. }) => {
                 System(Some(library_name.to_string()))
@@ -479,7 +541,7 @@ impl AdbcDriver {
             (
                 load_strategy @ Bridge,
                 Snowflake | BigQuery | Postgres | Databricks | Redshift | Spark | DuckDB
-                | DuckDBExtended | LakeCompute | Salesforce | SQLServer | ClickHouse,
+                | DuckDBExtended | LakeCompute | Salesforce | SQLServer | ClickHouse | MotherDuck,
             ) => load_strategy,
         };
 
@@ -531,7 +593,7 @@ Second error:\n\
         name: &str,
         load_flags: u32,
         adbc_version: AdbcVersion,
-    ) -> Result<ManagedAdbcDriver> {
+    ) -> Result<AdbcDriver> {
         let entrypoint = backend.adbc_driver_entrypoint();
         let mut additional_search_paths: Vec<PathBuf> = Vec::new();
         // Climb up the directory tree and choose the first lib/dbt/ directory we can
@@ -546,21 +608,26 @@ Second error:\n\
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         additional_search_paths.push(PathBuf::from("/opt/homebrew/lib"));
 
-        ManagedAdbcDriver::load_from_name(
+        let managed_driver = ManagedAdbcDriver::load_from_name(
             backend,
             name,
             entrypoint,
             adbc_version,
             load_flags,
             Some(additional_search_paths),
-        )
+        )?;
+        Ok(AdbcDriver {
+            backend,
+            origin: DriverOrigin::LibraryName,
+            managed_driver,
+        })
     }
 
     /// Load the driver using the [LoadStrategy::CdnCache] strategy.
     fn try_load_driver_through_cdn_cache(
         backend: Backend,
         adbc_version: AdbcVersion,
-    ) -> Result<ManagedAdbcDriver> {
+    ) -> Result<AdbcDriver> {
         // OS cache directory. The only cache directory drivers are ever installed to.
         static OS_CACHE_DIR: LazyLock<Option<PathBuf>> = LazyLock::new(dirs::cache_dir);
         // Cache directories searched, in order, by [LoadStrategy::CdnCache].
@@ -583,8 +650,12 @@ Second error:\n\
 
         let cache_dirs = DRIVER_CACHE_DIRS.iter().filter_map(|dir| dir.as_deref());
         for cache_dir in cache_dirs {
-            if let Ok(driver) = load_from_cache_dir(cache_dir) {
-                return Ok(driver);
+            if let Ok(managed_driver) = load_from_cache_dir(cache_dir) {
+                return Ok(AdbcDriver {
+                    backend,
+                    origin: DriverOrigin::CdnCache,
+                    managed_driver,
+                });
             }
         }
 
@@ -595,14 +666,19 @@ Second error:\n\
         let http_agent = build_http_agent();
         install::install_driver_internal(&http_agent, backend_name, triplet, Some(os_cache_dir))
             .map_err(|e| Error::with_message_and_status(e.to_string(), Status::IO))?;
-        load_from_cache_dir(os_cache_dir)
+        let managed_driver = load_from_cache_dir(os_cache_dir)?;
+        Ok(AdbcDriver {
+            backend,
+            origin: DriverOrigin::Downloaded,
+            managed_driver,
+        })
     }
 
     /// Load the driver virtually using the [LoadStrategy::Remote] strategy.
     fn prepare_for_bridge_driver(
         backend: Backend,
         adbc_version: AdbcVersion,
-    ) -> Result<ManagedAdbcDriver> {
+    ) -> Result<AdbcDriver> {
         let mut additional_search_paths: Vec<PathBuf> = Vec::new();
         if let Some(libs_dir) = adbc_libs_directory() {
             additional_search_paths.push(libs_dir.clone());
@@ -610,14 +686,19 @@ Second error:\n\
                 | LOAD_FLAG_SEARCH_USER
                 | LOAD_FLAG_SEARCH_SYSTEM
                 | LOAD_FLAG_ALLOW_RELATIVE_PATHS;
-            return ManagedAdbcDriver::load_from_name(
+            let managed_driver = ManagedAdbcDriver::load_from_name(
                 backend,
                 "adbc_driver_bridge",
                 None, // entrypoint
                 adbc_version,
                 load_flags,
                 Some(additional_search_paths),
-            );
+            )?;
+            return Ok(AdbcDriver {
+                backend,
+                origin: DriverOrigin::LibraryName,
+                managed_driver,
+            });
         }
 
         Err(Error::with_message_and_status(
@@ -632,7 +713,7 @@ be found."
 
 impl Driver for AdbcDriver {
     fn new_database(&mut self) -> Result<Box<dyn Database>> {
-        let managed_database = self.driver.new_database()?;
+        let managed_database = self.managed_driver.new_database()?;
         let database = AdbcDatabase::new(self.backend, managed_database);
         Ok(Box::new(database))
     }
@@ -641,7 +722,7 @@ impl Driver for AdbcDriver {
         &mut self,
         opts: Vec<(OptionDatabase, OptionValue)>,
     ) -> Result<Box<dyn Database>> {
-        let managed_database = self.driver.new_database_with_opts(opts)?;
+        let managed_database = self.managed_driver.new_database_with_opts(opts)?;
         let database = AdbcDatabase::new(self.backend, managed_database);
         Ok(Box::new(database))
     }
@@ -691,6 +772,11 @@ mod tests {
             Backend::ClickHouse.adbc_library_name(),
             Some("adbc_clickhouse")
         );
+        assert_eq!(
+            Backend::MotherDuck.adbc_library_name(),
+            Some("adbc_driver_motherduck")
+        );
+        assert_eq!(Backend::MotherDuck.to_string(), "MotherDuck");
         assert_eq!(generic.adbc_library_name(), Some("adbc_driver_sqlite"));
     }
 
@@ -714,6 +800,7 @@ mod tests {
             Some(&b"duckdb_adbc_init"[..])
         );
         assert_eq!(Backend::Postgres.adbc_driver_entrypoint(), None);
+        assert_eq!(Backend::MotherDuck.adbc_driver_entrypoint(), None);
         assert_eq!(
             generic.adbc_driver_entrypoint(),
             Some(&b"SqliteDriverInit"[..])

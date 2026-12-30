@@ -20,6 +20,7 @@ doctest = false
 base64 = { workspace = true }
 dbt-fusion-workspace-hack = { version = "0.1" }
 dbt-schemas = { workspace = true }
+dbt-schemas-core = { workspace = true }
 dbt-yaml = { workspace = true }
 dirs = { workspace = true }
 open = { workspace = true }

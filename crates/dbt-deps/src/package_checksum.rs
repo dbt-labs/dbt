@@ -6,7 +6,7 @@ use dbt_jinja_utils::{
     phases::load::LoadContext,
     serde::{into_typed_with_jinja, value_from_file_async},
 };
-use dbt_schemas::schemas::packages::DbtPackageEntry;
+use dbt_schemas_core::packages::DbtPackageEntry;
 use serde_json::{Map, Value};
 use sha1::Digest;
 

@@ -82,3 +82,13 @@ pub static SPECIAL_NON_RESERVED_KEYWORDS: &[&str] = &[
 
 // These keywords produce unexpected (but non-error) results in the SELECT <KEYWORD> context
 pub static SPECIAL_NON_RESERVED_KEYWORDS2: &[&str] = &["FALSE", "MINUS", "NULL", "TRUE", "USER"];
+
+/// Keywords that can be a bare function name, but not a bare column name.
+///
+/// Empty: this dialect does not have this keyword category.
+pub static FUNC_NAME_KEYWORDS: &[&str] = &[];
+
+/// Keywords that can be a bare type name, but not a bare column name.
+///
+/// Empty: this dialect does not have this keyword category.
+pub static TYPE_NAME_KEYWORDS: &[&str] = &[];

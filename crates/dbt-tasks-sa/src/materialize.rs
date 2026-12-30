@@ -34,7 +34,6 @@ use chrono::DateTime;
 use dbt_adapter::Adapter;
 use dbt_adapter::LATEST_VERSION_POINTER_SUFFIX;
 use dbt_adapter::adapter::NodeOverride;
-use dbt_adapter::connection::drop_thread_local_connection;
 use dbt_adapter::relation::{RelationObject, do_create_relation};
 use dbt_adapter::response::AdapterResponse;
 use dbt_adapter::stmt_splitter::StmtSplitter;
@@ -61,6 +60,7 @@ use dbt_yaml::Verbatim;
 use minijinja::Value;
 use minijinja::constants::TARGET_UNIQUE_ID;
 use minijinja::listener::RenderingEventListener;
+use minijinja::value::OverlayMap;
 use serde_json::value::RawValue;
 use tracing::debug;
 
@@ -81,13 +81,14 @@ pub struct CompareRecordBatchResult {
     pub expected_rows: usize,
     pub diff_batch: RecordBatch,
     pub has_differences: bool,
+    pub differing_rows: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn execute_materialization_macro(
     jinja_env: Arc<JinjaEnv>,
     macro_name: &str,
-    context: &mut BTreeMap<String, Value>,
+    context: &mut OverlayMap,
     resource_type: &str,
     unique_id: &str,
     node_alias: &str,
@@ -138,6 +139,33 @@ fn execute_materialization_macro(
     })
 }
 
+/// Cleans up after a failed incremental run. Only MotherDuck has anything to clean up: it drops
+/// the run's staging relation. Does nothing for other adapters.
+///
+/// A failed run can leave its staging relation behind. Either the database removes it
+/// (temporary tables) or it stays. MotherDuck has no temporary tables, so we drop it explicitly
+/// instead of leaving clutter in the user's schema. The drop is the macro
+/// `motherduck__drop_incremental_staging`.
+fn on_run_failure(
+    adapter_type: AdapterType,
+    materialization: &DbtMaterialization,
+    jinja_env: &JinjaEnv,
+    context: &mut OverlayMap,
+) -> FsResult<()> {
+    if adapter_type != AdapterType::MotherDuck
+        || *materialization != DbtMaterialization::Incremental
+    {
+        return Ok(());
+    }
+    let expr = jinja_env.compile_expression("motherduck__drop_incremental_staging()")?;
+    let rendered = expr.eval(&*context, &[])?;
+    debug_assert!(
+        rendered.to_string().is_empty(),
+        "motherduck__drop_incremental_staging rendered {rendered:?}"
+    );
+    Ok(())
+}
+
 fn apply_node_overrides(
     adapter: &Adapter,
     custom_warehouse: Option<String>,
@@ -160,44 +188,31 @@ fn apply_node_overrides(
     Ok(node_overrides)
 }
 
-/// Reset the per-node connection overrides (`USE` database / `use warehouse`) after a
-/// materialization. If a reset fails the connection is stuck in the wrong scope, so drop it
-/// (do NOT leave it in the thread-local slot) so no other node inherits it, then fail this
-/// node loudly with a clear
-/// error; the run continues on other nodes.
+/// Whether the run failed with an error of its own, not because it was cancelled.
+fn did_fail<T>(result: &FsResult<T>, adapter: &Adapter) -> bool {
+    matches!(result, Err(e) if !is_run_cancellation(e, adapter))
+}
+
+/// Whether `e` is the run being cancelled (Ctrl+C or `--fail-fast`). The code alone does not say
+/// so: a statement the warehouse cancelled carries one too, and that is an error of the node.
+fn is_run_cancellation(e: &dbt_common::FsError, adapter: &Adapter) -> bool {
+    e.code.is_cancellation() && adapter.cancellation_token().is_cancelled()
+}
+
+/// Ends a node's work on this thread's connection with `Adapter::end_node_transaction`, then
+/// returns the node's `result`. The node's own error wins over a failed end, since it is the more
+/// actionable one.
 ///
-/// The fingerprint check in `borrow_tlocal_connection_impl` does not help here:
-/// the connection's *configuration* is unchanged, only its session scope is
-/// wrong.
-fn reset_node_overrides(
+/// dbt-adapters does the same when a node releases its connection. Call it on the thread that ran
+/// the node's statements: a unit test's render phase and run phase are separate blocking tasks.
+pub(crate) fn end_node_transaction<T>(
     adapter: &Adapter,
     unique_id: &str,
-    targets: &[NodeOverride],
-) -> FsResult<()> {
-    for target in targets.iter().copied() {
-        let result = match target {
-            NodeOverride::Database => adapter.reset_database(unique_id).map_err(|e| {
-                fs_err!(
-                    ErrorCode::ExecutionError,
-                    "Failed to reset database context (RESET USE) for node '{unique_id}': {e}"
-                )
-            }),
-            NodeOverride::Warehouse => adapter.restore_warehouse(unique_id).map_err(|e| {
-                fs_err!(
-                    ErrorCode::ExecutionError,
-                    "Failed to restore warehouse for node '{unique_id}': {e}"
-                )
-            }),
-        };
-
-        if let Err(err) = result {
-            // A failed reset leaves the connection in the wrong scope: drop it
-            // so no other node inherits it.
-            drop_thread_local_connection();
-            return Err(err);
-        }
-    }
-    Ok(())
+    overrides: &[NodeOverride],
+    result: FsResult<T>,
+) -> FsResult<T> {
+    let ended = adapter.end_node_transaction(unique_id, overrides);
+    result.and_then(|value| ended.map(|()| value))
 }
 
 fn with_jinja_trace<F, T>(compiled_path: &Path, unique_id: &str, f: F) -> FsResult<T>
@@ -241,6 +256,11 @@ fn dump_jinja_trace(listener: &JinjaTraceListener, compiled_path: &Path, unique_
 pub enum NodeHookPhase {
     Pre,
     Post,
+    /// The post-hooks that run inside the transaction, without the commit
+    /// that follows them.
+    PostInsideTransaction,
+    /// The post-hooks that run after the commit, without the commit itself.
+    PostOutsideTransaction,
 }
 
 /// Describes how a node's materialization macro invokes pre/post hooks.
@@ -270,35 +290,81 @@ pub fn model_hook_style(
     }
 }
 
+/// The expressions that run one hook phase, evaluated in order. Post phases use
+/// `run_hooks_collect` so the rendered post-hook SQL can be read back.
 fn node_hook_expression(
-    context: &BTreeMap<String, Value>,
+    context: &OverlayMap,
     style: NodeHookStyle,
     phase: NodeHookPhase,
-) -> Option<&'static str> {
+) -> Option<&'static [&'static str]> {
     match style {
         NodeHookStyle::Plain => match phase {
             NodeHookPhase::Pre => context
                 .contains_key("pre_hooks")
-                .then_some("run_hooks(pre_hooks)"),
-            NodeHookPhase::Post => context
+                .then_some(&["run_hooks(pre_hooks)"][..]),
+            // A plain materialization runs its post-hooks in one step, with
+            // no transaction to split them around.
+            NodeHookPhase::Post | NodeHookPhase::PostInsideTransaction => context
                 .contains_key("post_hooks")
-                .then_some("run_hooks(post_hooks)"),
+                .then_some(&["run_hooks_collect(post_hooks)"][..]),
+            NodeHookPhase::PostOutsideTransaction => None,
         },
         NodeHookStyle::SplitTransaction => match phase {
             NodeHookPhase::Pre => context.contains_key("pre_hooks").then_some(
-                "run_hooks(pre_hooks, inside_transaction=False) ~ run_hooks(pre_hooks, inside_transaction=True)",
+                &["run_hooks(pre_hooks, inside_transaction=False) ~ run_hooks(pre_hooks, inside_transaction=True)"][..],
             ),
             NodeHookPhase::Post => {
                 if context.contains_key("post_hooks") {
                     Some(
-                        "run_hooks(post_hooks, inside_transaction=True) ~ adapter.commit() ~ run_hooks(post_hooks, inside_transaction=False)",
+                        &[
+                            "run_hooks_collect(post_hooks, inside_transaction=True)",
+                            "adapter.commit()",
+                            "run_hooks_collect(post_hooks, inside_transaction=False)",
+                        ][..],
                     )
                 } else {
-                    Some("adapter.commit()")
+                    Some(&["adapter.commit()"][..])
                 }
             }
+            NodeHookPhase::PostInsideTransaction => context
+                .contains_key("post_hooks")
+                .then_some(&["run_hooks_collect(post_hooks, inside_transaction=True)"][..]),
+            NodeHookPhase::PostOutsideTransaction => context
+                .contains_key("post_hooks")
+                .then_some(&["run_hooks_collect(post_hooks, inside_transaction=False)"][..]),
         },
     }
+}
+
+const RUN_HOOKS_COLLECT_CALL: &str = "run_hooks_collect(";
+
+/// Whether an unprefixed `run_hooks` call from `package_name` resolves to a
+/// project or package override rather than the built-in macro. Mirrors the
+/// lookup order of `macro_namespace_template_resolver`: the node's own package,
+/// then the root package, before the internal packages.
+fn run_hooks_is_overridden(jinja_env: &JinjaEnv, package_name: &str) -> bool {
+    let root_package = jinja_env.env.get_root_package_name();
+    [package_name, root_package.as_str()]
+        .into_iter()
+        .any(|package| {
+            jinja_env
+                .get_template(&format!("{package}.run_hooks"))
+                .is_ok()
+        })
+}
+
+/// The rendered hook SQL a `run_hooks_collect` call returned. Empty strings are
+/// kept: an empty render means the hook may have written during rendering.
+/// A non-list value (`adapter.commit()`, an overridden macro) yields nothing.
+fn rendered_hook_sqls_from_value(value: &Value) -> Vec<String> {
+    value
+        .try_iter()
+        .map(|items| {
+            items
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -308,13 +374,13 @@ pub fn execute_node_hooks<S: serde::Serialize>(
     adapter_type: AdapterType,
     runtime_config: &DbtRuntimeConfig,
     jinja_env: Arc<JinjaEnv>,
-    base_context: &BTreeMap<String, Value>,
+    base_context: &Value,
     io_args: &IoArgs,
     sql: Option<&str>,
     style: NodeHookStyle,
     error_path_kind: NodePathKind,
     phase: NodeHookPhase,
-) -> FsResult<()> {
+) -> FsResult<Vec<String>> {
     let (mut context, _result_store) = build_run_node_context(
         node,
         deprecated_config,
@@ -334,41 +400,69 @@ pub fn execute_node_hooks<S: serde::Serialize>(
 
     let hook_name = match phase {
         NodeHookPhase::Pre => "pre_hooks",
-        NodeHookPhase::Post => "post_hooks",
+        NodeHookPhase::Post
+        | NodeHookPhase::PostInsideTransaction
+        | NodeHookPhase::PostOutsideTransaction => "post_hooks",
     };
-    let Some(hook_expression) = node_hook_expression(&context, style, phase) else {
-        return Ok(());
+    let Some(hook_expressions) = node_hook_expression(&context, style, phase) else {
+        return Ok(Vec::new());
     };
-    let expr = jinja_env.compile_expression(hook_expression)?;
-    expr.eval(&context, &[]).map(|_| ()).map_err(|e| {
-        let resource_type = node.resource_type().as_static_ref();
-        let message = format!(
-            "Error executing {hook_name} for {resource_type} {}: {}",
-            node.common().unique_id,
-            e.context
-        );
-        Box::new(
-            e.with_location(node.get_node_path_abs(
-                error_path_kind,
-                &io_args.in_dir,
-                &io_args.out_dir,
+    // `run_hooks_collect` is the built-in macro's sibling, so it can only stand in
+    // for `run_hooks` when `run_hooks` is the built-in one. When a project or
+    // package overrides it, call the override and report one blank SQL, which
+    // downstream means "assume the hooks touch the target".
+    let run_hooks_overridden = run_hooks_is_overridden(&jinja_env, &node.common().package_name);
+    let mut rendered_sqls = Vec::new();
+    for hook_expression in hook_expressions {
+        let overridden_collect = run_hooks_overridden
+            && hook_expression.starts_with(RUN_HOOKS_COLLECT_CALL)
+            && !matches!(phase, NodeHookPhase::Pre);
+        let hook_expression = if overridden_collect {
+            std::borrow::Cow::Owned(hook_expression.replacen(
+                RUN_HOOKS_COLLECT_CALL,
+                "run_hooks(",
+                1,
             ))
-            .with_context(message),
-        )
-    })
+        } else {
+            std::borrow::Cow::Borrowed(*hook_expression)
+        };
+        let expr = jinja_env.compile_expression(&hook_expression)?;
+        let value = expr.eval(&context, &[]).map_err(|e| {
+            let resource_type = node.resource_type().as_static_ref();
+            let message = format!(
+                "Error executing {hook_name} for {resource_type} {}: {}",
+                node.common().unique_id,
+                e.context
+            );
+            Box::new(
+                e.with_location(node.get_node_path_abs(
+                    error_path_kind,
+                    &io_args.in_dir,
+                    &io_args.out_dir,
+                ))
+                .with_context(message),
+            )
+        })?;
+        if overridden_collect {
+            rendered_sqls.push(String::new());
+        } else if !matches!(phase, NodeHookPhase::Pre) {
+            rendered_sqls.extend(rendered_hook_sqls_from_value(&value));
+        }
+    }
+    Ok(rendered_sqls)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         NodeHookPhase, NodeHookStyle, body_for_materialization, cell_as_bool, model_hook_style,
-        node_hook_expression,
+        node_hook_expression, rendered_hook_sqls_from_value,
     };
     use dbt_adapter::stmt_splitter::DefaultStmtSplitter;
     use dbt_adapter_core::AdapterType;
     use dbt_schemas::schemas::common::DbtMaterialization;
     use minijinja::Value;
-    use std::collections::BTreeMap;
+    use minijinja::value::OverlayMap;
 
     /// Pins no `use warehouse` connection borrow on a non-Snowflake adapter. Without the gate the
     /// mock trips `use_warehouse`'s debug assert, so the test only fails in debug builds.
@@ -430,8 +524,8 @@ mod tests {
 
     #[test]
     fn split_transaction_post_hooks_commit_even_when_post_hooks_are_absent() {
-        let mut context = BTreeMap::new();
-        context.insert("pre_hooks".to_string(), Value::from(Vec::<Value>::new()));
+        let mut context = OverlayMap::default();
+        context.insert("pre_hooks", Value::from(Vec::<Value>::new()));
 
         assert_eq!(
             node_hook_expression(
@@ -439,14 +533,14 @@ mod tests {
                 NodeHookStyle::SplitTransaction,
                 NodeHookPhase::Post
             ),
-            Some("adapter.commit()")
+            Some(&["adapter.commit()"][..])
         );
     }
 
     #[test]
     fn split_transaction_post_hooks_preserve_post_hook_execution_when_configured() {
-        let mut context = BTreeMap::new();
-        context.insert("post_hooks".to_string(), Value::from(Vec::<Value>::new()));
+        let mut context = OverlayMap::default();
+        context.insert("post_hooks", Value::from(Vec::<Value>::new()));
 
         assert_eq!(
             node_hook_expression(
@@ -455,8 +549,72 @@ mod tests {
                 NodeHookPhase::Post
             ),
             Some(
-                "run_hooks(post_hooks, inside_transaction=True) ~ adapter.commit() ~ run_hooks(post_hooks, inside_transaction=False)"
+                &[
+                    "run_hooks_collect(post_hooks, inside_transaction=True)",
+                    "adapter.commit()",
+                    "run_hooks_collect(post_hooks, inside_transaction=False)",
+                ][..]
             )
+        );
+    }
+
+    /// A clone applies grants between the two halves, so neither half commits.
+    #[test]
+    fn split_transaction_post_hooks_split_around_the_commit() {
+        let mut context = OverlayMap::default();
+        context.insert("post_hooks", Value::from(Vec::<Value>::new()));
+
+        assert_eq!(
+            node_hook_expression(
+                &context,
+                NodeHookStyle::SplitTransaction,
+                NodeHookPhase::PostInsideTransaction
+            ),
+            Some(&["run_hooks_collect(post_hooks, inside_transaction=True)"][..])
+        );
+        assert_eq!(
+            node_hook_expression(
+                &context,
+                NodeHookStyle::SplitTransaction,
+                NodeHookPhase::PostOutsideTransaction
+            ),
+            Some(&["run_hooks_collect(post_hooks, inside_transaction=False)"][..])
+        );
+        for phase in [
+            NodeHookPhase::PostInsideTransaction,
+            NodeHookPhase::PostOutsideTransaction,
+        ] {
+            assert_eq!(
+                node_hook_expression(
+                    &OverlayMap::default(),
+                    NodeHookStyle::SplitTransaction,
+                    phase
+                ),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn plain_post_hooks_run_whole_in_the_inside_transaction_half() {
+        let mut context = OverlayMap::default();
+        context.insert("post_hooks", Value::from(Vec::<Value>::new()));
+
+        assert_eq!(
+            node_hook_expression(
+                &context,
+                NodeHookStyle::Plain,
+                NodeHookPhase::PostInsideTransaction
+            ),
+            Some(&["run_hooks_collect(post_hooks)"][..])
+        );
+        assert_eq!(
+            node_hook_expression(
+                &context,
+                NodeHookStyle::Plain,
+                NodeHookPhase::PostOutsideTransaction
+            ),
+            None
         );
     }
 
@@ -464,7 +622,7 @@ mod tests {
     fn split_transaction_pre_hooks_skip_when_pre_hooks_are_absent() {
         assert_eq!(
             node_hook_expression(
-                &BTreeMap::new(),
+                &OverlayMap::default(),
                 NodeHookStyle::SplitTransaction,
                 NodeHookPhase::Pre
             ),
@@ -474,24 +632,28 @@ mod tests {
 
     #[test]
     fn plain_hooks_match_non_transactional_adapter_materializations() {
-        let mut context = BTreeMap::new();
-        context.insert("pre_hooks".to_string(), Value::from(Vec::<Value>::new()));
-        context.insert("post_hooks".to_string(), Value::from(Vec::<Value>::new()));
+        let mut context = OverlayMap::default();
+        context.insert("pre_hooks", Value::from(Vec::<Value>::new()));
+        context.insert("post_hooks", Value::from(Vec::<Value>::new()));
 
         assert_eq!(
             node_hook_expression(&context, NodeHookStyle::Plain, NodeHookPhase::Pre),
-            Some("run_hooks(pre_hooks)")
+            Some(&["run_hooks(pre_hooks)"][..])
         );
         assert_eq!(
             node_hook_expression(&context, NodeHookStyle::Plain, NodeHookPhase::Post),
-            Some("run_hooks(post_hooks)")
+            Some(&["run_hooks_collect(post_hooks)"][..])
         );
     }
 
     #[test]
     fn plain_post_hooks_skip_when_post_hooks_are_absent() {
         assert_eq!(
-            node_hook_expression(&BTreeMap::new(), NodeHookStyle::Plain, NodeHookPhase::Post),
+            node_hook_expression(
+                &OverlayMap::default(),
+                NodeHookStyle::Plain,
+                NodeHookPhase::Post
+            ),
             None
         );
     }
@@ -549,6 +711,17 @@ mod tests {
         assert!(!cell_as_bool(&Value::from(0i64)));
         assert!(!cell_as_bool(&Value::from(())));
     }
+
+    #[test]
+    fn rendered_hook_sqls_keep_empty_strings_and_ignore_non_lists() {
+        let rendered = Value::from(vec![Value::from("grant select"), Value::from("")]);
+        assert_eq!(
+            rendered_hook_sqls_from_value(&rendered),
+            vec!["grant select".to_string(), String::new()]
+        );
+        assert!(rendered_hook_sqls_from_value(&Value::from("")).is_empty());
+        assert!(rendered_hook_sqls_from_value(&Value::from(1)).is_empty());
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -560,7 +733,7 @@ pub fn materialize_clone<S: serde::Serialize>(
     defer_nodes: Option<&Nodes>,
     materialization_resolver: &Arc<MaterializationResolver>,
     jinja_env: Arc<JinjaEnv>,
-    base_context: &BTreeMap<String, Value>,
+    base_context: &Value,
     io_args: &IoArgs,
     custom_warehouse: Option<String>,
 ) -> FsResult<Value> {
@@ -628,8 +801,7 @@ pub fn materialize_clone<S: serde::Serialize>(
         run_path,
     );
 
-    reset_node_overrides(adapter, &unique_id, &node_overrides)?;
-    res
+    end_node_transaction(adapter, &unique_id, &node_overrides, res)
 }
 #[allow(clippy::too_many_arguments)]
 pub fn materialize_seed(
@@ -638,7 +810,7 @@ pub fn materialize_seed(
     runtime_config: &DbtRuntimeConfig,
     materialization_resolver: &Arc<MaterializationResolver>,
     jinja_env: Arc<JinjaEnv>,
-    base_context: &BTreeMap<String, Value>,
+    base_context: &Value,
     agate_table: AgateTable,
     io_args: &IoArgs,
 ) -> FsResult<(Value, Option<AdapterResponse>)> {
@@ -685,13 +857,7 @@ pub fn materialize_seed(
         run_path,
     );
 
-    // Surface a failed reset only when the seed itself succeeded: `reset_node_overrides`
-    // already drops the poisoned connection, and a seed error is far more actionable than the
-    // restore error it would otherwise mask. It also keeps the CSV-column hint that
-    // `chain_materialize_seed_error_with_pending_hint` appends attached to a real seed error.
-    let reset = reset_node_overrides(adapter, &unique_id, &node_overrides);
-    let value = result?;
-    reset?;
+    let value = end_node_transaction(adapter, &unique_id, &node_overrides, result)?;
     Ok((value, result_store.main_adapter_response()))
 }
 
@@ -717,7 +883,7 @@ pub fn materialize_model(
     runtime_config: &DbtRuntimeConfig,
     materialization_resolver: &Arc<MaterializationResolver>,
     jinja_env: Arc<JinjaEnv>,
-    base_context: &BTreeMap<String, Value>,
+    base_context: &Value,
     io_args: &IoArgs,
     sql_header: Option<Value>,
 ) -> FsResult<(Value, Option<AdapterResponse>)> {
@@ -779,7 +945,7 @@ pub fn materialize_model(
     )?;
 
     let result = execute_materialization_macro(
-        jinja_env,
+        jinja_env.clone(),
         &macro_name,
         &mut context,
         "model",
@@ -788,8 +954,12 @@ pub fn materialize_model(
         run_path,
     );
 
-    reset_node_overrides(adapter, &unique_id, &node_overrides)?;
-    result.map(|value| (value, result_store.main_adapter_response()))
+    if did_fail(&result, adapter) {
+        // The run already failed and its error is the one to report, so a failed drop is ignored.
+        let _ = on_run_failure(adapter_type, &materialization, &jinja_env, &mut context);
+    }
+    end_node_transaction(adapter, &unique_id, &node_overrides, result)
+        .map(|value| (value, result_store.main_adapter_response()))
 }
 
 /// Checks whether the latest version pointer should be created for this model.
@@ -835,7 +1005,7 @@ pub fn should_create_latest_version_pointer(
 fn latest_version_pointer_identifier(
     model: &DbtModel,
     jinja_env: &JinjaEnv,
-    context: &mut BTreeMap<String, Value>,
+    context: &mut OverlayMap,
 ) -> FsResult<String> {
     let custom_alias = model
         .deprecated_config
@@ -853,7 +1023,7 @@ fn latest_version_pointer_identifier(
 
     let macro_template = "{{ generate_latest_version_pointer_alias(__lvp_custom_alias__, model) }}";
     let render_result = jinja_env.render_str(macro_template, &mut *context, &[]);
-    context.remove("__lvp_custom_alias__");
+    context.remove_entry("__lvp_custom_alias__");
 
     let rendered = render_result.map_err(|e| {
         fs_err!(
@@ -893,7 +1063,7 @@ pub fn materialize_latest_version_pointer(
     runtime_config: &DbtRuntimeConfig,
     materialization_resolver: &Arc<MaterializationResolver>,
     jinja_env: Arc<JinjaEnv>,
-    base_context: &BTreeMap<String, Value>,
+    base_context: &Value,
     io_args: &IoArgs,
 ) -> FsResult<Value> {
     // Build a context from the original model first so macros can access `model`
@@ -1087,7 +1257,7 @@ pub fn materialize_microbatch_model(
     jinja_env: Arc<JinjaEnv>,
     batch_ctx: &BatchContext,
     adapter: &Adapter,
-    mut run_node_context: BTreeMap<String, Value>,
+    mut run_node_context: OverlayMap,
     event_time_mapping: Arc<BTreeMap<String, String>>,
     io_args: &IoArgs,
 ) -> FsResult<Value> {
@@ -1120,8 +1290,9 @@ pub fn materialize_microbatch_model(
     ));
 
     // Databricks incremental materialization reads `model['compiled_code']`.
-    let batch_model = run_node_context
-        .get("model")
+    let batch_model = run_node_context.get("model");
+    let batch_model = batch_model
+        .as_ref()
         .and_then(|model| model.downcast_object_ref::<dbt_schemas::jinja_node::LazyNodeContext>())
         .ok_or_else(|| {
             unexpected_fs_err!(
@@ -1160,7 +1331,7 @@ pub fn materialize_microbatch_model(
     )?;
 
     let result = execute_materialization_macro(
-        jinja_env,
+        jinja_env.clone(),
         &macro_name,
         &mut run_node_context,
         "model",
@@ -1169,8 +1340,16 @@ pub fn materialize_microbatch_model(
         run_path,
     );
 
-    reset_node_overrides(adapter, &unique_id, &node_overrides)?;
-    result
+    if did_fail(&result, adapter) {
+        // The run already failed and its error is the one to report, so a failed drop is ignored.
+        let _ = on_run_failure(
+            adapter_type,
+            &model.__base_attr__.materialized,
+            &jinja_env,
+            &mut run_node_context,
+        );
+    }
+    end_node_transaction(adapter, &unique_id, &node_overrides, result)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1181,7 +1360,7 @@ pub fn materialize_snapshot(
     runtime_config: &DbtRuntimeConfig,
     materialization_resolver: &Arc<MaterializationResolver>,
     jinja_env: Arc<JinjaEnv>,
-    base_context: &BTreeMap<String, Value>,
+    base_context: &Value,
     io_args: &IoArgs,
 ) -> FsResult<(Value, Option<AdapterResponse>)> {
     let adapter_type = adapter.adapter_type();
@@ -1238,8 +1417,8 @@ pub fn materialize_snapshot(
         run_path,
     );
 
-    reset_node_overrides(adapter, &unique_id, &node_overrides)?;
-    result.map(|value| (value, result_store.main_adapter_response()))
+    end_node_transaction(adapter, &unique_id, &node_overrides, result)
+        .map(|value| (value, result_store.main_adapter_response()))
 }
 
 pub fn materialize_unit_test(
@@ -1248,7 +1427,7 @@ pub fn materialize_unit_test(
     resolver_state: Arc<ResolverState>,
     materialization_resolver: Arc<MaterializationResolver>,
     jinja_env: Arc<JinjaEnv>,
-    base_context: &BTreeMap<String, Value>,
+    base_context: &Value,
     io_args: &IoArgs,
 ) -> FsResult<bool> {
     // The unit test's own adapter, not the target default: `resolve_unit_tests`
@@ -1281,17 +1460,9 @@ pub fn materialize_unit_test(
     context.insert("sql".to_string(), Value::from(sql));
     context.insert("compiled_code".to_string(), Value::from(sql));
 
-    // Compiled path of the unit test itself (the .sql we wrote when compiling). The
-    // helper yields target/compiled/<package>/<dir-of-yaml>/<yaml-filename>; we then
-    // swap in <unit_test_name>.sql to match the actual on-disk artifact.
-    let compiled_path = get_target_write_path(
-        &io_args.in_dir,
-        &io_args.out_dir.join(DBT_COMPILED_DIR_NAME),
-        &unit_test.__common_attr__.package_name,
-        &unit_test.__common_attr__.path,
-        &unit_test.__common_attr__.original_file_path,
-    )
-    .with_file_name(format!("{}.sql", unit_test.__common_attr__.name));
+    // Compiled path of the unit test itself (the .sql we wrote when compiling).
+    let compiled_path =
+        unit_test.get_node_path_abs(NodePathKind::Compiled, &io_args.in_dir, &io_args.out_dir);
 
     let _ = with_jinja_trace(
         &compiled_path,
@@ -1342,10 +1513,11 @@ pub fn materialize_unit_test_fast_pass(
     adapter_type: AdapterType,
     runtime_config: &DbtRuntimeConfig,
     jinja_env: Arc<JinjaEnv>,
-    base_context: &BTreeMap<String, Value>,
+    base_context: &Value,
     io_args: &IoArgs,
-) -> FsResult<(bool, usize, String)> {
-    let (mut context, _result_store) = build_run_node_context(
+    is_run_cancelled: &dyn Fn() -> bool,
+) -> FsResult<(bool, usize, String, Option<AdapterResponse>)> {
+    let (mut context, result_store) = build_run_node_context(
         unit_test,
         &unit_test.deprecated_config,
         adapter_type,
@@ -1364,15 +1536,9 @@ pub fn materialize_unit_test_fast_pass(
     {% do store_result('main', response=res, agate_table=table) %}
 "#;
 
-    // Compiled path of the unit test itself; same construction as materialize_unit_test.
-    let compiled_path = get_target_write_path(
-        &io_args.in_dir,
-        &io_args.out_dir.join(DBT_COMPILED_DIR_NAME),
-        &unit_test.__common_attr__.package_name,
-        &unit_test.__common_attr__.path,
-        &unit_test.__common_attr__.original_file_path,
-    )
-    .with_file_name(format!("{}.sql", unit_test.__common_attr__.name));
+    // Compiled path of the unit test itself.
+    let compiled_path =
+        unit_test.get_node_path_abs(NodePathKind::Compiled, &io_args.in_dir, &io_args.out_dir);
 
     let _render_str = with_jinja_trace(
         &compiled_path,
@@ -1381,6 +1547,10 @@ pub fn materialize_unit_test_fast_pass(
             jinja_env
                 .render_str(materialization, &mut context, listeners)
                 .map_err(|e| {
+                    // Keep the code so the task runner sees the cancel.
+                    if e.code.is_cancellation() && is_run_cancelled() {
+                        return e;
+                    }
                     Box::new(
                         fs_err!(
                             ErrorCode::JinjaError,
@@ -1405,22 +1575,27 @@ pub fn materialize_unit_test_fast_pass(
         diff_batch,
         actual_rows,
         expected_rows,
+        differing_rows,
     } = compare_record_batches(table.original_record_batch().as_ref())?;
-    let diff_num_rows = diff_batch.num_rows();
 
-    Ok((!has_differences, diff_num_rows, {
-        let mut s = pretty_format_batches(&[diff_batch])?.to_string();
-        s.push('\n');
-        s.push_str(&format!("{diff_num_rows} row(s) differ."));
+    Ok((
+        !has_differences,
+        differing_rows,
+        {
+            let mut s = pretty_format_batches(&[diff_batch])?.to_string();
+            s.push('\n');
+            s.push_str(&format!("{differing_rows} row(s) differ."));
 
-        if actual_rows != expected_rows {
-            s.push_str(&format!(
-                "\nExpected {expected_rows} row(s), got {actual_rows} row(s)."
-            ))
-        }
+            if actual_rows != expected_rows {
+                s.push_str(&format!(
+                    "\nExpected {expected_rows} row(s), got {actual_rows} row(s)."
+                ))
+            }
 
-        s
-    }))
+            s
+        },
+        result_store.main_adapter_response(),
+    ))
 }
 
 #[derive(Debug)]
@@ -1559,7 +1734,7 @@ pub fn materialize_test(
     runtime_config: &DbtRuntimeConfig,
     materialization_resolver: &Arc<MaterializationResolver>,
     jinja_env: Arc<JinjaEnv>,
-    base_context: &BTreeMap<String, Value>,
+    base_context: &Value,
     io_args: &IoArgs,
 ) -> FsResult<(
     Vec<TestResult>,
@@ -1628,7 +1803,10 @@ pub fn materialize_test(
                 listeners,
             )
             .map_err(|e| {
-                if e.code.is_database_error() {
+                // Keep the code so the task runner sees the cancel.
+                if is_run_cancellation(&e, adapter) {
+                    e
+                } else if e.code.is_database_error() {
                     let indented_body = e
                         .context
                         .lines()
@@ -1651,12 +1829,10 @@ pub fn materialize_test(
             })
     });
 
-    reset_node_overrides(adapter, &unique_id, &node_overrides)?;
-
     // Any render/execution error (including database errors) is a hard error,
     // independent of severity. Severity only governs successfully-returned test
     // results, so it must not downgrade an execution failure to a warning.
-    let _ = render_result?;
+    let _ = end_node_transaction(adapter, &unique_id, &node_overrides, render_result)?;
 
     let expr = jinja_env.compile_expression("load_result('main').table")?;
     let table = expr
@@ -1722,14 +1898,65 @@ pub fn compare_record_batches(
     compare_record_batches_with_json_columns(batch, &[])
 }
 
-// Preserve scalar encodings so sorting keys cannot round high-precision numbers.
-fn canonicalize_json_object_keys(value: &RawValue) -> serde_json::Result<Box<RawValue>> {
+#[derive(Clone, Copy)]
+enum JsonComparisonPolicy {
+    Bigquery,
+    Default,
+}
+
+fn json_object_first_key_wins(raw: &str) -> serde_json::Result<BTreeMap<String, &RawValue>> {
+    use serde::de::{Deserializer, MapAccess, Visitor};
+
+    struct KeepFirst;
+
+    impl<'de> Visitor<'de> for KeepFirst {
+        type Value = BTreeMap<String, &'de RawValue>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a JSON object")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut values = BTreeMap::new();
+            while let Some((key, value)) = map.next_entry()? {
+                values.entry(key).or_insert(value);
+            }
+            Ok(values)
+        }
+    }
+
+    serde_json::Deserializer::from_str(raw).deserialize_map(KeepFirst)
+}
+
+fn canonicalize_json_object_keys(
+    value: &RawValue,
+    policy: JsonComparisonPolicy,
+) -> serde_json::Result<Box<RawValue>> {
     match value.get().as_bytes().first() {
+        // JSON strings compare by decoded value. Their contents remain opaque.
+        Some(b'"') if matches!(policy, JsonComparisonPolicy::Bigquery) => {
+            serde_json::value::to_raw_value(&serde_json::from_str::<String>(value.get())?)
+        }
+        // DuckDB preserves the spelling of JSON numbers. Compare equivalent
+        // exponents and decimal scales without rounding wide integers via f64.
+        Some(b'-' | b'0'..=b'9') if matches!(policy, JsonComparisonPolicy::Bigquery) => {
+            let Ok(number) = value.get().parse::<bigdecimal::BigDecimal>() else {
+                return Ok(value.to_owned());
+            };
+            // Leave out-of-domain exponents alone to avoid overflowing the scale.
+            if i32::try_from(number.fractional_digit_count()).is_err() {
+                return Ok(value.to_owned());
+            }
+            RawValue::from_string(number.normalized().to_string())
+        }
         Some(b'{') => {
-            let object: BTreeMap<String, &RawValue> = serde_json::from_str(value.get())?;
+            let object: BTreeMap<String, &RawValue> = match policy {
+                JsonComparisonPolicy::Bigquery => json_object_first_key_wins(value.get())?,
+                JsonComparisonPolicy::Default => serde_json::from_str(value.get())?,
+            };
             let object = object
                 .into_iter()
-                .map(|(key, value)| Ok((key, canonicalize_json_object_keys(value)?)))
+                .map(|(key, value)| Ok((key, canonicalize_json_object_keys(value, policy)?)))
                 .collect::<serde_json::Result<BTreeMap<_, _>>>()?;
             serde_json::value::to_raw_value(&object)
         }
@@ -1737,7 +1964,7 @@ fn canonicalize_json_object_keys(value: &RawValue) -> serde_json::Result<Box<Raw
             let array: Vec<&RawValue> = serde_json::from_str(value.get())?;
             let array = array
                 .into_iter()
-                .map(canonicalize_json_object_keys)
+                .map(|value| canonicalize_json_object_keys(value, policy))
                 .collect::<serde_json::Result<Vec<_>>>()?;
             serde_json::value::to_raw_value(&array)
         }
@@ -1745,13 +1972,91 @@ fn canonicalize_json_object_keys(value: &RawValue) -> serde_json::Result<Box<Raw
     }
 }
 
+fn canonical_json_text(value: &str, policy: JsonComparisonPolicy) -> serde_json::Result<String> {
+    let raw = serde_json::from_str::<&RawValue>(value)?;
+    Ok(canonicalize_json_object_keys(raw, policy)?.get().to_owned())
+}
+
+// Restored JSON and STRING fields both use Utf8. Only the source schema
+// distinguishes them, including inside ARRAY and STRUCT values.
+fn normalize_bigquery_json(column: &ArrayRef, source: &DataType) -> arrow::error::Result<ArrayRef> {
+    use crate::renderable::unit_test_typing::BigqueryTyping;
+    use arrow::array::{AsArray, ListArray, StructArray};
+
+    if source == column.data_type() {
+        return Ok(Arc::clone(column));
+    }
+    if BigqueryTyping::is_json(source) {
+        let strings = column.as_string_opt::<i32>().ok_or_else(|| {
+            arrow::error::ArrowError::SchemaError(format!(
+                "Expected Utf8 for JSON comparison, found {}",
+                column.data_type()
+            ))
+        })?;
+        let values = strings.iter().map(|value| {
+            value.map(|value| {
+                canonical_json_text(value, JsonComparisonPolicy::Bigquery)
+                    .unwrap_or_else(|_| value.to_owned())
+            })
+        });
+        return Ok(Arc::new(StringArray::from_iter(values)));
+    }
+    match (source, column.data_type()) {
+        (DataType::List(item), DataType::List(field)) => {
+            let list = column.as_list::<i32>();
+            Ok(Arc::new(ListArray::try_new(
+                Arc::clone(field),
+                list.offsets().clone(),
+                normalize_bigquery_json(list.values(), item.data_type())?,
+                list.nulls().cloned(),
+            )?))
+        }
+        (DataType::Struct(items), DataType::Struct(fields)) => {
+            let values = column.as_struct();
+            let children = values
+                .columns()
+                .iter()
+                .zip(items)
+                .map(|(child, item)| normalize_bigquery_json(child, item.data_type()))
+                .collect::<arrow::error::Result<Vec<_>>>()?;
+            Ok(Arc::new(StructArray::try_new_with_length(
+                fields.clone(),
+                children,
+                values.nulls().cloned(),
+                values.len(),
+            )?))
+        }
+        _ => Ok(Arc::clone(column)),
+    }
+}
+
+/// Compare BigQuery JSON values before rendering composite row keys.
+pub fn compare_bigquery_record_batches(
+    batch: &RecordBatch,
+    source: &Schema,
+) -> arrow::error::Result<CompareRecordBatchResult> {
+    let batch = normalize_to_utf8(batch)?;
+    let columns = batch
+        .columns()
+        .iter()
+        .zip(source.fields())
+        .map(|(column, field)| normalize_bigquery_json(column, field.data_type()))
+        .collect::<arrow::error::Result<Vec<_>>>()?;
+    compare_normalized_record_batches(&RecordBatch::try_new(batch.schema(), columns)?, &[])
+}
+
 /// Compare selected JSON columns independently of object key order.
 pub fn compare_record_batches_with_json_columns(
     batch: &RecordBatch,
     json_columns: &[usize],
 ) -> arrow::error::Result<CompareRecordBatchResult> {
-    let batch = normalize_to_utf8(batch)?;
-    let batch = &batch;
+    compare_normalized_record_batches(&normalize_to_utf8(batch)?, json_columns)
+}
+
+fn compare_normalized_record_batches(
+    batch: &RecordBatch,
+    json_columns: &[usize],
+) -> arrow::error::Result<CompareRecordBatchResult> {
     let schema = batch.schema();
 
     let label_col_index = schema
@@ -1777,6 +2082,7 @@ pub fn compare_record_batches_with_json_columns(
             expected_rows: 0,
             diff_batch: batch.clone(),
             has_differences: false,
+            differing_rows: 0,
         });
     }
 
@@ -1863,10 +2169,7 @@ pub fn compare_record_batches_with_json_columns(
                         format_unit_test_value(&formatters[index], row)?
                     };
                     Ok(Some(if json_columns.contains(&index) {
-                        serde_json::from_str::<&RawValue>(&value)
-                            .and_then(canonicalize_json_object_keys)
-                            .map(|value| value.get().to_owned())
-                            .unwrap_or(value)
+                        canonical_json_text(&value, JsonComparisonPolicy::Default).unwrap_or(value)
                     } else {
                         value
                     }))
@@ -1881,6 +2184,10 @@ pub fn compare_record_batches_with_json_columns(
     let mut new_columns: Vec<ArrayRef> = vec![];
     let mut new_fields: Vec<Field> = vec![];
     let mut has_differences = actual_rows.len() != expected_rows.len();
+    let paired_rows = actual_rows.len().min(expected_rows.len());
+    let mut row_has_difference: Vec<bool> = (0..actual_rows.len().max(expected_rows.len()))
+        .map(|row| row >= paired_rows)
+        .collect();
 
     for (col_index, field) in schema.fields().iter().enumerate() {
         if col_index == label_col_index {
@@ -1900,7 +2207,8 @@ pub fn compare_record_batches_with_json_columns(
         let diffs: Vec<String> = actual_rows
             .iter()
             .zip_longest(expected_rows.iter())
-            .map(|pair| match pair {
+            .enumerate()
+            .map(|(row, pair)| match pair {
                 EitherOrBoth::Both(a, e) => {
                     // JSON object key order is not meaningful. Other columns
                     // use native equality or the canonical fallback, independent
@@ -1922,6 +2230,7 @@ pub fn compare_record_batches_with_json_columns(
                         Ok(expected_val)
                     } else {
                         has_differences = true;
+                        row_has_difference[row] = true;
                         let actual_val =
                             value_as_string(col, *a, data_type, &formatters[col_index])?;
                         Ok(format!("{expected_val} -> {actual_val}"))
@@ -1970,6 +2279,7 @@ pub fn compare_record_batches_with_json_columns(
         expected_rows: expected_rows.len(),
         diff_batch,
         has_differences,
+        differing_rows: row_has_difference.iter().filter(|has| **has).count(),
     })
 }
 
@@ -2398,7 +2708,8 @@ fn value_as_string(
 #[cfg(test)]
 mod compare_record_batches_tests {
     use super::{
-        CompareRecordBatchResult, compare_record_batches, compare_record_batches_with_json_columns,
+        CompareRecordBatchResult, compare_bigquery_record_batches, compare_record_batches,
+        compare_record_batches_with_json_columns,
     };
     use arrow::array::{
         Array, ArrayRef, BinaryArray, BinaryViewArray, Decimal128Array, DictionaryArray,
@@ -2412,7 +2723,8 @@ mod compare_record_batches_tests {
         Schema, TimeUnit,
     };
     use arrow::util::pretty::pretty_format_batches;
-    use dbt_adapter::record_batch::RecordBatchExt;
+    use dbt_adapter::record_batch::jsonify_column;
+    use dbt_adapter_engine::record_batch::RecordBatchExt;
     use dbt_agate::AgateTable;
     use std::sync::Arc;
 
@@ -2421,8 +2733,8 @@ mod compare_record_batches_tests {
     }
 
     fn databricks_table(batch: arrow::array::RecordBatch) -> AgateTable {
-        let display = batch.clone().jsonify_nested_columns();
-        AgateTable::from_record_batch_with_original(Arc::new(display), Arc::new(batch))
+        let display = batch.clone().jsonify_nested_columns(jsonify_column);
+        AgateTable::from_record_batch_impl(Arc::new(display), Some(Arc::new(batch)), None)
     }
 
     #[test]
@@ -2984,6 +3296,91 @@ mod compare_record_batches_tests {
         assert_eq!((result.actual_rows, result.expected_rows), (1, 1));
     }
 
+    fn bigquery_json_type() -> DataType {
+        DataType::FixedSizeList(Arc::new(Field::new("json", DataType::Utf8, true)), 1)
+    }
+
+    #[test]
+    fn json_comparison_bigquery_normalizes_scalars_and_keeps_first_keys() {
+        let source = Schema::new(vec![
+            Field::new("actual_or_expected", DataType::Utf8, false),
+            Field::new("value", bigquery_json_type(), true),
+        ]);
+        let duplicate = r#"[{"a":1,"\u0061":2}]"#;
+        for (expected, actual, bigquery_diff, default_diff) in [
+            (
+                r#"{"nested":[{"b":"x/y"}],"a":"a"}"#,
+                r#"{"a":"\u0061","nested":[{"b":"x\/y"}]}"#,
+                false,
+                true,
+            ),
+            (r#"[{"a":1}]"#, duplicate, false, true),
+            (r#"[{"a":2}]"#, duplicate, true, false),
+            (
+                r#"{"n":[1.2500,-0.0,10]}"#,
+                r#"{"n":[125e-2,0,1E+1]}"#,
+                false,
+                true,
+            ),
+            ("18446744073709551615", "18446744073709551614", true, true),
+            ("1.000000000000000001", "1.000000000000000002", true, true),
+            ("1e9223372036854775808", "1", true, true),
+            (r#""1.25""#, "1.25", true, true),
+            (r#""\u0061""#, r#""\\u0061""#, true, true),
+        ] {
+            let batch = json_batch(Some(expected), Some(actual));
+            let bigquery = compare_bigquery_record_batches(&batch, &source).unwrap();
+            let default = compare_record_batches_with_json_columns(&batch, &[1]).unwrap();
+            assert_eq!(
+                bigquery.has_differences, bigquery_diff,
+                "{expected} vs {actual}"
+            );
+            assert_eq!(
+                default.has_differences, default_diff,
+                "{expected} vs {actual}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_comparison_bigquery_only_normalizes_json_leaves() {
+        let json = r#"{"a":1,"b":2}"#;
+        let reordered = r#"{"b":2,"a":1,"a":9}"#;
+        let source_item = DataType::Struct(
+            vec![
+                Field::new("payload", bigquery_json_type(), true),
+                Field::new("text", DataType::Utf8, true),
+            ]
+            .into(),
+        );
+        let source = Schema::new(vec![
+            Field::new("actual_or_expected", DataType::Utf8, false),
+            Field::new("value", DataType::new_list(source_item, true), true),
+        ]);
+        for (text, differs) in [(json, false), (reordered, true)] {
+            let rows = StructArray::from(vec![
+                (
+                    Arc::new(Field::new("payload", DataType::Utf8, true)),
+                    Arc::new(StringArray::from(vec![json, reordered])) as ArrayRef,
+                ),
+                (
+                    Arc::new(Field::new("text", DataType::Utf8, true)),
+                    Arc::new(StringArray::from(vec![json, text])) as ArrayRef,
+                ),
+            ]);
+            let lists = ListArray::new(
+                Arc::new(Field::new("item", rows.data_type().clone(), true)),
+                arrow::buffer::OffsetBuffer::from_lengths([1, 1]),
+                Arc::new(rows),
+                None,
+            );
+            let batch = typed_batch(lists.data_type().clone(), Arc::new(lists));
+            assert!(compare_record_batches(&batch).unwrap().has_differences);
+            let result = compare_bigquery_record_batches(&batch, &source).unwrap();
+            assert_eq!(result.has_differences, differs);
+        }
+    }
+
     #[test]
     fn json_comparison_preserves_values_arrays_and_nulls() {
         for (expected, actual) in [
@@ -3110,6 +3507,41 @@ mod compare_record_batches_tests {
 
         let result = compare_record_batches(&batch).unwrap();
         assert!(!result.has_differences);
+    }
+
+    #[test]
+    fn differing_rows_excludes_rows_that_match() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("actual_or_expected", DataType::Utf8, false),
+            Field::new("id", DataType::Int32, false),
+            Field::new("val", DataType::Utf8, false),
+        ]));
+        let actual = [(1, "a"), (2, "b"), (3, "c")];
+        let cases: [(&[(i32, &str)], usize); 4] = [
+            (&[(1, "a"), (2, "WRONG"), (3, "c")], 1),
+            (&[(1, "a"), (2, "WRONG"), (3, "WRONG")], 2),
+            (&[(1, "a"), (2, "b")], 1),
+            (&[(1, "a"), (2, "b"), (3, "c")], 0),
+        ];
+        for (expected, differing_rows) in cases {
+            let rows = expected
+                .iter()
+                .map(|row| ("expected", row))
+                .chain(actual.iter().map(|row| ("actual", row)))
+                .collect::<Vec<_>>();
+            let batch = arrow::array::RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.0))),
+                    Arc::new(Int32Array::from_iter_values(rows.iter().map(|r| r.1.0))),
+                    Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.1.1))),
+                ],
+            )
+            .unwrap();
+
+            let result = compare_record_batches(&batch).unwrap();
+            assert_eq!(result.differing_rows, differing_rows, "{expected:?}");
+        }
     }
 
     #[test]
@@ -3383,10 +3815,10 @@ pub fn materialize_function(
     runtime_config: &DbtRuntimeConfig,
     materialization_resolver: &Arc<MaterializationResolver>,
     jinja_env: Arc<JinjaEnv>,
-    base_context: &BTreeMap<String, Value>,
+    base_context: &Value,
     io_args: &IoArgs,
-) -> FsResult<Value> {
-    let (mut context, _result_store) = build_run_node_context(
+) -> FsResult<(Value, Option<AdapterResponse>)> {
+    let (mut context, result_store) = build_run_node_context(
         function,
         &function.deprecated_config,
         adapter_type,
@@ -3430,5 +3862,5 @@ pub fn materialize_function(
     }
     let _ = std::fs::write(&compiled_path, sql);
 
-    result
+    result.map(|value| (value, result_store.main_adapter_response()))
 }

@@ -4,25 +4,27 @@ use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
+use minijinja::State;
+
 use dbt_adapter_core::AdapterType;
+use dbt_adapter_engine::Options;
+use dbt_adapter_engine::behavior::make_behavior;
+use dbt_adapter_engine::noop_connection::NoopConnection;
+use dbt_adapter_engine::sidecar_client::SidecarClient;
 use dbt_adbc::*;
 use dbt_auth::AdapterConfig;
 use dbt_common::AdapterResult;
 use dbt_common::behavior_flags::Behavior;
 use dbt_common::cancellation::CancellationToken;
 use dbt_schemas::schemas::common::ResolvedQuoting;
-use minijinja::State;
 
 use crate::cache::RelationCache;
+use crate::engine::adapter_engine::*;
+use crate::engine::connection::AdapterConnection;
 use crate::engine::query_comment::QueryCommentConfig;
 use crate::engine::retry::QueryRetryPolicy;
 use crate::sql_types::TypeOps;
 use crate::stmt_splitter::StmtSplitter;
-
-use super::adapter_engine::*;
-use dbt_adapter_engine::behavior::make_behavior;
-use dbt_adapter_engine::noop_connection::NoopConnection;
-use dbt_adapter_engine::sidecar_client::SidecarClient;
 
 /// Sidecar engine for subprocess-based execution.
 ///
@@ -123,7 +125,9 @@ impl AdapterEngine for SidecarEngine {
         state: Option<&State>,
         node_id: Option<String>,
     ) -> AdapterResult<Box<dyn Connection>> {
-        self.client.new_connection(state, node_id)
+        // The pool reads the connection's fingerprint, which only an AdapterConnection answers.
+        let conn = self.client.new_connection(state, node_id)?;
+        Ok(Box::new(AdapterConnection::new(conn, None)))
     }
 
     fn new_connection_with_config(
@@ -154,6 +158,16 @@ impl AdapterEngine for SidecarEngine {
 
     fn is_sidecar(&self) -> bool {
         true
+    }
+
+    fn fingerprint(&self) -> u64 {
+        // XXX: need to think about this
+        0
+    }
+
+    fn fingerprint_for_config(&self, _config: &AdapterConfig) -> AdapterResult<u64> {
+        // XXX: need to think about this
+        Ok(self.fingerprint())
     }
 
     fn physical_backend(&self) -> Option<Backend> {

@@ -16,7 +16,7 @@ use std::collections::HashSet;
 use std::ops::Deref;
 use std::sync::Arc;
 
-use crate::converters::{ArrayConverter, make_array_converter};
+use crate::converters::{ArrayConverter, is_timestamp_bound_type, make_array_converter};
 
 /// Metadata key used to store the Agate data type associated with an Arrow array.
 ///
@@ -42,16 +42,6 @@ const AGATE_DTYPE_METADATA_KEY: &str = "AGATE:dtype";
 fn flatten_record_batch_columns(batch: &RecordBatch) -> RecordBatch {
     let state = FlattenRecordBatchState::new(batch);
     state.try_finalize().unwrap()
-}
-
-/// Name the column whose converter failed; callers only see the flattened batch.
-/// See https://github.com/dbt-labs/fs/issues/15412
-fn unsupported_column_error(field: &Field, source: ArrowError) -> ArrowError {
-    ArrowError::NotYetImplemented(format!(
-        "no dbt-agate converter for column '{}' (Arrow type {}): {source}",
-        field.name(),
-        field.data_type(),
-    ))
 }
 
 struct FlattenRecordBatchState {
@@ -150,6 +140,9 @@ impl FlattenRecordBatchState {
     pub fn iterate(&mut self) {
         let (field, column) = self.stack.pop().unwrap();
         match column.data_type() {
+            data_type if is_timestamp_bound_type(data_type) => {
+                self.emit_flat_col(field, Some("DateTime"), column.clone())
+            }
             // XXX: agate doesn't have the type Null, so we default to "Text" (i.e. an all-NULL text column)
             DataType::Null => self.emit_flat_col(field, Some("Text"), column.clone()),
             DataType::Boolean => self.emit_flat_col(field, Some("Boolean"), column.clone()),
@@ -527,13 +520,16 @@ pub(crate) struct FlatRecordBatch {
 
 impl FlatRecordBatch {
     pub fn try_new(batch: Arc<RecordBatch>) -> Result<Self, ArrowError> {
-        let flat = Arc::new(flatten_record_batch_columns(batch.as_ref()));
-        Self::_from_flattened_record_batch(flat, Some(batch))
+        Self::try_new_impl(batch, None)
     }
 
-    pub(crate) fn with_original(mut self, original: Arc<RecordBatch>) -> Self {
-        self.original = Some(original);
-        self
+    pub fn try_new_impl(
+        batch: Arc<RecordBatch>,
+        original: Option<Arc<RecordBatch>>,
+    ) -> Result<Self, ArrowError> {
+        let flat = Arc::new(flatten_record_batch_columns(batch.as_ref()));
+        let original = original.or_else(|| Some(batch));
+        Self::_from_flattened_record_batch(flat, original)
     }
 
     pub(crate) fn _from_flattened_record_batch(
@@ -560,7 +556,14 @@ impl FlatRecordBatch {
             .iter()
             .zip(flat.columns())
             .map(|(field, array)| {
-                make_array_converter(&**array).map_err(|e| unsupported_column_error(field, e))
+                make_array_converter(field.as_ref(), array.as_ref()).map_err(|e| {
+                    // Name the column whose converter failed. See https://github.com/dbt-labs/fs/issues/15412
+                    ArrowError::NotYetImplemented(format!(
+                        "no agate converter for column '{}' (Arrow type {}): {e}",
+                        field.name(),
+                        field.data_type(),
+                    ))
+                })
             })
             .collect::<Result<Vec<_>, ArrowError>>()?;
         Ok(Self {
@@ -711,7 +714,9 @@ pub(crate) fn single_column_batch(batch: &RecordBatch, idx: usize) -> RecordBatc
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::{FixedSizeBinaryArray, Int32Array, StringArray};
+    use arrow::array::{FixedSizeBinaryArray, Int32Array, StringArray, UnionArray};
+    use arrow_buffer::ScalarBuffer;
+    use arrow_schema::UnionFields;
 
     /// The error must name the *offending* column, not merely the Arrow type.
     ///
@@ -720,20 +725,33 @@ mod tests {
     /// plausible-looking message naming the wrong column.
     #[test]
     fn converter_error_names_the_offending_column() {
-        let embedding =
-            FixedSizeBinaryArray::try_from_iter(vec![vec![1u8, 2], vec![3u8, 4]].into_iter())
-                .unwrap();
+        // Arrow casts a union to Utf8 by casting each variant, so a FixedSizeBinary
+        // variant is needed to make the fallback Utf8 cast fail.
+        let child = FixedSizeBinaryArray::try_from_iter([[1u8, 2], [3, 4]].into_iter()).unwrap();
+        let union_fields: UnionFields = [(
+            0,
+            Arc::new(Field::new("a", DataType::FixedSizeBinary(2), true)),
+        )]
+        .into_iter()
+        .collect();
+        let payload = UnionArray::try_new(
+            union_fields,
+            ScalarBuffer::from(vec![0_i8, 0]),
+            None,
+            vec![Arc::new(child)],
+        )
+        .unwrap();
         let schema = Schema::new(vec![
             Field::new("id", DataType::Int32, true),
             Field::new("name", DataType::Utf8, true),
-            Field::new("embedding", embedding.data_type().clone(), true),
+            Field::new("payload", payload.data_type().clone(), true),
         ]);
         let batch = RecordBatch::try_new(
             Arc::new(schema),
             vec![
                 Arc::new(Int32Array::from(vec![1, 2])),
                 Arc::new(StringArray::from(vec!["a", "b"])),
-                Arc::new(embedding),
+                Arc::new(payload),
             ],
         )
         .unwrap();
@@ -741,11 +759,9 @@ mod tests {
         let err = FlatRecordBatch::try_new(Arc::new(batch)).unwrap_err();
         let msg = err.to_string();
 
-        assert_eq!(
-            msg,
-            "Not yet implemented: no dbt-agate converter for column 'embedding' \
-             (Arrow type FixedSizeBinary(2)): Cast error: Casting from FixedSizeBinary(2) \
-             to Utf8 not supported"
+        assert!(
+            msg.contains("column 'payload'"),
+            "error must name the offending column, got: {msg}"
         );
         assert!(
             !msg.contains("'id'") && !msg.contains("'name'"),

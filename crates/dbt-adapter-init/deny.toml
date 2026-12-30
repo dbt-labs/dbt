@@ -1,0 +1,15 @@
+[graph]
+exclude = ["dbt-fusion-workspace-hack"]
+exclude-dev = true
+
+# dbt-adapter-init may depend on dbt-adapter-core (AdapterType) and dbt-auth
+# (AdapterConfig and the ADBC builders), and on the light crates below them:
+# dbt-adbc (Connection) and dbt-adapter-sql (identifier quoting). It must stay
+# below the crates banned here.
+[bans]
+multiple-versions = "allow"
+deny = [
+  { crate = "dbt-adapter", reason = "dbt-adapter-init must not depend on dbt-adapter: callers that only open connections use it. Depend on dbt-adapter-core and dbt-auth instead" },
+  { crate = "dbt-adapter-engine", reason = "dbt-adapter-init must not depend on dbt-adapter-engine: the engine calls it. Depend on dbt-adapter-core and dbt-auth instead" },
+  { crate = "dbt-common", reason = "dbt-adapter-init must not depend on dbt-common: it must stay as light as dbt-auth. Depend on dbt-adapter-core and dbt-auth instead" },
+]

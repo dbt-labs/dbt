@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use dbt_adapter::relation::RelationObject;
 use dbt_adapter_core::AdapterType;
-use dbt_schemas::dbt_types::RelationType;
+use dbt_schemas_core::dbt_types::RelationType;
 use minijinja::Value;
 
 use crate::macro_test_harness::{MacroTestHarness, cache_added_types, default_mock_config};
@@ -68,11 +68,21 @@ fn render_table_over(
     mock.on("has_dbr_capability", |_| Ok(Value::from(false)));
     mock.on("is_cluster", |_| Ok(Value::from(false)));
 
+    harness
+        .render(
+            "{{ materialization_table_databricks() }}",
+            table_context(&harness),
+        )
+        .unwrap_or_else(|e| panic!("table materialization over {existing_type:?} failed: {e:?}"));
+    harness
+}
+
+fn table_context(harness: &MacroTestHarness) -> BTreeMap<String, Value> {
     let post_hooks = Value::from_serialize(vec![BTreeMap::from([
         ("sql", Value::from(POST_HOOK_SQL)),
         ("transaction", Value::from(true)),
     ])]);
-    let ctx = harness
+    harness
         .materialization_context("my_table", "select 1 as id")
         .relation_type(RelationType::Table)
         .with("post_hooks", post_hooks)
@@ -94,11 +104,7 @@ fn render_table_over(
             config.set_attr("materialized", Value::from("table"));
             Value::from_dyn_object(config)
         })
-        .build();
-    harness
-        .render("{{ materialization_table_databricks() }}", ctx)
-        .unwrap_or_else(|e| panic!("table materialization over {existing_type:?} failed: {e:?}"));
-    harness
+        .build()
 }
 
 fn cache_added_before_post_hook(harness: &MacroTestHarness) -> bool {

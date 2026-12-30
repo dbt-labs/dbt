@@ -2,11 +2,13 @@ use crate::args::ResolveArgs;
 use crate::dbt_project_config::{
     ProjectConfigResolver, RootProjectConfigs, disallow_plus_prefix_from_flags, init_project_config,
 };
+use crate::resolve::resolvable_node::{ResolvableNode, ResolveCtx};
 use crate::resolve::resolve_utils::build_unrendered_config;
 use crate::resolve::resolve_utils::extract_config_map;
 use crate::utils::{
     extract_resource_config_from_raw_project, get_node_fqn, get_original_file_path, get_unique_id,
 };
+use async_trait::async_trait;
 use dbt_adapter_core::AdapterType;
 
 use dbt_common::io_args::{StaticAnalysisKind, StaticAnalysisOffReason};
@@ -28,7 +30,7 @@ use regex::Regex;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use super::resolve_properties::MinimalPropertiesEntry;
+use super::properties_index::PropertiesEntry;
 
 fn extract_raw_export_configs(
     exports: &dbt_yaml::Value,
@@ -45,6 +47,44 @@ fn extract_raw_export_configs(
     export_configs
 }
 
+/// How a package's saved queries resolve.
+pub(crate) struct SavedQueries;
+
+#[async_trait]
+impl ResolvableNode for SavedQueries {
+    fn properties_keys(&self) -> &'static [&'static str] {
+        &["saved_queries"]
+    }
+
+    async fn resolve(&self, ctx: &mut ResolveCtx<'_>) -> FsResult<()> {
+        // A package on the legacy semantic layer YAML resolves none.
+        if ctx.semantic_layer_spec_is_legacy {
+            return Ok(());
+        }
+        let (saved_queries, disabled_saved_queries) = resolve_saved_queries(
+            ctx.adapter_type,
+            ctx.arg,
+            ctx.package,
+            ctx.dbt_state.root_package(),
+            ctx.root_package_name,
+            ctx.root_project_configs,
+            &mut ctx.properties.take_entries("saved_queries"),
+            ctx.database,
+            ctx.schema,
+            ctx.package_name,
+            ctx.jinja_env.clone(),
+            &ctx.base_ctx,
+            ctx.semantic_models_disabled_by_root,
+        )
+        .await?;
+        ctx.nodes.saved_queries.extend(saved_queries);
+        ctx.disabled_nodes
+            .saved_queries
+            .extend(disabled_saved_queries);
+        Ok(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn resolve_saved_queries(
     adapter_type: AdapterType,
@@ -53,12 +93,13 @@ pub async fn resolve_saved_queries(
     root_package: &DbtPackage,
     _root_package_name: &str,
     root_project_configs: &RootProjectConfigs,
-    saved_query_properties: &mut BTreeMap<String, MinimalPropertiesEntry>,
+    saved_query_properties: &mut BTreeMap<String, PropertiesEntry>,
     database: &str,
     schema: &str,
     package_name: &str,
     env: Arc<JinjaEnv>,
     base_ctx: &BTreeMap<String, MinijinjaValue>,
+    semantic_models_disabled_by_root: bool,
 ) -> FsResult<(
     HashMap<String, Arc<DbtSavedQuery>>,
     HashMap<String, Arc<DbtSavedQuery>>,
@@ -151,8 +192,10 @@ pub async fn resolve_saved_queries(
             )?;
 
             // Get combined config from project config and saved query config
-            let saved_query_config =
+            let mut saved_query_config =
                 config_resolver.resolve_with_properties(&fqn, saved_query_props.config.as_ref());
+            // A saved query reads its metrics, so it can't resolve without them.
+            saved_query_config.enabled &= !semantic_models_disabled_by_root;
             let is_enabled = saved_query_config.enabled;
 
             let props_query_params = &saved_query_props.query_params;
@@ -307,6 +350,8 @@ pub async fn resolve_saved_queries(
                     compute: None,
                     enabled: true,
                     extended_model: false,
+                    has_cross_project_ref: false,
+                    has_deferred_ref: false,
                     persist_docs: None,
                     columns: Default::default(),
                     refs: vec![],

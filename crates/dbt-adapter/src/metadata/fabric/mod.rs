@@ -5,7 +5,6 @@ use crate::metadata::{
     RelationVec, create_schemas_if_not_exists, run_schema_cache_map_reduce,
     with_relation_list_item_span,
 };
-use crate::record_batch::RecordBatchExt;
 use crate::relation::Relation;
 use crate::sql_types::{TypeOps, make_arrow_field};
 use crate::{AdapterEngine, AdapterType};
@@ -14,16 +13,17 @@ use arrow_schema::Schema;
 use dbt_adapter_core::ExecutionPhase;
 use dbt_adapter_engine::MapReduce;
 use dbt_adapter_engine::cow::uppercase;
+use dbt_adapter_engine::record_batch::RecordBatchExt;
 use dbt_adbc::QueryCtx;
 use dbt_common::cancellation::CancellationToken;
 use dbt_common::{AdapterError, Cancellable};
 use dbt_common::{AdapterResult, AsyncAdapterResult};
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::legacy_catalog::{CatalogNodeStats, TableMetadata};
 use dbt_schemas::schemas::{
     legacy_catalog::{CatalogTable, ColumnMetadata},
     relations::base::{BaseRelation, RelationPattern},
 };
+use dbt_schemas_core::dbt_types::RelationType;
 use minijinja::State;
 use std::collections::HashMap;
 use std::{collections::BTreeMap, sync::Arc};
