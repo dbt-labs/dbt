@@ -1,5 +1,6 @@
 import json
 import os
+import re
 from typing import Dict
 from unittest import mock
 
@@ -607,6 +608,75 @@ class TestMicrobatchJinjaContextVarsAvailable(BaseMicrobatchTest):
         assert "end:" in compile_logs
         assert "batch.event_time_start:" not in compile_logs
         assert "batch.event_time_end:" not in compile_logs
+
+
+microbatch_model_is_last_batch_sql = """
+{{ config(materialized='incremental', incremental_strategy='microbatch', unique_key='id', event_time='event_time', batch_size='day', begin=modules.datetime.datetime(2020, 1, 1, 0, 0, 0)) }}
+{% if model.batch %}
+{{ log("is_last_batch " ~ model.batch.id ~ ": " ~ model.batch.is_last_batch, info=True) }}
+{% if var("fail_middle_batches", false) and model.batch.id in ["20200102", "20200103"] %}
+ invalid_sql
+{% endif %}
+{% endif %}
+select * from {{ ref('input_model') }}
+"""
+
+
+class TestMicrobatchIsLastBatch(BaseMicrobatchTest):
+    @pytest.fixture(scope="class")
+    def models(self):
+        return {
+            "input_model.sql": input_model_sql,
+            "microbatch_model.sql": microbatch_model_is_last_batch_sql,
+        }
+
+    def run_and_get_is_last_batch(self, args, expect_pass=True):
+        _, logs = run_dbt_and_capture(args, expect_pass=expect_pass)
+        return dict(re.findall(r"is_last_batch (\d+): (\w*)", logs))
+
+    def test_is_last_batch(self, project):
+        with patch_microbatch_end_time("2020-01-04 13:57:00"):
+            is_last_batch = self.run_and_get_is_last_batch(["run"])
+        assert is_last_batch == {
+            "20200101": "False",
+            "20200102": "False",
+            "20200103": "False",
+            "20200104": "True",
+        }
+
+        # The signal is relative to the batches selected for this invocation
+        select_args = ["run", "--select", "microbatch_model", "--event-time-start", "2020-01-01"]
+        assert self.run_and_get_is_last_batch(
+            [*select_args, "--event-time-end", "2020-01-03"]
+        ) == {
+            "20200101": "False",
+            "20200102": "True",
+        }
+        assert self.run_and_get_is_last_batch(
+            [*select_args, "--event-time-end", "2020-01-02"]
+        ) == {
+            "20200101": "True",
+        }
+
+        with patch_microbatch_end_time("2020-01-04 13:57:00"):
+            is_last_batch = self.run_and_get_is_last_batch(
+                ["run", "--vars", "fail_middle_batches: true", "--full-refresh"],
+                expect_pass=False,
+            )
+        assert is_last_batch == {
+            "20200101": "False",
+            "20200102": "False",
+            "20200103": "False",
+            "20200104": "True",
+        }
+
+        # A retry only runs the failed batches, so the last of those is the last batch
+        assert self.run_and_get_is_last_batch(
+            ["retry", "--vars", "fail_middle_batches: false"]
+        ) == {
+            "20200102": "False",
+            "20200103": "True",
+        }
 
 
 microbatch_model_failing_incremental_partition_sql = """

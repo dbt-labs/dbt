@@ -494,6 +494,7 @@ class BatchContext(dbtClassMixin):
     id: str
     event_time_start: datetime
     event_time_end: datetime
+    is_last_batch: Optional[bool] = None
 
     def __post_serialize__(
         self, data: Dict[str, Any], context: Optional[Dict[str, Any]] = None

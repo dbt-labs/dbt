@@ -1,0 +1,6 @@
+kind: Features
+body: Add `model.batch.is_last_batch` so microbatch materializations can tell when they are running the final batch of an invocation
+time: 2026-12-30T05:00:00.000000Z
+custom:
+    Author: sd-db
+    Issue: "17720"
