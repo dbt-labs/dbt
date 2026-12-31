@@ -123,30 +123,13 @@ impl VarFunction for ConfiguredVar {
             Ok(Value::from_serialize(var))
         } else if let Some(default_value) = default_value {
             Ok(default_value)
-        } else if state.lookup("this", &[]).is_none() {
-            // if parsing config and var is missing, throw an error
+        } else {
+            // Missing var without a default is always an error,
+            // including at parse time.
             Err(Self::missing_var_error(
                 &package_name,
                 &var_name,
                 vars_lookup,
-            ))
-        } else if let Some(execute) = state.lookup("execute", &[]).map(|v| v.is_true()) {
-            if !execute {
-                // if parsing a model and var is missing, return none
-                Ok(Value::from(()))
-            } else {
-                // if compiling a model and var is missing, throw an error
-                Err(Self::missing_var_error(
-                    &package_name,
-                    &var_name,
-                    vars_lookup,
-                ))
-            }
-        } else {
-            Err(Error::new(
-                // TODO: make another error type for this
-                ErrorKind::InvalidOperation,
-                "No execute var found in state",
             ))
         }
     }
@@ -267,6 +250,29 @@ mod tests {
             .unwrap();
         let rendered = template.render(minijinja::context!(), &[]).unwrap();
         assert_eq!(rendered, "202608");
+    }
+
+    #[test]
+    fn missing_var_errors_during_parse() {
+        let env = make_env_with_var();
+        let template = env
+            .template_from_str("select {{ var('does_not_exist') }} as my_column")
+            .unwrap();
+
+        let err = template
+            .render(
+                minijinja::context! {
+                    execute => false,
+                    this => MinijinjaValue::from_object(BTreeMap::<String, MinijinjaValue>::new()),
+                },
+                &[],
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Required var 'does_not_exist' not found in config"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
