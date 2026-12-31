@@ -1,0 +1,7 @@
+kind: Fixes
+body: '[DuckDB] Run a model''s statements in one transaction, as dbt-duckdb does, so a failed insert in a `delete+insert` incremental model no longer leaves the table with the deleted rows missing.'
+time: 2026-12-31T12:15:00.000000-07:00
+custom:
+    author: neo-bumblebee-ai
+    issue: "17673"
+    project: dbt-core

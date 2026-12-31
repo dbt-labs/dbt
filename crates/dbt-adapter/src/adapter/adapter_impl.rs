@@ -5667,7 +5667,9 @@ enum AdapterImplInner {
 impl AdapterImpl {
     /// Whether this adapter wraps a node's statements in a server transaction, like dbt-redshift.
     /// Opt-in through `redshift_use_transactions`; `redshift_skip_autocommit_transaction_statements`
-    /// still turns it off, as it does in dbt-redshift. Always on for MotherDuck.
+    /// still turns it off, as it does in dbt-redshift. Always on for DuckDB and MotherDuck, so a
+    /// failed statement rolls back the ones before it (a `delete+insert` keeps its rows), as the
+    /// `BEGIN` dbt-duckdb sends does.
     pub(crate) fn manages_transactions(&self) -> bool {
         let flag = |name: &str| {
             self.behavior_object()
@@ -5679,7 +5681,7 @@ impl AdapterImpl {
                 flag("redshift_use_transactions")
                     && !flag("redshift_skip_autocommit_transaction_statements")
             }
-            MotherDuck => true,
+            DuckDB | MotherDuck => true,
             _ => false,
         }
     }

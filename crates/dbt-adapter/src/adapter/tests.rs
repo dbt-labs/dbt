@@ -1848,6 +1848,43 @@ mod stmt_txn {
         assert_eq!(session.statements, 2, "each attempt makes a new statement");
     }
 
+    /// #17673: a `delete+insert` runs its delete and insert in one transaction, so a failed
+    /// insert leaves the rows the delete removed.
+    #[test]
+    fn duckdb_opens_one_transaction_for_auto_begin_statements() {
+        let (result, session) = run_calls(
+            AdapterType::DuckDB,
+            &[],
+            &[
+                ("delete from t", true),
+                ("insert into t select 1", true),
+                ("commit", false),
+                ("select 1", false),
+            ],
+        );
+
+        assert!(result.is_ok());
+        assert_eq!(
+            session.executed,
+            [
+                "begin",
+                "delete from t",
+                "insert into t select 1",
+                "commit",
+                "select 1"
+            ]
+        );
+        assert!(open_transaction().is_none());
+    }
+
+    #[test]
+    fn duckdb_statement_without_auto_begin_does_not_open_a_transaction() {
+        let (_, session) = run_calls(AdapterType::DuckDB, &[], &[("select 1", false)]);
+
+        assert_eq!(session.executed, ["select 1"]);
+        assert!(open_transaction().is_none());
+    }
+
     fn run_motherduck(calls: &[(&str, bool)]) -> (AdapterResult<()>, Session) {
         run_calls(AdapterType::MotherDuck, &[], calls)
     }

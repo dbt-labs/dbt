@@ -239,10 +239,10 @@ impl Adapter {
     /// def commit(self) -> None
     /// ```
     pub fn commit(&self, state: &State) -> Result<Value, minijinja::Error> {
-        // No-op except for Redshift, which ends the transaction opened by `auto_begin`.
-        // Fusion connections are shared across nodes, so everywhere else we never mutate their
-        // transaction state from this Jinja hook. DuckDB autocommits each statement; macros that
-        // need statement isolation use `auto_begin=False`.
+        // No-op except for the adapters that manage transactions (Redshift, DuckDB, MotherDuck),
+        // where it ends the transaction opened by `auto_begin`. Fusion connections are shared
+        // across nodes, so everywhere else we never mutate their transaction state from this
+        // Jinja hook.
         if let Typed { adapter, .. } = &self.inner
             && adapter.manages_transactions()
             && crate::connection::open_transaction().is_some()
