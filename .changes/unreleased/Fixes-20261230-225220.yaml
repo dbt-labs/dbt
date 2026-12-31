@@ -1,0 +1,6 @@
+kind: Fixes
+body: Inject ephemeral and unit test CTEs correctly when a query uses `with` outside a CTE clause, such as `with ordinality`
+time: 2026-12-30T22:52:20.697375274Z
+custom:
+    Author: jtouley
+    Issue: "17712"

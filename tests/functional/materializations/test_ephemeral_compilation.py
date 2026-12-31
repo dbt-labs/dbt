@@ -12,12 +12,15 @@ from tests.functional.materializations.fixtures import (
     bar_sql,
     baz1_sql,
     baz_sql,
+    eph_lists_sql,
     fct_eph_first_sql,
     foo1_sql,
     foo2_sql,
     foo_sql,
     int_eph_first_sql,
     schema_yml,
+    with_ordinality_sql,
+    with_ordinality_unit_test_yml,
 )
 
 # Note: This tests compilation only, so is a dbt Core test and not an adapter test.
@@ -86,3 +89,23 @@ class TestLargeEphemeralCompilation:
         # 8/11 table models are built as expected. no compilation errors
         results = run_dbt(["build"])
         assert len(results) == 8
+
+
+class TestEphemeralWithOrdinality:
+    @pytest.fixture(scope="class")
+    def models(self):
+        return {
+            "eph_lists.sql": eph_lists_sql,
+            "with_ordinality.sql": with_ordinality_sql,
+            "unit_tests.yml": with_ordinality_unit_test_yml,
+        }
+
+    def test_with_ordinality(self, project):
+        # Both the model and its unit test get CTEs injected ahead of "with ordinality"
+        results = run_dbt(["build"])
+        assert len(results) == 2
+
+        rows = project.run_sql(
+            f"select id, x, n from {project.test_schema}.with_ordinality order by n", fetch="all"
+        )
+        assert rows == [(1, "a", 1), (1, "b", 2)]
