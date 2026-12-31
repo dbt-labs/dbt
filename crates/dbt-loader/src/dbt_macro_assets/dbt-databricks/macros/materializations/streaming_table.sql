@@ -32,7 +32,8 @@
             {% set build_sql = get_replace_sql(existing_relation, target_relation, sql) %}
         {% endif %}
         {% set build_sql = [build_sql] if build_sql is string else build_sql | list %}
-        {% set tags = adapter.get_config_from_model(config.model)["tags"].set_tags %}
+        {% set tags = dict(config.get('databricks_tags') or {}) %}
+        {% do tags.update(adapter.get_config_from_model(config.model)["tags"].set_tags) %}
         {% set column_tags = adapter.get_column_tags_from_model(config.model) %}
         {% do build_sql.extend(get_set_tag_statements(target_relation, tags, column_tags)) %}
     {% else %}
