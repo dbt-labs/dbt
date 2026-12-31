@@ -67,6 +67,15 @@ enum SparkConnectAuthType<'a> {
 }
 
 #[derive(Debug)]
+enum SparkConnectTls {
+    /// `use_ssl` is not set. The default differs between driver versions and
+    /// can depend on the auth type, so the choice is left to the driver.
+    DriverDefault,
+    Enabled,
+    Disabled,
+}
+
+#[derive(Debug)]
 enum ManagedIdentityType<'a> {
     /// The system-assigned identity of the host resource.
     System,
@@ -158,6 +167,7 @@ enum SparkAuthType<'a> {
     Connect {
         host: &'a str,
         port: u64,
+        tls: SparkConnectTls,
         auth: SparkConnectAuthType<'a>,
         session_params: SessionParamsView<'a>,
     },
@@ -304,6 +314,7 @@ impl<'a> AuthArgsIR for SparkAuthIR<'a> {
             SparkAuthType::Connect {
                 host,
                 port,
+                tls,
                 auth,
                 session_params,
             } => {
@@ -311,6 +322,16 @@ impl<'a> AuthArgsIR for SparkAuthIR<'a> {
 
                 builder.with_named_option(spark::HOST, host)?;
                 builder.with_named_option(spark::PORT, port.to_string())?;
+
+                match tls {
+                    SparkConnectTls::DriverDefault => {}
+                    SparkConnectTls::Enabled => {
+                        builder.with_named_option(spark::TLS, "true")?;
+                    }
+                    SparkConnectTls::Disabled => {
+                        builder.with_named_option(spark::TLS, "false")?;
+                    }
+                }
 
                 match auth {
                     SparkConnectAuthType::Ambient => {
@@ -740,9 +761,19 @@ fn parse_auth<'a>(
                 Some(_) => Err(AuthError::config("invalid 'auth' for Spark Connect")),
             }?;
 
+            let tls = match config.get("use_ssl") {
+                None | Some(YmlValue::Null(..)) => SparkConnectTls::DriverDefault,
+                Some(use_ssl) => match yml_value_to_string(use_ssl).as_ref() {
+                    "true" | "True" | "1" => SparkConnectTls::Enabled,
+                    "false" | "False" | "0" => SparkConnectTls::Disabled,
+                    _ => return Err(AuthError::config("'use_ssl' must be a boolean")),
+                },
+            };
+
             SparkAuthType::Connect {
                 host,
                 port,
+                tls,
                 auth,
                 session_params: SessionParamsView::try_new(config)?,
             }
@@ -1066,6 +1097,52 @@ mod tests {
             .configure(&AdapterConfig::new(config))
             .expect_err("configure should fail");
         assert_eq!(err.msg(), "invalid 'auth' for Spark Connect");
+    }
+
+    #[test]
+    fn connect_use_ssl() {
+        let cases: [(Option<YmlValue>, Option<&str>); 6] = [
+            (None, None),
+            (Some(YmlValue::null()), None),
+            (Some(true.into()), Some("true")),
+            (Some("true".into()), Some("true")),
+            (Some(false.into()), Some("false")),
+            (Some("false".into()), Some("false")),
+        ];
+
+        for auth in ["NONE", "TOKEN"] {
+            for (use_ssl, expected) in &cases {
+                let mut config = Mapping::from_iter([
+                    ("host".into(), "myhost".into()),
+                    ("method".into(), "spark-connect".into()),
+                    ("auth".into(), auth.into()),
+                    ("password".into(), "mypass".into()),
+                ]);
+                if let Some(use_ssl) = use_ssl {
+                    config.insert("use_ssl".into(), use_ssl.clone());
+                }
+
+                let builder = SparkAuth::new(Box::new(crate::NoopAuthWarningPrinter))
+                    .configure(&AdapterConfig::new(config))
+                    .expect("configure");
+
+                assert_eq!(other_option_value(&builder, spark::TLS), *expected);
+            }
+        }
+    }
+
+    #[test]
+    fn connect_invalid_use_ssl_err() {
+        let config = Mapping::from_iter([
+            ("host".into(), "myhost".into()),
+            ("method".into(), "spark-connect".into()),
+            ("use_ssl".into(), "maybe".into()),
+        ]);
+
+        let err = SparkAuth::new(Box::new(crate::NoopAuthWarningPrinter))
+            .configure(&AdapterConfig::new(config))
+            .expect_err("configure should fail");
+        assert_eq!(err.msg(), "'use_ssl' must be a boolean");
     }
 
     #[test]

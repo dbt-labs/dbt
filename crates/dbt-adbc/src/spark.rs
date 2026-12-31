@@ -29,6 +29,9 @@ pub mod auth_type {
     pub const TOKEN: &str = "token";
 }
 
+/// Whether to connect over TLS (`true` or `false`).
+pub const TLS: &str = "spark.tls";
+
 pub const USERNAME: &str = "username";
 pub const PASSWORD: &str = "password";
 
