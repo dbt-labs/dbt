@@ -1,0 +1,7 @@
+kind: Fixes
+body: '[Databricks] Snapshot `hard_deletes: new_record` deletion records now keep the last known source column values instead of writing NULL for every source column.'
+time: 2026-12-31T19:00:42.000000+00:00
+custom:
+    author: elenoreduan
+    issue: "17725"
+    project: dbt-core
