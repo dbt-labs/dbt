@@ -196,13 +196,14 @@
     {%- endif %}
 
     {%- if strategy.hard_deletes == 'new_record' %}
-        {# Databricks-specific: Extract column names from agate.Row tuples #}
+        {# Databricks-specific: Extract column names from column objects #}
         {% set target_columns_raw = get_columns_in_relation(target_relation) %}
         {% set snapshotted_cols = [] %}
         {% for row in target_columns_raw %}
-            {# agate.Row is a tuple: (col_name, data_type, comment) #}
+            {# get_columns_in_relation returns column objects; read the name #}
+            {# attribute rather than indexing by position #}
             {# Filter out Databricks metadata rows (starting with # or empty) #}
-            {% set col_name = row[0] %}
+            {% set col_name = row.name %}
             {% if col_name and not col_name.startswith('#') %}
                 {% do snapshotted_cols.append(col_name) %}
             {% endif %}
