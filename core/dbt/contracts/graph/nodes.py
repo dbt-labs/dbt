@@ -494,7 +494,6 @@ class BatchContext(dbtClassMixin):
     id: str
     event_time_start: datetime
     event_time_end: datetime
-    # Relative to the batches in this invocation, which may be a selected or retried subset
     is_last_batch: Optional[bool] = None
 
     def __post_serialize__(

@@ -3,4 +3,4 @@ body: Add `model.batch.is_last_batch` so microbatch materializations can tell wh
 time: 2026-12-30T05:00:00.000000Z
 custom:
     Author: sd-db
-    Issue: ""
+    Issue: "17720"
