@@ -45,6 +45,7 @@
         {% set configuration_changes = get_configuration_changes(existing_relation) %}
         {# Skip manual REFRESH on no-op re-runs for auto-refreshed modes. #}
         {% if configuration_changes is none %}
+            {#- DIVERGENCE: Fusion exposes the refresh component directly. In v1 it lives under .config. -#}
             {%- set refresh = adapter.get_config_from_model(config.model)["refresh"] -%}
             {%- if refresh.auto_refreshed -%}
                 {% set build_sql = '' %}

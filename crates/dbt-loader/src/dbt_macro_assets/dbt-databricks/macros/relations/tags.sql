@@ -29,6 +29,7 @@
 {%- endmacro -%}
 
 {% macro alter_set_tags(relation, tags) -%}
+  {# DIVERGENCE: Fusion uses render_type() on the string relation.type, where v1 calls relation.type.render_for_alter(). -#}
   ALTER {{ render_type(relation.type) }} {{ relation.render() }} SET TAGS (
     {% for tag in tags -%}
       '{{ tag }}' = '{{ tags[tag] }}' {%- if not loop.last %}, {% endif -%}

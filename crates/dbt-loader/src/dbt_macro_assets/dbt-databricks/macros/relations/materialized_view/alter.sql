@@ -62,6 +62,7 @@
         {%- endif -%}
 
         {#- An in-place alter replaces this run's REFRESH, so re-add it unless the server auto-refreshes -#}
+        {#- DIVERGENCE: Fusion exposes the refresh component directly. In v1 it lives under .config. -#}
         {%- set refresh = adapter.get_config_from_model(config.model)["refresh"] -%}
         {%- if not refresh.auto_refreshed -%}
           {{ return_statements.append(refresh_materialized_view(relation)) }}

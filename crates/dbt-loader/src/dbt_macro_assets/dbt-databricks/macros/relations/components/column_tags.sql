@@ -33,6 +33,7 @@
   {%- endif %}
 {%- endmacro -%}
 
+{# DIVERGENCE: Column SET and UNSET use render_type(relation.type) for Fusion's string type, where v1 calls relation.type.render(). -#}
 {% macro alter_set_column_tags(relation, column, tags) -%}
   {# ALTER VIEW does not support setting column tags, but ALTER TABLE works for views #}
   {%- if relation.type == 'view' %}
