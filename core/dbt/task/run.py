@@ -606,6 +606,7 @@ class MicrobatchBatchRunner(ModelRunner):
             id=MicrobatchBuilder.batch_id(batch[0], self.node.config.batch_size),
             event_time_start=batch[0],
             event_time_end=batch[1],
+            is_last_batch=self.batch_idx == len(self.batches) - 1,
         )
         # Recompile node to re-resolve refs with event time filters rendered, update context
         self.compiler.compile_node(

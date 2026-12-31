@@ -2,7 +2,7 @@ from argparse import Namespace
 from dataclasses import dataclass
 from datetime import datetime
 from importlib import import_module
-from typing import Optional, Type, Union
+from typing import List, Optional, Type, Union
 from unittest import mock
 from unittest.mock import MagicMock, patch
 
@@ -16,7 +16,7 @@ from core.dbt.task.run import MicrobatchBatchRunner
 from dbt.adapters.contracts.connection import AdapterResponse
 from dbt.adapters.postgres import PostgresAdapter
 from dbt.artifacts.resources.base import FileHash
-from dbt.artifacts.resources.types import NodeType, RunHookType
+from dbt.artifacts.resources.types import BatchSize, NodeType, RunHookType
 from dbt.artifacts.resources.v1.components import DependsOn
 from dbt.artifacts.resources.v1.config import Hook, NodeConfig
 from dbt.artifacts.resources.v1.exposure import ExposureType
@@ -687,6 +687,36 @@ class TestMicrobatchModelRunner:
 
         # Assert result of should_run_in_parallel
         assert batch_runner.should_run_in_parallel() == expectation
+
+    @pytest.mark.parametrize(
+        "num_batches,expected",
+        [
+            (1, [True]),
+            (3, [False, False, True]),
+        ],
+    )
+    def test_compile_sets_is_last_batch(
+        self,
+        mocker: MockerFixture,
+        batch_runner: MicrobatchBatchRunner,
+        num_batches: int,
+        expected: List[bool],
+    ) -> None:
+        mocker.patch.object(batch_runner.compiler, "compile_node")
+        batch_runner.node.config = ModelConfig(batch_size=BatchSize.day)
+        batch_runner.batches = {
+            idx: (datetime(2025, 1, idx + 1), datetime(2025, 1, idx + 2))
+            for idx in range(num_batches)
+        }
+
+        actual = []
+        for batch_idx in batch_runner.batches:
+            batch_runner.batch_idx = batch_idx
+            node = batch_runner.compile(mocker.Mock(spec=Manifest))
+            # Materializations read the serialized node from the Jinja context
+            actual.append(node.to_dict()["batch"].get("is_last_batch"))
+
+        assert actual == expected
 
     def test_get_microbatch_builder_uses_original_invocation_time_on_retry(
         self,
