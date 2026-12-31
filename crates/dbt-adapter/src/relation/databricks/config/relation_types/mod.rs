@@ -227,12 +227,25 @@ pub(crate) fn relation_config_from_recorded(
     recorded: &serde_json::Value,
 ) -> AdapterResult<RelationConfig> {
     let recorded_components = recorded.get("config").unwrap_or(recorded);
-    let components: Vec<Box<dyn ComponentConfig>> = recorded_components
+    let mut components: Vec<Box<dyn ComponentConfig>> = recorded_components
         .as_object()
         .into_iter()
         .flatten()
         .filter_map(|(name, val)| component_from_recorded(relation_type, name, val))
         .collect();
+
+    if matches!(
+        relation_type,
+        RelationType::MaterializedView | RelationType::StreamingTable
+    ) && recorded_components
+        .get(components::column_tags::TYPE_NAME)
+        .is_none()
+    {
+        // Legacy MV/ST recordings did not contain a column tags component.
+        components.push(components::ColumnTagsLoader::new_component_type_erased(
+            IndexMap::new(),
+        ));
+    }
 
     let rff: RequiresFullRefreshFn = match relation_type {
         RelationType::Table => |c| requires_full_refresh(MaterializationType::IncrementalTable, c),
@@ -302,6 +315,62 @@ pub(super) fn requires_full_refresh(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::relation::databricks::config::test_helpers::{
+        TestModelColumn, TestModelConfig, create_mock_dbt_model,
+    };
+    use minijinja::Value;
+    use std::sync::Arc;
+
+    #[test]
+    fn legacy_mv_and_st_recordings_without_column_tags_compare_as_empty() {
+        let model = create_mock_dbt_model(TestModelConfig {
+            query: Some("SELECT 1".to_string()),
+            ..Default::default()
+        });
+        let tagged_model = create_mock_dbt_model(TestModelConfig {
+            query: Some("SELECT 1".to_string()),
+            columns: vec![TestModelColumn {
+                name: "UserID".to_string(),
+                tags: IndexMap::from([("classification".to_string(), "private".to_string())]),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        for (relation_type, loader) in [
+            (
+                RelationType::MaterializedView,
+                materialized_view::new_loader(),
+            ),
+            (RelationType::StreamingTable, streaming_table::new_loader()),
+        ] {
+            let desired = Arc::new(loader.from_local_config(&model).unwrap());
+            let mut recorded =
+                serde_json::to_value(Value::from_dyn_object(desired.clone())).unwrap();
+            recorded
+                .as_object_mut()
+                .unwrap()
+                .remove(components::column_tags::TYPE_NAME)
+                .expect("new recordings include the column tags component");
+            let restored =
+                relation_config_from_recorded(AdapterType::Databricks, relation_type, &recorded)
+                    .unwrap();
+
+            let changes = RelationConfig::diff(&desired, &restored);
+            assert!(changes.is_empty(), "{relation_type:?}: {changes:?}");
+
+            let tagged = loader.from_local_config(&tagged_model).unwrap();
+            let changes = RelationConfig::diff(&tagged, &restored);
+            let ComponentConfigChange::Some(tags) = changes.get(components::column_tags::TYPE_NAME)
+            else {
+                panic!("{relation_type:?}: expected a column tag addition");
+            };
+            assert_eq!(
+                serde_json::to_value(tags.to_jinja()).unwrap(),
+                serde_json::json!({"set_column_tags": {"UserID": {"classification": "private"}}})
+            );
+            assert!(!changes.requires_full_refresh());
+        }
+    }
 
     fn desired_metric_view(definition: &str) -> RelationConfig {
         RelationConfig::new(

@@ -28,7 +28,15 @@
     -- apply a full refresh immediately if needed
     {% if configuration_changes.requires_full_refresh %}
         {#- DIVERGENCE: partition changes are decided by databricks__get_mv_replace_strategy in get_replace_sql -#}
-        {% do return(get_replace_sql(existing_relation, relation, sql)) %}
+        {% set replace_sql = get_replace_sql(existing_relation, relation, sql) %}
+        {%- set return_statements = [replace_sql] if replace_sql is string else replace_sql | list -%}
+        {# DIVERGENCE BEGIN: Normalize table tags as in ALTER while retaining explicit null keys from raw config. -#}
+        {%- set tags = dict(config.get('databricks_tags') or {}) -%}
+        {%- do tags.update(adapter.get_config_from_model(config.model)["tags"].set_tags) -%}
+        {# DIVERGENCE END -#}
+        {%- set column_tags = adapter.get_column_tags_from_model(config.model) -%}
+        {%- do return_statements.extend(get_set_tag_statements(relation, tags, column_tags)) -%}
+        {% do return(return_statements) %}
 
     -- otherwise apply individual changes as needed
     {% else %}
@@ -37,10 +45,10 @@
         {%- if alter_statement -%}
             {{ return_statements.append(alter_statement) }}
         {%- endif -%}
-        {%- set tags = configuration_changes.changes["tags"] -%}
-        {%- if tags and tags.set_tags and tags.set_tags != [] -%}
-            {{ return_statements.append(alter_set_tags(relation, tags.set_tags)) }}
-        {%- endif -%}
+        {%- set tags = configuration_changes.changes.get("tags") -%}
+        {%- set column_tags = configuration_changes.changes.get("column_tags") -%}
+        {%- set set_tags = tags.set_tags if tags else none -%}
+        {%- do return_statements.extend(get_set_tag_statements(relation, set_tags, column_tags)) -%}
 
         {#- Row filter handling - append SQL to list, don't execute -#}
         {#- is_change guard prevents false alters when row_filter is unchanged -#}
@@ -51,6 +59,13 @@
           {%- elif row_filter.function -%}
             {{ return_statements.append(alter_set_row_filter(relation, row_filter)) }}
           {%- endif -%}
+        {%- endif -%}
+
+        {#- An in-place alter replaces this run's REFRESH, so re-add it unless the server auto-refreshes -#}
+        {#- DIVERGENCE: Fusion exposes the refresh component directly. In v1 it lives under .config. -#}
+        {%- set refresh = adapter.get_config_from_model(config.model)["refresh"] -%}
+        {%- if not refresh.auto_refreshed -%}
+          {{ return_statements.append(refresh_materialized_view(relation)) }}
         {%- endif -%}
 
         {% do return(return_statements) %}

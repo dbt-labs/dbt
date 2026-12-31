@@ -127,6 +127,13 @@ mod databricks {
             Value::from_serialize(BTreeMap::from([("comment", Value::UNDEFINED)])),
         );
         model_config.set_attr("refresh", refresh);
+        model_config.set_attr(
+            "tags",
+            Value::from_serialize(BTreeMap::from([(
+                "set_tags",
+                BTreeMap::<&str, &str>::new(),
+            )])),
+        );
         let model_config_val = Value::from_dyn_object(model_config);
         mock.on("get_config_from_model", move |_| {
             Ok(model_config_val.clone())
