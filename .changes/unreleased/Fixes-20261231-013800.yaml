@@ -1,0 +1,7 @@
+kind: Fixes
+body: Jinja replace with a count no longer rescans inserted text or skips later matches.
+time: 2026-12-31T01:38:00-05:00
+custom:
+    author: ksaiharshavinay
+    issue: "17716"
+    project: dbt-core
