@@ -1,0 +1,7 @@
+kind: Fixes
+body: Fail dbt parse when a node uses an undefined variable without a default
+time: 2026-12-31T03:09:10.71283765Z
+custom:
+    author: ksaiharshavinay
+    issue: "17709"
+    project: dbt-core

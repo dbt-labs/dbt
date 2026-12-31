@@ -368,6 +368,147 @@ mod tests {
         );
     }
 
+    /// Regression test for #17709: a model using an undefined variable must
+    /// fail the parse render instead of rendering the var as none. With the
+    /// Parse command the error is not deferred to compile, so the result is
+    /// ParsingFailed and the emitted error fails `dbt parse`.
+    #[dbt_runtime::test]
+    async fn test_missing_var_fails_parse_render() {
+        use dbt_jinja_utils::ConfiguredVar;
+        use dbt_schemas::state::ModelStatus;
+        use indexmap::IndexMap as VarsMap;
+
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let base_path = temp_dir.path().to_path_buf();
+        let models_dir = base_path.join("models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        std::fs::write(
+            models_dir.join("greeting.sql"),
+            "select {{ var('does_not_exist') }} as my_column",
+        )
+        .unwrap();
+
+        let path = PathBuf::from("models/greeting.sql");
+        let test_asset = DbtAsset {
+            base_path: base_path.clone(),
+            original_path: path.clone(),
+            path,
+            package_name: "test_package".to_string(),
+        };
+
+        let cfg = ModelConfig {
+            enabled: Some(true),
+            quoting: Some(DbtQuoting::default()),
+            ..Default::default()
+        };
+        let root_config = DbtProjectConfig::<ModelConfig> {
+            config: cfg,
+            children: IndexMap::new(),
+        };
+
+        let mut env = Environment::new();
+        let mut package_vars = BTreeMap::new();
+        package_vars.insert("test_package".to_string(), VarsMap::new());
+        env.add_global(
+            "var",
+            minijinja::Value::from_object(ConfiguredVar::new(package_vars, BTreeMap::new())),
+        );
+        let jinja_env = Arc::new(JinjaEnv::new(env));
+
+        let args = ResolveArgs {
+            io: IoArgs {
+                in_dir: base_path.clone(),
+                out_dir: base_path.clone(),
+                ..Default::default()
+            },
+            num_threads: Some(1),
+            no_parallel: true,
+            command: FsCommand::Parse,
+            command_entrypoint: FsCommand::Parse,
+            vars: BTreeMap::new(),
+            from_main: false,
+            selector: None,
+            select: None,
+            indirect_selection: None,
+            exclude: None,
+            replay: None,
+            sample_config: RunFilter::default(),
+            sample_renaming: BTreeMap::new(),
+            static_analysis: Some(dbt_common::io_args::StaticAnalysisKind::Strict),
+            default_static_analysis: None,
+            store_failures: false,
+            skip_creating_generic_tests: false,
+            adapter_override: None,
+            profile_adapter_types: None,
+            maximum_seed_size_mib: 1,
+        };
+
+        let mut base_ctx = BTreeMap::new();
+        base_ctx.insert(
+            "project_name".to_string(),
+            minijinja::Value::from("test_package"),
+        );
+        base_ctx.insert(
+            minijinja::constants::TARGET_PACKAGE_NAME.to_string(),
+            minijinja::Value::from("test_package"),
+        );
+        base_ctx.insert("execute".to_string(), minijinja::Value::from(false));
+
+        let render_ctx = RenderCtx {
+            inner: Arc::new(RenderCtxInner {
+                args,
+                base_ctx: Arc::new(base_ctx),
+                root_project_name: "test_package".to_string(),
+                package_name: "test_package".to_string(),
+                adapter_type: AdapterType::Postgres,
+                database: "test_db".to_string(),
+                schema: "default_schema".to_string(),
+                config_resolver: ProjectConfigResolver::for_root(
+                    root_config,
+                    AdapterType::Postgres,
+                ),
+                adapter_hint: None,
+                adapter_layer: None,
+                parse_adapter_scopes: None,
+                adapter_quoting: Default::default(),
+                resource_paths: vec!["models".to_string()],
+                package_quoting: DbtQuoting {
+                    database: Some(true),
+                    schema: Some(true),
+                    identifier: Some(true),
+                    snowflake_ignore_case: Some(false),
+                },
+                uses_snapshot_fqn: false,
+                // Models set this true; the Parse command must still not defer.
+                defer_render_errors_to_compile: true,
+                resource_type: None,
+            }),
+            jinja_env,
+            runtime_config: Arc::new(DbtRuntimeConfig::default()),
+            root_runtime_config: Arc::new(DbtRuntimeConfig::default()),
+        };
+
+        use dbt_common::cancellation::CancellationToken;
+        let token = CancellationToken::never_cancels();
+        let mut node_properties = BTreeMap::new();
+        let results = render_unresolved_sql_files::<ModelConfig, ModelProperties>(
+            &render_ctx,
+            &[test_asset],
+            &mut node_properties,
+            &token,
+            Arc::new(DefaultJinjaTypeCheckEventListenerFactory::default()),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(results.len(), 1, "Should have one result");
+        assert_eq!(results[0].status, ModelStatus::ParsingFailed);
+        assert!(
+            !results[0].render_error_deferred,
+            "parse must not defer a missing-var error to compile"
+        );
+    }
+
     /// Verify that `resolve_with_configs` applies layers in the correct precedence order:
     /// project base → properties → inline → root overlay.
     #[test]
