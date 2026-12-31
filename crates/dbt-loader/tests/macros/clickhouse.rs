@@ -406,9 +406,10 @@ mod persist_docs {
     use crate::macro_test_harness::executed_sql;
 
     /// A documented column the relation lacks is warned about once and skipped, and
-    /// every comment is dollar-quoted so `;` survives inside the single ALTER.
+    /// every comment is escaped as a single-quoted string literal so `;` and `'`
+    /// survive inside the single ALTER without dollar-quoting.
     #[test]
-    fn warns_about_missing_columns_and_dollar_quotes_comments() {
+    fn warns_about_missing_columns_and_escapes_comments() {
         let exceptions = Arc::new(MockJinjaObject::new());
         exceptions.on("warn", |_| Ok(Value::UNDEFINED));
         let harness = MacroTestHarness::for_adapter(AdapterType::ClickHouse)
@@ -473,8 +474,8 @@ mod persist_docs {
             normalize(&sql[0]),
             format!(
                 "alter table {relation} modify comment \
-                 $dbt_comment_literal_block$Table description; with 'quotes' and \"doubles\"$dbt_comment_literal_block$, \
-                 comment column `id` $dbt_comment_literal_block$id description; semicolon$dbt_comment_literal_block$"
+                 'Table description; with ''quotes'' and \"doubles\"', \
+                 comment column `id` 'id description; semicolon'"
             )
         );
         let calls = exceptions.observed_calls();
@@ -484,6 +485,163 @@ mod persist_docs {
         assert!(
             message.contains("not present in the database: missing"),
             "{message}"
+        );
+    }
+
+    #[test]
+    fn escapes_plain_relation_and_apostrophe_column_descriptions() {
+        let harness = build_harness(None);
+        harness.mock().on("get_columns_in_relation", |_| {
+            Ok(Value::from(vec![Value::from_serialize(BTreeMap::from([
+                ("name", "viewer_id"),
+            ]))]))
+        });
+        let config = Arc::new(MockJinjaObject::new());
+        config.on("persist_relation_docs", |_| Ok(Value::from(true)));
+        config.on("persist_column_docs", |_| Ok(Value::from(true)));
+        let model = Value::from_serialize(BTreeMap::from([
+            ("description", Value::from("One row per delivered copy")),
+            (
+                "columns",
+                Value::from_serialize(BTreeMap::from([(
+                    "viewer_id",
+                    BTreeMap::from([(
+                        "description",
+                        "Segment's user_id on the event; path C:\\tmp\\",
+                    )]),
+                )])),
+            ),
+        ]));
+        let ctx = BTreeMap::from([
+            (
+                "relation".to_string(),
+                relation_value(&harness, "my_schema", "my_model"),
+            ),
+            ("model".to_string(), model),
+            ("config".to_string(), Value::from_dyn_object(config)),
+            ("execute".to_string(), Value::from(true)),
+        ]);
+        let relation = harness
+            .render("{{ relation }}", ctx.clone())
+            .expect("render should succeed");
+
+        harness
+            .render(
+                "{{ clickhouse__persist_docs(relation, model, true, true) }}",
+                ctx,
+            )
+            .expect("render should succeed");
+
+        let sql = executed_sql(harness.mock());
+        assert_eq!(sql.len(), 1, "{sql:?}");
+        assert_eq!(
+            normalize(&sql[0]),
+            format!(
+                "alter table {relation} modify comment 'One row per delivered copy', \
+                 comment column `viewer_id` 'Segment''s user_id on the event; path C:\\\\tmp\\\\'"
+            )
+        );
+    }
+
+    #[test]
+    fn escapes_single_comment_helper_macros() {
+        let harness = build_harness(None);
+        let ctx = BTreeMap::from([
+            (
+                "relation".to_string(),
+                relation_value(&harness, "my_schema", "my_model"),
+            ),
+            (
+                "col_comment".to_string(),
+                Value::from("Segment's user_id \\ raw"),
+            ),
+            (
+                "rel_comment".to_string(),
+                Value::from("Profile's engagement events"),
+            ),
+        ]);
+        let relation = harness
+            .render("{{ relation }}", ctx.clone())
+            .expect("render should succeed");
+
+        let col_sql = harness
+            .render(
+                "{{ one_alter_column_comment(relation, 'viewer_id', col_comment) }}",
+                ctx.clone(),
+            )
+            .expect("render should succeed");
+        assert_eq!(
+            normalize(&col_sql),
+            format!(
+                "alter table {relation} comment column `viewer_id` 'Segment''s user_id \\\\ raw'"
+            )
+        );
+
+        let rel_sql = harness
+            .render(
+                "{{ clickhouse__alter_relation_comment(relation, rel_comment) }}",
+                ctx,
+            )
+            .expect("render should succeed");
+        assert_eq!(
+            normalize(&rel_sql),
+            format!("alter table {relation} modify comment 'Profile''s engagement events'")
+        );
+    }
+
+    #[test]
+    fn clickhouse_escape_comment_handles_edge_cases() {
+        let harness = build_harness(None);
+        let cases = [
+            ("plain text", "'plain text'"),
+            ("'", "''''"),
+            ("''", "''''''"),
+            (r"a\b", r"'a\\b'"),
+            (r"trailing\", r"'trailing\\'"),
+            (r"a\'b", r"'a\\''b'"),
+            ("line1\nline2", "'line1\nline2'"),
+            (
+                "$dbt_comment_literal_block$",
+                "'$dbt_comment_literal_block$'",
+            ),
+            ("", "''"),
+            ("a; b", "'a; b'"),
+        ];
+
+        for (input, expected) in cases {
+            let ctx = BTreeMap::from([("comment".to_string(), Value::from(input))]);
+            let rendered = harness
+                .render("{{ clickhouse_escape_comment(comment) }}", ctx)
+                .expect("render should succeed");
+            assert_eq!(rendered, expected, "input: {input:?}");
+        }
+    }
+
+    #[test]
+    fn clickhouse_escape_comment_rejects_non_string() {
+        let exceptions = Arc::new(MockJinjaObject::new());
+        exceptions.on("raise_compiler_error", |args| {
+            Err(minijinja::Error::new(
+                minijinja::ErrorKind::InvalidOperation,
+                args[0].to_string(),
+            ))
+        });
+        let harness = MacroTestHarness::for_adapter(AdapterType::ClickHouse)
+            .load_all_macros()
+            .with_stub_functions()
+            .with_global("exceptions", Value::from_dyn_object(exceptions))
+            .build()
+            .expect("harness should build");
+
+        let err = harness
+            .render(
+                "{{ clickhouse_escape_comment(123) }}",
+                BTreeMap::<String, Value>::new(),
+            )
+            .expect_err("non-string comment should raise compiler error");
+        assert!(
+            err.to_string().contains("cannot escape a non-string: 123"),
+            "{err}"
         );
     }
 }

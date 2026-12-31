@@ -1,0 +1,7 @@
+kind: Fixes
+body: Escape ClickHouse persist_docs comments as single-quoted string literals instead of dollar-quoted heredocs
+time: 2026-12-31T22:20:48.2165948+09:00
+custom:
+    author: bunnyloop7
+    issue: "17649"
+    project: dbt-core
