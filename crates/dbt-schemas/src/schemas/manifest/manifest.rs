@@ -2,6 +2,7 @@ use crate::schemas::project::ResolvableConfig;
 use chrono::{DateTime, Utc};
 use dbt_adapter_core::AdapterType;
 use dbt_common::{Span, path::DbtPath};
+use dbt_proc_macros::DebugNoInline;
 use dbt_yaml::{Spanned, UntaggedEnumDeserialize};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,7 @@ use crate::{
         common::{
             Access, DbtChecksum, DbtMaterialization, DbtQuoting, NodeDependsOn,
             conform_normalized_snapshot_raw_code_to_mantle_format, normalize_sql,
+            resolved_sql_schema_origin,
         },
         macros::DbtDocsMacro,
         manifest::{
@@ -35,7 +37,7 @@ use crate::{
                 ManifestAnalysis, ManifestCheck, ManifestCommonAttributes, ManifestDataTest,
                 ManifestFunction, ManifestMaterializableCommonAttributes, ManifestMetric,
                 ManifestModel, ManifestOperation, ManifestSeed, ManifestSemanticModel,
-                ManifestSnapshot, ManifestSource,
+                ManifestSnapshot, ManifestSource, canonical_relation_marker,
             },
             saved_query::DbtSavedQueryAttr,
             semantic_model::NodeRelation,
@@ -49,19 +51,20 @@ use crate::{
     state::{ManifestPathConfig, Operations, ResolverState},
 };
 
-#[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone, Serialize, UntaggedEnumDeserialize)]
+/// Variants are boxed so each manifest node takes only its own kind's size,
+/// not the size of the largest kind.
+#[derive(DebugNoInline, Clone, Serialize, UntaggedEnumDeserialize)]
 #[serde(tag = "resource_type")]
 #[serde(rename_all = "snake_case")]
 pub enum DbtNode {
-    Model(ManifestModel),
-    Test(ManifestDataTest),
-    Snapshot(ManifestSnapshot),
-    Seed(ManifestSeed),
-    Operation(ManifestOperation),
-    Analysis(ManifestAnalysis),
-    Function(ManifestFunction),
-    Check(ManifestCheck),
+    Model(Box<ManifestModel>),
+    Test(Box<ManifestDataTest>),
+    Snapshot(Box<ManifestSnapshot>),
+    Seed(Box<ManifestSeed>),
+    Operation(Box<ManifestOperation>),
+    Analysis(Box<ManifestAnalysis>),
+    Function(Box<ManifestFunction>),
+    Check(Box<ManifestCheck>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -135,7 +138,7 @@ pub fn build_manifest(invocation_id: &str, resolver_state: &ResolverState) -> Db
         metadata: ManifestMetadata {
             __base__: BaseMetadata {
                 dbt_schema_version: get_dbt_schema_version("manifest", 12),
-                dbt_version: env!("CARGO_PKG_VERSION").to_string(),
+                dbt_version: dbt_common::version::dbt_version().to_string(),
                 generated_at: Utc::now(),
                 invocation_id: Some(invocation_id.to_string()),
                 invocation_started_at: Some(resolver_state.run_started_at.with_timezone(&Utc)),
@@ -165,7 +168,7 @@ pub fn build_manifest(invocation_id: &str, resolver_state: &ResolverState) -> Db
             .iter()
             .map(|(id, node)| {
                 (id.clone(), {
-                    let mut model_node: ManifestModel = (**node).clone().into();
+                    let mut model_node: Box<ManifestModel> = Box::new((**node).clone().into());
 
                     if is_public_model_from_publication(resolver_state, &model_node) {
                         model_node.__common_attr__.path = DbtPath::new();
@@ -186,7 +189,7 @@ pub fn build_manifest(invocation_id: &str, resolver_state: &ResolverState) -> Db
                 })
             })
             .chain(resolver_state.nodes.tests.iter().map(|(id, node)| {
-                let mut test_node: ManifestDataTest = (**node).clone().into();
+                let mut test_node: Box<ManifestDataTest> = Box::new((**node).clone().into());
                 let path_config = path_config_for_package(
                     resolver_state,
                     &test_node.__common_attr__.package_name,
@@ -195,7 +198,7 @@ pub fn build_manifest(invocation_id: &str, resolver_state: &ResolverState) -> Db
                 (id.clone(), DbtNode::Test(test_node))
             }))
             .chain(resolver_state.nodes.snapshots.iter().map(|(id, node)| {
-                let mut snapshot_node: ManifestSnapshot = (**node).clone().into();
+                let mut snapshot_node: Box<ManifestSnapshot> = Box::new((**node).clone().into());
                 let path_config = path_config_for_package(
                     resolver_state,
                     &snapshot_node.__common_attr__.package_name,
@@ -209,7 +212,7 @@ pub fn build_manifest(invocation_id: &str, resolver_state: &ResolverState) -> Db
                 (id.clone(), DbtNode::Snapshot(snapshot_node))
             }))
             .chain(resolver_state.nodes.seeds.iter().map(|(id, node)| {
-                let mut seed_node: ManifestSeed = (**node).clone().into();
+                let mut seed_node: Box<ManifestSeed> = Box::new((**node).clone().into());
                 let path_config = path_config_for_package(
                     resolver_state,
                     &seed_node.__common_attr__.package_name,
@@ -223,7 +226,7 @@ pub fn build_manifest(invocation_id: &str, resolver_state: &ResolverState) -> Db
                 (id.clone(), DbtNode::Seed(seed_node))
             }))
             .chain(resolver_state.nodes.analyses.iter().map(|(id, node)| {
-                let mut analysis_node: ManifestAnalysis = (**node).clone().into();
+                let mut analysis_node: Box<ManifestAnalysis> = Box::new((**node).clone().into());
                 let path_config = path_config_for_package(
                     resolver_state,
                     &analysis_node.__common_attr__.package_name,
@@ -233,7 +236,7 @@ pub fn build_manifest(invocation_id: &str, resolver_state: &ResolverState) -> Db
                 (id.clone(), DbtNode::Analysis(analysis_node))
             }))
             .chain(resolver_state.nodes.checks.iter().map(|(id, node)| {
-                let mut check_node: ManifestCheck = (**node).clone().into();
+                let mut check_node: Box<ManifestCheck> = Box::new((**node).clone().into());
                 let path_config = path_config_for_package(
                     resolver_state,
                     &check_node.__common_attr__.package_name,
@@ -245,13 +248,13 @@ pub fn build_manifest(invocation_id: &str, resolver_state: &ResolverState) -> Db
             .chain(resolver_state.operations.on_run_start.iter().map(|node| {
                 (
                     node.__common_attr__.unique_id.clone(),
-                    DbtNode::Operation((*node).clone().into_inner().into()),
+                    DbtNode::Operation(Box::new((*node).clone().into_inner().into())),
                 )
             }))
             .chain(resolver_state.operations.on_run_end.iter().map(|node| {
                 (
                     node.__common_attr__.unique_id.clone(),
-                    DbtNode::Operation((*node).clone().into_inner().into()),
+                    DbtNode::Operation(Box::new((*node).clone().into_inner().into())),
                 )
             }))
             .collect(),
@@ -1171,7 +1174,7 @@ fn build_parent_and_child_maps(
     (parent_map, child_map)
 }
 
-pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -> Nodes {
+pub fn nodes_from_dbt_manifest(mut manifest: DbtManifest, dbt_quoting: DbtQuoting) -> Nodes {
     let mut nodes = Nodes::default();
 
     let adapter_type =
@@ -1199,12 +1202,12 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
     };
 
     // Do not put disabled nodes into the nodes, because all things in Nodes object should be enabled.
-    for (unique_id, node) in manifest.nodes.clone() {
+    for (unique_id, node) in std::mem::take(&mut manifest.nodes) {
         match node {
             DbtNode::Model(model) => {
                 nodes.models.insert(
                     unique_id,
-                    Arc::new(manifest_model_to_dbt_model(model, &manifest, dbt_quoting)),
+                    Arc::new(manifest_model_to_dbt_model(*model, &manifest, dbt_quoting)),
                 );
             }
             DbtNode::Test(test) => {
@@ -1269,6 +1272,8 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                             compute: test.config.compute,
                             enabled: test.config.get_enabled_with_default(),
                             extended_model: false,
+                            has_cross_project_ref: false,
+                            has_deferred_ref: false,
                             quoting: test
                                 .config
                                 .quoting
@@ -1294,6 +1299,7 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                         __test_attr__: DbtTestAttr {
                             column_name: test.column_name,
                             attached_node: test.attached_node,
+                            test_subject_unique_id: None,
                             test_metadata: test.test_metadata,
                             file_key_name: test.file_key_name,
                             introspection: IntrospectionKind::None,
@@ -1301,7 +1307,7 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                             group: None,
                             state: test.config.state.clone(),
                         },
-                        __adapter_attr__: AdapterAttr::from_config_and_dialect(
+                        __adapter_attr__: AdapterAttr::from_lazy_config_and_dialect(
                             &test.config.__warehouse_specific_config__,
                             AdapterType::from_str(&manifest.metadata.adapter_type)
                                 .expect("Unknown or unsupported adapter type"),
@@ -1364,6 +1370,8 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                             compute: snapshot.config.compute,
                             enabled: snapshot.config.enabled.unwrap_or(true),
                             extended_model: false,
+                            has_cross_project_ref: false,
+                            has_deferred_ref: false,
                             materialized: snapshot
                                 .config
                                 .materialized
@@ -1400,10 +1408,19 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                                 .clone()
                                 .unwrap_or_default(),
                             introspection: IntrospectionKind::None,
+                            schema_origin: resolved_sql_schema_origin(
+                                snapshot.config.static_analysis_config.as_ref(),
+                            ),
                             sync: snapshot.config.sync.clone(),
                             state: snapshot.config.state.clone(),
+                            catalog_name: snapshot
+                                .config
+                                .__warehouse_specific_config__
+                                .catalog_name
+                                .clone(),
+                            table_format: snapshot.config.table_format.clone(),
                         },
-                        __adapter_attr__: AdapterAttr::from_config_and_dialect(
+                        __adapter_attr__: AdapterAttr::from_lazy_config_and_dialect(
                             &snapshot.config.__warehouse_specific_config__,
                             AdapterType::from_str(&manifest.metadata.adapter_type)
                                 .expect("Unknown or unsupported adapter type"),
@@ -1416,9 +1433,9 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                 );
             }
             DbtNode::Seed(seed) => {
-                let canonical_relation_adapter = seed.__base_attr__.canonical_relation_adapter;
+                let canonical_relation_adapter =
+                    canonical_relation_marker(seed.__base_attr__.canonical_relation_adapter);
                 let adapter = canonical_relation_adapter
-                    .filter(|adapter| *adapter == AdapterType::Databricks)
                     .map(|_| AdapterType::LakeCompute)
                     .unwrap_or(adapter_type);
                 nodes.seeds.insert(
@@ -1444,8 +1461,7 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                         __base_attr__: NodeBaseAttributes {
                             adapter,
                             propagate: Vec::new(),
-                            effective_propagation_target: canonical_relation_adapter
-                                .filter(|adapter| *adapter == AdapterType::Databricks),
+                            effective_propagation_target: canonical_relation_adapter,
                             database: seed.__common_attr__.database,
                             schema: seed.__common_attr__.schema,
                             alias: seed.__base_attr__.alias,
@@ -1455,18 +1471,17 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                             static_analysis_off_reason: None,
                             compute: None,
                             enabled: seed.config.enabled.unwrap_or(true),
-                            quoting: seed
-                                .config
-                                .quoting
-                                .map(|mut quoting| {
-                                    quoting.default_to(&dbt_quoting);
-                                    quoting
-                                })
-                                .unwrap_or(dbt_quoting)
-                                .try_into()
-                                .expect("DbtQuoting should be set"),
+                            quoting: {
+                                let mut quoting = seed.config.quoting.unwrap_or_default();
+                                quoting.default_to(&dbt_quoting);
+                                quoting
+                                    .try_into()
+                                    .expect("DbtQuoting -> ResolvedQuoting conversion")
+                            },
                             quoting_ignore_case: false,
                             extended_model: false,
+                            has_cross_project_ref: false,
+                            has_deferred_ref: false,
                             persist_docs: seed.config.persist_docs.clone(),
                             columns: seed.__base_attr__.columns,
                             depends_on: seed.__base_attr__.depends_on,
@@ -1484,6 +1499,7 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                             delimiter: seed.config.delimiter.clone().map(|d| d.into_inner()),
                             root_path: seed.root_path,
                             catalog_name: seed.config.catalog_name.clone(),
+                            state: seed.config.state.clone(),
                         },
                         deprecated_config: seed.config.into(),
                         __other__: seed.__other__,
@@ -1495,7 +1511,7 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                 nodes.functions.insert(
                     unique_id,
                     Arc::new(manifest_function_to_dbt_function(
-                        function,
+                        *function,
                         dbt_quoting,
                         adapter_type,
                     )),
@@ -1555,6 +1571,8 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                             static_analysis_off_reason: None,
                             compute: None,
                             extended_model: false,
+                            has_cross_project_ref: false,
+                            has_deferred_ref: false,
                             quoting: analysis
                                 .quoting
                                 .map(|mut quoting| {
@@ -1636,6 +1654,8 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                             static_analysis_off_reason: None,
                             compute: None,
                             extended_model: false,
+                            has_cross_project_ref: false,
+                            has_deferred_ref: false,
                             quoting: dbt_quoting.try_into().expect("DbtQuoting should be set"),
                             quoting_ignore_case: false,
                             persist_docs: None,
@@ -1703,6 +1723,8 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                     compute: None,
                     enabled: source.config.enabled.unwrap_or(true),
                     extended_model: false,
+                    has_cross_project_ref: false,
+                    has_deferred_ref: false,
                     quoting: source
                         .quoting
                         .map(|mut quoting| {
@@ -1731,7 +1753,9 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                     loaded_at_query: source.loaded_at_query,
                     user_quoting,
                     freshness: source.freshness,
-                    schema_origin: source.config.schema_origin.unwrap_or_default(),
+                    // A manifest that an older version wrote has only the
+                    // deprecated `schema_origin` key.
+                    schema_origin: source.config.resolved_schema_origin(),
                     sync: source.config.sync.clone(),
                     unrendered_database: source.unrendered_database,
                     unrendered_schema: source.unrendered_schema,
@@ -1783,6 +1807,8 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                     compute: None,
                     enabled: true,
                     extended_model: false,
+                    has_cross_project_ref: false,
+                    has_deferred_ref: false,
                     persist_docs: None,
                     columns: vec![],
                     refs: exposure.__base_attr__.refs,
@@ -1851,6 +1877,8 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                     quoting_ignore_case: false,
                     enabled: unit_test.config.enabled.unwrap_or(true),
                     extended_model: false,
+                    has_cross_project_ref: false,
+                    has_deferred_ref: false,
                     persist_docs: None,
                     columns: unit_test.__base_attr__.columns,
                     depends_on: unit_test.__base_attr__.depends_on,
@@ -1941,6 +1969,8 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                     compute: None,
                     enabled: true,
                     extended_model: false,
+                    has_cross_project_ref: false,
+                    has_deferred_ref: false,
                     persist_docs: None,
                     columns: Default::default(),
                     refs: saved_query.__base_attr__.refs,
@@ -2004,6 +2034,8 @@ pub fn nodes_from_dbt_manifest(manifest: DbtManifest, dbt_quoting: DbtQuoting) -
                     compute: None,
                     enabled: true,
                     extended_model: false,
+                    has_cross_project_ref: false,
+                    has_deferred_ref: false,
                     persist_docs: None,
                     columns: vec![],
                     depends_on: NodeDependsOn::default(),
@@ -2046,8 +2078,9 @@ pub fn manifest_model_to_dbt_model(
     dbt_quoting: DbtQuoting,
 ) -> DbtModel {
     // A manifest records no per-node adapter, so a loaded node runs where the run
-    // that produced the manifest ran. The Databricks canonical-relation marker is
-    // only written for Lake Compute nodes, so it restores that adapter explicitly.
+    // that produced the manifest ran. `canonical_relation_adapter` (a Databricks or BigQuery
+    // propagation target) is only written for Lake Compute nodes, so it restores that adapter
+    // explicitly.
     let adapter_type =
         AdapterType::from_str(&manifest.metadata.adapter_type).unwrap_or_else(|_| {
             panic!(
@@ -2055,9 +2088,9 @@ pub fn manifest_model_to_dbt_model(
                 &manifest.metadata.adapter_type
             )
         });
-    let canonical_relation_adapter = model.__base_attr__.canonical_relation_adapter;
+    let canonical_relation_adapter =
+        canonical_relation_marker(model.__base_attr__.canonical_relation_adapter);
     let adapter = canonical_relation_adapter
-        .filter(|adapter| *adapter == AdapterType::Databricks)
         .map(|_| AdapterType::LakeCompute)
         .unwrap_or(adapter_type);
     let database = model.__common_attr__.database;
@@ -2118,8 +2151,7 @@ pub fn manifest_model_to_dbt_model(
         __base_attr__: NodeBaseAttributes {
             adapter,
             propagate: Vec::new(),
-            effective_propagation_target: canonical_relation_adapter
-                .filter(|adapter| *adapter == AdapterType::Databricks),
+            effective_propagation_target: canonical_relation_adapter,
             database,
             schema,
             alias,
@@ -2134,10 +2166,14 @@ pub fn manifest_model_to_dbt_model(
             compute: model.config.compute,
             enabled: model.config.enabled.unwrap_or(true),
             extended_model: false,
+            has_cross_project_ref: false,
+            has_deferred_ref: false,
             quoting: {
                 let mut quoting = model.config.quoting.unwrap_or_default();
                 quoting.default_to(&dbt_quoting);
-                quoting.try_into().expect("DbtQuoting should be set")
+                quoting
+                    .try_into()
+                    .expect("DbtQuoting -> ResolvedQuoting conversion")
             },
             quoting_ignore_case: false,
             persist_docs: model.config.persist_docs.clone(),
@@ -2170,24 +2206,23 @@ pub fn manifest_model_to_dbt_model(
             group: model.config.group.clone(),
             contract: model.config.contract.clone(),
             incremental_strategy: model.config.incremental_strategy.clone(),
-            freshness: model.config.freshness.clone(),
-            state: model.config.state.clone(),
+            freshness: model.config.__rare_freshness__.freshness.clone(),
+            state: model.config.__rare_freshness__.state.clone(),
             introspection: IntrospectionKind::None,
             version: model.version,
             latest_version: model.latest_version,
             constraints: model.constraints.unwrap_or_default(),
-            deprecation_date: model
-                .deprecation_date
-                .and_then(|raw| dbt_yaml::Timestamp::parse(&raw)),
+            deprecation_date: model.deprecation_date,
             primary_key: model.primary_key.unwrap_or_default(),
             time_spine,
             event_time: model.config.event_time.clone(),
             catalog_name: model.config.catalog_name.clone(),
             table_format: model.config.table_format.clone(),
-            sync: model.config.sync.clone(),
+            schema_origin: resolved_sql_schema_origin(model.config.static_analysis_config.as_ref()),
+            sync: model.config.__rare_python__.sync.clone(),
             compiled_code: None,
         },
-        __adapter_attr__: AdapterAttr::from_config_and_dialect(
+        __adapter_attr__: AdapterAttr::from_lazy_config_and_dialect(
             &model.config.__warehouse_specific_config__,
             AdapterType::from_str(&manifest.metadata.adapter_type)
                 .expect("Unknown or unsupported adapter type"),
@@ -2265,6 +2300,8 @@ pub fn manifest_function_to_dbt_function(
             quoting_ignore_case: false,
             enabled: function.config.enabled.unwrap_or(true),
             extended_model: false,
+            has_cross_project_ref: false,
+            has_deferred_ref: false,
             persist_docs: None,
             columns: function.__base_attr__.columns,
             depends_on: function.__base_attr__.depends_on,
@@ -2319,6 +2356,7 @@ pub fn recalculate_checksum(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schemas::common::ResolvedQuoting;
     use crate::schemas::manifest::ManifestModelConfig;
     use crate::schemas::manifest::operation::DbtOperation;
     use crate::schemas::{CommonAttributes, Nodes};
@@ -2344,6 +2382,7 @@ mod tests {
             functions: BTreeMap::new(),
             checks: BTreeMap::new(),
             macros: BTreeMap::new(),
+            injected: BTreeMap::new(),
             project_name: None,
         }
     }
@@ -2438,7 +2477,7 @@ mod tests {
     }
 
     #[test]
-    fn databricks_manifest_relation_policy_tests() {
+    fn manifest_relation_target_restores_lake_compute_nodes() {
         let manifest = DbtManifest {
             metadata: ManifestMetadata {
                 adapter_type: "snowflake".to_string(),
@@ -2453,49 +2492,132 @@ mod tests {
             snowflake_ignore_case: Some(false),
         };
 
-        let mut canonical = ManifestModel::default();
-        canonical.__base_attr__.canonical_relation_adapter = Some(AdapterType::Databricks);
-        let rehydrated = manifest_model_to_dbt_model(canonical, &manifest, quoting);
-        assert_eq!(rehydrated.__base_attr__.adapter, AdapterType::LakeCompute);
-        assert_eq!(
-            rehydrated.__base_attr__.effective_propagation_target,
-            Some(AdapterType::Databricks)
-        );
+        for target in [AdapterType::Bigquery, AdapterType::Databricks] {
+            let mut canonical = ManifestModel::default();
+            canonical.__base_attr__.canonical_relation_adapter = Some(target);
+            let rehydrated = manifest_model_to_dbt_model(canonical, &manifest, quoting);
+            assert_eq!(rehydrated.__base_attr__.adapter, AdapterType::LakeCompute);
+            assert_eq!(
+                rehydrated.__base_attr__.effective_propagation_target,
+                Some(target)
+            );
 
-        let mut seed = ManifestSeed {
-            __common_attr__: Default::default(),
-            __base_attr__: Default::default(),
-            config: Default::default(),
-            root_path: None,
-            __other__: Default::default(),
-        };
-        seed.__base_attr__.canonical_relation_adapter = Some(AdapterType::Databricks);
-        let seed_manifest = DbtManifest {
-            metadata: ManifestMetadata {
-                adapter_type: "snowflake".to_string(),
-                ..Default::default()
-            },
-            nodes: [("seed.root_project.orders".to_string(), DbtNode::Seed(seed))]
+            assert_eq!(rehydrated.__base_attr__.quoting, ResolvedQuoting::falses());
+
+            let mut seed = ManifestSeed {
+                __common_attr__: Default::default(),
+                __base_attr__: Default::default(),
+                config: Default::default(),
+                root_path: None,
+                __other__: Default::default(),
+            };
+            seed.__base_attr__.canonical_relation_adapter = Some(target);
+            let seed_manifest = DbtManifest {
+                metadata: ManifestMetadata {
+                    adapter_type: "snowflake".to_string(),
+                    ..Default::default()
+                },
+                nodes: [(
+                    "seed.root_project.orders".to_string(),
+                    DbtNode::Seed(Box::new(seed)),
+                )]
                 .into_iter()
                 .collect(),
-            ..Default::default()
-        };
-        let seed = nodes_from_dbt_manifest(seed_manifest, quoting)
-            .seeds
-            .into_iter()
-            .next()
-            .map(|(_, seed)| seed)
-            .expect("manifest seed should be rehydrated");
-        assert_eq!(seed.__base_attr__.adapter, AdapterType::LakeCompute);
-        assert_eq!(
-            seed.__base_attr__.effective_propagation_target,
-            Some(AdapterType::Databricks)
-        );
+                ..Default::default()
+            };
+            let seed = nodes_from_dbt_manifest(seed_manifest, quoting)
+                .seeds
+                .into_iter()
+                .next()
+                .map(|(_, seed)| seed)
+                .expect("manifest seed should be rehydrated");
+            assert_eq!(seed.__base_attr__.adapter, AdapterType::LakeCompute);
+            assert_eq!(
+                seed.__base_attr__.effective_propagation_target,
+                Some(target)
+            );
+            assert_eq!(seed.__base_attr__.quoting, ResolvedQuoting::falses());
+        }
 
         let legacy = ManifestModel::default();
         let legacy = manifest_model_to_dbt_model(legacy, &manifest, quoting);
         assert_eq!(legacy.__base_attr__.adapter, AdapterType::Snowflake);
         assert_eq!(legacy.__base_attr__.effective_propagation_target, None);
+    }
+
+    /// A model or a snapshot that is read back from a manifest has the schema origin that its
+    /// config resolves to. `--defer --state` reads the nodes of the other environment this way.
+    #[test]
+    fn a_node_read_from_a_manifest_keeps_its_schema_origin() {
+        use crate::schemas::common::{SqlSchemaOrigin, SqlStaticAnalysisConfig};
+
+        let local = || {
+            Some(SqlStaticAnalysisConfig {
+                schema_origin: Some(dbt_yaml::Spanned::new(SqlSchemaOrigin::Local)),
+            })
+        };
+
+        let manifest = DbtManifest {
+            metadata: ManifestMetadata {
+                adapter_type: "duckdb".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let quoting = DbtQuoting {
+            database: Some(false),
+            identifier: Some(false),
+            schema: Some(false),
+            snowflake_ignore_case: Some(false),
+        };
+
+        let model = ManifestModel {
+            config: ManifestModelConfig {
+                static_analysis_config: local(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let model = manifest_model_to_dbt_model(model, &manifest, quoting);
+        assert_eq!(model.__model_attr__.schema_origin, SqlSchemaOrigin::Local);
+
+        // A model that sets no origin has the default of a model.
+        let model = manifest_model_to_dbt_model(ManifestModel::default(), &manifest, quoting);
+        assert_eq!(
+            model.__model_attr__.schema_origin,
+            SqlSchemaOrigin::Analysis
+        );
+
+        let snapshot_origin = |snapshot: ManifestSnapshot| {
+            let manifest = DbtManifest {
+                metadata: ManifestMetadata {
+                    adapter_type: "duckdb".to_string(),
+                    ..Default::default()
+                },
+                nodes: [(
+                    "snapshot.root_project.orders".to_string(),
+                    DbtNode::Snapshot(Box::new(snapshot)),
+                )]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            };
+            nodes_from_dbt_manifest(manifest, quoting)
+                .snapshots
+                .into_iter()
+                .next()
+                .map(|(_, snapshot)| snapshot.__snapshot_attr__.schema_origin)
+                .expect("manifest snapshot should be rehydrated")
+        };
+        let mut snapshot = ManifestSnapshot::default();
+        snapshot.config.static_analysis_config = local();
+        assert_eq!(snapshot_origin(snapshot), SqlSchemaOrigin::Local);
+
+        // A snapshot that sets no origin has the default of a snapshot.
+        assert_eq!(
+            snapshot_origin(ManifestSnapshot::default()),
+            SqlSchemaOrigin::Analysis
+        );
     }
 
     /// A previous manifest is data this run did not write, so a node carrying both an alias and

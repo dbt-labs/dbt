@@ -3,10 +3,11 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::mpsc;
+use std::time::SystemTime;
 
 use dbt_common::FsResult;
-use dbt_common::stats::NodeStatus;
-use dbt_schemas::schemas::{DbtTest, InternalDbtNodeAttributes};
+use dbt_common::stats::{NodeStatus, Stat};
+use dbt_schemas::schemas::{DbtTest, InternalDbtNode, InternalDbtNodeAttributes};
 use dbt_tasks_core::context::TaskRunnerCtx;
 use dbt_tasks_core::render_task_hooks::RenderTaskHooks;
 use dbt_tasks_core::span_manager::SpanTreeRequest;
@@ -62,13 +63,12 @@ impl AggregatedTestRenderTask {
 }
 
 impl Task for AggregatedTestRenderTask {
-    // The inner `RenderTask` acquires the connection gate itself and declines
-    // the default outer guard, so this wrapper must decline it too.
     fn run_task<'a>(
         &'a self,
         ctx: &'a mut TaskRunnerCtx,
     ) -> Pin<Box<dyn Future<Output = FsResult<NodeStatus>> + Send + 'a>> {
         Box::pin(async move {
+            let start = SystemTime::now();
             let spans = self
                 .member_tests
                 .iter()
@@ -84,7 +84,23 @@ impl Task for AggregatedTestRenderTask {
                 .collect::<FsResult<Vec<_>>>()?;
             // TODO(pc): the task will show notification via the LSP due to show_progress and leaks
             // error stats.
-            let result = self.aggregated_task.run_task(ctx).await;
+            let wait_parents = spans.iter().filter_map(tracing::Span::id).collect();
+            let result = self
+                .aggregated_task
+                .run_with_wait_parents(ctx, Some(wait_parents))
+                .await;
+            if let Err(e) = &result {
+                // The aggregated test failed to render, so every member errored.
+                // Record each one so it appears in run_results.json.
+                let error_message = e.to_string();
+                for test in &self.member_tests {
+                    let unique_id = test.common().unique_id.clone();
+                    ctx.inner.run_stats.upsert_sync(
+                        unique_id.clone(),
+                        Stat::errored(unique_id, start, error_message.clone(), ctx.thread_id),
+                    );
+                }
+            }
             for span in spans {
                 ctx.inner.span_manager().handle_task_finished(span, &result);
             }

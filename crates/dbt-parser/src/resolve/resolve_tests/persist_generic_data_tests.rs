@@ -13,9 +13,9 @@ use dbt_common::{fs_err, stdfs};
 use dbt_frontend_common::Dialect;
 use dbt_jinja_utils::jinja_arg_format::format_value_for_jinja;
 use dbt_jinja_utils::serde::check_single_expression_without_whitepsace_control;
-use dbt_schemas::schemas::common::Versions;
 use dbt_schemas::schemas::common::normalize_quote;
 use dbt_schemas::schemas::data_tests::{CustomTest, DataTests};
+use dbt_schemas::schemas::properties::Versions;
 
 use dbt_schemas::schemas::dbt_column::ColumnInheritanceRules;
 use dbt_schemas::schemas::dbt_column::ColumnProperties;
@@ -1785,11 +1785,13 @@ impl TestableNodeTrait for TestableTable<'_> {
     }
 }
 
+static TEST_NAME_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([a-zA-Z_][0-9a-zA-Z_]*)+").expect("Valid test name pattern"));
+
 /// Normalizes a test name following the existing dbt behavior
 /// https://github.com/dbt-labs/dbt-core/blob/main/core/dbt/parser/generic_test_builders.py#L121-L122
 fn normalize_test_name(input: &str) -> FsResult<String> {
-    let name_pattern = Regex::new(r"^([a-zA-Z_][0-9a-zA-Z_]*)+").expect("Valid test name pattern");
-    name_pattern
+    TEST_NAME_REGEX
         .captures(input)
         .and_then(|caps| caps.get(1))
         .map(|m| m.as_str().to_string())
@@ -2149,7 +2151,7 @@ mod tests {
         // resulting BTreeMap is empty.  The old guard `if !is_empty()` skipped
         // the assignment, leaving the cloned base config (with all tests) intact.
 
-        use dbt_schemas::schemas::common::Versions;
+        use dbt_schemas::schemas::properties::Versions;
         use dbt_schemas::schemas::serde::StringOrArrayOfStrings;
         use dbt_yaml::Verbatim;
 

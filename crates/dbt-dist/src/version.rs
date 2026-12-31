@@ -57,28 +57,48 @@ impl VersionsHttpClient for ReqwestClient {
     }
 }
 
+/// Release tracks that are aliases of another track, as (alias, target).
+/// The tracks are published separately and drifted apart, so an alias resolves
+/// through its target when the manifest has a target entry. Without one, the
+/// alias keeps its own entry. install.sh and install.ps1 apply the same table.
+const TRACK_ALIASES: [(&str, &str); 3] = [
+    ("dev", "nightly"),
+    ("canary", "preview"),
+    ("latest", "stable"),
+];
+
+fn canonical_alias<'a>(versions: &serde_json::Value, requested: &'a str) -> &'a str {
+    TRACK_ALIASES
+        .iter()
+        .find(|(alias, target)| *alias == requested && versions.get(*target).is_some())
+        .map_or(requested, |(_, target)| *target)
+}
+
 /// Resolve a version from the versions manifest, mirroring install.sh's
 /// `determine_version`:
-///   1. No version requested  -> use `latest.tag`
+///   1. No version requested  -> use `stable.tag`
 ///   2. Version is an alias key (e.g. "canary") -> resolve `versions[alias].tag`
-///   3. Version is a literal semver -> use as-is
+///      (`dev`, `canary` and `latest` resolve through `nightly`, `preview` and
+///      `stable` when present; see [`TRACK_ALIASES`])
+///   3. Version is a literal semver -> use it without a leading `v`
 fn resolve_version_from_manifest(
     versions: &serde_json::Value,
     requested: Option<&str>,
 ) -> FsResult<String> {
     match requested {
         None => match versions
-            .get("latest")
+            .get("stable")
             .and_then(|obj| obj.get("tag"))
             .and_then(|t| t.as_str())
         {
             Some(t) => Ok(t.trim_start_matches('v').to_string()),
             None => err!(
                 ErrorCode::IoError,
-                "Could not resolve latest version from versions.json"
+                "Could not resolve stable version from versions.json"
             ),
         },
         Some(v) => {
+            let v = canonical_alias(versions, v);
             if let Some(tag) = versions
                 .get(v)
                 .and_then(|obj| obj.get("tag"))
@@ -86,7 +106,7 @@ fn resolve_version_from_manifest(
             {
                 Ok(tag.trim_start_matches('v').to_string())
             } else {
-                Ok(v.to_string())
+                Ok(v.strip_prefix('v').unwrap_or(v).to_string())
             }
         }
     }
@@ -168,6 +188,7 @@ mod tests {
 
     fn test_versions_json() -> serde_json::Value {
         serde_json::json!({
+            "stable":  { "tag": "v2.0.0-preview.150", "date": "2026-03-10" },
             "latest":  { "tag": "v2.0.0-preview.154", "date": "2026-03-13" },
             "dev":     { "tag": "v2.0.0-preview.157", "date": "2026-03-18" },
             "canary":  { "tag": "v2.0.0-preview.157", "date": "2026-03-18" }
@@ -185,15 +206,70 @@ mod tests {
     }
 
     #[test]
-    fn resolve_version_no_version_uses_latest() {
+    fn resolve_version_no_version_uses_stable() {
         let versions = test_versions_json();
         let version = resolve_version_from_manifest(&versions, None).unwrap();
+        assert_eq!(version, "2.0.0-preview.150");
+    }
+
+    #[test]
+    fn resolve_version_latest_follows_stable_when_present() {
+        // The manifest's own `latest` entry is preview.154; `latest` must follow `stable`.
+        let versions = test_versions_json();
+        let version = resolve_version_from_manifest(&versions, Some("latest")).unwrap();
+        assert_eq!(version, "2.0.0-preview.150");
+    }
+
+    #[test]
+    fn resolve_version_stable_resolves_directly() {
+        let versions = test_versions_json();
+        let version = resolve_version_from_manifest(&versions, Some("stable")).unwrap();
+        assert_eq!(version, "2.0.0-preview.150");
+    }
+
+    #[test]
+    fn resolve_version_latest_without_stable_uses_latest_entry() {
+        let versions = serde_json::json!({ "latest": { "tag": "v2.0.0-preview.154" } });
+        let version = resolve_version_from_manifest(&versions, Some("latest")).unwrap();
         assert_eq!(version, "2.0.0-preview.154");
+    }
+
+    #[test]
+    fn resolve_version_no_stable_key_errors() {
+        let versions = serde_json::json!({ "latest": { "tag": "v3.0.0" } });
+        assert!(resolve_version_from_manifest(&versions, None).is_err());
     }
 
     #[test]
     fn resolve_version_alias_dev() {
         let versions = test_versions_json();
+        let version = resolve_version_from_manifest(&versions, Some("dev")).unwrap();
+        assert_eq!(version, "2.0.0-preview.157");
+    }
+
+    #[test]
+    fn resolve_version_dev_follows_nightly_when_present() {
+        let versions = serde_json::json!({
+            "dev":     { "tag": "v2.0.0-preview.157" },
+            "nightly": { "tag": "v2.0.0-preview.160" }
+        });
+        let version = resolve_version_from_manifest(&versions, Some("dev")).unwrap();
+        assert_eq!(version, "2.0.0-preview.160");
+    }
+
+    #[test]
+    fn resolve_version_nightly_resolves_directly() {
+        let versions = serde_json::json!({
+            "dev":     { "tag": "v2.0.0-preview.157" },
+            "nightly": { "tag": "v2.0.0-preview.160" }
+        });
+        let version = resolve_version_from_manifest(&versions, Some("nightly")).unwrap();
+        assert_eq!(version, "2.0.0-preview.160");
+    }
+
+    #[test]
+    fn resolve_version_dev_without_nightly_uses_dev_entry() {
+        let versions = serde_json::json!({ "dev": { "tag": "v2.0.0-preview.157" } });
         let version = resolve_version_from_manifest(&versions, Some("dev")).unwrap();
         assert_eq!(version, "2.0.0-preview.157");
     }
@@ -206,6 +282,26 @@ mod tests {
     }
 
     #[test]
+    fn resolve_version_canary_follows_preview_when_present() {
+        let versions = serde_json::json!({
+            "canary":  { "tag": "v2.0.0-preview.157" },
+            "preview": { "tag": "v2.0.0-preview.159" }
+        });
+        let version = resolve_version_from_manifest(&versions, Some("canary")).unwrap();
+        assert_eq!(version, "2.0.0-preview.159");
+    }
+
+    #[test]
+    fn resolve_version_preview_resolves_directly() {
+        let versions = serde_json::json!({
+            "canary":  { "tag": "v2.0.0-preview.157" },
+            "preview": { "tag": "v2.0.0-preview.159" }
+        });
+        let version = resolve_version_from_manifest(&versions, Some("preview")).unwrap();
+        assert_eq!(version, "2.0.0-preview.159");
+    }
+
+    #[test]
     fn resolve_version_literal_passthrough() {
         let versions = test_versions_json();
         let version = resolve_version_from_manifest(&versions, Some("2.0.0-preview.100")).unwrap();
@@ -213,14 +309,21 @@ mod tests {
     }
 
     #[test]
+    fn resolve_version_literal_strips_v_prefix() {
+        let versions = test_versions_json();
+        let version = resolve_version_from_manifest(&versions, Some("v2.0.12")).unwrap();
+        assert_eq!(version, "2.0.12");
+    }
+
+    #[test]
     fn resolve_version_strips_v_prefix() {
-        let versions = serde_json::json!({ "latest": { "tag": "v3.0.0" } });
+        let versions = serde_json::json!({ "stable": { "tag": "v3.0.0" } });
         let version = resolve_version_from_manifest(&versions, None).unwrap();
         assert_eq!(version, "3.0.0");
     }
 
     #[test]
-    fn resolve_version_no_latest_tag_errors() {
+    fn resolve_version_empty_manifest_errors() {
         let versions = serde_json::json!({});
         let result = resolve_version_from_manifest(&versions, None);
         assert!(result.is_err());
@@ -233,7 +336,7 @@ mod tests {
             MockHttpClient::new().with_text(format!("{}/versions.json", cdn_base_url()), &manifest);
 
         let version = resolve_target_version(None, &client).await.unwrap();
-        assert_eq!(version, "2.0.0-preview.154");
+        assert_eq!(version, "2.0.0-preview.150");
     }
 
     #[dbt_runtime::test]
@@ -258,6 +361,6 @@ mod tests {
             resolve_target_version_with_base_url(None, Some("https://mock.example"), &client)
                 .await
                 .unwrap();
-        assert_eq!(version, "2.0.0-preview.154");
+        assert_eq!(version, "2.0.0-preview.150");
     }
 }

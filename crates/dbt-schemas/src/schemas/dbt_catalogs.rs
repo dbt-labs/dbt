@@ -26,6 +26,8 @@ const ALL_PLATFORMS: &[&str] = &[
     "bigquery",
     "duckdb",
     "lakecompute",
+    "spark",
+    "motherduck",
 ];
 
 const TARGET_FILE_SIZES: &[&str] = &["AUTO", "16MB", "32MB", "64MB", "128MB"];
@@ -33,6 +35,7 @@ const STORAGE_SERIALIZATION_POLICIES: &[&str] = &["COMPATIBLE", "OPTIMIZED"];
 const DUCKDB_ENDPOINT_TYPES: &[&str] = &["GLUE", "S3_TABLES"];
 const DUCKDB_AUTHORIZATION_TYPES: &[&str] = &["OAUTH2", "SIGV4", "NONE"];
 const DUCKDB_ACCESS_DELEGATION_MODES: &[&str] = &["VENDED_CREDENTIALS", "NONE"];
+const DUCKDB_TABLE_RESOLUTIONS: &[&str] = &["lazy", "eager"];
 const LOCAL_FS_FILE_FORMATS: &[&str] = &["parquet", "csv", "json"];
 // unity only supports delta (with UniForm) or parquet; `hudi` is rejected for
 // unity by `validate_unity_semantics`, so it is excluded here and from the
@@ -110,6 +113,7 @@ struct FieldSpec {
     name: &'static str,
     kind: FieldKind,
     required: bool,
+    json_schema_required_unless: Option<&'static str>,
     non_empty: bool,
     forbidden: bool,
     doc: &'static str,
@@ -121,6 +125,7 @@ impl FieldSpec {
             name,
             kind,
             required: false,
+            json_schema_required_unless: None,
             non_empty: false,
             forbidden: false,
             doc: "",
@@ -143,6 +148,10 @@ impl FieldSpec {
     }
     const fn required(mut self) -> Self {
         self.required = true;
+        self
+    }
+    const fn json_schema_required_unless(mut self, sibling: &'static str) -> Self {
+        self.json_schema_required_unless = Some(sibling);
         self
     }
     const fn non_empty(mut self) -> Self {
@@ -246,6 +255,9 @@ const DUCKDB_ICEBERG_FIELDS: &[FieldSpec] = &[
     FieldSpec::string("max_table_staleness").non_empty(),
     FieldSpec::enumerated("authorization_type", DUCKDB_AUTHORIZATION_TYPES),
     FieldSpec::enumerated("access_delegation_mode", DUCKDB_ACCESS_DELEGATION_MODES),
+    FieldSpec::enumerated("table_resolution", DUCKDB_TABLE_RESOLUTIONS).doc(
+        "Controls when Iceberg table column schemas are resolved during catalog scans ('lazy' default, or 'eager'). Requires DuckDB 2.0+.",
+    ),
     FieldSpec::boolean("support_nested_namespaces"),
     FieldSpec::boolean("support_stage_create"),
     FieldSpec::boolean("purge_requested"),
@@ -291,12 +303,18 @@ const UNITY_LAKE_COMPUTE_FIELDS: &[FieldSpec] = &[
 const HIVE_METASTORE_DATABRICKS_FIELDS: &[FieldSpec] =
     &[FieldSpec::enumerated("file_format", HIVE_METASTORE_FILE_FORMATS).required()];
 
+const SPARK_ICEBERG_FIELDS: &[FieldSpec] = &[FieldSpec::string("catalog_database")
+    .non_empty()
+    .doc("Preconfigured Spark catalog name. Defaults to the logical catalog name.")];
+
 const BIGLAKE_BIGQUERY_FIELDS: &[FieldSpec] = &[
     FieldSpec::string("external_volume")
-        .required()
+        .json_schema_required_unless("lakehouse_catalog")
         .non_empty()
-        .doc("Cloud Storage bucket path (gs://<bucket_name>)."),
-    FieldSpec::enumerated("file_format", BIGLAKE_FILE_FORMATS).required(),
+        .doc("Cloud Storage bucket path (gs://<bucket_name>). Required unless lakehouse_catalog is set."),
+    FieldSpec::enumerated("file_format", BIGLAKE_FILE_FORMATS)
+        .json_schema_required_unless("lakehouse_catalog")
+        .doc("Data file format written to the external volume. Required unless lakehouse_catalog is set."),
     FieldSpec::string("catalog_database")
         .non_empty()
         .doc("GCP project where models using this catalog should land. When set, takes precedence over model database config and target.database."),
@@ -326,6 +344,16 @@ const LOCAL_FILESYSTEM_DUCKDB_FIELDS: &[FieldSpec] = &[
     FieldSpec::string("root_path").required().non_empty(),
     FieldSpec::enumerated("file_format", LOCAL_FS_FILE_FORMATS)
         .doc("Local file extension / DuckDB COPY format. Defaults to parquet."),
+];
+
+const MOTHERDUCK_FIELDS: &[FieldSpec] = &[
+    FieldSpec::string("attach_database")
+        .non_empty()
+        .doc("MotherDuck database to attach. Defaults to the catalog name."),
+    FieldSpec::string("catalog_database")
+        .required()
+        .non_empty()
+        .doc("ATTACH alias that models in this catalog are built under."),
 ];
 
 #[derive(Debug, Clone, Copy)]
@@ -371,23 +399,25 @@ const CATALOG_SCHEMAS: &[CatalogTypeSchema] = &[
     CatalogTypeSchema {
         catalog_type: CatalogType::Glue,
         table_format: "iceberg",
-        description: "AWS Glue catalog. Supports snowflake and/or duckdb connection blocks.",
+        description: "AWS Glue catalog. Supports snowflake, duckdb, lakecompute, and/or spark connection blocks.",
         presence: ConfigPresence::AtLeastOne,
         platforms: &[
             PlatformBlock::new("snowflake", LINKED_SNOWFLAKE_FIELDS),
             PlatformBlock::new("duckdb", DUCKDB_ICEBERG_FIELDS),
             PlatformBlock::new("lakecompute", GLUE_LAKE_COMPUTE_FIELDS),
+            PlatformBlock::new("spark", SPARK_ICEBERG_FIELDS),
         ],
     },
     CatalogTypeSchema {
         catalog_type: CatalogType::IcebergRest,
         table_format: "iceberg",
-        description: "Iceberg REST catalog. Supports snowflake and/or duckdb connection blocks.",
+        description: "Iceberg REST catalog. Supports snowflake, duckdb, lakecompute, and/or spark connection blocks.",
         presence: ConfigPresence::AtLeastOne,
         platforms: &[
             PlatformBlock::new("snowflake", LINKED_SNOWFLAKE_FIELDS),
             PlatformBlock::new("duckdb", DUCKDB_ICEBERG_FIELDS),
             PlatformBlock::new("lakecompute", DUCKDB_ICEBERG_FIELDS),
+            PlatformBlock::new("spark", SPARK_ICEBERG_FIELDS),
         ],
     },
     CatalogTypeSchema {
@@ -422,11 +452,12 @@ const CATALOG_SCHEMAS: &[CatalogTypeSchema] = &[
     CatalogTypeSchema {
         catalog_type: CatalogType::DuckLake,
         table_format: "default",
-        description: "DuckLake metadata store catalog. Supports duckdb and/or lakecompute connection blocks.",
+        description: "DuckLake metadata store catalog. Supports duckdb, lakecompute, and/or motherduck connection blocks.",
         presence: ConfigPresence::AtLeastOne,
         platforms: &[
             PlatformBlock::new("duckdb", DUCKLAKE_DUCKDB_FIELDS),
             PlatformBlock::new("lakecompute", DUCKLAKE_DUCKDB_FIELDS),
+            PlatformBlock::new("motherduck", MOTHERDUCK_FIELDS),
         ],
     },
     CatalogTypeSchema {
@@ -435,6 +466,13 @@ const CATALOG_SCHEMAS: &[CatalogTypeSchema] = &[
         description: "Local filesystem catalog. DuckDB platform only.",
         presence: ConfigPresence::AllRequired,
         platforms: &[PlatformBlock::new("duckdb", LOCAL_FILESYSTEM_DUCKDB_FIELDS)],
+    },
+    CatalogTypeSchema {
+        catalog_type: CatalogType::MotherDuck,
+        table_format: "default",
+        description: "Native MotherDuck database catalog. MotherDuck platform only.",
+        presence: ConfigPresence::AllRequired,
+        platforms: &[PlatformBlock::new("motherduck", MOTHERDUCK_FIELDS)],
     },
 ];
 
@@ -749,6 +787,7 @@ pub enum CatalogType {
     BiglakeMetastore,
     DuckLake,
     LocalFilesystem,
+    MotherDuck,
 
     // Has no explicit v2 catalog.
     SnowflakeBuiltIn, // superceded by Horizon above
@@ -756,6 +795,7 @@ pub enum CatalogType {
     SnowflakeNative,
     BigqueryNative,
     DuckdbNative,
+    SparkNative,
 }
 
 impl CatalogType {
@@ -776,11 +816,13 @@ impl CatalogType {
             Ok(Self::DuckLake)
         } else if raw.eq_ignore_ascii_case("local_filesystem") {
             Ok(Self::LocalFilesystem)
+        } else if raw.eq_ignore_ascii_case("motherduck") {
+            Ok(Self::MotherDuck)
         } else {
             err!(
                 code => ErrorCode::InvalidConfig,
                 hacky_yml_loc => Some(span.clone()),
-                "type '{}' invalid. choose one of (horizon|glue|iceberg_rest|unity|hive_metastore|biglake_metastore|ducklake|local_filesystem)",
+                "type '{}' invalid. choose one of (horizon|glue|iceberg_rest|unity|hive_metastore|biglake_metastore|ducklake|local_filesystem|motherduck)",
                 raw
             )
         }
@@ -796,10 +838,12 @@ impl CatalogType {
             Self::BiglakeMetastore => "biglake_metastore",
             Self::DuckLake => "ducklake",
             Self::LocalFilesystem => "local_filesystem",
+            Self::MotherDuck => "motherduck",
             Self::SnowflakeBuiltIn => "BUILT_IN",
             Self::SnowflakeNative => "INFO_SCHEMA",
             Self::BigqueryNative => "INFO_SCHEMA",
             Self::DuckdbNative => "duckdb",
+            Self::SparkNative => "spark",
         }
     }
 
@@ -828,7 +872,9 @@ impl CatalogType {
             Self::DuckLake
             | Self::LocalFilesystem
             | Self::BiglakeMetastore
-            | Self::HiveMetastore => false,
+            | Self::HiveMetastore
+            | Self::SparkNative
+            | Self::MotherDuck => false,
             // Native platform storage is not readable by an external engine at all --
             // this is the warehouse-native case the check exists to catch.
             Self::SnowflakeNative | Self::BigqueryNative | Self::DuckdbNative => false,
@@ -856,7 +902,9 @@ impl CatalogType {
             | Self::SnowflakeBuiltIn
             | Self::SnowflakeNative
             | Self::BigqueryNative
-            | Self::DuckdbNative => false,
+            | Self::DuckdbNative
+            | Self::SparkNative
+            | Self::MotherDuck => false,
         }
     }
 
@@ -872,8 +920,10 @@ impl CatalogType {
             "biglake_metastore" => Self::BiglakeMetastore,
             "ducklake" => Self::DuckLake,
             "local_filesystem" => Self::LocalFilesystem,
+            "motherduck" => Self::MotherDuck,
             "BUILT_IN" => Self::SnowflakeBuiltIn,
             "duckdb" => Self::DuckdbNative,
+            "spark" => Self::SparkNative,
             "INFO_SCHEMA" => match adapter_type {
                 dbt_adapter_core::AdapterType::Bigquery => Self::BigqueryNative,
                 dbt_adapter_core::AdapterType::Snowflake => Self::SnowflakeNative,
@@ -976,7 +1026,9 @@ pub trait PhysicalFormatResolver {
                 | CatalogType::SnowflakeBuiltIn
                 | CatalogType::SnowflakeNative
                 | CatalogType::BigqueryNative
-                | CatalogType::DuckdbNative => PhysicalTableFormat::Default,
+                | CatalogType::DuckdbNative
+                | CatalogType::SparkNative
+                | CatalogType::MotherDuck => PhysicalTableFormat::Default,
                 CatalogType::DuckLake => PhysicalTableFormat::DuckLake,
             },
             TableFormat::Iceberg => match self.catalog_type() {
@@ -990,7 +1042,9 @@ pub trait PhysicalFormatResolver {
                 | CatalogType::SnowflakeBuiltIn
                 | CatalogType::SnowflakeNative
                 | CatalogType::BigqueryNative
-                | CatalogType::DuckdbNative => PhysicalTableFormat::Iceberg,
+                | CatalogType::DuckdbNative
+                | CatalogType::SparkNative
+                | CatalogType::MotherDuck => PhysicalTableFormat::Iceberg,
                 CatalogType::DuckLake => PhysicalTableFormat::DuckLake,
             },
         }
@@ -1103,6 +1157,33 @@ impl<'a> CatalogSpecView<'a> {
         self.config
             .get(yml::Value::from(platform))
             .and_then(|v| v.as_mapping())
+    }
+
+    /// Whether the `lakecompute` adapter can read tables in this catalog: its
+    /// type is one lakecompute reads, configured for a platform it reads through.
+    pub fn lake_compute_can_read(&self) -> bool {
+        if !self.catalog_type.lake_compute_can_read() {
+            return false;
+        }
+        match self.catalog_type {
+            CatalogType::Glue => {
+                self.config_block("lakecompute").is_some()
+                    || self.config_block("snowflake").is_some()
+            }
+            CatalogType::Unity => self.config_block("lakecompute").is_some(),
+            CatalogType::Horizon | CatalogType::IcebergRest | CatalogType::SnowflakeBuiltIn => {
+                self.config_block("snowflake").is_some()
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns true for a BigLake metastore catalog with BigQuery config and no Lakehouse Runtime Catalog.
+    pub fn is_bigquery_managed_iceberg(&self) -> bool {
+        self.catalog_type == CatalogType::BiglakeMetastore
+            && self.config_block("bigquery").is_some_and(|block| {
+                get_str(block, "lakehouse_catalog").is_ok_and(|name| name.is_none())
+            })
     }
 
     // ===== Post-hoc semantic validators =====
@@ -1288,16 +1369,39 @@ impl<'a> CatalogSpecView<'a> {
     }
 
     fn validate_biglake_semantics(&self, bigquery: &yml::Mapping) -> FsResult<()> {
-        let external_volume = get_str(bigquery, "external_volume")?
-            .expect("structural validation ensures external_volume is present");
-        if !external_volume.starts_with("gs://") {
+        let is_lrc = get_str(bigquery, "lakehouse_catalog")?.is_some();
+
+        match get_str(bigquery, "external_volume")? {
+            Some(external_volume) => {
+                if !external_volume.starts_with("gs://") {
+                    return err!(
+                        code => ErrorCode::InvalidConfig,
+                        hacky_yml_loc => field_span(bigquery, "external_volume").cloned(),
+                        "Catalog '{}' biglake_metastore/bigquery 'external_volume' must be a GCS path starting with gs://",
+                        self.name
+                    );
+                }
+            }
+            None if is_lrc => {}
+            None => {
+                return err!(
+                    code => ErrorCode::InvalidConfig,
+                    hacky_yml_loc => field_span(bigquery, "external_volume").cloned(),
+                    "Catalog '{}' biglake_metastore/bigquery requires 'external_volume'",
+                    self.name
+                );
+            }
+        }
+
+        if get_str(bigquery, "file_format")?.is_none() && !is_lrc {
             return err!(
                 code => ErrorCode::InvalidConfig,
-                hacky_yml_loc => field_span(bigquery, "external_volume").cloned(),
-                "Catalog '{}' biglake_metastore/bigquery 'external_volume' must be a GCS path starting with gs://",
+                hacky_yml_loc => field_span(bigquery, "file_format").cloned(),
+                "Catalog '{}' biglake_metastore/bigquery requires 'file_format'",
                 self.name
             );
         }
+
         Ok(())
     }
 }
@@ -1499,12 +1603,14 @@ impl CatalogRegistry {
                     catalog.validate_duckdb_semantics(duckdb, "ducklake")?;
                 }
             }
-            CatalogType::HiveMetastore | CatalogType::LocalFilesystem => {}
+            CatalogType::HiveMetastore | CatalogType::LocalFilesystem | CatalogType::MotherDuck => {
+            }
             // These are not supported as explicit catalog types in catalogs.yml's `type` field.
             CatalogType::SnowflakeBuiltIn
             | CatalogType::SnowflakeNative
             | CatalogType::BigqueryNative
-            | CatalogType::DuckdbNative => {
+            | CatalogType::DuckdbNative
+            | CatalogType::SparkNative => {
                 unreachable!(
                     "catalogs.yml has no support for an explicit catalog type of {}",
                     catalog.catalog_type.as_str()
@@ -1591,6 +1697,7 @@ impl CatalogRegistry {
     fn fields_schema(fields: &[FieldSpec]) -> serde_json::Value {
         let mut props = serde_json::Map::new();
         let mut required = Vec::new();
+        let mut conditional: Vec<(&'static str, Vec<&'static str>)> = Vec::new();
         for f in fields.iter().filter(|f| !f.forbidden) {
             let mut schema = match f.kind {
                 FieldKind::Str => serde_json::json!({ "type": "string" }),
@@ -1615,6 +1722,11 @@ impl CatalogRegistry {
             props.insert(f.name.to_string(), schema);
             if f.required {
                 required.push(f.name);
+            } else if let Some(sibling) = f.json_schema_required_unless {
+                match conditional.iter_mut().find(|(s, _)| *s == sibling) {
+                    Some((_, names)) => names.push(f.name),
+                    None => conditional.push((sibling, vec![f.name])),
+                }
             }
         }
         let mut obj = serde_json::json!({
@@ -1624,6 +1736,17 @@ impl CatalogRegistry {
         });
         if !required.is_empty() {
             obj["required"] = serde_json::json!(required);
+        }
+        if !conditional.is_empty() {
+            obj["allOf"] = serde_json::json!(
+                conditional
+                    .into_iter()
+                    .map(|(sibling, names)| serde_json::json!({
+                        "if": { "not": { "required": [sibling] } },
+                        "then": { "required": names },
+                    }))
+                    .collect::<Vec<_>>()
+            );
         }
         obj
     }
@@ -2081,6 +2204,31 @@ catalogs:
     }
 
     #[test]
+    fn biglake_managed_iceberg_requires_bigquery_block() {
+        for (config, expected) in [
+            ("duckdb:\n        endpoint: http://localhost:8181", false),
+            (
+                "bigquery:\n        external_volume: gs://bucket\n        file_format: parquet",
+                true,
+            ),
+            ("bigquery:\n        lakehouse_catalog: sales_catalog", false),
+            ("bigquery:\n        lakehouse_catalog: 1", false),
+        ] {
+            let yaml = format!(
+                "catalogs:\n  - name: cat1\n    type: biglake_metastore\n    table_format: iceberg\n    config:\n      {config}\n"
+            );
+            let value: yml::Value = yml::from_str(&yaml).unwrap();
+            let view =
+                DbtCatalogsView::from_mapping(value.as_mapping().unwrap(), value.span()).unwrap();
+            assert_eq!(
+                view.catalogs[0].is_bigquery_managed_iceberg(),
+                expected,
+                "{config}"
+            );
+        }
+    }
+
+    #[test]
     fn biglake_accepts_lakehouse_catalog() {
         let yaml = r#"
 catalogs:
@@ -2128,6 +2276,60 @@ catalogs:
 "#;
         let res = parse_and_validate(yaml);
         assert!(res.is_err(), "expected error but got Ok");
+    }
+
+    // dbt-labs/fs: docs/build/iceberg/adapters/bigquery-iceberg-support.md's own LRC
+    // example omits external_volume/file_format entirely ("An LRC catalog doesn't
+    // need external_volume or file_format"). Confirm that config actually validates.
+    #[test]
+    fn biglake_lrc_without_external_volume_or_file_format_validates() {
+        let yaml = r#"
+catalogs:
+  - name: cat1
+    type: biglake_metastore
+    table_format: iceberg
+    config:
+      bigquery:
+        lakehouse_catalog: "sales_catalog"
+"#;
+        parse_and_validate(yaml)
+            .expect("bigquery LRC catalog without external_volume/file_format should validate");
+    }
+
+    #[test]
+    fn biglake_without_lakehouse_catalog_still_requires_external_volume() {
+        let yaml = r#"
+catalogs:
+  - name: cat1
+    type: biglake_metastore
+    table_format: iceberg
+    config:
+      bigquery:
+        file_format: parquet
+"#;
+        let error = parse_and_validate(yaml).unwrap_err();
+        assert!(
+            error.to_string().contains("requires 'external_volume'"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn biglake_without_lakehouse_catalog_still_requires_file_format() {
+        let yaml = r#"
+catalogs:
+  - name: cat1
+    type: biglake_metastore
+    table_format: iceberg
+    config:
+      bigquery:
+        external_volume: "gs://bucket"
+"#;
+        let error = parse_and_validate(yaml).unwrap_err();
+        assert!(
+            error.to_string().contains("requires 'file_format'"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]
@@ -2790,6 +2992,76 @@ catalogs:
         );
     }
 
+    #[test]
+    fn duckdb_table_resolution_valid() {
+        for mode in ["lazy", "eager", "LAZY", "EAGER"] {
+            let yaml = format!(
+                r#"
+catalogs:
+  - name: res_cat
+    type: iceberg_rest
+    table_format: iceberg
+    config:
+      duckdb:
+        endpoint: "https://example.com"
+        table_resolution: {mode}
+"#
+            );
+            parse_and_validate(&yaml)
+                .unwrap_or_else(|e| panic!("table_resolution={mode} should validate: {e}"));
+        }
+
+        // Accepted on all DuckDB Iceberg REST catalog types (horizon, glue, unity).
+        let multi = r#"
+catalogs:
+  - name: horizon_cat
+    type: horizon
+    table_format: iceberg
+    config:
+      duckdb:
+        endpoint: "https://horizon.example.com"
+        warehouse: "wh"
+        table_resolution: eager
+  - name: glue_cat
+    type: glue
+    table_format: iceberg
+    config:
+      duckdb:
+        endpoint_type: GLUE
+        table_resolution: eager
+  - name: unity_cat
+    type: unity
+    table_format: iceberg
+    config:
+      duckdb:
+        endpoint: "https://unity.example.com"
+        table_resolution: lazy
+"#;
+        parse_and_validate(multi)
+            .expect("table_resolution should validate across horizon, glue, and unity");
+    }
+
+    #[test]
+    fn duckdb_table_resolution_invalid() {
+        let yaml = r#"
+catalogs:
+  - name: res_cat
+    type: iceberg_rest
+    table_format: iceberg
+    config:
+      duckdb:
+        endpoint: "https://example.com"
+        table_resolution: sometimes
+"#;
+        let res = parse_and_validate(yaml);
+        assert!(res.is_err(), "expected error");
+        assert!(
+            format!("{res:?}").contains("table_resolution")
+                && format!("{res:?}").contains("invalid"),
+            "unexpected: {res:?}"
+        );
+    }
+
     // -----------------------------------------------------------------------
     // DuckDB config: full config with all optional keys
     // -----------------------------------------------------------------------
@@ -2812,6 +3084,7 @@ catalogs:
         max_table_staleness: "10 minutes"
         authorization_type: OAUTH2
         access_delegation_mode: VENDED_CREDENTIALS
+        table_resolution: eager
         support_nested_namespaces: true
         support_stage_create: false
         purge_requested: true
@@ -3048,6 +3321,89 @@ catalogs:
         assert!(
             msg.contains("requires table_format='default'"),
             "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
+    fn motherduck_ducklake_catalog_validates() {
+        let yaml = r#"
+catalogs:
+  - name: hot_dog_lake
+    type: ducklake
+    table_format: default
+    config:
+      motherduck:
+        attach_database: hot_dog_lake_db
+        catalog_database: hot_dog_lake
+"#;
+        parse_and_validate(yaml).expect("MotherDuck DuckLake catalog should validate");
+    }
+
+    #[test]
+    fn motherduck_catalog_validates() {
+        let yaml = r#"
+catalogs:
+  - name: reporting
+    type: motherduck
+    table_format: default
+    config:
+      motherduck:
+        attach_database: actual_database_name
+        catalog_database: reporting_alias
+"#;
+        parse_and_validate(yaml).expect("native MotherDuck catalog should validate");
+    }
+
+    #[test]
+    fn motherduck_catalog_requires_catalog_database() {
+        let yaml = r#"
+catalogs:
+  - name: reporting
+    type: motherduck
+    table_format: default
+    config:
+      motherduck:
+        attach_database: actual_database_name
+"#;
+        let error = parse_and_validate(yaml).unwrap_err().to_string();
+        assert!(
+            error.contains("requires 'catalog_database'"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn motherduck_catalog_fields_must_be_non_empty() {
+        for (field, other) in [
+            ("attach_database", "catalog_database: reporting"),
+            ("catalog_database", "attach_database: actual_database_name"),
+        ] {
+            let yaml = format!(
+                "catalogs:\n  - name: reporting\n    type: motherduck\n    table_format: default\n    config:\n      motherduck:\n        {field}: '  '\n        {other}\n"
+            );
+            let error = parse_and_validate(&yaml).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("'{field}' must be non-empty")),
+                "unexpected error: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn motherduck_catalog_rejects_iceberg_table_format() {
+        let yaml = r#"
+catalogs:
+  - name: reporting
+    type: motherduck
+    table_format: iceberg
+    config:
+      motherduck:
+        catalog_database: reporting
+"#;
+        let error = parse_and_validate(yaml).unwrap_err().to_string();
+        assert!(
+            error.contains("requires table_format='default'"),
+            "unexpected error: {error}"
         );
     }
 
@@ -3423,6 +3779,31 @@ catalogs:
     }
 
     #[test]
+    fn biglake_json_schema_requires_volume_and_format_only_without_lrc() {
+        let schema = catalogs_json_schema();
+        let bigquery = schema["properties"]["catalogs"]["items"]["oneOf"]
+            .as_array()
+            .expect("oneOf array")
+            .iter()
+            .find(|branch| branch["properties"]["type"]["const"] == "biglake_metastore")
+            .expect("biglake_metastore catalog schema branch")["properties"]["config"]["properties"]
+            ["bigquery"]
+            .clone();
+
+        assert!(
+            bigquery["required"].is_null(),
+            "external_volume/file_format must not be unconditionally required: {bigquery}"
+        );
+        assert_eq!(
+            bigquery["allOf"],
+            serde_json::json!([{
+                "if": { "not": { "required": ["lakehouse_catalog"] } },
+                "then": { "required": ["external_volume", "file_format"] },
+            }])
+        );
+    }
+
+    #[test]
     fn owner_and_meta_appear_in_json_schema() {
         let schema = catalogs_json_schema();
         let branches = schema["properties"]["catalogs"]["items"]["oneOf"]
@@ -3563,5 +3944,54 @@ catalogs:
             msg.contains("Key 'meta' must be a mapping"),
             "unexpected error: {msg}"
         );
+    }
+
+    #[test]
+    fn spark_glue_catalog_is_valid() {
+        parse_and_validate(
+            r#"
+catalogs:
+  - name: glue_prod
+    type: glue
+    table_format: iceberg
+    config:
+      spark:
+        catalog_database: prod_glue
+"#,
+        )
+        .expect("Spark Glue catalog should validate");
+    }
+
+    #[test]
+    fn spark_iceberg_rest_catalog_is_valid() {
+        parse_and_validate(
+            r#"
+catalogs:
+  - name: polaris
+    type: iceberg_rest
+    table_format: iceberg
+    config:
+      spark: {}
+"#,
+        )
+        .expect("Spark Iceberg REST catalog should validate");
+    }
+
+    #[test]
+    fn spark_iceberg_catalog_rejects_inline_connection_fields() {
+        let result = parse_and_validate(
+            r#"
+catalogs:
+  - name: polaris
+    type: iceberg_rest
+    table_format: iceberg
+    config:
+      spark:
+        endpoint: https://example.com/api/catalog
+"#,
+        );
+        let message = format!("{result:?}");
+        assert!(result.is_err());
+        assert!(message.contains("Unknown key 'endpoint'"));
     }
 }

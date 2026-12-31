@@ -1,0 +1,10 @@
+# In-memory duckdb: the database exists only in the dbt process, so a Python model can
+# reach it only through dbt.
+python_models:
+  target: duckdb_mem
+  outputs:
+    duckdb_mem:
+      type: duckdb
+      path: ':memory:'
+      threads: 1
+      schema: main

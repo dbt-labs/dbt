@@ -1,0 +1,9 @@
+name: 'python_model_raises'
+config-version: 2
+version: '0.1'
+
+profile: 'python_model_raises'
+
+model-paths: ["models"]
+clean-targets:
+  - "target"

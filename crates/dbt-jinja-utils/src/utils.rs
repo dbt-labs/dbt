@@ -1,16 +1,10 @@
-use dbt_adapter::Adapter;
-use dbt_adapter::relation::render_effective_relation;
-use dbt_adapter_core::AdapterType;
 use dbt_common::{ErrorCode, FsError, fs_err};
 use dbt_common::{FsResult, constants::DBT_CTE_PREFIX, error::MacroSpan, stdfs};
 use dbt_frontend_common::{error::CodeLocation, span::Span};
-use dbt_schemas::schemas::common::ResolvedQuoting;
 use dbt_schemas::schemas::project::ResolvableConfig;
 use dbt_schemas::schemas::telemetry::NodeType;
-use dbt_schemas::schemas::{
-    CommonAttributes, DbtModel, DbtSeed, DbtSnapshot, DbtTest, DbtUnitTest, InternalDbtNode,
-};
-use dbt_yaml::{Spanned, Value as YmlValue};
+use dbt_schemas::schemas::{CommonAttributes, InternalDbtNode};
+use dbt_yaml::Spanned;
 use minijinja::arg_utils::ArgParser;
 use minijinja::constants::{ROOT_PACKAGE_NAME, TARGET_PACKAGE_NAME, TARGET_UNIQUE_ID, THREAD_ID};
 use minijinja::{
@@ -19,7 +13,7 @@ use minijinja::{
     value::{Rest, Value as MinijinjaValue, ValueKind},
 };
 use regex::Regex;
-use serde::Deserialize;
+use serde::Serialize;
 use sqlparser::dialect::GenericDialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Location, Token, Tokenizer};
@@ -34,14 +28,12 @@ use std::{
 };
 
 use crate::listener::RenderingEventListenerFactory;
+use crate::render_trace::{RenderTrace, RenderTraceListener};
 use minijinja::listener::RenderingEventListener;
 
 use crate::{jinja_environment::JinjaEnv, phases::parse::sql_resource::SqlResource};
 
 pub use dbt_jinja_vars::{DBT_INTERNAL_ENV_VAR_PREFIX, SECRET_ENV_VAR_PREFIX};
-
-/// The version of dbt used in this crate
-pub const DBT_VERSION: &str = "2.0.0"; // easter egg jokes for now
 
 /// A lazy initialized mutex-protected hash map for storing environment variables
 pub static ENV_VARS: LazyLock<Mutex<HashMap<String, String>>> =
@@ -177,10 +169,14 @@ pub fn inject_and_persist_ephemeral_models(
     is_current_model_ephemeral: bool,
     ephemeral_dir: &Path,
 ) -> FsResult<String> {
+    // A model's file is found by the name characters after the CTE prefix
+    // (`extract_ephemeral_model_names`). A name with any other character can never be read
+    // back, and it can name a path outside `ephemeral_dir`, so its file is not written.
+    let persist = is_current_model_ephemeral && model_name.chars().all(is_cte_name_char);
+    let ephemeral_path = ephemeral_dir.join(format!("{model_name}.sql"));
     if !sql.contains(DBT_CTE_PREFIX) {
         // Write the ephemeral model to the ephemeral directory
-        if is_current_model_ephemeral {
-            let ephemeral_path = ephemeral_dir.join(format!("{model_name}.sql"));
+        if persist {
             stdfs::create_dir_all(ephemeral_path.parent().unwrap())?;
             stdfs::write(
                 ephemeral_path,
@@ -210,6 +206,21 @@ pub fn inject_and_persist_ephemeral_models(
                     Err(err) => return Err(err),
                 }
             }
+            Err(_) if matches!(stdfs::exists(&ephemeral_path), Ok(false)) => {
+                // Not a breaking change: this read failed before too, with an error that
+                // named only the missing file. The message now says the root cause.
+                return Err(fs_err!(
+                    ErrorCode::IoError,
+                    "The ephemeral model '{}' was not found: {} does not exist. dbt reads \
+                     the name of an ephemeral model after `{}` up to the first character \
+                     that is not a letter, a digit or `_`. A model cannot refer to an \
+                     ephemeral model whose alias has another character, such as `/`, `.` \
+                     or `-`: change that alias.",
+                    model_name,
+                    ephemeral_path.display(),
+                    DBT_CTE_PREFIX,
+                ));
+            }
             Err(err) => return Err(err),
         };
 
@@ -224,8 +235,7 @@ pub fn inject_and_persist_ephemeral_models(
     }
     // Write all CTEs up to this point for this model for next use.
     // this avoid graph walk for ephemeral models
-    if is_current_model_ephemeral {
-        let ephemeral_path = ephemeral_dir.join(format!("{model_name}.sql"));
+    if persist {
         stdfs::create_dir_all(ephemeral_path.parent().unwrap())?;
         let cte_line = format!("{DBT_CTE_PREFIX}{model_name} as (\n{final_sql}\n)");
         all_ctes.push(cte_line);
@@ -240,11 +250,16 @@ pub fn inject_and_persist_ephemeral_models(
     let ctes = all_ctes.join(", ");
     if let Some((sql, insertion)) = inject_ctes_into_existing_with(&final_sql, &ctes) {
         final_sql = sql;
+        let inserted = inserted_ctes_spans(macro_spans, insertion);
         shift_macro_spans_after_insertion(macro_spans, insertion);
+        let index = macro_spans
+            .items
+            .partition_point(|(_, expanded)| expanded.start_offset < insertion.offset);
+        macro_spans.items.insert(index, inserted);
     } else {
         // Preserve the wrapper fallback for statements without a leading WITH clause.
         final_sql = format!(
-            "with {ctes}\n--EPHEMERAL-SELECT-WRAPPER-START\nselect * from (\n{final_sql}\n--EPHEMERAL-SELECT-WRAPPER-END\n)"
+            "with {ctes}\n--EPHEMERAL-SELECT-WRAPPER-START\nselect * from (\n{final_sql}\n--EPHEMERAL-SELECT-WRAPPER-END\n) as {model_name}"
         );
         let added_lines = ctes.lines().count() + 2;
         let added_offset = ctes.len() + 23;
@@ -341,6 +356,45 @@ fn byte_offset_at_location(sql: &str, target: Location) -> Option<usize> {
     (line == target.line && col == target.column).then_some(sql.len())
 }
 
+/// The span pair for CTEs spliced in at `insertion`, computed before the
+/// spans are shifted. The CTEs have no source text, so they map to an empty
+/// span at the source position of the insertion point. Without it, compiled
+/// offsets between the insertion and the next span map to the source as if
+/// nothing had been inserted, landing past their real position.
+fn inserted_ctes_spans(
+    macro_spans: &MacroSpans,
+    insertion: Insertion,
+) -> (minijinja::machinery::Span, minijinja::machinery::Span) {
+    let source = dbt_common::CodeLocationWithFile::new(
+        insertion.line,
+        insertion.col,
+        insertion.offset,
+        PathBuf::new(),
+    )
+    .get_source_location(&macro_spans_to_macro_span_vec(macro_spans));
+    let source = minijinja::machinery::Span {
+        start_line: source.line,
+        start_col: source.col,
+        start_offset: source.index,
+        end_line: source.line,
+        end_col: source.col,
+        end_offset: source.index,
+    };
+    let expanded = minijinja::machinery::Span {
+        start_line: insertion.line,
+        start_col: insertion.col,
+        start_offset: insertion.offset,
+        end_line: insertion.line + insertion.added_lines,
+        end_col: if insertion.added_lines == 0 {
+            insertion.col + insertion.added_cols
+        } else {
+            insertion.trailing_cols
+        },
+        end_offset: insertion.offset + insertion.added_bytes,
+    };
+    (source, expanded)
+}
+
 fn shift_macro_spans_after_insertion(macro_spans: &mut MacroSpans, insertion: Insertion) {
     for (_, expanded) in &mut macro_spans.items {
         if expanded.end_offset <= insertion.offset {
@@ -381,6 +435,11 @@ fn shift_span_position(line: &mut u32, col: &mut u32, offset: &mut u32, insertio
     }
 }
 
+/// Whether `c` can be part of the model name in a `__dbt__cte__` reference.
+fn is_cte_name_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
 /// Extract all model names from `__dbt__cte__` references
 fn extract_ephemeral_model_names(sql: &str) -> Vec<&str> {
     let mut seen = HashSet::new();
@@ -396,8 +455,7 @@ fn extract_ephemeral_model_names(sql: &str) -> Vec<&str> {
         .skip(1) // first Item is a excluded, remaining Items begin with the model name
         .flat_map(|part| {
             // extract by splitting again, taking first Item
-            part.split(|c: char| !c.is_alphanumeric() && c != '_')
-                .next()
+            part.split(|c: char| !is_cte_name_char(c)).next()
         })
         .filter(|&name| seen.insert(name)) // Deduplicate the extracted names
         .collect()
@@ -422,12 +480,46 @@ fn extract_local_ephemeral_cte_names(sql: &str) -> HashSet<&str> {
 pub fn render_sql(
     sql: &str,
     env: &JinjaEnv,
-    ctx: &BTreeMap<String, Value>,
+    ctx: &impl Serialize,
     listener_factory: &dyn RenderingEventListenerFactory,
     filename: &Path,
 ) -> FsResult<String> {
-    let listeners =
+    render_sql_inner(sql, env, ctx, listener_factory, filename, None)
+}
+
+/// Renders SQL and records provenance without changing its context or output.
+pub fn render_sql_with_trace(
+    sql: &str,
+    env: &JinjaEnv,
+    ctx: &impl Serialize,
+    listener_factory: &dyn RenderingEventListenerFactory,
+    filename: &Path,
+) -> FsResult<RenderTrace> {
+    let trace = Rc::new(RenderTraceListener::new(filename));
+    let rendered = render_sql_inner(
+        sql,
+        env,
+        ctx,
+        listener_factory,
+        filename,
+        Some(trace.clone()),
+    )?;
+    Ok(trace.finish(sql, rendered))
+}
+
+fn render_sql_inner(
+    sql: &str,
+    env: &JinjaEnv,
+    ctx: &impl Serialize,
+    listener_factory: &dyn RenderingEventListenerFactory,
+    filename: &Path,
+    trace: Option<Rc<RenderTraceListener>>,
+) -> FsResult<String> {
+    let mut listeners =
         listener_factory.create_listener_bundle(filename, &CodeLocation::start_of_file(), sql);
+    if let Some(trace) = trace {
+        listeners.push(trace);
+    }
     let result = env
         .env
         .render_named_str_with_tokenizer_listeners(
@@ -456,7 +548,7 @@ pub fn render_sql(
 pub fn render_sql_with_listeners(
     sql: &str,
     env: &JinjaEnv,
-    ctx: &BTreeMap<String, Value>,
+    ctx: &impl Serialize,
     listeners: &[Rc<dyn RenderingEventListener>],
     tokenizer_listeners: &[Rc<dyn minijinja::listener::TokenizerEventListener>],
     filename: &Path,
@@ -648,63 +740,77 @@ pub fn find_macro_template(
 }
 
 /// Generate a component name using the specified macro
-pub fn generate_component_name(
+///
+/// Takes the node by value and returns it with the name, so the macro can read
+/// it without the node being copied.
+pub fn generate_component_name<T: InternalDbtNode + Clone>(
     env: &JinjaEnv,
     component: &str,
     root_project_name: &str,
     current_project_name: &str,
     base_ctx: &BTreeMap<String, Value>,
     custom_name: Option<String>,
-    node: Option<&dyn InternalDbtNode>,
+    node: T,
+) -> FsResult<(String, T)> {
+    // The macro only reads the node, but Jinja objects must be 'static, so the
+    // context can't borrow it. We lend the owned node through an `Arc` instead
+    // and take it back once the call is done.
+    let node = Arc::new(node);
+    let mut context = dbt_schemas::jinja_node::LazyNodeContext::from_node(
+        node.clone(),
+        dbt_schemas::schemas::serialization_utils::SerializationMode::KeepNone,
+    );
+    let prefix = match node.resource_type() {
+        NodeType::Model => "models",
+        NodeType::Snapshot => "snapshots",
+        NodeType::Seed => "seeds",
+        NodeType::Analysis => "analyses",
+        _ => "",
+    };
+    if !prefix.is_empty() {
+        context.transform("path", move |value| {
+            if let Some(path) = value.as_str() {
+                let stripped = Path::new(path)
+                    .strip_prefix(prefix)
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| path.to_string());
+                dbt_yaml::Value::string(stripped)
+            } else {
+                value
+            }
+        });
+    }
+    let result = generate_component_name_value(
+        env,
+        component,
+        root_project_name,
+        current_project_name,
+        base_ctx,
+        custom_name,
+        Value::from_object(context),
+    );
+    let node = Arc::unwrap_or_clone(node);
+    result.map(|name| (name, node))
+}
+
+/// Invokes a naming macro with an existing Jinja node value.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_component_name_value(
+    env: &JinjaEnv,
+    component: &str,
+    root_project_name: &str,
+    current_project_name: &str,
+    base_ctx: &BTreeMap<String, Value>,
+    custom_name: Option<String>,
+    node: Value,
 ) -> FsResult<String> {
     let macro_name = format!("generate_{component}_name");
-    // find the macro template - this is now cached for performance
     let template_name =
         find_macro_template(env, &macro_name, root_project_name, current_project_name)?;
-
-    // Create a state object for rendering
     let template = env.get_template(&template_name)?;
-
-    // Create a new state
-    let new_state = template.eval_to_state(base_ctx, &[])?;
-
-    // Build the args
-    let mut args = custom_name
-        .map(|name| vec![Value::from(name)])
-        .unwrap_or_else(|| vec![Value::from(())]); // If no custom name, pass in none so the macro reads from the target context
-    if let Some(node) = node {
-        let mut serialized = node.serialize_keep_none();
-        // Strip resource-type prefix from path so node.path inside macros like
-        // generate_schema_name matches dbt-core convention ("staging/model.sql"
-        // not "models/staging/model.sql"). build_flat_graph does the same for
-        // graph.nodes.
-        let prefix = match node.resource_type() {
-            NodeType::Model => "models",
-            NodeType::Snapshot => "snapshots",
-            NodeType::Seed => "seeds",
-            NodeType::Analysis => "analyses",
-            _ => "",
-        };
-        if !prefix.is_empty() {
-            if let YmlValue::Mapping(ref mut map, _) = serialized {
-                let path_key = YmlValue::string("path".to_string());
-                if let Some(path_value) = map.get(&path_key) {
-                    if let Some(path_str) = path_value.as_str() {
-                        let stripped = Path::new(path_str)
-                            .strip_prefix(prefix)
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .unwrap_or_else(|_| path_str.to_string());
-                        map.insert(path_key, YmlValue::string(stripped));
-                    }
-                }
-            }
-        }
-        args.push(Value::from_serialize(serialized));
-    }
-
-    // Call the macro
-    let result = new_state
-        .call_macro_raw(macro_name.as_str(), &args, &[])
+    let state = template.eval_to_state(base_ctx, &[])?;
+    state
+        .call_macro_raw(&macro_name, &[Value::from(custom_name), node], &[])
         .map(|v| match v.kind() {
             ValueKind::None => "".to_string(),
             _ => v.to_string().trim().to_string(),
@@ -714,9 +820,7 @@ pub fn generate_component_name(
                 err,
                 format!("Failed to run macro {macro_name} for component {component}"),
             ))
-        })?;
-    // Return the result
-    Ok(result)
+        })
 }
 
 /// Clear template cache (primarily for testing purposes)
@@ -726,89 +830,13 @@ pub fn clear_template_cache() {
     }
 }
 
-/// Generate a relation name from database, schema, alias
-pub fn generate_relation_name(
-    parse_adapter: Arc<Adapter>,
-    database: &str,
-    schema: &str,
-    identifier: &str,
-    quote_config: ResolvedQuoting,
-) -> FsResult<String> {
-    generate_relation_name_with_target(
-        parse_adapter,
-        database,
-        schema,
-        identifier,
-        quote_config,
-        None,
-    )
-}
-
-/// Generate a relation name using a node's resolved destination.
-pub fn generate_relation_name_with_target(
-    parse_adapter: Arc<Adapter>,
-    database: &str,
-    schema: &str,
-    identifier: &str,
-    quote_config: ResolvedQuoting,
-    target: Option<AdapterType>,
-) -> FsResult<String> {
-    render_effective_relation(
-        parse_adapter.adapter_type(),
-        database,
-        schema,
-        identifier,
-        quote_config,
-        target,
-    )
-}
-
 type NodeId = String;
 /// Returns the metadata of the current model from the given Jinja execution state
 pub fn node_metadata_from_state(state: &State) -> Option<(NodeId, PathBuf)> {
-    match state.lookup("model", &[]) {
-        Some(node) => {
-            if let Ok(model) = DbtModel::deserialize(&node) {
-                Some((
-                    model.__common_attr__.unique_id,
-                    model.__common_attr__.original_file_path.to_path_buf(),
-                ))
-            } else if let Ok(test) = DbtTest::deserialize(&node) {
-                Some((
-                    test.__common_attr__.unique_id,
-                    test.__common_attr__.original_file_path.to_path_buf(),
-                ))
-            } else if let Ok(snapshot) = DbtSnapshot::deserialize(&node) {
-                Some((
-                    snapshot.__common_attr__.unique_id,
-                    snapshot.__common_attr__.original_file_path.to_path_buf(),
-                ))
-            } else if let Ok(seed) = DbtSeed::deserialize(&node) {
-                Some((
-                    seed.__common_attr__.unique_id,
-                    seed.__common_attr__.original_file_path.to_path_buf(),
-                ))
-            } else if let Ok(unit_test) = DbtUnitTest::deserialize(&node) {
-                Some((
-                    unit_test.__common_attr__.unique_id,
-                    unit_test.__common_attr__.original_file_path.to_path_buf(),
-                ))
-            } else {
-                // Fallback: direct attribute extraction for Object types
-                // (e.g. LazyModelWrapper) where full deserialization fails
-                let unique_id = node
-                    .get_attr("unique_id")
-                    .ok()
-                    .and_then(|v| v.as_str().map(|s| s.to_string()));
-                let file_path = node
-                    .get_attr("original_file_path")
-                    .ok()
-                    .and_then(|v| v.as_str().map(PathBuf::from));
-                unique_id.zip(file_path)
-            }
-        }
-        None => None,
-    }
+    let node = state.lookup("model", &[])?;
+    let unique_id = node.get_attr("unique_id").ok()?.as_str()?.to_owned();
+    let file_path = PathBuf::from(node.get_attr("original_file_path").ok()?.as_str()?);
+    Some((unique_id, file_path))
 }
 
 /// Render a reference or source string and return the corresponding SqlResource
@@ -870,22 +898,24 @@ pub fn dependency_package_name_from_ctx<'a>(
 
 /// Add common context vars for tasks
 pub fn add_task_context(
-    base_context: &mut BTreeMap<String, Value>,
+    base_context: &mut impl Extend<(String, Value)>,
     common: &CommonAttributes,
     thread_id: &i32,
 ) {
-    base_context.insert(
-        TARGET_PACKAGE_NAME.to_string(),
-        MinijinjaValue::from(common.package_name.clone()),
-    );
-    base_context.insert(
-        TARGET_UNIQUE_ID.to_string(),
-        MinijinjaValue::from(common.unique_id.clone()),
-    );
-    base_context.insert(
-        THREAD_ID.to_string(),
-        MinijinjaValue::from(format!("Thread-{}", thread_id)),
-    );
+    base_context.extend([
+        (
+            TARGET_PACKAGE_NAME.to_string(),
+            MinijinjaValue::from(common.package_name.clone()),
+        ),
+        (
+            TARGET_UNIQUE_ID.to_string(),
+            MinijinjaValue::from(common.unique_id.clone()),
+        ),
+        (
+            THREAD_ID.to_string(),
+            MinijinjaValue::from(format!("Thread-{}", thread_id)),
+        ),
+    ]);
 }
 
 #[cfg(test)]
@@ -896,10 +926,13 @@ mod tests {
         Environment, MacroSpans, context, listener::RenderingEventListener, machinery::Span,
     };
 
+    use dbt_common::error::CodeLocationWithFile;
+
     use crate::listener::DefaultRenderingEventListener;
 
     use super::{
-        find_macro_template, inject_ctes_into_existing_with, raw_source_spans_to_macro_span_vec,
+        find_macro_template, inject_and_persist_ephemeral_models, inject_ctes_into_existing_with,
+        macro_spans_to_macro_span_vec, raw_source_spans_to_macro_span_vec,
         shift_macro_spans_after_insertion,
     };
     use crate::jinja_environment::JinjaEnv;
@@ -1052,6 +1085,78 @@ mod tests {
     }
 
     #[test]
+    fn spliced_ephemeral_ctes_map_to_the_source_insertion_point() {
+        let source =
+            "WITH parent AS (\n    SELECT * FROM {{ ref('eph') }}\n)\nSELECT * FROM parent";
+        let rendered = source.replace("{{ ref('eph') }}", "__dbt__cte__eph");
+        let ref_start = source.find("{{").unwrap() as u32;
+        let ref_end = (source.find("}}").unwrap() + 2) as u32;
+        let cte_start = rendered.find("__dbt__cte__eph").unwrap() as u32;
+        let mut macro_spans = MacroSpans {
+            items: vec![(
+                Span {
+                    start_line: 2,
+                    start_col: ref_start - 16,
+                    start_offset: ref_start,
+                    end_line: 2,
+                    end_col: ref_end - 16,
+                    end_offset: ref_end,
+                },
+                Span {
+                    start_line: 2,
+                    start_col: cte_start - 16,
+                    start_offset: cte_start,
+                    end_line: 2,
+                    end_col: cte_start - 16 + "__dbt__cte__eph".len() as u32,
+                    end_offset: cte_start + "__dbt__cte__eph".len() as u32,
+                },
+            )],
+            ..Default::default()
+        };
+        let ephemeral_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            ephemeral_dir.path().join("eph.sql"),
+            "__dbt__cte__eph as (\nselect 1 as id\n)",
+        )
+        .unwrap();
+
+        let compiled = inject_and_persist_ephemeral_models(
+            rendered,
+            &mut macro_spans,
+            "child",
+            false,
+            ephemeral_dir.path(),
+        )
+        .unwrap();
+        let spans = macro_spans_to_macro_span_vec(&macro_spans);
+        let source_location = |compiled_offset: usize| {
+            let prefix = &compiled[..compiled_offset];
+            let line = prefix.matches('\n').count() as u32 + 1;
+            let col = prefix.rsplit('\n').next().unwrap().chars().count() as u32 + 1;
+            let location = CodeLocationWithFile::new(line, col, compiled_offset as u32, "")
+                .get_source_location(&spans);
+            (location.line, location.col, location.index)
+        };
+
+        // The spliced CTE maps to the insertion point after `WITH`.
+        assert_eq!(
+            source_location(compiled.find("__dbt__cte__eph as").unwrap()),
+            (1, 5, 4)
+        );
+        // Text after the splice keeps its source position, before and after the ref.
+        let parent = source.find("parent AS").unwrap();
+        assert_eq!(
+            source_location(compiled.find("parent AS").unwrap()),
+            (1, 6, parent as u32)
+        );
+        let last_line = source.rfind("SELECT").unwrap();
+        assert_eq!(
+            source_location(compiled.rfind("SELECT").unwrap()),
+            (4, 1, last_line as u32)
+        );
+    }
+
+    #[test]
     fn shifts_same_line_unicode_macro_span_by_character_columns() {
         let sql = "/* ☃ */ WITH existing AS (SELECT value)";
         let existing_offset = sql.find("existing").unwrap();
@@ -1107,5 +1212,59 @@ mod tests {
                 span.macro_span.start.line == 2 && span.expanded_span.start.line == 2
             })
         );
+    }
+
+    #[test]
+    fn missing_ephemeral_model_error_says_which_aliases_can_be_referred_to() {
+        let dir = tempfile::tempdir().unwrap();
+        // What a reference to an ephemeral model with the alias `nested/x` renders to.
+        let err = inject_and_persist_ephemeral_models(
+            "select * from __dbt__cte__nested/x".to_string(),
+            &mut MacroSpans::default(),
+            "reader",
+            false,
+            dir.path(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, dbt_common::ErrorCode::IoError);
+        let message = err.to_string();
+        assert!(
+            message.contains("The ephemeral model 'nested' was not found")
+                && message.contains("nested.sql does not exist")
+                && message.contains("change that alias"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn ephemeral_model_whose_name_is_not_a_cte_name_is_not_written() {
+        for sql in ["select 1", "select * from __dbt__cte__other"] {
+            let dir = tempfile::tempdir().unwrap();
+            let ephemeral_dir = dir.path().join("ephemeral");
+            std::fs::create_dir(&ephemeral_dir).unwrap();
+            std::fs::write(ephemeral_dir.join("other.sql"), "__dbt__cte__other as (\n)").unwrap();
+            for name in ["../x", "nested/other", "other", "x"] {
+                inject_and_persist_ephemeral_models(
+                    sql.to_string(),
+                    &mut MacroSpans::default(),
+                    name,
+                    true,
+                    &ephemeral_dir,
+                )
+                .unwrap();
+            }
+            // Only the two names that a reference can find are written, and `nested/other`
+            // does not replace the file of `other`.
+            let mut written = std::fs::read_dir(&ephemeral_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect::<Vec<_>>();
+            written.sort();
+            assert_eq!(written, ["other.sql", "x.sql"], "{sql}");
+            assert!(!dir.path().join("x.sql").exists(), "{sql}");
+            let other = std::fs::read_to_string(ephemeral_dir.join("other.sql")).unwrap();
+            assert!(other.contains("__dbt__cte__other as ("), "{sql}: {other}");
+            assert!(!other.contains("nested"), "{sql}: {other}");
+        }
     }
 }

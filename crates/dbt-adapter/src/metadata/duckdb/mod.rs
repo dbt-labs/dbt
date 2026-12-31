@@ -1,22 +1,28 @@
 use crate::AdapterEngine;
 use crate::adapter::adapter_impl::AdapterImpl;
-use crate::connection::AdapterConnectionFactory;
+use crate::connection::{AdapterConnectionFactory, ConnectionGuard};
 use crate::load_catalogs;
 use crate::relation::do_create_relation;
 use crate::sql_types::{TypeOps, make_arrow_field_v2};
-use crate::{AdapterResult, errors::AsyncAdapterResult, metadata::*, record_batch::RecordBatchExt};
+use crate::{AdapterResult, metadata::*};
 use arrow_schema::Schema;
+use dbt_adapter_engine::error::AsyncAdapterResult;
+use dbt_adapter_engine::record_batch::RecordBatchExt;
 
-use arrow_array::{Array, Int32Array, RecordBatch, StringArray};
+use arrow_array::{Array, Int64Array, RecordBatch, StringArray};
 
-use dbt_adapter_core::ExecutionPhase;
+use dbt_adapter_core::{AdapterType, ExecutionPhase};
 use dbt_adapter_engine::MapReduce;
-use dbt_adbc::{Connection, QueryCtx};
+use dbt_adapter_engine::cow::uppercase;
+use dbt_adapter_engine::duckdb::motherduck_attach::attach_names;
+use dbt_adapter_engine::duckdb::{
+    CatalogSpecDuckDbExt, ExternalIcebergAttach, duckdb_attaches_via,
+};
+use dbt_adbc::QueryCtx;
 use dbt_common::cancellation::Cancellable;
 use dbt_common::cancellation::CancellationToken;
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::dbt_catalogs::{
-    CatalogSpecView, CatalogType, DbtCatalogsView, PhysicalFormatResolver,
+    CatalogSpecView, DbtCatalogsView, PhysicalFormatResolver,
 };
 use dbt_schemas::schemas::{
     common::ResolvedQuoting,
@@ -24,6 +30,7 @@ use dbt_schemas::schemas::{
     profiles::DuckDBPathInfo,
     relations::base::{BaseRelation, RelationPattern},
 };
+use dbt_schemas_core::dbt_types::RelationType;
 use indexmap::IndexMap;
 use minijinja::State;
 use std::collections::btree_map::Entry;
@@ -124,7 +131,8 @@ impl MetadataAdapter for DuckDBMetadataAdapter {
         let table_names = stats_sql_result.column_values::<StringArray>("table_name")?;
 
         let column_names = stats_sql_result.column_values::<StringArray>("column_name")?;
-        let column_indices = stats_sql_result.column_values::<Int32Array>("column_index")?;
+        // INTEGER from embedded DuckDB, BIGINT from the MotherDuck endpoint.
+        let column_indices = stats_sql_result.column_values::<Int64Array>("column_index")?;
         let column_types = stats_sql_result.column_values::<StringArray>("column_type")?;
         let column_comments = stats_sql_result.column_values::<StringArray>("column_comment")?;
 
@@ -179,7 +187,7 @@ impl MetadataAdapter for DuckDBMetadataAdapter {
 
         let adapter = self.adapter.clone();
         let token_clone = token.clone();
-        let map_f = move |conn: &'_ mut dyn Connection,
+        let map_f = move |conn: &mut ConnectionGuard<'_>,
                           key: &(String, String)|
               -> AdapterResult<Arc<Schema>> {
             let (_, rendered) = key;
@@ -256,7 +264,7 @@ impl MetadataAdapter for DuckDBMetadataAdapter {
 
         let adapter = self.adapter.clone();
         let token_clone = token.clone();
-        let map_f = move |conn: &'_ mut dyn Connection,
+        let map_f = move |conn: &mut ConnectionGuard<'_>,
                           db_schema: &CatalogAndSchema|
               -> AdapterResult<Vec<Arc<dyn BaseRelation>>> {
             let ctx = QueryCtx::default().with_desc("list_relations_in_parallel");
@@ -312,35 +320,75 @@ impl MetadataAdapter for DuckDBMetadataAdapter {
 /// leak in from other attached catalogs, including misreported Iceberg REST
 /// ones) and matches the per-catalog scope dbt expects when warming the relation
 /// cache. When the catalog is unknown (empty), the catalog predicate is omitted.
-fn list_relations_sql(quoting: ResolvedQuoting, db_schema: &CatalogAndSchema) -> String {
+fn list_relations_sql(
+    adapter_type: AdapterType,
+    quoting: ResolvedQuoting,
+    db_schema: &CatalogAndSchema,
+) -> String {
     let query_schema = if quoting.schema {
         db_schema.resolved_schema.clone()
     } else {
         db_schema.resolved_schema.to_lowercase()
     };
 
-    let catalog_predicate = if db_schema.resolved_catalog.is_empty() {
-        String::new()
-    } else {
-        // lower() on both sides makes the catalog match case-insensitive
-        // regardless of quoting config, so no quoting-dependent case folding
-        // is needed here (unlike the schema predicate).
-        format!(
-            " AND lower(table_catalog) = lower('{}')",
-            dbt_adapter_sql::ident::escape_string_literal(
-                &db_schema.resolved_catalog,
-                AdapterType::DuckDB
-            ),
-        )
-    };
+    match adapter_type {
+        // The MotherDuck endpoint runs DuckDB SQL but its information_schema is
+        // PostgreSQL-shaped, so list from DuckDB's catalog functions instead.
+        AdapterType::MotherDuck => {
+            let schema_filter = motherduck_name_eq("schema_name", &query_schema, quoting.schema);
+            let catalog_filter = motherduck_database_and(&db_schema.resolved_catalog);
+            format!(
+                "SELECT database_name AS table_catalog, schema_name AS table_schema, \
+                 table_name, 'BASE TABLE' AS table_type FROM duckdb_tables() \
+                 WHERE {schema_filter}{catalog_filter} UNION ALL \
+                 SELECT database_name AS table_catalog, schema_name AS table_schema, \
+                 view_name AS table_name, 'VIEW' AS table_type FROM duckdb_views() \
+                 WHERE {schema_filter}{catalog_filter}",
+            )
+        }
+        _ => {
+            let catalog_predicate = if db_schema.resolved_catalog.is_empty() {
+                String::new()
+            } else {
+                // lower() on both sides makes the catalog match case-insensitive
+                // regardless of quoting config, so no quoting-dependent case folding
+                // is needed here (unlike the schema predicate).
+                format!(
+                    " AND lower(table_catalog) = lower('{}')",
+                    dbt_adapter_sql::literal::escape_string_literal(
+                        &db_schema.resolved_catalog,
+                        AdapterType::DuckDB
+                    ),
+                )
+            };
 
-    format!(
-        "SELECT table_catalog, table_schema, table_name, table_type \
-         FROM information_schema.tables \
-         WHERE table_schema = '{}'{}",
-        dbt_adapter_sql::ident::escape_string_literal(&query_schema, AdapterType::DuckDB),
-        catalog_predicate,
-    )
+            format!(
+                "SELECT table_catalog, table_schema, table_name, table_type \
+                 FROM information_schema.tables \
+                 WHERE table_schema = '{}'{}",
+                dbt_adapter_sql::literal::escape_string_literal(&query_schema, AdapterType::DuckDB),
+                catalog_predicate,
+            )
+        }
+    }
+}
+
+pub(crate) fn motherduck_name_eq(column: &str, value: &str, quoted: bool) -> String {
+    let value = dbt_adapter_sql::literal::escape_string_literal(value, AdapterType::MotherDuck);
+    if quoted {
+        format!("{column} = '{value}'")
+    } else {
+        format!("lower({column}) = lower('{value}')")
+    }
+}
+
+pub(crate) fn motherduck_database_and(database: &str) -> String {
+    if database.is_empty() {
+        return String::new();
+    }
+    let database =
+        dbt_adapter_sql::literal::escape_string_literal(database, AdapterType::MotherDuck);
+    format!(" AND lower(database_name) = lower('{database}')")
 }
 
 /// List all relations (tables, views) in a given schema.
@@ -350,7 +398,7 @@ fn list_relations_sql(quoting: ResolvedQuoting, db_schema: &CatalogAndSchema) ->
 pub fn list_relations(
     engine: &dyn AdapterEngine,
     ctx: &QueryCtx,
-    conn: &'_ mut dyn Connection,
+    conn: &mut ConnectionGuard<'_>,
     db_schema: &CatalogAndSchema,
     token: CancellationToken,
 ) -> AdapterResult<Vec<Arc<dyn BaseRelation>>> {
@@ -369,9 +417,9 @@ pub fn list_relations(
         ));
     }
 
-    let sql = list_relations_sql(engine.quoting(), db_schema);
+    let sql = list_relations_sql(engine.adapter_type(), engine.quoting(), db_schema);
 
-    let batch = engine.execute(None, conn, ctx, &sql, token)?;
+    let batch = engine.execute(None, conn.as_mut(), ctx, &sql, token)?;
 
     if batch.num_rows() == 0 {
         return Ok(Vec::new());
@@ -392,7 +440,8 @@ pub fn list_relations(
             "BASE TABLE" => RelationType::Table,
             "VIEW" => RelationType::View,
             "LOCAL TEMPORARY" => RelationType::Table,
-            other => RelationType::from_adapter_type(engine.adapter_type(), other),
+            other => RelationType::from_adapter_type(engine.adapter_type(), other)
+                .map_err(|e| AdapterError::new(AdapterErrorKind::Internal, e.to_string()))?,
         };
 
         let relation = do_create_relation(
@@ -409,81 +458,6 @@ pub fn list_relations(
     }
 
     Ok(relations)
-}
-
-/// An external Iceberg REST catalog that DuckDB reaches through an Iceberg REST
-/// `ATTACH`. Returned instead of a bare bool so callers see *which* catalog
-/// matched (its sanitized attach alias) rather than only whether one did.
-pub(crate) struct ExternalIcebergAttach {
-    pub(crate) attach_alias: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DuckDbAttachKind {
-    /// Horizon, Unity, and Glue are Iceberg REST services under the hood.
-    IcebergRest,
-    DuckLake,
-}
-
-pub(crate) fn duckdb_attaches_via(catalog_type: CatalogType) -> Option<DuckDbAttachKind> {
-    match catalog_type {
-        CatalogType::IcebergRest
-        | CatalogType::Horizon
-        | CatalogType::Unity
-        | CatalogType::Glue => Some(DuckDbAttachKind::IcebergRest),
-        CatalogType::DuckLake => Some(DuckDbAttachKind::DuckLake),
-        CatalogType::LocalFilesystem
-        | CatalogType::HiveMetastore
-        | CatalogType::BiglakeMetastore
-        | CatalogType::SnowflakeBuiltIn
-        | CatalogType::SnowflakeNative
-        | CatalogType::BigqueryNative
-        | CatalogType::DuckdbNative => None,
-    }
-}
-
-/// DuckDB-specific classification of a single catalog spec.
-pub(crate) trait CatalogSpecDuckDbExt {
-    /// `Some(..)` iff this catalog is an external Iceberg REST-attached catalog
-    /// (IcebergRest/Horizon/Unity/Glue with `table_format: iceberg` and a `duckdb`
-    /// config block), carrying its sanitized `ATTACH` alias.
-    fn external_iceberg_attach(&self) -> Option<ExternalIcebergAttach>;
-
-    fn resolved_attach_alias(&self) -> Option<String>;
-}
-
-impl CatalogSpecDuckDbExt for CatalogSpecView<'_> {
-    fn external_iceberg_attach(&self) -> Option<ExternalIcebergAttach> {
-        // DuckDB exposes these catalogs through Iceberg REST-style attachments.
-        // Their information_schema coverage is incomplete, so schema-wide listing
-        // is avoided while targeted DESCRIBE-based get_relation remains available.
-        let is_external_iceberg = duckdb_attaches_via(self.catalog_type)
-            == Some(DuckDbAttachKind::IcebergRest)
-            && self.table_format.is_iceberg();
-        if !is_external_iceberg {
-            return None;
-        }
-
-        Some(ExternalIcebergAttach {
-            attach_alias: self.resolved_attach_alias()?,
-        })
-    }
-
-    /// Single source of truth for alias resolution, so routing and attachment
-    /// can never drift apart.
-    fn resolved_attach_alias(&self) -> Option<String> {
-        let duckdb_block = self
-            .config_block(AdapterType::DuckDB.as_ref())
-            .or_else(|| self.config_block(AdapterType::LakeCompute.as_ref()))?;
-        let alias = duckdb_block
-            .get(dbt_yaml::Value::from("catalog_database"))
-            .and_then(|value| value.as_str())
-            .unwrap_or(self.name);
-        Some(dbt_adapter_sql::ident::sanitize_identifier(
-            alias,
-            AdapterType::DuckDB,
-        ))
-    }
 }
 
 pub(crate) fn duckdb_catalog_attached_database(catalog: &CatalogSpecView<'_>) -> Option<String> {
@@ -574,6 +548,29 @@ pub(crate) fn duckdb_table_format_for_database(database: &str) -> Option<&'stati
     with_duckdb_catalogs_view(|view| view.table_format_for_database(database))
 }
 
+/// The table format string for a MotherDuck database from catalogs.yml. Reads
+/// only `motherduck` blocks: a `duckdb` block names a database that MotherDuck
+/// does not have.
+pub(crate) fn motherduck_table_format_for_database(database: &str) -> Option<&'static str> {
+    with_duckdb_catalogs_view(|view| {
+        let catalogs: Vec<_> = view
+            .catalogs
+            .iter()
+            .filter_map(|catalog| Some((attach_names(catalog).ok()?, catalog)))
+            .collect();
+        // An alias hides an account database of the same name, so aliases go first.
+        catalogs
+            .iter()
+            .find(|((_, alias), _)| alias.eq_ignore_ascii_case(database))
+            .or_else(|| {
+                catalogs
+                    .iter()
+                    .find(|((attached, _), _)| attached.eq_ignore_ascii_case(database))
+            })
+            .map(|(_, catalog)| catalog.physical_table_format().as_str())
+    })
+}
+
 /// Resolve one profile-level `attach:` entry to its `(alias, format_str)`, or
 /// `None` when the entry is not an Iceberg/DuckLake attachment we route on.
 /// Each entry yields a single outcome — no cross-entry sentinel state.
@@ -607,9 +604,71 @@ pub(crate) fn classify_attach_entry(item: &dbt_yaml::Value) -> Option<(String, &
     let alias = map
         .get("alias")
         .and_then(|v| v.as_str())
-        .map(ToOwned::to_owned)
+        .map(dbt_auth::sanitize_identifier)
         .unwrap_or_else(|| attach_info.database.to_owned());
     Some((alias, format))
+}
+
+/// Whether `database` is the alias of one of the profile's `attach:` entries, in the form
+/// `ATTACH ... AS` renders it.
+pub(crate) fn is_attach_alias(attach: Option<&dbt_yaml::Value>, database: &str) -> bool {
+    let Some(dbt_yaml::Value::Sequence(entries, _)) = attach else {
+        return false;
+    };
+    entries
+        .iter()
+        .filter_map(|entry| match entry {
+            dbt_yaml::Value::Mapping(map, _) => map.get("alias")?.as_str(),
+            _ => None,
+        })
+        .any(|alias| dbt_auth::sanitize_identifier(alias).eq_ignore_ascii_case(database))
+}
+
+/// Whether `get_relation` must skip warming the relation cache with a schema-wide
+/// listing, and use the targeted per-relation probe instead.
+///
+/// External Iceberg REST catalogs report incomplete `information_schema`
+/// coverage. Lake compute's service folds `D.S.T` table *references* but not the
+/// `table_schema = '...'` string literals a listing filters on, so the listing
+/// comes back empty; that empty result would then be cached as "relation absent"
+/// and the probe would never run.
+pub(crate) fn skips_schema_wide_listing(adapter_type: AdapterType, resolved_catalog: &str) -> bool {
+    match adapter_type {
+        AdapterType::DuckDB | AdapterType::MotherDuck => {
+            is_duckdb_external_iceberg_catalog_database(resolved_catalog)
+        }
+        AdapterType::LakeCompute => true,
+        _ => false,
+    }
+}
+
+/// The schema and identifier text to put in the probe. Lake compute builds the
+/// folded name from the reference text, so it gets the parts as given, the way
+/// builds render them. DuckDB catalogs match case-insensitively, so they get the
+/// lowercased `query_*` forms.
+pub(crate) fn probe_relation_parts<'a>(
+    adapter_type: AdapterType,
+    (schema, identifier): (&'a str, &'a str),
+    (query_schema, query_identifier): (&'a str, &'a str),
+) -> (&'a str, &'a str) {
+    if adapter_type == AdapterType::LakeCompute {
+        (schema, identifier)
+    } else {
+        (query_schema, query_identifier)
+    }
+}
+
+/// Whether an error from the targeted probe means "relation absent" for this adapter.
+pub(crate) fn is_probe_missing_relation_error(
+    adapter_type: AdapterType,
+    err: &AdapterError,
+    database: &str,
+) -> bool {
+    if adapter_type == AdapterType::LakeCompute {
+        is_lake_compute_missing_relation_error(err, database)
+    } else {
+        is_missing_relation_error(err)
+    }
 }
 
 /// Whether a DuckDB error from the targeted DESCRIBE probe means "relation absent"
@@ -631,6 +690,24 @@ pub(crate) fn is_missing_relation_error(err: &AdapterError) -> bool {
     missing && relationish
 }
 
+/// Like [`is_missing_relation_error`], for the lake compute probe.
+///
+/// The service folds `D.S.T` into its own namespace and, when that misses, falls
+/// back to a catalog named `D` -- so a relation that was never created is
+/// reported as `Catalog "D" does not exist`, indistinguishable from an
+/// unattached database. Only the probe's own database counts: any other catalog
+/// in the message is a real failure.
+pub(crate) fn is_lake_compute_missing_relation_error(err: &AdapterError, database: &str) -> bool {
+    if is_missing_relation_error(err) {
+        return true;
+    }
+    let msg = err.to_string().to_lowercase();
+    msg.contains(&format!(
+        "catalog \"{}\" does not exist",
+        database.to_lowercase()
+    ))
+}
+
 /// Build an Arrow Schema from DuckDB's DESCRIBE output.
 ///
 /// DuckDB's DESCRIBE returns columns: column_name, column_type, null, key, default, extra
@@ -646,7 +723,7 @@ fn build_schema_from_duckdb_describe(
     for i in 0..describe_result.num_rows() {
         let name = column_names.value(i);
         // DuckDB returns "YES" or "NO" for nullability
-        let nullable = nullability.value(i).to_uppercase() == "YES";
+        let nullable = uppercase(nullability.value(i).into()) == "YES";
         let text_data_type = data_types.value(i);
 
         let field = make_arrow_field_v2(
@@ -666,6 +743,7 @@ fn build_schema_from_duckdb_describe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use dbt_schemas::schemas::dbt_catalogs_deprecated::DbtCatalogs;
 
     fn catalog_and_schema(catalog: &str, schema: &str) -> CatalogAndSchema {
@@ -675,6 +753,110 @@ mod tests {
             resolved_catalog: catalog.to_string(),
             resolved_schema: schema.to_string(),
         }
+    }
+
+    #[test]
+    fn lake_compute_skips_schema_wide_listing() {
+        // The service folds `D.S.T` references but not the `information_schema`
+        // string literals a schema-wide listing filters on, so the listing comes
+        // back empty and would be cached as "relation absent", short-circuiting
+        // the per-relation probe.
+        assert!(skips_schema_wide_listing(
+            AdapterType::LakeCompute,
+            "PKG_TEST"
+        ));
+        // Plain DuckDB still lists a regular catalog (see the catalog scoping above).
+        assert!(!skips_schema_wide_listing(AdapterType::DuckDB, "memory"));
+        assert!(!skips_schema_wide_listing(
+            AdapterType::Snowflake,
+            "PKG_TEST"
+        ));
+    }
+
+    #[test]
+    fn probe_relation_parts_keeps_lake_compute_case() {
+        let given = ("Analytics", "Customers");
+        let lowered = ("analytics", "customers");
+        assert_eq!(
+            probe_relation_parts(AdapterType::LakeCompute, given, lowered),
+            given
+        );
+        assert_eq!(
+            probe_relation_parts(AdapterType::DuckDB, given, lowered),
+            lowered
+        );
+    }
+
+    #[test]
+    fn probe_missing_relation_error_is_per_adapter() {
+        let err = AdapterError::new(
+            AdapterErrorKind::Internal,
+            "Binder Error: Catalog \"PKG_TEST\" does not exist!".to_string(),
+        );
+        assert!(is_probe_missing_relation_error(
+            AdapterType::LakeCompute,
+            &err,
+            "PKG_TEST"
+        ));
+        // Only lake compute reads an unresolved catalog as a missing table.
+        assert!(!is_probe_missing_relation_error(
+            AdapterType::DuckDB,
+            &err,
+            "PKG_TEST"
+        ));
+        let missing = AdapterError::new(
+            AdapterErrorKind::Internal,
+            "Table with name foo does not exist".to_string(),
+        );
+        assert!(is_probe_missing_relation_error(
+            AdapterType::DuckDB,
+            &missing,
+            "PKG_TEST"
+        ));
+        // "permission denied" is a real error for both.
+        let other = AdapterError::new(AdapterErrorKind::Internal, "permission denied".to_string());
+        assert!(!is_probe_missing_relation_error(
+            AdapterType::LakeCompute,
+            &other,
+            "PKG_TEST"
+        ));
+        assert!(!is_probe_missing_relation_error(
+            AdapterType::DuckDB,
+            &other,
+            "PKG_TEST"
+        ));
+    }
+
+    #[test]
+    fn lake_compute_probe_treats_unresolved_catalog_as_missing_relation() {
+        let mk = |m: &str| AdapterError::new(AdapterErrorKind::Internal, m.to_string());
+        // The service folds `D.S.T` and, on a miss, falls back to catalog `D`, so a
+        // table that was never created surfaces as an unknown *catalog*.
+        assert!(is_lake_compute_missing_relation_error(
+            &mk(
+                "[BinderException] Binder Error: Catalog \"PKG_TEST\" does not exist! (query dbt-compute-query-1)"
+            ),
+            "PKG_TEST",
+        ));
+        // Case-insensitive, like Snowflake database names.
+        assert!(is_lake_compute_missing_relation_error(
+            &mk("Binder Error: Catalog \"pkg_test\" does not exist!"),
+            "PKG_TEST",
+        ));
+        // The usual DuckDB wording still counts.
+        assert!(is_lake_compute_missing_relation_error(
+            &mk("Table with name foo does not exist"),
+            "PKG_TEST",
+        ));
+        // A different catalog, or an unrelated failure, is a real error.
+        assert!(!is_lake_compute_missing_relation_error(
+            &mk("Binder Error: Catalog \"OTHER\" does not exist!"),
+            "PKG_TEST",
+        ));
+        assert!(!is_lake_compute_missing_relation_error(
+            &mk("permission denied"),
+            "PKG_TEST",
+        ));
     }
 
     #[test]
@@ -705,6 +887,7 @@ mod tests {
         // from other attached databases (e.g. remote Iceberg REST catalogs that
         // `information_schema.tables` would otherwise union in) cannot leak.
         let sql = list_relations_sql(
+            AdapterType::DuckDB,
             ResolvedQuoting::trues(),
             &catalog_and_schema("aws_cloud_cost_demo", "aws_cloud_cost"),
         );
@@ -723,6 +906,7 @@ mod tests {
         // predicate must be lowercased to match; the catalog predicate is
         // case-insensitive on both sides via lower() and needs no folding.
         let sql = list_relations_sql(
+            AdapterType::DuckDB,
             ResolvedQuoting::falses(),
             &catalog_and_schema("My_Catalog", "My_Schema"),
         );
@@ -734,10 +918,52 @@ mod tests {
     fn list_relations_sql_omits_catalog_predicate_when_unknown() {
         // No catalog means we cannot scope; fall back to the schema-only filter
         // rather than emitting an empty/incorrect catalog predicate.
-        let sql = list_relations_sql(ResolvedQuoting::trues(), &catalog_and_schema("", "main"));
+        let sql = list_relations_sql(
+            AdapterType::DuckDB,
+            ResolvedQuoting::trues(),
+            &catalog_and_schema("", "main"),
+        );
         assert!(sql.ends_with("WHERE table_schema = 'main'"));
         assert!(!sql.contains("lower(table_catalog)"));
         assert!(!sql.contains(" AND "));
+    }
+
+    #[test]
+    fn motherduck_list_relations_sql_folds_unquoted_names_and_escapes_literals() {
+        let sql = list_relations_sql(
+            AdapterType::MotherDuck,
+            ResolvedQuoting::falses(),
+            &catalog_and_schema("team's data", "Sales'Ops"),
+        );
+        assert_eq!(
+            sql,
+            "SELECT database_name AS table_catalog, schema_name AS table_schema, \
+             table_name, 'BASE TABLE' AS table_type FROM duckdb_tables() \
+             WHERE lower(schema_name) = lower('sales''ops') \
+             AND lower(database_name) = lower('team''s data') UNION ALL \
+             SELECT database_name AS table_catalog, schema_name AS table_schema, \
+             view_name AS table_name, 'VIEW' AS table_type FROM duckdb_views() \
+             WHERE lower(schema_name) = lower('sales''ops') \
+             AND lower(database_name) = lower('team''s data')",
+        );
+    }
+
+    #[test]
+    fn motherduck_list_relations_sql_matches_quoted_schema_exactly() {
+        let sql = list_relations_sql(
+            AdapterType::MotherDuck,
+            ResolvedQuoting::trues(),
+            &catalog_and_schema("", "Sales"),
+        );
+        assert_eq!(
+            sql,
+            "SELECT database_name AS table_catalog, schema_name AS table_schema, \
+             table_name, 'BASE TABLE' AS table_type FROM duckdb_tables() \
+             WHERE schema_name = 'Sales' UNION ALL \
+             SELECT database_name AS table_catalog, schema_name AS table_schema, \
+             view_name AS table_name, 'VIEW' AS table_type FROM duckdb_views() \
+             WHERE schema_name = 'Sales'",
+        );
     }
 
     fn with_view(yaml: &str, test: impl FnOnce(&DbtCatalogsView<'_>)) {
@@ -849,6 +1075,77 @@ catalogs:
         );
     }
 
+    /// Loads the process-global `catalogs.yml`. Safe because nextest runs each
+    /// test in its own process.
+    fn load_catalogs_yml(yaml: &str) {
+        let value = dbt_yaml::from_str(yaml).expect("valid YAML");
+        load_catalogs::load_catalogs(value, std::path::Path::new("catalogs.yml"), None)
+            .expect("valid catalogs.yml");
+    }
+
+    #[test]
+    fn motherduck_table_format_reads_only_motherduck_blocks() {
+        load_catalogs_yml(
+            r#"
+catalogs:
+  - name: lake
+    type: ducklake
+    table_format: default
+    config:
+      duckdb:
+        metadata_path: meta.ducklake
+        catalog_database: local_lake
+      motherduck:
+        attach_database: lake_db
+        catalog_database: routed_lake
+  - name: native
+    type: motherduck
+    table_format: default
+    config:
+      motherduck:
+        catalog_database: analytics
+"#,
+        );
+        let motherduck = motherduck_table_format_for_database;
+        assert_eq!(motherduck("ROUTED_LAKE"), Some("ducklake"));
+        assert_eq!(motherduck("lake_db"), Some("ducklake"));
+        assert_eq!(motherduck("analytics"), Some("default"));
+        assert_eq!(motherduck("local_lake"), None);
+        assert_eq!(motherduck(""), None);
+
+        let duckdb = duckdb_table_format_for_database;
+        assert_eq!(duckdb("local_lake"), Some("ducklake"));
+        assert_eq!(duckdb("routed_lake"), None);
+        assert_eq!(duckdb("lake_db"), None);
+    }
+
+    #[test]
+    fn motherduck_table_format_prefers_an_alias_over_an_account_database() {
+        load_catalogs_yml(
+            r#"
+catalogs:
+  - name: lake
+    type: ducklake
+    table_format: default
+    config:
+      motherduck:
+        attach_database: sales
+        catalog_database: sales_lake
+  - name: native
+    type: motherduck
+    table_format: default
+    config:
+      motherduck:
+        attach_database: warehouse
+        catalog_database: sales
+"#,
+        );
+        assert_eq!(
+            motherduck_table_format_for_database("sales"),
+            Some("default")
+        );
+    }
+
     #[test]
     fn classify_attach_entry_resolves_format_and_alias() {
         let parse =
@@ -867,6 +1164,17 @@ catalogs:
         assert_eq!(
             classify_attach_entry(&parse("path: /data/dl\nis_ducklake: true\nalias: dl2")),
             Some(("dl2".to_string(), "ducklake"))
+        );
+        assert_eq!(
+            classify_attach_entry(&parse(
+                "path: quack:localhost:9494\nis_ducklake: true\nalias: lake"
+            )),
+            Some(("lake".to_string(), "ducklake"))
+        );
+        // The alias is the name `dbt-auth` renders in `ATTACH ... AS`.
+        assert_eq!(
+            classify_attach_entry(&parse("path: /data/dl\ntype: ducklake\nalias: my-lake")),
+            Some(("mylake".to_string(), "ducklake"))
         );
         // Iceberg takes precedence when an entry is tagged both ways.
         assert_eq!(
@@ -1003,8 +1311,9 @@ catalogs:
     #[test]
     fn duckdb_catalog_attached_database_agrees_with_composed_attach_alias() {
         with_view(ROUTING_CATALOGS, |view| {
-            let stmts = crate::engine::duckdb_attach::compose_catalog_attach_stmts(view, "duckdb")
-                .expect("fixture composes");
+            let stmts =
+                dbt_adapter_engine::duckdb::attach::compose_catalog_attach_stmts(view, "duckdb")
+                    .expect("fixture composes");
 
             for catalog in &view.catalogs {
                 match duckdb_catalog_attached_database(catalog) {

@@ -1,13 +1,14 @@
 use serde::{Deserialize, Serialize};
 
 use crate::schemas::{
-    common::Dimension,
+    common::semantic_layer::SemanticLayerElementConfig,
     manifest::{
         DbtSemanticModel,
         common::SourceFileMetadata,
-        semantic_model::{NodeRelation, SemanticEntity, SemanticMeasure, SemanticModelDefaults},
+        semantic_model::{
+            Dimension, NodeRelation, SemanticEntity, SemanticMeasure, SemanticModelDefaults,
+        },
     },
-    semantic_layer::semantic_manifest::SemanticLayerElementConfig,
 };
 
 #[derive(Debug, Default, Serialize, Deserialize)]

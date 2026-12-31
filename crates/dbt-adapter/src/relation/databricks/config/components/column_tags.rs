@@ -1,13 +1,13 @@
 //! https://github.com/databricks/dbt-databricks/blob/main/dbt/adapters/databricks/relation_configs/column_tags.py
 
 use super::relation_tags::tag_value_to_string;
-use crate::errors::AdapterResult;
 use crate::relation::config_v2::{
     ComponentConfig, ComponentConfigLoader, RelationConfig, SimpleComponentConfigImpl, impl_loader,
 };
 use crate::relation::databricks::config::{
     DatabricksRelationMetadata, DatabricksRelationMetadataKey,
 };
+use dbt_adapter_engine::error::AdapterResult;
 use dbt_schemas::schemas::DbtModel;
 use dbt_schemas::schemas::InternalDbtNodeAttributes;
 use indexmap::IndexMap;

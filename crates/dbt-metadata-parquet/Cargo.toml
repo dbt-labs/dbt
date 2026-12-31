@@ -13,14 +13,13 @@ edition.workspace = true
 workspace = true
 
 [dependencies]
-dbt-common = { workspace = true }
+dbt-error = { workspace = true }
 dbt-fusion-workspace-hack = { version = "0.1" }
 
 arrow = { workspace = true }
 parquet = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_arrow = { workspace = true }
-serde_json = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

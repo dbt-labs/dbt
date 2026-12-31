@@ -3,12 +3,11 @@
 use indexmap::IndexMap;
 use std::{
     collections::{BTreeMap, HashSet},
-    path::PathBuf,
     rc::Rc,
     sync::Arc,
 };
 
-use dbt_jinja_ctx::{LazyModelWrapper, ModelContextMap};
+use dbt_schemas::jinja_node::LazyNodeContext;
 
 use dbt_common::{
     CodeLocationWithFile, ErrorCode, fs_err, tracing::dbt_emit::emit_warn_log_from_fs_error,
@@ -20,18 +19,17 @@ use minijinja::{
     value::{Enumerator, Object},
 };
 
+use crate::phases::utils::probe_static_analysis_config_read;
+
 /// A struct that represents a runtime config object to be used during runtime
 // TODO(anna): I would like this to be an IndexMap<String, Value>, which requires a change to dbt-jinja
 #[derive(Debug, Clone)]
 pub struct RunConfig {
     /// The `config` entry from `model` (converted from a ManifestModelConfig value)
     pub model_config: IndexMap<String, Value>,
-    /// A model's attributes/config values (converted from a DbtModel value). Shares its map with
-    /// the `model` / `node` wrappers so `model.update(...)` is visible here too.
-    pub model: ModelContextMap,
-    /// Where the node's compiled SQL lives, so `config.model` can serve `compiled_code` the way
-    /// the top-level `model` object does.
-    pub model_compiled_path: PathBuf,
+    /// The node-backed `model` dictionary. `config.model` is an alias of it, so
+    /// `model.update(...)` is visible here too.
+    pub model: Arc<LazyNodeContext>,
     /// Set of valid config field names for this config type
     pub valid_keys: HashSet<String>,
 }
@@ -51,10 +49,15 @@ impl Object for RunConfig {
     /// Get the value of a key from the config
     fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
         if key.as_str().unwrap() == "model" {
-            return Some(Value::from_object(LazyModelWrapper::new(
-                self.model.clone(),
-                self.model_compiled_path.clone(),
-            )));
+            // Every access returns a new alias of `model`, whose nested maps keep their original
+            // values (see `LazyNodeContext::original_alias`). Top-level keys are shared, so a
+            // `model.update(...)` is visible here. `config.model is sameas model`, and even
+            // `config.model is sameas config.model`, are false, as they were when each access
+            // built a new wrapper.
+            // TODO(LazyNodeContext): In dbt-core, `config.model` is one object, so `config.model is sameas
+            // config.model` is true. Return one alias if that change is accepted; see also
+            // `LazyNodeContext::alias`.
+            return Some(Value::from_object(self.model.original_alias()));
         }
         self.model_config.get(key.as_str().unwrap()).cloned()
     }
@@ -72,6 +75,7 @@ impl Object for RunConfig {
             "get" => {
                 let mut args = ArgParser::new(args, None);
                 let name: String = args.get("name")?;
+                probe_static_analysis_config_read(&name);
                 let default = args
                     .get_optional::<Value>("default")
                     .unwrap_or_else(|| Value::from(None::<Option<String>>));
@@ -122,6 +126,7 @@ impl Object for RunConfig {
             "require" => {
                 let mut args = ArgParser::new(args, None);
                 let name: String = args.get("name")?;
+                probe_static_analysis_config_read(&name);
 
                 // First, try to get the value from model_config.<key>
                 match self.model_config.get(&name) {
@@ -257,5 +262,82 @@ impl Object for RunConfig {
             .map(|k| Value::from(k.to_string()))
             .collect::<Vec<_>>();
         Enumerator::Iter(Box::new(keys.into_iter()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dbt_common::tracing::dbt_metrics::{FusionMetricKey, NamedProbe};
+    use dbt_tracing::{
+        TelemetryOutputFlags,
+        emit::create_root_info_span,
+        init::create_tracing_subcriber_with_layer,
+        metrics::get_metric,
+        test_support::mocks::{MockDynSpanEvent, test_data_layer},
+    };
+    use minijinja::Environment;
+
+    fn config() -> RunConfig {
+        let model = dbt_schemas::schemas::DbtModel::default();
+        RunConfig {
+            model_config: IndexMap::from([
+                ("static_analysis".to_string(), Value::from("strict")),
+                ("materialized".to_string(), Value::from("view")),
+            ]),
+            model: Arc::new(LazyNodeContext::from_node(
+                Arc::new(model),
+                dbt_schemas::schemas::serialization_utils::SerializationMode::OmitNone,
+            )),
+            valid_keys: HashSet::new(),
+        }
+    }
+
+    /// Renders the template under a root span and reads the probe counter.
+    fn static_analysis_reads(template: &str) -> u64 {
+        let subscriber = create_tracing_subcriber_with_layer(
+            tracing::level_filters::LevelFilter::TRACE,
+            test_data_layer(1, None, false, std::iter::empty(), std::iter::empty()),
+            &[],
+        )
+        .expect("test tracing subscriber should be valid");
+        // Metrics are stored on the root span, so run inside one.
+        tracing::subscriber::with_default(subscriber, || {
+            let _root = create_root_info_span(MockDynSpanEvent {
+                name: "root".to_string(),
+                flags: TelemetryOutputFlags::ALL,
+                ..Default::default()
+            })
+            .entered();
+            let context = BTreeMap::from([("config", Value::from_object(config()))]);
+            Environment::new()
+                .render_str(template, context, &[])
+                .expect("template should render");
+            get_metric(FusionMetricKey::CompatibilityProbe(
+                NamedProbe::StaticAnalysisConfigRead.into(),
+            ))
+        })
+    }
+
+    #[test]
+    fn probe_counts_each_get_and_require_of_static_analysis() {
+        assert_eq!(
+            static_analysis_reads(
+                "{{ config.get('static_analysis') }}\
+                 {{ config.get('static_analysis', 'off') }}\
+                 {{ config.require('static_analysis') }}"
+            ),
+            3
+        );
+    }
+
+    #[test]
+    fn probe_ignores_other_keys() {
+        assert_eq!(
+            static_analysis_reads(
+                "{{ config.get('materialized') }}{{ config.require('materialized') }}"
+            ),
+            0
+        );
     }
 }

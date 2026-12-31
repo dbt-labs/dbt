@@ -1,5 +1,4 @@
-use std::collections::HashMap;
-use std::collections::btree_map::Iter;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Debug;
 
 use indexmap::IndexMap;
@@ -9,11 +8,10 @@ use dbt_yaml::DbtSchema;
 
 // Type aliases for clarity
 type YmlValue = dbt_yaml::Value;
-use dbt_yaml::ShouldBe;
 use dbt_yaml::Spanned;
 use dbt_yaml::UntaggedEnumDeserialize;
 use dbt_yaml::Verbatim;
-use serde::de::DeserializeOwned;
+use dbt_yaml::value::{FieldTransformer, UnusedKeyCallback};
 use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
 use strum::{Display, EnumString};
@@ -29,6 +27,7 @@ use crate::schemas::serde::FloatOrString;
 use crate::schemas::serde::SpannedStringOrArrayOfStrings;
 use crate::schemas::serde::StringOrArrayOfStrings;
 use crate::schemas::serde::StringOrInteger;
+use crate::schemas::serde::into_typed_dyn;
 
 use super::ProjectDataTestConfig;
 use super::ProjectExposureConfig;
@@ -52,6 +51,10 @@ pub struct ProjectDbtCloudConfig {
     pub defer_env_id: Option<StringOrInteger>,
     #[serde(rename = "state-org-id")]
     pub state_org_id: Option<StringOrInteger>,
+    /// Opt in to resolving `private:` packages with the user's own dbt platform credentials
+    /// when running locally.
+    #[serde(rename = "git-credentials")]
+    pub git_credentials: Option<bool>,
 
     // unsure if any of these other keys are actually used or expected
     pub account_id: Option<StringOrInteger>,
@@ -191,7 +194,7 @@ pub struct DbtProject {
     /// `AdapterType` has no `JsonSchema` impl -- it lives in `dbt-adapter-core`,
     /// which has no `schemars` dependency and must not gain one -- so the schema
     /// describes the key as the string it is in YAML.
-    #[schemars(with = "Option<std::collections::BTreeMap<String, AdapterProjectConfig>>")]
+    #[schemars(with = "Option<BTreeMap<String, AdapterProjectConfig>>")]
     pub adapters: Option<IndexMap<AdapterType, AdapterProjectConfig>>,
     pub dispatch: Option<Vec<_Dispatch>>,
     pub flags: Option<YmlValue>,
@@ -265,6 +268,29 @@ impl Default for DbtProject {
 }
 
 impl DbtProject {
+    /// Deserializes a `dbt_project.yml` value with no Jinja rendering.
+    ///
+    /// Non-generic on purpose: crates that call this share one compiled copy
+    /// of `DbtProject`'s deserializer instead of each instantiating their own.
+    pub fn from_yml_value(value: dbt_yaml::Value) -> Result<Self, dbt_yaml::Error> {
+        Self::from_yml_value_with(value, &mut |_, _, _| {}, &mut |_| Ok(None))
+    }
+
+    /// Deserializes a `dbt_project.yml` value. Keys no field accepts go to
+    /// `unused_key_callback`, and every value goes through `field_transformer`
+    /// first (this is where the loader renders Jinja).
+    ///
+    /// Non-generic on purpose, like [`Self::from_yml_value`]: the callbacks are
+    /// `dyn`, so every caller shares the one copy of `DbtProject`'s
+    /// deserializer compiled here.
+    pub fn from_yml_value_with(
+        value: dbt_yaml::Value,
+        unused_key_callback: UnusedKeyCallback<'_>,
+        field_transformer: FieldTransformer<'_>,
+    ) -> Result<Self, dbt_yaml::Error> {
+        into_typed_dyn(value, unused_key_callback, field_transformer)
+    }
+
     pub fn get_project_id(&self) -> String {
         /*
         Returns the hash of the project name. Can be used for telemetry.
@@ -301,6 +327,18 @@ impl DbtProject {
         self.skill_paths
             .clone()
             .unwrap_or_else(|| vec![DEFAULT_SKILL_PATH.to_string()])
+    }
+
+    /// The project's `tests:` or `data_tests:` block.
+    pub fn data_tests_config(&self) -> Option<&ProjectDataTestConfig> {
+        match (&self.tests, &self.data_tests) {
+            (Some(_), Some(_)) => {
+                unimplemented!("Merge logic for tests and data tests is unimplemented")
+            }
+            (Some(tests), None) => Some(tests),
+            (None, Some(data_tests)) => Some(data_tests),
+            (None, None) => None,
+        }
     }
 }
 
@@ -343,135 +381,6 @@ pub struct AdapterProjectConfig {
 pub enum QueryComment {
     String(String),
     Object(YmlValue),
-}
-
-/// Common interface for configs that have completed the resolution pipeline.
-///
-/// Implemented by every `Resolved*Config` config type (generated via `#[derive(Resolvable)]`) and by
-/// trivially-resolved configs that implement it directly. All required fields are guaranteed
-/// to be set — `enabled()` always returns `bool`, never `Option<bool>`.
-///
-/// The optional capability methods (`get_pre_hook`, `get_post_hook`, `get_static_analysis`)
-/// default to `None` and are overridden only by config types that have those fields.
-pub trait ResolvedConfig {
-    fn enabled(&self) -> bool;
-    fn get_pre_hook(&self) -> Option<&crate::schemas::common::Hooks> {
-        None
-    }
-    fn get_post_hook(&self) -> Option<&crate::schemas::common::Hooks> {
-        None
-    }
-    fn get_static_analysis(&self) -> Option<Spanned<dbt_common::io_args::StaticAnalysisKind>> {
-        None
-    }
-}
-
-/// Full config resolution lifecycle protocol.
-///
-/// Implement this on every config type that participates in the resolution pipeline.
-/// The four lifecycle steps, in order:
-/// 1. `default_to` — inherit unset fields from a parent config of the same type
-/// 2. `apply_package_defaults` — seed package-level values (e.g. quoting) once per package
-/// 3. `apply_resolve_defaults` — fill in runtime values (e.g. CLI flags) after all layers merge
-/// 4. `finalize` — consume self and produce `Self::Resolved`, the post-resolution type
-///
-/// For configs with fields that need `Option<T>` → `T` promotion in the resolved type, use
-/// `#[derive(Resolvable)]` to generate the `Resolved*Config` struct and `finalize_resolved()` helper.
-/// For trivially-resolved configs (no fields to promote), implement `ResolvedConfig` directly
-/// on the struct and set `type Resolved = Self`.
-pub trait ResolvableConfig<T>:
-    Serialize + DeserializeOwned + Default + Debug + Clone + Send + Sync
-{
-    /// Post-resolution type returned by `finalize()`.
-    ///
-    /// For configs with promoted fields use the `#[derive(Resolvable)]`-generated `Resolved*Config` struct.
-    /// For trivially-resolved configs set `type Resolved = Self` and impl `ResolvedConfig` directly.
-    type Resolved: Send + Sync + ResolvedConfig + Clone;
-
-    /// Values seeded into the root config before parent→child resolution within a package
-    /// (e.g. quoting, sync). Applied once per package; cross-package defaults belong in `finalize`.
-    /// Use `()` for configs that need no package-level seeding.
-    type PackageDefaults;
-
-    /// Runtime values applied after all layers are merged and the root overlay is applied, just
-    /// before `finalize()`. Supplied via `ProjectConfigResolver::with_resolve_defaults`.
-    ///
-    /// Use `()` for configs that need no post-resolution defaults.
-    /// Use `StaticAnalysisKind` for configs that carry a `static_analysis` field.
-    ///
-    /// For fields with a fixed compile-time default (i.e. not dependent on runtime inputs),
-    /// prefer the `#[resolved(promote, default = expr)]` or `#[resolved(promote)]` macro
-    /// attributes on the struct instead of implementing `apply_resolve_defaults`.
-    type ResolveDefaults: Default + Clone + Send + Sync;
-
-    fn default_to(&mut self, parent: &T);
-
-    /// Returns whether this node is enabled, defaulting to `true` if unset.
-    fn get_enabled_with_default(&self) -> bool;
-
-    /// The explicitly-configured `enabled` value, or `None` when unset. Unlike
-    /// `get_enabled_with_default`, this distinguishes unset from an explicit `true`.
-    fn get_enabled(&self) -> Option<bool> {
-        None
-    }
-
-    fn apply_package_defaults(&mut self, defaults: Self::PackageDefaults);
-
-    /// Canonicalizes adapter config aliases for this layer, mirroring dbt-core's
-    /// `credentials.translate_aliases` call in `_update_from_config`
-    /// (`core/dbt/context/context_config.py:222`). Called once per config layer, before
-    /// `default_to` merging, so an alias key in a less specific layer and its canonical key in a
-    /// more specific one merge by ordinary precedence.
-    ///
-    /// Only covers aliases whose canonical field already exists as a typed field on `Self`
-    /// (e.g. Databricks' `catalog` -> `database`): this hook runs on an already-typed `Self`, so
-    /// it can move a value between two fields but cannot conjure a field for an alias that has
-    /// none of its own (e.g. Databricks' `target_catalog`, or postgres/redshift's `dbname`).
-    /// Those resolve only where a *raw* config-key rename is still possible before typing --
-    /// currently just the inline `{{ config(...) }}` layer
-    /// (`dbt_adapter_core::config_aliases::canonicalize_config_keys` in
-    /// `ParseConfig::apply_config`) -- so the same alias authored in `dbt_project.yml` or a
-    /// schema.yml `config:` block remains an unrecognized key. See
-    /// `test_snapshot_target_catalog_in_project_yml_is_unrecognized_key` and
-    /// `test_dbname_in_project_yml_is_unrecognized_key` (`dbt-parser/src/dbt_project_config.rs`)
-    /// for the pinned, `#[ignore]`d gap.
-    ///
-    /// `default_adapter` is the *target's default* adapter, not the adapter this node runs on: a
-    /// node's own `+adapter:` override is a mergeable field, so it is only readable once every
-    /// layer has merged -- which is after this hook, by construction. `apply_resolve_defaults`
-    /// below is the seam that can read it (`ModelConfig` does exactly that, as
-    /// `self.adapter.or(default_adapter)`), but canonicalizing there would destroy the per-layer
-    /// precedence this hook exists for. Pinned by
-    /// `test_databricks_catalog_alias_not_canonicalized_for_adapter_overridden_node`
-    /// (`dbt-parser/src/tests.rs`, `#[ignore]`d).
-    fn canonicalize_adapter_aliases(&mut self, _default_adapter: AdapterType) {}
-
-    /// Called after all config layers (project, properties, inline) are merged and the root
-    /// overlay is applied, but before `finalize()`. Use this to fill in fields that must always
-    /// have a value but are not set by `apply_package_defaults` for dependency packages.
-    fn apply_resolve_defaults(&mut self, _defaults: Self::ResolveDefaults) {}
-
-    /// Forces `enabled` to `false` unconditionally.
-    fn disable(&mut self);
-
-    /// Consumes self and returns the resolved type.
-    fn finalize(self) -> Self::Resolved
-    where
-        Self: Sized;
-}
-
-/// Yaml configs that can contain nested child configs of the same type.
-pub trait TypedRecursiveConfig: Clone {
-    /// Returns the type name of the config, e.g., "model", "source", etc.
-    fn type_name() -> &'static str;
-
-    /// Returns an iterator over the child configs.
-    fn iter_children(&self) -> Iter<'_, String, ShouldBe<Self>>;
-
-    /// Returns whether this level of the recursive config sets any config fields.
-    /// This is just an approximation, since we can't reliably tell at this level if someone
-    /// explicitly set a config field to its default.
-    fn has_set_fields(&self) -> bool;
 }
 
 #[cfg(test)]

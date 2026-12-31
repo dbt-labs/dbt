@@ -1,18 +1,14 @@
-use dbt_common::collections::DashMap;
 use dbt_common::io_args::StaticAnalysisKind;
-use dbt_common::{
-    DiscreteEventEmitter, FsResult,
-    stats::{NodeStatus, Stat},
-};
+use dbt_common::telemetry_command::TelemetryCommand;
+use dbt_common::tracing::invocation::with_invocation;
+use dbt_common::{DiscreteEventEmitter, FsResult};
 use dbt_env::env::InternalEnv;
 use dbt_jinja_utils::invocation_args::InvocationArgs;
-use dbt_schemas::{
-    schemas::{InternalDbtNodeAttributes, ResolvedCloudConfig},
-    state::ResolverState,
-};
+use dbt_schemas::state::ResolverState;
+use dbt_schemas_core::dbt_cloud::ResolvedCloudConfig;
 use proto_rust::v1::public::events::fusion::{
-    AdapterInfo, AdapterInfoV2, Invocation, InvocationEnv, Login, PackageInstall, ResourceCounts,
-    RunModel, StaticAnalysisInvocation,
+    AdapterInfo, AdapterInfoV2, FlagUsage, Invocation, InvocationEnv, InvocationUsage, Login,
+    PackageInstall, ResourceCounts, RunCheck, StaticAnalysisInvocation,
 };
 pub use proto_rust::v1::public::events::fusion::{LoginErrorCode, LoginType};
 use proto_rust::v1::public::fields::core_types::ObservabilityMetric;
@@ -50,7 +46,7 @@ impl DiscreteEventEmitter for NoopEventEmitter {
         _invocation_id: &Uuid,
         _root_project_name: &str,
         _profile_path: Option<&Path>,
-        _command: String,
+        _command: TelemetryCommand,
     ) {
         // No-op implementation
     }
@@ -86,7 +82,7 @@ impl DiscreteEventEmitter for DefaultEventEmitter {
         invocation_id: &Uuid,
         root_project_name: &str,
         profile_path: Option<&Path>,
-        command: String,
+        command: TelemetryCommand,
     ) {
         match self.enabled {
             Some(explicitly_enabled) => {
@@ -123,8 +119,9 @@ impl DiscreteEventEmitter for DefaultEventEmitter {
             project_id,
             //  user_id - UUID generated to identify a unique user (~/.dbt/.user.yml)
             user_id: profile_path.map(get_user_id).unwrap_or_default(),
-            //  command - full string of the command that was run
-            command,
+            //  command - subcommand name (dbt-core: `flags.WHICH`). Extension commands
+            //  append their arguments, with path values hashed.
+            command: command.event_value().to_string(),
             //  result_type - ok/error.
             //  only provided on invocation_end
             result_type: "".to_string(),
@@ -135,6 +132,10 @@ impl DiscreteEventEmitter for DefaultEventEmitter {
             //  enrichment - toggle enrichment of message by vortex
             enrichment: None,
             common_context: None,
+            //  node_count - only provided on invocation_end
+            node_count: 0,
+            //  terminal_program - TERM_PROGRAM of the terminal running dbt
+            terminal_program: std::env::var("TERM_PROGRAM").unwrap_or_default(),
         };
 
         let _ = log_proto(message);
@@ -173,6 +174,7 @@ pub fn build_result_string(result: &FsResult<()>) -> String {
 pub fn invocation_end_event(
     invocation_id: String,
     result_string: String,
+    node_count: i32,
     dbt_distribution: &str,
     shutdown: bool,
 ) {
@@ -203,6 +205,10 @@ pub fn invocation_end_event(
         //  enrichment - toggle enrichment of message by vortex
         enrichment: None,
         common_context: None,
+        //  node_count - selected nodes the run executes, not counting ephemeral models
+        node_count,
+        //  terminal_program - only provided on invocation_start
+        terminal_program: "".to_string(),
     };
 
     if shutdown {
@@ -221,141 +227,6 @@ pub fn invocation_end_event(
     } else {
         let _ = log_proto(message);
     }
-}
-
-/// In dbt-core, this is in core/dbt/task/run.py::track_model_run
-#[allow(clippy::too_many_arguments)]
-pub fn run_model_event(
-    invocation_id: String,
-    run_stats: &DashMap<String, Stat>,
-    node: &dyn InternalDbtNodeAttributes,
-    maybe_incremental_strategy: Option<String>,
-    is_contract_enforced: bool,
-    has_group: bool,
-    table_format: Option<String>,
-    catalog_name: Option<String>,
-    catalog_type: Option<String>,
-    compute_mode: String,
-) {
-    let unique_id = node.unique_id();
-    if !run_stats.contains_key(&unique_id) {
-        // Seeds are expected to not have stats. Any other node type missing
-        // stats indicates a bug (see PR #9146 regression).
-        debug_assert!(
-            node.resource_type().as_static_ref() == "seed",
-            "run_stats missing for non-seed node {unique_id} — telemetry will be skipped"
-        );
-        return;
-    }
-    let stat = run_stats.get(&unique_id).unwrap();
-    let access = node
-        .get_access()
-        .as_ref()
-        .map_or_else(|| "".to_string(), |a| a.to_string());
-
-    let hashed_contents = node
-        .common()
-        .raw_code
-        .as_ref()
-        .map_or_else(|| "".to_string(), |a| format!("{:x}", md5::compute(a)));
-
-    let mut skipped = false;
-    let mut skipped_reason = "".to_string();
-    match stat.status {
-        NodeStatus::Succeeded
-        | NodeStatus::SucceededWithWarning
-        | NodeStatus::TestWarned
-        | NodeStatus::TestPassed
-        | NodeStatus::Errored => {}
-        NodeStatus::SkippedUpstreamFailed => {
-            skipped = true;
-            skipped_reason = "upstream_failed".to_string();
-        }
-        NodeStatus::ReusedNoChanges(_) => {
-            skipped = true;
-            skipped_reason = "reused_no_changes".to_string();
-        }
-        NodeStatus::ReusedStillFresh(_, _, _) => {
-            skipped = true;
-            skipped_reason = "reused_still_fresh".to_string();
-        }
-        NodeStatus::ReusedStillFreshNoChanges(_) => {
-            skipped = true;
-            skipped_reason = "reused_still_fresh".to_string();
-        }
-        NodeStatus::ReusedCloned(None) => {
-            skipped = true;
-            skipped_reason = "reused_cloned_from_cache".to_string();
-        }
-        NodeStatus::ReusedCloned(Some(_)) => {
-            skipped = true;
-            skipped_reason = "reused_cloned_from_cache_still_fresh".to_string();
-        }
-        NodeStatus::StaticallyCheckedDataTest => {
-            skipped = true;
-            skipped_reason = "statically_checked_data_test".to_string();
-        }
-        NodeStatus::NoOp => {
-            skipped = true;
-            skipped_reason = "no-op".to_string();
-        }
-    }
-
-    let resource_type = node.resource_type().as_static_ref().to_string();
-
-    let message = RunModel {
-        // REQUIRED invocation_id - globally unique identifier
-        invocation_id,
-        // REQUIRED  event_id - unique identifier for this event (uuid)
-        event_id: Uuid::new_v4().to_string(),
-        // Numerical index of the model being run in this invocation
-        index: 0,
-        // Total number of models being run in this invocation
-        total: 0,
-        // the time it took for a model to execute in seconds
-        execution_time: stat.get_duration().as_secs_f64(),
-        // success or failure status of that model's run
-        run_status: stat.result_status_string(),
-        // whether or not the model was skipped
-        run_skipped: skipped,
-        // the materialization strategy used for that model
-        model_materialization: node.materialized().to_string(),
-        // the incremental strategy used for that model (ex. append, merge, etc.)
-        model_incremental_strategy: maybe_incremental_strategy.unwrap_or_default(),
-        // unique identifier for the model
-        model_id: format!("{:x}", md5::compute(unique_id)),
-        // MD5 hash of the model's contents
-        hashed_contents,
-        // the language used to write the model (ex. sql, python)
-        language: node
-            .common()
-            .language
-            .clone()
-            .unwrap_or_else(|| "sql".to_string()),
-        // whether or not the model is in a group
-        has_group,
-        // whether or not the model is contract enforced
-        contract_enforced: is_contract_enforced,
-        // the access level of the model (ex. public, private, etc.)
-        access,
-        // whether or not the model is versioned
-        versioned: node.is_versioned(),
-        // A reason for why the model was skipped. cost_avoidance/upstream_failed
-        run_skipped_reason: skipped_reason,
-        // A globally unique ID that is emitted at each instance of an individual
-        run_model_id: Uuid::new_v4().to_string(),
-        //  enrichment - toggle enrichment of message by vortex
-        enrichment: None,
-        // The resource type of the node (model, test, etc.)
-        resource_type,
-        table_format: table_format.unwrap_or_default(),
-        catalog_name: catalog_name.unwrap_or_default(),
-        catalog_type: catalog_type.unwrap_or_default(),
-        common_context: None,
-        compute_mode,
-    };
-
-    let _ = log_proto(message);
 }
 
 /// Emit ObservabilityMetric for private package resolution visibility (Datadog/Vortex).
@@ -434,6 +305,34 @@ pub fn package_install_event(invocation_id: String, name: String, version: Strin
     let _ = log_proto(message);
 }
 
+/// Sends the flags that the Invocation span carries. Nothing is sent for an invocation that
+/// did not parse a command line, since its span has no flags.
+pub fn invocation_usage_event(invocation_id: String) {
+    let Some(flags) = with_invocation(|invocation| {
+        invocation
+            .flags
+            .iter()
+            .map(|flag| FlagUsage {
+                name: flag.name.clone(),
+                value: flag.value.clone(),
+                user_set: flag.user_set,
+            })
+            .collect::<Vec<_>>()
+    })
+    .filter(|flags| !flags.is_empty()) else {
+        return;
+    };
+
+    let message = InvocationUsage {
+        event_id: Uuid::new_v4().to_string(),
+        invocation_id,
+        flags,
+        common_context: None,
+    };
+
+    let _ = log_proto(message);
+}
+
 /// dbt-core core/dbt/compilation.py::print_compile_stats, track_resource_counts
 pub fn resource_counts_event(
     args: InvocationArgs,
@@ -447,19 +346,24 @@ pub fn resource_counts_event(
     let operation_count = (resolved_state.operations.on_run_start.len()
         + resolved_state.operations.on_run_end.len()) as i32;
     let analysis_count = resolved_state.nodes.analyses.len() as i32;
-    // We need to add functions to ResourceCounts proto
-    let _function_count = resolved_state.nodes.functions.len() as i32;
+    // Disabled functions stay in `nodes.functions` (as in dbt-core's
+    // `manifest.functions`), so count only enabled ones, like the other counts.
+    let function_count = resolved_state
+        .nodes
+        .functions
+        .values()
+        .filter(|function| function.deprecated_config.enabled != Some(false))
+        .count() as i32;
 
     let source_count = resolved_state.nodes.sources.len() as i32;
     let macro_count = resolved_state.macros.macros.len() as i32;
     let group_count = resolved_state.nodes.groups.len() as i32;
     let unit_test_count = resolved_state.nodes.unit_tests.len() as i32;
     let exposure_count = resolved_state.nodes.exposures.len() as i32;
-
-    // to-be-implemented
-    let metric_count = 0;
-    let semantic_model_count = 0;
-    let saved_query_count = 0;
+    let check_count = resolved_state.nodes.checks.len() as i32;
+    let metric_count = resolved_state.nodes.metrics.len() as i32;
+    let semantic_model_count = resolved_state.nodes.semantic_models.len() as i32;
+    let saved_query_count = resolved_state.nodes.saved_queries.len() as i32;
 
     let message = ResourceCounts {
         // REQUIRED invocation_id - globally unique identifier
@@ -496,6 +400,10 @@ pub fn resource_counts_event(
         saved_queries: saved_query_count,
         // total count of catalogs in the project.
         catalogs: catalog_count,
+        // total count of checks in the project.
+        checks: check_count,
+        // total count of functions in the project.
+        functions: function_count,
         // This field is a toggle to enable enrichment of the message by the Vortex service.
         enrichment: None,
         common_context: None,
@@ -711,6 +619,44 @@ pub fn static_analysis_propagation_event(
         strict_node_count: strict_count as i32,
         baseline_node_count: baseline_count as i32,
         off_node_count: off_count as i32,
+        common_context: None,
+    };
+
+    let _ = log_proto(message);
+}
+
+/// One project check's result, as reported to telemetry by [`run_check_event`].
+pub struct RunCheckEventArgs<'a> {
+    pub invocation_id: String,
+    pub unique_id: &'a str,
+    /// `pass` | `fail` | `warn` | `error` | `skipped`.
+    pub status: &'a str,
+    /// `error` | `warn`.
+    pub severity: &'a str,
+    /// Why the check was skipped or errored; `None` for `pass` | `fail` | `warn`.
+    pub reason: Option<&'a str>,
+    /// How the node selection bore on the check's rows: `none` | `applied` | `ignored` | `unknown`.
+    pub selection: &'a str,
+    pub violations: Option<u64>,
+    pub execution_time: f64,
+}
+
+/// Emit one `RunCheck` event for a single project check, including one that did not run.
+pub fn run_check_event(args: RunCheckEventArgs<'_>) {
+    let message = RunCheck {
+        enrichment: None,
+        event_id: Uuid::new_v4().to_string(),
+        invocation_id: args.invocation_id,
+        // MD5 hash of the unique_id, matching RunModel's `model_id`.
+        check_id: format!("{:x}", md5::compute(args.unique_id)),
+        status: args.status.to_string(),
+        severity: args.severity.to_string(),
+        violations: args
+            .violations
+            .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
+        execution_time: args.execution_time,
+        reason: args.reason.unwrap_or_default().to_string(),
+        selection: args.selection.to_string(),
         common_context: None,
     };
 

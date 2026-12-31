@@ -33,7 +33,7 @@ pub struct MacroConfig {
     pub meta: BTreeMap<String, Value>,
     #[serde(
         default,
-        serialize_with = "crate::schemas::serde::serialize_docs_with_nulls"
+        serialize_with = "crate::schemas::common::serde_utils::serialize_docs_with_nulls"
     )]
     pub docs: DocsConfig,
 }
@@ -41,6 +41,7 @@ pub struct MacroConfig {
 #[skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
+#[derive(dbt_proc_macros::JinjaNodeFields)]
 pub struct DbtMacro {
     pub name: String,
     pub package_name: String,

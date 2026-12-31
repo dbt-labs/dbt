@@ -1,0 +1,7 @@
+   dbt-oss 
+   Loading profiles.yml
+clickhouse
+relation
+`adapters_clickhouse_get_relation_no_hydration`.`a`
+==================== Execution Summary =====================
+Finished 'run-operation' successfully for target 'clickhouse' [duration]

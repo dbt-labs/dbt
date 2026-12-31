@@ -47,10 +47,12 @@ pub mod bigquery;
 pub mod clickhouse;
 pub mod databricks;
 pub mod lake_compute;
+pub mod motherduck;
 pub mod redshift;
 pub mod salesforce;
 pub mod snowflake;
 pub mod spark;
+pub mod trino;
 
 // REPL for ADBC drivers
 #[cfg(feature = "repl")]
@@ -70,22 +72,23 @@ pub fn str_from_sqlstate(sqlstate: &[c_char; 5]) -> &str {
     res.unwrap_or("")
 }
 
-pub const SNOWFLAKE_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.21.18";
+pub const SNOWFLAKE_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.21.31";
 /// Legacy driver built from `dbt-labs/arrow-adbc` repository
-pub const BIGQUERY_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.21.21";
+pub const BIGQUERY_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.21.30";
 /// Built from `dbt-labs/bigquery-adbc repository
-pub const BIGQUERY_FOUNDRY_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.1.8";
-pub const POSTGRES_DRIVER_VERSION: &str = "0.21.0+dbt0.21.0";
-pub const DATABRICKS_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.21.13";
-pub const REDSHIFT_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.18.10";
-pub const DUCKDB_DRIVER_VERSION: &str = "1.5.4";
-pub const DUCKDB_EXTENDED_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.0.32";
-pub const LAKE_COMPUTE_DRIVER_VERSION: &str = "0.4.0+dbt0.1.13.g2679dc0";
-pub const CLICKHOUSE_DRIVER_VERSION: &str = "0.1.1";
+pub const BIGQUERY_FOUNDRY_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.1.18";
+pub const POSTGRES_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.21.1";
+pub const DATABRICKS_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.21.16";
+pub const REDSHIFT_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.18.11";
+pub const DUCKDB_DRIVER_VERSION: &str = "2.0.1";
+pub const DUCKDB_EXTENDED_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.0.52";
+pub const LAKE_COMPUTE_DRIVER_VERSION: &str = "0.4.0+dbt0.1.18.g00485c3";
+pub const CLICKHOUSE_DRIVER_VERSION: &str = "0.1.2";
 pub const SALESFORCE_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.22.1";
-pub const SPARK_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.1.2";
-pub const MSSQLSERVER_DRIVER_VERSION: &str = "1.3.1";
+pub const SPARK_DRIVER_VERSION: &str = "0.21.0.dev+dbt0.1.4";
+pub const MSSQLSERVER_DRIVER_VERSION: &str = "1.7.1";
 pub const EXASOL_DRIVER_VERSION: &str = "0.9.0";
 
+pub use driver_channel::foundry_driver;
 pub use install::pre_install_all_drivers;
 pub use install::pre_install_driver;

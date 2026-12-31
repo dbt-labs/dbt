@@ -27,13 +27,8 @@
 ) %}
     -- apply a full refresh immediately if needed
     {% if configuration_changes.requires_full_refresh %}
-        {#- CREATE OR REPLACE cannot change partition_by, so use DROP + CREATE when partition_by changes -#}
-        {% if configuration_changes.changes["partitioned_by"] %}
-            {{- log('Applying REPLACE to: ' ~ existing_relation) -}}
-            {% set replace_sql = drop_and_create(existing_relation, relation, sql) %}
-        {% else %}
-            {% set replace_sql = get_replace_sql(existing_relation, relation, sql) %}
-        {% endif %}
+        {#- DIVERGENCE: partition changes are decided by databricks__get_mv_replace_strategy in get_replace_sql -#}
+        {% set replace_sql = get_replace_sql(existing_relation, relation, sql) %}
         {%- set return_statements = [replace_sql] if replace_sql is string else replace_sql | list -%}
         {%- set tags = config.get('databricks_tags') -%}
         {%- set column_tags = adapter.get_column_tags_from_model(config.model) -%}

@@ -17,9 +17,10 @@ use std::fmt::Formatter;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::errors::{AdapterError, AdapterErrorKind, AdapterResult};
 use crate::load_catalogs;
-use crate::metadata::duckdb::CatalogSpecDuckDbExt;
+use dbt_adapter_engine::duckdb::CatalogSpecDuckDbExt;
+use dbt_adapter_engine::duckdb::motherduck_attach::attach_names;
+use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind, AdapterResult};
 
 mod catalog_relation_deprecated;
 
@@ -318,6 +319,23 @@ impl CatalogRelation {
         }
     }
 
+    pub fn default_catalog_relation_spark() -> CatalogRelation {
+        CatalogRelation {
+            adapter_type: AdapterType::Spark,
+            catalog_name: None,
+            integration_name: None,
+            catalog_type: CatalogType::SparkNative,
+            table_format: TableFormat::Default,
+            file_format: None,
+            external_volume: None,
+            catalog_database: None,
+            lakehouse_catalog: None,
+            base_location: None,
+            adapter_properties: BTreeMap::new(),
+            is_transient: None,
+        }
+    }
+
     // ==========
     // Databricks
     // ==========
@@ -349,9 +367,14 @@ impl CatalogRelation {
         .or_else(|| Self::get_model_config_value(model, "location_root", AdapterType::Databricks))
         .filter(|location_root| !location_root.trim().is_empty());
 
+        let file_format =
+            Self::get_model_config_value(model, "file_format", AdapterType::Databricks)
+                .unwrap_or_else(|| String::from(DELTA_TABLE_FORMAT));
+
         CatalogRelation {
             external_volume: location_root
                 .and_then(|root| Self::dbx_build_external_volume_for_location(model, &root)),
+            file_format: Some(file_format),
             ..Self::default_catalog_relation_databricks()
         }
     }
@@ -429,12 +452,7 @@ impl CatalogRelation {
     /// Helper for building a catalog relation, default or iceberg, for model-configured only
     /// iceberg materializations in Snowflake.
     fn build_without_catalogs_yml(model: &Value) -> AdapterResult<CatalogRelation> {
-        if Self::get_model_adapter_properties(model, AdapterType::Snowflake).is_some() {
-            return Err(AdapterError::new(
-                AdapterErrorKind::Configuration,
-                "'adapter_properties' may only be specified to override catalogs.yml and cannot be used in a legacy model config",
-            ));
-        }
+        Self::reject_legacy_model_adapter_properties(model, AdapterType::Snowflake)?;
 
         // Core does not functionally permit a manually specified catalog_type in a model config.
         // Prompt the user to adopt catalogs.yml. [DELIBERATE CHANGE]: Core only ignores this silently.
@@ -489,13 +507,20 @@ impl CatalogRelation {
                     ));
                 }
 
+                let mut adapter_properties = BTreeMap::new();
+                if let Some(value) =
+                    parse_model_bool(model, FIELD_CHANGE_TRACKING, AdapterType::Snowflake)?
+                {
+                    adapter_properties.insert(FIELD_CHANGE_TRACKING.to_owned(), value.to_string());
+                }
+
                 Ok(CatalogRelation {
                     adapter_type: AdapterType::Snowflake,
                     catalog_name: None,
                     integration_name: None,
                     catalog_type: CatalogType::SnowflakeNative,
                     table_format: TableFormat::Default,
-                    adapter_properties: BTreeMap::new(),
+                    adapter_properties,
                     is_transient: Some(transient_parsed.unwrap_or(true)),
                     external_volume: None,
                     catalog_database: None,
@@ -687,9 +712,10 @@ impl CatalogRelation {
         let adapter_attr = match adapter_type {
             AdapterType::Bigquery => BIGQUERY_ATTR,
             AdapterType::Databricks => DATABRICKS_ATTR,
+            AdapterType::Spark => DATABRICKS_ATTR,
             AdapterType::Snowflake => SNOWFLAKE_ATTR,
             // Lake compute model configs surface the same way DuckDB's do.
-            AdapterType::DuckDB | AdapterType::LakeCompute => DUCKDB_ATTR,
+            AdapterType::DuckDB | AdapterType::LakeCompute | AdapterType::MotherDuck => DUCKDB_ATTR,
             _ => return None,
         };
         let model_config = if let Ok(adapter_attr) = model.get_attr(adapter_attr)
@@ -730,7 +756,7 @@ impl CatalogRelation {
             AdapterType::Databricks => DATABRICKS_ATTR,
             AdapterType::Snowflake => SNOWFLAKE_ATTR,
             // Lake compute model configs surface the same way DuckDB's do.
-            AdapterType::DuckDB | AdapterType::LakeCompute => DUCKDB_ATTR,
+            AdapterType::DuckDB | AdapterType::LakeCompute | AdapterType::MotherDuck => DUCKDB_ATTR,
             _ => return None,
         };
         let model_config = if let Ok(adapter_attr) = model.get_attr(adapter_attr)
@@ -767,6 +793,19 @@ impl CatalogRelation {
         } else {
             None
         }
+    }
+
+    fn reject_legacy_model_adapter_properties(
+        model: &Value,
+        adapter_type: AdapterType,
+    ) -> AdapterResult<()> {
+        if Self::get_model_adapter_properties(model, adapter_type).is_some() {
+            return Err(AdapterError::new(
+                AdapterErrorKind::Configuration,
+                "'adapter_properties' may only be specified to override catalogs.yml and cannot be used in a legacy model config",
+            ));
+        }
+        Ok(())
     }
 
     fn get_yaml_adapter_properties(
@@ -1135,12 +1174,7 @@ fn from_model_config_and_catalogs_default(
                 None if !wants_iceberg => {
                     return Ok(CatalogRelation::default_catalog_relation_bigquery());
                 }
-                None => {
-                    return Err(AdapterError::new(
-                        AdapterErrorKind::Configuration,
-                        "On Bigquery, table_format=iceberg requires catalogs.yml and a `catalog_name` that selects a v2 catalog.",
-                    ));
-                }
+                None => return CatalogRelation::build_bigquery_without_catalogs_yml(model),
                 Some(catalog_name) => catalog_name,
             }
         }
@@ -1151,6 +1185,20 @@ fn from_model_config_and_catalogs_default(
                 Some(catalog_name) => catalog_name,
             }
         }
+        AdapterType::Spark => match model_catalog_name(model, AdapterType::Spark) {
+            None => return Ok(CatalogRelation::default_catalog_relation_spark()),
+            Some(catalog_name) => catalog_name,
+        },
+        AdapterType::MotherDuck => match model_catalog_name(model, AdapterType::MotherDuck) {
+            None => {
+                return Ok(CatalogRelation {
+                    adapter_type: AdapterType::MotherDuck,
+                    catalog_type: CatalogType::MotherDuck,
+                    ..CatalogRelation::default_catalog_relation_duckdb()
+                });
+            }
+            Some(catalog_name) => catalog_name,
+        },
         _ => Err(AdapterError::new(
             AdapterErrorKind::Internal,
             format!("build_relation_catalog cannot be invoked by an adapter {adapter_type:?}"),
@@ -1204,6 +1252,9 @@ fn from_model_config_and_catalogs_default(
         (AdapterType::Bigquery, CatalogType::BiglakeMetastore) => {
             CatalogRelation::build_bigquery_biglake_with_catalogs(model, catalog, &catalog_name)
         }
+        (AdapterType::MotherDuck, CatalogType::DuckLake | CatalogType::MotherDuck) => {
+            CatalogRelation::build_motherduck_with_catalogs(catalog, &catalog_name)
+        }
         // Horizon/Unity are Iceberg REST under the hood; with duckdb 1.5.4's
         // write-compat ATTACH options they are writable, so models may target
         // them and they build the same relation as a generic Iceberg REST
@@ -1221,6 +1272,9 @@ fn from_model_config_and_catalogs_default(
                 catalog,
                 &catalog_name,
             )
+        }
+        (AdapterType::Spark, CatalogType::Glue | CatalogType::IcebergRest) => {
+            CatalogRelation::build_spark_with_catalogs(catalog, &catalog_name)
         }
         (AdapterType::DuckDB, other) => Err(AdapterError::new(
             AdapterErrorKind::Configuration,
@@ -1271,6 +1325,20 @@ fn from_model_config_and_catalogs_default(
             AdapterErrorKind::Configuration,
             format!(
                 "Catalog '{catalog_name}' has type '{}'; Bigquery v2 mapping supports only 'biglake_metastore'",
+                other.as_str()
+            ),
+        )),
+        (AdapterType::Spark, other) => Err(AdapterError::new(
+            AdapterErrorKind::Configuration,
+            format!(
+                "Catalog '{catalog_name}' has type '{}'; Spark v2 mapping supports only 'glue' and 'iceberg_rest'",
+                other.as_str()
+            ),
+        )),
+        (AdapterType::MotherDuck, other) => Err(AdapterError::new(
+            AdapterErrorKind::Configuration,
+            format!(
+                "Catalog '{catalog_name}' has type '{}'; MotherDuck v2 mapping supports only 'ducklake' and 'motherduck'",
                 other.as_str()
             ),
         )),
@@ -1424,6 +1492,53 @@ fn reject_unsupported_databricks_hive_model_fields(model: &Value) -> AdapterResu
 }
 
 impl CatalogRelation {
+    fn build_spark_with_catalogs(
+        catalog: &CatalogSpecView<'_>,
+        catalog_name: &str,
+    ) -> AdapterResult<CatalogRelation> {
+        let spark = require_platform_block(catalog, catalog_name, "spark")?;
+        let catalog_database = get_yaml_str(spark, FIELD_CATALOG_DATABASE)
+            .unwrap_or(catalog_name)
+            .to_string();
+
+        Ok(CatalogRelation {
+            adapter_type: AdapterType::Spark,
+            catalog_name: Some(catalog_name.to_string()),
+            integration_name: None,
+            catalog_type: catalog.catalog_type,
+            table_format: catalog.table_format,
+            file_format: Some("iceberg".to_string()),
+            external_volume: None,
+            catalog_database: Some(catalog_database),
+            lakehouse_catalog: None,
+            base_location: None,
+            adapter_properties: BTreeMap::new(),
+            is_transient: None,
+        })
+    }
+
+    fn build_motherduck_with_catalogs(
+        catalog: &CatalogSpecView<'_>,
+        catalog_name: &str,
+    ) -> AdapterResult<CatalogRelation> {
+        let (_, catalog_database) = attach_names(catalog)?;
+
+        Ok(CatalogRelation {
+            adapter_type: AdapterType::MotherDuck,
+            catalog_name: Some(catalog_name.to_string()),
+            integration_name: None,
+            catalog_type: catalog.catalog_type,
+            table_format: catalog.table_format,
+            file_format: None,
+            external_volume: None,
+            catalog_database: Some(catalog_database),
+            lakehouse_catalog: None,
+            base_location: None,
+            adapter_properties: BTreeMap::new(),
+            is_transient: None,
+        })
+    }
+
     fn build_databricks_unity_with_catalogs(
         model: &Value,
         catalog: &CatalogSpecView<'_>,
@@ -1777,6 +1892,89 @@ impl CatalogRelation {
         })
     }
 
+    fn build_bigquery_without_catalogs_yml(model: &Value) -> AdapterResult<CatalogRelation> {
+        Self::reject_legacy_model_adapter_properties(model, AdapterType::Bigquery)?;
+
+        let external_volume =
+            Self::get_model_config_value(model, FIELD_EXTERNAL_VOLUME, AdapterType::Bigquery);
+        if let Some(root) = external_volume.as_deref() {
+            if root.trim().is_empty() {
+                return Err(AdapterError::new(
+                    AdapterErrorKind::Configuration,
+                    "Bigquery Iceberg model external_volume cannot be blank",
+                ));
+            }
+            if !root.starts_with("gs://") {
+                return Err(AdapterError::new(
+                    AdapterErrorKind::Configuration,
+                    "Bigquery Iceberg model external_volume must start with gs://",
+                ));
+            }
+        }
+
+        if let Some(value) =
+            Self::get_model_config_value(model, FIELD_FILE_FORMAT, AdapterType::Bigquery)
+            && !value.eq_ignore_ascii_case(PARQUET_TABLE_FORMAT)
+        {
+            return Err(AdapterError::new(
+                AdapterErrorKind::Configuration,
+                "Bigquery Iceberg model file_format must be parquet",
+            ));
+        }
+
+        let base_location_root =
+            Self::get_model_config_value(model, FIELD_BASE_LOCATION_ROOT, AdapterType::Bigquery);
+        if let Some(base_location_root) = base_location_root.as_deref()
+            && base_location_root.trim().is_empty()
+        {
+            return Err(AdapterError::new(
+                AdapterErrorKind::Configuration,
+                "Bigquery v2 base_location_root cannot be blank or whitespace",
+            ));
+        }
+
+        let base_location_subpath =
+            Self::get_model_config_value(model, FIELD_BASE_LOCATION_SUBPATH, AdapterType::Bigquery);
+        let schema = Self::get_model_config_value(model, "schema", AdapterType::Bigquery);
+        let identifier = Self::get_model_config_value(model, "alias", AdapterType::Bigquery)
+            .or_else(|| Self::get_model_config_value(model, "identifier", AdapterType::Bigquery));
+        let base_location = Self::build_base_location(
+            &base_location_root,
+            &base_location_subpath,
+            &schema,
+            &identifier,
+        );
+
+        let storage_uri =
+            Self::get_model_config_value(model, FIELD_STORAGE_URI, AdapterType::Bigquery)
+                .or_else(|| {
+                    external_volume
+                        .as_deref()
+                        .map(|root| format!("{root}/{base_location}"))
+                })
+                .ok_or_else(|| {
+                    AdapterError::new(
+                        AdapterErrorKind::Configuration,
+                        "Bigquery Iceberg models without a catalog require model `storage_uri` or `external_volume`; snapshots cannot use `storage_uri`",
+                    )
+                })?;
+
+        Ok(CatalogRelation {
+            adapter_type: AdapterType::Bigquery,
+            catalog_name: None,
+            integration_name: None,
+            catalog_type: CatalogType::BiglakeMetastore,
+            table_format: TableFormat::Iceberg,
+            adapter_properties: BTreeMap::from([(FIELD_STORAGE_URI.to_string(), storage_uri)]),
+            is_transient: None,
+            external_volume: None,
+            catalog_database: None,
+            lakehouse_catalog: None,
+            base_location: None,
+            file_format: Some(PARQUET_TABLE_FORMAT.to_string()),
+        })
+    }
+
     fn build_bigquery_biglake_with_catalogs(
         model: &Value,
         catalog: &CatalogSpecView<'_>,
@@ -1784,58 +1982,70 @@ impl CatalogRelation {
     ) -> AdapterResult<CatalogRelation> {
         let bigquery = require_platform_block(catalog, catalog_name, "bigquery")?;
 
-        let external_volume = Self::get_model_config_value(
-            model,
-            FIELD_EXTERNAL_VOLUME,
-            AdapterType::Bigquery,
-        )
-        .or_else(|| get_yaml_str(bigquery, FIELD_EXTERNAL_VOLUME).map(|s| s.to_string()))
-        .ok_or_else(|| {
-            AdapterError::new(
-                AdapterErrorKind::Configuration,
-                format!(
-                    "Catalog '{catalog_name}' biglake_metastore/bigquery requires external_volume"
-                ),
-            )
-        })?;
-        if external_volume.trim().is_empty() {
-            return Err(AdapterError::new(
-                AdapterErrorKind::Configuration,
-                format!(
-                    "Catalog '{catalog_name}' biglake_metastore/bigquery external_volume cannot be blank"
-                ),
-            ));
-        }
-        if !external_volume.starts_with("gs://") {
-            return Err(AdapterError::new(
-                AdapterErrorKind::Configuration,
-                format!(
-                    "Catalog '{catalog_name}' biglake_metastore/bigquery external_volume must start with gs://"
-                ),
-            ));
-        }
+        let lakehouse_catalog =
+            get_yaml_str(bigquery, FIELD_LAKEHOUSE_CATALOG).map(|s| s.to_string());
+        let is_lrc = lakehouse_catalog.is_some();
 
-        let mut file_format = Self::get_model_config_value(
-            model,
-            FIELD_FILE_FORMAT,
-            AdapterType::Bigquery,
-        )
-        .or_else(|| get_yaml_str(bigquery, FIELD_FILE_FORMAT).map(|s| s.to_string()))
-        .ok_or_else(|| {
-            AdapterError::new(
-                AdapterErrorKind::Configuration,
-                format!("Catalog '{catalog_name}' biglake_metastore/bigquery requires file_format"),
-            )
-        })?;
-        file_format.make_ascii_lowercase();
-        if !file_format.eq_ignore_ascii_case("parquet") {
-            return Err(AdapterError::new(
-                AdapterErrorKind::Configuration,
-                format!(
-                    "Catalog '{catalog_name}' biglake_metastore/bigquery file_format must be parquet"
-                ),
-            ));
-        }
+        let external_volume =
+            Self::get_model_config_value(model, FIELD_EXTERNAL_VOLUME, AdapterType::Bigquery)
+                .or_else(|| get_yaml_str(bigquery, FIELD_EXTERNAL_VOLUME).map(|s| s.to_string()));
+        let external_volume = match external_volume {
+            Some(external_volume) => {
+                if external_volume.trim().is_empty() {
+                    return Err(AdapterError::new(
+                        AdapterErrorKind::Configuration,
+                        format!(
+                            "Catalog '{catalog_name}' biglake_metastore/bigquery external_volume cannot be blank"
+                        ),
+                    ));
+                }
+                if !external_volume.starts_with("gs://") {
+                    return Err(AdapterError::new(
+                        AdapterErrorKind::Configuration,
+                        format!(
+                            "Catalog '{catalog_name}' biglake_metastore/bigquery external_volume must start with gs://"
+                        ),
+                    ));
+                }
+                Some(external_volume)
+            }
+            None if is_lrc => None,
+            None => {
+                return Err(AdapterError::new(
+                    AdapterErrorKind::Configuration,
+                    format!(
+                        "Catalog '{catalog_name}' biglake_metastore/bigquery requires external_volume"
+                    ),
+                ));
+            }
+        };
+
+        let file_format =
+            Self::get_model_config_value(model, FIELD_FILE_FORMAT, AdapterType::Bigquery)
+                .or_else(|| get_yaml_str(bigquery, FIELD_FILE_FORMAT).map(|s| s.to_string()));
+        let file_format = match file_format {
+            Some(mut file_format) => {
+                file_format.make_ascii_lowercase();
+                if !file_format.eq_ignore_ascii_case("parquet") {
+                    return Err(AdapterError::new(
+                        AdapterErrorKind::Configuration,
+                        format!(
+                            "Catalog '{catalog_name}' biglake_metastore/bigquery file_format must be parquet"
+                        ),
+                    ));
+                }
+                Some(file_format)
+            }
+            None if is_lrc => None,
+            None => {
+                return Err(AdapterError::new(
+                    AdapterErrorKind::Configuration,
+                    format!(
+                        "Catalog '{catalog_name}' biglake_metastore/bigquery requires file_format"
+                    ),
+                ));
+            }
+        };
 
         let base_location_root =
             Self::get_model_config_value(model, FIELD_BASE_LOCATION_ROOT, AdapterType::Bigquery)
@@ -1867,21 +2077,29 @@ impl CatalogRelation {
             Self::get_model_config_value(model, FIELD_CONNECTION_ID, AdapterType::Bigquery)
                 .or_else(|| get_yaml_str(bigquery, FIELD_CONNECTION_ID).map(|s| s.to_string()));
 
-        let storage_uri =
-            Self::get_model_config_value(model, FIELD_STORAGE_URI, AdapterType::Bigquery)
-                .unwrap_or_else(|| format!("{external_volume}/{base_location}"));
+        let storage_uri = if is_lrc {
+            None
+        } else {
+            Self::get_model_config_value(model, FIELD_STORAGE_URI, AdapterType::Bigquery).or_else(
+                || {
+                    external_volume
+                        .as_deref()
+                        .map(|v| format!("{v}/{base_location}"))
+                },
+            )
+        };
 
         let catalog_database =
             get_yaml_str(bigquery, FIELD_CATALOG_DATABASE).map(|s| s.to_string());
-        let lakehouse_catalog =
-            get_yaml_str(bigquery, FIELD_LAKEHOUSE_CATALOG).map(|s| s.to_string());
 
         let mut adapter_properties = BTreeMap::new();
 
         if let Some(connection_id) = connection_id {
             adapter_properties.insert(FIELD_CONNECTION_ID.to_string(), connection_id);
         }
-        adapter_properties.insert(FIELD_STORAGE_URI.to_string(), storage_uri);
+        if let Some(storage_uri) = storage_uri {
+            adapter_properties.insert(FIELD_STORAGE_URI.to_string(), storage_uri);
+        }
 
         Ok(CatalogRelation {
             adapter_type: AdapterType::Bigquery,
@@ -1895,7 +2113,7 @@ impl CatalogRelation {
             catalog_database,
             lakehouse_catalog,
             base_location: None,
-            file_format: Some(file_format),
+            file_format,
         })
     }
 
@@ -2097,7 +2315,10 @@ mod default_relation_tests {
             AdapterType::Snowflake => "snowflake_attr".to_string(),
             AdapterType::Bigquery => "bigquery_attr".to_string(),
             AdapterType::Databricks => "databricks_attr".to_string(),
-            AdapterType::DuckDB | AdapterType::LakeCompute => "duckdb_attr".to_string(),
+            AdapterType::Spark => "databricks_attr".to_string(),
+            AdapterType::DuckDB | AdapterType::LakeCompute | AdapterType::MotherDuck => {
+                "duckdb_attr".to_string()
+            }
             _ => panic!("Not yet supported"),
         }
     }
@@ -2164,6 +2385,79 @@ mod default_relation_tests {
         let view = catalogs.view().expect("valid v2 view");
         validate_catalogs(&view, Path::new("<test>")).expect("valid v2 catalogs");
         catalogs
+    }
+
+    #[test]
+    fn spark_without_selected_catalog_returns_native_relation() {
+        let catalogs = load_catalogs_yaml("catalogs: []\n");
+        let relation = from_model_config_and_catalogs_default(
+            AdapterType::Spark,
+            &model(AdapterType::Spark, json!({})),
+            Arc::new(catalogs),
+        )
+        .expect("Spark should have a native fallback relation");
+
+        assert_eq!(relation.adapter_type, AdapterType::Spark);
+        assert_eq!(relation.catalog_type, CatalogType::SparkNative);
+        assert_eq!(relation.table_format, TableFormat::Default);
+        assert!(relation.catalog_name.is_none());
+    }
+
+    #[test]
+    fn spark_glue_catalog_routes_to_preconfigured_catalog() {
+        let catalogs = load_catalogs_yaml(
+            r#"
+catalogs:
+  - name: logical_glue
+    type: glue
+    table_format: iceberg
+    config:
+      spark:
+        catalog_database: production_glue
+"#,
+        );
+        let relation = from_model_config_and_catalogs_default(
+            AdapterType::Spark,
+            &model(
+                AdapterType::Spark,
+                json!({ "catalog_name": "logical_glue" }),
+            ),
+            Arc::new(catalogs),
+        )
+        .expect("Spark Glue catalog should build");
+
+        assert_eq!(relation.catalog_type, CatalogType::Glue);
+        assert_eq!(relation.table_format, TableFormat::Iceberg);
+        assert_eq!(relation.file_format.as_deref(), Some("iceberg"));
+        assert_eq!(
+            relation.catalog_database.as_deref(),
+            Some("production_glue")
+        );
+    }
+
+    #[test]
+    fn spark_iceberg_rest_defaults_catalog_database_to_logical_name() {
+        let catalogs = load_catalogs_yaml(
+            r#"
+catalogs:
+  - name: polaris
+    type: iceberg_rest
+    table_format: iceberg
+    config:
+      spark: {}
+"#,
+        );
+        let relation = from_model_config_and_catalogs_default(
+            AdapterType::Spark,
+            &model(AdapterType::Spark, json!({ "catalog_name": "polaris" })),
+            Arc::new(catalogs),
+        )
+        .expect("Spark Iceberg REST catalog should build");
+
+        assert_eq!(relation.catalog_type, CatalogType::IcebergRest);
+        assert_eq!(relation.table_format, TableFormat::Iceberg);
+        assert_eq!(relation.file_format.as_deref(), Some("iceberg"));
+        assert_eq!(relation.catalog_database.as_deref(), Some("polaris"));
     }
 
     #[test]
@@ -2662,6 +2956,75 @@ catalogs:
         }
     }
 
+    // dbt-labs/fs: docs/build/iceberg/adapters/bigquery-iceberg-support.md's own LRC
+    // example omits external_volume/file_format ("An LRC catalog doesn't need
+    // external_volume or file_format"). Confirm that config actually parses.
+    #[test]
+    fn bigquery_lrc_without_external_volume_or_file_format() {
+        let catalogs = load_catalogs_yaml(
+            r#"
+catalogs:
+  - name: my_lrc_catalog
+    type: biglake_metastore
+    table_format: iceberg
+    config:
+      bigquery:
+        lakehouse_catalog: sales_catalog
+"#,
+        );
+        let conf = json!({
+            "catalog_name": "my_lrc_catalog",
+            "schema": "analytics",
+            "alias": "events"
+        });
+        let ms = [
+            model(AdapterType::Bigquery, conf.clone()),
+            model_deprecated_config(conf),
+        ];
+
+        for m in ms {
+            let r = from_model_config_and_catalogs_default(
+                AdapterType::Bigquery,
+                &m,
+                Arc::new(catalogs.clone()),
+            )
+            .unwrap();
+
+            assert_eq!(r.lakehouse_catalog.as_deref(), Some("sales_catalog"));
+            assert_eq!(r.file_format, None);
+            assert!(!r.adapter_properties.contains_key("storage_uri"));
+        }
+    }
+
+    #[test]
+    fn bigquery_lrc_ignores_model_storage_uri() {
+        let catalogs = load_catalogs_yaml(
+            r#"
+catalogs:
+  - name: my_lrc_catalog
+    type: biglake_metastore
+    table_format: iceberg
+    config:
+      bigquery:
+        lakehouse_catalog: sales_catalog
+"#,
+        );
+        let m = model(
+            AdapterType::Bigquery,
+            json!({
+                "catalog_name": "my_lrc_catalog",
+                "schema": "analytics",
+                "alias": "events",
+                "storage_uri": "gs://my-bucket/manual"
+            }),
+        );
+
+        let r =
+            from_model_config_and_catalogs_default(AdapterType::Bigquery, &m, Arc::new(catalogs))
+                .expect("a model-level storage_uri must not fail an LRC catalog");
+        assert!(!r.adapter_properties.contains_key("storage_uri"));
+    }
+
     #[test]
     fn databricks_unity_model_override_rejects_invalid_combo() {
         let catalogs = load_catalogs_yaml(
@@ -2803,6 +3166,201 @@ catalogs:
         );
     }
 
+    fn bigquery_catalogs() -> Arc<DbtCatalogs> {
+        Arc::new(load_catalogs_yaml(
+            r#"
+catalogs:
+  - name: BQ
+    type: biglake_metastore
+    table_format: iceberg
+    config:
+      bigquery:
+        external_volume: gs://bucket
+        file_format: parquet
+"#,
+        ))
+    }
+
+    #[test]
+    fn bigquery_without_catalog_name_storage_uri_wins() {
+        let conf = json!({
+            "table_format": "iceberg",
+            "storage_uri": "gs://b/explicit",
+            "external_volume": "gs://root",
+            "schema": "analytics",
+            "alias": "events"
+        });
+        let ms = [
+            model(AdapterType::Bigquery, conf.clone()),
+            model_deprecated_config(conf),
+        ];
+        for m in ms {
+            let r =
+                CatalogRelation::from_model_config_and_catalogs(AdapterType::Bigquery, &m, None)
+                    .unwrap();
+            assert_eq!(r.catalog_type, CatalogType::BiglakeMetastore);
+            assert!(r.catalog_name.is_none());
+            assert_eq!(r.table_format, TableFormat::Iceberg);
+            assert_eq!(r.file_format.as_deref(), Some("parquet"));
+            assert_eq!(r.adapter_properties["storage_uri"], "gs://b/explicit");
+            assert!(!r.adapter_properties.contains_key("connection_id"));
+        }
+    }
+
+    #[test]
+    fn bigquery_without_catalog_name_storage_uri_only() {
+        let m = model(
+            AdapterType::Bigquery,
+            json!({"table_format": "iceberg", "storage_uri": "gs://b/explicit"}),
+        );
+        let r = CatalogRelation::from_model_config_and_catalogs(AdapterType::Bigquery, &m, None)
+            .unwrap();
+        assert_eq!(r.adapter_properties["storage_uri"], "gs://b/explicit");
+    }
+
+    #[test]
+    fn bigquery_without_catalog_name_derives_storage_uri() {
+        let catalogs = bigquery_catalogs();
+        let conf = json!({
+            "table_format": "iceberg",
+            "external_volume": "gs://root",
+            "schema": "analytics",
+            "alias": "events"
+        });
+        let ms = [
+            model(AdapterType::Bigquery, conf.clone()),
+            model_deprecated_config(conf),
+        ];
+        for m in ms {
+            let r = from_model_config_and_catalogs_default(
+                AdapterType::Bigquery,
+                &m,
+                Arc::clone(&catalogs),
+            )
+            .unwrap();
+            assert_eq!(
+                r.adapter_properties["storage_uri"],
+                "gs://root/_dbt/analytics/events"
+            );
+        }
+    }
+
+    #[test]
+    fn bigquery_without_catalog_name_missing_storage_errors() {
+        let catalogs = bigquery_catalogs();
+        let conf = json!({"table_format": "iceberg"});
+        let ms = [
+            model(AdapterType::Bigquery, conf.clone()),
+            model_deprecated_config(conf),
+        ];
+        for m in ms {
+            for result in [
+                CatalogRelation::from_model_config_and_catalogs(AdapterType::Bigquery, &m, None),
+                from_model_config_and_catalogs_default(
+                    AdapterType::Bigquery,
+                    &m,
+                    Arc::clone(&catalogs),
+                ),
+            ] {
+                let err = result.unwrap_err();
+                assert_eq!(err.kind(), AdapterErrorKind::Configuration);
+                assert_eq!(
+                    err.message(),
+                    "Bigquery Iceberg models without a catalog require model `storage_uri` or `external_volume`; snapshots cannot use `storage_uri`",
+                    "{err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bigquery_without_catalog_name_invalid_root_errors() {
+        let conf = json!({
+            "table_format": "iceberg",
+            "storage_uri": "gs://b/explicit",
+            "external_volume": "s3://x"
+        });
+        let ms = [
+            model(AdapterType::Bigquery, conf.clone()),
+            model_deprecated_config(conf),
+        ];
+        for m in ms {
+            let err =
+                CatalogRelation::from_model_config_and_catalogs(AdapterType::Bigquery, &m, None)
+                    .unwrap_err();
+            assert_eq!(err.kind(), AdapterErrorKind::Configuration);
+            assert!(
+                err.message()
+                    .contains("external_volume must start with gs://"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn bigquery_without_catalog_name_invalid_settings_error() {
+        for (key, value, storage_uri, expected) in [
+            ("file_format", "orc", None, "file_format must be parquet"),
+            (
+                "external_volume",
+                " ",
+                None,
+                "external_volume cannot be blank",
+            ),
+            (
+                "base_location_root",
+                " ",
+                None,
+                "base_location_root cannot be blank",
+            ),
+            (
+                "base_location_root",
+                " ",
+                Some("gs://b/explicit"),
+                "base_location_root cannot be blank",
+            ),
+        ] {
+            let mut config = json!({
+                "table_format": "iceberg",
+                "external_volume": "gs://root",
+                "schema": "analytics",
+                "alias": "events"
+            });
+            if let Some(storage_uri) = storage_uri {
+                config["storage_uri"] = json!(storage_uri);
+            }
+            config[key] = json!(value);
+            let model = model_deprecated_config(config);
+            let err = CatalogRelation::from_model_config_and_catalogs(
+                AdapterType::Bigquery,
+                &model,
+                None,
+            )
+            .expect_err(key);
+            assert_eq!(err.kind(), AdapterErrorKind::Configuration, "{key}: {err}");
+            assert!(err.message().contains(expected), "{key}: {err}");
+        }
+    }
+
+    #[test]
+    fn bigquery_without_catalog_name_rejects_adapter_properties() {
+        let conf = json!({
+            "table_format": "iceberg",
+            "adapter_properties": {"storage_uri": "gs://x"}
+        });
+        let ms = [
+            model(AdapterType::Bigquery, conf.clone()),
+            model_deprecated_config(conf),
+        ];
+        for m in ms {
+            let err =
+                CatalogRelation::from_model_config_and_catalogs(AdapterType::Bigquery, &m, None)
+                    .unwrap_err();
+            assert_eq!(err.kind(), AdapterErrorKind::Configuration);
+            assert!(err.message().contains("adapter_properties"), "{err}");
+        }
+    }
+
     #[test]
     fn bigquery_biglake_catalog_builds_relation() {
         let catalogs = load_catalogs_yaml(
@@ -2890,6 +3448,32 @@ catalogs:
             assert_eq!(
                 r.adapter_properties.get("storage_uri").map(|s| s.as_str()),
                 Some("gs://other-bucket/override/analytics/events/leaf")
+            );
+        }
+    }
+
+    #[test]
+    fn bigquery_biglake_invalid_model_root_with_storage_uri_errors() {
+        let catalogs = bigquery_catalogs();
+        let conf = json!({
+            "catalog_name": "BQ",
+            "external_volume": "s3://x",
+            "storage_uri": "gs://ok/t"
+        });
+        let ms = [
+            model(AdapterType::Bigquery, conf.clone()),
+            model_deprecated_config(conf),
+        ];
+        for m in ms {
+            let err = from_model_config_and_catalogs_default(
+                AdapterType::Bigquery,
+                &m,
+                Arc::clone(&catalogs),
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.message(),
+                "Catalog 'BQ' biglake_metastore/bigquery external_volume must start with gs://"
             );
         }
     }
@@ -3098,6 +3682,179 @@ catalogs:
                 "Snowflake v2 unity does not support model field 'external_volume' yet."
             ));
         }
+    }
+
+    // ===== MotherDuck v2 tests =====
+
+    #[test]
+    fn motherduck_catalog_builds_relation_in_catalog_database() {
+        let catalogs = load_catalogs_yaml(
+            r#"
+catalogs:
+  - name: reporting
+    type: motherduck
+    table_format: default
+    config:
+      motherduck:
+        attach_database: actual_database_name
+        catalog_database: reporting_alias
+"#,
+        );
+        let m = model(
+            AdapterType::MotherDuck,
+            json!({ "catalog_name": "reporting" }),
+        );
+
+        let relation =
+            from_model_config_and_catalogs_default(AdapterType::MotherDuck, &m, Arc::new(catalogs))
+                .unwrap();
+
+        assert_eq!(relation.adapter_type, AdapterType::MotherDuck);
+        assert_eq!(relation.catalog_name.as_deref(), Some("reporting"));
+        assert_eq!(relation.catalog_type, CatalogType::MotherDuck);
+        assert_eq!(relation.table_format, TableFormat::Default);
+        assert_eq!(
+            relation.catalog_database.as_deref(),
+            Some("reporting_alias")
+        );
+    }
+
+    #[test]
+    fn motherduck_catalog_database_is_sanitized_like_duckdb() {
+        let catalogs = load_catalogs_yaml(
+            r#"
+catalogs:
+  - name: reporting
+    type: motherduck
+    table_format: default
+    config:
+      motherduck:
+        catalog_database: 'my-alias"; drop'
+"#,
+        );
+        let m = model(
+            AdapterType::MotherDuck,
+            json!({ "catalog_name": "reporting" }),
+        );
+
+        let relation =
+            from_model_config_and_catalogs_default(AdapterType::MotherDuck, &m, Arc::new(catalogs))
+                .unwrap();
+
+        assert_eq!(relation.catalog_database.as_deref(), Some("myaliasdrop"));
+    }
+
+    #[test]
+    fn motherduck_rejects_unsupported_catalog_type_as_configuration_error() {
+        let catalogs = load_catalogs_yaml(
+            r#"
+catalogs:
+  - name: local_files
+    type: local_filesystem
+    table_format: default
+    config:
+      duckdb:
+        root_path: data
+"#,
+        );
+        let m = model(
+            AdapterType::MotherDuck,
+            json!({ "catalog_name": "local_files" }),
+        );
+
+        let error =
+            from_model_config_and_catalogs_default(AdapterType::MotherDuck, &m, Arc::new(catalogs))
+                .unwrap_err();
+        assert_eq!(error.kind(), AdapterErrorKind::Configuration);
+        assert!(
+            error
+                .to_string()
+                .contains("MotherDuck v2 mapping supports only 'ducklake' and 'motherduck'"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn motherduck_ducklake_catalog_builds_relation_in_catalog_database() {
+        let catalogs = load_catalogs_yaml(
+            r#"
+catalogs:
+  - name: hot_dog_lake
+    type: ducklake
+    table_format: default
+    config:
+      motherduck:
+        attach_database: hot_dog_lake_db
+        catalog_database: routed_lake
+"#,
+        );
+        let m = model(
+            AdapterType::MotherDuck,
+            json!({ "catalog_name": "hot_dog_lake" }),
+        );
+
+        let relation =
+            from_model_config_and_catalogs_default(AdapterType::MotherDuck, &m, Arc::new(catalogs))
+                .unwrap();
+
+        assert_eq!(relation.adapter_type, AdapterType::MotherDuck);
+        assert_eq!(relation.catalog_type, CatalogType::DuckLake);
+        assert_eq!(relation.catalog_database.as_deref(), Some("routed_lake"));
+    }
+
+    #[test]
+    fn motherduck_rejects_ducklake_catalog_without_a_motherduck_block() {
+        let catalogs = load_catalogs_yaml(
+            r#"
+catalogs:
+  - name: local_lake
+    type: ducklake
+    table_format: default
+    config:
+      duckdb:
+        metadata_path: local.ducklake
+"#,
+        );
+        let m = model(
+            AdapterType::MotherDuck,
+            json!({ "catalog_name": "local_lake" }),
+        );
+
+        let error =
+            from_model_config_and_catalogs_default(AdapterType::MotherDuck, &m, Arc::new(catalogs))
+                .unwrap_err();
+        assert_eq!(error.kind(), AdapterErrorKind::Configuration);
+        assert!(
+            error
+                .to_string()
+                .contains("Catalog 'local_lake' requires a 'motherduck' config block"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn motherduck_without_catalog_name_is_not_duckdb_native() {
+        let catalogs = load_catalogs_yaml(
+            r#"
+catalogs:
+  - name: reporting
+    type: motherduck
+    table_format: default
+    config:
+      motherduck:
+        catalog_database: reporting
+"#,
+        );
+        let relation = from_model_config_and_catalogs_default(
+            AdapterType::MotherDuck,
+            &model(AdapterType::MotherDuck, json!({})),
+            Arc::new(catalogs),
+        )
+        .unwrap();
+
+        assert_eq!(relation.adapter_type, AdapterType::MotherDuck);
+        assert_eq!(relation.catalog_type, CatalogType::MotherDuck);
+        assert!(relation.catalog_name.is_none());
     }
 
     // ===== DuckDB v2 tests =====
@@ -3585,6 +4342,7 @@ impl Object for CatalogRelation {
                     AdapterType::Databricks,
                     AdapterType::Bigquery,
                     AdapterType::DuckDB,
+                    AdapterType::Spark,
                 ],
                 || Self::map_opt_str(self.file_format.clone()),
             ),
@@ -3709,6 +4467,9 @@ mod has_catalog_linked_database_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dbt_common::serde_utils::convert_yml_to_value_map;
+    use dbt_schemas::schemas::project::SnapshotConfig;
+    use dbt_schemas::schemas::{DbtSnapshot, InternalDbtNode};
     use minijinja::Value as JVal;
     use serde_json::json;
 
@@ -3774,6 +4535,27 @@ mod tests {
         } else {
             panic!("Config is not a JSON object");
         }
+    }
+
+    fn snapshot(config: SnapshotConfig) -> JVal {
+        let mut snapshot = DbtSnapshot {
+            deprecated_config: config,
+            ..Default::default()
+        };
+        snapshot.__snapshot_attr__.catalog_name = snapshot
+            .deprecated_config
+            .__warehouse_specific_config__
+            .catalog_name
+            .clone();
+        snapshot.__snapshot_attr__.table_format = snapshot.deprecated_config.table_format.clone();
+        snapshot.__base_attr__.schema = snapshot
+            .deprecated_config
+            .schema
+            .clone()
+            .unwrap_or_default();
+        snapshot.__base_attr__.alias = snapshot.deprecated_config.alias.clone().unwrap_or_default();
+
+        JVal::from_object(convert_yml_to_value_map(snapshot.serialize()))
     }
 
     fn s(s: &str) -> YmlValue {
@@ -3942,6 +4724,78 @@ mod tests {
             // nonexistent/unauthorized volume.
             assert!(r.external_volume.is_none());
             assert!(r.base_location.is_none());
+        }
+    }
+
+    #[test]
+    fn snapshot_config_selects_snowflake_iceberg_relation() {
+        let mut config = SnapshotConfig {
+            schema: Some("SCH".to_string()),
+            alias: Some("SNAPSHOT".to_string()),
+            table_format: Some("iceberg".to_string()),
+            ..Default::default()
+        };
+        config.__warehouse_specific_config__.external_volume = Some("EV".to_string());
+        config.__warehouse_specific_config__.iceberg_version = Some(2);
+        let snapshot = snapshot(config);
+
+        let relation = CatalogRelation::from_model_config_and_catalogs(
+            AdapterType::Snowflake,
+            &snapshot,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(relation.catalog_type, CatalogType::SnowflakeBuiltIn);
+        assert_eq!(relation.table_format, TableFormat::Iceberg);
+        assert_eq!(relation.external_volume.as_deref(), Some("EV"));
+        assert_eq!(
+            relation
+                .adapter_properties
+                .get("iceberg_version")
+                .map(String::as_str),
+            Some("2")
+        );
+    }
+
+    #[test]
+    fn snapshot_config_selects_bigquery_iceberg_relation_without_catalog_name() {
+        let cats = catalogs_yaml_one(
+            "cat_name",
+            "wi_name",
+            "biglake_metastore",
+            "iceberg",
+            &[
+                ("file_format", s("parquet")),
+                ("external_volume", s("gs://bucket")),
+            ],
+        );
+        let mut config = SnapshotConfig {
+            schema: Some("analytics".to_string()),
+            alias: Some("events_snapshot".to_string()),
+            table_format: Some("iceberg".to_string()),
+            ..Default::default()
+        };
+        config.__warehouse_specific_config__.external_volume = Some("gs://root".to_string());
+        let snapshot = snapshot(config);
+
+        for catalogs in [
+            None,
+            Some(Arc::new(DbtCatalogs::new(cats, Default::default()))),
+        ] {
+            let relation = CatalogRelation::from_model_config_and_catalogs(
+                AdapterType::Bigquery,
+                &snapshot,
+                catalogs,
+            )
+            .unwrap();
+
+            assert_eq!(relation.catalog_type, CatalogType::BiglakeMetastore);
+            assert_eq!(relation.table_format, TableFormat::Iceberg);
+            assert_eq!(
+                relation.adapter_properties["storage_uri"],
+                "gs://root/_dbt/analytics/events_snapshot"
+            );
         }
     }
 
@@ -4442,6 +5296,71 @@ mod tests {
         }
     }
 
+    fn change_tracking_conf(table_format: Option<&str>, value: Option<bool>) -> serde_json::Value {
+        let mut conf = json!({});
+        if let Some(format) = table_format {
+            conf["table_format"] = json!(format);
+        }
+        if let Some(value) = value {
+            conf["change_tracking"] = json!(value);
+        }
+        conf
+    }
+
+    fn assert_change_tracking(m: &JVal, expected: Option<bool>) {
+        let relation = CatalogRelation::build_without_catalogs_yml(m).unwrap();
+
+        assert_eq!(relation.catalog_type, CatalogType::SnowflakeNative);
+        assert_eq!(
+            relation
+                .adapter_properties
+                .get("change_tracking")
+                .map(String::as_str),
+            expected.map(|v| v.to_string()).as_deref(),
+        );
+
+        let exposed = JVal::from_object(relation)
+            .get_attr("change_tracking")
+            .unwrap();
+        assert_eq!(exposed.is_none(), expected.is_none());
+        if let Some(value) = expected {
+            assert_eq!(bool::try_from(exposed).unwrap(), value);
+        }
+    }
+
+    #[test]
+    fn snowflake_legacy_default_change_tracking() {
+        for table_format in [None, Some("DEFAULT")] {
+            for expected in [Some(true), Some(false), None] {
+                let conf = change_tracking_conf(table_format, expected);
+
+                for m in [
+                    model(AdapterType::Snowflake, conf.clone()),
+                    model_deprecated_config(conf),
+                ] {
+                    assert_change_tracking(&m, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn snowflake_legacy_default_rejects_invalid_change_tracking() {
+        let conf = json!({ "change_tracking": "maybe" });
+
+        for m in [
+            model(AdapterType::Snowflake, conf.clone()),
+            model_deprecated_config(conf),
+        ] {
+            let err = CatalogRelation::build_without_catalogs_yml(&m).unwrap_err();
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("change_tracking") && msg.contains("expected \"true\" or \"false\""),
+                "unexpected error: {msg}"
+            );
+        }
+    }
+
     //
     // --- Databricks ---
     //
@@ -4487,6 +5406,25 @@ mod tests {
 
             assert_eq!(r.catalog_type, CatalogType::Unity);
             assert_eq!(r.external_volume.as_deref(), Some("s3://bucket/root/a"));
+        }
+    }
+
+    #[test]
+    fn dbx_default_relation_without_catalogs_honors_file_format() {
+        // Case is preserved to match dbt-databricks, which does not lowercase.
+        let conf = json!({ "file_format": "ICEBERG" });
+        let ms = [
+            model(AdapterType::Databricks, conf.clone()),
+            model_deprecated_config(conf),
+        ];
+        for m in ms {
+            let r =
+                CatalogRelation::from_model_config_and_catalogs(AdapterType::Databricks, &m, None)
+                    .unwrap();
+
+            assert_eq!(r.table_format, TableFormat::Default);
+            assert_eq!(r.catalog_type, CatalogType::Unity);
+            assert_eq!(r.file_format.as_deref(), Some("ICEBERG"));
         }
     }
 
@@ -4771,6 +5709,35 @@ mod tests {
             );
             assert!(r.is_transient.is_none());
         }
+    }
+
+    #[test]
+    fn snapshot_config_selects_databricks_iceberg_relation() {
+        let cats = catalogs_yaml_one(
+            "UC",
+            "WIN",
+            "unity",
+            "ICEBERG",
+            &[("file_format", s("delta"))],
+        );
+        let mut config = SnapshotConfig {
+            table_format: Some("iceberg".to_string()),
+            ..Default::default()
+        };
+        config.__warehouse_specific_config__.catalog_name = Some("UC".to_string());
+        let snapshot = snapshot(config);
+
+        let relation = CatalogRelation::from_model_config_and_catalogs(
+            AdapterType::Databricks,
+            &snapshot,
+            Some(Arc::new(DbtCatalogs::new(cats, Default::default()))),
+        )
+        .unwrap();
+
+        assert_eq!(relation.catalog_name.as_deref(), Some("UC"));
+        assert_eq!(relation.catalog_type, CatalogType::Unity);
+        assert_eq!(relation.table_format, TableFormat::Iceberg);
+        assert_eq!(relation.file_format.as_deref(), Some("delta"));
     }
 
     #[test]
@@ -5125,38 +6092,6 @@ mod tests {
             assert!(r.is_transient.is_none());
             assert!(r.external_volume.is_none());
             assert!(r.base_location.is_none());
-        }
-    }
-
-    #[test]
-    fn bigquery_with_catalogs_no_catalog_name_iceberg_format_errors() {
-        let cats = catalogs_yaml_one(
-            "cat_name",
-            "wi_name",
-            "biglake_metastore",
-            "iceberg",
-            &[
-                ("file_format", s("parquet")),
-                ("external_volume", s("gs://bucket")),
-            ],
-        );
-        let conf = json!({"table_format": "iceberg"});
-        let ms = [
-            model(AdapterType::Bigquery, conf.clone()),
-            model_deprecated_config(conf),
-        ];
-        for m in ms {
-            let err = CatalogRelation::from_model_config_and_catalogs(
-                AdapterType::Bigquery,
-                &m,
-                Some(Arc::new(DbtCatalogs::new(cats.clone(), Default::default()))),
-            )
-            .unwrap_err();
-
-            assert!(
-                err.message()
-                    .contains("table_format=iceberg requires catalogs.yml")
-            );
         }
     }
 

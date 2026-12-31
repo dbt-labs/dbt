@@ -1,6 +1,6 @@
 mod token_service;
 
-use crate::{AdapterConfig, Auth, AuthError, AuthWarningPrinter, auth_configure_pipeline};
+use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthMethod, AuthWarningPrinter};
 use database::Builder as DatabaseBuilder;
 
 use crate::redshift::token_service::TokenEndpoint;
@@ -73,7 +73,7 @@ enum RedshiftIamCredentials<'a> {
 }
 
 #[derive(Debug)]
-enum RedshiftAuthIR<'a> {
+enum RedshiftAuthType<'a> {
     Database {
         user: &'a str,
         password: &'a str,
@@ -97,6 +97,9 @@ enum RedshiftAuthIR<'a> {
         idp_listen_port: String,
         idc_client_display_name: &'a str,
         idp_response_timeout: String,
+        // If this is not provided in YML, the driver will look first in the environment
+        // variables AWS_REGION and AWS_DEFAULT_REGION, then in ~/.aws/config.
+        region: &'a str,
         host: &'a str,
         port: String,
         database: &'a str,
@@ -109,14 +112,40 @@ enum RedshiftAuthIR<'a> {
     },
 }
 
-impl<'a> RedshiftAuthIR<'a> {
-    pub fn apply(
-        self,
+struct RedshiftConnArgs {
+    /// Seconds, always positive. `None` when the profile has no integer `connect_timeout`.
+    pub connect_timeout: Option<u64>,
+}
+
+struct RedshiftAuthIR<'a> {
+    pub auth: RedshiftAuthType<'a>,
+    pub conn: RedshiftConnArgs,
+}
+
+impl<'a> AuthArgsIR for RedshiftAuthIR<'a> {
+    fn auth_method(&self) -> AuthMethod {
+        use RedshiftAuthType::*;
+        match &self.auth {
+            Database { .. } => AuthMethod::Password,
+            Iam { credentials, .. } => {
+                use RedshiftIamCredentials::*;
+                match credentials {
+                    AccessKeys { .. } => AuthMethod::CloudAccessKey,
+                    Profile { .. } => AuthMethod::CloudProfile,
+                }
+            }
+            BrowserIdentityCenter { .. } => AuthMethod::Browser,
+            OAuthTokenIdentityCenter { .. } => AuthMethod::AccessToken,
+        }
+    }
+
+    fn apply(
+        self: Box<Self>,
         mut builder: DatabaseBuilder,
         _warning_printer: &dyn AuthWarningPrinter,
     ) -> Result<DatabaseBuilder, AuthError> {
-        match self {
-            Self::Database {
+        match self.auth {
+            RedshiftAuthType::Database {
                 user,
                 password,
                 host,
@@ -129,7 +158,7 @@ impl<'a> RedshiftAuthIR<'a> {
                     build_connection_uri(host, &port, database, Some((user, password)));
                 builder.with_parse_uri(connection_str)?;
             }
-            Self::Iam {
+            RedshiftAuthType::Iam {
                 region,
                 target,
                 credentials,
@@ -174,12 +203,13 @@ impl<'a> RedshiftAuthIR<'a> {
                 let connection_str = build_connection_uri(host, &port, database, None);
                 builder.with_parse_uri(connection_str)?;
             }
-            Self::BrowserIdentityCenter {
+            RedshiftAuthType::BrowserIdentityCenter {
                 idc_region,
                 issuer_url,
                 idp_listen_port,
                 idc_client_display_name,
                 idp_response_timeout,
+                region,
                 host,
                 port,
                 database,
@@ -191,25 +221,17 @@ impl<'a> RedshiftAuthIR<'a> {
                 builder.with_named_option(AUTH_IDC_CLIENT_DISPLAY_NAME, idc_client_display_name)?;
                 builder.with_named_option(AUTH_IDP_RESPONSE_TIMEOUT, idp_response_timeout)?;
 
+                builder.with_named_option(AWS_REGION, region)?;
+
                 let connection_str = build_connection_uri(host, &port, database, None);
                 builder.with_parse_uri(connection_str)?;
             }
-            Self::OAuthTokenIdentityCenter {
+            RedshiftAuthType::OAuthTokenIdentityCenter {
                 token_endpoint,
                 host,
                 port,
                 database,
             } => {
-                builder.with_named_option(AUTH_PROVIDER, AUTH_PROVIDER_IDP_TOKEN)?;
-                builder.with_named_option(
-                    AUTH_TOKEN_ENDPOINT_REQUEST_URL,
-                    token_endpoint.request_url.clone(),
-                )?;
-                builder.with_named_option(
-                    AUTH_TOKEN_ENDPOINT_REQUEST_DATA,
-                    token_endpoint.request_data.clone(),
-                )?;
-
                 let headers =
                     token_service::token_endpoint_headers(&token_endpoint).map_err(|e| {
                         AuthError::config(format!("Failed to build token headers: {e}"))
@@ -218,11 +240,25 @@ impl<'a> RedshiftAuthIR<'a> {
                     AuthError::config(format!("Failed to serialize token endpoint headers: {e}"))
                 })?;
 
+                builder.with_named_option(AUTH_PROVIDER, AUTH_PROVIDER_IDP_TOKEN)?;
+                builder.with_named_option(
+                    AUTH_TOKEN_ENDPOINT_REQUEST_URL,
+                    token_endpoint.request_url,
+                )?;
+                builder.with_named_option(
+                    AUTH_TOKEN_ENDPOINT_REQUEST_DATA,
+                    token_endpoint.request_data,
+                )?;
                 builder.with_named_option(AUTH_TOKEN_ENDPOINT_REQUEST_HEADERS, headers_json)?;
 
                 let connection_str = build_connection_uri(host, &port, database, None);
                 builder.with_parse_uri(connection_str)?;
             }
+        }
+
+        let RedshiftConnArgs { connect_timeout } = self.conn;
+        if let Some(secs) = connect_timeout {
+            builder.with_named_option(CONNECT_TIMEOUT, format!("{secs}s"))?;
         }
 
         Ok(builder)
@@ -232,7 +268,7 @@ impl<'a> RedshiftAuthIR<'a> {
 fn parse_auth<'a>(
     config: &'a AdapterConfig,
     _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<RedshiftAuthIR<'a>, AuthError> {
+) -> Result<RedshiftAuthType<'a>, AuthError> {
     // todo: update with Redshift specific configs once available
     let method = config
         .get("method")
@@ -266,7 +302,7 @@ fn parse_auth<'a>(
 
             let password = config.require_str("password")?;
 
-            Ok(RedshiftAuthIR::Database {
+            Ok(RedshiftAuthType::Database {
                 user,
                 password,
                 host,
@@ -315,7 +351,7 @@ fn parse_auth<'a>(
                 },
             };
 
-            Ok(RedshiftAuthIR::Iam {
+            Ok(RedshiftAuthType::Iam {
                 region,
                 target,
                 credentials,
@@ -326,6 +362,7 @@ fn parse_auth<'a>(
         }
         "browser_identity_center" => {
             let idc_region = config.require_str("idc_region")?;
+            let region = config.require_str("region")?;
             let issuer_url = config.require_str("issuer_url")?;
             let idp_listen_port = config
                 .get_string("idp_listen_port")
@@ -339,12 +376,13 @@ fn parse_auth<'a>(
                 .map(|v| v.into_owned())
                 .unwrap_or_else(|| "60".to_string());
 
-            Ok(RedshiftAuthIR::BrowserIdentityCenter {
+            Ok(RedshiftAuthType::BrowserIdentityCenter {
                 idc_region,
                 issuer_url,
                 idp_listen_port,
                 idc_client_display_name,
                 idp_response_timeout,
+                region,
                 host,
                 port,
                 database,
@@ -357,7 +395,7 @@ fn parse_auth<'a>(
             )
             .map_err(|e| AuthError::config(format!("Invalid token_endpoint structure: {e}")))?;
 
-            Ok(RedshiftAuthIR::OAuthTokenIdentityCenter {
+            Ok(RedshiftAuthType::OAuthTokenIdentityCenter {
                 token_endpoint,
                 host,
                 port,
@@ -370,21 +408,19 @@ fn parse_auth<'a>(
     }
 }
 
-fn apply_connection_args(
-    config: &AdapterConfig,
-    mut builder: DatabaseBuilder,
-    _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<DatabaseBuilder, AuthError> {
-    if let Some(secs) = config.get("connect_timeout").and_then(|v| v.as_i64()) {
-        if secs <= 0 {
-            return Err(AuthError::config(format!(
-                "connect_timeout must be a positive number of seconds, got {secs}"
-            )));
-        }
-        builder.with_named_option(CONNECT_TIMEOUT, format!("{secs}s"))?;
-    }
-
-    Ok(builder)
+fn parse_connection_args(config: &AdapterConfig) -> Result<RedshiftConnArgs, AuthError> {
+    let connect_timeout = match config.get("connect_timeout").and_then(|v| v.as_i64()) {
+        None => None,
+        Some(secs) => match u64::try_from(secs) {
+            Ok(secs) if secs > 0 => Some(secs),
+            _ => {
+                return Err(AuthError::config(format!(
+                    "connect_timeout must be a positive number of seconds, got {secs}"
+                )));
+            }
+        },
+    };
+    Ok(RedshiftConnArgs { connect_timeout })
 }
 
 pub struct RedshiftAuth {
@@ -402,8 +438,17 @@ impl Auth for RedshiftAuth {
         Backend::Redshift
     }
 
-    fn configure(&self, config: &AdapterConfig) -> Result<database::Builder, AuthError> {
-        auth_configure_pipeline!(self, &config, parse_auth, apply_connection_args)
+    fn parse_auth<'a>(
+        &self,
+        config: &'a AdapterConfig,
+    ) -> Result<Box<dyn AuthArgsIR + 'a>, AuthError> {
+        let auth = parse_auth(config, self.warning_printer.as_ref())?;
+        let conn = parse_connection_args(config)?;
+        Ok(Box::new(RedshiftAuthIR { auth, conn }))
+    }
+
+    fn warning_printer(&self) -> &dyn AuthWarningPrinter {
+        self.warning_printer.as_ref()
     }
 }
 
@@ -777,6 +822,7 @@ password: secretpass
             ("port".into(), "5439".into()),
             ("database".into(), "dev".into()),
             ("idc_region".into(), "us-east-1".into()),
+            ("region".into(), "us-west-2".into()),
             ("issuer_url".into(), "https://issuer.example.com".into()),
         ]);
 
@@ -806,6 +852,7 @@ password: secretpass
             other_option_value(&builder, AUTH_IDP_RESPONSE_TIMEOUT),
             Some("60")
         );
+        assert_eq!(other_option_value(&builder, AWS_REGION), Some("us-west-2"));
         let uri = uri_value(&builder);
         assert!(
             uri.starts_with("postgresql://redshift-cluster.aws.com:5439/dev"),
@@ -822,6 +869,7 @@ host: redshift-cluster.aws.com
 port: 5439
 database: dev
 idc_region: us-east-1
+region: us-west-2
 issuer_url: https://issuer.example.com
 idp_listen_port: 8080
 idp_response_timeout: 90
@@ -839,6 +887,11 @@ idp_response_timeout: 90
             other_option_value(&builder, AUTH_IDP_RESPONSE_TIMEOUT),
             Some("90")
         );
+        assert_eq!(
+            other_option_value(&builder, AUTH_IDC_REGION),
+            Some("us-east-1")
+        );
+        assert_eq!(other_option_value(&builder, AWS_REGION), Some("us-west-2"));
     }
 
     #[test]

@@ -5,6 +5,24 @@ All adapter macros are currently maintained in:
 
 ## Changelog
 
+### [2026-12-02]
+  - dbt-duckdb: snapshots on a Quack server stage in `<alias>.dbt_temp`; `duckdb__current_timestamp` returns `current_timestamp` (https://github.com/duckdb/duckdb-quack/issues/374); `get_dbt_valid_to_current` is dispatchable and DuckDB avoids `nullif` (https://github.com/duckdb/duckdb-quack/issues/375). dbt-duckdb stages Quack snapshots in `dbt_temp` too since https://github.com/duckdb/dbt-duckdb/pull/1037 (not in 1.12.0), but still uses `now()` and `nullif`. `build_snapshot_staging_table` is now dispatched, and local DuckDB snapshots stage as before
+
+### [2026-11-12]
+  - dbt-bigquery: new shared `get_function_javascript_options` hook (dispatched, renders nothing by default) called after `LANGUAGE js` in `default__get_aggregate_function_create_replace_signature` and `bigquery__scalar_function_create_replace_signature_javascript`; `bigquery__get_function_javascript_options` renders `OPTIONS (library=[...])` from the `external_libraries` config for JavaScript UDFs (Fusion-first; not yet upstream)
+
+### [2026-11-07]
+  - dbt-bigquery: `bigquery__scalar_function_create_replace_signature_sql` omits `RETURNS` when a SQL function has no `returns`, so BigQuery infers the type from the body (Fusion-first; not yet upstream)
+
+### [2026-10-11]
+  - dbt-databricks: drop no-op create_indexes and commit from the snapshot materialization from PR #1691 (commit d6fefeb6ef601164ed76e2ce7d4049a756fec548)
+
+### [2026-10-06]
+  - dbt-databricks: emit constraint ALTER statements in a stable order from PR #1698
+
+### [2026-09-30]
+  - dbt-databricks: seed single materialization path from databricks/dbt-databricks#1690 (commit a9e368fa88d5fda1ee0e3eeb34732737ff57162c)
+
 ### [2026-09-24]
   - dbt-databricks: gate view/metric_view ALTER on matching relation type from PR #1687
 

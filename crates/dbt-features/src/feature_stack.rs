@@ -6,6 +6,7 @@ use crate::adapter::AdapterFeature;
 use crate::antlr_parser::AntlrParserFeature;
 use crate::cli::CliFeature;
 use crate::index::IndexFeature;
+use crate::injected_kinds::InjectedKindsFeature;
 use crate::jinja::JinjaFeature;
 use crate::lake_compute::LakeComputeFeature;
 use crate::loader::LoaderFeature;
@@ -62,6 +63,7 @@ pub struct FeatureStack {
     pub metricflow: MetricflowFeature,
     pub task_runner: TaskRunnerFeature,
     pub resolver: ResolverFeature,
+    pub injected_kinds: InjectedKindsFeature,
     pub loader: LoaderFeature,
     pub jinja: JinjaFeature,
     pub lake_compute: LakeComputeFeature,

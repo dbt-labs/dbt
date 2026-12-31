@@ -1,4 +1,4 @@
-use crate::{AdapterConfig, Auth, AuthError, AuthWarningPrinter};
+use crate::{AdapterConfig, Auth, AuthArgsIR, AuthError, AuthMethod, AuthWarningPrinter};
 use database::Builder as DatabaseBuilder;
 use dbt_yaml::Value;
 use std::borrow::Cow;
@@ -21,26 +21,34 @@ const RESERVED_QUERY_TAG_KEYS: [&str; 3] = [DBT_CORE_VERSION, DBT_MODEL_NAME, DB
 
 /// Supported Databricks authentication types.
 /// When `auth_type` is absent, defaults to token-based (PAT) authentication.
-/// When `auth_type` is present, only `oauth` is a valid value.
+/// When `auth_type` is present, only `oauth`, `env-oidc` and `file-oidc` are valid values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DatabricksAuthType {
     /// OAuth authentication
     OAuth,
     /// Personal Access Token
     Token,
+    /// OIDC via environment variable
+    EnvOIDC,
+    /// OIDC via token file
+    FileOIDC,
 }
 
 impl DatabricksAuthType {
     /// Parse auth_type from config.
     /// - Absent or "token": defaults to token-based authentication
     /// - "oauth": OAuth authentication
+    /// - "env-oidc": OIDC authentication via ID token in environment variable
+    /// - "file-oidc": OIDC authentication via ID token in file
     /// - Any other value: error
     fn from_config(config: &AdapterConfig) -> Result<Self, AuthError> {
         match config.get_string("auth_type") {
             Some(s) if s.eq_ignore_ascii_case("oauth") => Ok(DatabricksAuthType::OAuth),
             Some(s) if s.eq_ignore_ascii_case("token") => Ok(DatabricksAuthType::Token),
+            Some(s) if s.eq_ignore_ascii_case("env-oidc") => Ok(DatabricksAuthType::EnvOIDC),
+            Some(s) if s.eq_ignore_ascii_case("file-oidc") => Ok(DatabricksAuthType::FileOIDC),
             Some(invalid) => Err(AuthError::config(format!(
-                "Invalid auth_type '{}'. Valid values are: 'oauth', 'token'.",
+                "Invalid auth_type '{}'. Valid values are: 'oauth', 'env-oidc', 'file-oidc', 'token'.",
                 invalid
             ))),
             None => Ok(DatabricksAuthType::Token),
@@ -49,7 +57,7 @@ impl DatabricksAuthType {
 }
 
 #[derive(Debug)]
-enum DatabricksAuthIR<'a> {
+enum DatabricksCredential<'a> {
     OAuthM2M {
         client_id: &'a str,
         client_secret: &'a str,
@@ -65,16 +73,59 @@ enum DatabricksAuthIR<'a> {
     Token {
         token: &'a str,
     },
+    EnvOIDC {
+        client_id: &'a str,
+    },
+    FileOIDC {
+        client_id: &'a str,
+        oidc_token_filepath: Option<&'a str>,
+    },
 }
 
-impl<'a> DatabricksAuthIR<'a> {
-    pub fn apply(
-        self,
+/// `query_tags` keys and values, in profile order.
+type QueryTags<'a> = Vec<(Cow<'a, str>, Cow<'a, str>)>;
+
+struct DatabricksConnArgs<'a> {
+    pub host: Cow<'a, str>,
+    /// Optional because the driver only uses it as the session's default schema.
+    pub schema: Option<Cow<'a, str>>,
+    /// Written as the catalog. Optional for the same reason as `schema`; when
+    /// unset, the workspace default catalog applies.
+    pub database: Option<Cow<'a, str>>,
+    /// Resolved through `databricks_compute` when the profile sets it.
+    pub http_path: Cow<'a, str>,
+    /// The profile `query_tags`, checked. Owned only when they come from a JSON string.
+    pub query_tags: QueryTags<'a>,
+    /// Seconds, always positive. `None` when the profile has no integer `connect_timeout`.
+    pub connect_timeout: Option<u64>,
+    /// Only with `azure_client_secret`: the explicit `azure_tenant_id`, else the tenant
+    /// discovered from the workspace.
+    pub azure_tenant_id: Option<Cow<'a, str>>,
+}
+
+struct DatabricksAuthIR<'a> {
+    pub auth: DatabricksCredential<'a>,
+    pub conn: DatabricksConnArgs<'a>,
+}
+
+impl<'a> AuthArgsIR for DatabricksAuthIR<'a> {
+    fn auth_method(&self) -> AuthMethod {
+        use DatabricksCredential::*;
+        match &self.auth {
+            OAuthM2M { .. } | AzureClientSecret { .. } => AuthMethod::OAuthClientCredentials,
+            ExternalBrowserOAuth { .. } => AuthMethod::Browser,
+            Token { .. } => AuthMethod::PersonalAccessToken,
+            EnvOIDC { .. } | FileOIDC { .. } => AuthMethod::WorkloadIdentityFederation,
+        }
+    }
+
+    fn apply(
+        self: Box<Self>,
         mut builder: DatabaseBuilder,
         _warning_printer: &dyn AuthWarningPrinter,
     ) -> Result<DatabaseBuilder, AuthError> {
-        match self {
-            Self::OAuthM2M {
+        match self.auth {
+            DatabricksCredential::OAuthM2M {
                 client_id,
                 client_secret,
             } => {
@@ -83,7 +134,7 @@ impl<'a> DatabricksAuthIR<'a> {
                 builder
                     .with_named_option(databricks::AUTH_TYPE, databricks::auth_type::OAUTH_M2M)?;
             }
-            Self::ExternalBrowserOAuth { client_id } => {
+            DatabricksCredential::ExternalBrowserOAuth { client_id } => {
                 if let Some(client_id) = client_id {
                     builder.with_named_option(databricks::CLIENT_ID, client_id)?;
                 }
@@ -92,7 +143,7 @@ impl<'a> DatabricksAuthIR<'a> {
                     databricks::auth_type::EXTERNAL_BROWSER,
                 )?;
             }
-            Self::AzureClientSecret {
+            DatabricksCredential::AzureClientSecret {
                 azure_client_id,
                 azure_client_secret,
             } => {
@@ -103,10 +154,68 @@ impl<'a> DatabricksAuthIR<'a> {
                     databricks::auth_type::AZURE_CLIENT_SECRET,
                 )?;
             }
-            Self::Token { token } => {
+            DatabricksCredential::Token { token } => {
                 builder.with_named_option(databricks::TOKEN, token)?;
                 builder.with_named_option(databricks::AUTH_TYPE, databricks::auth_type::PAT)?;
             }
+            DatabricksCredential::EnvOIDC { client_id } => {
+                builder
+                    .with_named_option(databricks::AUTH_TYPE, databricks::auth_type::ENV_OIDC)?;
+                builder.with_named_option(databricks::OIDC_CLIENT_ID, client_id)?;
+            }
+            DatabricksCredential::FileOIDC {
+                client_id,
+                oidc_token_filepath,
+            } => {
+                builder
+                    .with_named_option(databricks::AUTH_TYPE, databricks::auth_type::FILE_OIDC)?;
+                builder.with_named_option(databricks::OIDC_CLIENT_ID, client_id)?;
+                if let Some(oidc_token_filepath) = oidc_token_filepath {
+                    builder
+                        .with_named_option(databricks::OIDC_TOKEN_FILEPATH, oidc_token_filepath)?;
+                }
+            }
+        }
+
+        let DatabricksConnArgs {
+            host,
+            schema,
+            database,
+            http_path,
+            query_tags,
+            connect_timeout,
+            azure_tenant_id,
+        } = self.conn;
+
+        // all of the following options are required for any Databricks connection
+        builder.with_named_option(databricks::USER_AGENT, USER_AGENT_NAME)?;
+        builder.with_named_option(databricks::HOST, host)?;
+        if let Some(schema) = schema {
+            builder.with_named_option(databricks::SCHEMA, schema)?;
+        }
+        if let Some(database) = database {
+            builder.with_named_option(databricks::CATALOG, database)?;
+        }
+        builder.with_named_option(databricks::HTTP_PATH, http_path)?;
+
+        builder.with_named_option(
+            format!("{QUERY_TAG_OPTION_PREFIX}{DBT_CORE_VERSION}"),
+            env!("CARGO_PKG_VERSION"),
+        )?;
+        for (key, value) in query_tags {
+            builder.with_named_option(format!("{QUERY_TAG_OPTION_PREFIX}{key}"), value)?;
+        }
+
+        // `connect_timeout` (seconds) is the documented Databricks connection timeout. Pass it to the
+        // driver as a real connection-establishment deadline so a cold-starting warehouse has time to
+        // come up instead of failing once the driver's fixed retry budget is exhausted. Formatted as a
+        // Go duration string the driver parses (e.g. "600s").
+        if let Some(secs) = connect_timeout {
+            builder.with_named_option(databricks::CONNECT_TIMEOUT, format!("{secs}s"))?;
+        }
+
+        if let Some(tenant_id) = azure_tenant_id {
+            builder.with_named_option(databricks::AZURE_TENANT_ID, tenant_id)?;
         }
 
         Ok(builder)
@@ -116,7 +225,7 @@ impl<'a> DatabricksAuthIR<'a> {
 fn parse_auth<'a>(
     config: &'a AdapterConfig,
     _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<DatabricksAuthIR<'a>, AuthError> {
+) -> Result<DatabricksCredential<'a>, AuthError> {
     // FIXME: dbt-databricks historically has allowed garbage in the auth_type field and only responds to
     // auth_type 'oauth'. Everything else means token
     match DatabricksAuthType::from_config(config) {
@@ -144,20 +253,20 @@ fn parse_auth<'a>(
             // `databricks.access_token` to the ADBC driver, which rejects it
             // with "access token is required when using auth type 'pat'".
             // https://app.notion.com/p/dbtlabs/Databricks-OAuth-for-Deployment-Environments-22bbb38ebda780dc9608ef05cfd757ff?source=copy_link
-            if let Some(token) = config.get_str("token").filter(|s| !s.is_empty()) {
-                Ok(DatabricksAuthIR::Token { token })
+            if let Some(token) = config.get_str_non_empty("token") {
+                Ok(DatabricksCredential::Token { token })
             } else if config.contains_key("azure_client_secret") {
-                Ok(DatabricksAuthIR::AzureClientSecret {
+                Ok(DatabricksCredential::AzureClientSecret {
                     azure_client_id: config.require_str("azure_client_id")?,
                     azure_client_secret: config.require_str("azure_client_secret")?,
                 })
             } else if config.contains_key("client_secret") {
-                Ok(DatabricksAuthIR::OAuthM2M {
+                Ok(DatabricksCredential::OAuthM2M {
                     client_id: config.require_str("client_id")?,
                     client_secret: config.require_str("client_secret")?,
                 })
             } else {
-                Ok(DatabricksAuthIR::ExternalBrowserOAuth {
+                Ok(DatabricksCredential::ExternalBrowserOAuth {
                     client_id: if config.contains_key("client_id") {
                         Some(config.require_str("client_id")?)
                     } else {
@@ -166,71 +275,94 @@ fn parse_auth<'a>(
                 })
             }
         }
-        Ok(DatabricksAuthType::Token) | Err(_) => Ok(DatabricksAuthIR::Token {
+        Ok(DatabricksAuthType::EnvOIDC) => {
+            if let Some(token) = config.get_str_non_empty("token") {
+                Ok(DatabricksCredential::Token { token })
+            } else {
+                Ok(DatabricksCredential::EnvOIDC {
+                    client_id: config.require_str("client_id")?,
+                })
+            }
+        }
+        Ok(DatabricksAuthType::FileOIDC) => {
+            if let Some(token) = config.get_str_non_empty("token") {
+                Ok(DatabricksCredential::Token { token })
+            } else {
+                Ok(DatabricksCredential::FileOIDC {
+                    client_id: config.require_str("client_id")?,
+                    // It's possible, though not recommended for this field to be provided
+                    // as the environment variable DATABRICKS_OIDC_TOKEN_FILEPATH, or
+                    // as its alias DATABRICKS_OIDC_TOKEN_FILE.
+                    // See: https://databricks-sdk-py.readthedocs.io/en/stable/auth-types-reference.html
+                    oidc_token_filepath: if config.contains_key("oidc_token_filepath") {
+                        Some(config.require_str("oidc_token_filepath")?)
+                    } else {
+                        None
+                    },
+                })
+            }
+        }
+        Ok(DatabricksAuthType::Token) | Err(_) => Ok(DatabricksCredential::Token {
             token: config.require_str("token")?,
         }),
     }
 }
 
-fn apply_connection_args(
-    config: &AdapterConfig,
-    mut builder: DatabaseBuilder,
-    _warning_printer: &dyn AuthWarningPrinter,
-) -> Result<DatabaseBuilder, AuthError> {
+fn parse_connection_args<'a>(
+    config: &'a AdapterConfig,
+) -> Result<DatabricksConnArgs<'a>, AuthError> {
     let http_path = resolve_http_path(config)?;
 
     validate_config(config)?;
 
-    // all of the following options are required for any Databricks connection
-    builder.with_named_option(databricks::USER_AGENT, USER_AGENT_NAME)?;
-    builder.with_named_option(databricks::HOST, config.require_string("host")?)?;
-    builder.with_named_option(databricks::SCHEMA, config.require_string("schema")?)?;
-    builder.with_named_option(databricks::CATALOG, config.require_string("database")?)?;
-    builder.with_named_option(databricks::HTTP_PATH, http_path)?;
-    apply_query_tag_defaults(config, &mut builder)?;
+    let host = config.require_string("host")?;
+    let schema = config.get_string("schema");
+    let database = config.get_string("database");
 
-    // `connect_timeout` (seconds) is the documented Databricks connection timeout. Pass it to the
-    // driver as a real connection-establishment deadline so a cold-starting warehouse has time to
-    // come up instead of failing once the driver's fixed retry budget is exhausted. Formatted as a
-    // Go duration string the driver parses (e.g. "600s").
-    if let Some(secs) = config.get("connect_timeout").and_then(|v| v.as_i64()) {
-        if secs <= 0 {
-            return Err(AuthError::config(format!(
-                "connect_timeout must be a positive number of seconds, got {secs}"
-            )));
-        }
-        builder.with_named_option(databricks::CONNECT_TIMEOUT, format!("{secs}s"))?;
-    }
+    let query_tags = match config.get("query_tags") {
+        Some(query_tags) => parse_query_tags(query_tags)?,
+        None => Vec::new(),
+    };
 
-    // Azure SP: the tenant is a connection detail, not an auth credential, so it lives here
-    // rather than in the auth IR. Resolve it (explicit `azure_tenant_id`, else discover from
-    // the workspace) and pass it to the driver, which requires it.
-    if config.contains_key("azure_client_secret") {
-        let tenant_id = match config.get_str("azure_tenant_id") {
-            Some(tenant_id) => tenant_id.to_string(),
-            None => discover_azure_tenant_id(config.require_string("host")?.as_ref())?,
-        };
-        builder.with_named_option(databricks::AZURE_TENANT_ID, tenant_id)?;
-    }
+    let connect_timeout = match config.get("connect_timeout").and_then(|v| v.as_i64()) {
+        None => None,
+        Some(secs) => match u64::try_from(secs) {
+            Ok(secs) if secs > 0 => Some(secs),
+            _ => {
+                return Err(AuthError::config(format!(
+                    "connect_timeout must be a positive number of seconds, got {secs}"
+                )));
+            }
+        },
+    };
 
-    Ok(builder)
+    // Azure SP: the tenant is a connection detail, not an auth credential, so it lives in the
+    // connection arguments rather than in the auth IR. Resolve it (explicit `azure_tenant_id`,
+    // else discover from the workspace) for the driver, which requires it.
+    let azure_tenant_id = if config.contains_key("azure_client_secret") {
+        Some(match config.get_str("azure_tenant_id") {
+            Some(tenant_id) => Cow::Borrowed(tenant_id),
+            None => Cow::Owned(discover_azure_tenant_id(host.as_ref())?),
+        })
+    } else {
+        None
+    };
+
+    Ok(DatabricksConnArgs {
+        host,
+        schema,
+        database,
+        http_path,
+        query_tags,
+        connect_timeout,
+        azure_tenant_id,
+    })
 }
 
-fn apply_query_tag_defaults(
-    config: &AdapterConfig,
-    builder: &mut DatabaseBuilder,
-) -> Result<(), AuthError> {
-    builder.with_named_option(
-        format!("{QUERY_TAG_OPTION_PREFIX}{DBT_CORE_VERSION}"),
-        env!("CARGO_PKG_VERSION"),
-    )?;
-
-    let Some(value) = config.get("query_tags") else {
-        return Ok(());
-    };
+fn parse_query_tags(value: &Value) -> Result<QueryTags<'_>, AuthError> {
     match value {
-        Value::Null(_) => Ok(()),
-        Value::String(query_tags, _) if query_tags.is_empty() => Ok(()),
+        Value::Null(_) => Ok(Vec::new()),
+        Value::String(query_tags, _) if query_tags.is_empty() => Ok(Vec::new()),
         Value::String(query_tags, _) => {
             let query_tags: dbt_yaml::Mapping =
                 serde_json::from_str(query_tags).map_err(|error| {
@@ -240,19 +372,22 @@ fn apply_query_tag_defaults(
                         AuthError::config(format!("Invalid JSON in query_tags: {error}"))
                     }
                 })?;
-            apply_query_tag_mapping(&query_tags, builder)
+            Ok(query_tag_pairs(&query_tags)?
+                .into_iter()
+                .map(|(key, value)| (Cow::Owned(key.to_owned()), Cow::Owned(value.to_owned())))
+                .collect())
         }
-        Value::Mapping(query_tags, _) => apply_query_tag_mapping(query_tags, builder),
+        Value::Mapping(query_tags, _) => Ok(query_tag_pairs(query_tags)?
+            .into_iter()
+            .map(|(key, value)| (Cow::Borrowed(key), Cow::Borrowed(value)))
+            .collect()),
         _ => Err(AuthError::config(
             "query_tags must be a JSON object (dictionary)",
         )),
     }
 }
 
-fn apply_query_tag_mapping(
-    query_tags: &dbt_yaml::Mapping,
-    builder: &mut DatabaseBuilder,
-) -> Result<(), AuthError> {
+fn query_tag_pairs(query_tags: &dbt_yaml::Mapping) -> Result<Vec<(&str, &str)>, AuthError> {
     let mut reserved = query_tags
         .keys()
         .filter_map(Value::as_str)
@@ -267,6 +402,7 @@ fn apply_query_tag_mapping(
         )));
     }
 
+    let mut pairs = Vec::with_capacity(query_tags.len());
     for (key, value) in query_tags {
         let key = key.as_str().ok_or_else(|| {
             AuthError::config("query_tags keys must be strings. Only string keys are supported.")
@@ -276,10 +412,10 @@ fn apply_query_tag_mapping(
                 "Connection config: query_tags values must be strings for key '{key}'. Only string values are supported."
             ))
         })?;
-        builder.with_named_option(format!("{QUERY_TAG_OPTION_PREFIX}{key}"), value.to_owned())?;
+        pairs.push((key, value));
     }
 
-    Ok(())
+    Ok(pairs)
 }
 
 /// Resolve the Microsoft Entra ID tenant for an Azure Databricks workspace from the
@@ -293,6 +429,7 @@ fn discover_azure_tenant_id(host: &str) -> Result<String, AuthError> {
     // The tenant is in the 3xx Location header; do not follow the redirect, and
     // treat a 3xx as a normal response rather than an error.
     let config = ureq::Agent::config_builder()
+        .tls_config(dbt_adbc::install::build_tls_config())
         .http_status_as_error(false)
         .max_redirects(0)
         .max_redirects_will_error(false)
@@ -346,8 +483,17 @@ impl Auth for DatabricksAuth {
         Backend::Databricks
     }
 
-    fn configure(&self, config: &AdapterConfig) -> Result<database::Builder, AuthError> {
-        crate::auth_configure_pipeline!(self, &config, parse_auth, apply_connection_args)
+    fn parse_auth<'a>(
+        &self,
+        config: &'a AdapterConfig,
+    ) -> Result<Box<dyn AuthArgsIR + 'a>, AuthError> {
+        let auth = parse_auth(config, self.warning_printer.as_ref())?;
+        let conn = parse_connection_args(config)?;
+        Ok(Box::new(DatabricksAuthIR { auth, conn }))
+    }
+
+    fn warning_printer(&self) -> &dyn AuthWarningPrinter {
+        self.warning_printer.as_ref()
     }
 }
 
@@ -1020,7 +1166,7 @@ mod tests {
 
     #[test]
     fn test_unknown_auth_type_defaults_to_token() {
-        for auth_type in ["external_browser", "pat"] {
+        for auth_type in ["external_browser", "pat", "env_oidc", "file_oidc"] {
             let mut config = base_config();
             config.insert(
                 "http_path".into(),
@@ -1165,24 +1311,28 @@ mod tests {
     }
 
     #[test]
-    fn test_missing_schema_is_yaml_error() {
-        for (missing_key, expected_msg) in [
-            ("schema", "missing field `schema`"),
-            ("database", "missing field `database`"),
-            ("token", "missing field `token`"),
-        ] {
-            let mut config = base_config();
-            config.insert("token".into(), "T".into());
-            config.remove(missing_key);
+    fn test_schema_and_catalog_are_optional() {
+        let mut config = base_config();
+        config.insert("token".into(), "T".into());
+        config.remove("schema");
+        config.remove("database");
 
-            let err = DatabricksAuth::new(Box::new(crate::NoopAuthWarningPrinter))
-                .configure(&AdapterConfig::new(config))
-                .expect_err("configure should fail");
+        let builder = DatabricksAuth::new(Box::new(crate::NoopAuthWarningPrinter))
+            .configure(&AdapterConfig::new(config))
+            .expect("configure without a schema or catalog");
+        assert_eq!(other_option_value(&builder, databricks::SCHEMA), None);
+        assert_eq!(other_option_value(&builder, databricks::CATALOG), None);
+    }
 
-            match err {
-                AuthError::YAML(e) => assert!(e.to_string().contains(expected_msg)),
-                other => panic!("expected YAML missing-field error, got {other:?}"),
-            }
+    #[test]
+    fn test_missing_token_is_yaml_error() {
+        let err = DatabricksAuth::new(Box::new(crate::NoopAuthWarningPrinter))
+            .configure(&AdapterConfig::new(base_config()))
+            .expect_err("configure should fail");
+
+        match err {
+            AuthError::YAML(e) => assert!(e.to_string().contains("missing field `token`")),
+            other => panic!("expected YAML missing-field error, got {other:?}"),
         }
     }
 
@@ -1386,5 +1536,176 @@ mod tests {
         assert!(parse_azure_tenant_from_location("https://login.microsoftonline.com/").is_err());
         // unparseable
         assert!(parse_azure_tenant_from_location("not a url").is_err());
+    }
+
+    #[test]
+    fn test_env_oidc_with_preminted_token_routes_to_pat() {
+        let mut config = base_config();
+        config.insert("client_id".into(), "CLIENT_ID".into());
+        config.insert("auth_type".into(), "env-oidc".into());
+        config.insert("token".into(), "PREMINTED_TOKEN".into());
+
+        let expected = vec![
+            (databricks::TOKEN, "PREMINTED_TOKEN"),
+            (databricks::SCHEMA, "S"),
+            (databricks::HOST, "H"),
+            (databricks::HTTP_PATH, "/sql/1.0/warehouses/warehouse-id"),
+            (databricks::CATALOG, "C"),
+            (databricks::USER_AGENT, USER_AGENT_NAME),
+            (databricks::AUTH_TYPE, databricks::auth_type::PAT),
+        ];
+        run_config_test(config, &expected).unwrap();
+    }
+
+    #[test]
+    fn test_env_oidc_with_empty_token_placeholder_routes_to_env_oidc() {
+        let mut config = base_config();
+        config.insert("client_id".into(), "CLIENT_ID".into());
+        config.insert("auth_type".into(), "env-oidc".into());
+        config.insert("token".into(), "".into());
+
+        let expected = vec![
+            (databricks::SCHEMA, "S"),
+            (databricks::HOST, "H"),
+            (databricks::HTTP_PATH, "/sql/1.0/warehouses/warehouse-id"),
+            (databricks::CATALOG, "C"),
+            (databricks::OIDC_CLIENT_ID, "CLIENT_ID"),
+            (databricks::USER_AGENT, USER_AGENT_NAME),
+            (databricks::AUTH_TYPE, databricks::auth_type::ENV_OIDC),
+        ];
+        run_config_test(config, &expected).unwrap();
+    }
+
+    #[test]
+    fn test_file_oidc_with_preminted_token_routes_to_pat() {
+        let mut config = base_config();
+        config.insert("client_id".into(), "CLIENT_ID".into());
+        config.insert("auth_type".into(), "file-oidc".into());
+        config.insert("oidc_token_filepath".into(), "token.file".into());
+        config.insert("token".into(), "PREMINTED_TOKEN".into());
+
+        let expected = vec![
+            (databricks::TOKEN, "PREMINTED_TOKEN"),
+            (databricks::SCHEMA, "S"),
+            (databricks::HOST, "H"),
+            (databricks::HTTP_PATH, "/sql/1.0/warehouses/warehouse-id"),
+            (databricks::CATALOG, "C"),
+            (databricks::USER_AGENT, USER_AGENT_NAME),
+            (databricks::AUTH_TYPE, databricks::auth_type::PAT),
+        ];
+        run_config_test(config, &expected).unwrap();
+    }
+
+    #[test]
+    fn test_file_oidc_with_empty_token_placeholder_routes_to_file_oidc() {
+        let mut config = base_config();
+        config.insert("client_id".into(), "CLIENT_ID".into());
+        config.insert("auth_type".into(), "file-oidc".into());
+        config.insert("oidc_token_filepath".into(), "token.file".into());
+        config.insert("token".into(), "".into());
+
+        let expected = vec![
+            (databricks::SCHEMA, "S"),
+            (databricks::HOST, "H"),
+            (databricks::HTTP_PATH, "/sql/1.0/warehouses/warehouse-id"),
+            (databricks::CATALOG, "C"),
+            (databricks::OIDC_CLIENT_ID, "CLIENT_ID"),
+            (databricks::USER_AGENT, USER_AGENT_NAME),
+            (databricks::AUTH_TYPE, databricks::auth_type::FILE_OIDC),
+            (databricks::OIDC_TOKEN_FILEPATH, "token.file"),
+        ];
+        run_config_test(config, &expected).unwrap();
+    }
+
+    #[test]
+    fn test_env_oidc() {
+        let mut config = base_config();
+        config.insert("client_id".into(), "CLIENT_ID".into());
+        config.insert("auth_type".into(), "env-oidc".into());
+
+        let expected = vec![
+            (databricks::SCHEMA, "S"),
+            (databricks::HOST, "H"),
+            (databricks::HTTP_PATH, "/sql/1.0/warehouses/warehouse-id"),
+            (databricks::CATALOG, "C"),
+            (databricks::OIDC_CLIENT_ID, "CLIENT_ID"),
+            (databricks::USER_AGENT, USER_AGENT_NAME),
+            (databricks::AUTH_TYPE, databricks::auth_type::ENV_OIDC),
+        ];
+        run_config_test(config, &expected).unwrap();
+    }
+
+    #[test]
+    fn test_file_oidc_with_token_filepath() {
+        let mut config = base_config();
+        config.insert("client_id".into(), "CLIENT_ID".into());
+        config.insert("auth_type".into(), "file-oidc".into());
+        config.insert("oidc_token_filepath".into(), "token.file".into());
+
+        let expected = vec![
+            (databricks::SCHEMA, "S"),
+            (databricks::HOST, "H"),
+            (databricks::HTTP_PATH, "/sql/1.0/warehouses/warehouse-id"),
+            (databricks::CATALOG, "C"),
+            (databricks::OIDC_CLIENT_ID, "CLIENT_ID"),
+            (databricks::OIDC_TOKEN_FILEPATH, "token.file"),
+            (databricks::USER_AGENT, USER_AGENT_NAME),
+            (databricks::AUTH_TYPE, databricks::auth_type::FILE_OIDC),
+        ];
+        run_config_test(config, &expected).unwrap();
+    }
+
+    /// The token file path is optional. The SDK falls back to the
+    /// `DATABRICKS_OIDC_TOKEN_FILEPATH` environment variable, so no path option
+    /// may be sent when the profile has none.
+    #[test]
+    fn test_file_oidc_without_token_filepath() {
+        let mut config = base_config();
+        config.insert("client_id".into(), "CLIENT_ID".into());
+        config.insert("auth_type".into(), "file-oidc".into());
+
+        let expected = vec![
+            (databricks::SCHEMA, "S"),
+            (databricks::HOST, "H"),
+            (databricks::HTTP_PATH, "/sql/1.0/warehouses/warehouse-id"),
+            (databricks::CATALOG, "C"),
+            (databricks::OIDC_CLIENT_ID, "CLIENT_ID"),
+            (databricks::USER_AGENT, USER_AGENT_NAME),
+            (databricks::AUTH_TYPE, databricks::auth_type::FILE_OIDC),
+        ];
+        run_config_test(config, &expected).unwrap();
+    }
+
+    #[test]
+    fn test_parse_auth_oidc_missing_client_id_is_yaml_error() {
+        for auth_type in ["env-oidc", "file-oidc"] {
+            let config = Mapping::from_iter([("auth_type".into(), auth_type.into())]);
+
+            let err = parse_auth(&AdapterConfig::new(config), &crate::NoopAuthWarningPrinter)
+                .expect_err("expected parse_auth error");
+            match err {
+                AuthError::YAML(e) => assert!(e.to_string().contains("missing field `client_id`")),
+                other => panic!("expected YAML missing-field error, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_parse_auth_file_oidc_token_filepath_non_string_is_yaml_error() {
+        let config = Mapping::from_iter([
+            ("auth_type".into(), "file-oidc".into()),
+            ("client_id".into(), "CID".into()),
+            ("oidc_token_filepath".into(), YmlValue::bool(true)),
+        ]);
+
+        let err = parse_auth(&AdapterConfig::new(config), &crate::NoopAuthWarningPrinter)
+            .expect_err("expected parse_auth error");
+        match err {
+            AuthError::YAML(e) => assert!(
+                e.to_string()
+                    .contains("missing field `oidc_token_filepath`")
+            ),
+            other => panic!("expected YAML missing-field error, got {other:?}"),
+        }
     }
 }

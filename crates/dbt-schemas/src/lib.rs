@@ -1,16 +1,19 @@
+// Lets the derives of `dbt-proc-macros` name this crate by the same path here and in the crates
+// that depend on it.
+extern crate self as dbt_schemas;
+
 // `DbtProfile::adapters` is a public `IndexMap`, so downstream crates need to be
 // able to name it to construct a profile without taking an `indexmap` dependency
 // of their own.
 pub use indexmap::IndexMap;
 
-pub mod constants;
-pub mod dbt_types;
 pub mod dbt_utils;
-pub mod filter;
+pub mod jinja_node;
 pub mod man;
 pub mod materialization_resolver;
 pub mod state;
 pub mod stats;
+pub mod yml_view;
 
 pub mod schemas {
     pub mod common;
@@ -28,7 +31,6 @@ pub mod schemas {
         DeprecatedTargetFileSize, DeprecatedWriteIntegrationView, deprecated_validate_catalogs,
     };
     pub mod macros;
-    pub mod packages;
     mod prev_state;
     pub mod profiles;
     pub mod ref_and_source;
@@ -38,27 +40,27 @@ pub mod schemas {
     pub mod selectors;
     pub mod serde;
     mod sources;
-    pub mod user_settings;
     pub use prev_state::{
         ModificationType, OnManifestLoadFailure, StateArtifacts, config_excluded_keys,
     };
     pub use run_results::{
-        BatchResults, ContextRunResult, DbtCommandExecutionArtifacts, RunResultOutput,
-        RunResultsArgs, RunResultsArtifact, RunResultsMetadata, TimingInfo,
+        BatchResults, ContextRunResult, DbtCommandExecutionArtifacts, InvocationFacts,
+        MetadataFlags, Preview, RunResultOutput, RunResultsArgs, RunResultsArtifact,
+        RunResultsMetadata, TimingInfo,
     };
-    pub use user_settings::UserSettings;
 
     pub mod nodes;
     pub use nodes::{
         AbsorbedOverload, AdapterAttr, CommonAttributes, DbtAnalysis, DbtAnalysisAttr, DbtCheck,
         DbtCheckAttr, DbtExposure, DbtExposureAttr, DbtFunction, DbtFunctionAttr, DbtModel,
         DbtModelAttr, DbtSeed, DbtSeedAttr, DbtSnapshot, DbtSnapshotAttr, DbtSource, DbtSourceAttr,
-        DbtTest, DbtTestAttr, DbtUnitTest, DbtUnitTestAttr, ExposureType, InternalDbtNode,
-        InternalDbtNodeAttributes, InternalDbtNodeWrapper, IntrospectionKind, NodeBaseAttributes,
-        NodePathKind, Nodes, TestMetadata, TimeSpine, TimeSpinePrimaryColumn,
+        DbtTest, DbtTestAttr, DbtUnitTest, DbtUnitTestAttr, InjectedNode, InjectedNodeType,
+        InternalDbtNode, InternalDbtNodeAttributes, InternalDbtNodeWrapper, IntrospectionKind,
+        NodeBaseAttributes, NodePathKind, Nodes, TestMetadata, TimeSpine, TimeSpinePrimaryColumn,
         deserialize_empty_string_as_none, serialize_none_as_empty_string,
     };
 
+    pub use properties::ExposureType;
     pub use sources::{FreshnessResultsArtifact, FreshnessResultsMetadata, FreshnessResultsNode};
 
     pub mod freshness_node;
@@ -81,9 +83,7 @@ pub mod schemas {
         mod manifest_nodes;
         pub mod metric;
         mod operation;
-        pub mod postgres;
         pub mod saved_query;
-        mod selector;
         pub mod semantic_model;
 
         // Versioned manifest modules
@@ -114,17 +114,11 @@ pub mod schemas {
         pub use metric::DbtMetric;
         pub use operation::DbtOperation;
         pub use saved_query::{DbtSavedQuery, DbtSavedQueryAttr};
-        pub use selector::DbtSelector;
         pub use semantic_model::DbtSemanticModel;
         pub use v10::DbtManifestV10;
         pub use v11::DbtManifestV11;
         pub use v12::DbtManifestV12;
     }
-    pub mod dbt_cloud;
-    pub use dbt_cloud::{
-        CloudCredentials, DbtCloudConfig, DbtCloudContext, DbtCloudProject, DbtCloudProjectConfig,
-        DbtCloudState, ResolvedCloudConfig,
-    };
 
     pub mod semantic_layer {
         pub mod metric;
@@ -139,13 +133,16 @@ pub mod schemas {
         pub(crate) mod configs {
             pub mod analysis_config;
             pub mod check_config;
-            pub mod common;
+            pub mod config_eq;
             pub mod config_keys;
             pub mod config_merge;
             pub mod config_merge_tests;
+            pub mod config_traits;
             pub mod data_test_config;
+            pub mod experimental_node_config;
             pub mod exposure_config;
             pub mod function_config;
+            pub mod lazy_default;
             pub mod metric_config;
             pub mod model_config;
             pub mod saved_query_config;
@@ -154,15 +151,19 @@ pub mod schemas {
             pub mod skill_config;
             pub mod snapshot_config;
             pub mod source_config;
+            pub mod state_config;
             pub mod unit_test_config;
+            pub mod warehouse_config;
+            #[cfg(test)]
+            pub mod warehouse_config_test_support;
             pub mod warehouse_scope;
         }
 
         pub use config_tree::{
-            DbtProjectConfig, ProjectConfigResolver, RootProjectConfigs,
-            authored_quoting_per_adapter, build_root_project_configs,
-            disallow_plus_prefix_from_flags, init_project_config, recur_build_dbt_project_config,
-            strip_resource_paths_from_ref_path,
+            DbtProjectConfig, InlineConfigAliasing, NodeLayers, ProjectConfigResolver,
+            ResolvedNode, RootProjectConfigs, authored_quoting_per_adapter,
+            build_root_project_configs, disallow_plus_prefix_from_flags, init_project_config,
+            recur_build_dbt_project_config, strip_resource_paths_from_ref_path,
         };
         pub use configs::analysis_config::{
             AnalysesConfig, ProjectAnalysisConfig, ResolvedAnalysesConfig,
@@ -171,19 +172,23 @@ pub mod schemas {
             CheckConfig, DEFAULT_CHECK_SEVERITY, InfoSchemaConfig, ProjectCheckConfig,
             ResolvedCheckConfig, SUPPORTED_INFO_SCHEMA_VERSIONS, SelectionFilterOn,
         };
-        pub use configs::common::{WarehouseSpecificNodeConfig, same_warehouse_config};
+        pub use configs::config_eq::same_warehouse_config;
         pub use configs::config_keys::ConfigKeys;
         pub use configs::config_merge::{DefaultTo, Packages, Tags, TblProperties};
+        pub use configs::config_traits::{ResolvableConfig, ResolvedConfig, TypedRecursiveConfig};
         pub use configs::data_test_config::{
             DEFAULT_DATA_TEST_ERROR_IF, DEFAULT_DATA_TEST_FAIL_CALC, DEFAULT_DATA_TEST_SEVERITY,
             DEFAULT_DATA_TEST_WARN_IF, DataTestConfig, ProjectDataTestConfig,
             ResolvedDataTestConfig,
         };
+        pub use configs::experimental_node_config::{
+            ExperimentalNodeConfig, ResolvedExperimentalNodeConfig,
+        };
         pub use configs::exposure_config::{
             ExposureConfig, ProjectExposureConfig, ResolvedExposureConfig,
         };
         pub use configs::function_config::{
-            FunctionConfig, ProjectFunctionConfig, ResolvedFunctionConfig,
+            FunctionConfig, FunctionKind, ProjectFunctionConfig, ResolvedFunctionConfig, Volatility,
         };
         pub use configs::metric_config::{
             MetricConfig, ProjectMetricConfigs, ResolvedMetricConfig,
@@ -203,8 +208,14 @@ pub mod schemas {
             ProjectSnapshotConfig, ResolvedSnapshotConfig, SnapshotConfig, SnapshotMetaColumnNames,
         };
         pub use configs::source_config::{ProjectSourceConfig, ResolvedSourceConfig, SourceConfig};
+        pub use configs::state_config::{
+            DataTestState, ModelFreshness, ModelState, SeedState, StatePreClone,
+        };
         pub use configs::unit_test_config::{
             ProjectUnitTestConfig, ResolvedUnitTestConfig, UnitTestConfig,
+        };
+        pub use configs::warehouse_config::{
+            LazyWarehouseSpecificNodeConfig, WarehouseSpecificNodeConfig,
         };
         pub use configs::warehouse_scope::{
             KeyStatus, WarningEmission, project_surface_key_status, resolved_surface_key_status,
@@ -212,8 +223,7 @@ pub mod schemas {
         };
         pub use dbt_project::{
             AdapterProjectConfig, DEFAULT_SKILL_PATH, DbtProject, DbtProjectNameOnly,
-            DbtProjectSimplified, ProjectDbtCloudConfig, QueryComment, ResolvableConfig,
-            ResolvedConfig, TypedRecursiveConfig,
+            DbtProjectSimplified, ProjectDbtCloudConfig, QueryComment,
         };
     }
 
@@ -233,29 +243,27 @@ pub mod schemas {
         mod source_properties;
         mod unit_test_properties;
 
+        pub use crate::schemas::common::ModelConstraint;
+        pub use crate::schemas::project::{
+            DataTestState, FunctionKind, ModelFreshness, ModelState, SeedState, StatePreClone,
+            Volatility,
+        };
         pub use analysis_properties::AnalysesProperties;
         pub use check_properties::CheckProperties;
         pub use data_test_properties::DataTestProperties;
-        pub use exposure_properties::ExposureProperties;
+        pub use exposure_properties::{ExposureProperties, ExposureType};
         pub use function_properties::{
             FUNCTION_LANGUAGE_JAVASCRIPT, FUNCTION_LANGUAGE_PYTHON, FUNCTION_LANGUAGE_SQL,
-            FunctionArgument, FunctionKind, FunctionOverload, FunctionProperties,
-            FunctionReturnType, Volatility,
+            FunctionArgument, FunctionOverload, FunctionProperties, FunctionReturnType,
+            is_any_type,
         };
         pub use metrics_properties::MetricsProperties;
-        pub use model_properties::DataTestState;
-        pub use model_properties::ModelConstraint;
-        pub use model_properties::ModelFreshness;
         pub use model_properties::ModelProperties;
-        pub use model_properties::ModelState;
-        pub use model_properties::StatePreClone;
+        pub use model_properties::Versions;
         pub use properties::GroupConfig;
         pub use properties::GroupProperties;
         pub use properties::MacrosProperties;
-        pub use properties::{
-            DbtPropertiesFile, DbtPropertiesFileValues, GetConfig, MinimalSchemaValue,
-            MinimalTableValue, MinimalUnitTestValue,
-        };
+        pub use properties::{DbtPropertiesFile, GetConfig, MinimalSchemaValue, MinimalTableValue};
         pub use saved_queries_properties::SavedQueriesProperties;
         pub use seed_properties::SeedProperties;
         pub use snapshot_properties::SnapshotProperties;

@@ -11,7 +11,7 @@ use std::sync::Condvar;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use indicatif::MultiProgress;
+use indicatif::{MultiProgress, ProgressDrawTarget};
 use scc::HashMap as SccHashMap;
 
 use crate::bar::ContextualProgressBar;
@@ -56,6 +56,11 @@ where
     shutdown: Arc<(Mutex<bool>, Condvar)>,
     /// Handle to the ticker thread.
     ticker: Option<std::thread::JoinHandle<()>>,
+    /// Builds the draw target `controller` goes back to when the last [`pause`](Self::pause)
+    /// ends. A factory because a `ProgressDrawTarget` cannot be cloned or reused.
+    base_target: Box<dyn Fn() -> ProgressDrawTarget + Send + Sync>,
+    /// Number of `pause` calls not yet matched by a `resume`.
+    pauses: Mutex<usize>,
 }
 
 impl<Id> ProgressController<Id>
@@ -67,13 +72,32 @@ where
     /// The controller starts without a ticker thread. Call `start_ticker()` to
     /// enable animations.
     pub fn new() -> Self {
+        Self::with_base_target(ProgressDrawTarget::stderr)
+    }
+
+    fn with_base_target(
+        base_target: impl Fn() -> ProgressDrawTarget + Send + Sync + 'static,
+    ) -> Self {
         ProgressController {
             controller: MultiProgress::new(),
             spinners: Arc::new(SccHashMap::new()),
             bars: Arc::new(SccHashMap::new()),
             shutdown: Arc::new((Mutex::new(false), Condvar::new())),
             ticker: None,
+            base_target: Box::new(base_target),
+            pauses: Mutex::new(0),
         }
+    }
+
+    /// Creates a progress controller that tracks bars and spinners but never draws them.
+    ///
+    /// Useful for exercising interactive output paths where no terminal is attached.
+    pub fn new_hidden() -> Self {
+        let controller = Self::with_base_target(ProgressDrawTarget::hidden);
+        controller
+            .controller
+            .set_draw_target(ProgressDrawTarget::hidden());
+        controller
     }
 
     /// Starts the background ticker thread for progress bar animations.
@@ -129,6 +153,38 @@ where
         F: FnOnce() -> R,
     {
         self.controller.suspend(f)
+    }
+
+    /// Clears the progress bars and stops drawing them until a matching [`resume`](Self::resume).
+    ///
+    /// Use this while something else owns the terminal for a long time, such as a login that
+    /// shows a link and waits for the user to paste a reply. Unlike [`with_suspended`](Self::with_suspended),
+    /// it does not hold the drawing lock, so other threads can still log and update bars,
+    /// and the paused code can log too. Bars keep their state while paused.
+    ///
+    /// Calls nest: bars come back only after every `pause` has a `resume`.
+    pub fn pause(&self) {
+        let mut pauses = self.pauses.lock().unwrap_or_else(|e| e.into_inner());
+        *pauses += 1;
+        if *pauses == 1 {
+            // Changing the target does not erase what is drawn, so clear first.
+            let _ = self.controller.clear();
+            self.controller
+                .set_draw_target(ProgressDrawTarget::hidden());
+        }
+    }
+
+    /// Ends one [`pause`](Self::pause).
+    ///
+    /// Every call must match a `pause`. An unmatched call panics in debug builds. In release
+    /// builds it only resets the draw target.
+    pub fn resume(&self) {
+        let mut pauses = self.pauses.lock().unwrap_or_else(|e| e.into_inner());
+        debug_assert!(*pauses > 0, "`resume` called without a matching `pause`");
+        *pauses = pauses.saturating_sub(1);
+        if *pauses == 0 {
+            self.controller.set_draw_target((self.base_target)());
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -357,5 +413,140 @@ where
         if let Some(ticker) = self.ticker.take() {
             let _ = ticker.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use indicatif::{ProgressBar, TermLike};
+    use std::io;
+
+    /// A terminal that records what indicatif writes to it.
+    #[derive(Debug, Clone, Default)]
+    struct RecordingTerm(Arc<Mutex<Vec<String>>>);
+
+    impl RecordingTerm {
+        fn record(&self, event: &str) -> io::Result<()> {
+            self.0.lock().unwrap().push(event.to_string());
+            Ok(())
+        }
+
+        fn events(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    impl TermLike for RecordingTerm {
+        fn width(&self) -> u16 {
+            80
+        }
+        fn move_cursor_up(&self, _: usize) -> io::Result<()> {
+            Ok(())
+        }
+        fn move_cursor_down(&self, _: usize) -> io::Result<()> {
+            Ok(())
+        }
+        fn move_cursor_right(&self, _: usize) -> io::Result<()> {
+            Ok(())
+        }
+        fn move_cursor_left(&self, _: usize) -> io::Result<()> {
+            Ok(())
+        }
+        fn write_line(&self, s: &str) -> io::Result<()> {
+            self.record(s)
+        }
+        fn write_str(&self, s: &str) -> io::Result<()> {
+            self.record(s)
+        }
+        fn clear_line(&self) -> io::Result<()> {
+            self.record("<clear>")
+        }
+        fn flush(&self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn controller_drawing_to(term: &RecordingTerm) -> ProgressController<&'static str> {
+        let term = term.clone();
+        let ctrl = ProgressController::with_base_target(move || {
+            ProgressDrawTarget::term_like(Box::new(term.clone()))
+        });
+        ctrl.controller.set_draw_target((ctrl.base_target)());
+        ctrl
+    }
+
+    /// Advances the bar and forces a draw, which bypasses indicatif's rate limit. A hidden
+    /// draw target still discards it, so no sleeping is needed to let a draw through.
+    fn update_bar(ctrl: &ProgressController<&'static str>) {
+        ctrl.inc_bar(&"bar", 1);
+        ctrl.bars.read_sync(&"bar", |_, bar| {
+            bar.progress_bars().for_each(ProgressBar::force_draw);
+        });
+    }
+
+    fn drawn_bar_lines(term: &RecordingTerm) -> usize {
+        term.events()
+            .iter()
+            .filter(|e| e.contains("Fetching"))
+            .count()
+    }
+
+    /// While something else owns the terminal (a login that shows a link and waits for a
+    /// reply), bars must be erased and must not redraw over it. Pauses nest, because several
+    /// connections can log in at once.
+    #[test]
+    fn paused_bars_are_erased_and_not_redrawn_until_every_pause_ends() {
+        let term = RecordingTerm::default();
+        let ctrl = controller_drawing_to(&term);
+        ctrl.start_bar("bar", 100, "Fetching");
+        update_bar(&ctrl);
+        assert!(drawn_bar_lines(&term) > 0, "bar draws before the pause");
+
+        let before_pause = term.events().len();
+        ctrl.pause();
+        ctrl.pause();
+        let drawn_at_pause = drawn_bar_lines(&term);
+        assert!(
+            term.events()[before_pause..].contains(&"<clear>".to_string()),
+            "pausing erases the bars already drawn"
+        );
+
+        for _ in 0..5 {
+            update_bar(&ctrl);
+        }
+        ctrl.resume();
+        for _ in 0..5 {
+            update_bar(&ctrl);
+        }
+        assert_eq!(
+            drawn_bar_lines(&term),
+            drawn_at_pause,
+            "nothing is drawn while any pause is active"
+        );
+
+        ctrl.resume();
+        for _ in 0..5 {
+            update_bar(&ctrl);
+        }
+        assert!(
+            drawn_bar_lines(&term) > drawn_at_pause,
+            "bars draw again after the last resume"
+        );
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "without a matching `pause`")]
+    fn resume_without_pause_is_a_bug() {
+        ProgressController::<&str>::new_hidden().resume();
+    }
+
+    #[test]
+    fn hidden_controller_stays_hidden_after_resume() {
+        let ctrl = ProgressController::<&str>::new_hidden();
+        ctrl.pause();
+        ctrl.resume();
+        assert!(ctrl.controller.is_hidden());
     }
 }

@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::schemas::{
+    common::semantic_layer::SemanticLayerElementConfig,
     dbt_column::Granularity,
     manifest::{
         DbtMetric,
@@ -8,7 +9,6 @@ use crate::schemas::{
         metric::MetricTypeParams,
     },
     properties::metrics_properties::MetricType,
-    semantic_layer::semantic_manifest::SemanticLayerElementConfig,
 };
 
 #[derive(Debug, Default, Serialize, Deserialize)]
