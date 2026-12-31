@@ -903,6 +903,9 @@ def inject_ctes_into_sql(sql: str, ctes: List[InjectedCTE]) -> str:
             break
         elif not token.is_whitespace and with_stmt is not None:
             break
+        elif token.is_keyword and token.normalized in ("SELECT", "FROM"):
+            # The query has started, so a later WITH is not a CTE clause, e.g. "with ordinality"
+            break
 
     if with_stmt is None:
         # no with stmt, add one, and inject CTEs right at the beginning

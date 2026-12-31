@@ -243,3 +243,30 @@ WITH source AS (
 
 SELECT * FROM renamed
 """
+
+eph_lists_sql = """
+{{ config(materialized='ephemeral') }}
+select 1 as id, array['a', 'b'] as xs
+"""
+
+with_ordinality_sql = """
+{{ config(materialized='table') }}
+select l.id, e.x, e.n
+from {{ ref('eph_lists') }} as l
+cross join lateral unnest(l.xs) with ordinality as e(x, n)
+"""
+
+with_ordinality_unit_test_yml = """
+unit_tests:
+  - name: test_with_ordinality
+    model: with_ordinality
+    given:
+      - input: ref('eph_lists')
+        format: sql
+        rows: |
+          select 1 as id, array['c', 'd'] as xs
+    expect:
+      rows:
+        - {id: 1, x: c, n: 1}
+        - {id: 1, x: d, n: 2}
+"""

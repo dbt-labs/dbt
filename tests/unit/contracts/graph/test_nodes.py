@@ -832,6 +832,37 @@ def test_inject_ctes_with_recursive():
     assert norm_whitespace(generated_sql) == norm_whitespace(expected_sql)
 
 
+@pytest.mark.parametrize(
+    "starting_sql",
+    [
+        "select e.x, e.n from __dbt__cte__base, unnest(xs) with ordinality as e(x, n)",
+        "select x, n from __dbt__cte__base, unnest(xs) as x with offset as n",
+        "select * from __dbt__cte__base with (nolock)",
+        "select top 5 with ties id from __dbt__cte__base order by id",
+        "select id, created_at::timestamp with time zone from __dbt__cte__base",
+        "from __dbt__cte__base, unnest(xs) with ordinality as e(x, n) select e.x, e.n",
+        "-- a comment\nselect e.n from __dbt__cte__base, unnest(xs) with ordinality as e(x, n)",
+    ],
+)
+def test_inject_ctes_with_keyword_outside_cte_clause(starting_sql):
+    # A "with" that comes after the query has started does not open a CTE clause
+    ctes = [InjectedCTE(id="model.test.base", sql=" __dbt__cte__base as (select 1 as id)")]
+    expected_sql = f"with __dbt__cte__base as (select 1 as id) {starting_sql}"
+
+    generated_sql = inject_ctes_into_sql(starting_sql, ctes)
+    assert norm_whitespace(generated_sql) == norm_whitespace(expected_sql)
+
+
+def test_inject_ctes_with_clause_after_insert():
+    starting_sql = "insert into t with a as (select * from __dbt__cte__base) select * from a"
+    ctes = [InjectedCTE(id="model.test.base", sql=" __dbt__cte__base as (select 1 as id)")]
+    expected_sql = """insert into t with __dbt__cte__base as (select 1 as id),
+        a as (select * from __dbt__cte__base) select * from a"""
+
+    generated_sql = inject_ctes_into_sql(starting_sql, ctes)
+    assert norm_whitespace(generated_sql) == norm_whitespace(expected_sql)
+
+
 # ====================================
 # FunctionNode.same_contents tests
 # ====================================
