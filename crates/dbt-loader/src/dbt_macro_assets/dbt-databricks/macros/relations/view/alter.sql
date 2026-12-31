@@ -9,6 +9,7 @@
   {% set query = changes.get("query") %}
   {% set column_comments = changes.get("column_comments") %}
   {% set column_tags = changes.get("column_tags") %}
+  {% set existing_columns = none %}
   {% if tags %}
     {{ apply_tags(target_relation, tags.set_tags) }}
   {% endif %}
@@ -33,4 +34,11 @@
   {% if column_tags %}
     {{ apply_column_tags(target_relation, column_tags) }}
   {% endif %}
+  {#- DIVERGENCE BEGIN: Fusion reuses post-ALTER columns for validation. v1 issues a separate DESCRIBE. #}
+  {% if existing_columns is not none %}
+    {#-- A warning promoted to an error must not interrupt comment replay. --#}
+    {%- set column_names = existing_columns | map(attribute='name') | list -%}
+    {%- do validate_doc_columns(target_relation, model.columns, column_names, case_insensitive=true) -%}
+  {% endif %}
+  {#- DIVERGENCE END #}
 {% endmacro %}

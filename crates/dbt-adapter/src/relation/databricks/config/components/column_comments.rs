@@ -1,10 +1,11 @@
 //! https://github.com/databricks/dbt-databricks/blob/main/dbt/adapters/databricks/relation_configs/column_comments.py
 
 use crate::relation::config_v2::{
-    ComponentConfig, ComponentConfigLoader, SimpleComponentConfigImpl, impl_loader,
+    ComponentConfig, ComponentConfigChange, ComponentConfigLoader,
+    RelationComponentConfigChangeSet, RelationConfig, SimpleComponentConfigImpl, impl_loader,
 };
 use crate::relation::databricks::config::{
-    DatabricksRelationMetadata, DatabricksRelationMetadataKey,
+    DatabricksRelationMetadata, DatabricksRelationMetadataKey, components::query,
 };
 use dbt_adapter_engine::error::AdapterResult;
 
@@ -62,6 +63,45 @@ fn normalized_keys_diff(
     let desired = normalized_keys(desired_state);
     let current = normalized_keys(current_state);
 
+    let diff: IndexMap<String, String> = desired
+        .into_iter()
+        .filter(|(k, v)| current.get(k).is_some_and(|cur| cur != v))
+        .map(|(k, v)| (k, v.to_string()))
+        .collect();
+
+    if diff.is_empty() { None } else { Some(diff) }
+}
+
+pub(crate) fn warn_missing_columns_for_changeset(
+    desired: &RelationConfig,
+    current: &RelationConfig,
+    changes: &RelationComponentConfigChangeSet,
+    is_view: bool,
+) {
+    // CREATE and ALTER VIEW AS validate docs against the new schema.
+    if is_view
+        && (changes.requires_full_refresh()
+            || matches!(
+                changes.get(query::TYPE_NAME),
+                ComponentConfigChange::Some(_)
+            ))
+    {
+        return;
+    }
+
+    fn column_comments(config: &RelationConfig) -> Option<&ColumnComments> {
+        config.get(TYPE_NAME)?.as_any().downcast_ref()
+    }
+
+    let (Some(desired), Some(current)) = (column_comments(desired), column_comments(current))
+    else {
+        return;
+    };
+    if desired.value.is_empty() {
+        return;
+    }
+    let desired = normalized_keys(&desired.value);
+    let current = normalized_keys(&current.value);
     let missing: Vec<&str> = desired
         .keys()
         .filter(|k| !current.contains_key(k.as_str()))
@@ -77,14 +117,6 @@ fn normalized_keys_diff(
             ),
         );
     }
-
-    let diff: IndexMap<String, String> = desired
-        .into_iter()
-        .filter(|(k, v)| current.get(k).is_some_and(|cur| cur != v))
-        .map(|(k, v)| (k, v.to_string()))
-        .collect();
-
-    if diff.is_empty() { None } else { Some(diff) }
 }
 
 fn new_component(column_comments: IndexMap<String, String>) -> ColumnComments {
