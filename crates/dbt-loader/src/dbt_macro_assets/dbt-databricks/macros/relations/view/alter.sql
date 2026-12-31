@@ -20,7 +20,7 @@
     {{ alter_query(target_relation, query.query) }}
     {% if config.persist_column_docs() and model.columns %}
       {#-- ALTER VIEW AS <query> wipes all column comments, so reapply them here. --#}
-      {#- DIVERGENCE: Fusion reuses the columns fetched for comment replay to validate after replay and column tags. v1 validates in the materialization with a separate DESCRIBE. -#}
+      {#- DIVERGENCE BEGIN: Fusion reuses the columns fetched for comment replay to validate after replay and column tags. v1 validates in the materialization with a separate DESCRIBE. -#}
       {%- set post_alter_columns = adapter.get_columns_in_relation(target_relation) -%}
       {%- set columns_to_persist = adapter.get_persist_doc_columns(post_alter_columns, model.columns) -%}
       {%- set comments = {} -%}
@@ -40,4 +40,5 @@
     {%- set column_names = post_alter_columns | map(attribute='name') | list -%}
     {%- do validate_doc_columns(target_relation, model.columns, column_names, case_insensitive=true) -%}
   {% endif %}
+  {#- DIVERGENCE END #}
 {% endmacro %}
