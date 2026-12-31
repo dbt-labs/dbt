@@ -30,7 +30,7 @@
         {#- DIVERGENCE: partition changes are decided by databricks__get_mv_replace_strategy in get_replace_sql -#}
         {% set replace_sql = get_replace_sql(existing_relation, relation, sql) %}
         {%- set return_statements = [replace_sql] if replace_sql is string else replace_sql | list -%}
-        {%- set tags = config.get('databricks_tags') -%}
+        {%- set tags = adapter.get_config_from_model(config.model)["tags"].set_tags -%}
         {%- set column_tags = adapter.get_column_tags_from_model(config.model) -%}
         {%- do return_statements.extend(get_set_tag_statements(relation, tags, column_tags)) -%}
         {% do return(return_statements) %}

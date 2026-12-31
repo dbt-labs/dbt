@@ -234,6 +234,9 @@ mod tests {
             ("null", ""),
             ("0", "0"),
             ("false", "False"),
+            ("0.00001", "1e-05"),
+            (".nan", "nan"),
+            ("2026-10-08", "2026-10-08"),
             ("value", "value"),
         ] {
             let value: YmlValue = dbt_yaml::from_str(input).unwrap();

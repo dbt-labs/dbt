@@ -1,3 +1,4 @@
+mod databricks_tags;
 mod dynamic_table;
 mod incremental;
 mod interactive_table;
