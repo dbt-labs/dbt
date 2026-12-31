@@ -139,8 +139,10 @@ pub const DBT_ENV_CUSTOM_ENV_PREFIX: &str = "DBT_ENV_CUSTOM_ENV_";
 /// stripping the prefix from keys. Matches dbt-core behavior where
 /// e.g. `DBT_ENV_CUSTOM_ENV_FOO=bar` becomes `{"FOO": "bar"}`.
 pub fn collect_dbt_custom_envs() -> std::collections::BTreeMap<String, String> {
-    std::env::vars()
+    // `vars_os`, not `vars`: `vars` panics on any variable that is not valid UTF-8.
+    std::env::vars_os()
         .filter_map(|(k, v)| {
+            let (k, v) = (k.into_string().ok()?, v.into_string().ok()?);
             k.strip_prefix(DBT_ENV_CUSTOM_ENV_PREFIX)
                 .map(|s| (s.to_string(), v))
         })

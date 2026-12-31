@@ -1,0 +1,7 @@
+kind: Fixes
+body: Don't panic at startup when an environment variable is not valid UTF-8, such as the `_` zsh exports when dbt is run by a relative path from a directory with non-ASCII characters in its name.
+time: 2026-12-31T12:00:00.000000-07:00
+custom:
+    author: neo-bumblebee-ai
+    issue: "17623"
+    project: dbt-core

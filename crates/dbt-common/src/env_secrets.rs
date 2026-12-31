@@ -9,7 +9,9 @@ use dbt_jinja_vars::SECRET_ENV_VAR_PREFIX;
 /// The non-blank values of the `DBT_ENV_SECRET*` environment variables, which is what
 /// dbt Core's `env_secrets` returns.
 pub fn env_secret_values() -> Vec<String> {
-    std::env::vars()
+    // `vars_os`, not `vars`: `vars` panics on any variable that is not valid UTF-8.
+    std::env::vars_os()
+        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
         .filter(|(key, value)| key.starts_with(SECRET_ENV_VAR_PREFIX) && !value.trim().is_empty())
         .map(|(_, value)| value)
         .collect()

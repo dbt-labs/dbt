@@ -271,13 +271,21 @@ pub fn apply_color_env_overrides() {
     }
 }
 
+/// The names of the environment variables, skipping any name that is not valid UTF-8.
+///
+/// Uses `vars_os` because `std::env::vars` panics on the first variable whose name or value is
+/// not valid UTF-8. Such variables do occur: zsh can export `_` in its internal encoding when
+/// dbt is run by a relative path from a directory with non-ASCII characters in its name.
+fn env_var_names() -> impl Iterator<Item = String> {
+    std::env::vars_os().filter_map(|(k, _)| k.into_string().ok())
+}
+
 /// Warns about environment variables that are recognized but not supported by dbt.
 ///
 /// These are typically dbt-core specific variables that have no effect in dbt.
 /// Returns a list of the unused variables that were set (for testing purposes).
 pub fn warn_unused_engine_env_vars() -> Vec<String> {
-    let unused: Vec<String> = std::env::vars()
-        .map(|(k, _)| k)
+    let unused: Vec<String> = env_var_names()
         .filter(|k| KNOWN_UNUSED_ENGINE_ENV_VARS.contains(&k.as_str()))
         .collect();
 
@@ -323,8 +331,7 @@ pub fn warn_if_legacy_run_cache_mode_flag_used() {
 /// `known_flags` are the feature flags this binary knows. A variable that sets one of them is
 /// the engine's own, also when the flag is not in `dbt_flags::ALL`.
 pub fn validate_engine_env_vars(known_flags: &[&'static dbt_flags::FlagDef]) -> FsResult<()> {
-    let unknown: Vec<String> = std::env::vars()
-        .map(|(k, _)| k)
+    let unknown: Vec<String> = env_var_names()
         .filter(|k| {
             k.starts_with(ENGINE_ENV_PREFIX)
                 && !KNOWN_ENGINE_ENV_VARS.contains(k)
@@ -599,6 +606,44 @@ mod tests {
             #[allow(clippy::disallowed_methods)]
             std::env::remove_var("DBT_ENGINE_SEND_ANONYMOUS_USAGE_STATS");
         }
+    }
+
+    /// Regression test for #17623: a variable that is not valid UTF-8 must not panic.
+    #[cfg(unix)]
+    #[test]
+    fn env_checks_skip_non_utf8_variables() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let _lock = ENV_MUTEX.lock().unwrap();
+        // What zsh exported for `../dbt` run from `.../日本語`: not valid UTF-8.
+        let bad_value = OsStr::from_bytes(b"/tmp/\xe6\x83\xb7\xa5/../dbt");
+        let bad_name = OsStr::from_bytes(b"DBT_ENGINE_\xff");
+        unsafe {
+            #[allow(clippy::disallowed_methods)]
+            std::env::set_var("_", bad_value);
+            #[allow(clippy::disallowed_methods)]
+            std::env::set_var(bad_name, "1");
+            #[allow(clippy::disallowed_methods)]
+            std::env::set_var("DBT_ENGINE_SQLPARSE", bad_value);
+        }
+
+        let validate = std::panic::catch_unwind(|| validate_engine_env_vars(&[]).is_ok());
+        let unused = std::panic::catch_unwind(warn_unused_engine_env_vars);
+
+        unsafe {
+            #[allow(clippy::disallowed_methods)]
+            std::env::remove_var("_");
+            #[allow(clippy::disallowed_methods)]
+            std::env::remove_var(bad_name);
+            #[allow(clippy::disallowed_methods)]
+            std::env::remove_var("DBT_ENGINE_SQLPARSE");
+        }
+
+        assert_eq!(validate.ok(), Some(true));
+        // A UTF-8 name is still checked when its value is not UTF-8.
+        let unused = unused.expect("warn_unused_engine_env_vars panicked");
+        assert!(unused.contains(&"DBT_ENGINE_SQLPARSE".to_string()));
     }
 
     #[test]
