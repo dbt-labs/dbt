@@ -1,0 +1,7 @@
+kind: Fixes
+body: Render Python dbt.this as the output relation when sample or empty mode is enabled.
+time: 2027-01-01T21:57:34.1915921+09:00
+custom:
+    author: downfa11
+    issue: "17440"
+    project: dbt-core
