@@ -230,5 +230,5 @@ Instructions done. Go execute.
 The patch body is:
 
 ```
-$ARGUMENTS[0]
+$ARGUMENTS
 ```
