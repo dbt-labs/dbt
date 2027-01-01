@@ -322,21 +322,21 @@ impl TryFrom<DescribeMaterializedViewResults> for RedshiftMaterializedViewConfig
             .next()
             .ok_or("query table is empty")?;
 
-        let mv = value
-            .materialized_view
-            .rows()
-            .into_iter()
-            .next()
-            .ok_or("materialized_view table is empty")?;
+        // SVV_TABLE_INFO has no row for an empty table, so an empty materialized view has
+        // none either. Like v1's `_get_first_row`, read an empty row then: the settings
+        // fall back to their defaults.
+        let first_row = value.materialized_view.rows().into_iter().next();
+        let has_mv_row = first_row.is_some();
+        let mv = first_row.unwrap_or_default();
 
-        let mv_name = get_string_by_name_from_agate_row(&mv, "table")
-            .ok_or("Failed to get table name from materialized_view")?;
-
-        let schema_name = get_string_by_name_from_agate_row(&mv, "schema")
-            .ok_or("Failed to get schema name from materialized_view")?;
-
-        let database_name = get_string_by_name_from_agate_row(&mv, "database")
-            .ok_or("Failed to get database name from materialized_view")?;
+        let name = |col: &str| match get_string_by_name_from_agate_row(&mv, col) {
+            Some(v) => Ok(v),
+            None if !has_mv_row => Ok(String::new()),
+            None => Err(format!("Failed to get {col} name from materialized_view")),
+        };
+        let mv_name = name("table")?;
+        let schema_name = name("schema")?;
+        let database_name = name("database")?;
 
         let autorefresh =
             if let Some(autorefresh_str) = get_string_by_name_from_agate_row(&mv, "autorefresh") {
@@ -588,7 +588,11 @@ impl Object for RedshiftSortConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{RedshiftDistStyle, RedshiftMaterializedViewConfig};
+    use super::{
+        DescribeMaterializedViewResults, RedshiftDistStyle, RedshiftMaterializedViewConfig,
+    };
+    use arrow_array::{ArrayRef, RecordBatch, StringArray};
+    use dbt_agate::AgateTable;
     use dbt_schemas::schemas::nodes::RedshiftAttr;
     use dbt_schemas::schemas::serde::StringOrArrayOfStrings;
     use dbt_schemas::schemas::{AdapterAttr, DbtModel};
@@ -631,5 +635,60 @@ mod tests {
             list.contains("The 'dist' config must be a single value"),
             "unexpected error: {list}"
         );
+    }
+
+    fn table(columns: &[&str], rows: &[&[&str]]) -> Arc<AgateTable> {
+        let arrays: Vec<(&str, ArrayRef)> = columns
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let values: Vec<&str> = rows.iter().map(|row| row[i]).collect();
+                (*name, Arc::new(StringArray::from(values)) as ArrayRef)
+            })
+            .collect();
+        let batch = RecordBatch::try_from_iter(arrays).unwrap();
+        Arc::new(AgateTable::from_record_batch(Arc::new(batch)))
+    }
+
+    fn describe_results(mv_rows: &[&[&str]]) -> DescribeMaterializedViewResults {
+        DescribeMaterializedViewResults {
+            materialized_view: table(
+                &[
+                    "database",
+                    "schema",
+                    "table",
+                    "diststyle",
+                    "sortkey1",
+                    "autorefresh",
+                ],
+                mv_rows,
+            ),
+            columns: table(&["column", "is_dist_key", "sort_key_position"], &[]),
+            query: table(
+                &["definition"],
+                &[&["create materialized view mv as select 1"]],
+            ),
+        }
+    }
+
+    /// SVV_TABLE_INFO has no row for an empty table, so describing an empty materialized
+    /// view returns no `materialized_view` row. The next run must still compare configs.
+    #[test]
+    fn redshift_materialized_view_config_from_empty_materialized_view() {
+        let config = RedshiftMaterializedViewConfig::try_from(describe_results(&[]))
+            .expect("an empty materialized view has no SVV_TABLE_INFO row");
+        assert_eq!(config.dist.diststyle, RedshiftDistStyle::Even);
+        assert!(!config.autorefresh);
+
+        let config = RedshiftMaterializedViewConfig::try_from(describe_results(&[&[
+            "db", "sch", "mv", "KEY(id)", "id", "t",
+        ]]))
+        .expect("a materialized view with rows describes as before");
+        assert_eq!(config.mv_name, "mv");
+        assert_eq!(
+            config.dist.diststyle,
+            RedshiftDistStyle::Key("id".to_string())
+        );
+        assert!(config.autorefresh);
     }
 }

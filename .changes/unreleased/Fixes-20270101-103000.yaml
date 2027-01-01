@@ -1,0 +1,7 @@
+kind: Fixes
+body: '[Redshift] Rerun a `materialized_view` model whose view is empty. `SVV_TABLE_INFO` has no row for an empty table, and the config comparison failed with "materialized_view table is empty" instead of falling back to defaults as dbt-redshift does.'
+time: 2027-01-01T10:30:00.000000-07:00
+custom:
+    author: neo-bumblebee-ai
+    issue: "17175"
+    project: dbt-core
