@@ -186,10 +186,6 @@ macro_rules! make_primitive_array_hasher {
     };
 }
 
-// Int8Type is handled by transmuting to UInt8Type
-// Int16Type is handled by transmuting to UInt16Type
-// Int32Type is handled by transmuting to UInt32Type
-// Int64Type is handled by transmuting to UInt64Type
 make_primitive_array_hasher!(UInt8Type);
 make_primitive_array_hasher!(UInt16Type);
 make_primitive_array_hasher!(UInt32Type);
@@ -205,6 +201,58 @@ make_primitive_array_hasher!(UInt64Type);
 // TimestampMicrosecondType is handled by transmuting to UInt64Type
 // TimestampNanosecondType is handled by transmuting to UInt64Type
 // }}}
+
+/// Hashes an integer by its numeric value, so the same number hashes the
+/// same in a column of any width or signedness: an `Int32` key matches an
+/// `Int64` or `UInt32` key holding the same value. Widening to `i128` is exact for every integer type,
+/// and a negative value never collides with the unsigned value that shares
+/// its bits.
+struct IntegerColumnHasher<T: ArrowPrimitiveType> {
+    values: ScalarBuffer<T::Native>,
+    nulls: Option<NullBuffer>,
+}
+
+impl<T: ArrowPrimitiveType> IntegerColumnHasher<T>
+where
+    T::Native: Into<i128>,
+{
+    pub fn new(array: &PrimitiveArray<T>) -> Self {
+        Self {
+            values: array.values().clone(),
+            nulls: array.nulls().cloned(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_valid(&self, idx: usize) -> bool {
+        self.nulls.as_ref().is_none_or(|nulls| nulls.is_valid(idx))
+    }
+
+    #[inline(always)]
+    fn write_value(hasher: &mut sip128::SipHasher13, is_valid: bool, value: i128) {
+        is_valid.hash(hasher);
+        value.hash(hasher);
+    }
+}
+
+impl<T: ArrowPrimitiveType> ColumnHasher for IntegerColumnHasher<T>
+where
+    T::Native: Into<i128>,
+{
+    fn write_row(&self, hasher: &mut sip128::SipHasher13, row_idx: usize) {
+        let is_valid = self.is_valid(row_idx);
+        let value: i128 = if is_valid {
+            self.values[row_idx].into()
+        } else {
+            0
+        };
+        Self::write_value(hasher, is_valid, value);
+    }
+
+    fn write_null(&self, hasher: &mut sip128::SipHasher13) {
+        Self::write_value(hasher, false, 0);
+    }
+}
 
 // Floats {{{
 trait HashableFloat: Copy + Into<f64> {
@@ -660,34 +708,14 @@ pub fn make_column_hasher(array: &dyn Array) -> Result<Box<dyn ColumnHasher>, Ar
             hasher
         }
         DataType::Boolean => Box::new(BooleanColumnHasher::new(array.as_boolean())),
-        DataType::Int8 => {
-            let typed = transmuted_primitive::<Int8Type, UInt8Type>(array.as_primitive());
-            Box::new(PrimitiveColumnHasher::<UInt8Type>::new(&typed))
-        }
-        DataType::Int16 => {
-            let typed = transmuted_primitive::<Int16Type, UInt16Type>(array.as_primitive());
-            Box::new(PrimitiveColumnHasher::<UInt16Type>::new(&typed))
-        }
-        DataType::Int32 => {
-            let typed = transmuted_primitive::<Int32Type, UInt32Type>(array.as_primitive());
-            Box::new(PrimitiveColumnHasher::<UInt32Type>::new(&typed))
-        }
-        DataType::Int64 => {
-            let typed = transmuted_primitive::<Int64Type, UInt64Type>(array.as_primitive());
-            Box::new(PrimitiveColumnHasher::<UInt64Type>::new(&typed))
-        }
-        DataType::UInt8 => Box::new(PrimitiveColumnHasher::<UInt8Type>::new(
-            array.as_primitive::<UInt8Type>(),
-        )),
-        DataType::UInt16 => Box::new(PrimitiveColumnHasher::<UInt16Type>::new(
-            array.as_primitive::<UInt16Type>(),
-        )),
-        DataType::UInt32 => Box::new(PrimitiveColumnHasher::<UInt32Type>::new(
-            array.as_primitive::<UInt32Type>(),
-        )),
-        DataType::UInt64 => Box::new(PrimitiveColumnHasher::<UInt64Type>::new(
-            array.as_primitive::<UInt64Type>(),
-        )),
+        DataType::Int8 => Box::new(IntegerColumnHasher::<Int8Type>::new(array.as_primitive())),
+        DataType::Int16 => Box::new(IntegerColumnHasher::<Int16Type>::new(array.as_primitive())),
+        DataType::Int32 => Box::new(IntegerColumnHasher::<Int32Type>::new(array.as_primitive())),
+        DataType::Int64 => Box::new(IntegerColumnHasher::<Int64Type>::new(array.as_primitive())),
+        DataType::UInt8 => Box::new(IntegerColumnHasher::<UInt8Type>::new(array.as_primitive())),
+        DataType::UInt16 => Box::new(IntegerColumnHasher::<UInt16Type>::new(array.as_primitive())),
+        DataType::UInt32 => Box::new(IntegerColumnHasher::<UInt32Type>::new(array.as_primitive())),
+        DataType::UInt64 => Box::new(IntegerColumnHasher::<UInt64Type>::new(array.as_primitive())),
         DataType::Float32 => Box::new(FloatColumnHasher::<Float32Type>::new(
             array.as_primitive::<Float32Type>(),
         )),
