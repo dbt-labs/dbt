@@ -113,7 +113,7 @@ class this:
     database = "{{ this.database }}"
     schema = "{{ this.schema }}"
     identifier = "{{ this.identifier }}"
-    {% set this_relation_name = resolve_model_name(this) %}
+    {% set this_relation_name = resolve_model_name(this.render()) %}
     def __repr__(self):
         return '{{ this_relation_name  }}'
 
