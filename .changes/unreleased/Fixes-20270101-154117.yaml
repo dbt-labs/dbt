@@ -1,0 +1,7 @@
+kind: Fixes
+body: Fix agate Table.join silently matching nothing when integer join keys have different widths or signedness.
+time: 2027-01-01T15:41:17.462873401Z
+custom:
+    author: ksaiharshavinay
+    issue: "17728"
+    project: dbt-core

@@ -28,10 +28,19 @@ impl Grouper {
             let schema_ref = record_batch.schema_ref();
             let mut initial_hasher = sip128::SipHasher13::new();
             for column_idx in column_indices {
-                // Float32 values hash like Float64 values, so a Float32 key can match a Float64 key
+                // Float32 values hash like Float64 values, so a Float32 key can match a Float64 key.
+                // Integer values hash by numeric value, so an integer key can
+                // match a key of any other width or signedness.
                 let field = schema_ref.field(*column_idx);
                 let data_type = match field.data_type() {
                     DataType::Float32 => &DataType::Float64,
+                    DataType::Int8
+                    | DataType::Int16
+                    | DataType::Int32
+                    | DataType::UInt8
+                    | DataType::UInt16
+                    | DataType::UInt32
+                    | DataType::UInt64 => &DataType::Int64,
                     data_type => data_type,
                 };
                 data_type.hash(&mut initial_hasher);

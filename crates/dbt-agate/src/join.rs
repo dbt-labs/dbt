@@ -1247,6 +1247,29 @@ mod tests {
     }
 
     #[test]
+    fn join_matches_integer_keys_across_widths_and_signedness() {
+        use arrow_array::UInt32Array;
+
+        // The same number in a narrower or unsigned column is the same key.
+        // -1 must not match the
+        // unsigned value with the same bits, and NULL keys match as with floats.
+        let left: ArrayRef = Arc::new(Int32Array::from(vec![Some(-1), Some(2), None]));
+        let right: ArrayRef = Arc::new(Int64Array::from(vec![Some(-1), Some(2), None]));
+        let left = keyed_table(left, "id", &["1", "2", "3"]);
+        let right = keyed_table(right, "label", &["minus_one", "two", "null"]);
+        assert_eq!(
+            labels_joined_on_n(&left, &right),
+            vec!["minus_one", "two", "null"]
+        );
+
+        let left: ArrayRef = Arc::new(UInt32Array::from(vec![2, u32::MAX]));
+        let right: ArrayRef = Arc::new(Int64Array::from(vec![2, -1]));
+        let left = keyed_table(left, "id", &["1", "2"]);
+        let right = keyed_table(right, "label", &["two", "minus_one"]);
+        assert_eq!(labels_joined_on_n(&left, &right), vec!["two", "None"]);
+    }
+
+    #[test]
     fn join_never_matches_float32_nan_to_float64_nan() {
         let left: ArrayRef = Arc::new(Float32Array::from(vec![f32::from_bits(0x7fc00001), 0.0]));
         // the left NaN converted to f64
