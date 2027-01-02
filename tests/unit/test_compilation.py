@@ -193,3 +193,68 @@ class TestLinker:
             linker.dependency(l, r)
 
         assert linker.find_cycles() is None
+
+
+class TestForeignKeyConstraintDeferral:
+    """FK constraint refs must defer under the same conditions as body refs.
+
+    Regression test for https://github.com/dbt-labs/dbt/issues/12949:
+    without --favor-state, an FK constraint pointing at a model whose
+    relation already exists in the target must not be deferred to the
+    --state relation.
+    """
+
+    def _compile_fk(self, *, favor_state, relation_exists, selected):
+        import dbt.compilation as compilation
+        from dbt.compilation import Compiler
+
+        config = mock.MagicMock()
+        config.args.defer = True
+        config.args.favor_state = favor_state
+        compiler = Compiler.__new__(Compiler)
+        compiler.config = config
+        compiler.selected_node_ids = {"model.pkg.model_a"}
+        if selected:
+            compiler.selected_node_ids.add("model.pkg.model_b")
+
+        fk_node = mock.MagicMock()
+        fk_node.unique_id = "model.pkg.model_b"
+        fk_node.database = "db"
+        fk_node.schema = "ci"
+        fk_node.identifier = "model_b"
+        fk_node.defer_relation = mock.MagicMock()
+        manifest = mock.MagicMock()
+        manifest.find_node_from_ref_or_source.return_value = fk_node
+
+        adapter = mock.MagicMock()
+        adapter.get_relation.return_value = object() if relation_exists else None
+        adapter.Relation.create_from.side_effect = lambda cfg, rel: (
+            "prod.model_b" if rel is fk_node.defer_relation else "ci.model_b"
+        )
+        with mock.patch.object(compilation, "get_adapter", return_value=adapter):
+            return compiler._compile_relation_for_foreign_key_constraint_to(
+                manifest, mock.MagicMock(), "ref('model_b')"
+            )
+
+    def test_existing_target_relation_not_deferred_without_favor_state(self):
+        assert (
+            self._compile_fk(favor_state=False, relation_exists=True, selected=False)
+            == "ci.model_b"
+        )
+
+    def test_missing_target_relation_deferred_without_favor_state(self):
+        assert (
+            self._compile_fk(favor_state=False, relation_exists=False, selected=False)
+            == "prod.model_b"
+        )
+
+    def test_unselected_deferred_with_favor_state(self):
+        assert (
+            self._compile_fk(favor_state=True, relation_exists=True, selected=False)
+            == "prod.model_b"
+        )
+
+    def test_selected_not_deferred_with_favor_state(self):
+        assert (
+            self._compile_fk(favor_state=True, relation_exists=True, selected=True) == "ci.model_b"
+        )

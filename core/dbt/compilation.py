@@ -718,18 +718,31 @@ class Compiler:
 
         adapter = get_adapter(self.config)
 
-        # Use deferred relation only if:
+        # Use the deferred relation only under the same conditions as
+        # RuntimeRefResolver.create_relation() for model body refs:
         # 1. The foreign key node has a defer_relation (from previous state)
         # 2. The --defer flag is set
-        # 3. The foreign key node is NOT being built in the current run
-        #    (i.e., not in selected_node_ids)
-        # This mirrors the logic in RuntimeRefResolver.create_relation() for
-        # model body refs, ensuring FK constraints behave consistently.
+        # 3. Either --favor-state is set and the foreign key node is not
+        #    selected in the current run, or the foreign key node's relation
+        #    does not exist in the target (cache lookup)
+        # Without (3), an FK constraint would point at the deferred (e.g.
+        # production) relation even when the referenced relation already
+        # exists in the target schema.
         if (
             hasattr(foreign_key_node, "defer_relation")
             and foreign_key_node.defer_relation
             and self.config.args.defer
-            and foreign_key_node.unique_id not in self.selected_node_ids
+            and (
+                (
+                    self.config.args.favor_state
+                    and foreign_key_node.unique_id not in self.selected_node_ids
+                )
+                or not adapter.get_relation(
+                    foreign_key_node.database,
+                    foreign_key_node.schema,
+                    foreign_key_node.identifier,
+                )
+            )
         ):
             return str(adapter.Relation.create_from(self.config, foreign_key_node.defer_relation))
         else:

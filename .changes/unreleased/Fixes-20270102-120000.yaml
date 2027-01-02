@@ -1,0 +1,6 @@
+kind: Fixes
+body: Foreign key constraint `ref`s are no longer deferred to the `--state` relation when the referenced relation already exists in the target and `--favor-state` is not set, matching how `ref`s in model bodies resolve
+time: 2027-01-02T12:00:00.000000+05:30
+custom:
+    Author: abhishekaravindseeram
+    Issue: "12949"
