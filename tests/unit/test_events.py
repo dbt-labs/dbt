@@ -1,12 +1,13 @@
 import logging
 import re
+from types import SimpleNamespace
 from typing import TypeVar
 
 import pytest
 
 from dbt.adapters.events import types as adapter_types
 from dbt.adapters.events.logging import AdapterLogger
-from dbt.artifacts.schemas.results import RunStatus, TimingInfo
+from dbt.artifacts.schemas.results import NodeStatus, RunStatus, TimingInfo
 from dbt.artifacts.schemas.run import RunResult
 from dbt.events import types as core_types
 from dbt.events.base_types import (
@@ -667,6 +668,35 @@ def test_single_run_error():
         # attempt at unit testing events, and we need to think about how it
         # could be done in a thread safe way in the long run.
         ctx_set_event_manager(EventManager())
+
+
+@pytest.mark.parametrize(
+    "status, store_failures, expect_hint",
+    [
+        (NodeStatus.Error, True, False),
+        (NodeStatus.Fail, True, True),
+        (NodeStatus.Warn, True, True),
+        (NodeStatus.Fail, False, False),
+    ],
+)
+def test_stored_failures_hint(
+    status: NodeStatus, store_failures: bool, expect_hint: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    node = SimpleNamespace(
+        unique_id="test.project.not_null_id",
+        node_info=None,
+        resource_type="test",
+        name="not_null_id",
+        original_file_path="models/schema.yml",
+        relation_name="audit.not_null_id",
+        should_store_failures=store_failures,
+    )
+    events = []
+    monkeypatch.setattr("dbt.task.printer.fire_event", events.append)
+    print_run_end_messages([SimpleNamespace(node=node, status=status, message="test result")])
+
+    hints = [e.relation_name for e in events if isinstance(e, core_types.CheckNodeTestFailure)]
+    assert hints == ([node.relation_name] if expect_hint else [])
 
 
 def test_reused_run_status():

@@ -1,0 +1,6 @@
+kind: Fixes
+body: Omit the stored failures table hint when a test encounters a compilation or execution error
+time: 2027-01-02T00:34:06.505262Z
+custom:
+    Author: MohitDesabathina
+    Issue: "11350"

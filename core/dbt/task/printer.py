@@ -125,7 +125,9 @@ def print_run_result_error(
             fire_event(Formatting(""))
             fire_event(SQLCompiledPath(path=result.node.compiled_path, node_info=node_info))
 
-        if getattr(result.node, "should_store_failures", None):
+        if result.status != NodeStatus.Error and getattr(
+            result.node, "should_store_failures", None
+        ):
             fire_event(Formatting(""))
             fire_event(
                 CheckNodeTestFailure(relation_name=result.node.relation_name, node_info=node_info)
