@@ -1,0 +1,6 @@
+kind: Fixes
+body: '`dbt retry` now restores the original invocation''s selected resources, so with `--defer --favor-state` a retried test resolves `ref()` to the target relation built by the original invocation instead of the deferred (`--state`) relation'
+time: 2027-01-02T12:15:00.000000+05:30
+custom:
+    Author: abhishekaravindseeram
+    Issue: "12134"

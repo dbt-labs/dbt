@@ -3,6 +3,7 @@ from pathlib import Path
 from click import get_current_context
 from click.core import ParameterSource
 
+from dbt import selected_resources
 from dbt.artifacts.schemas.results import NodeStatus
 from dbt.cli.flags import Flags
 from dbt.cli.types import Command as CliCommand
@@ -170,8 +171,20 @@ class RetryTask(ConfiguredTask):
             # Return early with the previous results as the past invocation was successful
             return self.previous_results
 
+        # Restore the original invocation's selected resources. The normal
+        # selection path (NodeSelector.get_graph_queue) records these in a
+        # global that ref() resolution consults under --defer/--favor-state:
+        # a selected node's relation is never deferred. Retry bypasses that
+        # path, so without this every ref() in a retried node (e.g. a test
+        # on a model built by the original invocation) would resolve to the
+        # deferred (--state) relation instead of the target relation.
+        originally_selected_ids = {
+            result.unique_id for result in self.previous_results.results
+        } | unique_ids
+
         class TaskWrapper(self.task_class):
             def get_graph_queue(self):
+                selected_resources.set_selected_resources(originally_selected_ids)
                 new_graph = self.graph.get_subset_graph(unique_ids)
                 return GraphQueue(
                     new_graph.graph,
