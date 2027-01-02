@@ -248,4 +248,15 @@ fn test_replace_count_does_not_rescan_replacement() {
             .unwrap(),
         "aaa"
     );
+    // Matches do not overlap, like Python: only the first 'aa' is replaced.
+    assert_eq!(
+        env.render_str("{{ 'aaaa' | replace('aa', 'b', 1) }}", (), &[])
+            .unwrap(),
+        "baa"
+    );
+    assert_eq!(
+        env.render_str("{{ 'aaa' | replace('aa', 'b', 2) }}", (), &[])
+            .unwrap(),
+        "ba"
+    );
 }
