@@ -547,14 +547,12 @@ pub fn parse_single_selector(raw: &str) -> FsResult<SelectionCriteria> {
         }
     }
     //---------------------------------------------------------------
-    // If we see a '+' inside <value> but *didn't* set either the
-    // `parents_depth` or `children_depth`, then the user wrote something
-    // like  `identifier+abc`, i.e. a "depth" that isn't numeric.
+    // A '+' left inside <value> after parsing the leading/trailing
+    // graph operators is a stray, e.g. `identifier+abc` (a "depth"
+    // that isn't numeric) or `+identifier+abc`. Reject it whether or
+    // not a valid operator was also present.
     //---------------------------------------------------------------
-    if criteria.parents_depth.is_none()
-        && criteria.children_depth.is_none()
-        && value_str.contains('+')
-    {
+    if value_str.contains('+') {
         return err!(
             ErrorCode::SelectorError,
             "Invalid model specifier near: {}",
@@ -852,6 +850,22 @@ mod tests {
                 e.to_string().trim(),
                 "Invalid model specifier near: identifier+abc"
             );
+        }
+    }
+
+    #[test]
+    fn test_stray_plus_with_graph_operator() {
+        // A valid leading/trailing '+' operator must not let a stray
+        // '+' inside the value through (#17734).
+        for input in ["+identifier+abc", "2+identifier+abc", "identifier+abc+"] {
+            let result = parse_single_selector(input);
+            assert!(result.is_err(), "{input} should be rejected");
+            if let Err(e) = result {
+                assert_eq!(
+                    e.to_string().trim(),
+                    format!("Invalid model specifier near: {input}")
+                );
+            }
         }
     }
 
