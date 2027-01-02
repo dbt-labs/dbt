@@ -219,3 +219,44 @@ fn test_last_bool_errors_like_python() {
         "'bool' object is not reversible"
     );
 }
+
+#[test]
+fn test_replace_count_does_not_rescan_replacement() {
+    let env = Environment::new();
+    // Python/Jinja2 str.replace with count never rescans inserted text.
+    assert_eq!(
+        env.render_str(
+            "{{ 'stg_orders stg_customers' | replace('stg_', 'x_stg_', 2) }}",
+            (),
+            &[]
+        )
+        .unwrap(),
+        "x_stg_orders x_stg_customers"
+    );
+    assert_eq!(
+        env.render_str("{{ 'ab' | replace('', '-', 2) }}", (), &[])
+            .unwrap(),
+        "-a-b"
+    );
+    assert_eq!(
+        env.render_str("{{ 'é' | replace('é', 'éé', 1) }}", (), &[])
+            .unwrap(),
+        "éé"
+    );
+    assert_eq!(
+        env.render_str("{{ 'aaa' | replace('a', 'b', 0) }}", (), &[])
+            .unwrap(),
+        "aaa"
+    );
+    // Matches do not overlap, like Python: only the first 'aa' is replaced.
+    assert_eq!(
+        env.render_str("{{ 'aaaa' | replace('aa', 'b', 1) }}", (), &[])
+            .unwrap(),
+        "baa"
+    );
+    assert_eq!(
+        env.render_str("{{ 'aaa' | replace('aa', 'b', 2) }}", (), &[])
+            .unwrap(),
+        "ba"
+    );
+}

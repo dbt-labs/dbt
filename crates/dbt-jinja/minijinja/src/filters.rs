@@ -380,17 +380,8 @@ mod builtins {
         count: Option<usize>,
     ) -> String {
         if let Some(n) = count {
-            let mut result = v.into_owned();
-            let mut replaced = 0;
-            while let Some(pos) = result[replaced..].find(&from as &str) {
-                if replaced >= n {
-                    break;
-                }
-                let absolute_pos = replaced + pos;
-                result.replace_range(absolute_pos..absolute_pos + from.len(), &to);
-                replaced += 1;
-            }
-            result
+            // Like Python str.replace with count: never rescan inserted text.
+            v.replacen(&from as &str, &to as &str, n)
         } else {
             v.replace(&from as &str, &to as &str)
         }
