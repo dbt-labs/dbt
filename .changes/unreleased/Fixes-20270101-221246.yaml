@@ -1,0 +1,7 @@
+kind: Fixes
+body: Use the resolved model alias when creating Redshift materialized views.
+time: 2027-01-01T22:12:46.7852647+09:00
+custom:
+    author: downfa11
+    issue: "17174"
+    project: dbt-core

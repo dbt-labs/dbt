@@ -271,7 +271,7 @@ impl TryFrom<&DbtModel> for RedshiftMaterializedViewConfig {
     fn try_from(model: &DbtModel) -> Result<Self, Self::Error> {
         let database_name = model.__base_attr__.database.clone();
         let schema_name = model.__base_attr__.schema.clone();
-        let mv_name = model.__common_attr__.name.clone();
+        let mv_name = model.__base_attr__.alias.clone();
 
         let backup = model
             .__adapter_attr__
@@ -603,6 +603,30 @@ mod tests {
                 },
             ))),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn redshift_materialized_view_config_uses_resolved_alias() {
+        for alias in ["mv_model", "mv_alias", "generated_mv_alias"] {
+            let mut model = model_with_dist(None);
+            model.__common_attr__.name = "mv_model".to_string();
+            model.__base_attr__.database = "dev".to_string();
+            model.__base_attr__.schema = "analytics".to_string();
+            model.__base_attr__.alias = alias.to_string();
+
+            let config = RedshiftMaterializedViewConfig::try_from(&model)
+                .expect("materialized view config should resolve");
+            let relation = crate::relation::create_relation_from_node(
+                dbt_adapter_core::AdapterType::Redshift,
+                &model,
+                None,
+            )
+            .expect("model relation should resolve");
+
+            assert_eq!(config.mv_name, alias);
+            assert_eq!(Some(config.mv_name.as_str()), relation.identifier());
+            assert_eq!(config.path(), format!("\"dev\".\"analytics\".\"{alias}\""));
         }
     }
 
